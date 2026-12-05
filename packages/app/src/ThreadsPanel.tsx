@@ -56,6 +56,10 @@ export function ThreadsPanel({run, agents, activity, live, steps, shown, onClose
   const [drawn, setDrawn] = useState(!!run);
   if (run && !drawn) setDrawn(true);
   const open = !!run;
+  // Each time the card comes in it starts at the threads, also when it had not finished going away.
+  const opens = useRef({count: 0, open: false});
+  if (open && !opens.current.open) opens.current.count++;
+  opens.current.open = open;
   useEffect(() => {
     Animated.spring(shown, {toValue: open ? 1 : 0, ...SPRING}).start(({finished}) => { if (finished && !open) setDrawn(false); });
   }, [shown, open]);
@@ -68,7 +72,8 @@ export function ThreadsPanel({run, agents, activity, live, steps, shown, onClose
     style={[styles.panel, {width: Math.min(WIDTH, screen.width - 2 * INSET), shadowOpacity: dark ? 0.5 : 0.16, opacity: shown,
       transform: [{translateX: shown.interpolate({inputRange: [0, 1], outputRange: [36, 0]})}]}]}>
     <View style={[styles.card, {borderColor: colors.inputBorder}]}>
-      <Threads key={current.id} run={current} agents={agents} activity={live ? activity : NOBODY} steps={steps} onClose={onClose} />
+      <Threads key={`${current.id} ${opens.current.count}`} run={current} agents={agents} activity={live ? activity : NOBODY} steps={steps}
+        open={open} onClose={onClose} />
     </View>
   </Animated.View>;
 }
@@ -76,8 +81,10 @@ export function ThreadsPanel({run, agents, activity, live, steps, shown, onClose
 const NOBODY: Record<string, Activity> = {};
 
 /** The card's two faces: the threads of every sub-agent, and under a name the log of one. */
-function Threads({run, agents, activity, steps, onClose}: {
-  run: Run; agents: Agent[]; activity: Record<string, Activity>; steps: StepsSource; onClose: () => void;
+function Threads({run, agents, activity, steps, open: shown, onClose}: {
+  run: Run; agents: Agent[]; activity: Record<string, Activity>; steps: StepsSource;
+  /** The card is in the window, not on its way out of it. */
+  open: boolean; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   /** Whose log is open, and whose is drawn: the one last open stays while it slides away. */
@@ -87,7 +94,7 @@ function Threads({run, agents, activity, steps, onClose}: {
   useEffect(() => {
     Animated.spring(depth, {toValue: open ? 1 : 0, ...SPRING}).start(({finished}) => { if (finished && !open) setDrawn(null); });
   }, [depth, open]);
-  useEscape(() => setOpen(null), !!open);
+  useEscape(() => setOpen(null), !!open && shown);
   const list = depth.interpolate({inputRange: [0, 1], outputRange: [1, 0]});
   const who = (handle: string) => {
     const written = run.messages.find(message => message.from === handle)?.author;
@@ -125,7 +132,7 @@ function Threads({run, agents, activity, steps, onClose}: {
                 <Icon name="chevronRight" color={colors.muted} size={15} />
               </Hoverable>
               <View style={styles.thread}>
-                {thread(run, handle).map(message => <Entry key={message.id} message={message} />)}
+                {thread(run, handle).map(message => <Entry key={message.id} message={message} reader={handle} />)}
               </View>
             </View>;
           })}
@@ -139,10 +146,10 @@ function Threads({run, agents, activity, steps, onClose}: {
   </>;
 }
 
-/** One message of a thread under the gray line that says what it is. */
-function Entry({message}: {message: Message}) {
+/** One message of a thread under the gray line that says what it is, for the agent whose thread it is. */
+function Entry({message, reader}: {message: Message; reader: string}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const label = caption(message);
+  const label = caption(message, reader);
   const body = message.kind === 'review' ? reviewBody(message.body) : message.body;
   return <View style={styles.entry}>
     <Text selectable={false} style={[styles.caption, {color: tones(colors)[label.tone]}]}>{label.text}</Text>
@@ -150,7 +157,8 @@ function Entry({message}: {message: Message}) {
   </View>;
 }
 
-/** What one agent did in a run: asked for once, then added to as the agent works. */
+/** What one agent did in a run: asked for, then added to as the agent works, and asked for again when `source`
+ * changes, which it does when the window may have missed some. */
 function useSteps(source: StepsSource, runId: string, handle: string): Step[] {
   const [steps, setSteps] = useState<Step[]>([]);
   useEffect(() => {
@@ -174,8 +182,8 @@ function AgentLog({run, handle, doing, steps: source}: {run: Run; handle: string
   const items = useMemo(() => agentLog(run, handle, steps), [run, handle, steps]);
   return <FadingScroll surface={colors.raised} onward="end" label="Scroll to the end" follow={!!doing?.working} contentContainerStyle={[styles.content, styles.log]}>
     {items.map(item => (item.type === 'message'
-      ? <Entry key={item.message.id} message={item.message} />
-      : <View key={`work-${item.steps[0].id}`} style={styles.work}>
+      ? <Entry key={item.message.id} message={item.message} reader={handle} />
+      : <View key={item.key} style={styles.work}>
         {item.steps.map(step => <Did key={step.id} step={step} />)}
       </View>))}
     {doing?.working ? <View style={styles.now}>

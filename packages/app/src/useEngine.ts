@@ -28,6 +28,8 @@ function fallback(snapshot: Snapshot, folderId: string | null): string | null {
 export function useEngine(props: EngineProps | undefined) {
   const engine = useMemo(() => (props ? new Engine(props.url, props.key) : null), [props?.url, props?.key]);
   const [status, setStatus] = useState<EngineStatus>('connecting');
+  /** How often everything was asked for again: what is on screen from before may have gaps. */
+  const [reloads, setReloads] = useState(0);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   /** The folder on screen; it can have no workstream yet. */
@@ -96,6 +98,7 @@ export function useEngine(props: EngineProps | undefined) {
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
       const shown = openRef.current;
+      setReloads(count => count + 1);
       engine.call('snapshot', {}).then(result => {
         accept(result);
         if (shown && shown === openRef.current) open(shown);
@@ -215,7 +218,7 @@ export function useEngine(props: EngineProps | undefined) {
 
   const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, actions};
+  return {engine: !!engine, status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, reloads, actions};
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;

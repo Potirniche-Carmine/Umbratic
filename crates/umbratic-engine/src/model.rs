@@ -293,7 +293,8 @@ pub struct Step {
     pub workstream_id: String,
     pub run_id: String,
     pub handle: String,
-    /// The `seq` of the workstream's newest message when this happened: the step comes after that message.
+    /// The `seq` of the workstream's newest message when the turn this happened in began: the step comes after that
+    /// message.
     pub after: i64,
     pub kind: StepKind,
     /// The words written, a few words on the tool ("Reading app.ts"), or what was printed.

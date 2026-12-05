@@ -61,6 +61,11 @@ test('captions say what a thread message is', () => {
   assert.deepEqual(caption(message('c', 'qa', ['worker-1'], 'review', false, {verdict: 'pass'})), {text: 'QA review · Passed', tone: 'pass'});
   assert.deepEqual(caption(message('c', 'qa', ['worker-1'], 'review', false, {verdict: 'fail'})), {text: 'QA review · Sent back', tone: 'fail'});
   assert.deepEqual(caption(message('c', 'worker-1', ['orchestrator'], 'error', false)), {text: 'Error', tone: 'error'});
+  // In QA's own thread, where the reports of every worker meet, each says whose it is.
+  assert.equal(caption(message('c', 'worker-2', ['qa'], 'report', false), 'qa').text, 'Report from Worker 2');
+  assert.equal(caption(message('c', 'worker-2', ['qa'], 'report', false), 'worker-2').text, 'Report to QA');
+  assert.deepEqual(caption(message('c', 'qa', ['worker-1'], 'review', false, {verdict: 'fail'}), 'qa'), {text: 'Review of Worker 1 · Sent back', tone: 'fail'});
+  assert.equal(caption(message('c', 'qa', ['worker-1'], 'review', false, {verdict: 'pass'}), 'worker-1').text, 'QA review · Passed');
 });
 
 test("an agent's log is its thread with what it did in each turn between the messages", () => {
@@ -92,6 +97,10 @@ test("an agent's log is its thread with what it did in each turn between the mes
   // Steps that arrive out of order, or before the message that ends their turn, still land in their place.
   assert.deepEqual(agentLog(run, 'worker-1', [...steps].reverse()).map(item => item.type), shape('worker-1').map(item => (Array.isArray(item) ? 'work' : 'message')));
   assert.deepEqual(agentLog({id: 'r', messages: list.slice(0, 2)}, 'worker-1', steps.slice(0, 3)).map(item => item.type), ['message', 'work']);
+  // What was done keeps its key as the log grows, so what is open in it stays open.
+  const keys = messages => agentLog({id: 'r', messages}, 'worker-1', steps).filter(item => item.type === 'work').map(item => item.key);
+  assert.deepEqual(keys(list.slice(0, 2)), [`after-${list[1].id}`]);
+  assert.deepEqual(keys(list), [`after-${list[1].id}`, `after-${list[4].id}`]);
 });
 
 test('a review is shown without its verdict line, and a long output by its end', () => {
@@ -99,6 +108,10 @@ test('a review is shown without its verdict line, and a long output by its end',
   assert.equal(reviewBody('Looks fine.\n\n**Verdict: pass**\n'), 'Looks fine.');
   assert.equal(reviewBody('VERDICT: PASS'), '');
   assert.equal(reviewBody('The verdict is in.\nAll good.'), 'The verdict is in.\nAll good.');
+  assert.equal(reviewBody('Good.\n## VERDICT: PASS'), 'Good.');
+  // Only the last such line is the verdict, and one that says why keeps its reason.
+  assert.equal(reviewBody('VERDICT: FAIL was last time.\nFixed now.\nVERDICT: PASS'), 'VERDICT: FAIL was last time.\nFixed now.');
+  assert.equal(reviewBody('**VERDICT: FAIL** - the tests break'), '**VERDICT: FAIL** - the tests break');
   assert.deepEqual(outputEnd('a\nb\nc', 3), {text: 'a\nb\nc', lines: 3, cut: false});
   assert.deepEqual(outputEnd('a\nb\nc\nd', 3), {text: 'b\nc\nd', lines: 4, cut: true});
 });

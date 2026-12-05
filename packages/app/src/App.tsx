@@ -64,7 +64,7 @@ function Main({engine}: {engine: EngineProps}) {
 
 function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const styles = useStyles();
-  const {status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, actions} = api;
+  const {status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, reloads, actions} = api;
   const [connecting, setConnecting] = useState(false);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -87,7 +87,8 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
   const runs = useMemo(() => groupRuns(messages), [messages]);
   const threadsRun = runs.find(run => run.id === threads) ?? null;
-  const stepsSource = useMemo(() => ({load: actions.loadSteps, listen: actions.onStep}), [actions]);
+  // A new source each time the window has asked for everything again: an open log then asks for its steps again too.
+  const stepsSource = useMemo(() => ({load: actions.loadSteps, listen: actions.onStep}), [actions, reloads]);
   // The chat moves aside as the threads card comes in, by as much as the card takes.
   const screen = useWindowDimensions();
   const threadsShown = useRef(new Animated.Value(0)).current;

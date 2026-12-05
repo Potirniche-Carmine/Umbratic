@@ -760,6 +760,9 @@ impl Engine {
         let effort = if held(&self.providers).iter().any(takes) { agent.effort.as_str() } else { DEFAULT };
         let told = AtomicBool::new(false);
         let told = &told;
+        // What the agent does in this turn goes in its log after the message that is the newest now, all of it
+        // together, whatever else arrives while it works.
+        let after = self.store.newest(&context.workstream_id)?;
         let attempt = |session: Option<String>| async move {
             let briefed;
             let prompt = match session {
@@ -781,12 +784,9 @@ impl Engine {
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
                 Heard::Did(did) => {
-                    // A path in the workstream's folder is told from the folder, and not at all when the step's words
-                    // already end with it.
-                    let inside = did.detail.as_deref().and_then(|given| Path::new(given).strip_prefix(&context.folder).ok());
-                    let detail = inside.map(|rest| rest.display().to_string()).or(did.detail).filter(|given| !did.body.ends_with(given.as_str()));
                     // A workstream removed while its team worked has nowhere to keep this.
-                    if let Ok(step) = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, did.kind, &did.body, detail.as_deref()) {
+                    let kept = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, after, did.kind, &did.body, did.detail.as_deref());
+                    if let Ok(step) = kept {
                         self.emit("step", &step);
                     }
                 }

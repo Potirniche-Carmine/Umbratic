@@ -390,6 +390,15 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     let qa = log("qa").await;
     assert_eq!(did(&qa), ["tool: Reading app.ts", "tool: Running cargo test", "output: test result: ok. 3 passed"].repeat(3));
     assert_eq!((&qa[0]["detail"], &qa[1]["detail"], &worker[0]["detail"]), (&json!("src/app.ts"), &Value::Null, &Value::Null));
+    // What one turn did stays together, whatever arrived while it went on: its steps share one place, before the
+    // review the turn ended in.
+    let places: Vec<i64> = qa.iter().map(|step| step["after"].as_i64().unwrap()).collect();
+    let reviews: Vec<i64> = said("qa", "review").iter().map(|review| review["seq"].as_i64().unwrap()).collect();
+    assert_eq!(reviews.len(), 3);
+    assert!(
+        places.chunks(3).zip(&reviews).all(|(turn, review)| turn.iter().all(|place| *place == turn[0]) && turn[0] < *review),
+        "{places:?} before {reviews:?}"
+    );
     assert!(log("orchestrator").await.is_empty());
     assert_eq!(shown, worker.len() + qa.len() + log("worker-2").await.len());
 

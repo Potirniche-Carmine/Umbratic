@@ -235,11 +235,15 @@ impl Store {
         Ok(message)
     }
 
-    /// Keeps one thing an agent did in a turn, after the workstream's newest message.
-    pub fn add_step(&self, workstream_id: &str, run_id: &str, handle: &str, kind: StepKind, body: &str, detail: Option<&str>) -> Result<Step> {
+    /// The `seq` of a workstream's newest message: 0 before its first.
+    pub fn newest(&self, workstream_id: &str) -> Result<i64> {
+        self.db().query_row("select coalesce(max(seq), 0) from messages where workstream_id = ?1", [workstream_id], |row| row.get(0)).map_err(failed)
+    }
+
+    /// Keeps one thing an agent did in a turn that began after the message with the `seq` `after`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_step(&self, workstream_id: &str, run_id: &str, handle: &str, after: i64, kind: StepKind, body: &str, detail: Option<&str>) -> Result<Step> {
         let db = self.db();
-        let after: i64 =
-            db.query_row("select coalesce(max(seq), 0) from messages where workstream_id = ?1", [workstream_id], |row| row.get(0)).map_err(failed)?;
         let at = now();
         db.execute(
             "insert into steps (workstream_id, run_id, handle, after_seq, kind, body, detail, at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

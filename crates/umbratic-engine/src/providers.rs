@@ -680,6 +680,10 @@ struct Progress {
     commands: HashSet<String>,
     /// The tool calls already in `did`, for a CLI that says a call more than once.
     logged: HashSet<String>,
+    /// The step a CLI is still telling, with its number: it goes in `did` as it was last told, when another starts.
+    telling: Option<(Value, Vec<Did>)>,
+    /// The folder the turn works in. A path inside it is told from there.
+    folder: PathBuf,
 }
 
 /// The most of a command's output that is kept: its end, where the result is.
@@ -694,11 +698,27 @@ impl Progress {
         }
     }
 
-    /// A tool the agent used: `doing` is the few words shown as it works, `given` the whole of what the tool got.
+    /// A tool the agent used: `doing` is the few words shown as it works, `given` the whole of what the tool got, with
+    /// a path in the turn's folder told from the folder.
     fn used(&mut self, doing: &str, given: Option<String>) {
-        let detail = given.filter(|given| !doing.ends_with(given.as_str())).map(|given| match given.char_indices().nth(DETAIL) {
+        let inside = |line: &str| match Path::new(line).strip_prefix(&self.folder) {
+            Ok(inside) if !inside.as_os_str().is_empty() => inside.display().to_string(),
+            _ => line.to_owned(),
+        };
+        let given = given.map(|given| given.lines().map(inside).collect::<Vec<_>>().join("\n"));
+        self.tool(doing, given.as_deref().unwrap_or_default());
+    }
+
+    /// A command the agent ran, as it was run.
+    fn ran(&mut self, doing: &str, command: &str) {
+        self.tool(doing, command);
+    }
+
+    /// A tool goes in the log with what it was given, unless the words for it already end with that.
+    fn tool(&mut self, doing: &str, given: &str) {
+        let detail = (!given.is_empty() && !doing.ends_with(given)).then(|| match given.char_indices().nth(DETAIL) {
             Some((end, _)) => format!("{}…", &given[..end]),
-            None => given,
+            None => given.to_owned(),
         });
         self.did.push(Did { kind: StepKind::Tool, body: doing.to_owned(), detail });
     }
@@ -709,22 +729,31 @@ impl Progress {
             return;
         }
         let body = match output.char_indices().rev().nth(OUTPUT) {
-            Some((start, _)) => format!("…{}", &output[start..]),
+            Some((before, letter)) => format!("…{}", &output[before + letter.len_utf8()..]),
             None => output.to_owned(),
         };
         self.did.push(Did { kind: StepKind::Output, body, detail: None });
     }
 
-    /// The steps to tell now. Something written last is kept back: it may be the answer, which is told as the reply.
+    /// The step that was being told is over: it goes in the log as it was last told.
+    fn told(&mut self) {
+        if let Some((_, did)) = self.telling.take() {
+            self.did.extend(did);
+        }
+    }
+
+    /// The steps to tell now. What the agent wrote last is kept back: it may be its answer, which is told as the reply.
     fn ready(&mut self) -> Vec<Did> {
-        let kept = usize::from(self.did.last().is_some_and(|last| last.kind == StepKind::Text));
+        let kept = self.did.iter().rev().take_while(|did| did.kind == StepKind::Text).count();
         self.did.drain(..self.did.len() - kept).collect()
     }
 
-    /// What is left to tell when the turn has ended.
+    /// What is left to tell when the turn has ended: what the agent wrote last, unless its answer says it. A turn
+    /// that failed has no answer, so all of it is told.
     fn rest(&mut self) -> Vec<Did> {
-        let answer = self.text.as_deref().map(str::trim);
-        std::mem::take(&mut self.did).into_iter().filter(|did| Some(did.body.as_str()) != answer).collect()
+        self.told();
+        let answer = self.text.as_deref().filter(|_| self.error.is_none()).unwrap_or_default();
+        std::mem::take(&mut self.did).into_iter().filter(|did| did.kind != StepKind::Text || !answer.contains(&did.body)).collect()
     }
 }
 
@@ -773,11 +802,11 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         Some("tool_use") => {
                             let (name, input) = (block["name"].as_str().unwrap_or_default(), &block["input"]);
                             let tool = claude_tool(name, input);
-                            if own {
+                            if own && matches!(name, "Bash" | "PowerShell") {
+                                progress.ran(&tool, input["command"].as_str().unwrap_or_default());
+                                progress.commands.extend(block["id"].as_str().map(str::to_owned));
+                            } else if own {
                                 progress.used(&tool, claude_given(name, input));
-                                if let (true, Some(id)) = (matches!(name, "Bash" | "PowerShell"), block["id"].as_str()) {
-                                    progress.commands.insert(id.to_owned());
-                                }
                             }
                             doing = Some(tool);
                         }
@@ -827,7 +856,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             // An item is said as it starts and again as it ends: it goes in the log once, when it has ended.
             kind @ ("item.started" | "item.updated" | "item.completed") => {
                 let (item, done) = (&event["item"], kind == "item.completed");
-                let (doing, given, printed) = match item["type"].as_str()? {
+                let (doing, given) = match item["type"].as_str()? {
                     "agent_message" => {
                         progress.text = text_of(&item["text"]).or(progress.text.take());
                         if done {
@@ -839,19 +868,23 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     "todo_list" => return Some("Planning".to_owned()),
                     "command_execution" => {
                         let command = item["command"].as_str().unwrap_or_default();
-                        (format!("Running {}", clip(command, 60)), Some(command.to_owned()), item["aggregated_output"].as_str())
+                        let doing = format!("Running {}", clip(command, 60));
+                        if done {
+                            progress.ran(&doing, command);
+                            progress.printed(item["aggregated_output"].as_str().unwrap_or_default());
+                        }
+                        return Some(doing);
                     }
                     "file_change" => {
                         let paths: Vec<&str> = item["changes"].as_array().into_iter().flatten().filter_map(|change| change["path"].as_str()).collect();
-                        ("Editing files".to_owned(), (!paths.is_empty()).then(|| paths.join("\n")), None)
+                        ("Editing files".to_owned(), (!paths.is_empty()).then(|| paths.join("\n")))
                     }
-                    "web_search" => ("Searching the web".to_owned(), text_of(&item["query"]), None),
-                    "mcp_tool_call" => (format!("Using {}", item["tool"].as_str().unwrap_or("a tool")), None, None),
+                    "web_search" => ("Searching the web".to_owned(), text_of(&item["query"])),
+                    "mcp_tool_call" => (format!("Using {}", item["tool"].as_str().unwrap_or("a tool")), None),
                     _ => return None,
                 };
                 if done {
                     progress.used(&doing, given);
-                    progress.printed(printed.unwrap_or_default());
                 }
                 Some(doing)
             }
@@ -881,20 +914,32 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                             Some(command) => format!("Running {}", clip(command, 60)),
                             None => format!("Using {}", step["tool_name"].as_str().unwrap_or("a tool")),
                         };
-                        // A step is said again as it goes on: it goes in the log once, when it is done.
-                        if matches!(step["state"].as_str(), None | Some("DONE")) && progress.logged.insert(step["step_index"].to_string()) {
-                            progress.used(&doing, command.map(str::to_owned).or_else(|| given(&info["parameters"])));
-                            if command.is_some() {
+                        // A step is told again as it goes on, and how it ends has more than one name: it goes in the
+                        // log once, as it was last told, when the next thing happens.
+                        let index = &step["step_index"];
+                        if index.is_null() || progress.telling.as_ref().is_some_and(|(told, _)| told != index) {
+                            progress.told();
+                        }
+                        let before = progress.did.len();
+                        match command {
+                            Some(command) => {
+                                progress.ran(&doing, command);
                                 progress.printed(info["output"].as_str().unwrap_or_default());
                             }
+                            None => progress.used(&doing, given(&info["parameters"])),
                         }
+                        progress.telling = Some((index.clone(), progress.did.split_off(before)));
                         Some(doing)
                     }
-                    "agent_response" => Some("Writing".to_owned()),
+                    "agent_response" => {
+                        progress.told();
+                        Some("Writing".to_owned())
+                    }
                     _ => None,
                 }
             }
             "result" => {
+                progress.told();
                 let result = &event["result"];
                 progress.session = text_of(&result["conversation_id"]).or(progress.session.take());
                 if result["status"].as_str() == Some("SUCCESS") {
@@ -924,15 +969,18 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 let doing = grok_tool(event);
                 let id = event["toolCallId"].as_str();
                 if id.is_none_or(|id| progress.logged.insert(id.to_owned())) {
-                    // What it wrote before this tool was on the way to its answer.
+                    // What it wrote before this tool was on the way to its answer. If it writes nothing more, those
+                    // words are its answer as well.
                     if let (false, Some(text)) = (progress.paused, progress.text.clone()) {
                         progress.wrote(&text);
                     }
                     let input = &event["rawInput"];
-                    let given = ["command", "path", "file_path", "target_file", "query", "pattern", "url"].iter().find_map(|key| text_of(&input[*key]));
-                    progress.used(&doing, given);
-                    if let (Some("execute"), Some(id)) = (event["kind"].as_str(), id) {
-                        progress.commands.insert(id.to_owned());
+                    if event["kind"] == "execute" {
+                        progress.ran(&doing, input["command"].as_str().unwrap_or_default());
+                        progress.commands.extend(id.map(str::to_owned));
+                    } else {
+                        let given = ["path", "file_path", "target_file", "query", "pattern", "url"].iter().find_map(|key| text_of(&input[*key]));
+                        progress.used(&doing, given);
                     }
                 }
                 progress.paused = true;
@@ -975,10 +1023,9 @@ fn grok_tool(call: &Value) -> String {
     }
 }
 
-/// The whole of what one of Claude Code's tools was given: the command, the path, the search.
+/// The whole of what one of Claude Code's tools was given: the path, the search, the task.
 fn claude_given(name: &str, input: &Value) -> Option<String> {
     let key = match name {
-        "Bash" | "PowerShell" => "command",
         "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
         "NotebookEdit" => "notebook_path",
         "Grep" | "Glob" => "pattern",
@@ -1086,7 +1133,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         text
     });
 
-    let mut progress = Progress::default();
+    let mut progress = Progress { folder: turn.folder.to_owned(), ..Progress::default() };
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
@@ -1139,9 +1186,9 @@ mod tests {
         (progress, notes)
     }
 
-    /// The steps a stream leaves in the agent's log, as `run` tells them: kind, body, detail.
+    /// The steps a stream leaves in the agent's log, as `run` tells them for a turn in `/work`: kind, body, detail.
     fn steps(provider: ProviderId, lines: &[Value]) -> Vec<(StepKind, String, Option<String>)> {
-        let mut progress = Progress::default();
+        let mut progress = Progress { folder: PathBuf::from("/work"), ..Progress::default() };
         let mut told = Vec::new();
         for line in lines {
             read(provider, line, &mut progress);
@@ -1166,7 +1213,9 @@ mod tests {
                 json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
                     {"tool_use_id": "toolu_1", "type": "tool_result", "content": "total 12\nnote.txt\n", "is_error": false}]}}),
                 json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
-                    {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "/work/note.txt"}}]}}),
+                    {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "/work/docs/note.txt"}}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_2b", "name": "Edit", "input": {"file_path": "/work/note.txt"}}]}}),
                 json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [{"tool_use_id": "toolu_2", "type": "tool_result", "content": "1\thello"}]}}),
                 json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
                     {"type": "tool_use", "id": "toolu_3", "name": "Agent", "input": {"description": "Look around", "prompt": "Find the tests."}}]}}),
@@ -1177,8 +1226,11 @@ mod tests {
                     {"type": "tool_use", "id": "toolu_5", "name": "Bash", "input": {"command": "npm test"}}]}}),
                 json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
                     {"tool_use_id": "toolu_5", "type": "tool_result", "content": [{"type": "text", "text": "14 passed"}], "is_error": false}]}}),
-                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "One file, and its tests pass."}]}}),
-                json!({"type": "result", "subtype": "success", "is_error": false, "result": "One file, and its tests pass.", "session_id": "s-1"}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_6", "name": "Bash", "input": {"command": "/work/bin/check --all", "description": "Check everything"}}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "One file."}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "Its tests pass."}]}}),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": "One file.\n\nIts tests pass.", "session_id": "s-1"}),
             ],
         );
         assert_eq!(
@@ -1187,14 +1239,28 @@ mod tests {
                 step(Text, "I'll look first.", None),
                 step(Tool, "List the files", Some("ls -la")),
                 step(Output, "total 12\nnote.txt", None),
-                step(Tool, "Reading note.txt", Some("/work/note.txt")),
+                // A path in the turn's folder is told from the folder, and not at all when the few words end with it.
+                step(Tool, "Reading note.txt", Some("docs/note.txt")),
+                step(Tool, "Editing note.txt", None),
                 step(Tool, "Working with a sub-agent", Some("Find the tests.")),
                 // The few words say the whole command, so nothing is added to them.
                 step(Tool, "Running npm test", None),
                 step(Output, "14 passed", None),
-                // What it wrote last is its answer: that is the reply, not a step.
+                // A command is told as it was run.
+                step(Tool, "Check everything", Some("/work/bin/check --all")),
+                // What it wrote last is its answer, in however many parts: that is the reply, not a step.
             ]
         );
+        // What it wrote before the part that became the answer stays in the log.
+        let two = steps(
+            ProviderId::Claude,
+            &[
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Checking."}]}}),
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "All good."}]}}),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": "All good."}),
+            ],
+        );
+        assert_eq!(two, [step(Text, "Checking.", None)]);
         // A turn that fails keeps what it wrote last.
         let failed = steps(
             ProviderId::Claude,
@@ -1213,7 +1279,7 @@ mod tests {
                     "aggregated_output": "docs\nsdk\n", "exit_code": 0, "status": "completed"}}),
                 json!({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "Now the change."}}),
                 json!({"type": "item.completed", "item": {"id": "item_3", "type": "file_change", "status": "completed",
-                    "changes": [{"path": "docs/cli.md", "kind": "update"}, {"path": "src/export.ts", "kind": "add"}]}}),
+                    "changes": [{"path": "/work/docs/cli.md", "kind": "update"}, {"path": "/work/src/export.ts", "kind": "add"}]}}),
                 json!({"type": "item.completed", "item": {"id": "item_4", "type": "web_search", "query": "json flag conventions"}}),
                 json!({"type": "item.completed", "item": {"id": "item_5", "type": "agent_message", "text": "Done."}}),
             ],
@@ -1228,6 +1294,14 @@ mod tests {
                 step(Tool, "Searching the web", Some("json flag conventions")),
             ]
         );
+        let failed = steps(
+            ProviderId::Codex,
+            &[
+                json!({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "Let me check."}}),
+                json!({"type": "turn.failed", "error": {"message": "stream disconnected"}}),
+            ],
+        );
+        assert_eq!(failed, [step(Text, "Let me check.", None)]);
 
         let antigravity = steps(
             ProviderId::Antigravity,
@@ -1240,6 +1314,14 @@ mod tests {
                     "tool_info": {"name": "view_file", "parameters": {"AbsolutePath": "/work/a.md"}}}}),
                 json!({"event": "step_update", "step_update": {"step_index": 6, "state": "DONE", "step_type": "tool", "tool_name": "grep_search",
                     "tool_info": {"name": "grep_search", "parameters": {"Query": "json", "SearchPath": "/work"}}}}),
+                // A step that ends badly is a step all the same.
+                json!({"event": "step_update", "step_update": {"step_index": 7, "state": "RUNNING", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "npm test"}}}}),
+                json!({"event": "step_update", "step_update": {"step_index": 7, "state": "ERROR", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "npm test"}, "output": "1 failing"}}}),
+                // Steps without a number are each their own.
+                json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "view_file", "tool_info": {"parameters": {"AbsolutePath": "/work/b.md"}}}}),
+                json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "view_file", "tool_info": {"parameters": {"AbsolutePath": "/work/c.md"}}}}),
                 json!({"event": "result", "result": {"status": "SUCCESS", "response": "Done."}}),
             ],
         );
@@ -1248,8 +1330,12 @@ mod tests {
             [
                 step(Tool, "Running echo hello_headless_demo", None),
                 step(Output, "hello_headless_demo", None),
-                step(Tool, "Using view_file", Some("/work/a.md")),
+                step(Tool, "Using view_file", Some("a.md")),
                 step(Tool, "Using grep_search", Some(r#"{"Query":"json","SearchPath":"/work"}"#)),
+                step(Tool, "Running npm test", None),
+                step(Output, "1 failing", None),
+                step(Tool, "Using view_file", Some("b.md")),
+                step(Tool, "Using view_file", Some("c.md")),
             ]
         );
 
@@ -1285,7 +1371,7 @@ mod tests {
         let mut progress = Progress::default();
         progress.printed(&format!("{}the end", "x".repeat(OUTPUT)));
         let kept = &progress.did[0].body;
-        assert!(kept.starts_with('…') && kept.ends_with("the end") && kept.chars().count() == OUTPUT + 2);
+        assert!(kept.starts_with('…') && kept.ends_with("the end") && kept.chars().count() == OUTPUT + 1);
     }
 
     #[test]

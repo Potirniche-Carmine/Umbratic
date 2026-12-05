@@ -184,7 +184,7 @@ export type Step = {
   workstreamId: string;
   runId: string;
   handle: string;
-  /** The `seq` of the workstream's newest message when this happened: the step comes after that message. */
+  /** The `seq` of the workstream's newest message when the turn this happened in began: the step comes after that message. */
   after: number;
   /** Something written on the way to the answer, a tool used, or what a command printed. */
   kind: 'text' | 'tool' | 'output';
