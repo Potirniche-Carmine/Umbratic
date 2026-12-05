@@ -123,7 +123,7 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     std::env::set_var("HOME", &home);
     std::env::set_var("UMBRATIC_STAND_IN", &state);
 
-    let engine = Engine::start(&data, false).await.unwrap();
+    let engine = Engine::start(&data, false).unwrap();
     let mut events = engine.events();
 
     // All three are found, signed in, and say what they can run.

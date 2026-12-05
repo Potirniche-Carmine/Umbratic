@@ -42,13 +42,20 @@ async fn run() -> Result<(), String> {
         }
     }
     let key = Key::new();
-    let engine = Engine::start(&data_folder(), owned).await?;
+    let engine = Engine::start(&data_folder(), owned)?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| format!("Port {port} on this computer cannot be used: {error}."))?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
     println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex()}));
     if web.is_some() {
         eprintln!("Umbratic is at http://127.0.0.1:{port}/#{}", key.hex());
     }
+    // The app that started the engine has its address at once; finding the CLIs takes a moment longer.
+    tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine.ready().await;
+        }
+    });
 
     let closed = async {
         let mut stdin = tokio::io::stdin();

@@ -33,7 +33,9 @@ pub struct Engine {
     /// The data folder: the one place Umbratic keeps anything.
     data: PathBuf,
     store: Store,
-    paths: Paths,
+    ask_shell: bool,
+    /// Where the CLIs are looked for. Known once the engine has looked for them, which every request waits for.
+    paths: tokio::sync::OnceCell<Paths>,
     providers: Mutex<Vec<Provider>>,
     events: broadcast::Sender<String>,
     /// The run of each workstream whose team is at work.
@@ -97,23 +99,37 @@ fn answer<T: Serialize>(value: T) -> Answer {
 }
 
 impl Engine {
-    /// Opens the data folder and looks for the three CLIs. `ask_shell` is for a start from an app, whose PATH is bare.
-    pub async fn start(data: &Path, ask_shell: bool) -> Answer<Arc<Engine>> {
+    /// Opens the data folder. `ask_shell` is for a start from an app, whose PATH is bare.
+    pub fn start(data: &Path, ask_shell: bool) -> Answer<Arc<Engine>> {
         std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
         only_mine(data);
-        let engine = Arc::new(Engine {
+        Ok(Arc::new(Engine {
             data: data.to_owned(),
             store: Store::open(&data.join("umbratic.sqlite"))?,
-            paths: Paths::resolve(ask_shell).await,
+            ask_shell,
+            paths: tokio::sync::OnceCell::new(),
             providers: Mutex::new(Vec::new()),
             events: broadcast::channel(256).0,
             runs: Mutex::default(),
             activity: Mutex::default(),
             turns: Mutex::default(),
             sign_ins: Mutex::default(),
-        });
-        engine.look_for_providers().await;
-        Ok(engine)
+        }))
+    }
+
+    /// Looks for the three CLIs, once. It takes a moment, so the engine listens before it has looked, and what a
+    /// window asks meanwhile waits here: the first snapshot it gets is a true one.
+    pub async fn ready(&self) -> &Paths {
+        let look = || async {
+            let paths = Paths::resolve(self.ask_shell).await;
+            self.look_for_providers(&paths).await;
+            paths
+        };
+        self.paths.get_or_init(look).await
+    }
+
+    fn paths(&self) -> &Paths {
+        self.paths.get().expect("every request waits for `ready`")
     }
 
     pub fn events(&self) -> broadcast::Receiver<String> {
@@ -189,10 +205,11 @@ impl Engine {
 
     /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.
     pub async fn call(self: &Arc<Self>, method: &str, params: &Value) -> Answer {
+        let paths = self.ready().await;
         match method {
             "snapshot" => answer(self.snapshot()?),
             "providers.refresh" => {
-                self.look_for_providers().await;
+                self.look_for_providers(paths).await;
                 answer(self.snapshot()?)
             }
             "providers.signIn" => self.sign_in(given(params, "provider")?).map(|()| Value::Null),
@@ -201,7 +218,7 @@ impl Engine {
                 if let Some(sign_in) = held(&self.sign_ins).remove(&provider) {
                     sign_in.abort();
                 }
-                self.found(providers::detect(provider, &self.paths).await);
+                self.found(providers::detect(provider, paths).await);
                 Ok(Value::Null)
             }
             "settings.set" => answer(self.set_settings(params)?),
@@ -298,8 +315,8 @@ impl Engine {
         Ok(default_team(&signed_in, self.settings()?.access))
     }
 
-    async fn look_for_providers(&self) {
-        let [claude, codex, antigravity] = ProviderId::ALL.map(|id| providers::detect(id, &self.paths));
+    async fn look_for_providers(&self, paths: &Paths) {
+        let [claude, codex, antigravity] = ProviderId::ALL.map(|id| providers::detect(id, paths));
         let (claude, codex, antigravity) = tokio::join!(claude, codex, antigravity);
         let waiting = held(&self.sign_ins);
         let mut known = held(&self.providers);
@@ -328,10 +345,10 @@ impl Engine {
     /// Starts the CLI's own sign-in, which opens the browser, and waits for it to take.
     fn sign_in(self: &Arc<Self>, id: ProviderId) -> Answer<()> {
         let known = held(&self.providers).iter().find(|known| known.id == id).cloned().ok_or("That is not one of the three CLIs.")?;
-        let (Some(arguments), Some(program)) = (providers::sign_in_arguments(id), self.paths.find(&known.cli)) else {
+        let (Some(arguments), Some(program)) = (providers::sign_in_arguments(id), self.paths().find(&known.cli)) else {
             return Err(format!("Run `{}` in a terminal to sign in to {}.", known.sign_in, known.name));
         };
-        let mut child = self.paths.spawn(&program, arguments).map_err(|error| format!("{} could not be started: {error}.", known.name))?;
+        let mut child = self.paths().spawn(&program, arguments).map_err(|error| format!("{} could not be started: {error}.", known.name))?;
         self.provider(id, |known| (known.signing_in, known.link, known.error) = (true, None, None));
         let engine = self.clone();
         let sign_in = tokio::spawn(async move {
@@ -345,14 +362,14 @@ impl Engine {
                     _ = child.wait() => break,
                     Some(link) = links.recv() => engine.provider(id, |known| known.link = Some(link)),
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                        if providers::signed_in(id, &engine.paths).await || started.elapsed() > Duration::from_secs(600) {
+                        if providers::signed_in(id, engine.paths()).await || started.elapsed() > Duration::from_secs(600) {
                             break;
                         }
                     }
                 }
             }
             drop(child);
-            let mut found = providers::detect(id, &engine.paths).await;
+            let mut found = providers::detect(id, engine.paths()).await;
             if !found.signed_in {
                 found.error = Some(format!("The sign-in did not finish. Try again, or run `{}` in a terminal.", found.sign_in));
             }
@@ -556,7 +573,7 @@ impl Engine {
             };
             let turn =
                 Turn { provider: agent.provider, model: &agent.model, access: context.access, folder: &context.folder, session: session.as_deref(), prompt };
-            providers::run(&self.paths, turn, |note| self.doing(&context.workstream_id, &agent.handle, Some(note))).await
+            providers::run(self.paths(), turn, |note| self.doing(&context.workstream_id, &agent.handle, Some(note))).await
         };
         let reply = match attempt(session.clone()).await {
             // A session the CLI no longer has cannot be continued: the agent starts a new one. If that fails too,
