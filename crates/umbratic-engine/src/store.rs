@@ -1,0 +1,300 @@
+//! What Umbratic keeps between launches: folders, workstreams with their teams, every message, and each agent's
+//! CLI session. One SQLite file in the data folder.
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use crate::model::{Access, Author, Folder, Message, MessageKind, ProviderId, Seat, TeamChoice, Verdict};
+
+pub struct Store {
+    db: Mutex<Connection>,
+}
+
+/// A workstream as stored. The engine adds what it knows live (who is working) before it reaches the interface.
+pub struct StoredWorkstream {
+    pub id: String,
+    pub folder_id: String,
+    pub name: String,
+    pub team: TeamChoice,
+    pub unread: u32,
+}
+
+/// A message about to be stored: the store gives it its id, place and time.
+pub struct Draft<'a> {
+    pub workstream_id: &'a str,
+    pub run_id: &'a str,
+    pub from: &'a str,
+    pub to: Vec<String>,
+    pub kind: MessageKind,
+    pub main: bool,
+    pub body: &'a str,
+    pub verdict: Option<Verdict>,
+    pub author: Option<Author>,
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+fn failed(error: rusqlite::Error) -> String {
+    format!("Umbratic could not read or write its data: {error}.")
+}
+
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as i64).unwrap_or(0)
+}
+
+/// A random name for a record or a run.
+pub fn random_id(bytes: usize) -> String {
+    let mut raw = vec![0u8; bytes];
+    getrandom::fill(&mut raw).expect("the system has no source of random numbers");
+    raw.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn word<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+fn from_word<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(text.to_owned())).ok()
+}
+
+impl Store {
+    pub fn open(file: &Path) -> Result<Store> {
+        let db = Connection::open(file).map_err(failed)?;
+        db.execute_batch(
+            "pragma journal_mode = wal;
+             pragma foreign_keys = on;
+             create table if not exists folders (id text primary key, name text not null, path text not null, created_at integer not null);
+             create table if not exists workstreams (id text primary key, folder_id text not null references folders(id) on delete cascade,
+               name text not null, team text not null, read_seq integer not null default 0, created_at integer not null);
+             create table if not exists messages (id text primary key, workstream_id text not null references workstreams(id) on delete cascade,
+               run_id text not null, seq integer not null, sender text not null, recipients text not null, kind text not null,
+               main integer not null, body text not null, verdict text, author text, at integer not null);
+             create index if not exists messages_by_workstream on messages (workstream_id, seq);
+             create table if not exists sessions (workstream_id text not null references workstreams(id) on delete cascade,
+               handle text not null, provider text not null, session text not null, primary key (workstream_id, handle));
+             create table if not exists settings (key text primary key, value text not null);",
+        )
+        .map_err(failed)?;
+        Ok(Store { db: Mutex::new(db) })
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn folders(&self) -> Result<Vec<Folder>> {
+        let db = self.db();
+        let mut query = db.prepare("select id, name, path from folders order by created_at, rowid").map_err(failed)?;
+        let rows = query.query_map([], |row| Ok(Folder { id: row.get(0)?, name: row.get(1)?, path: row.get(2)? })).map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+    }
+
+    pub fn folder(&self, id: &str) -> Result<Folder> {
+        self.db()
+            .query_row("select id, name, path from folders where id = ?1", [id], |row| Ok(Folder { id: row.get(0)?, name: row.get(1)?, path: row.get(2)? }))
+            .optional()
+            .map_err(failed)?
+            .ok_or_else(|| "That folder is no longer in the list.".to_owned())
+    }
+
+    pub fn add_folder(&self, name: &str, path: &str) -> Result<Folder> {
+        let folder = Folder { id: random_id(8), name: name.to_owned(), path: path.to_owned() };
+        self.db()
+            .execute("insert into folders (id, name, path, created_at) values (?1, ?2, ?3, ?4)", params![folder.id, folder.name, folder.path, now()])
+            .map_err(failed)?;
+        Ok(folder)
+    }
+
+    pub fn rename_folder(&self, id: &str, name: &str) -> Result<()> {
+        self.db().execute("update folders set name = ?2 where id = ?1", params![id, name]).map_err(failed).map(drop)
+    }
+
+    pub fn remove_folder(&self, id: &str) -> Result<()> {
+        self.db().execute("delete from folders where id = ?1", [id]).map_err(failed).map(drop)
+    }
+
+    const WORKSTREAM: &'static str = "select w.id, w.folder_id, w.name, w.team,
+        (select count(*) from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' and m.seq > w.read_seq)
+        from workstreams w";
+
+    fn workstream_row(row: &Row) -> rusqlite::Result<(String, String, String, String, u32)> {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+    }
+
+    fn workstream_from((id, folder_id, name, team, unread): (String, String, String, String, u32)) -> Result<StoredWorkstream> {
+        let team = serde_json::from_str(&team).map_err(|_| format!("The team of the workstream {name} could not be read."))?;
+        Ok(StoredWorkstream { id, folder_id, name, team, unread })
+    }
+
+    pub fn workstreams(&self) -> Result<Vec<StoredWorkstream>> {
+        let db = self.db();
+        let mut query = db.prepare(&format!("{} order by w.created_at, w.rowid", Self::WORKSTREAM)).map_err(failed)?;
+        let rows = query.query_map([], Self::workstream_row).map_err(failed)?.collect::<rusqlite::Result<Vec<_>>>().map_err(failed)?;
+        rows.into_iter().map(Self::workstream_from).collect()
+    }
+
+    pub fn workstream(&self, id: &str) -> Result<StoredWorkstream> {
+        let row = self
+            .db()
+            .query_row(&format!("{} where w.id = ?1", Self::WORKSTREAM), [id], Self::workstream_row)
+            .optional()
+            .map_err(failed)?
+            .ok_or_else(|| "That workstream no longer exists.".to_owned())?;
+        Self::workstream_from(row)
+    }
+
+    /// The team of the folder's newest workstream: what a new one starts with.
+    pub fn newest_team(&self, folder_id: &str) -> Result<Option<TeamChoice>> {
+        let team: Option<String> = self
+            .db()
+            .query_row("select team from workstreams where folder_id = ?1 order by created_at desc, rowid desc limit 1", [folder_id], |row| row.get(0))
+            .optional()
+            .map_err(failed)?;
+        Ok(team.and_then(|team| serde_json::from_str(&team).ok()))
+    }
+
+    pub fn add_workstream(&self, folder_id: &str, name: &str, team: &TeamChoice) -> Result<String> {
+        let id = random_id(8);
+        let team = serde_json::to_string(team).map_err(|error| error.to_string())?;
+        self.db()
+            .execute("insert into workstreams (id, folder_id, name, team, created_at) values (?1, ?2, ?3, ?4, ?5)", params![id, folder_id, name, team, now()])
+            .map_err(failed)?;
+        Ok(id)
+    }
+
+    pub fn rename_workstream(&self, id: &str, name: &str) -> Result<()> {
+        self.db().execute("update workstreams set name = ?2 where id = ?1", params![id, name]).map_err(failed).map(drop)
+    }
+
+    pub fn remove_workstream(&self, id: &str) -> Result<()> {
+        self.db().execute("delete from workstreams where id = ?1", [id]).map_err(failed).map(drop)
+    }
+
+    pub fn set_team(&self, id: &str, team: &TeamChoice) -> Result<()> {
+        let team = serde_json::to_string(team).map_err(|error| error.to_string())?;
+        self.db().execute("update workstreams set team = ?2 where id = ?1", params![id, team]).map_err(failed).map(drop)
+    }
+
+    pub fn mark_read(&self, id: &str) -> Result<()> {
+        self.db()
+            .execute("update workstreams set read_seq = (select coalesce(max(seq), 0) from messages where workstream_id = ?1) where id = ?1", [id])
+            .map_err(failed)
+            .map(drop)
+    }
+
+    pub fn post(&self, draft: Draft) -> Result<Message> {
+        let db = self.db();
+        let seq: i64 =
+            db.query_row("select coalesce(max(seq), 0) + 1 from messages where workstream_id = ?1", [draft.workstream_id], |row| row.get(0)).map_err(failed)?;
+        let message = Message {
+            id: random_id(8),
+            workstream_id: draft.workstream_id.to_owned(),
+            run_id: draft.run_id.to_owned(),
+            seq,
+            from: draft.from.to_owned(),
+            to: draft.to,
+            kind: draft.kind,
+            main: draft.main,
+            body: draft.body.to_owned(),
+            verdict: draft.verdict,
+            author: draft.author,
+            at: now(),
+        };
+        db.execute(
+            "insert into messages (id, workstream_id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                message.id,
+                message.workstream_id,
+                message.run_id,
+                message.seq,
+                message.from,
+                serde_json::to_string(&message.to).unwrap_or_default(),
+                word(&message.kind),
+                message.main,
+                message.body,
+                message.verdict.as_ref().map(word),
+                message.author.as_ref().and_then(|author| serde_json::to_string(author).ok()),
+                message.at,
+            ],
+        )
+        .map_err(failed)?;
+        Ok(message)
+    }
+
+    pub fn messages(&self, workstream_id: &str) -> Result<Vec<Message>> {
+        let db = self.db();
+        let mut query = db
+            .prepare("select id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at from messages where workstream_id = ?1 order by seq")
+            .map_err(failed)?;
+        let rows = query
+            .query_map([workstream_id], |row| {
+                let (recipients, kind, verdict, author): (String, String, Option<String>, Option<String>) =
+                    (row.get(4)?, row.get(5)?, row.get(8)?, row.get(9)?);
+                Ok(Message {
+                    id: row.get(0)?,
+                    workstream_id: workstream_id.to_owned(),
+                    run_id: row.get(1)?,
+                    seq: row.get(2)?,
+                    from: row.get(3)?,
+                    to: serde_json::from_str(&recipients).unwrap_or_default(),
+                    kind: from_word(&kind).unwrap_or(MessageKind::Message),
+                    main: row.get(6)?,
+                    body: row.get(7)?,
+                    verdict: verdict.as_deref().and_then(from_word),
+                    author: author.as_deref().and_then(|author| serde_json::from_str(author).ok()),
+                    at: row.get(10)?,
+                })
+            })
+            .map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+    }
+
+    /// The CLI session an agent of a workstream continues, when it was started by the same provider.
+    pub fn session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<Option<String>> {
+        self.db()
+            .query_row(
+                "select session from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3",
+                params![workstream_id, handle, provider.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(failed)
+    }
+
+    pub fn set_session(&self, workstream_id: &str, handle: &str, provider: ProviderId, session: Option<&str>) -> Result<()> {
+        let db = self.db();
+        match session {
+            Some(session) => db.execute(
+                "insert into sessions (workstream_id, handle, provider, session) values (?1, ?2, ?3, ?4)
+                 on conflict (workstream_id, handle) do update set provider = excluded.provider, session = excluded.session",
+                params![workstream_id, handle, provider.as_str(), session],
+            ),
+            None => db.execute("delete from sessions where workstream_id = ?1 and handle = ?2", params![workstream_id, handle]),
+        }
+        .map_err(failed)
+        .map(drop)
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        self.db().query_row("select value from settings where key = ?1", [key], |row| row.get(0)).optional().map_err(failed)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.db()
+            .execute("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value", params![key, value])
+            .map_err(failed)
+            .map(drop)
+    }
+}
+
+/// The team a first workstream starts with: everything on the first provider that is signed in, and QA on another
+/// one when there is another.
+pub fn default_team(signed_in: &[ProviderId], access: Access) -> TeamChoice {
+    let first = signed_in.first().copied().unwrap_or(ProviderId::Claude);
+    let seat = |provider| Seat { provider, model: crate::providers::DEFAULT_MODEL.to_owned() };
+    TeamChoice { orchestrator: seat(first), workers: vec![seat(first), seat(first)], qa: Some(seat(signed_in.get(1).copied().unwrap_or(first))), access }
+}

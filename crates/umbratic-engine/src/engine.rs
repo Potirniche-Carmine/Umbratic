@@ -1,0 +1,683 @@
+//! The engine itself: it answers the interface's requests and runs the teams.
+//!
+//! A run is what one request from the person sets off. The orchestrator gets the request; each line of its reply
+//! that starts with a teammate's handle is a task for that teammate; a worker's report goes to QA until QA passes
+//! it; all results of a round go back to the orchestrator together; a reply with no task in it is the answer.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use futures_util::future::join_all;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::model::{
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Message, MessageKind, Provider, ProviderId, Role, Settings, Snapshot, Team, TeamChoice,
+    Verdict, Workstream, ORCHESTRATOR, USER,
+};
+use crate::providers::{self, Paths, Turn};
+use crate::store::{default_team, random_id, Draft, Store};
+use crate::team::{self, Checked, Outcome, Task};
+
+const MOST_WORKERS: usize = 6;
+const CURRENT: &str = "current";
+const SETTINGS: &str = "settings";
+
+pub struct Engine {
+    /// The data folder: the one place Umbratic keeps anything.
+    data: PathBuf,
+    store: Store,
+    paths: Paths,
+    providers: Mutex<Vec<Provider>>,
+    events: broadcast::Sender<String>,
+    /// The run of each workstream whose team is at work.
+    runs: Mutex<HashMap<String, Run>>,
+    /// What each working agent is doing.
+    activity: Mutex<Vec<Activity>>,
+    /// An agent takes one turn at a time: its CLI session is one conversation.
+    turns: Mutex<HashMap<Seat, Arc<tokio::sync::Mutex<()>>>>,
+    sign_ins: Mutex<HashMap<ProviderId, JoinHandle<()>>>,
+}
+
+/// An agent of a workstream: the workstream's id and the agent's handle.
+type Seat = (String, String);
+
+struct Run {
+    id: String,
+    task: JoinHandle<()>,
+    /// What the person wrote while the team was at work: the orchestrator reads it at its next turn.
+    waiting: Vec<String>,
+}
+
+/// What a run knows from its start: a team changed meanwhile applies to the next one.
+struct Context {
+    workstream_id: String,
+    run_id: String,
+    folder: PathBuf,
+    team: Vec<Agent>,
+    access: Access,
+    /// How often QA may send a worker's result back before the orchestrator gets it as it is.
+    qa_rounds: usize,
+}
+
+impl Context {
+    fn agent(&self, handle: &str) -> Option<&Agent> {
+        self.team.iter().find(|agent| agent.handle == handle)
+    }
+}
+
+type Answer<T = Value> = Result<T, String>;
+
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn given<T: DeserializeOwned>(params: &Value, key: &str) -> Answer<T> {
+    serde_json::from_value(params[key].clone()).map_err(|_| format!("The request is missing `{key}`."))
+}
+
+fn named(params: &Value, what: &str) -> Answer<String> {
+    let name: String = given(params, "name")?;
+    let name = name.trim();
+    if name.is_empty() {
+        Err(format!("Give the {what} a name."))
+    } else {
+        Ok(name.chars().take(80).collect())
+    }
+}
+
+fn answer<T: Serialize>(value: T) -> Answer {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+impl Engine {
+    /// Opens the data folder and looks for the three CLIs. `ask_shell` is for a start from an app, whose PATH is bare.
+    pub async fn start(data: &Path, ask_shell: bool) -> Answer<Arc<Engine>> {
+        std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
+        only_mine(data);
+        let engine = Arc::new(Engine {
+            data: data.to_owned(),
+            store: Store::open(&data.join("umbratic.sqlite"))?,
+            paths: Paths::resolve(ask_shell).await,
+            providers: Mutex::new(Vec::new()),
+            events: broadcast::channel(256).0,
+            runs: Mutex::default(),
+            activity: Mutex::default(),
+            turns: Mutex::default(),
+            sign_ins: Mutex::default(),
+        });
+        engine.look_for_providers().await;
+        Ok(engine)
+    }
+
+    pub fn events(&self) -> broadcast::Receiver<String> {
+        self.events.subscribe()
+    }
+
+    fn emit<T: Serialize>(&self, event: &str, data: &T) {
+        // Nobody listening is not an error: the windows may all be closed while a team works.
+        let _ = self.events.send(json!({"event": event, "data": data}).to_string());
+    }
+
+    fn snapshot(&self) -> Answer<Snapshot> {
+        let working: Vec<String> = held(&self.runs).keys().cloned().collect();
+        let workstreams: Vec<Workstream> = self
+            .store
+            .workstreams()?
+            .into_iter()
+            .map(|stored| Workstream {
+                working: working.contains(&stored.id),
+                team: Team { agents: agents(&stored.team, providers::agent_name), access: stored.team.access },
+                id: stored.id,
+                folder_id: stored.folder_id,
+                name: stored.name,
+                unread: stored.unread,
+            })
+            .collect();
+        let current = self.store.setting(CURRENT)?.filter(|id| workstreams.iter().any(|workstream| &workstream.id == id));
+        Ok(Snapshot {
+            providers: held(&self.providers).clone(),
+            folders: self.store.folders()?,
+            workstreams,
+            current,
+            settings: self.settings()?,
+            home: providers::home().display().to_string(),
+            data: self.data.display().to_string(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        })
+    }
+
+    fn settings(&self) -> Answer<Settings> {
+        // Settings kept by a newer version that this one cannot read fall back to the shipped ones.
+        Ok(self.store.setting(SETTINGS)?.and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default())
+    }
+
+    /// Changes the settings the interface names and leaves the others as they are.
+    fn set_settings(&self, changes: &Value) -> Answer<Settings> {
+        let mut merged = serde_json::to_value(self.settings()?).map_err(|error| error.to_string())?;
+        let (Some(kept), Some(changes)) = (merged.as_object_mut(), changes.as_object()) else {
+            return Err("The request is missing the settings to change.".to_owned());
+        };
+        for (name, value) in changes {
+            if let Some(kept) = kept.get_mut(name) {
+                *kept = value.clone();
+            }
+        }
+        let settings: Settings = serde_json::from_value(merged).map_err(|_| "Those settings cannot be kept.".to_owned())?;
+        settings.check()?;
+        self.store.set_setting(SETTINGS, &serde_json::to_string(&settings).map_err(|error| error.to_string())?)?;
+        self.changed();
+        Ok(settings)
+    }
+
+    /// Tells every window what there is now.
+    fn changed(&self) {
+        if let Ok(snapshot) = self.snapshot() {
+            self.emit("snapshot", &snapshot);
+        }
+    }
+
+    fn workstream(&self, id: &str) -> Answer<Workstream> {
+        self.snapshot()?.workstreams.into_iter().find(|workstream| workstream.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())
+    }
+
+    /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.
+    pub async fn call(self: &Arc<Self>, method: &str, params: &Value) -> Answer {
+        match method {
+            "snapshot" => answer(self.snapshot()?),
+            "providers.refresh" => {
+                self.look_for_providers().await;
+                answer(self.snapshot()?)
+            }
+            "providers.signIn" => self.sign_in(given(params, "provider")?).map(|()| Value::Null),
+            "providers.cancelSignIn" => {
+                let provider = given(params, "provider")?;
+                if let Some(sign_in) = held(&self.sign_ins).remove(&provider) {
+                    sign_in.abort();
+                }
+                self.found(providers::detect(provider, &self.paths).await);
+                Ok(Value::Null)
+            }
+            "settings.set" => answer(self.set_settings(params)?),
+            "browse" => answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
+            "folders.add" => {
+                let path: String = given(params, "path")?;
+                let place = Path::new(&path);
+                if !place.is_absolute() || !place.is_dir() {
+                    return Err(format!("{path} is not a folder on this computer."));
+                }
+                let name = match params["name"].as_str().map(str::trim) {
+                    Some(name) if !name.is_empty() => name.to_owned(),
+                    _ => place.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone()),
+                };
+                let folder = self.store.add_folder(&name, &path)?;
+                self.store.add_workstream(&folder.id, "Overview", &self.default_team()?)?;
+                self.changed();
+                answer(folder)
+            }
+            "folders.rename" => {
+                self.store.rename_folder(&given::<String>(params, "id")?, &named(params, "folder")?)?;
+                self.changed();
+                Ok(Value::Null)
+            }
+            "folders.remove" => {
+                let id: String = given(params, "id")?;
+                for workstream in self.store.workstreams()?.iter().filter(|workstream| workstream.folder_id == id) {
+                    self.stop(&workstream.id, false).await;
+                }
+                self.store.remove_folder(&id)?;
+                self.changed();
+                Ok(Value::Null)
+            }
+            "workstreams.create" => {
+                let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
+                let team = match self.store.newest_team(&folder.id)? {
+                    Some(team) => team,
+                    None => self.default_team()?,
+                };
+                let id = self.store.add_workstream(&folder.id, &named(params, "workstream")?, &team)?;
+                self.changed();
+                answer(self.workstream(&id)?)
+            }
+            "workstreams.rename" => {
+                self.store.rename_workstream(&given::<String>(params, "id")?, &named(params, "workstream")?)?;
+                self.changed();
+                Ok(Value::Null)
+            }
+            "workstreams.remove" => {
+                let id: String = given(params, "id")?;
+                self.stop(&id, false).await;
+                self.store.remove_workstream(&id)?;
+                self.changed();
+                Ok(Value::Null)
+            }
+            "workstreams.setTeam" => {
+                let id: String = given(params, "id")?;
+                let team: TeamChoice = given(params, "team")?;
+                if team.workers.is_empty() || team.workers.len() > MOST_WORKERS {
+                    return Err(format!("A team has between 1 and {MOST_WORKERS} workers."));
+                }
+                self.store.workstream(&id)?;
+                self.store.set_team(&id, &team)?;
+                self.changed();
+                answer(self.workstream(&id)?)
+            }
+            "workstreams.open" => {
+                let id: String = given(params, "id")?;
+                let messages = self.store.messages(&self.store.workstream(&id)?.id)?;
+                self.store.set_setting(CURRENT, &id)?;
+                self.store.mark_read(&id)?;
+                self.changed();
+                let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.workstream_id == id).cloned().collect();
+                Ok(json!({"messages": messages, "activity": activity}))
+            }
+            "workstreams.read" => {
+                self.store.mark_read(&given::<String>(params, "id")?)?;
+                self.changed();
+                Ok(Value::Null)
+            }
+            "send" => answer(self.send(&given::<String>(params, "workstreamId")?, &given::<String>(params, "body")?)?),
+            "stop" => {
+                self.stop(&given::<String>(params, "workstreamId")?, true).await;
+                Ok(Value::Null)
+            }
+            _ => Err(format!("The engine does not know `{method}`.")),
+        }
+    }
+
+    // ---- The three CLIs
+
+    fn default_team(&self) -> Answer<TeamChoice> {
+        let signed_in: Vec<ProviderId> = held(&self.providers).iter().filter(|provider| provider.signed_in).map(|provider| provider.id).collect();
+        Ok(default_team(&signed_in, self.settings()?.access))
+    }
+
+    async fn look_for_providers(&self) {
+        let [claude, codex, antigravity] = ProviderId::ALL.map(|id| providers::detect(id, &self.paths));
+        let (claude, codex, antigravity) = tokio::join!(claude, codex, antigravity);
+        let waiting = held(&self.sign_ins);
+        let mut known = held(&self.providers);
+        let found = [claude, codex, antigravity].map(|mut found| {
+            // A sign-in that is still waiting for the browser stays shown as that.
+            if let Some(before) = known.iter().find(|before| before.id == found.id && waiting.contains_key(&found.id) && !found.signed_in) {
+                (found.signing_in, found.link) = (before.signing_in, before.link.clone());
+            }
+            found
+        });
+        *known = found.into();
+    }
+
+    /// Replaces what is known of one CLI and tells the windows.
+    fn found(&self, provider: Provider) {
+        self.provider(provider.id, |known| *known = provider.clone());
+    }
+
+    fn provider(&self, id: ProviderId, change: impl FnOnce(&mut Provider)) {
+        if let Some(known) = held(&self.providers).iter_mut().find(|known| known.id == id) {
+            change(known);
+        }
+        self.changed();
+    }
+
+    /// Starts the CLI's own sign-in, which opens the browser, and waits for it to take.
+    fn sign_in(self: &Arc<Self>, id: ProviderId) -> Answer<()> {
+        let known = held(&self.providers).iter().find(|known| known.id == id).cloned().ok_or("That is not one of the three CLIs.")?;
+        let (Some(arguments), Some(program)) = (providers::sign_in_arguments(id), self.paths.find(&known.cli)) else {
+            return Err(format!("Run `{}` in a terminal to sign in to {}.", known.sign_in, known.name));
+        };
+        let mut child = self.paths.spawn(&program, arguments).map_err(|error| format!("{} could not be started: {error}.", known.name))?;
+        self.provider(id, |known| (known.signing_in, known.link, known.error) = (true, None, None));
+        let engine = self.clone();
+        let sign_in = tokio::spawn(async move {
+            let (found, mut links) = mpsc::unbounded_channel();
+            watch_for_links(child.stdout.take(), found.clone());
+            watch_for_links(child.stderr.take(), found);
+            let started = Instant::now();
+            // The CLI ends when the browser hands it the sign-in; some keep running, so it is also asked.
+            loop {
+                tokio::select! {
+                    _ = child.wait() => break,
+                    Some(link) = links.recv() => engine.provider(id, |known| known.link = Some(link)),
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                        if providers::signed_in(id, &engine.paths).await || started.elapsed() > Duration::from_secs(600) {
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(child);
+            let mut found = providers::detect(id, &engine.paths).await;
+            if !found.signed_in {
+                found.error = Some(format!("The sign-in did not finish. Try again, or run `{}` in a terminal.", found.sign_in));
+            }
+            held(&engine.sign_ins).remove(&id);
+            engine.found(found);
+        });
+        if let Some(earlier) = held(&self.sign_ins).insert(id, sign_in) {
+            earlier.abort();
+        }
+        Ok(())
+    }
+
+    // ---- A run
+
+    /// The person writes in a workstream.
+    fn send(self: &Arc<Self>, workstream_id: &str, body: &str) -> Answer<Message> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Err("There is nothing to send.".to_owned());
+        }
+        let stored = self.store.workstream(workstream_id)?;
+        let folder = self.store.folder(&stored.folder_id)?;
+        let team = agents(&stored.team, providers::agent_name);
+        let qa_rounds = self.settings()?.qa_rounds;
+        let direct = team::addressed(body, &team);
+        let to: Vec<String> = if direct.is_empty() { vec![ORCHESTRATOR.to_owned()] } else { direct.iter().map(|task| task.to.clone()).collect() };
+
+        let mut runs = held(&self.runs);
+        let message = match runs.get_mut(workstream_id) {
+            // The team is at work: the orchestrator reads this at its next turn, whoever it names.
+            Some(run) => {
+                let message = self.store.post(written(workstream_id, &run.id, vec![ORCHESTRATOR.to_owned()], body))?;
+                run.waiting.push(body.to_owned());
+                message
+            }
+            None => {
+                let run_id = random_id(8);
+                let message = self.store.post(written(workstream_id, &run_id, to, body))?;
+                let context = Context {
+                    workstream_id: workstream_id.to_owned(),
+                    run_id: run_id.clone(),
+                    folder: PathBuf::from(folder.path),
+                    team,
+                    access: stored.team.access,
+                    qa_rounds,
+                };
+                let task = tokio::spawn(self.clone().run(context, body.to_owned(), direct));
+                runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new() });
+                message
+            }
+        };
+        drop(runs);
+        self.emit("message", &message);
+        self.changed();
+        Ok(message)
+    }
+
+    /// Stops a workstream's team. `say` leaves a line in the chat where the work was cut off.
+    async fn stop(&self, workstream_id: &str, say: bool) {
+        let Some(run) = held(&self.runs).remove(workstream_id) else { return };
+        run.task.abort();
+        // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle.
+        let _ = run.task.await;
+        if let (true, Ok(stored)) = (say, self.store.workstream(workstream_id)) {
+            let lead = agents(&stored.team, providers::agent_name).remove(0);
+            let draft = Draft {
+                workstream_id,
+                run_id: &run.id,
+                from: ORCHESTRATOR,
+                to: vec![USER.to_owned()],
+                kind: MessageKind::Error,
+                main: true,
+                body: "Stopped before the team finished.",
+                verdict: None,
+                author: Some(Author::from(&lead)),
+            };
+            if let Ok(message) = self.store.post(draft) {
+                self.emit("message", &message);
+            }
+        }
+        self.changed();
+    }
+
+    /// Ends a run, unless the person wrote meanwhile: then that is what the orchestrator reads next.
+    fn finish(&self, workstream_id: &str) -> Vec<String> {
+        let mut runs = held(&self.runs);
+        let waiting = runs.get_mut(workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
+        if waiting.is_empty() {
+            runs.remove(workstream_id);
+        }
+        waiting
+    }
+
+    async fn run(self: Arc<Self>, context: Context, request: String, direct: Vec<Task>) {
+        let mut prompt = request;
+        if !direct.is_empty() {
+            // The person named teammates: they answer, and the orchestrator is not asked.
+            for outcome in join_all(direct.into_iter().map(|task| self.task(&context, task, USER))).await {
+                let (kind, body) = match (&outcome.report, &outcome.checked) {
+                    (Err(error), _) => (MessageKind::Error, error.clone()),
+                    (Ok(report), Checked::Reviewed(Verdict::Pass, ..) | Checked::NotAsked) => (MessageKind::Message, report.clone()),
+                    (Ok(_), _) => (MessageKind::Message, outcome.told()),
+                };
+                self.say(&context, &outcome.handle, &[USER], kind, true, &body, None);
+            }
+            let waiting = self.finish(&context.workstream_id);
+            if waiting.is_empty() {
+                return self.changed();
+            }
+            prompt = team::followup_prompt(&waiting);
+        }
+
+        let mut rounds = 0;
+        loop {
+            let tasks = match self.turn(&context, &context.team[0], &prompt).await {
+                Ok(reply) => {
+                    let tasks = if rounds < team::DELEGATION_ROUNDS { team::delegation(&reply, &context.team, ORCHESTRATOR) } else { Vec::new() };
+                    if tasks.is_empty() {
+                        self.say(&context, ORCHESTRATOR, &[USER], MessageKind::Message, true, &reply, None);
+                    }
+                    tasks
+                }
+                Err(error) => {
+                    self.say(&context, ORCHESTRATOR, &[USER], MessageKind::Error, true, &error, None);
+                    Vec::new()
+                }
+            };
+            if tasks.is_empty() {
+                let waiting = self.finish(&context.workstream_id);
+                if waiting.is_empty() {
+                    return self.changed();
+                }
+                (prompt, rounds) = (team::followup_prompt(&waiting), 0);
+                continue;
+            }
+            rounds += 1;
+            let outcomes = join_all(tasks.into_iter().map(|task| self.task(&context, task, ORCHESTRATOR))).await;
+            prompt = team::results_prompt(&outcomes, rounds >= team::DELEGATION_ROUNDS);
+            let waiting = held(&self.runs).get_mut(&context.workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
+            if !waiting.is_empty() {
+                prompt = format!("{prompt}\n\n{}", team::followup_prompt(&waiting));
+            }
+        }
+    }
+
+    /// One task from start to end: the agent does it, and a worker's result goes to QA until QA passes it.
+    async fn task(&self, context: &Context, task: Task, from: &str) -> Outcome {
+        let handle = task.to.clone();
+        let Some(agent) = context.agent(&handle) else {
+            return Outcome { handle, report: Err("That teammate is not on the team.".to_owned()), checked: Checked::NotAsked };
+        };
+        self.say(context, from, &[handle.as_str()], MessageKind::Task, false, &task.body, None);
+        let qa = context.team.iter().find(|other| other.role == Role::Qa).filter(|_| agent.role == Role::Worker);
+        let mut prompt = team::task_prompt(from, &task.body);
+        let mut round = 1;
+        loop {
+            let report = match self.turn(context, agent, &prompt).await {
+                Ok(report) => report,
+                Err(error) => {
+                    self.say(context, &handle, &[from], MessageKind::Error, false, &error, None);
+                    return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
+                }
+            };
+            let Some(qa) = qa else {
+                self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
+                return Outcome { handle, report: Ok(report), checked: Checked::NotAsked };
+            };
+            self.say(context, &handle, &[qa.handle.as_str()], MessageKind::Report, false, &report, None);
+            let review = match self.turn(context, qa, &team::review_prompt(&handle, &task.body, &report, round)).await {
+                Ok(review) => review,
+                Err(error) => {
+                    self.say(context, &qa.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
+                    return Outcome { handle, report: Ok(report), checked: Checked::Unavailable(error) };
+                }
+            };
+            let verdict = team::verdict(&review);
+            self.say(context, &qa.handle, &[handle.as_str()], MessageKind::Review, false, &review, Some(verdict));
+            if verdict == Verdict::Pass || round >= context.qa_rounds {
+                return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(verdict, review, round) };
+            }
+            prompt = team::rework_prompt(&review);
+            round += 1;
+        }
+    }
+
+    /// One turn of one agent: its CLI continues the agent's session, or starts one with the agent's brief.
+    async fn turn(&self, context: &Context, agent: &Agent, prompt: &str) -> Answer<String> {
+        let key = (context.workstream_id.clone(), agent.handle.clone());
+        let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
+        let _turn = one_at_a_time.lock().await;
+        let _working = Working::start(self, &context.workstream_id, &agent.handle);
+        let session = self.store.session(&context.workstream_id, &agent.handle, agent.provider)?;
+        let attempt = |session: Option<String>| async move {
+            let briefed;
+            let prompt = match session {
+                Some(_) => prompt,
+                None => {
+                    briefed = format!("{}\n\n{prompt}", team::brief(agent, &context.team, &context.folder.display().to_string()));
+                    &briefed
+                }
+            };
+            let turn =
+                Turn { provider: agent.provider, model: &agent.model, access: context.access, folder: &context.folder, session: session.as_deref(), prompt };
+            providers::run(&self.paths, turn, |note| self.doing(&context.workstream_id, &agent.handle, Some(note))).await
+        };
+        let reply = match attempt(session.clone()).await {
+            // A session the CLI no longer has cannot be continued: the agent starts a new one. If that fails too,
+            // the first failure is the one to report.
+            Err(error) if session.is_some() => attempt(None).await.map_err(|_| error)?,
+            reply => reply?,
+        };
+        self.store.set_session(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref())?;
+        Ok(reply.text)
+    }
+
+    /// Shows what an agent is doing, or with no note that it is done.
+    fn doing(&self, workstream_id: &str, handle: &str, note: Option<String>) {
+        let now = Activity { workstream_id: workstream_id.to_owned(), handle: handle.to_owned(), working: note.is_some(), note: note.unwrap_or_default() };
+        {
+            let mut activity = held(&self.activity);
+            if activity.iter().any(|doing| doing.workstream_id == now.workstream_id && doing.handle == now.handle && doing.note == now.note && now.working) {
+                return;
+            }
+            activity.retain(|doing| !(doing.workstream_id == now.workstream_id && doing.handle == now.handle));
+            if now.working {
+                activity.push(now.clone());
+            }
+        }
+        self.emit("activity", &now);
+    }
+
+    /// Keeps a message and shows it. A reply to the person also changes the workstream's unread count.
+    #[allow(clippy::too_many_arguments)]
+    fn say(&self, context: &Context, from: &str, to: &[&str], kind: MessageKind, main: bool, body: &str, verdict: Option<Verdict>) {
+        let draft = Draft {
+            workstream_id: &context.workstream_id,
+            run_id: &context.run_id,
+            from,
+            to: to.iter().map(|handle| (*handle).to_owned()).collect(),
+            kind,
+            main,
+            body,
+            verdict,
+            author: context.agent(from).map(Author::from),
+        };
+        // A workstream removed while its team worked has nowhere to keep this.
+        if let Ok(message) = self.store.post(draft) {
+            self.emit("message", &message);
+            if main {
+                self.changed();
+            }
+        }
+    }
+}
+
+/// What the person wrote, ready to be kept.
+fn written<'a>(workstream_id: &'a str, run_id: &'a str, to: Vec<String>, body: &'a str) -> Draft<'a> {
+    Draft { workstream_id, run_id, from: USER, to, kind: MessageKind::Message, main: true, body, verdict: None, author: None }
+}
+
+/// An agent shown as working for as long as its turn lasts, however the turn ends.
+struct Working<'a> {
+    engine: &'a Engine,
+    workstream_id: &'a str,
+    handle: &'a str,
+}
+
+impl<'a> Working<'a> {
+    fn start(engine: &'a Engine, workstream_id: &'a str, handle: &'a str) -> Working<'a> {
+        engine.doing(workstream_id, handle, Some("Starting".to_owned()));
+        Working { engine, workstream_id, handle }
+    }
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.engine.doing(self.workstream_id, self.handle, None);
+    }
+}
+
+/// Closes the data folder to the computer's other accounts.
+fn only_mine(folder: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
+}
+
+/// Reads what a sign-in prints and passes on the page it asks the person to open.
+fn watch_for_links(output: Option<impl AsyncRead + Unpin + Send + 'static>, found: mpsc::UnboundedSender<String>) {
+    let Some(output) = output else { return };
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(link) = line.split_whitespace().find(|word| word.starts_with("https://")) {
+                let _ = found.send(link.trim_end_matches(['.', ',', ')']).to_owned());
+            }
+        }
+    });
+}
+
+/// Lists a directory for the folder browser: folders first, by name, without hidden entries.
+fn browse(path: Option<&str>, files: bool) -> Answer<Browse> {
+    let home = providers::home();
+    let place = match path.map(str::trim).filter(|path| !path.is_empty()) {
+        Some("~") => home,
+        Some(path) => path.strip_prefix("~/").map(|rest| home.join(rest)).unwrap_or_else(|| PathBuf::from(path)),
+        None => home,
+    };
+    if !place.is_absolute() {
+        return Err("Write the whole path, from the top.".to_owned());
+    }
+    let listing = std::fs::read_dir(&place).map_err(|_| format!("{} cannot be opened.", place.display()))?;
+    let mut entries: Vec<BrowseEntry> = listing
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // `metadata` follows a link, so a link to a folder is a folder.
+            let folder = std::fs::metadata(entry.path()).ok()?.is_dir();
+            (!name.starts_with('.') && (folder || files)).then(|| BrowseEntry { name, path: entry.path().display().to_string(), folder })
+        })
+        .collect();
+    entries.sort_by_key(|entry| (!entry.folder, entry.name.to_lowercase()));
+    Ok(Browse { path: place.display().to_string(), parent: place.parent().map(|parent| parent.display().to_string()), entries })
+}

@@ -1,0 +1,257 @@
+//! How a team talks: what each agent is told about its place, how an `@handle` at the start of a line hands work
+//! to a teammate, and how QA's verdict is read. Only words: `engine.rs` runs the turns.
+
+use crate::model::{Agent, Role, Verdict, ORCHESTRATOR, QA, USER};
+
+/// How often the orchestrator may delegate for one request before it has to answer.
+pub const DELEGATION_ROUNDS: usize = 8;
+
+/// What an agent is told once, at the start of its session.
+pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
+    let others = |role: Role| team.iter().filter(move |other| other.role == role);
+    let named = |agents: Vec<&Agent>| agents.iter().map(|other| format!("@{} ({})", other.handle, other.name)).collect::<Vec<_>>().join(", ");
+    let has_qa = others(Role::Qa).next().is_some();
+    match agent.role {
+        Role::Orchestrator => format!(
+            "You are @{ORCHESTRATOR}, the lead of a team of coding agents in Umbratic. The team works in the folder {folder} for the person who writes to you. \
+             You are the only one they talk to.\n\n\
+             Your team: {team}.\n\n\
+             To hand work to a teammate, start a line with their handle and write the task after it:\n\n\
+             @worker-1 Add the export endpoint and its tests.\n\n\
+             Everything up to the next line that starts with a handle is that teammate's task. A teammate knows nothing of this conversation, \
+             so each task must stand on its own: the goal, the files, what done looks like. Tasks given in the same reply run at the same time, \
+             so do not give two teammates the same files.\n\n\
+             {qa}You get every result of a round together, and can then delegate again or answer.\n\n\
+             A reply with no line that starts with a handle is your answer to the person: it is all they read, so make it complete. \
+             Never start a line of that answer with a handle. Answer a small request yourself, without delegating.",
+            team = named(team.iter().filter(|other| other.role != Role::Orchestrator).collect()),
+            qa = if has_qa { "A worker's result is verified by @qa before it comes back to you. " } else { "" },
+        ),
+        Role::Worker => format!(
+            "You are @{handle}, a worker on a team of coding agents in Umbratic. The team works in the folder {folder}. \
+             @{ORCHESTRATOR} leads it and gives you tasks, which other workers may be doing beside you in the same folder: touch only what your task needs.\n\n\
+             Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open. \
+             {qa}",
+            handle = agent.handle,
+            qa = if has_qa { "Your report goes to @qa, who verifies the work before it reaches the lead. If @qa sends it back, fix what they found and report again." } else { "Your report goes back to whoever gave you the task." },
+        ),
+        Role::Qa => format!(
+            "You are @{QA}, the reviewer on a team of coding agents in Umbratic. The team works in the folder {folder}. \
+             You receive a task and the report of the worker who did it ({workers}). Verify the work yourself before it reaches @{ORCHESTRATOR}, the lead: \
+             read the changes, run the tests or the program, and check that the task was done completely. Do not fix anything yourself.\n\n\
+             End every review with exactly one line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, say exactly what has to change: your review goes back to the worker.",
+            workers = named(others(Role::Worker).collect()),
+        ),
+    }
+}
+
+/// Work one agent hands to another.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub to: String,
+    pub body: String,
+}
+
+/// The handles a line begins with, and what follows them. Markdown around a handle (`**@qa**`, `- @qa:`) is allowed.
+fn handles<'a>(line: &'a str, known: &[&str]) -> (Vec<String>, &'a str) {
+    let mut found = Vec::new();
+    let mut rest = line;
+    loop {
+        let start = rest.trim_start_matches(|letter: char| {
+            letter.is_whitespace() || letter.is_ascii_digit() || matches!(letter, '*' | '_' | '`' | '>' | '-' | ',' | ':' | '&' | '.' | ')')
+        });
+        let Some(after) = start.strip_prefix('@') else { break };
+        let length = after.find(|letter: char| !(letter.is_ascii_alphanumeric() || letter == '-')).unwrap_or(after.len());
+        let handle = after[..length].trim_end_matches('-').to_ascii_lowercase();
+        if !known.contains(&handle.as_str()) {
+            break;
+        }
+        if !found.contains(&handle) {
+            found.push(handle.clone());
+        }
+        rest = &after[handle.len()..];
+    }
+    let rest = rest.trim_start_matches(|letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | ',' | ':' | '—' | '–' | '-'));
+    (found, rest)
+}
+
+/// The tasks a message hands out: each line that starts with a teammate's handle opens one, which runs to the next
+/// such line. A handle inside a code block is only text. Returns the tasks, one per teammate, in the team's order.
+pub fn delegation(text: &str, team: &[Agent], from: &str) -> Vec<Task> {
+    let known: Vec<&str> = team.iter().map(|agent| agent.handle.as_str()).filter(|handle| *handle != from).collect();
+    let mut tasks: Vec<Task> = Vec::new();
+    let mut open: Vec<String> = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        let fence = line.trim_start().starts_with("```");
+        let (found, rest) = if fenced || fence { (Vec::new(), line) } else { handles(line, &known) };
+        if fence {
+            fenced = !fenced;
+        }
+        // A line that opens a task gives it what follows the handles; the lines after it belong to it whole.
+        let content = if found.is_empty() { line } else { rest };
+        if !found.is_empty() {
+            open = found;
+        }
+        for handle in &open {
+            match tasks.iter_mut().find(|task| &task.to == handle) {
+                Some(task) => task.body.push_str(content),
+                None => tasks.push(Task { to: handle.clone(), body: content.to_owned() }),
+            }
+            tasks.iter_mut().find(|task| &task.to == handle).expect("just added").body.push('\n');
+        }
+    }
+    for task in &mut tasks {
+        task.body = task.body.trim().to_owned();
+    }
+    tasks.retain(|task| !task.body.is_empty());
+    tasks.sort_by_key(|task| team.iter().position(|agent| agent.handle == task.to));
+    tasks
+}
+
+/// Who a message from the person is for: the teammates whose handles open its lines, or the orchestrator.
+pub fn addressed(text: &str, team: &[Agent]) -> Vec<Task> {
+    let tasks = delegation(text, team, USER);
+    if tasks.iter().any(|task| task.to == ORCHESTRATOR) {
+        return Vec::new();
+    }
+    tasks
+}
+
+/// QA's verdict: the last `VERDICT:` line of the review. A review without one has not passed.
+pub fn verdict(review: &str) -> Verdict {
+    let marked = review.lines().rev().find_map(|line| {
+        let line = line.trim().trim_matches(|letter: char| matches!(letter, '*' | '`' | '_' | '#' | ' ')).to_ascii_uppercase();
+        let said = line.strip_prefix("VERDICT")?.trim_start_matches([':', ' ', '*', '`']).trim().to_owned();
+        Some(said.starts_with("PASS"))
+    });
+    if marked == Some(true) {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    }
+}
+
+pub fn task_prompt(from: &str, body: &str) -> String {
+    let from = if from == USER { "the person the team works for".to_owned() } else { format!("@{from}") };
+    format!("Task from {from}:\n\n{body}")
+}
+
+pub fn review_prompt(worker: &str, task: &str, report: &str, round: usize) -> String {
+    let again = if round > 1 { format!(" This is round {round}: you sent the earlier result back.") } else { String::new() };
+    format!("Verify the work of @{worker}.{again}\n\nThe task they were given:\n\n{task}\n\nTheir report:\n\n{report}\n\nEnd with `VERDICT: PASS` or `VERDICT: FAIL`.")
+}
+
+pub fn rework_prompt(review: &str) -> String {
+    format!("@{QA} verified your work and sent it back:\n\n{review}\n\nFix what they found, then report again.")
+}
+
+/// What QA made of a worker's result.
+pub enum Checked {
+    /// The team has no QA, or the task was not a worker's.
+    NotAsked,
+    /// QA's last review, its verdict, and the rounds it took.
+    Reviewed(Verdict, String, usize),
+    /// QA could not review it, and why.
+    Unavailable(String),
+}
+
+/// How one task ended, as the one who gave it is told.
+pub struct Outcome {
+    pub handle: String,
+    /// The agent's last report, or why there is none.
+    pub report: Result<String, String>,
+    pub checked: Checked,
+}
+
+impl Outcome {
+    /// The outcome in full: who, how QA judged it, the report, and QA's review.
+    pub fn told(&self) -> String {
+        let handle = &self.handle;
+        let (heading, review) = match (&self.report, &self.checked) {
+            (Err(_), _) => (format!("@{handle} could not do the task"), None),
+            (_, Checked::NotAsked) => (format!("@{handle}"), None),
+            (_, Checked::Reviewed(Verdict::Pass, review, rounds)) => {
+                (format!("@{handle} · verified by @{QA}{}", if *rounds > 1 { format!(" in round {rounds}") } else { String::new() }), Some(review))
+            }
+            (_, Checked::Reviewed(Verdict::Fail, review, rounds)) => {
+                (format!("@{handle} · NOT verified: @{QA} still found problems after {rounds} round(s)"), Some(review))
+            }
+            (_, Checked::Unavailable(why)) => (format!("@{handle} · NOT verified: @{QA} could not review it"), Some(why)),
+        };
+        let report = match &self.report {
+            Ok(report) | Err(report) => report,
+        };
+        let review = review.map(|review| format!("\n\nReview by @{QA}:\n\n{review}")).unwrap_or_default();
+        format!("### {heading}\n\n{report}{review}")
+    }
+}
+
+/// What the orchestrator is told when a round of its delegation is over.
+pub fn results_prompt(outcomes: &[Outcome], last_round: bool) -> String {
+    let told: Vec<String> = outcomes.iter().map(Outcome::told).collect();
+    let next = if last_round {
+        "That was the last round of delegation for this request. Answer the person now, with no line that starts with a handle."
+    } else {
+        "Delegate again if more is needed. Otherwise answer the person, with no line that starts with a handle."
+    };
+    format!("Results from your team:\n\n{}\n\n{next}", told.join("\n\n"))
+}
+
+/// What the person wrote while the team was at work, for the orchestrator's next turn.
+pub fn followup_prompt(messages: &[String]) -> String {
+    format!("While the team was working, the person wrote:\n\n{}", messages.join("\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{agents, Access, ProviderId, Seat, TeamChoice};
+
+    fn team() -> Vec<Agent> {
+        let seat = || Seat { provider: ProviderId::Claude, model: "default".into() };
+        agents(&TeamChoice { orchestrator: seat(), workers: vec![seat(), seat()], qa: Some(seat()), access: Access::Auto }, |_| "Claude".into())
+    }
+
+    #[test]
+    fn handle_lines_become_tasks() {
+        let text = "I'll split this in two.\n\n@worker-1 Build the parser.\nKeep it in `src/parse.rs`.\n\n**@worker-2**: Write the docs.\n\n```\n@worker-1 not a task\n```\nThanks.";
+        let tasks = delegation(text, &team(), ORCHESTRATOR);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0], Task { to: "worker-1".into(), body: "Build the parser.\nKeep it in `src/parse.rs`.".into() });
+        assert_eq!(tasks[1].to, "worker-2");
+        assert_eq!(tasks[1].body, "Write the docs.\n\n```\n@worker-1 not a task\n```\nThanks.");
+    }
+
+    #[test]
+    fn several_handles_share_a_task_and_repeats_join() {
+        let tasks = delegation("@worker-1 @worker-2 Read the README.\n@worker-1 Then list the scripts.", &team(), ORCHESTRATOR);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].body, "Read the README.\nThen list the scripts.");
+        assert_eq!(tasks[1], Task { to: "worker-2".into(), body: "Read the README.".into() });
+    }
+
+    #[test]
+    fn an_answer_is_not_a_delegation() {
+        let team = team();
+        assert!(delegation("Done. Thanks to @worker-1 the parser works, and @qa verified it.", &team, ORCHESTRATOR).is_empty());
+        assert!(delegation("@orchestrator talks to itself\n@nobody is not on the team", &team, ORCHESTRATOR).is_empty());
+        assert!(delegation("@worker-10 is not @worker-1", &team, ORCHESTRATOR).is_empty());
+    }
+
+    #[test]
+    fn the_person_reaches_the_orchestrator_unless_they_name_someone() {
+        let team = team();
+        assert!(addressed("Ship the feature.", &team).is_empty());
+        assert!(addressed("@orchestrator have @worker-1 look at it", &team).is_empty());
+        assert_eq!(addressed("@qa Run the whole suite.", &team), [Task { to: "qa".into(), body: "Run the whole suite.".into() }]);
+    }
+
+    #[test]
+    fn verdicts() {
+        assert_eq!(verdict("All tests pass.\n\nVERDICT: PASS"), Verdict::Pass);
+        assert_eq!(verdict("Looks fine.\n**Verdict: pass**\n"), Verdict::Pass);
+        assert_eq!(verdict("VERDICT: PASS\nOn second thought:\nVERDICT: FAIL"), Verdict::Fail);
+        assert_eq!(verdict("I think it passes."), Verdict::Fail);
+    }
+}

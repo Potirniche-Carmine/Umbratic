@@ -1,0 +1,128 @@
+//! The engine's one door: a WebSocket on this computer only, on which everything is sealed with the key of this
+//! launch (`link.rs`). With `--web` it also hands out the browser preview of the interface.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::header::ORIGIN;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
+use tower_http::services::ServeDir;
+
+use crate::engine::Engine;
+use crate::link::Key;
+
+/// The longest frame the interface may send: a message with what the person pasted into it.
+const LONGEST_FRAME: usize = 8 << 20;
+/// How long a new connection has to say its opening line.
+const OPENING: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct Door {
+    engine: Arc<Engine>,
+    key: Arc<Key>,
+}
+
+pub async fn serve(engine: Arc<Engine>, listener: TcpListener, key: Key, web: Option<PathBuf>) -> std::io::Result<()> {
+    let mut router = Router::new().route("/ws", get(open)).with_state(Door { engine, key: Arc::new(key) });
+    if let Some(web) = web {
+        router = router.fallback_service(ServeDir::new(web));
+    }
+    axum::serve(listener, router).await
+}
+
+/// A page of some website, open in a browser on this computer, is turned away before it can say anything: the
+/// browser names the page's site, and only this computer's own pages are let through.
+fn local(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(ORIGIN) else { return true };
+    let Some(host) = origin.to_str().ok().and_then(|origin| origin.strip_prefix("http://")) else { return false };
+    matches!(host.rsplit_once(':').map_or(host, |(name, _port)| name), "127.0.0.1" | "localhost")
+}
+
+async fn open(State(door): State<Door>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    if !local(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    upgrade.max_message_size(LONGEST_FRAME).max_frame_size(LONGEST_FRAME).on_upgrade(move |socket| talk(door, socket))
+}
+
+/// One window's conversation: its requests are answered as they finish, and it hears every event.
+async fn talk(door: Door, socket: WebSocket) {
+    let (mut out, mut incoming) = socket.split();
+    let Ok(Some(Ok(Message::Text(opening)))) = tokio::time::timeout(OPENING, incoming.next()).await else { return };
+    let Some((reply, mut sealer, mut opener)) = door.key.accept(opening.as_str()) else { return };
+    if out.send(Message::Text(reply.into())).await.is_err() {
+        return;
+    }
+
+    let engine = door.engine;
+    // Events are for a window that has shown it holds the key: it starts hearing them with its first request.
+    let mut events = None;
+    let (answered, mut answers) = mpsc::unbounded_channel::<String>();
+    loop {
+        let heard = async {
+            match events.as_mut() {
+                Some(events) => tokio::sync::broadcast::Receiver::recv(events).await,
+                None => std::future::pending().await,
+            }
+        };
+        let line = tokio::select! {
+            event = heard => match event {
+                Ok(event) => event,
+                // A window that fell behind gets told to ask for everything again.
+                Err(RecvError::Lagged(_)) => json!({"event": "behind", "data": null}).to_string(),
+                Err(RecvError::Closed) => break,
+            },
+            Some(answer) = answers.recv() => answer,
+            frame = incoming.next() => match frame {
+                Some(Ok(Message::Text(frame))) => {
+                    // A frame that does not open was not sealed by the holder of the key: the conversation is over.
+                    let Some(request) = opener.open(frame.as_str()) else { break };
+                    let request: Value = serde_json::from_slice(&request).unwrap_or_default();
+                    events.get_or_insert_with(|| engine.events());
+                    let (engine, answered) = (engine.clone(), answered.clone());
+                    tokio::spawn(async move {
+                        let answer = match engine.call(request["method"].as_str().unwrap_or_default(), &request["params"]).await {
+                            Ok(result) => json!({"id": request["id"], "ok": true, "result": result}),
+                            Err(error) => json!({"id": request["id"], "ok": false, "error": error}),
+                        };
+                        let _ = answered.send(answer.to_string());
+                    });
+                    continue;
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                _ => break,
+            },
+        };
+        if out.send(Message::Text(sealer.seal(&line).into())).await.is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_computers_pages_may_connect() {
+        let from = |origin: &str| HeaderMap::from_iter([(ORIGIN, origin.parse().unwrap())]);
+        assert!(local(&HeaderMap::new()));
+        assert!(local(&from("http://127.0.0.1:4317")));
+        assert!(local(&from("http://localhost:4317")));
+        assert!(!local(&from("https://example.com")));
+        assert!(!local(&from("http://example.com:4317")));
+        assert!(!local(&from("http://127.0.0.1.example.com")));
+        assert!(!local(&from("null")));
+    }
+}

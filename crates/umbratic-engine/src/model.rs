@@ -1,0 +1,256 @@
+//! The shapes the interface and the engine exchange. `packages/app/src/protocol.ts` holds the same ones.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderId {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl ProviderId {
+    pub const ALL: [ProviderId; 3] = [ProviderId::Claude, ProviderId::Codex, ProviderId::Antigravity];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderId::Claude => "claude",
+            ProviderId::Codex => "codex",
+            ProviderId::Antigravity => "antigravity",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Model {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Provider {
+    pub id: ProviderId,
+    pub name: String,
+    pub agent: String,
+    pub cli: String,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub signed_in: bool,
+    pub models: Vec<Model>,
+    pub install: String,
+    pub sign_in: String,
+    pub can_sign_in: bool,
+    pub signing_in: bool,
+    pub link: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Orchestrator,
+    Worker,
+    Qa,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    Read,
+    Auto,
+    Full,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Seat {
+    pub provider: ProviderId,
+    pub model: String,
+}
+
+/// A team as the person chose it and as it is stored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TeamChoice {
+    pub orchestrator: Seat,
+    pub workers: Vec<Seat>,
+    pub qa: Option<Seat>,
+    pub access: Access,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Agent {
+    pub handle: String,
+    pub role: Role,
+    pub name: String,
+    pub provider: ProviderId,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Team {
+    pub agents: Vec<Agent>,
+    pub access: Access,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workstream {
+    pub id: String,
+    pub folder_id: String,
+    pub name: String,
+    pub team: Team,
+    pub working: bool,
+    pub unread: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// What the person set in Settings. A field that was never stored has its value from `default`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub theme: Theme,
+    pub send_with_enter: bool,
+    pub qa_rounds: usize,
+    pub access: Access,
+    pub check_updates: bool,
+    pub shortcuts: BTreeMap<String, Option<String>>,
+}
+
+impl Settings {
+    pub const MOST_QA_ROUNDS: usize = 5;
+    const MOST_SHORTCUTS: usize = 64;
+    const LONGEST_CHORD: usize = 40;
+
+    /// Says what is wrong with settings the interface sent, if anything is.
+    pub fn check(&self) -> Result<(), String> {
+        if !(1..=Self::MOST_QA_ROUNDS).contains(&self.qa_rounds) {
+            return Err(format!("QA can send work back between 1 and {} times.", Self::MOST_QA_ROUNDS));
+        }
+        let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
+        if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
+            return Err("Those shortcuts cannot be kept.".to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { theme: Theme::System, send_with_enter: true, qa_rounds: 3, access: Access::Auto, check_updates: true, shortcuts: BTreeMap::new() }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Snapshot {
+    pub providers: Vec<Provider>,
+    pub folders: Vec<Folder>,
+    pub workstreams: Vec<Workstream>,
+    pub current: Option<String>,
+    pub settings: Settings,
+    pub home: String,
+    pub data: String,
+    pub version: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageKind {
+    Message,
+    Task,
+    Report,
+    Review,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Pass,
+    Fail,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Author {
+    pub name: String,
+    pub role: Role,
+    pub provider: ProviderId,
+    pub model: String,
+}
+
+impl From<&Agent> for Author {
+    fn from(agent: &Agent) -> Self {
+        Author { name: agent.name.clone(), role: agent.role, provider: agent.provider, model: agent.model.clone() }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub workstream_id: String,
+    pub run_id: String,
+    pub seq: i64,
+    pub from: String,
+    pub to: Vec<String>,
+    pub kind: MessageKind,
+    pub main: bool,
+    pub body: String,
+    pub verdict: Option<Verdict>,
+    pub author: Option<Author>,
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Activity {
+    pub workstream_id: String,
+    pub handle: String,
+    pub working: bool,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BrowseEntry {
+    pub name: String,
+    pub path: String,
+    pub folder: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Browse {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<BrowseEntry>,
+}
+
+/// The person, as a message's `from` or `to`.
+pub const USER: &str = "user";
+pub const ORCHESTRATOR: &str = "orchestrator";
+pub const QA: &str = "qa";
+
+/// The agents of a team with their handles: the orchestrator, `worker-1`…, then `qa`.
+pub fn agents(team: &TeamChoice, name: impl Fn(ProviderId) -> String) -> Vec<Agent> {
+    let seat = |handle: String, role, seat: &Seat| Agent { handle, role, name: name(seat.provider), provider: seat.provider, model: seat.model.clone() };
+    let mut all = vec![seat(ORCHESTRATOR.into(), Role::Orchestrator, &team.orchestrator)];
+    all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
+    all.extend(team.qa.iter().map(|qa| seat(QA.into(), Role::Qa, qa)));
+    all
+}
