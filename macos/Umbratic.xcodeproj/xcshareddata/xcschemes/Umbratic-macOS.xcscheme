@@ -50,6 +50,13 @@
             ReferencedContainer = "container:Umbratic.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
+      <EnvironmentVariables>
+         <EnvironmentVariable
+            key = "UMBRATIC_ENGINE"
+            value = "$(SRCROOT)/../target/debug/umbratic-engine"
+            isEnabled = "YES">
+         </EnvironmentVariable>
+      </EnvironmentVariables>
    </LaunchAction>
    <ProfileAction
       buildConfiguration = "Release"

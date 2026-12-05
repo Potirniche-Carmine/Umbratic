@@ -111,6 +111,8 @@ static NSRect UmbraticSavedFrame(void)
   // and is never written to, for as long as the app runs, so the engine goes with the app even on a crash.
   NSPipe *_engineInput;
   NSPipe *_engineOutput;
+  // Signalled when the engine's process ends.
+  dispatch_semaphore_t _engineEnded;
   NSRect _savedFrame;
 }
 
@@ -224,6 +226,9 @@ void UmbraticStopEngine(void)
     dispatch_async(dispatch_get_main_queue(), ^{ finish(engine); });
   };
 
+  dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+  _engineEnded = ended;
+  task.terminationHandler = ^(NSTask *finishedTask) { dispatch_semaphore_signal(ended); };
   NSError *error = nil;
   if (![task launchAndReturnError:&error]) {
     UmbraticLog(@"Umbratic: could not start the engine at %@: %@", path, error.localizedDescription);
@@ -243,8 +248,7 @@ void UmbraticStopEngine(void)
 {
   if (!_engine.running) return;
   [_engine terminate];
-  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
-  while (_engine.running && deadline.timeIntervalSinceNow > 0) usleep(20000);
+  dispatch_semaphore_wait(_engineEnded, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification
@@ -307,8 +311,9 @@ void UmbraticStopEngine(void)
 }
 
 // AppKit puts the traffic lights in a 28pt title bar. Stretch the title bar's container to the interface's
-// bar and centre the buttons in it, 20pt from the left. AppKit lays the title bar out again on resize and
-// when leaving full screen, so this runs again then.
+// bar and centre the buttons in it, 20pt from the left. AppKit lays the title bar out again whenever it likes
+// (a resize, leaving full screen, a change of appearance), so this runs after every update of the window and
+// changes nothing when everything is already in place.
 - (void)positionTrafficLights
 {
   NSWindow *window = self.window;
@@ -321,14 +326,14 @@ void UmbraticStopEngine(void)
   NSRect bar = container.frame;
   bar.size.height = UmbraticTitleBarHeight;
   bar.origin.y = NSHeight(window.frame) - UmbraticTitleBarHeight;
-  container.frame = bar;
+  if (!NSEqualRects(container.frame, bar)) container.frame = bar;
   CGFloat spacing = NSMinX(miniaturize.frame) - NSMinX(close.frame);
   if (spacing <= 0) spacing = 20;
   NSArray<NSButton *> *buttons = @[close, miniaturize, zoom];
   for (NSUInteger index = 0; index < buttons.count; index++) {
     NSButton *button = buttons[index];
-    CGFloat y = round((UmbraticTitleBarHeight - NSHeight(button.frame)) / 2);
-    [button setFrameOrigin:NSMakePoint(UmbraticTrafficLightInset + index * spacing, y)];
+    NSPoint origin = NSMakePoint(UmbraticTrafficLightInset + index * spacing, round((UmbraticTitleBarHeight - NSHeight(button.frame)) / 2));
+    if (!NSEqualPoints(button.frame.origin, origin)) [button setFrameOrigin:origin];
   }
 }
 
@@ -361,7 +366,13 @@ void UmbraticStopEngine(void)
   [self fitReactContentToWindow];
   [self saveWindowFrame];
 }
-- (void)windowDidMove:(NSNotification *)notification { [self saveWindowFrame]; }
+// A drag reports every step of the move: the frame is written once it has rested for a moment.
+- (void)windowDidMove:(NSNotification *)notification
+{
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(saveWindowFrame) object:nil];
+  [self performSelector:@selector(saveWindowFrame) withObject:nil afterDelay:0.5];
+}
+- (void)windowDidUpdate:(NSNotification *)notification { [self positionTrafficLights]; }
 - (void)windowWillClose:(NSNotification *)notification { [self saveWindowFrame]; }
 - (void)windowDidEnterFullScreen:(NSNotification *)notification { [self fitReactContentToWindow]; }
 - (void)windowDidExitFullScreen:(NSNotification *)notification

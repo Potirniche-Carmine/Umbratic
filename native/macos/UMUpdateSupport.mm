@@ -309,7 +309,7 @@ static NSRunningApplication *Launch(NSString *app,NSString *root,bool &uncertain
   NSWorkspaceOpenConfiguration *config=[NSWorkspaceOpenConfiguration configuration]; config.environment=@{@"UMBRATIC_HOME":root}; config.activates=YES;
   config.allowsRunningApplicationSubstitution=NO; config.promptsUserIfNeeded=NO;
   __block NSRunningApplication *running=nil; dispatch_semaphore_t signal=dispatch_semaphore_create(0);
-  [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:app] configuration:config completionHandler:^(NSRunningApplication *value,NSError *error) { if(!value) NSLog(@"Umbratic update: macOS could not open %@: %@",app,error); running=value; dispatch_semaphore_signal(signal); }];
+  [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:app] configuration:config completionHandler:^(NSRunningApplication *value,NSError *error) { running=value; dispatch_semaphore_signal(signal); }];
   // Keep the helper's run loop alive while LaunchServices starts the app.
   auto deadline=NSDate.timeIntervalSinceReferenceDate+120;
   while(dispatch_semaphore_wait(signal,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_MSEC))!=0) {
@@ -369,7 +369,8 @@ static void RequireNoOtherInstances(NSString *root,NSString *destination,pid_t a
       NSString *binary=Canonical([NSString stringWithUTF8String:path]);
       bool sameRoot=[binary.lastPathComponent isEqual:@"Umbratic"] && [ProcessDataRoot(pids[n]) isEqual:root];
       Require(![binary isEqual:executable] && !sameRoot,"Another Umbratic window is still open. Close it and try again.");
-      Require(![binary isEqual:engine],"Umbratic's engine is still running. Quit Umbratic and try again.");
+      // Before the app quits its own engine is still at work; what must be gone is an engine left once the app has ended.
+      Require(allowed!=0 || ![binary isEqual:engine],"Umbratic's engine is still running. Quit Umbratic and try again.");
     }
   }
   for(NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:@"ai.umbratic.app"])

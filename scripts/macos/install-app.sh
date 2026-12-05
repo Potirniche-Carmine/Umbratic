@@ -3,7 +3,7 @@
 # can be undone: the new app is copied and verified beside it first, and the old one is put back if anything fails.
 # Usage: bash scripts/macos/install-app.sh /path/Umbratic.app [--no-launch] [--destination DIR]
 set -euo pipefail
-source_app="$(cd "$(dirname "$0")" && pwd)/Umbratic.app"
+source_app=
 launch=1
 folder=/Applications
 while (($#)); do
@@ -18,6 +18,7 @@ while (($#)); do
   esac
   shift
 done
+[[ -n "$source_app" ]] || { printf 'Usage: bash scripts/macos/install-app.sh /path/Umbratic.app [--no-launch] [--destination DIR]\n' >&2; exit 1; }
 [[ "$folder" == /* ]] || { printf 'The destination must be an absolute folder.\n' >&2; exit 1; }
 [[ -d "$folder" ]] || { printf 'The destination folder does not exist: %s\n' "$folder" >&2; exit 1; }
 [[ -f "$source_app/Contents/Info.plist" && -x "$source_app/Contents/MacOS/Umbratic" && -x "$source_app/Contents/MacOS/umbratic-engine" ]] \
