@@ -1,0 +1,210 @@
+/**
+ * The contract between the interface and the engine (`crates/umbratic-engine/src/model.rs` holds the same shapes).
+ *
+ * One WebSocket on this computer, `ws://127.0.0.1:<port>/ws`. The host starts the engine, reads its address and the
+ * 256-bit key of this launch from the engine's first line, and hands both to the interface. Nothing readable crosses
+ * the socket, and a program without the key can neither read it nor say anything on it (`link.ts`, `link.rs`):
+ *
+ * 1. The interface opens with    {"umbratic": 1, "salt": "<32 random bytes, hex>"}
+ * 2. The engine answers          {"umbratic": 1, "salt": "<32 random bytes, hex>"}
+ * 3. Both derive two keys with HKDF-SHA256 from the launch's key, salted with the interface's bytes followed by the
+ *    engine's: "umbratic interface" names the key for what the interface sends, "umbratic engine" the engine's.
+ * 4. Every later frame is text: the hex of AES-256-GCM output (ciphertext, then the 16-byte tag) under that
+ *    direction's key, with the 12-byte nonce 0x00000000 followed by the frame's number in that direction, from 0,
+ *    as 8 bytes, highest first. A frame that does not open ends the connection.
+ *
+ * Inside the frames, JSON written in ASCII (other characters as \uXXXX):
+ *
+ * The interface asks:   {"id": 7, "method": "send", "params": {...}}
+ * The engine answers:   {"id": 7, "ok": true, "result": ...}   or   {"id": 7, "ok": false, "error": "What went wrong."}
+ * The engine also says, to every window that has asked for something:   {"event": "snapshot" | "message" | "activity", "data": ...}
+ * and {"event": "behind", "data": null} to a window that missed events: it asks for the snapshot and its chat again.
+ */
+
+export type ProviderId = 'claude' | 'codex' | 'antigravity';
+
+export type Model = {id: string; label: string};
+
+/** One of the three CLIs, as found on this computer. */
+export type Provider = {
+  id: ProviderId;
+  /** The product that is connected: "Claude Code", "Codex", "Antigravity". */
+  name: string;
+  /** What an agent it runs is called in a chat: "Claude", "Codex", "Antigravity". */
+  agent: string;
+  /** The command: "claude", "codex", "agy". */
+  cli: string;
+  installed: boolean;
+  version: string | null;
+  signedIn: boolean;
+  /** What it can run, its default first. Empty until it is installed. */
+  models: Model[];
+  /** The command that installs the CLI, shown while it is not installed. */
+  install: string;
+  /** The command that signs in from a terminal, shown when the engine cannot start the sign-in itself. */
+  signIn: string;
+  /** True when "providers.signIn" can start the sign-in; false when the person has to run `signIn` in a terminal. */
+  canSignIn: boolean;
+  /** A sign-in started from the app is waiting for the person to finish in the browser. */
+  signingIn: boolean;
+  /** The page the CLI asked the person to open while `signingIn`, when it printed one. */
+  link: string | null;
+  error: string | null;
+};
+
+export type Role = 'orchestrator' | 'worker' | 'qa';
+
+/** What a team's agents may do unattended in their folder: only read, each CLI's own auto mode, or everything. */
+export type Access = 'read' | 'auto' | 'full';
+
+/** A place on a team, as the person chooses it. */
+export type Seat = {provider: ProviderId; model: string};
+
+/** What "workstreams.setTeam" takes. */
+export type TeamChoice = {orchestrator: Seat; workers: Seat[]; qa: Seat | null; access: Access};
+
+export type Agent = Seat & {
+  /** What follows the @: "orchestrator", "worker-1", "worker-2", "qa". */
+  handle: string;
+  role: Role;
+  /** The provider's `agent` name. */
+  name: string;
+};
+
+/** The orchestrator first, then the workers in order, then QA when there is one. */
+export type Team = {agents: Agent[]; access: Access};
+
+/** A folder on disk the agents work in. */
+export type Folder = {id: string; name: string; path: string};
+
+/** A channel inside a folder: one chat with one team. */
+export type Workstream = {
+  id: string;
+  folderId: string;
+  name: string;
+  team: Team;
+  /** Its team is at work now. */
+  working: boolean;
+  /** Replies to the person that have not been looked at. */
+  unread: number;
+};
+
+export type Theme = 'system' | 'light' | 'dark';
+
+/** What the person set in Settings. The engine keeps it with everything else. */
+export type Settings = {
+  theme: Theme;
+  /** Enter sends and Shift+Enter starts a line; off, Enter starts a line and Mod+Enter sends. */
+  sendWithEnter: boolean;
+  /** How often QA may send a worker's result back before the orchestrator gets it unverified: 1 to 5. */
+  qaRounds: number;
+  /** The access the team of a new folder starts with. */
+  access: Access;
+  /** Look for a new version without being asked. */
+  checkUpdates: boolean;
+  /** The chords that differ from the shipped ones, by shortcut id. Null: the shortcut is off. */
+  shortcuts: Record<string, string | null>;
+};
+
+export type Snapshot = {
+  providers: Provider[];
+  folders: Folder[];
+  workstreams: Workstream[];
+  /** The workstream last opened, if it still exists. */
+  current: string | null;
+  settings: Settings;
+  /** The person's home directory, where the folder browser starts. */
+  home: string;
+  /** The one folder Umbratic keeps its data in. */
+  data: string;
+  /** The version of the engine, which is the app's. */
+  version: string;
+};
+
+/**
+ * - `message`: the main chat. From the person, or a reply to the person.
+ * - `task`: work handed to an agent (`to` is that agent).
+ * - `report`: what a worker did (`to` is QA when the team has one, otherwise whoever asked).
+ * - `review`: QA's verdict on a report (`to` is the worker, `verdict` is set).
+ * - `error`: a turn that could not run or failed.
+ */
+export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error';
+
+/** Who wrote a message, kept with it because a team can change later. */
+export type Author = {name: string; role: Role; provider: ProviderId; model: string};
+
+export type Message = {
+  id: string;
+  workstreamId: string;
+  /** Everything one request set off shares a run: the person's message, the delegation under it, and the answer. */
+  runId: string;
+  /** Rises by one per message in a workstream. */
+  seq: number;
+  /** "user" or an agent's handle. */
+  from: string;
+  /** Agents' handles, or ["user"]. */
+  to: string[];
+  kind: MessageKind;
+  /** Shown in the main chat. The rest is the sub-agent threads of its run. */
+  main: boolean;
+  body: string;
+  verdict: 'pass' | 'fail' | null;
+  /** Null when `from` is "user". */
+  author: Author | null;
+  /** Milliseconds since 1970. */
+  at: number;
+};
+
+/** What an agent is doing right now. Not kept: it is sent as it changes and with "workstreams.open". */
+export type Activity = {
+  workstreamId: string;
+  handle: string;
+  working: boolean;
+  /** A few words: "Thinking", "Running npm test", "Editing src/app.ts". Empty when idle. */
+  note: string;
+};
+
+export type BrowseEntry = {name: string; path: string; folder: boolean};
+export type Browse = {path: string; parent: string | null; entries: BrowseEntry[]};
+
+/** Every request: its params and its result. A change to what the snapshot holds is also sent as a `snapshot` event. */
+export type Methods = {
+  'snapshot': {params: {}; result: Snapshot};
+  /** Looks for the three CLIs again. */
+  'providers.refresh': {params: {}; result: Snapshot};
+  /** Starts the CLI's own sign-in. Progress arrives in snapshots (`signingIn`, `link`, `signedIn`, `error`). */
+  'providers.signIn': {params: {provider: ProviderId}; result: null};
+  'providers.cancelSignIn': {params: {provider: ProviderId}; result: null};
+  /** Changes the settings named and keeps the others. */
+  'settings.set': {params: Partial<Settings>; result: Settings};
+  /** Lists a directory, folders first. No path: the home directory. `files` also lists files. */
+  'browse': {params: {path?: string; files?: boolean}; result: Browse};
+  /** Adds a folder on disk to the list, with a first workstream named "Overview". `name` defaults to the folder's own. */
+  'folders.add': {params: {path: string; name?: string}; result: Folder};
+  'folders.rename': {params: {id: string; name: string}; result: null};
+  /** Takes it off the list with its workstreams. Nothing on disk is touched. */
+  'folders.remove': {params: {id: string}; result: null};
+  /** The new workstream gets the team of the folder's newest workstream, or a default one. */
+  'workstreams.create': {params: {folderId: string; name: string}; result: Workstream};
+  'workstreams.rename': {params: {id: string; name: string}; result: null};
+  'workstreams.remove': {params: {id: string}; result: null};
+  'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
+  /** Its whole chat, oldest first. Makes it `current` and marks it read. */
+  'workstreams.open': {params: {id: string}; result: {messages: Message[]; activity: Activity[]}};
+  /** Marks it read, for replies that arrive while it is on screen. */
+  'workstreams.read': {params: {id: string}; result: null};
+  /** The person writes in a workstream. With no @handle at the start of a line it goes to the orchestrator. */
+  'send': {params: {workstreamId: string; body: string}; result: Message};
+  /** Stops the team's work in a workstream. */
+  'stop': {params: {workstreamId: string}; result: null};
+};
+
+export type Events = {
+  snapshot: Snapshot;
+  message: Message;
+  activity: Activity;
+};
+
+export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};
+export type Response = {id: number; ok: true; result: unknown} | {id: number; ok: false; error: string};
+export type EngineEvent = {[E in keyof Events]: {event: E; data: Events[E]}}[keyof Events] | {event: 'behind'; data: null};
