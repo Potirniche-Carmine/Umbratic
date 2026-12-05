@@ -171,6 +171,8 @@ export function useEngine(props: EngineProps | undefined) {
     install(provider: ProviderId) { call('providers.install', {provider}).catch(fail); },
     update(provider: ProviderId) { call('providers.update', {provider}).catch(fail); },
     signIn(provider: ProviderId) { call('providers.signIn', {provider}).catch(fail); },
+    /** Has the engine ask a CLI for its usage limits again. */
+    askLimits(provider: ProviderId) { call('providers.limits', {provider}).catch(fail); },
     /** Stops an install, an update or a sign-in. */
     cancel(provider: ProviderId) { call('providers.cancel', {provider}).catch(fail); },
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },

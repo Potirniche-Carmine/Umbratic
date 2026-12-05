@@ -50,6 +50,18 @@ pub enum Busy {
     SigningIn,
 }
 
+/// One window of a CLI's usage limit, as the CLI itself reports it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limit {
+    /// How long the window is, in minutes: 300 for a five-hour limit, 10080 for a weekly one.
+    pub minutes: u32,
+    /// How much of it is used, in percent. It can pass 100.
+    pub used: f64,
+    /// When it starts over, in seconds since 1970, when the CLI says.
+    pub resets_at: Option<i64>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
@@ -69,6 +81,10 @@ pub struct Provider {
     pub busy: Option<Busy>,
     pub link: Option<String>,
     pub error: Option<String>,
+    /// The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has.
+    pub limits: Vec<Limit>,
+    /// Whether the CLI reports its limits to other programs at all.
+    pub tells_limits: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

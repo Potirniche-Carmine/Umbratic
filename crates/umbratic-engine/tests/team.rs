@@ -42,6 +42,13 @@ case "$1" in
   auth) echo '{"loggedIn": true}'; exit 0 ;;
   update) echo 9.9.10 > "$UMBRATIC_STAND_IN/claude-version"; echo "Updated to 9.9.10"; exit 0 ;;
 esac
+case "$*" in *--input-format*)
+  echo '{"type":"system","subtype":"init","session_id":"asked"}'
+  while read -r line; do
+    case "$line" in *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"limits","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":30,"utilization_precise":30.5,"resets_at":"2030-03-17T17:46:40+00:00"},"seven_day":{"utilization":6,"resets_at":"2030-03-22T08:53:20Z"}}}}}' ;; esac
+  done
+  exit 0 ;;
+esac
 echo "claude $*" >> "$UMBRATIC_STAND_IN/calls"
 session=claude-$$
 while [ $# -gt 0 ]; do [ "$1" = --resume ] && session=$2; shift; done
@@ -49,6 +56,7 @@ prompt=$(cat)
 printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1900000000},"seven_day":{"utilization":0.07,"resetsAt":1900400000}}}}\n'
 printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}\n'
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
 printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$reply" "$session"
@@ -60,6 +68,14 @@ case "$1" in
   login) echo "Logged in using ChatGPT"; exit 0 ;;
   debug) echo '{"models":[{"slug":"gpt-stand-in","display_name":"GPT Stand-in","visibility":"list","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-small","display_name":"GPT Small","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]},{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"}]}'; exit 0 ;;
   update) echo "codex update failed: the stand-in has no network" >&2; exit 1 ;;
+  app-server)
+    while read -r line; do
+      case "$line" in
+        *'"initialize"'*) echo '{"id":0,"result":{"userAgent":"stand-in"}}' ;;
+        *account/rateLimits/read*) echo '{"method":"account/rateLimits/updated","params":{}}'; echo '{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":63,"windowDurationMins":300,"resetsAt":1900000000},"secondary":{"usedPercent":12,"windowDurationMins":10080,"resetsAt":1900400000}}}}' ;;
+      esac
+    done
+    exit 0 ;;
 esac
 echo "codex $*" >> "$UMBRATIC_STAND_IN/calls"
 session=codex-$$
@@ -95,6 +111,14 @@ const GROK: &str = r#"#!/bin/sh
 case "$1" in
   --version) echo "grok 9.9.9 (0123abcd4567) [stable]"; exit 0 ;;
   models) printf 'You are logged in with grok.com.\n\nDefault model: grok-stand-in\n\nAvailable models:\n  * grok-stand-in (default)\n  - grok-small\n'; exit 0 ;;
+  agent)
+    while read -r line; do
+      case "$line" in
+        *'"initialize"'*) echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}' ;;
+        *_x.ai/billing*) echo '{"jsonrpc":"2.0","id":1,"result":{"config":{"creditUsagePercent":88.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2030-03-17T17:46:40Z"}}}}' ;;
+      esac
+    done
+    exit 0 ;;
 esac
 session=grok-$$
 prompt=
@@ -141,6 +165,18 @@ async fn request(engine: &Arc<Engine>, workstream: &str, body: &str) -> Vec<Valu
         }
     }
     panic!("the team never finished “{body}”");
+}
+
+/// Waits until a CLI has said how much of its limits is used. Returns what it said.
+async fn limits(engine: &Arc<Engine>, index: usize) -> Value {
+    for _ in 0..200 {
+        let limits = ask(engine, "snapshot", json!({})).await["providers"][index]["limits"].clone();
+        if limits != json!([]) {
+            return limits;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("CLI {index} never said its limits");
 }
 
 /// Waits until the engine is done installing, updating or signing in to a CLI. Returns the CLI as it is then.
@@ -221,6 +257,14 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     assert_eq!(providers[3]["models"][2]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
 
+    // A CLI is asked how much of its usage limits is used without taking a turn: the windows it has, shortest first.
+    assert_eq!(providers[0]["limits"], json!([]));
+    ask(&engine, "providers.limits", json!({"provider": "claude"})).await;
+    assert_eq!(
+        limits(&engine, 0).await,
+        json!([{"minutes": 300, "used": 30.5, "resetsAt": 1900000000}, {"minutes": 10080, "used": 6.0, "resetsAt": 1900400000}])
+    );
+
     // Looking for updates finds the one CLI whose maker has a newer version, and updating it is the CLI's own.
     assert!(providers.iter().all(|provider| provider["newer"].is_null()));
     let looked = ask(&engine, "providers.refresh", json!({"updates": true})).await;
@@ -291,6 +335,19 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
     }
     assert!(!calls.contains("ultra"), "an effort the model does not take reached a CLI:\n{calls}");
+
+    // Each CLI's usage limits show as the CLI itself gives them: one says them as its turn goes, which replaces
+    // what it answered before, one is asked after its turn, and one tells no other program.
+    assert_eq!(
+        limits(&engine, 0).await,
+        json!([{"minutes": 300, "used": 42.0, "resetsAt": 1900000000}, {"minutes": 10080, "used": 7.0, "resetsAt": 1900400000}])
+    );
+    assert_eq!(
+        limits(&engine, 1).await,
+        json!([{"minutes": 300, "used": 63.0, "resetsAt": 1900000000}, {"minutes": 10080, "used": 12.0, "resetsAt": 1900400000}])
+    );
+    let providers = ask(&engine, "snapshot", json!({})).await["providers"].clone();
+    assert_eq!((&providers[2]["limits"], &providers[2]["tellsLimits"], &providers[0]["tellsLimits"]), (&json!([]), &json!(false), &json!(true)));
 
     // What the agents were told names no CLI, no model and no effort: they know each other by handle alone.
     let told = std::fs::read_to_string(state.join("prompts")).unwrap().replace(&scratch.path().display().to_string(), "").to_lowercase();
@@ -386,6 +443,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     for expected in ["grok --output-format streaming-json --sandbox read-only --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
     }
+    assert_eq!(limits(&engine, 3).await, json!([{"minutes": 10080, "used": 88.5, "resetsAt": 1900000000}]));
     ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
 
     // Stopping a team ends its CLI and says so in the chat.

@@ -2,6 +2,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
+import {LimitRings} from './LimitRings';
 import {Connect, NoFolder} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pressEscape} from './escape';
@@ -177,6 +178,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
         tips={{send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`, stop: tip('Stop the team', 'run.stop'), team: tip('Edit team', 'team.edit')}}
         onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)} onTeamEditor={onTeamEditor}
         onPickFile={insert => setDialog({kind: 'browse', files: true, start: folder.path, choose: path => insert(relativePath(folder.path, path))})} />}
+      {workstream && <LimitRings team={workstream.team} providers={snapshot.providers} onAsk={actions.askLimits} />}
       {threadsRun && <ThreadsPanel run={threadsRun} agents={workstream?.team.agents ?? []} onClose={() => setThreads(null)} />}
     </>;
   }

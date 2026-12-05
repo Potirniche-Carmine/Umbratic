@@ -26,6 +26,16 @@ export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok';
 /** Something a CLI can run. `efforts` are the reasoning efforts it takes, lowest first; empty when it has none to choose. */
 export type Model = {id: string; label: string; efforts: string[]};
 
+/** One window of a CLI's usage limit, as the CLI itself reports it. */
+export type Limit = {
+  /** How long the window is, in minutes: 300 for a five-hour limit, 10080 for a weekly one. */
+  minutes: number;
+  /** How much of it is used, in percent. It can pass 100. */
+  used: number;
+  /** When it starts over, in seconds since 1970, when the CLI says. */
+  resetsAt: number | null;
+};
+
 /** One of the CLIs, as found on this computer. */
 export type Provider = {
   id: ProviderId;
@@ -54,6 +64,10 @@ export type Provider = {
   /** The page the CLI asked the person to open while `signingIn`, when it printed one. */
   link: string | null;
   error: string | null;
+  /** The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has. */
+  limits: Limit[];
+  /** Whether the CLI reports its limits to other programs at all. */
+  tellsLimits: boolean;
 };
 
 export type Role = 'orchestrator' | 'worker' | 'qa';
@@ -187,6 +201,8 @@ export type Methods = {
   'providers.update': {params: {provider: ProviderId}; result: null};
   /** Starts the CLI's own sign-in. Progress arrives in snapshots (`busy`, `link`, `signedIn`, `error`). */
   'providers.signIn': {params: {provider: ProviderId}; result: null};
+  /** Asks the CLI for its usage limits again, at most once a minute. What it says arrives in snapshots (`limits`). */
+  'providers.limits': {params: {provider: ProviderId}; result: null};
   /** Stops what the engine is doing with a CLI: an install, an update or a sign-in. */
   'providers.cancel': {params: {provider: ProviderId}; result: null};
   /** Changes the settings named and keeps the others. */

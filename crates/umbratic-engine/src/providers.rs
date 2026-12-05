@@ -12,11 +12,11 @@ use std::process::Stdio;
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::model::{Access, Model, Provider, ProviderId, DEFAULT};
+use crate::model::{Access, Limit, Model, Provider, ProviderId, DEFAULT};
 
 struct Facts {
     name: &'static str,
@@ -206,6 +206,9 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         busy: None,
         link: None,
         error: None,
+        limits: Vec::new(),
+        // Antigravity shows its limits only inside its own terminal interface.
+        tells_limits: tells_limits(id),
     };
     let Some(program) = paths.find(facts.cli) else { return provider };
     provider.installed = true;
@@ -380,6 +383,165 @@ fn plain(effort: &str) -> bool {
     !effort.is_empty() && effort.chars().all(|letter| letter.is_ascii_alphanumeric())
 }
 
+/// Whether a CLI says how much of the account's usage limits is used. Antigravity shows that only on its own screen.
+pub fn tells_limits(id: ProviderId) -> bool {
+    id != ProviderId::Antigravity
+}
+
+/// Asks a CLI how much of the account's usage limits is used, over the protocol it has for programs that embed it.
+/// The CLI asks its maker with its own sign-in. None when it cannot say.
+pub async fn limits(id: ProviderId, paths: &Paths) -> Option<Vec<Limit>> {
+    let program = paths.find(facts(id).cli)?;
+    let client = json!({"name": "umbratic", "title": "Umbratic", "version": env!("CARGO_PKG_VERSION")});
+    match id {
+        // A session that is sent no message: only the question a usage meter asks, which starts no turn.
+        ProviderId::Claude => {
+            let arguments =
+                ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config"];
+            let request = json!({"type": "control_request", "request_id": "limits", "request": {"subtype": "get_usage", "skip_behaviors": true}});
+            claude_usage(&converse(paths, &program, &arguments, &[request]).await?)
+        }
+        ProviderId::Codex => {
+            let requests = [
+                json!({"method": "initialize", "id": 0, "params": {"clientInfo": client}}),
+                json!({"method": "initialized", "params": {}}),
+                json!({"method": "account/rateLimits/read", "id": 1}),
+            ];
+            codex_limits(&converse(paths, &program, &["app-server"], &requests).await?)
+        }
+        ProviderId::Grok => {
+            let requests = [
+                json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": client}}),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "_x.ai/billing", "params": {}}),
+            ];
+            grok_limits(&converse(paths, &program, &["agent", "--no-leader", "stdio"], &requests).await?)
+        }
+        ProviderId::Antigravity => None,
+    }
+}
+
+/// Talks to a CLI over its own protocol of one JSON message a line: sends each request and, for one that names
+/// itself, waits for the reply that carries its name. Returns what the last reply held, and ends the CLI. It runs
+/// in the system's temporary folder, so that no project's settings come into it.
+async fn converse(paths: &Paths, program: &Path, arguments: &[&str], requests: &[Value]) -> Option<Value> {
+    let mut command = paths.command(program);
+    command.args(arguments).current_dir(std::env::temp_dir()).stdin(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let talk = async {
+        let mut result = None;
+        for request in requests {
+            stdin.write_all(format!("{request}\n").as_bytes()).await.ok()?;
+            // Claude Code names a request with `request_id`, the others with `id` as JSON-RPC does.
+            let name = if request["request_id"].is_null() { &request["id"] } else { &request["request_id"] };
+            if name.is_null() {
+                continue;
+            }
+            result = loop {
+                let Ok(reply) = serde_json::from_str::<Value>(&lines.next_line().await.ok()??) else { continue };
+                let (answers, held) = if reply["type"] == "control_response" {
+                    (&reply["response"]["request_id"], reply["response"].get("response"))
+                } else if reply["method"].is_null() {
+                    (&reply["id"], reply.get("result"))
+                } else {
+                    continue;
+                };
+                // A reply that holds nothing is the CLI saying it cannot answer.
+                if answers == name {
+                    break Some(held?.clone());
+                }
+            };
+        }
+        result
+    };
+    tokio::time::timeout(QUICK, talk).await.ok()?
+}
+
+/// What Claude Code says of the account's limits as a turn goes: each window with the fraction of it that is used
+/// and when it starts over. A Claude Code from before it named every window names the one that limits it now.
+fn claude_limits(said: &Value) -> Option<Vec<Limit>> {
+    // A fraction, kept to a tenth of a percent.
+    let used = |window: &Value| Some((window["utilization"].as_f64()? * 1000.0).round() / 10.0);
+    let window = |minutes: u32, window: &Value| Some(Limit { minutes, used: used(window)?, resets_at: window["resetsAt"].as_i64() });
+    let mut limits: Vec<Limit> =
+        [("five_hour", 300), ("seven_day", 10_080)].iter().filter_map(|(name, minutes)| window(*minutes, &said["unifiedWindows"][name])).collect();
+    if limits.is_empty() {
+        let minutes = match said["rateLimitType"].as_str()? {
+            "five_hour" => 300,
+            "seven_day" => 10_080,
+            _ => return None,
+        };
+        limits.extend(window(minutes, said));
+    }
+    (!limits.is_empty()).then_some(limits)
+}
+
+/// What Claude Code answers when asked for its usage: the plan's windows, each with the percentage of it that is
+/// used and when it starts over. No windows for an account that has no plan limits, such as one signed in by a key.
+fn claude_usage(said: &Value) -> Option<Vec<Limit>> {
+    let window = |minutes: u32, window: &Value| {
+        let used = window["utilization_precise"].as_f64().or_else(|| window["utilization"].as_f64())?;
+        Some(Limit { minutes, used, resets_at: window["resets_at"].as_str().and_then(seconds_of) })
+    };
+    said.get("rate_limits_available")?;
+    Some([("five_hour", 300), ("seven_day", 10_080)].iter().filter_map(|(name, minutes)| window(*minutes, &said["rate_limits"][name])).collect())
+}
+
+/// The reply of Codex's `account/rateLimits/read`: up to two windows, each with its length.
+fn codex_limits(said: &Value) -> Option<Vec<Limit>> {
+    let window = |window: &Value| {
+        let minutes = u32::try_from(window["windowDurationMins"].as_i64()?).ok()?;
+        Some(Limit { minutes, used: window["usedPercent"].as_f64()?, resets_at: window["resetsAt"].as_i64() })
+    };
+    let limits = said.get("rateLimits")?;
+    let mut limits: Vec<Limit> = ["primary", "secondary"].iter().filter_map(|name| window(&limits[*name])).collect();
+    limits.sort_by_key(|limit| limit.minutes);
+    Some(limits)
+}
+
+/// The reply of Grok Build's billing request: one period, a week or a month, and how much of its allowance is used.
+fn grok_limits(said: &Value) -> Option<Vec<Limit>> {
+    let config = if said["config"].is_object() { &said["config"] } else { &said["result"]["config"] };
+    let period = &config["currentPeriod"];
+    let minutes = if period["type"].as_str().is_some_and(|kind| kind.contains("MONTH")) { 43_200 } else { 10_080 };
+    Some(vec![Limit { minutes, used: config["creditUsagePercent"].as_f64()?, resets_at: period["end"].as_str().and_then(seconds_of) }])
+}
+
+/// The seconds since 1970 of a time written as "2026-12-07T00:00:00Z", with or without parts of a second and with
+/// `Z` or an offset.
+fn seconds_of(time: &str) -> Option<i64> {
+    let number = |from: usize, to: usize| time.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day, hour, minute, second) = (number(0, 4)?, number(5, 7)?, number(8, 10)?, number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    let zone = time.get(19..)?.trim_start_matches(|letter: char| letter == '.' || letter.is_ascii_digit());
+    let offset = match zone.as_bytes().first() {
+        None | Some(b'Z' | b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let ahead = zone.get(1..3)?.parse::<i64>().ok()? * 3600 + zone.get(4..6)?.parse::<i64>().ok()? * 60;
+            if *sign == b'-' {
+                -ahead
+            } else {
+                ahead
+            }
+        }
+        _ => return None,
+    };
+    // The days from 1970 to a date, counted in 400-year eras that begin in March.
+    let year = if month <= 2 { year - 1 } else { year };
+    let (era, of_era) = (year.div_euclid(400), year.rem_euclid(400));
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// What a turn says while it runs.
+pub enum Heard {
+    /// A few words on what the agent is doing.
+    Doing(String),
+    /// How much of the account's usage limits is used.
+    Limits(Vec<Limit>),
+}
+
 /// One turn of one agent.
 pub struct Turn<'a> {
     pub provider: ProviderId,
@@ -491,6 +653,8 @@ struct Progress {
     error: Option<String>,
     /// The agent used a tool since it last wrote, so what it writes next starts its answer over.
     paused: bool,
+    /// What the CLI just said of the account's limits.
+    limits: Option<Vec<Limit>>,
 }
 
 fn clip(text: &str, length: usize) -> String {
@@ -525,6 +689,10 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 "text" => Some("Writing".to_owned()),
                 _ => None,
             }),
+            "rate_limit_event" => {
+                progress.limits = claude_limits(&event["rate_limit_info"]);
+                None
+            }
             "result" => {
                 progress.session = text_of(&event["session_id"]).or(progress.session.take());
                 if event["is_error"].as_bool() == Some(true) {
@@ -707,8 +875,8 @@ pub fn stop_all() {
     }
 }
 
-/// Runs one turn to its end. `note` hears what the agent is doing as it goes.
-pub async fn run(paths: &Paths, turn: Turn<'_>, mut note: impl FnMut(String)) -> Result<Reply, String> {
+/// Runs one turn to its end. `heard` gets what the agent is doing as it goes, and what its CLI says of its limits.
+pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) -> Result<Reply, String> {
     let facts = facts(turn.provider);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
     if !turn.folder.is_dir() {
@@ -741,7 +909,10 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut note: impl FnMut(String)) ->
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
         if let Some(doing) = read(turn.provider, &event, &mut progress) {
-            note(doing);
+            heard(Heard::Doing(doing));
+        }
+        if let Some(limits) = progress.limits.take() {
+            heard(Heard::Limits(limits));
         }
     }
     let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
@@ -886,6 +1057,52 @@ mod tests {
         assert_eq!(early.text.as_deref(), Some("All done."));
         let (failed, _) = feed(ProviderId::Grok, &[json!({"type": "error", "message": "Couldn't start session: ..."})]);
         assert_eq!(failed.error.as_deref(), Some("Couldn't start session: ..."));
+    }
+
+    /// The event is the shape Claude Code 2.1.337 gives it; the replies are the shapes in Codex's and Grok Build's
+    /// published source.
+    #[test]
+    fn limits_said() {
+        let (progress, _) = feed(
+            ProviderId::Claude,
+            &[
+                json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1900000000, "rateLimitType": "five_hour", "utilization": 0.42,
+                "unifiedWindows": {"five_hour": {"utilization": 0.42, "resetsAt": 1900000000}, "seven_day": {"utilization": 1.04, "resetsAt": 1900400000, "status": "rejected"}}}}),
+            ],
+        );
+        let limit = |minutes, used, resets_at| Limit { minutes, used, resets_at };
+        assert_eq!(progress.limits, Some(vec![limit(300, 42.0, Some(1900000000)), limit(10_080, 104.0, Some(1900400000))]));
+        let older = json!({"status": "allowed_warning", "resetsAt": 1900400000, "rateLimitType": "seven_day", "utilization": 0.8});
+        assert_eq!(claude_limits(&older), Some(vec![limit(10_080, 80.0, Some(1900400000))]));
+        assert_eq!(claude_limits(&json!({"status": "allowed"})), None);
+        let asked = json!({"session": {"total_cost_usd": 0}, "subscription_type": "max", "rate_limits_available": true, "behaviors": null,
+            "rate_limits": {"five_hour": {"utilization": 42, "utilization_precise": 41.6, "resets_at": "2001-09-09T01:46:40.000000+00:00"},
+                "seven_day": {"utilization": 7, "resets_at": null}, "seven_day_opus": null, "extra_usage": null}});
+        assert_eq!(claude_usage(&asked), Some(vec![limit(300, 41.6, Some(1_000_000_000)), limit(10_080, 7.0, None)]));
+        assert_eq!(claude_usage(&json!({"subscription_type": null, "rate_limits_available": false, "rate_limits": null})), Some(Vec::new()));
+        assert_eq!(claude_usage(&json!({})), None);
+
+        let codex = json!({"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 25, "windowDurationMins": 10080, "resetsAt": 1900400000},
+            "secondary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": null}, "planType": "plus"}, "rateLimitsByLimitId": null});
+        assert_eq!(codex_limits(&codex), Some(vec![limit(300, 7.0, None), limit(10_080, 25.0, Some(1900400000))]));
+        assert_eq!(codex_limits(&json!({"rateLimits": {"primary": null, "secondary": null}})), Some(Vec::new()));
+
+        let grok = json!({"config": {"creditUsagePercent": 12.5, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2001-09-09T01:46:40Z"}}});
+        assert_eq!(grok_limits(&grok), Some(vec![limit(10_080, 12.5, Some(1_000_000_000))]));
+        let monthly = json!({"result": {"config": {"creditUsagePercent": 3.0, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_MONTHLY"}}}});
+        assert_eq!(grok_limits(&monthly), Some(vec![limit(43_200, 3.0, None)]));
+        assert_eq!(grok_limits(&json!({"config": null})), None);
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(seconds_of("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(seconds_of("2000-01-01T00:00:00Z"), Some(946_684_800));
+        assert_eq!(seconds_of("2001-09-09T01:46:40.123456Z"), Some(1_000_000_000));
+        assert_eq!(seconds_of("2001-09-09T03:46:40+02:00"), Some(1_000_000_000));
+        assert_eq!(seconds_of("2001-09-08T20:16:40-05:30"), Some(1_000_000_000));
+        assert_eq!(seconds_of("2024-02-29T12:00:00Z"), Some(1_709_208_000));
+        assert_eq!(seconds_of("next week"), None);
     }
 
     #[test]
