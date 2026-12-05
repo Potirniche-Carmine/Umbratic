@@ -1,0 +1,15 @@
+.DS_Store
+node_modules/
+target/
+build/
+dist/
+.bundle/
+vendor/bundle/
+macos/Pods/
+macos/build/
+macos/.xcode.env.local
+*.xcuserstate
+xcuserdata/
+.env
+.env.*
+*.sqlite*
