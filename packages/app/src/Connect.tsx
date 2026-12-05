@@ -101,7 +101,8 @@ export function NoFolder({onAdd}: {onAdd: () => void}) {
 
 const useStyles = themed(colors => StyleSheet.create({
   page: {flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 32},
-  column: {width: 440, maxWidth: '100%', alignItems: 'stretch'},
+  // Wide enough for the longest install command on one line.
+  column: {width: 620, maxWidth: '100%', alignItems: 'stretch'},
   center: {alignItems: 'center'},
   logo: {width: 32, height: 40, alignSelf: 'center'},
   title: {fontSize: 20, fontWeight: '600', color: colors.text, textAlign: 'center', marginTop: 18, marginBottom: 22},
