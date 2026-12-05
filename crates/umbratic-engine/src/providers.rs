@@ -1,0 +1,650 @@
+//! The three CLIs: finding them on this computer, and running one headless turn of each.
+//!
+//! Each CLI keeps its own harness: its tools, its sandbox, its saved sessions. A turn here is one run of
+//! `claude -p`, `codex exec` or `agy -p` that continues the agent's session, so the CLI's prompt cache is reused.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+use crate::model::{Access, Model, Provider, ProviderId};
+
+/// The model a CLI picks by itself: no model is named on its command line.
+pub const DEFAULT_MODEL: &str = "default";
+
+struct Facts {
+    name: &'static str,
+    agent: &'static str,
+    cli: &'static str,
+    install: &'static str,
+    sign_in: &'static str,
+    /// The arguments that start the CLI's sign-in without a terminal, when it has such a command.
+    sign_in_arguments: Option<&'static [&'static str]>,
+}
+
+fn facts(id: ProviderId) -> Facts {
+    let windows = cfg!(windows);
+    match id {
+        ProviderId::Claude => Facts {
+            name: "Claude Code",
+            agent: "Claude",
+            cli: "claude",
+            install: if windows { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" },
+            sign_in: "claude auth login",
+            sign_in_arguments: Some(&["auth", "login"]),
+        },
+        ProviderId::Codex => Facts {
+            name: "Codex",
+            agent: "Codex",
+            cli: "codex",
+            install: "npm install -g @openai/codex",
+            sign_in: "codex login",
+            sign_in_arguments: Some(&["login"]),
+        },
+        // Antigravity signs in only inside its own terminal interface.
+        ProviderId::Antigravity => Facts {
+            name: "Antigravity",
+            agent: "Antigravity",
+            cli: "agy",
+            install: if windows {
+                "irm https://antigravity.google/cli/install.ps1 | iex"
+            } else {
+                "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+            },
+            sign_in: "agy",
+            sign_in_arguments: None,
+        },
+    }
+}
+
+/// What an agent run by this provider is called in a chat.
+pub fn agent_name(id: ProviderId) -> String {
+    facts(id).agent.to_owned()
+}
+
+pub fn sign_in_arguments(id: ProviderId) -> Option<&'static [&'static str]> {
+    facts(id).sign_in_arguments
+}
+
+/// Where commands are looked for. An app started from the Dock gets a bare PATH, so the person's shell is asked
+/// for theirs, and the places the three CLIs install into are added.
+pub struct Paths {
+    directories: Vec<PathBuf>,
+    joined: OsString,
+}
+
+pub fn home() -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+impl Paths {
+    pub async fn resolve(ask_shell: bool) -> Paths {
+        let mut directories: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        if ask_shell {
+            directories.extend(shell_path().await);
+        }
+        let home = home();
+        directories.extend([".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"].map(|place| home.join(place)));
+        if cfg!(unix) {
+            directories.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+        }
+        let mut seen = HashSet::new();
+        directories.retain(|directory| !directory.as_os_str().is_empty() && seen.insert(directory.clone()));
+        let joined = std::env::join_paths(&directories).unwrap_or_default();
+        Paths { directories, joined }
+    }
+
+    pub fn find(&self, command: &str) -> Option<PathBuf> {
+        let names: Vec<String> = if cfg!(windows) { vec![format!("{command}.exe"), format!("{command}.cmd")] } else { vec![command.to_owned()] };
+        self.directories.iter().flat_map(|directory| names.iter().map(move |name| directory.join(name))).find(|file| file.is_file())
+    }
+
+    fn command(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.env("PATH", &self.joined).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        command
+    }
+
+    /// Runs a short command to its end: whether it succeeded, and what it printed.
+    async fn output(&self, program: &Path, arguments: &[&str], limit: Duration) -> Option<(bool, String)> {
+        let run = self.command(program).args(arguments).output();
+        let output = tokio::time::timeout(limit, run).await.ok()?.ok()?;
+        Some((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
+    }
+
+    /// A long-running command with its output piped, such as a CLI's sign-in.
+    pub fn spawn(&self, program: &Path, arguments: &[&str]) -> std::io::Result<tokio::process::Child> {
+        self.command(program).args(arguments).spawn()
+    }
+}
+
+#[cfg(unix)]
+async fn shell_path() -> Vec<PathBuf> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+    let mut command = Command::new(shell);
+    command.args(["-ilc", "printf '\\n__PATH__%s__PATH__\\n' \"$PATH\""]).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), command.output()).await else { return Vec::new() };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let path = text.split("__PATH__").nth(1).unwrap_or_default();
+    std::env::split_paths(path).collect()
+}
+
+#[cfg(not(unix))]
+async fn shell_path() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+const QUICK: Duration = Duration::from_secs(15);
+
+/// Looks for one CLI: whether it is installed, signed in, and what it can run.
+pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
+    let facts = facts(id);
+    let mut provider = Provider {
+        id,
+        name: facts.name.to_owned(),
+        agent: facts.agent.to_owned(),
+        cli: facts.cli.to_owned(),
+        installed: false,
+        version: None,
+        signed_in: false,
+        models: Vec::new(),
+        install: facts.install.to_owned(),
+        sign_in: facts.sign_in.to_owned(),
+        can_sign_in: facts.sign_in_arguments.is_some(),
+        signing_in: false,
+        link: None,
+        error: None,
+    };
+    let Some(program) = paths.find(facts.cli) else { return provider };
+    provider.installed = true;
+    let (version, listed) = tokio::join!(paths.output(&program, &["--version"], QUICK), models(id, paths, &program));
+    provider.version = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
+    // Antigravity has no command that says whether it is signed in; it lists its models only when it is.
+    provider.signed_in = if id == ProviderId::Antigravity { listed.is_some() } else { signed_in(id, paths).await };
+    provider.models = std::iter::once(Model { id: DEFAULT_MODEL.to_owned(), label: "Default".to_owned() }).chain(listed.unwrap_or_default()).collect();
+    provider
+}
+
+/// Asks a CLI whether it is signed in.
+pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
+    let Some(program) = paths.find(facts(id).cli) else { return false };
+    match id {
+        // `claude auth status` prints {"loggedIn": true, …}.
+        ProviderId::Claude => paths
+            .output(&program, &["auth", "status"], QUICK)
+            .await
+            .is_some_and(|(succeeded, text)| serde_json::from_str::<Value>(&text).ok().and_then(|status| status["loggedIn"].as_bool()).unwrap_or(succeeded)),
+        ProviderId::Codex => paths.output(&program, &["login", "status"], QUICK).await.is_some_and(|(succeeded, _)| succeeded),
+        ProviderId::Antigravity => models(id, paths, &program).await.is_some(),
+    }
+}
+
+async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Model>> {
+    let model = |id: &str, label: &str| Model { id: id.to_owned(), label: label.to_owned() };
+    match id {
+        // Claude Code names its newest models by these aliases and has no command that lists them.
+        ProviderId::Claude => Some(vec![model("fable", "Fable"), model("opus", "Opus"), model("sonnet", "Sonnet"), model("haiku", "Haiku")]),
+        ProviderId::Codex => {
+            let mut catalog = paths.output(program, &["debug", "models"], QUICK).await;
+            if !catalog.as_ref().is_some_and(|(succeeded, _)| *succeeded) {
+                catalog = paths.output(program, &["debug", "models", "--bundled"], QUICK).await;
+            }
+            let catalog: Value = serde_json::from_str(&catalog?.1).ok()?;
+            let listed = catalog["models"].as_array()?.iter().filter(|entry| entry["visibility"].as_str().is_none_or(|shown| shown == "list"));
+            Some(listed.filter_map(|entry| Some(model(entry["slug"].as_str()?, entry["display_name"].as_str().or(entry["slug"].as_str())?))).collect())
+        }
+        ProviderId::Antigravity => {
+            let (succeeded, text) = paths.output(program, &["models"], QUICK).await?;
+            let listed: Vec<Model> = text.lines().filter_map(agy_model).collect();
+            (succeeded && !listed.is_empty()).then_some(listed)
+        }
+    }
+}
+
+/// One line of `agy models`: a slug, then its label.
+fn agy_model(line: &str) -> Option<Model> {
+    let (slug, label) = line.trim().split_once(char::is_whitespace)?;
+    let is_slug = slug.contains('-') && slug.chars().all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || matches!(letter, '-' | '.'));
+    is_slug.then(|| Model { id: slug.to_owned(), label: label.trim().to_owned() })
+}
+
+/// One turn of one agent.
+pub struct Turn<'a> {
+    pub provider: ProviderId,
+    pub model: &'a str,
+    pub access: Access,
+    pub folder: &'a Path,
+    /// The CLI session to continue, or none to start one.
+    pub session: Option<&'a str>,
+    pub prompt: &'a str,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    pub session: Option<String>,
+}
+
+/// The command line of a turn, and whether the prompt goes in on stdin.
+fn arguments(turn: &Turn) -> (Vec<String>, bool) {
+    let mut arguments: Vec<String> = Vec::new();
+    let mut add = |words: &[&str]| arguments.extend(words.iter().map(|word| (*word).to_owned()));
+    let model = (turn.model != DEFAULT_MODEL && !turn.model.is_empty()).then_some(turn.model);
+    match turn.provider {
+        ProviderId::Claude => {
+            add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--permission-mode"]);
+            add(&[match turn.access {
+                Access::Read => "manual",
+                Access::Auto => "auto",
+                Access::Full => "bypassPermissions",
+            }]);
+            if let Some(model) = model {
+                add(&["--model", model]);
+            }
+            if let Some(session) = turn.session {
+                add(&["--resume", session]);
+            }
+            (arguments, true)
+        }
+        ProviderId::Codex => {
+            add(&["exec", "--json", "--skip-git-repo-check", "--color", "never", "-c", "approval_policy=\"never\""]);
+            match turn.access {
+                Access::Read => add(&["--sandbox", "read-only"]),
+                Access::Auto => add(&["--sandbox", "workspace-write"]),
+                Access::Full => add(&["--dangerously-bypass-approvals-and-sandbox"]),
+            }
+            if let Some(model) = model {
+                add(&["--model", model]);
+            }
+            // What applies to the whole run goes before `resume`; `-` reads the prompt from stdin.
+            if let Some(session) = turn.session {
+                add(&["resume", session]);
+            }
+            add(&["-"]);
+            (arguments, true)
+        }
+        ProviderId::Antigravity => {
+            add(&["-p", turn.prompt, "--output-format", "stream-json"]);
+            match turn.access {
+                Access::Read => add(&["--mode", "plan"]),
+                Access::Auto => add(&["--mode", "auto"]),
+                Access::Full => add(&["--dangerously-skip-permissions"]),
+            }
+            if let Some(model) = model {
+                add(&["--model", model]);
+            }
+            if let Some(session) = turn.session {
+                add(&["--conversation", session]);
+            }
+            (arguments, false)
+        }
+    }
+}
+
+/// What a turn has said so far.
+#[derive(Default)]
+struct Progress {
+    session: Option<String>,
+    text: Option<String>,
+    error: Option<String>,
+}
+
+fn clip(text: &str, length: usize) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= length {
+        line.to_owned()
+    } else {
+        format!("{}…", line.chars().take(length).collect::<String>())
+    }
+}
+
+fn file_name(path: &Value) -> String {
+    let path = path.as_str().unwrap_or_default();
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
+}
+
+fn text_of(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned).filter(|text| !text.is_empty())
+}
+
+/// Reads one line of a CLI's event stream. Returns a few words on what the agent is doing, when the line says.
+fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<String> {
+    match provider {
+        ProviderId::Claude => match event["type"].as_str()? {
+            "system" => {
+                progress.session = text_of(&event["session_id"]).or(progress.session.take());
+                None
+            }
+            "assistant" => event["message"]["content"].as_array()?.iter().rev().find_map(|block| match block["type"].as_str()? {
+                "tool_use" => Some(claude_tool(block["name"].as_str().unwrap_or_default(), &block["input"])),
+                "thinking" => Some("Thinking".to_owned()),
+                "text" => Some("Writing".to_owned()),
+                _ => None,
+            }),
+            "result" => {
+                progress.session = text_of(&event["session_id"]).or(progress.session.take());
+                if event["is_error"].as_bool() == Some(true) {
+                    progress.error = text_of(&event["result"]).or(text_of(&event["subtype"]));
+                } else {
+                    progress.text = Some(event["result"].as_str().unwrap_or_default().to_owned());
+                }
+                None
+            }
+            _ => None,
+        },
+        ProviderId::Codex => match event["type"].as_str()? {
+            "thread.started" => {
+                progress.session = text_of(&event["thread_id"]);
+                None
+            }
+            "item.started" | "item.updated" | "item.completed" => {
+                let item = &event["item"];
+                match item["type"].as_str()? {
+                    "agent_message" => {
+                        progress.text = text_of(&item["text"]).or(progress.text.take());
+                        Some("Writing".to_owned())
+                    }
+                    "reasoning" => Some("Thinking".to_owned()),
+                    "command_execution" => Some(format!("Running {}", clip(item["command"].as_str().unwrap_or_default(), 60))),
+                    "file_change" => Some("Editing files".to_owned()),
+                    "web_search" => Some("Searching the web".to_owned()),
+                    "todo_list" => Some("Planning".to_owned()),
+                    _ => None,
+                }
+            }
+            "turn.failed" => {
+                progress.error = text_of(&event["error"]["message"]).or(Some("The turn failed.".to_owned()));
+                None
+            }
+            "error" => {
+                progress.error = text_of(&event["message"]).or(Some("The turn failed.".to_owned()));
+                None
+            }
+            _ => None,
+        },
+        ProviderId::Antigravity => match event["event"].as_str()? {
+            "init" => {
+                progress.session = text_of(&event["conversation_id"]).or(progress.session.take());
+                None
+            }
+            "step_update" => {
+                let step = &event["step_update"];
+                progress.session = text_of(&step["conversation_id"]).or(progress.session.take());
+                match step["step_type"].as_str()? {
+                    "tool" => Some(match step["tool_info"]["parameters"]["CommandLine"].as_str() {
+                        Some(command) => format!("Running {}", clip(command, 60)),
+                        None => format!("Using {}", step["tool_name"].as_str().unwrap_or("a tool")),
+                    }),
+                    "agent_response" => Some("Writing".to_owned()),
+                    _ => None,
+                }
+            }
+            "result" => {
+                let result = &event["result"];
+                progress.session = text_of(&result["conversation_id"]).or(progress.session.take());
+                if result["status"].as_str() == Some("SUCCESS") {
+                    progress.text = Some(result["response"].as_str().unwrap_or_default().to_owned());
+                } else {
+                    progress.error = text_of(&result["error"]).or(text_of(&result["status"])).or(Some("The turn failed.".to_owned()));
+                }
+                None
+            }
+            _ => None,
+        },
+    }
+}
+
+fn claude_tool(name: &str, input: &Value) -> String {
+    match name {
+        "Bash" | "PowerShell" => {
+            text_of(&input["description"]).unwrap_or_else(|| format!("Running {}", clip(input["command"].as_str().unwrap_or_default(), 60)))
+        }
+        "Read" => format!("Reading {}", file_name(&input["file_path"])),
+        "Edit" | "Write" | "MultiEdit" => format!("Editing {}", file_name(&input["file_path"])),
+        "NotebookEdit" => format!("Editing {}", file_name(&input["notebook_path"])),
+        "Grep" | "Glob" => "Searching the folder".to_owned(),
+        "WebSearch" | "WebFetch" => "Searching the web".to_owned(),
+        "Task" | "Agent" => "Working with a sub-agent".to_owned(),
+        _ => format!("Using {name}"),
+    }
+}
+
+/// The CLIs running now, each in its own process group, so a stopped turn takes what it started with it.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+struct Running(Option<u32>);
+
+impl Running {
+    fn of(child: &tokio::process::Child) -> Running {
+        let id = child.id();
+        if let Some(id) = id {
+            RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(id);
+        }
+        Running(id)
+    }
+
+    /// The CLI ended by itself: nothing is left to stop.
+    fn ended(mut self) {
+        self.forget();
+    }
+
+    fn forget(&mut self) -> Option<u32> {
+        let id = self.0.take()?;
+        RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|running| *running != id);
+        Some(id)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(id) = self.forget() {
+            stop_group(id);
+        }
+    }
+}
+
+fn stop_group(id: u32) {
+    #[cfg(unix)]
+    // SAFETY: `killpg` only sends a signal; the group was created by this program for the CLI it started.
+    unsafe {
+        libc::killpg(id as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = id;
+}
+
+/// Stops every CLI still running. Called as the engine exits.
+pub fn stop_all() {
+    for id in std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())) {
+        stop_group(id);
+    }
+}
+
+/// Runs one turn to its end. `note` hears what the agent is doing as it goes.
+pub async fn run(paths: &Paths, turn: Turn<'_>, mut note: impl FnMut(String)) -> Result<Reply, String> {
+    let facts = facts(turn.provider);
+    let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
+    if !turn.folder.is_dir() {
+        return Err(format!("The folder {} is not there.", turn.folder.display()));
+    }
+    let (arguments, prompt_on_stdin) = arguments(&turn);
+    let mut command = paths.command(&program);
+    command.args(arguments).current_dir(turn.folder);
+    if prompt_on_stdin {
+        command.stdin(Stdio::piped());
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|error| format!("{} could not be started: {error}.", facts.name))?;
+    let running = Running::of(&child);
+
+    if let Some(mut stdin) = child.stdin.take() {
+        // A CLI that exits before reading its prompt says why on its own; that is what gets reported.
+        let _ = stdin.write_all(turn.prompt.as_bytes()).await;
+    }
+    let mut complaints = child.stderr.take().expect("stderr is piped");
+    let complaints = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = complaints.read_to_string(&mut text).await;
+        text
+    });
+
+    let mut progress = Progress::default();
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+        if let Some(doing) = read(turn.provider, &event, &mut progress) {
+            note(doing);
+        }
+    }
+    let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
+    running.ended();
+    let complaints = complaints.await.unwrap_or_default();
+
+    if let Some(error) = progress.error {
+        return Err(format!("{} could not finish its turn: {}", facts.name, clip_end(&error)));
+    }
+    match progress.text {
+        Some(text) if !text.trim().is_empty() => Ok(Reply { text: text.trim().to_owned(), session: progress.session }),
+        _ if status.success() => Err(format!("{} ended its turn without an answer.", facts.name)),
+        _ => Err(format!("{} could not run: {}", facts.name, clip_end(&complaints))),
+    }
+}
+
+/// The end of what a CLI complained about: the last lines say what went wrong.
+fn clip_end(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return "it gave no reason.".to_owned();
+    }
+    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(6)..].join("\n");
+    if tail.chars().count() > 600 {
+        tail.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect()
+    } else {
+        tail
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn feed(provider: ProviderId, lines: &[Value]) -> (Progress, Vec<String>) {
+        let mut progress = Progress::default();
+        let notes = lines.iter().filter_map(|line| read(provider, line, &mut progress)).collect();
+        (progress, notes)
+    }
+
+    #[test]
+    fn claude_stream() {
+        let (progress, notes) = feed(
+            ProviderId::Claude,
+            &[
+                json!({"type": "system", "subtype": "init", "session_id": "s-1"}),
+                json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "npm test", "description": "Run the tests"}}]}}),
+                json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/work/src/app.ts"}}]}}),
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done.", "session_id": "s-1"}),
+            ],
+        );
+        assert_eq!(notes, ["Run the tests", "Editing app.ts", "Writing"]);
+        assert_eq!((progress.text.as_deref(), progress.session.as_deref(), progress.error), (Some("Done."), Some("s-1"), None));
+    }
+
+    #[test]
+    fn claude_error() {
+        let (progress, _) =
+            feed(ProviderId::Claude, &[json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "Not logged in"})]);
+        assert_eq!(progress.error.as_deref(), Some("Not logged in"));
+    }
+
+    /// The lines are the ones in Codex's documentation of `codex exec --json`.
+    #[test]
+    fn codex_stream() {
+        let (progress, notes) = feed(
+            ProviderId::Codex,
+            &[
+                json!({"type": "thread.started", "thread_id": "0199a213-81c0-7800-8aa1-bbab2a035a53"}),
+                json!({"type": "turn.started"}),
+                json!({"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "bash -lc ls", "status": "in_progress"}}),
+                json!({"type": "item.completed", "item": {"id": "item_3", "type": "agent_message", "text": "Repo contains docs, sdk, and examples directories."}}),
+                json!({"type": "turn.completed", "usage": {"input_tokens": 24763, "cached_input_tokens": 24448, "output_tokens": 122}}),
+            ],
+        );
+        assert_eq!(notes, ["Running bash -lc ls", "Writing"]);
+        assert_eq!(progress.text.as_deref(), Some("Repo contains docs, sdk, and examples directories."));
+        assert_eq!(progress.session.as_deref(), Some("0199a213-81c0-7800-8aa1-bbab2a035a53"));
+        let (failed, _) = feed(ProviderId::Codex, &[json!({"type": "turn.failed", "error": {"message": "usage limit reached"}})]);
+        assert_eq!(failed.error.as_deref(), Some("usage limit reached"));
+    }
+
+    /// The lines are the ones in Antigravity's documentation of `agy -p --output-format stream-json`.
+    #[test]
+    fn antigravity_stream() {
+        let id = "c3b66b04-872b-4fbe-a3a4-058a026ef20a";
+        let (progress, notes) = feed(
+            ProviderId::Antigravity,
+            &[
+                json!({"event": "init", "conversation_id": id, "init": {"cwd": "/home/user/project", "tools": ["run_command"], "permission_mode": "request-review"}}),
+                json!({"event": "step_update", "step_update": {"conversation_id": id, "step_index": 0, "state": "DONE", "step_type": "user_input"}}),
+                json!({"event": "step_update", "step_update": {"conversation_id": id, "step_index": 4, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "echo hello_headless_demo"}, "output": "hello_headless_demo\r\n"}}}),
+                json!({"event": "step_update", "step_update": {"conversation_id": id, "step_index": 5, "state": "DONE", "step_type": "agent_response", "text_delta": "Git rebase rewrites history.\n"}}),
+                json!({"event": "result", "result": {"conversation_id": id, "status": "SUCCESS", "response": "Git rebase rewrites history.\n", "num_turns": 1}}),
+            ],
+        );
+        assert_eq!(notes, ["Running echo hello_headless_demo", "Writing"]);
+        assert_eq!((progress.text.as_deref(), progress.session.as_deref()), (Some("Git rebase rewrites history.\n"), Some(id)));
+        let (failed, _) = feed(
+            ProviderId::Antigravity,
+            &[json!({"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "", "error": "authentication required"}})],
+        );
+        assert_eq!(failed.error.as_deref(), Some("authentication required"));
+    }
+
+    #[test]
+    fn command_lines() {
+        let folder = Path::new("/work");
+        let turn = |provider, access, session| Turn { provider, model: "m", access, folder, session, prompt: "Do it." };
+        let line = |turn: Turn| arguments(&turn).0.join(" ");
+        assert_eq!(
+            line(turn(ProviderId::Claude, Access::Auto, Some("s-1"))),
+            "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --resume s-1"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Codex, Access::Auto, Some("t-1"))),
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model m resume t-1 -"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Codex, Access::Read, None)),
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox read-only --model m -"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Antigravity, Access::Full, Some("c-1"))),
+            "-p Do it. --output-format stream-json --dangerously-skip-permissions --model m --conversation c-1"
+        );
+        let default = Turn { model: DEFAULT_MODEL, ..turn(ProviderId::Claude, Access::Read, None) };
+        assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode manual");
+    }
+
+    #[test]
+    fn antigravity_models() {
+        let listed: Vec<Model> = "Available models:\n  gemini-4-neon-high   Gemini 4 Neon (High)\ngemini-3.8-flash-medium  Gemini 3.8 Flash (Medium)\n"
+            .lines()
+            .filter_map(agy_model)
+            .collect();
+        assert_eq!(
+            listed.iter().map(|model| (model.id.as_str(), model.label.as_str())).collect::<Vec<_>>(),
+            [("gemini-4-neon-high", "Gemini 4 Neon (High)"), ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)")]
+        );
+    }
+}

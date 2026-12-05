@@ -1,18 +1,26 @@
-# Repository Map
+# Umbratic
 
-| Path | Contents |
-| --- | --- |
-| `apps/desktop/` | Electron, React, and TypeScript desktop app |
-| `apps/desktop/native/` | Rust file-search helper |
-| `packages/runner/` | Rust workspace runner |
-| `packages/code-index/` | Rust workspace-graph producer |
-| `packages/pdf/` | Rust PDF text extractor |
-| `packages/artifacts/` | Rust spreadsheet sidecar |
-| `infrastructure/veil/` | Go model gateway |
-| `infrastructure/veil-console/` | Go administration service |
-| `scripts/` | Repository build, test, and release helpers |
+Umbratic runs a team of coding agents in one chat. A person adds a folder, opens a workstream in it and writes to the team's orchestrator; the orchestrator hands tasks to workers, QA verifies each worker's result, and the orchestrator answers. The agents are the Claude Code, Codex and Antigravity CLIs in their headless modes: Umbratic adds no model, tool or sandbox of its own.
 
-## Verification
+Three parts. The engine, `crates/umbratic-engine`, is a Rust program that keeps everything and runs the teams. The interface, `packages/app`, is React Native and the same in every host. A host starts the engine and shows the interface: `macos` with `native/macos` is the Mac app, and `native/shared` is what a Windows host will share with it. `apps/web` builds the interface for a browser as a preview for development; it is not a product.
 
-For code changes, run `npm run test:all` from the repository root.
-Run the nearest relevant build, lint, packaging, or formatting check if the root suite does not cover the change.
+## Architecture
+
+- **The engine owns the state and the work.** Folders, workstreams, teams, messages, settings and every agent's CLI session are in one SQLite file. The interface keeps nothing: it shows the engine's snapshot and events and asks for changes.
+- **One contract.** `packages/app/src/protocol.ts` and `crates/umbratic-engine/src/model.rs` hold the same shapes. Change them together.
+- **The link is sealed.** One WebSocket on `127.0.0.1`. The host reads the engine's address and a 256-bit key from the engine's first line and hands both to the interface; every frame is AES-256-GCM under keys derived from that key (`link.rs`, `link.ts`, described at the top of `protocol.ts`). The key never goes on a command line, into a file or into a log. The engine listens on no other address: syncing between devices and remote control, when they come, get their own design with a key exchange, not a wider door here.
+- **A team is words between CLIs.** `team.rs` holds what each agent is told and how a reply is read: a line that starts with `@handle` hands a task to that teammate, a worker's report goes to QA until QA writes `VERDICT: PASS`, its rounds run out, or the worker answers `BLOCKED:` because the task itself has to change, the results of a round return to the orchestrator together, and a reply with no such line is the answer. The handles are `orchestrator`, `worker-1`…, `qa`. `engine.rs` runs the turns. `tests/team.rs` plays a whole run with stand-ins for the three CLIs: keep it passing.
+- **The CLIs do the agent work.** `providers.rs` is the only place that knows a CLI's command line and what it prints. Each agent continues its own CLI session turn after turn, which is what keeps the provider's prompt cache warm, takes one turn at a time, and works in the workstream's folder with the access its team was given. Signing in is the CLI's own: Umbratic never asks for, reads or stores a provider's credentials. A new provider, such as local models through llama.cpp, is a new `ProviderId` and its cases in `providers.rs`.
+- **Data stays in one folder.** `~/Library/Application Support/Umbratic` on a Mac, or the folder in `UMBRATIC_HOME`, and nowhere else: no user defaults, no cache or log beside it, nothing written into the folders the agents work in. The app people install writes no log; what went wrong is said on screen.
+- **One interface.** The main window follows the owner's design: the title bar with the logo, the folder and the workstream; the chat; the composer with the team's pill. Colours come from `colors.ts` alone, for light and dark. A keyboard shortcut is a row in `shortcuts.ts`; a setting is a field of `Settings`, kept by the engine. Keep it simple: no extra captions, explanations or sections.
+- **Releases come from this repository.** The app updates itself from this repository's GitHub releases (`updates.ts`, `native/macos/UMUpdater.mm`): it asks only this repository's releases, and installs only a download whose checksum and signature it has verified. `version` in `package.json` is the version; `npm run version:prepare -- X.Y.Z` sets it everywhere and `npm run check:version` checks.
+
+## How to work
+
+- Work on a `feature/<name>` or `bugfix/<name>` branch and merge it into the branch of the release it ships in, `release/X.Y.Z`. A release is cut from its release branch with `npm run release -- X.Y.Z`. Do not tag, publish or release unless the user asks.
+- Commit each finished part with its checks passing, not one commit at the end. Never leave finished work uncommitted when you stop, hand off or ask a question.
+- Check a change with the lightest test that shows it works: `npm run typecheck`, `npm run test:rust`, `npm run test:ui`, `npm run test:native`, `npm run test:release`. `npm run preview` shows the interface in a browser against the real engine. Say plainly what could not be built or looked at: the Mac app builds only on a Mac (`npm run build:macos`).
+- Update `CHANGELOG.md` in the same commit as every change a person using Umbratic can see or feel, under the version it will ship in, and keep `docs/releases/<version>.md` saying the same. Write for that person: what they do and what happens, with the button or key by its name on screen. Leave out refactors.
+- Prefer the plain way. A fix that needs a second mechanism to correct the first is a sign to take the first one out.
+- Keep the repository small: no planning or analysis documents, no notes about work in progress. What the code cannot say goes in a comment beside it; what the product is goes in `README.md`.
+- Ask the user's decisions as clickable prompts, recommended option first.

@@ -1,0 +1,167 @@
+//! The seal on everything the interface and the engine say to each other. `packages/app/src/link.ts` is the other
+//! end and `packages/app/src/protocol.ts` describes the exchange.
+//!
+//! The app that starts the engine reads a 256-bit key from the engine's first line and hands it to its interface;
+//! the key itself never crosses the socket. Each side opens with 32 random bytes, both keys of a connection come
+//! from the launch's key and those bytes (HKDF-SHA256), and every later frame is AES-256-GCM under a counter. A
+//! frame that does not open ends the connection, so a program without the key can neither read nor say anything.
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use hkdf::Hkdf;
+use serde_json::{json, Value};
+use sha2::Sha256;
+
+pub const VERSION: u64 = 1;
+const FROM_INTERFACE: &[u8] = b"umbratic interface";
+const FROM_ENGINE: &[u8] = b"umbratic engine";
+
+fn random() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("the system has no source of random numbers");
+    bytes
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+    let text = text.as_bytes();
+    text.len().is_multiple_of(2).then(|| text.chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect())?
+}
+
+/// JSON with every character outside ASCII written as `\uXXXX`, so the interface needs no UTF-8 decoder.
+fn ascii(json: &str) -> String {
+    if json.is_ascii() {
+        return json.to_owned();
+    }
+    let mut plain = String::with_capacity(json.len() + 16);
+    for character in json.chars() {
+        if character.is_ascii() {
+            plain.push(character);
+        } else {
+            let mut units = [0u16; 2];
+            plain.extend(character.encode_utf16(&mut units).iter().map(|unit| format!("\\u{unit:04x}")));
+        }
+    }
+    plain
+}
+
+/// The key of one launch of the engine.
+pub struct Key([u8; 32]);
+
+impl Key {
+    pub fn new() -> Key {
+        Key(random())
+    }
+
+    /// As the app that started the engine passes it to its interface.
+    pub fn hex(&self) -> String {
+        hex(&self.0)
+    }
+
+    /// The engine's side of a connection: its opening line, and the two ends that line and the interface's make.
+    /// `None` when the interface's opening line is not one.
+    pub fn accept(&self, opening: &str) -> Option<(String, Sealer, Opener)> {
+        let opening: Value = serde_json::from_str(opening).ok()?;
+        let theirs = unhex(opening["salt"].as_str()?).filter(|salt| salt.len() == 32 && opening["umbratic"] == VERSION)?;
+        let ours = random();
+        let (to_engine, to_interface) = self.derive(&theirs, &ours);
+        Some((json!({"umbratic": VERSION, "salt": hex(&ours)}).to_string(), Sealer { cipher: to_interface, sent: 0 }, Opener { cipher: to_engine, opened: 0 }))
+    }
+
+    /// The keys for what the interface sends and for what the engine sends.
+    fn derive(&self, interface_salt: &[u8], engine_salt: &[u8]) -> (Aes256Gcm, Aes256Gcm) {
+        let schedule = Hkdf::<Sha256>::new(Some(&[interface_salt, engine_salt].concat()), &self.0);
+        let cipher = |direction: &[u8]| {
+            let mut key = [0u8; 32];
+            schedule.expand(direction, &mut key).expect("32 bytes is a length HKDF-SHA256 gives");
+            Aes256Gcm::new(&key.into())
+        };
+        (cipher(FROM_INTERFACE), cipher(FROM_ENGINE))
+    }
+}
+
+impl Default for Key {
+    fn default() -> Self {
+        Key::new()
+    }
+}
+
+fn nonce(counter: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_be_bytes());
+    nonce
+}
+
+/// Seals what the engine sends on one connection.
+pub struct Sealer {
+    cipher: Aes256Gcm,
+    sent: u64,
+}
+
+impl Sealer {
+    pub fn seal(&mut self, json: &str) -> String {
+        let sealed = self.cipher.encrypt(Nonce::from_slice(&nonce(self.sent)), ascii(json).as_bytes()).expect("a frame is far below what AES-GCM can seal");
+        self.sent += 1;
+        hex(&sealed)
+    }
+}
+
+/// Opens what the interface sends on one connection, in the order it was sent.
+pub struct Opener {
+    cipher: Aes256Gcm,
+    opened: u64,
+}
+
+impl Opener {
+    /// What a frame holds. `None` for anything the holder of the key did not seal as this connection's next frame.
+    pub fn open(&mut self, frame: &str) -> Option<Vec<u8>> {
+        let plain = self.cipher.decrypt(Nonce::from_slice(&nonce(self.opened)), unhex(frame)?.as_slice()).ok()?;
+        self.opened += 1;
+        Some(plain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The interface's side, as `link.ts` does it.
+    fn interface(key: &Key, salt: &[u8; 32], reply: &str) -> (Aes256Gcm, Aes256Gcm) {
+        let reply: Value = serde_json::from_str(reply).unwrap();
+        key.derive(salt, &unhex(reply["salt"].as_str().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn both_ends_read_each_other_and_nobody_else() {
+        let key = Key::new();
+        let salt = random();
+        let (reply, mut sealer, mut opener) = key.accept(&json!({"umbratic": 1, "salt": hex(&salt)}).to_string()).unwrap();
+        let (to_engine, to_interface) = interface(&key, &salt, &reply);
+
+        let frame = sealer.seal(r#"{"event":"message","data":"héllo 🙂"}"#);
+        let plain = to_interface.decrypt(Nonce::from_slice(&nonce(0)), unhex(&frame).unwrap().as_slice()).unwrap();
+        assert!(plain.is_ascii());
+        assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap()["data"], "héllo 🙂");
+
+        let request = |counter: u64, text: &str| hex(&to_engine.encrypt(Nonce::from_slice(&nonce(counter)), text.as_bytes()).unwrap());
+        assert_eq!(opener.open(&request(0, r#"{"id":1}"#)).unwrap(), br#"{"id":1}"#);
+        // The same frame again, a frame out of order, and a frame under another launch's key all fail.
+        assert!(opener.open(&request(0, r#"{"id":1}"#)).is_none());
+        assert!(opener.open(&request(2, r#"{"id":3}"#)).is_none());
+        assert_eq!(opener.open(&request(1, r#"{"id":2}"#)).unwrap(), br#"{"id":2}"#);
+        let (_, _, mut stranger) = Key::new().accept(&json!({"umbratic": 1, "salt": hex(&salt)}).to_string()).unwrap();
+        assert!(stranger.open(&request(0, r#"{"id":1}"#)).is_none());
+    }
+
+    #[test]
+    fn an_opening_line_must_be_one() {
+        let key = Key::new();
+        assert!(key.accept("hello").is_none());
+        assert!(key.accept(r#"{"umbratic":1,"salt":"00"}"#).is_none());
+        assert!(key.accept(&json!({"umbratic": 2, "salt": hex(&random())}).to_string()).is_none());
+    }
+}

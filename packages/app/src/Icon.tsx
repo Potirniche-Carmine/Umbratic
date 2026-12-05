@@ -1,0 +1,34 @@
+import React from 'react';
+import ArrowUpIcon from 'lucide-react-native/icons/arrow-up';
+import CheckIcon from 'lucide-react-native/icons/check';
+import ChevronDownIcon from 'lucide-react-native/icons/chevron-down';
+import ChevronLeftIcon from 'lucide-react-native/icons/chevron-left';
+import ChevronRightIcon from 'lucide-react-native/icons/chevron-right';
+import CopyIcon from 'lucide-react-native/icons/copy';
+import UpIcon from 'lucide-react-native/icons/corner-left-up';
+import MoreIcon from 'lucide-react-native/icons/ellipsis';
+import ExternalIcon from 'lucide-react-native/icons/external-link';
+import FileIcon from 'lucide-react-native/icons/file';
+import FolderIcon from 'lucide-react-native/icons/folder';
+import PencilIcon from 'lucide-react-native/icons/pencil';
+import PlugIcon from 'lucide-react-native/icons/plug';
+import ResetIcon from 'lucide-react-native/icons/rotate-ccw';
+import SettingsIcon from 'lucide-react-native/icons/settings';
+import PlusIcon from 'lucide-react-native/icons/plus';
+import SearchIcon from 'lucide-react-native/icons/search';
+import TrashIcon from 'lucide-react-native/icons/trash-2';
+import CloseIcon from 'lucide-react-native/icons/x';
+
+// One import per icon keeps the rest of Lucide out of the bundle.
+const icons = {
+  arrowUp: ArrowUpIcon, check: CheckIcon, chevronDown: ChevronDownIcon, chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, copy: CopyIcon,
+  up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, pencil: PencilIcon,
+  plug: PlugIcon, plus: PlusIcon, reset: ResetIcon, settings: SettingsIcon, search: SearchIcon, trash: TrashIcon, close: CloseIcon,
+};
+
+export type IconName = keyof typeof icons;
+
+export function Icon({name, color, size = 16, stroke = 1.8}: {name: IconName; color: string; size?: number; stroke?: number}) {
+  const Glyph = icons[name];
+  return <Glyph accessible={false} size={size} color={color} strokeWidth={stroke} />;
+}

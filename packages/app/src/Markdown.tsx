@@ -1,0 +1,127 @@
+import React, {memo, type ReactNode} from 'react';
+import {ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import {mono} from './colors';
+import {themed, useTheme} from './theme';
+
+/**
+ * The part of Markdown agents write in chat, drawn with plain Text: paragraphs, **bold**, *italic*, `code`, fenced
+ * code, lists, headings as bold lines, links as their text, and @handle mentions tinted. Written here rather than
+ * taken from a library so it stays small and draws the same on every host.
+ */
+type Block =
+  | {type: 'paragraph'; text: string}
+  | {type: 'heading'; text: string}
+  | {type: 'code'; text: string}
+  | {type: 'list'; ordered: boolean; items: {marker: string; text: string}[]};
+
+/** How wide a paragraph may run before it wraps. */
+const PARAGRAPH_WIDTH = 520;
+
+const LIST_ITEM = /^\s*([-*+]|\d+[.)])\s+(.*)$/;
+
+export function parseBlocks(source: string): Block[] {
+  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const blocks: Block[] = [];
+  let paragraph: string[] = [];
+  const flush = () => { if (paragraph.length) { blocks.push({type: 'paragraph', text: paragraph.join('\n')}); paragraph = []; } };
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (/^\s*```/.test(line)) {
+      flush();
+      const code: string[] = [];
+      while (++index < lines.length && !/^\s*```/.test(lines[index])) code.push(lines[index]);
+      blocks.push({type: 'code', text: code.join('\n')});
+      continue;
+    }
+    const heading = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/.exec(line);
+    if (heading) { flush(); blocks.push({type: 'heading', text: heading[1]}); continue; }
+    const item = LIST_ITEM.exec(line);
+    if (item) {
+      flush();
+      const ordered = /\d/.test(item[1]);
+      const last = blocks[blocks.length - 1];
+      const entry = {marker: ordered ? item[1].replace(')', '.') : '•', text: item[2]};
+      if (last?.type === 'list' && last.ordered === ordered) last.items.push(entry);
+      else blocks.push({type: 'list', ordered, items: [entry]});
+      continue;
+    }
+    if (!line.trim()) { flush(); continue; }
+    // A line under a list item that is indented carries the item on.
+    const last = blocks[blocks.length - 1];
+    if (!paragraph.length && last?.type === 'list' && /^\s+\S/.test(line) && lines[index - 1]?.trim()) {
+      last.items[last.items.length - 1].text += ` ${line.trim()}`;
+      continue;
+    }
+    paragraph.push(line);
+  }
+  flush();
+  return blocks;
+}
+
+const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n]*?_)|(\[[^\]\n]+\]\([^)\s]+\))|(@[A-Za-z][\w-]*)/g;
+
+type InlineStyles = {code: TextStyle; bold: TextStyle; italic: TextStyle; mention: TextStyle};
+
+/** The runs of a line of text, each drawn with its style. */
+export function inline(text: string, styles: InlineStyles, key = ''): ReactNode[] {
+  const out: ReactNode[] = [];
+  let at = 0;
+  for (const match of text.matchAll(INLINE)) {
+    const start = match.index ?? 0;
+    const token = match[0];
+    // An @ inside a word (an e-mail address) is not a mention; an _ inside a word is not italic.
+    if ((match[6] || match[4]) && start > 0 && /\w/.test(text[start - 1])) continue;
+    if (start > at) out.push(text.slice(at, start));
+    const id = `${key}${start}`;
+    if (match[1]) out.push(<Text key={id} style={styles.code}>{token.slice(1, -1)}</Text>);
+    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`)}</Text>);
+    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`)}</Text>);
+    else if (match[5]) out.push(token.slice(1, token.indexOf('](')));
+    else out.push(<Text key={id} style={styles.mention}>{token}</Text>);
+    at = start + token.length;
+  }
+  if (at < text.length) out.push(text.slice(at));
+  return out;
+}
+
+export const Markdown = memo(function Markdown({body, style}: {body: string; style?: StyleProp<TextStyle>}) {
+  const styles = useStyles();
+  const blocks = parseBlocks(body);
+  return <View>
+    {blocks.map((block, index) => {
+      const gap = index === 0 ? 0 : block.type === 'list' ? 2 : block.type === 'heading' ? 12 : 10;
+      switch (block.type) {
+        case 'paragraph': return <Text key={index} selectable style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles)}</Text>;
+        case 'heading': return <Text key={index} selectable style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles)}</Text>;
+        case 'code': return <ScrollView key={index} horizontal style={[styles.codeBlock, {marginTop: gap}]} contentContainerStyle={styles.codeInner}>
+          <Text selectable style={styles.codeText}>{block.text}</Text>
+        </ScrollView>;
+        case 'list': return <View key={index} style={{marginTop: gap, gap: 2}}>
+          {block.items.map((item, row) => <View key={row} style={styles.item}>
+            <Text style={[styles.text, styles.listText, style, styles.marker, block.ordered && styles.number]}>{block.ordered ? item.marker : '•'}</Text>
+            <Text selectable style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles)}</Text>
+          </View>)}
+        </View>;
+      }
+    })}
+  </View>;
+});
+
+const useStyles = themed(colors => StyleSheet.create({
+  text: {fontSize: 16, lineHeight: 23, color: colors.text},
+  // A paragraph wraps well short of the column, as in the design; a list runs on further.
+  paragraph: {maxWidth: PARAGRAPH_WIDTH},
+  bold: {fontWeight: '600'},
+  italic: {fontStyle: 'italic'},
+  code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text},
+  mention: {color: colors.mentionText, backgroundColor: colors.mention, borderRadius: 4},
+  codeBlock: {backgroundColor: colors.code, borderRadius: 8, flexGrow: 0},
+  codeInner: {paddingHorizontal: 12, paddingVertical: 10},
+  codeText: {fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.text},
+  // A list sits a step smaller than the paragraph that leads into it, as in the design.
+  listText: {fontSize: 14.5, lineHeight: 22},
+  item: {flexDirection: 'row'},
+  marker: {width: 14, paddingLeft: 1},
+  number: {width: 22},
+  itemText: {flex: 1},
+}));

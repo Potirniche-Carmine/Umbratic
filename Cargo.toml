@@ -1,19 +1,13 @@
 [workspace]
-members = ["apps/desktop/native", "packages/artifacts", "packages/code-index", "packages/pdf", "packages/runner"]
+members = ["crates/umbratic-engine"]
 resolver = "2"
 
 [workspace.package]
-edition = "2024"
+edition = "2021"
 license = "MIT"
-rust-version = "1.96"
+publish = false
 
 [profile.release]
-codegen-units = 1
 lto = "thin"
-opt-level = 3
-# PDF parsing runs inside catch_unwind, including when linked into the runner.
-panic = "unwind"
-strip = "symbols"
-
-[patch.crates-io]
-umya-spreadsheet = { path = "third_party/umya-spreadsheet" }
+codegen-units = 1
+strip = true

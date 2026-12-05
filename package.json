@@ -1,53 +1,56 @@
 {
-  "name": "umbratic-ai",
+  "name": "umbratic",
+  "version": "0.1.0",
+  "description": "A team of coding agents in one chat: an orchestrator, workers and QA, run through the Claude Code, Codex and Antigravity CLIs.",
   "private": true,
-  "version": "0.0.3",
-  "type": "module",
-  "packageManager": "npm@11.20.0",
-  "engines": {
-    "node": "26.12.1",
-    "npm": "11.20.0"
-  },
-  "workspaces": [
-    "apps/desktop",
-    "packages/*"
-  ],
-  "overrides": {
-    "@electron/asar": "4.3.1",
-    "@electron/get": {
-      "undici": "7.30.1"
-    },
-    "@electron/universal": "3.0.6",
-    "brace-expansion": "5.0.12",
-    "fast-uri": "3.1.9",
-    "jake": "12.10.1",
-    "js-yaml": "4.3.2",
-    "nanoid": "3.3.18",
-    "node-gyp": {
-      "undici": "6.29.1"
-    },
-    "postcss": "8.5.25",
-    "glob": "14.0.3",
-    "minimatch": "11.0.3",
-    "source-map-js": "1.2.2"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Potirniche-Carmine/Umbratic.git"
   },
   "scripts": {
-    "desktop:dev": "npm --workspace @umbratic/desktop run dev",
-    "desktop:release": "node scripts/desktop-release.ts",
-    "release:version": "node scripts/release-version.ts",
-    "veil:dev": "cd infrastructure/veil && go run ./cmd/veil",
-    "veil:test": "cd infrastructure/veil && go test ./...",
-    "veil-console:dev": "node scripts/run-veil-console.ts dev",
-    "veil-console:smoke": "node scripts/run-veil-console.ts smoke",
-    "veil-console:release": "node scripts/run-veil-console.ts release",
-    "veil-console:test": "cd infrastructure/veil-console && go test ./...",
-    "dependencies:provision": "node scripts/provision-electron.ts",
-    "supply-chain:check": "node scripts/check-supply-chain.ts",
-    "supply-chain:audit": "node scripts/audit-supply-chain.ts",
-    "supply-chain:sbom": "node scripts/generate-sbom.ts",
-    "quality:check": "cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings && go -C infrastructure/veil vet ./... && go -C infrastructure/veil-console vet ./... && node scripts/run-go-race.ts infrastructure/veil && node scripts/run-go-race.ts infrastructure/veil-console && go -C infrastructure/veil-console/deploy/caddy vet ./... github.com/go-jose/go-jose/v3/... && node scripts/run-go-race.ts infrastructure/veil-console/deploy/caddy github.com/go-jose/go-jose/v3/... && node scripts/check-source-size.ts",
-    "verify:ci": "node scripts/verify-ci.ts",
-    "test:all": "node scripts/check-release-version.ts && npm run supply-chain:check && npm run quality:check && npm --workspace @umbratic/pdf run test:all && npm --workspace @umbratic/code-index run test:all && cargo test --locked --package umbratic-artifacts --all-targets && npm --workspace @umbratic/runner run test:all && npm --workspace @umbratic/desktop run test:all && npm run veil:test && npm run veil-console:test && npm --workspace @umbratic/desktop run build"
+    "start": "react-native start",
+    "engine": "cargo run -p umbratic-engine --",
+    "macos": "bash scripts/run-macos.sh",
+    "preview": "node apps/web/build.mjs && cargo run --release -p umbratic-engine -- --web build/web --port 4317",
+    "build:web": "node apps/web/build.mjs",
+    "build:macos": "bash scripts/build-macos.sh",
+    "install:macos": "bash scripts/install-macos.sh",
+    "package:macos": "bash scripts/package-macos.sh",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && npm run test:rust && npm run test:ui && npm run test:native && npm run test:release",
+    "test:rust": "cargo test --workspace",
+    "test:ui": "node tests/app/run.mjs",
+    "test:native": "node scripts/test-native.mjs",
+    "test:release": "node --test tests/release/*.test.mjs",
+    "check:version": "node scripts/ci/check-version.mjs",
+    "version:prepare": "node scripts/release/prepare-version.mjs",
+    "release": "node scripts/release/local-release.mjs"
   },
-  "license": "MIT"
+  "dependencies": {
+    "@noble/ciphers": "1.3.0",
+    "@noble/hashes": "1.8.0",
+    "lucide-react-native": "^1.55.0",
+    "react": "19.1.4",
+    "react-native": "0.81.6",
+    "react-native-macos": "0.81.9",
+    "react-native-svg": "^15.15.5"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.25.2",
+    "@babel/preset-env": "^7.25.3",
+    "@babel/runtime": "^7.25.0",
+    "@react-native-community/cli": "20.2.0",
+    "@react-native/babel-preset": "0.81.6",
+    "@react-native/metro-config": "0.81.6",
+    "@react-native/typescript-config": "0.81.6",
+    "@types/react": "19.1.4",
+    "esbuild": "0.28.2",
+    "react-dom": "19.1.4",
+    "react-native-web": "0.21.4",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
 }

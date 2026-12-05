@@ -1,0 +1,13 @@
+[
+  {"id": "workstream.new", "label": "New workstream", "section": "Workstreams", "key": "Mod+N"},
+  {"id": "workstream.switch", "label": "Switch workstream", "section": "Workstreams", "key": "Mod+K"},
+  {"id": "workstream.jump", "label": "Go to workstream 1–9", "section": "Workstreams", "key": "Mod+1", "fixed": true},
+  {"id": "workstream.remove", "label": "Remove workstream", "section": "Workstreams", "key": "Mod+Shift+Backspace"},
+  {"id": "folder.add", "label": "Add folder", "section": "Workstreams", "key": "Mod+O"},
+  {"id": "threads.toggle", "label": "Show or hide threads", "section": "Team", "key": "Mod+Shift+T"},
+  {"id": "team.edit", "label": "Edit team", "section": "Team", "key": "Mod+Shift+E"},
+  {"id": "composer.focus", "label": "Write to the team", "section": "Team", "key": "Mod+L"},
+  {"id": "run.stop", "label": "Stop the team", "section": "Team", "key": "Mod+."},
+  {"id": "settings.open", "label": "Open Settings", "section": "App", "key": "Mod+,"},
+  {"id": "shortcuts.open", "label": "Keyboard shortcuts", "section": "App", "key": "Mod+/"}
+]

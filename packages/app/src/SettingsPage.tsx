@@ -1,0 +1,273 @@
+import React, {type ReactNode} from 'react';
+import {ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Logo, ProviderList} from './Connect';
+import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
+import {useEscape} from './escape';
+import {copyText, openLink} from './host';
+import {Icon} from './Icon';
+import {appleKeys} from './keys';
+import type {ProviderId, Settings, Snapshot, Theme} from './protocol';
+import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
+import {ACCESS} from './team';
+import {themed, useTheme} from './theme';
+import {selfUpdating} from './updateHost';
+import {UpdateSettings} from './UpdateSettings';
+
+export type SettingsSection = 'general' | 'connections' | 'appearance' | 'keyboard' | 'updates' | 'about';
+
+const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
+  {id: 'general', label: 'General'}, {id: 'connections', label: 'Connections'}, {id: 'appearance', label: 'Appearance'},
+  {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
+];
+
+const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
+const ROUNDS = [1, 2, 3, 4, 5].map(id => ({id, label: String(id)}));
+const REPOSITORY = 'https://github.com/Potirniche-Carmine/Umbratic';
+
+/** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
+export type Recording = {id: string; refusal: string | null};
+
+/**
+ * Settings, over the whole window under the title bar: the sections at the left, their rows at the right. Every
+ * control saves at once; a change the engine refuses is taken back and the reason shown above the rows.
+ */
+export function SettingsPage({section, onSection, settings, error, snapshot, working, recording, onRecord, onSet, onRefresh, onSignIn, onCancelSignIn, onClose}: {
+  section: SettingsSection; onSection: (section: SettingsSection) => void;
+  settings: Settings; error: string | null; snapshot: Snapshot;
+  /** A team is at work somewhere: a restart to update asks first. */
+  working: boolean;
+  recording: Recording | null; onRecord: (id: string | null) => void;
+  onSet: (change: Partial<Settings>) => void;
+  onRefresh: () => void; onSignIn: (id: ProviderId) => void; onCancelSignIn: (id: ProviderId) => void;
+  onClose: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  useEscape(onClose);
+  const title = SECTION_LABELS.find(item => item.id === section)!.label;
+  const choose = (next: SettingsSection) => { onRecord(null); onSection(next); };
+
+  let body: ReactNode = null;
+  if (section === 'general') {
+    const access = ACCESS.find(item => item.id === settings.access) ?? ACCESS[1];
+    body = <Group>
+      <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
+        <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
+      </Row>
+      <Row label="QA rounds" caption="How often QA may send a worker's result back before the orchestrator gets it unchecked.">
+        <Segmented label="QA rounds" value={settings.qaRounds} options={ROUNDS} onChange={qaRounds => onSet({qaRounds})} style={styles.rounds} />
+      </Row>
+      <Row label="New teams start with" caption={access.means} last>
+        <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
+      </Row>
+    </Group>;
+  } else if (section === 'connections') {
+    body = <>
+      <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
+      <ProviderList providers={snapshot.providers} onRefresh={onRefresh} onSignIn={onSignIn} onCancel={onCancelSignIn} />
+      <View style={[styles.footer, styles.afterList]}><Button label="Look again" onPress={onRefresh} accessibilityLabel="Look again for the coding agents" /></View>
+    </>;
+  } else if (section === 'appearance') {
+    body = <Group>
+      <Row label="Theme" caption="System follows the appearance of your computer." last>
+        <Segmented label="Theme" value={settings.theme} options={THEMES} onChange={theme => onSet({theme})} style={styles.theme} />
+      </Row>
+    </Group>;
+  } else if (section === 'keyboard') {
+    body = <Keyboard settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} />;
+  } else if (section === 'updates') {
+    body = <>
+      <Group><View style={styles.padded}><UpdateSettings version={snapshot.version} working={working} /></View></Group>
+      {selfUpdating && <Group>
+        <Row label="Check for updates automatically" caption="Umbratic looks for a new version a little after it opens, then every six hours." last>
+          <Switch label="Check for updates automatically" value={settings.checkUpdates} onChange={checkUpdates => onSet({checkUpdates})} />
+        </Row>
+      </Group>}
+    </>;
+  } else {
+    body = <>
+      <View style={styles.about}>
+        <Logo style={styles.logo} />
+        <Text style={styles.appName}>Umbratic</Text>
+        <Text selectable style={styles.version}>Version {snapshot.version}</Text>
+      </View>
+      <Group>
+        <Row label="Data" caption="Everything Umbratic keeps (folders, workstreams, chats and settings) is in this one folder."
+          below={<View style={styles.data}><CommandBox command={snapshot.data} onCopy={() => copyText(snapshot.data)} label="the data folder's path" /></View>} />
+        <Row label="Licence"><Text style={styles.value}>MIT</Text></Row>
+        <Row label="Source" last>
+          <Hoverable accessibilityRole="link" accessibilityLabel="Open Umbratic on GitHub" onPress={() => openLink(REPOSITORY)}
+            style={({hovered}) => [styles.link, hovered && {opacity: 0.7}]}>
+            <Text style={styles.linkText}>github.com/Potirniche-Carmine/Umbratic</Text>
+            <Icon name="external" color={colors.mentionText} size={13} />
+          </Hoverable>
+        </Row>
+      </Group>
+    </>;
+  }
+
+  return <View style={styles.page}>
+    <View style={styles.nav}>
+      <Hoverable accessibilityRole="button" accessibilityLabel="Close Settings" onPress={onClose}
+        style={({hovered}) => [styles.back, hovered && {backgroundColor: colors.fill}]}>
+        <Icon name="chevronLeft" color={colors.secondary} size={15} stroke={2} />
+        <Text selectable={false} style={styles.backText}>Back</Text>
+      </Hoverable>
+      <Text selectable={false} accessibilityRole="header" style={styles.navTitle}>Settings</Text>
+      {SECTION_LABELS.map(item => <Hoverable key={item.id} accessibilityRole="tab" accessibilityLabel={item.label} accessibilityState={{selected: item.id === section}}
+        onPress={() => choose(item.id)}
+        style={({hovered}) => [styles.navRow, (item.id === section || hovered) && {backgroundColor: item.id === section ? colors.menuSelected : colors.fill}]}>
+        <Text selectable={false} style={[styles.navText, item.id === section && styles.navTextOn]}>{item.label}</Text>
+      </Hoverable>)}
+    </View>
+    <ScrollView style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
+      <View style={styles.column}>
+        <Text accessibilityRole="header" style={styles.title}>{title}</Text>
+        {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
+        {body}
+      </View>
+    </ScrollView>
+  </View>;
+}
+
+/** Rows in a rounded frame. */
+function Group({children}: {children: ReactNode}) {
+  const styles = useStyles();
+  return <View style={styles.group}>{children}</View>;
+}
+
+/** A setting: its name, a line on what it does, and its control at the right. */
+function Row({label, caption, children, last, below}: {label: string; caption?: string; children?: ReactNode; last?: boolean; below?: ReactNode}) {
+  const styles = useStyles();
+  return <View style={[styles.row, last && styles.rowLast]}>
+    <View style={styles.rowTop}>
+      <View style={styles.rowCopy}>
+        <Text style={styles.label}>{label}</Text>
+        {caption ? <Text style={styles.caption}>{caption}</Text> : null}
+      </View>
+      {children}
+    </View>
+    {below}
+  </View>;
+}
+
+/** A chord as keycaps. */
+export function Keycaps({chord, faint}: {chord: string; faint?: boolean}) {
+  const styles = useStyles();
+  return <View style={styles.caps}>
+    {chordKeys(chord, appleKeys()).map((key, index) => <View key={index} style={styles.cap}>
+      <Text selectable={false} style={[styles.capText, faint && styles.capFaint]}>{key}</Text>
+    </View>)}
+  </View>;
+}
+
+/** One shortcut: its keycaps, pressed to record a new chord; a reset button once it differs from what shipped. */
+function ShortcutRow({item, settings, recording, onRecord, onSet, last}: {
+  item: Shortcut; settings: Settings; recording: Recording | null; onRecord: (id: string | null) => void;
+  onSet: (change: Partial<Settings>) => void; last: boolean;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const overrides = settings.shortcuts;
+  const chord = binding(item.id, overrides);
+  const active = recording?.id === item.id;
+  const refusal = active ? recording!.refusal : null;
+  const caps = item.fixed
+    ? <View style={styles.capsRow}><Keycaps chord={chordsOf(item.id, overrides)[0]} /><Text style={styles.through}>to</Text><Keycaps chord={chordsOf(item.id, overrides)[8]} /></View>
+    : <Hoverable accessibilityRole="button" accessibilityLabel={active ? `Press a chord for ${item.label}` : `Change the shortcut for ${item.label}`}
+      accessibilityState={{selected: active}} onPress={() => onRecord(active ? null : item.id)}
+      style={({hovered}) => [styles.record, hovered && {backgroundColor: colors.fill}, active && styles.recording]}>
+      {active ? <Text selectable={false} style={styles.press}>Press a chord…</Text>
+        : chord ? <Keycaps chord={chord} /> : <Text selectable={false} style={styles.off}>Off</Text>}
+    </Hoverable>;
+  return <Row label={item.label} last={last} below={refusal ? <Text accessibilityRole="alert" style={styles.refusal}>{refusal}</Text> : null}>
+    <View style={styles.shortcutRight}>
+      {changed(item.id, overrides) && !active
+        ? <IconButton icon="reset" label={`Reset ${item.label} to its shipped shortcut`} size={13} style={styles.reset}
+          onPress={() => { const next = {...overrides}; delete next[item.id]; onSet({shortcuts: next}); }} />
+        : <View style={styles.reset} />}
+      {caps}
+    </View>
+  </Row>;
+}
+
+function Keyboard({settings, recording, onRecord, onSet}: {
+  settings: Settings; recording: Recording | null; onRecord: (id: string | null) => void; onSet: (change: Partial<Settings>) => void;
+}) {
+  const styles = useStyles();
+  const reference = referenceRows(settings.sendWithEnter);
+  return <>
+    <Text style={styles.lead}>Click a shortcut, then press the chord you want. Escape stops.</Text>
+    {SECTIONS.map(name => {
+      const items = shortcuts.filter(item => item.section === name);
+      return <View key={name}>
+        <Text selectable={false} style={styles.groupTitle}>{name}</Text>
+        <Group>
+          {items.map((item, index) => <ShortcutRow key={item.id} item={item} settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} last={index === items.length - 1} />)}
+        </Group>
+      </View>;
+    })}
+    <Text selectable={false} style={styles.groupTitle}>Writing</Text>
+    <Group>
+      {reference.map((row, index) => <Row key={row.label} label={row.label} last={index === reference.length - 1}>
+        <View style={styles.shortcutRight}><View style={styles.reset} /><View style={styles.fixedCaps}><Keycaps chord={row.chord} faint /></View></View>
+      </Row>)}
+    </Group>
+    <View style={styles.footer}>
+      <Button label="Reset shortcuts" disabled={!anyChanged(settings.shortcuts)} onPress={() => { onRecord(null); onSet({shortcuts: {}}); }} />
+    </View>
+  </>;
+}
+
+const useStyles = themed(colors => StyleSheet.create({
+  page: {flex: 1, flexDirection: 'row'},
+  nav: {width: 210, paddingHorizontal: 10, paddingTop: 14, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: colors.hairline},
+  back: {flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start', height: 28, paddingLeft: 4, paddingRight: 10, borderRadius: 7},
+  backText: {fontSize: 13, color: colors.secondary},
+  navTitle: {fontSize: 12, fontWeight: '500', letterSpacing: 0.6, color: colors.muted, marginLeft: 10, marginTop: 18, marginBottom: 6},
+  navRow: {height: 32, borderRadius: 7, justifyContent: 'center', paddingHorizontal: 10, marginBottom: 1},
+  navText: {fontSize: 14, color: colors.text},
+  navTextOn: {fontWeight: '500'},
+  main: {flex: 1},
+  mainContent: {paddingHorizontal: 40, paddingTop: 28, paddingBottom: 48},
+  column: {width: '100%', maxWidth: 640},
+  title: {fontSize: 22, fontWeight: '600', color: colors.text, marginBottom: 18},
+  error: {fontSize: 13, color: colors.danger, backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 14, overflow: 'hidden'},
+  lead: {fontSize: 13.5, lineHeight: 19, color: colors.secondary, marginBottom: 14},
+  group: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, marginBottom: 18, backgroundColor: colors.raised},
+  groupTitle: {fontSize: 12, fontWeight: '500', letterSpacing: 0.4, color: colors.muted, marginLeft: 4, marginBottom: 7, marginTop: 4},
+  padded: {paddingHorizontal: 16, paddingVertical: 12},
+  row: {paddingHorizontal: 16, paddingVertical: 11, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline},
+  rowLast: {borderBottomWidth: 0},
+  rowTop: {flexDirection: 'row', alignItems: 'center', gap: 16, minHeight: 30},
+  rowCopy: {flex: 1, gap: 2},
+  label: {fontSize: 14, color: colors.text},
+  caption: {fontSize: 12.5, lineHeight: 17, color: colors.muted},
+  rounds: {width: 190},
+  access: {width: 290},
+  theme: {width: 230},
+  footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
+  afterList: {marginTop: 12},
+  about: {alignItems: 'center', paddingVertical: 10, marginBottom: 18},
+  logo: {width: 32, height: 40},
+  appName: {fontSize: 20, fontWeight: '600', color: colors.text, marginTop: 12},
+  version: {fontSize: 13, color: colors.muted, marginTop: 3},
+  data: {marginTop: 10},
+  value: {fontSize: 14, color: colors.secondary},
+  link: {flexDirection: 'row', alignItems: 'center', gap: 5},
+  linkText: {fontSize: 14, color: colors.mentionText},
+  shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  reset: {width: 24, height: 24},
+  record: {minWidth: 128, height: 30, borderRadius: 8, paddingHorizontal: 6, alignItems: 'flex-end', justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth, borderColor: 'transparent'},
+  recording: {borderColor: colors.mentionText, backgroundColor: colors.mention, alignItems: 'center'},
+  press: {fontSize: 13, color: colors.mentionText},
+  off: {fontSize: 13, color: colors.muted, paddingRight: 4},
+  fixedCaps: {minWidth: 128, paddingHorizontal: 6, alignItems: 'flex-end'},
+  capsRow: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 6},
+  through: {fontSize: 12.5, color: colors.muted},
+  caps: {flexDirection: 'row', gap: 4},
+  cap: {minWidth: 24, height: 24, paddingHorizontal: 6, borderRadius: 6, backgroundColor: colors.fill, alignItems: 'center', justifyContent: 'center',
+    borderBottomWidth: 1, borderBottomColor: colors.inputBorder},
+  capText: {fontSize: 12.5, color: colors.text},
+  capFaint: {color: colors.secondary},
+  refusal: {fontSize: 12.5, color: colors.danger, marginTop: 6, textAlign: 'right'},
+}));
