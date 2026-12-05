@@ -13,7 +13,7 @@ You write to an orchestrator. It splits the work between workers, a QA agent ver
 - **Read along.** Under an answer, **sub-agent threads** opens what the team said to each other: the tasks, the reports and QA's reviews. A sub-agent's name there opens everything it did: its tools, its commands and what they printed.
 - **Talk to anyone.** Start a line with `@worker-2` or `@qa` to address a teammate directly.
 - **Access.** Per team: **Read only**, **Auto** (each CLI's own safe mode for unattended work) or **Full access**.
-- **Usage limits.** A ring for each CLI on the team shows how much of its five-hour or weekly limit is used, as the CLI itself reports it. Antigravity reports none.
+- **Usage limits.** A ring for each CLI on the team shows how much of its five-hour or weekly limit is used, as the CLI itself reports it.
 - **Yours and local.** Umbratic signs in nowhere and has no account. Each CLI keeps its own sign-in and its own conversation, which Umbratic continues turn after turn. Everything Umbratic stores is in one folder on your computer (`~/Library/Application Support/Umbratic` on a Mac), and what its two halves say to each other is encrypted with AES-256.
 
 ## Install

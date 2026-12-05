@@ -207,7 +207,6 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         link: None,
         error: None,
         limits: Vec::new(),
-        // Antigravity shows its limits only inside its own terminal interface.
         tells_limits: tells_limits(id),
     };
     let Some(program) = paths.find(facts.cli) else { return provider };
@@ -383,9 +382,9 @@ fn plain(effort: &str) -> bool {
     !effort.is_empty() && effort.chars().all(|letter| letter.is_ascii_alphanumeric())
 }
 
-/// Whether a CLI says how much of the account's usage limits is used. Antigravity shows that only on its own screen.
-pub fn tells_limits(id: ProviderId) -> bool {
-    id != ProviderId::Antigravity
+/// Whether a CLI says how much of the account's usage limits is used.
+pub fn tells_limits(_id: ProviderId) -> bool {
+    true
 }
 
 /// Asks a CLI how much of the account's usage limits is used, over the protocol it has for programs that embed it.
@@ -404,7 +403,7 @@ pub async fn limits(id: ProviderId, paths: &Paths) -> Option<Vec<Limit>> {
         ProviderId::Codex => {
             let requests = [
                 json!({"method": "initialize", "id": 0, "params": {"clientInfo": client}}),
-                json!({"method": "initialized", "params": {}}),
+                json!({"method": "initialized", "params":{}}),
                 json!({"method": "account/rateLimits/read", "id": 1}),
             ];
             codex_limits(&converse(paths, &program, &["app-server"], &requests).await?)
@@ -416,7 +415,16 @@ pub async fn limits(id: ProviderId, paths: &Paths) -> Option<Vec<Limit>> {
             ];
             grok_limits(&converse(paths, &program, &["agent", "--no-leader", "stdio"], &requests).await?)
         }
-        ProviderId::Antigravity => None,
+        ProviderId::Antigravity => {
+            let mut command = paths.command(&program);
+            command.args(["usage", "--json"]).current_dir(std::env::temp_dir()).stderr(Stdio::null());
+            let output = tokio::time::timeout(QUICK, command.output()).await.ok()?.ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let said: Value = serde_json::from_slice(&output.stdout).ok()?;
+            antigravity_limits(&said)
+        }
     }
 }
 
@@ -500,6 +508,33 @@ fn codex_limits(said: &Value) -> Option<Vec<Limit>> {
     let mut limits: Vec<Limit> = ["primary", "secondary"].iter().filter_map(|name| window(&limits[*name])).collect();
     limits.sort_by_key(|limit| limit.minutes);
     Some(limits)
+}
+
+/// The reply of Antigravity's `agy usage --json`: groups of models, each with five-hour and weekly buckets saying
+/// what fraction remains. Keeps the most-used bucket for each window across groups.
+fn antigravity_limits(said: &Value) -> Option<Vec<Limit>> {
+    let groups = said["command"]["data"]["groups"].as_array()?;
+    let mut by_window: Vec<Limit> = Vec::new();
+    for bucket in groups.iter().filter_map(|group| group["buckets"].as_array()).flatten() {
+        let minutes = match bucket["window"].as_str() {
+            Some("5h") => 300,
+            Some("weekly") => 10_080,
+            _ => continue,
+        };
+        let Some(remaining) = bucket["remaining_fraction"].as_f64() else { continue };
+        let used = (((1.0 - remaining) * 1000.0).round() / 10.0).clamp(0.0, 100.0);
+        // Unused pools report the Unix epoch as their reset time.
+        let resets_at = bucket["reset_time"].as_str().and_then(seconds_of).filter(|&seconds| seconds > 0);
+        if let Some(existing) = by_window.iter_mut().find(|limit| limit.minutes == minutes) {
+            if used > existing.used || (used == existing.used && existing.resets_at.is_none() && resets_at.is_some()) {
+                (existing.used, existing.resets_at) = (used, resets_at);
+            }
+        } else {
+            by_window.push(Limit { minutes, used, resets_at });
+        }
+    }
+    by_window.sort_by_key(|limit| limit.minutes);
+    Some(by_window)
 }
 
 /// The reply of Grok Build's billing request: one period, a week or a month, and how much of its allowance is used.
@@ -682,6 +717,8 @@ struct Progress {
     logged: HashSet<String>,
     /// The step a CLI is still telling, with its number: it goes in `did` as it was last told, when another starts.
     telling: Option<(Value, Vec<Did>)>,
+    /// Text a CLI is streaming in pieces for one step (`step_index`), written into `did` once that step ends.
+    writing: Option<(Value, String)>,
     /// The folder the turn works in. A path inside it is told from there.
     folder: PathBuf,
 }
@@ -737,8 +774,19 @@ impl Progress {
 
     /// The step that was being told is over: it goes in the log as it was last told.
     fn told(&mut self) {
+        self.told_tool();
+        self.told_writing();
+    }
+
+    fn told_tool(&mut self) {
         if let Some((_, did)) = self.telling.take() {
             self.did.extend(did);
+        }
+    }
+
+    fn told_writing(&mut self) {
+        if let Some((_, text)) = self.writing.take() {
+            self.wrote(&text);
         }
     }
 
@@ -908,31 +956,53 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 progress.session = text_of(&step["conversation_id"]).or(progress.session.take());
                 match step["step_type"].as_str()? {
                     "tool" => {
+                        progress.told_writing();
                         let info = &step["tool_info"];
                         let command = info["parameters"]["CommandLine"].as_str();
                         let doing = match command {
                             Some(command) => format!("Running {}", clip(command, 60)),
                             None => format!("Using {}", step["tool_name"].as_str().unwrap_or("a tool")),
                         };
-                        // A step is told again as it goes on, and how it ends has more than one name: it goes in the
-                        // log once, as it was last told, when the next thing happens.
+                        // A step is told again as it goes on: it goes in the log once, as it was last told, when it
+                        // reaches DONE/ERROR or when another step starts.
                         let index = &step["step_index"];
                         if index.is_null() || progress.telling.as_ref().is_some_and(|(told, _)| told != index) {
-                            progress.told();
+                            progress.told_tool();
                         }
                         let before = progress.did.len();
+                        let error = info["error"]["message"].as_str().unwrap_or_default();
                         match command {
                             Some(command) => {
                                 progress.ran(&doing, command);
-                                progress.printed(info["output"].as_str().unwrap_or_default());
+                                let output = info["output"].as_str().filter(|out| !out.trim().is_empty()).unwrap_or(error);
+                                progress.printed(output);
                             }
-                            None => progress.used(&doing, given(&info["parameters"])),
+                            None => {
+                                progress.used(&doing, given(&info["parameters"]));
+                                progress.printed(error);
+                            }
                         }
                         progress.telling = Some((index.clone(), progress.did.split_off(before)));
+                        if matches!(step["state"].as_str(), Some("DONE" | "ERROR")) {
+                            progress.told_tool();
+                        }
                         Some(doing)
                     }
                     "agent_response" => {
-                        progress.told();
+                        progress.told_tool();
+                        let index = &step["step_index"];
+                        if index.is_null() || progress.writing.as_ref().is_some_and(|(written, _)| written != index) {
+                            progress.told_writing();
+                        }
+                        if let Some(delta) = step["text_delta"].as_str() {
+                            match &mut progress.writing {
+                                Some((_, text)) => text.push_str(delta),
+                                None => progress.writing = Some((index.clone(), delta.to_owned())),
+                            }
+                        }
+                        if step["state"].as_str() == Some("DONE") {
+                            progress.told_writing();
+                        }
                         Some("Writing".to_owned())
                     }
                     _ => None,
@@ -1294,6 +1364,31 @@ mod tests {
                 step(Tool, "Searching the web", Some("json flag conventions")),
             ]
         );
+        // Real codex-cli 0.174.0 lines: informational error item on model switch, file_change started/completed, zsh-wrapped command.
+        let codex_real = steps(
+            ProviderId::Codex,
+            &[
+                json!({"type": "thread.started", "thread_id": "01a24852-7f02-74c1-ba7c-a830e8a61e2b"}),
+                json!({"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": "This session was recorded with another model."}}),
+                json!({"type": "turn.started"}),
+                json!({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "I'll update the file."}}),
+                json!({"type": "item.started", "item": {"id": "item_2", "type": "file_change", "changes": [{"path": "/work/hello.txt", "kind": "update"}], "status": "in_progress"}}),
+                json!({"type": "item.completed", "item": {"id": "item_2", "type": "file_change", "changes": [{"path": "/work/hello.txt", "kind": "update"}], "status": "completed"}}),
+                json!({"type": "item.started", "item": {"id": "item_3", "type": "command_execution", "command": "/bin/zsh -lc 'cat hello.txt'", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}),
+                json!({"type": "item.completed", "item": {"id": "item_3", "type": "command_execution", "command": "/bin/zsh -lc 'cat hello.txt'", "aggregated_output": "hello\n", "exit_code": 0, "status": "completed"}}),
+                json!({"type": "item.completed", "item": {"id": "item_4", "type": "agent_message", "text": "Updated hello.txt."}}),
+                json!({"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 50}}),
+            ],
+        );
+        assert_eq!(
+            codex_real,
+            [
+                step(Text, "I'll update the file.", None),
+                step(Tool, "Editing files", Some("hello.txt")),
+                step(Tool, "Running /bin/zsh -lc 'cat hello.txt'", None),
+                step(Output, "hello", None),
+            ]
+        );
         let failed = steps(
             ProviderId::Codex,
             &[
@@ -1336,6 +1431,35 @@ mod tests {
                 step(Output, "1 failing", None),
                 step(Tool, "Using view_file", Some("b.md")),
                 step(Tool, "Using view_file", Some("c.md")),
+            ]
+        );
+        // Real agy 1.5.25 stream: text_delta arrives in pieces across ACTIVE/DONE, tool errors live under tool_info.error.message.
+        let agy_real = steps(
+            ProviderId::Antigravity,
+            &[
+                json!({"event": "step_update", "step_update": {"step_index": 0, "state": "DONE", "step_type": "user_input"}}),
+                json!({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "I'll list "}}),
+                json!({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "the files."}}),
+                json!({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "\n"}}),
+                json!({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls -la"}}}}),
+                json!({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls -la"}, "output": "README.md\r\n"}}}),
+                json!({"event": "step_update", "step_update": {"step_index": 3, "state": "ERROR", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "rm README.md"}, "error": {"type": "TOOL_ERROR", "message": "permission check failed"}}}}),
+                json!({"event": "step_update", "step_update": {"step_index": 4, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Only README.md."}}),
+                json!({"event": "step_update", "step_update": {"step_index": 4, "state": "DONE", "step_type": "agent_response", "text_delta": "\n"}}),
+                json!({"event": "result", "result": {"status": "SUCCESS", "response": "I'll list the files.\nOnly README.md.\n"}}),
+            ],
+        );
+        assert_eq!(
+            agy_real,
+            [
+                step(Text, "I'll list the files.", None),
+                step(Tool, "Running ls -la", None),
+                step(Output, "README.md", None),
+                step(Tool, "Running rm README.md", None),
+                step(Output, "permission check failed", None),
             ]
         );
 
@@ -1508,6 +1632,19 @@ mod tests {
             "secondary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": null}, "planType": "plus"}, "rateLimitsByLimitId": null});
         assert_eq!(codex_limits(&codex), Some(vec![limit(300, 7.0, None), limit(10_080, 25.0, Some(1900400000))]));
         assert_eq!(codex_limits(&json!({"rateLimits": {"primary": null, "secondary": null}})), Some(Vec::new()));
+
+        let agy = json!({"command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.989, "reset_time": "2001-09-09T01:46:40Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.976, "reset_time": "2001-09-09T01:46:40Z"}
+            ]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
+            ]}
+        ]}}});
+        assert_eq!(antigravity_limits(&agy), Some(vec![limit(300, 2.4, Some(1_000_000_000)), limit(10_080, 1.1, Some(1_000_000_000))]));
+        assert_eq!(antigravity_limits(&json!({})), None);
 
         let grok = json!({"config": {"creditUsagePercent": 12.5, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2001-09-09T01:46:40Z"}}});
         assert_eq!(grok_limits(&grok), Some(vec![limit(10_080, 12.5, Some(1_000_000_000))]));
