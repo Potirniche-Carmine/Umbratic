@@ -213,7 +213,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
 }
 
 /// The version in a line a CLI or its maker prints: the first number with dots in it.
-fn version_in(text: &str) -> Option<String> {
+pub fn version_in(text: &str) -> Option<String> {
     text.split(|letter: char| !(letter.is_ascii_digit() || letter == '.'))
         .map(|word| word.trim_matches('.'))
         .find(|word| word.contains('.') && word.split('.').all(|part| !part.is_empty()))

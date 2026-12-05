@@ -105,7 +105,7 @@ export type Settings = {
   sendWithEnter: boolean;
   /** How often QA may send a worker's result back before the orchestrator gets it unverified: 1 to 5. */
   qaRounds: number;
-  /** The most workers a team has, 1 to 8. A team chosen with more works with its first ones. */
+  /** The most workers a team has, 1 to 8. Lowering it shortens every team with more workers to its first ones. */
   maxWorkers: number;
   /** The access the team of a new folder starts with. */
   access: Access;

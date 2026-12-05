@@ -27,6 +27,7 @@ use crate::team::{self, Checked, Outcome, Task};
 
 const CURRENT: &str = "current";
 const SETTINGS: &str = "settings";
+const STILL_BUSY: &str = "Umbratic is still busy with that one.";
 /// How often the engine looks for newer versions of the CLIs while it runs, after the look as it starts.
 const LOOK_FOR_UPDATES: Duration = Duration::from_secs(10 * 60 * 60);
 
@@ -47,8 +48,32 @@ pub struct Engine {
     activity: Mutex<Vec<Activity>>,
     /// An agent takes one turn at a time: its CLI session is one conversation.
     turns: Mutex<HashMap<Seat, Arc<tokio::sync::Mutex<()>>>>,
-    /// What the engine is doing with a CLI: installing it, updating it, or waiting for its sign-in. One at a time.
-    jobs: Mutex<HashMap<ProviderId, JoinHandle<()>>>,
+    jobs: Mutex<Jobs>,
+}
+
+/// What the engine is doing with each CLI: installing it, updating it, or waiting for its sign-in. One at a time.
+#[derive(Default)]
+struct Jobs {
+    running: HashMap<ProviderId, JoinHandle<()>>,
+    /// How many jobs have started or ended for each CLI. A look at the CLIs that one started or ended during leaves
+    /// that CLI as the job shows it.
+    changes: HashMap<ProviderId, u64>,
+}
+
+impl Jobs {
+    fn busy(&self, id: ProviderId) -> bool {
+        self.running.get(&id).is_some_and(|job| !job.is_finished())
+    }
+
+    fn start(&mut self, id: ProviderId, job: JoinHandle<()>) {
+        *self.changes.entry(id).or_default() += 1;
+        self.running.insert(id, job);
+    }
+
+    fn end(&mut self, id: ProviderId) -> Option<JoinHandle<()>> {
+        *self.changes.entry(id).or_default() += 1;
+        self.running.remove(&id)
+    }
 }
 
 /// An agent of a workstream: the workstream's id and the agent's handle.
@@ -206,6 +231,11 @@ impl Engine {
         let settings: Settings = serde_json::from_value(merged).map_err(|_| "Those settings cannot be kept.".to_owned())?;
         settings.check()?;
         self.store.set_setting(SETTINGS, &serde_json::to_string(&settings).map_err(|error| error.to_string())?)?;
+        // A lower cap shortens the teams that have more workers, so a team is stored as it works and is shown.
+        for mut stored in self.store.workstreams()?.into_iter().filter(|stored| stored.team.workers.len() > settings.max_workers) {
+            stored.team.workers.truncate(settings.max_workers);
+            self.store.set_team(&stored.id, &stored.team)?;
+        }
         self.changed();
         Ok(settings)
     }
@@ -243,7 +273,7 @@ impl Engine {
             "providers.signIn" => self.sign_in(given(params, "provider")?).map(|()| Value::Null),
             "providers.cancel" => {
                 let provider = given(params, "provider")?;
-                let job = held(&self.jobs).remove(&provider);
+                let job = held(&self.jobs).end(provider);
                 if let Some(job) = job {
                     // What the job started ends with it: its command is stopped as it is dropped.
                     job.abort();
@@ -348,15 +378,22 @@ impl Engine {
     }
 
     async fn look_for_providers(&self, paths: &Paths) {
+        let changes = held(&self.jobs).changes.clone();
         let [claude, codex, antigravity] = ProviderId::ALL.map(|id| providers::detect(id, paths));
         let (claude, codex, antigravity) = tokio::join!(claude, codex, antigravity);
         let jobs = held(&self.jobs);
         let newest = held(&self.newest);
         let mut known = held(&self.providers);
         let found = [claude, codex, antigravity].map(|mut found| {
-            // What the engine is still doing with a CLI stays shown as that.
-            if let Some(before) = known.iter().find(|before| before.id == found.id && jobs.contains_key(&found.id)) {
-                (found.busy, found.link) = (before.busy, before.link.clone());
+            if let Some(before) = known.iter().find(|before| before.id == found.id) {
+                // A job at work on the CLI, or one that started or ended while it was looked at, shows what it found.
+                if jobs.busy(found.id) || jobs.changes.get(&found.id) != changes.get(&found.id) {
+                    return before.clone();
+                }
+                // What went wrong stays said while nothing it was about has changed.
+                if (before.installed, before.signed_in, &before.version) == (found.installed, found.signed_in, &found.version) {
+                    found.error = before.error.clone();
+                }
             }
             found.newer = newer(&found, &newest);
             found
@@ -394,8 +431,8 @@ impl Engine {
     /// Installs a CLI or brings it up to date, then looks at it again. How it went shows on the CLI itself.
     fn tend(self: &Arc<Self>, id: ProviderId, busy: Busy) -> Answer<()> {
         let mut jobs = held(&self.jobs);
-        if jobs.get(&id).is_some_and(|job| !job.is_finished()) {
-            return Err("Umbratic is still busy with that one.".to_owned());
+        if jobs.busy(id) {
+            return Err(STILL_BUSY.to_owned());
         }
         self.provider(id, |known| (known.busy, known.link, known.error) = (Some(busy), None, None));
         let engine = self.clone();
@@ -410,15 +447,20 @@ impl Engine {
                 Ok(()) if !found.installed => Some(format!("The installer ended, but `{}` is still not on this computer.", found.cli)),
                 Ok(()) => None,
             };
-            held(&engine.jobs).remove(&id);
+            held(&engine.jobs).end(id);
             engine.found(found);
         });
-        jobs.insert(id, job);
+        jobs.start(id, job);
         Ok(())
     }
 
     /// Starts the CLI's own sign-in, which opens the browser, and waits for it to take.
     fn sign_in(self: &Arc<Self>, id: ProviderId) -> Answer<()> {
+        // Held until the job is in the list, so the job cannot end before it is there.
+        let mut jobs = held(&self.jobs);
+        if jobs.busy(id) {
+            return Err(STILL_BUSY.to_owned());
+        }
         let known = held(&self.providers).iter().find(|known| known.id == id).cloned().ok_or("That is not one of the three CLIs.")?;
         let (Some(arguments), Some(program)) = (providers::sign_in_arguments(id), self.paths().find(&known.cli)) else {
             return Err(format!("Run `{}` in a terminal to sign in to {}.", known.sign_in, known.name));
@@ -448,12 +490,10 @@ impl Engine {
             if !found.signed_in {
                 found.error = Some(format!("The sign-in did not finish. Try again, or run `{}` in a terminal.", found.sign_in));
             }
-            held(&engine.jobs).remove(&id);
+            held(&engine.jobs).end(id);
             engine.found(found);
         });
-        if let Some(earlier) = held(&self.jobs).insert(id, sign_in) {
-            earlier.abort();
-        }
+        jobs.start(id, sign_in);
         Ok(())
     }
 
@@ -624,7 +664,7 @@ impl Engine {
                 Ok(review) => review,
                 Err(error) => {
                     self.say(context, &qa.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
-                    return Outcome { handle, report: Ok(report), checked: Checked::Unavailable(error) };
+                    return Outcome { handle, report: Ok(report), checked: Checked::Unavailable };
                 }
             };
             let verdict = team::verdict(&review);
@@ -644,7 +684,13 @@ impl Engine {
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
         let _working = Working::start(self, &context.workstream_id, &agent.handle);
-        let session = self.store.session(&context.workstream_id, &agent.handle, agent.provider)?;
+        let (session, told) =
+            self.store.session(&context.workstream_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
+        // A session that goes on after its team changed, or from before what it was told was kept, hears the team
+        // as it is now, once: its brief named the team as it was.
+        let roster = team::roster(agent, &context.team);
+        let retold = (!roster.is_empty() && told.as_deref() != Some(roster.as_str())).then(|| format!("{roster}\n\n{prompt}"));
+        let retold = retold.as_deref();
         // An effort the seat's model does not take, because the model was changed since, is left to the model.
         let takes = |provider: &Provider| {
             provider.id == agent.provider && provider.models.iter().any(|model| model.id == agent.model && model.efforts.contains(&agent.effort))
@@ -653,7 +699,7 @@ impl Engine {
         let attempt = |session: Option<String>| async move {
             let briefed;
             let prompt = match session {
-                Some(_) => prompt,
+                Some(_) => retold.unwrap_or(prompt),
                 None => {
                     briefed = format!("{}\n\n{prompt}", team::brief(agent, &context.team, &context.folder.display().to_string()));
                     &briefed
@@ -676,7 +722,7 @@ impl Engine {
             Err(error) if session.is_some() => attempt(None).await.map_err(|_| error)?,
             reply => reply?,
         };
-        self.store.set_session(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref())?;
+        self.store.set_session(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref(), &roster)?;
         Ok(reply.text)
     }
 
@@ -723,6 +769,8 @@ impl Engine {
 /// The newer version of a CLI, when its maker's newest is later than the one installed.
 fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<String> {
     let (installed, newest) = (provider.version.as_ref()?, newest.get(&provider.id)?);
+    // A version the CLI printed without a number in it cannot be compared.
+    providers::version_in(installed)?;
     providers::later(newest, installed).then(|| newest.clone())
 }
 

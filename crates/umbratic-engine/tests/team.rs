@@ -27,8 +27,10 @@ case "$prompt" in
   *'Task from'*'part one'*) reply='Did part one, first try.' ;;
   *'Task from'*'part two'*) reply='Did part two.' ;;
   *'Task from'*'part three'*) reply='Did part three.' ;;
+  *'Task from'*'part four'*) echo "error: model gpt-stand-in is overloaded" >&2; exit 1 ;;
   *'Take your time'*) echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
   *'Ship part three'*) reply='@worker-1 Do part three.' ;;
+  *'Ship part four'*) reply='@worker-1 Do part four.' ;;
   *'Ship the feature'*) reply='Two parts, one each.\n\n@worker-1 Do part one.\n@worker-2 Do part two.' ;;
   *) reply='Hello.' ;;
 esac
@@ -204,6 +206,8 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     let failed = settled(&engine, 1).await;
     assert_eq!(failed["error"], "Codex could not be updated: codex update failed: the stand-in has no network");
     assert_eq!((&failed["installed"], &failed["signedIn"]), (&json!(true), &json!(true)));
+    // It stays said when the window looks again and nothing about the CLI has changed.
+    assert_eq!(ask(&engine, "providers.refresh", json!({})).await["providers"][1]["error"], failed["error"]);
 
     // A folder comes with a first workstream; its team is put on all three CLIs.
     ask(&engine, "folders.add", json!({"path": project})).await;
@@ -284,16 +288,24 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     assert_eq!((answer["from"].as_str(), answer["main"].as_bool(), answer["body"].as_str()), (Some("worker-2"), Some(true), Some("Did part two.")));
     assert_eq!(verdicts(&messages, &answer["runId"], "worker-2"), ["pass"]);
 
-    // The most workers a team has is a setting: a team chosen with more works with its first ones, and gets them
-    // back when the setting allows them again.
+    // The most workers a team has is a setting: lowering it shortens a team with more, as it is stored too, and the
+    // orchestrator, whose session goes on, is told its team changed at its next turn, once.
     let handles =
         |snapshot: &Value| snapshot["workstreams"][0]["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["handle"].clone()).collect::<Vec<_>>();
+    let retold =
+        |roster: &str| std::fs::read_to_string(state.join("prompts")).unwrap().matches(&format!("The team changed. Your team is now: {roster}.")).count();
+    assert_eq!(retold("@worker-1, @qa"), 0);
     ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;
     assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "qa"]);
     let refused = engine.call("workstreams.setTeam", &json!({"id": workstream, "team": team})).await.unwrap_err();
     assert_eq!(refused, "A team has between 1 and 1 workers. Settings has the most a team can have.");
     assert!(engine.call("settings.set", &json!({"maxWorkers": 9})).await.is_err());
     ask(&engine, "settings.set", json!({"maxWorkers": 6})).await;
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "qa"]);
+    request(&engine, &workstream, "Hello there").await;
+    request(&engine, &workstream, "Hello again").await;
+    assert_eq!(retold("@worker-1, @qa"), 1);
+    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
     assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "worker-2", "qa"]);
 
     // With one round of QA, a result QA fails goes back to the orchestrator as it is.
@@ -312,6 +324,19 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
         reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
         [("qa", "Did part three."), ("orchestrator", "BLOCKED: the task has to change before this can pass."),]
     );
+
+    // A worker whose CLI fails shows the person why; the orchestrator hears only that the turn did not finish.
+    let messages = request(&engine, &workstream, "Ship part four").await;
+    let run = &messages.last().unwrap()["runId"];
+    let failed: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "error").collect();
+    assert_eq!(failed[0]["from"], "worker-1");
+    assert!(failed[0]["body"].as_str().unwrap().starts_with("Codex could not run: error: model gpt-stand-in is overloaded"), "{failed:?}");
+    assert_eq!(retold("@worker-1, @worker-2, @qa"), 1);
+    let told = std::fs::read_to_string(state.join("prompts")).unwrap();
+    assert!(told.contains("### worker-1 could not do the task\n\nTheir turn could not finish."), "{told}");
+    for name in ["codex", "gpt", "overloaded"] {
+        assert!(!told.to_lowercase().contains(name), "`{name}` is in what the agents were told:\n{told}");
+    }
 
     // Stopping a team ends its CLI and says so in the chat.
     ask(&engine, "send", json!({"workstreamId": workstream, "body": "Take your time"})).await;

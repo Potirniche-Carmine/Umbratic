@@ -62,6 +62,26 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
     }
 }
 
+/// What an agent's brief says of its teammates, said again for a session that continues after the team changed.
+/// Empty when the brief says nothing that a change of team alters, as QA's.
+pub fn roster(agent: &Agent, team: &[Agent]) -> String {
+    let has_qa = team.iter().any(|other| other.role == Role::Qa);
+    match agent.role {
+        Role::Orchestrator => {
+            let teammates: Vec<String> = team.iter().filter(|other| other.role != Role::Orchestrator).map(|other| format!("@{}", other.handle)).collect();
+            let qa = if has_qa {
+                "A worker's result is verified by @qa before it comes back to you."
+            } else {
+                "No one verifies a worker's result before it comes back to you."
+            };
+            format!("The team changed. Your team is now: {}. {qa}", teammates.join(", "))
+        }
+        Role::Worker if has_qa => "The team changed. Your report goes to @qa, who verifies the work before it reaches the lead.".to_owned(),
+        Role::Worker => "The team changed. There is no QA now: your report goes back to whoever gave you the task.".to_owned(),
+        Role::Qa => String::new(),
+    }
+}
+
 /// Work one agent hands to another.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
@@ -180,8 +200,8 @@ pub enum Checked {
     NotAsked,
     /// QA's last review, its verdict, and the rounds it took.
     Reviewed(Verdict, String, usize),
-    /// QA could not review it, and why.
-    Unavailable(String),
+    /// QA could not review it. Why is the person's to read: it names the CLI.
+    Unavailable,
 }
 
 /// How one task ended, as the one who gave it is told.
@@ -193,7 +213,8 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// The outcome in full: who, how QA judged it, the report, and QA's review.
+    /// The outcome in full: who, how QA judged it, the report, and QA's review. A turn that failed is told without
+    /// its error, which names the CLI that sits in the seat: the person reads that in the thread.
     pub fn told(&self) -> String {
         // Names without the @: the orchestrator writes its answer in the words it was told the results in, and a
         // line of an answer that starts with a handle would hand out work.
@@ -202,15 +223,18 @@ impl Outcome {
             (Err(_), _) => (format!("{name} could not do the task"), None),
             (_, Checked::NotAsked) => (name.to_owned(), None),
             (_, Checked::Reviewed(Verdict::Pass, review, rounds)) => {
-                (format!("{name} · verified by QA{}", if *rounds > 1 { format!(" in round {rounds}") } else { String::new() }), Some(review))
+                (format!("{name} · verified by QA{}", if *rounds > 1 { format!(" in round {rounds}") } else { String::new() }), Some(review.as_str()))
             }
             (_, Checked::Reviewed(Verdict::Fail, review, rounds)) => {
-                (format!("{name} · NOT verified: QA still found problems after {rounds} round(s)"), Some(review))
+                (format!("{name} · NOT verified: QA still found problems after {rounds} round(s)"), Some(review.as_str()))
             }
-            (_, Checked::Unavailable(why)) => (format!("{name} · NOT verified: QA could not review it"), Some(why)),
+            (_, Checked::Unavailable) => {
+                (format!("{name} · NOT verified: QA could not review it"), Some("QA's turn could not finish. The person can see why."))
+            }
         };
         let report = match &self.report {
-            Ok(report) | Err(report) => report,
+            Ok(report) => report,
+            Err(_) => "Their turn could not finish. The person can see why.",
         };
         let review = review.map(|review| format!("\n\nReview by QA:\n\n{review}")).unwrap_or_default();
         format!("### {heading}\n\n{report}{review}")
@@ -256,17 +280,22 @@ mod tests {
     #[test]
     fn agents_know_each_other_by_handle_alone() {
         let team = team();
-        let outcome =
-            Outcome { handle: "worker-1".into(), report: Ok("Built the parser.".into()), checked: Checked::Reviewed(Verdict::Pass, "VERDICT: PASS".into(), 1) };
+        let outcomes = [
+            Outcome { handle: "worker-1".into(), report: Ok("Built the parser.".into()), checked: Checked::Reviewed(Verdict::Pass, "VERDICT: PASS".into(), 1) },
+            // A failed turn's error names the CLI, as `providers::run` writes it.
+            Outcome { handle: "worker-2".into(), report: Err("Codex could not run: gpt-6.2-sol is not available.".into()), checked: Checked::NotAsked },
+            Outcome { handle: "worker-1".into(), report: Ok("Wrote the docs.".into()), checked: Checked::Unavailable },
+        ];
         let mut read: Vec<String> = team.iter().map(|agent| brief(agent, &team, "/work/project")).collect();
         read.extend([
             task_prompt(ORCHESTRATOR, "Build the parser."),
             task_prompt(USER, "Build the parser."),
             review_prompt("worker-1", "Build the parser.", "Built the parser.", 2),
             rework_prompt("The tests are missing.\nVERDICT: FAIL"),
-            results_prompt(&[outcome], false),
+            results_prompt(&outcomes, false),
             followup_prompt(&["Also the docs.".into()]),
         ]);
+        read.extend(team.iter().map(|agent| roster(agent, &team)));
         let names: Vec<String> =
             team.iter().flat_map(|agent| [agent.name.clone(), agent.model.clone(), agent.provider.as_str().to_owned(), agent.effort.clone()]).collect();
         for text in &read {
@@ -277,6 +306,26 @@ mod tests {
         }
         // The orchestrator still knows whom it can ask.
         assert!(read[0].contains("Your team: @worker-1, @worker-2, @qa."), "{}", read[0]);
+    }
+
+    /// A session that goes on after the team changed is told the new team, and only when what its brief says of
+    /// its teammates changed.
+    #[test]
+    fn a_changed_team_is_told() {
+        let before = team();
+        let fewer = |team: &[Agent]| team.iter().filter(|agent| agent.handle != "worker-2").cloned().collect::<Vec<_>>();
+        let no_qa = |team: &[Agent]| team.iter().filter(|agent| agent.role != Role::Qa).cloned().collect::<Vec<_>>();
+        let (lead, worker, qa) = (&before[0], &before[1], &before[3]);
+        assert_eq!(
+            roster(lead, &fewer(&before)),
+            "The team changed. Your team is now: @worker-1, @qa. A worker's result is verified by @qa before it comes back to you."
+        );
+        assert_ne!(roster(lead, &before), roster(lead, &fewer(&before)));
+        // A worker's brief names only the lead and QA.
+        assert_eq!(roster(worker, &before), roster(worker, &fewer(&before)));
+        assert_ne!(roster(worker, &before), roster(worker, &no_qa(&before)));
+        assert!(roster(worker, &no_qa(&before)).contains("There is no QA now"));
+        assert_eq!(roster(qa, &before), "");
     }
 
     #[test]

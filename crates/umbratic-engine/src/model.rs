@@ -152,7 +152,7 @@ pub struct Settings {
     pub theme: Theme,
     pub send_with_enter: bool,
     pub qa_rounds: usize,
-    /// The most workers a team has: a team chosen with more works with its first ones.
+    /// The most workers a team has. Lowering it shortens every team with more workers to its first ones.
     pub max_workers: usize,
     pub access: Access,
     pub check_updates: bool,

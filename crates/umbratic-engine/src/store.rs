@@ -78,6 +78,12 @@ impl Store {
              create table if not exists settings (key text primary key, value text not null);",
         )
         .map_err(failed)?;
+        // What an agent was last told of its teammates, kept since a session can outlive a change of team.
+        let has_roster: bool =
+            db.query_row("select count(*) from pragma_table_info('sessions') where name = 'roster'", [], |row| row.get(0)).map_err(failed)?;
+        if !has_roster {
+            db.execute_batch("alter table sessions add column roster text").map_err(failed)?;
+        }
         Ok(Store { db: Mutex::new(db) })
     }
 
@@ -253,25 +259,26 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(failed)
     }
 
-    /// The CLI session an agent of a workstream continues, when it was started by the same provider.
-    pub fn session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<Option<String>> {
+    /// The CLI session an agent of a workstream continues, when it was started by the same provider, and what the
+    /// agent was last told of its teammates (`team::roster`), when that is known.
+    pub fn session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<Option<(String, Option<String>)>> {
         self.db()
             .query_row(
-                "select session from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3",
+                "select session, roster from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3",
                 params![workstream_id, handle, provider.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(failed)
     }
 
-    pub fn set_session(&self, workstream_id: &str, handle: &str, provider: ProviderId, session: Option<&str>) -> Result<()> {
+    pub fn set_session(&self, workstream_id: &str, handle: &str, provider: ProviderId, session: Option<&str>, roster: &str) -> Result<()> {
         let db = self.db();
         match session {
             Some(session) => db.execute(
-                "insert into sessions (workstream_id, handle, provider, session) values (?1, ?2, ?3, ?4)
-                 on conflict (workstream_id, handle) do update set provider = excluded.provider, session = excluded.session",
-                params![workstream_id, handle, provider.as_str(), session],
+                "insert into sessions (workstream_id, handle, provider, session, roster) values (?1, ?2, ?3, ?4, ?5)
+                 on conflict (workstream_id, handle) do update set provider = excluded.provider, session = excluded.session, roster = excluded.roster",
+                params![workstream_id, handle, provider.as_str(), session, roster],
             ),
             None => db.execute("delete from sessions where workstream_id = ?1 and handle = ?2", params![workstream_id, handle]),
         }
