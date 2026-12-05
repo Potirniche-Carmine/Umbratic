@@ -97,6 +97,7 @@ const AGY: &str = r#"#!/bin/sh
 case "$1" in
   --version) echo "agy 9.9.9"; exit 0 ;;
   models) printf 'stand-in-pro    Stand-in Pro\nstand-in-flash  Stand-in Flash\n'; exit 0 ;;
+  usage) echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.95,"reset_time":"2030-03-17T17:46:40Z"},{"window":"weekly","remaining_fraction":0.98,"reset_time":"2030-03-22T08:53:20Z"}]}]}}}'; exit 0 ;;
 esac
 echo "agy $*" >> "$UMBRATIC_STAND_IN/calls"
 session=agy-$$
@@ -352,7 +353,11 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
         json!([{"minutes": 300, "used": 63.0, "resetsAt": 1900000000}, {"minutes": 10080, "used": 12.0, "resetsAt": 1900400000}])
     );
     let providers = ask(&engine, "snapshot", json!({})).await["providers"].clone();
-    assert_eq!((&providers[2]["limits"], &providers[2]["tellsLimits"], &providers[0]["tellsLimits"]), (&json!([]), &json!(false), &json!(true)));
+    assert_eq!((&providers[2]["tellsLimits"], &providers[0]["tellsLimits"]), (&json!(true), &json!(true)));
+    assert_eq!(
+        limits(&engine, 2).await,
+        json!([{"minutes": 300, "used": 5.0, "resetsAt": 1900000000}, {"minutes": 10080, "used": 2.0, "resetsAt": 1900400000}])
+    );
 
     // What the agents were told names no CLI, no model and no effort: they know each other by handle alone.
     let told = std::fs::read_to_string(state.join("prompts")).unwrap().replace(&scratch.path().display().to_string(), "").to_lowercase();
