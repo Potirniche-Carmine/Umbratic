@@ -18,7 +18,7 @@ import {activeChords, binding, bindingError, rebind, shortcutAction, withShortcu
 import {ThemeProvider, themed} from './theme';
 import {ThreadsPanel} from './ThreadsPanel';
 import {TitleBar} from './TitleBar';
-import {updates, useUpdateReady} from './updateHost';
+import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type EngineProps} from './useEngine';
 import {WorkstreamMenu} from './WorkstreamMenu';
 
@@ -73,7 +73,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const [teamOpen, setTeamOpen] = useState(false);
   const composer = useRef<ComposerHandle>(null);
   const workstreamButton = useRef<View>(null);
-  const updateReady = useUpdateReady();
+  const update = useUpdateNotice();
   const mac = appleKeys();
   const overrides = settings.shortcuts;
 
@@ -179,7 +179,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   return <View style={styles.root}>
     <TitleBar folderName={inMain ? folder!.name : null} workstreamName={workstream?.name ?? null} open={menu?.kind ?? null} notice={notice}
       switchTip={tip('Switch workstream', 'workstream.switch')} workstreamRef={workstreamButton}
-      updateReady={updateReady} onUpdate={() => openSettings('updates')}
+      update={update} onUpdate={() => openSettings('updates')}
       onFolder={anchor => setMenu({kind: 'folder', anchor})} onWorkstream={anchor => setMenu({kind: 'workstream', anchor})} />
     <View style={styles.body}>{body}</View>
 

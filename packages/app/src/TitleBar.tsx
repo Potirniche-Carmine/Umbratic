@@ -6,9 +6,11 @@ import {Logo} from './Connect';
 import {Tip} from './controls';
 import {Icon} from './Icon';
 import {measure, type Rect} from './Menu';
+import type {UpdateNotice} from './updateHost';
+
+const UPDATE = {available: 'Update available', ready: 'Update ready'};
 
 export const TITLE_HEIGHT = 58;
-
 
 /** The empty stretch of the title bar. The native host treats it as the title bar: drag to move, double-click to zoom. */
 export function WindowDragSpace({layoutKey}: {layoutKey?: unknown}) {
@@ -40,13 +42,14 @@ function NameButton({label, accessibilityLabel, open, onOpen, buttonRef}: {
 
 /**
  * The logo, then the folder's name and the workstream's name, each opening its menu; the rest drags the window. At the
- * right end, a notice while the engine is away, and "Update ready" once a new version waits for a restart.
+ * right end, a notice while the engine is away, and "Update available" once a newer version is out, "Update ready" once
+ * it is downloaded and waits for a restart.
  */
-export function TitleBar({folderName, workstreamName, open, notice, switchTip, workstreamRef, updateReady, onUpdate, onFolder, onWorkstream}: {
+export function TitleBar({folderName, workstreamName, open, notice, switchTip, workstreamRef, update, onUpdate, onFolder, onWorkstream}: {
   folderName: string | null; workstreamName: string | null; open: 'folder' | 'workstream' | null; notice?: string | null;
   /** What the workstream's name says when the pointer rests on it, with its shortcut. */
   switchTip?: string; workstreamRef?: RefObject<View | null>;
-  updateReady?: boolean; onUpdate?: () => void;
+  update?: UpdateNotice; onUpdate?: () => void;
   onFolder: (anchor: Rect) => void; onWorkstream: (anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -60,12 +63,12 @@ export function TitleBar({folderName, workstreamName, open, notice, switchTip, w
       <Text selectable={false} style={styles.slash}>/</Text>
       {switchTip ? <Tip text={switchTip} style={styles.tip}>{workstreamButton}</Tip> : workstreamButton}
     </>}
-    <WindowDragSpace layoutKey={`${folderName}/${workstreamName}/${notice}/${updateReady}`} />
+    <WindowDragSpace layoutKey={`${folderName}/${workstreamName}/${notice}/${update}`} />
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
-    {updateReady && onUpdate ? <Pressable accessibilityRole="button" accessibilityLabel="Update ready. Open the update in Settings" onPress={onUpdate}
+    {update && onUpdate ? <Pressable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
       style={({pressed}) => [styles.update, pressed && {opacity: 0.75}]}>
       <View style={[styles.updateDot, {backgroundColor: colors.pass}]} />
-      <Text selectable={false} style={styles.updateText}>Update ready</Text>
+      <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Pressable> : null}
   </View>;
 }

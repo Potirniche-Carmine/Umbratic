@@ -36,10 +36,14 @@ export function installUpdate(): Promise<void> {
   return host ? host.installUpdate() : missing();
 }
 
-const never = () => () => undefined;
-const no = () => false;
+export type UpdateNotice = 'available' | 'ready' | null;
 
-/** True while a downloaded update waits for a restart. Subscribing is what starts the checks. */
-export function useUpdateReady(): boolean {
-  return useSyncExternalStore(selfUpdating ? updates.subscribe : never, selfUpdating ? updates.isReady : no);
+const never = () => () => undefined;
+const none = (): UpdateNotice => null;
+const notice = (): UpdateNotice => (updates.isReady() ? 'ready' : updates.hasUpdate() ? 'available' : null);
+
+/** What the title bar says about updates: a newer version was found, or it is downloaded and waits for a restart.
+ * Subscribing is what starts the checks. */
+export function useUpdateNotice(): UpdateNotice {
+  return useSyncExternalStore(selfUpdating ? updates.subscribe : never, selfUpdating ? notice : none);
 }
