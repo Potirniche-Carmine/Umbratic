@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {existsSync, mkdirSync, readFileSync, statSync, writeFileSync} from 'node:fs';
+import {join, resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {packageNames, releaseAssetNames} from './release.mjs';
+import {checkVersion, repositoryRoot, validateVersion} from './version.mjs';
+
+// Releases are GitHub Releases of the source repository itself, tagged vX.Y.Z.
+export const distributionRepository = 'Potirniche-Carmine/Umbratic';
+const architectures = ['arm64', 'x64'];
+const defaultNotaryProfile = 'Umbratic';
+const sourceMarker = /<!-- umbratic-source: ([a-f0-9]{40}) -->/;
+
+export const help = `Usage: npm run release -- VERSION [--arch arm64|x64] [--skip-build] [--no-upload] [--unsigned] [--publish]
+
+Builds Umbratic for both Mac CPUs (Apple silicon and Intel) on this Mac, checks each package
+installs, and adds the installers and update archives to the draft release vVERSION in
+${distributionRepository}. The draft stays private until you pass --publish.
+
+VERSION must be the app's current version. Change it first with: npm run version:prepare -- VERSION
+Run it from a clean checkout of main or release/VERSION, with the commit pushed, and with the
+release notes in docs/releases/VERSION.md.
+--arch        build and upload one CPU type only
+--skip-build  upload the packages this command already built for this version and commit
+--no-upload   build and check the packages without contacting GitHub
+--unsigned    build development packages without signing or notarization
+--publish     make the draft public once all ${releaseAssetNames.length} files are present
+
+Packages are signed with the Developer ID Application certificate in your keychain and
+notarized with the notarytool keychain profile "${defaultNotaryProfile}". Set UMBRATIC_MACOS_SIGN_IDENTITY
+or UMBRATIC_NOTARY_PROFILE to choose others. GitHub is reached through the signed-in gh CLI (gh auth login).`;
+
+export function parseArgs(args) {
+  const options = {};
+  for (let index = 0; index < args.length; index++) {
+    const value = args[index];
+    const flag = {'--publish': 'publish', '--skip-build': 'skipBuild', '--no-upload': 'noUpload', '--unsigned': 'unsigned'}[value];
+    if (flag) { assert.ok(!options[flag], `Repeated option: ${value}`); options[flag] = true; }
+    else if (value === '--arch') {
+      assert.ok(!options.architecture && architectures.includes(args[++index]), 'Use --arch arm64 or --arch x64, once.');
+      options.architecture = args[index];
+    } else {
+      assert.ok(!value.startsWith('-'), `Unknown option: ${value}`);
+      assert.ok(!options.version, 'Provide one version.');
+      options.version = validateVersion(value);
+    }
+  }
+  assert.ok(options.version, 'Provide the version to release, such as 1.2.3.');
+  assert.ok(!(options.publish && options.noUpload), '--publish cannot be combined with --no-upload.');
+  return options;
+}
+
+export function localTargets(platform, architecture) {
+  // Windows will be built on a Windows PC and add its own files to the same draft.
+  const system = {darwin: 'macos'}[platform];
+  assert.ok(system, 'Umbratic releases are built on a Mac.');
+  return (architecture ? [architecture] : architectures).map(value => `${system}-${value}`);
+}
+
+export const packageDirectory = (root, target) => join(root, 'dist/packages');
+
+function execute(program, args, {cwd, env, capture = false} = {}) {
+  const result = spawnSync(program, args, {cwd, env: {...process.env, ...env}, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit'});
+  if (result.error) throw new Error(`Could not run ${program}: ${result.error.message}`);
+  if (result.status !== 0) throw new Error(`${program} ${args[0] ?? ''} failed${capture ? `: ${(result.stderr || result.stdout).trim().slice(-4000)}` : '.'}`);
+  return result.stdout ?? '';
+}
+
+// The certificate and notary credentials stay in the keychain; only their names are passed on.
+function macSigning(run, env) {
+  let identity = env.UMBRATIC_MACOS_SIGN_IDENTITY;
+  if (!identity) {
+    const found = [...run('/usr/bin/security', ['find-identity', '-v', '-p', 'codesigning'], {capture: true}).matchAll(/^\s*\d+\)\s+([0-9A-F]{40})\s+"(Developer ID Application: [^"]+)"/gm)];
+    assert.equal(found.length, 1, found.length ? 'Several Developer ID Application certificates are in the keychain. Set UMBRATIC_MACOS_SIGN_IDENTITY to the one to use.'
+      : 'No Developer ID Application certificate is in the keychain. Install it, or pass --unsigned for a development package.');
+    identity = found[0][1];
+  }
+  const profile = env.UMBRATIC_NOTARY_PROFILE || defaultNotaryProfile;
+  try { run('/usr/bin/xcrun', ['notarytool', 'history', '--keychain-profile', profile], {capture: true}); }
+  catch { throw new Error(`Notarization needs the keychain profile "${profile}". Create it once with:\n  xcrun notarytool store-credentials ${profile} --apple-id YOUR_APPLE_ID --team-id YOUR_TEAM_ID\nIt asks for an app-specific password from account.apple.com. Or pass --unsigned for a development package.`); }
+  return {UMBRATIC_MACOS_SIGN_IDENTITY: identity, UMBRATIC_NOTARY_PROFILE: profile};
+}
+
+const unsignedEnvironment = {UMBRATIC_MACOS_SIGN_IDENTITY: undefined, UMBRATIC_NOTARY_PROFILE: undefined};
+
+function buildTarget(target, first, {root, run, staging, signing}) {
+  const architecture = target.split('-')[1];
+  assert.ok(target.startsWith('macos-'), `Unsupported release target: ${target}`);
+  // The checks run once, with the first build.
+  const quick = first ? {} : {UMBRATIC_SKIP_TESTS: '1'};
+  // The build signs ad hoc; packaging signs the final bundle with the Developer ID and notarizes it.
+  run('bash', ['scripts/build-macos.sh'], {cwd: root, env: {UMBRATIC_BUILD_ARCH: architecture, ...quick, ...unsignedEnvironment}});
+  run('bash', ['scripts/package-macos.sh'], {cwd: root, env: {UMBRATIC_PACKAGE_ARCH: architecture, ...signing}});
+  const packages = packageDirectory(root, target);
+  run('bash', ['scripts/ci/verify-macos-install.sh', join(packages, `Umbratic-${target}.dmg`), join(packages, `Umbratic-${target}.tar.gz`), join(staging, `verify-${target}`)], {cwd: root});
+}
+
+function checkedPackages(root, target) {
+  return packageNames(target).map(name => {
+    const file = join(packageDirectory(root, target), name);
+    assert.ok(existsSync(file) && existsSync(`${file}.sha256`), `Missing package: ${file}`);
+    const sha256 = createHash('sha256').update(readFileSync(file)).digest('hex');
+    assert.equal(readFileSync(`${file}.sha256`, 'utf8').trim().split(/\s+/)[0].toLowerCase(), sha256, `Checksum mismatch for ${name}.`);
+    const sidecar = `${file}.sha256`;
+    return [{name, file, size: statSync(file).size, sha256},
+      {name: `${name}.sha256`, file: sidecar, size: statSync(sidecar).size, sha256: createHash('sha256').update(readFileSync(sidecar)).digest('hex')}];
+  }).flat();
+}
+
+export function release(options, dependencies = {}) {
+  const root = dependencies.root ?? repositoryRoot, run = dependencies.run ?? execute, log = dependencies.log ?? console.log;
+  const platform = dependencies.platform ?? process.platform;
+  const targets = localTargets(platform, options.architecture);
+  const current = checkVersion(root), tag = `v${options.version}`;
+  assert.equal(options.version, current, `The app is at version ${current}. To change it, run: npm run version:prepare -- ${options.version}`);
+  const notesFile = join(root, `docs/releases/${options.version}.md`);
+  assert.ok(existsSync(notesFile) && readFileSync(notesFile, 'utf8').trim(), `Write the release notes in docs/releases/${options.version}.md first.`);
+  const git = args => run('git', args, {cwd: root, capture: true}).trim();
+  assert.equal(git(['status', '--porcelain']), '', 'Commit your changes (or remove untracked files) before releasing.');
+  const branch = git(['branch', '--show-current']);
+  assert.ok(branch === 'main' || branch === `release/${options.version}`, `Release from main or release/${options.version}, not ${branch || 'a detached checkout'}.`);
+  const commit = git(['rev-parse', 'HEAD']);
+  const gh = args => run('gh', [...args, '--repo', distributionRepository], {cwd: root, capture: true});
+  const draft = () => {
+    let text;
+    try { text = gh(['release', 'view', tag, '--json', 'isDraft,assets,body,url']); }
+    catch (error) { if (/release not found/i.test(error.message)) return null; throw error; }
+    const found = JSON.parse(text);
+    assert.equal(found.isDraft, true, `${tag} is already published. Published versions are never replaced; release a new version.`);
+    const source = sourceMarker.exec(found.body ?? '')?.[1];
+    assert.equal(source, commit, `The ${tag} draft was started from commit ${source?.slice(0, 7) ?? 'unknown'}, but this checkout is at ${commit.slice(0, 7)}. Check out the same commit on both computers, or delete the draft and start again.`);
+    return found;
+  };
+  // Fail on a published version or a mismatched draft before spending time on the build.
+  let existing = options.noUpload ? null : draft();
+
+  const signed = !options.unsigned;
+  // Unsigned packages ignore any signing settings in the environment.
+  const signing = signed && !options.skipBuild ? macSigning(run, dependencies.env ?? process.env) : unsignedEnvironment;
+  if (!signed && options.publish) log('These Mac packages are not signed; macOS will refuse to open them on other Macs.');
+  const staging = join(root, 'build', `release-${options.version}-${Date.now()}`);
+  mkdirSync(staging, {recursive: true});
+  const stamp = target => join(root, 'build/release-stamps', `${target}.json`);
+  const identity = JSON.stringify({version: options.version, commit, signed});
+  targets.forEach((target, index) => {
+    if (options.skipBuild) {
+      assert.ok(existsSync(stamp(target)) && readFileSync(stamp(target), 'utf8') === identity, `No ${signed ? 'signed ' : ''}${target} package was built for ${tag} at this commit. Run again without --skip-build.`);
+    } else {
+      log(`Building ${target}…`);
+      buildTarget(target, index === 0, {root, run, staging, signing});
+      mkdirSync(join(root, 'build/release-stamps'), {recursive: true});
+      writeFileSync(stamp(target), identity);
+    }
+  });
+  const packages = targets.flatMap(target => checkedPackages(root, target));
+  if (options.noUpload) {
+    for (const item of packages) log(item.file);
+    return {tag, commit, packages, uploaded: false};
+  }
+
+  if (!existing) {
+    // Publishing creates the tag at this commit, so GitHub must already have it.
+    assert.ok(git(['branch', '--remotes', '--contains', commit]), `Push ${branch} first: GitHub tags ${tag} at commit ${commit.slice(0, 7)}, which it does not have yet.`);
+    const body = join(staging, 'notes.md');
+    writeFileSync(body, `${readFileSync(notesFile, 'utf8').trimEnd()}\n\n<!-- umbratic-source: ${commit} -->\n`);
+    gh(['release', 'create', tag, '--draft', '--target', commit, '--title', `Umbratic ${tag}`, '--notes-file', body]);
+  }
+  log(`Uploading ${packages.length} files to the ${tag} draft…`);
+  gh(['release', 'upload', tag, ...packages.map(item => item.file), '--clobber']);
+  existing = draft();
+  assert.ok(existing, 'The draft release disappeared during the upload.');
+  for (const item of packages) {
+    const asset = existing.assets.find(value => value.name === item.name);
+    assert.ok(asset && asset.size === item.size && (!asset.digest || asset.digest === `sha256:${item.sha256}`), `The uploaded ${item.name} does not match the local package.`);
+  }
+  const present = new Set(existing.assets.map(asset => asset.name));
+  const missing = releaseAssetNames.filter(name => !present.has(name));
+  if (options.publish) {
+    assert.deepEqual(missing, [], `Not published: the draft still needs ${missing.join(', ')}. Run this command on the other computer first.`);
+    assert.deepEqual([...present].sort(), [...releaseAssetNames].sort(), 'Not published: the draft contains unexpected files. Review it on GitHub.');
+    gh(['release', 'edit', tag, '--draft=false', '--latest']);
+    const url = `https://github.com/${distributionRepository}/releases/tag/${tag}`;
+    log(`Published ${tag}: ${url}`);
+    return {tag, commit, packages, uploaded: true, published: true, missing, url};
+  }
+  log(`Draft ${tag}: ${existing.url}`);
+  log(missing.length ? `Still needed: ${missing.join(', ')}` : `All ${releaseAssetNames.length} files are present. Review the draft, then publish with: npm run release -- ${options.version} --skip-build --publish`);
+  return {tag, commit, packages, uploaded: true, published: false, missing, url: existing.url};
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const args = process.argv.slice(2);
+    if (!args.length || args.some(value => ['--help', '-h'].includes(value))) console.log(help);
+    else release(parseArgs(args));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}
