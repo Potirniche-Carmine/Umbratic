@@ -178,6 +178,23 @@ export type Message = {
   at: number;
 };
 
+/** One thing an agent did in a turn, as its CLI said it: the detail behind its thread. */
+export type Step = {
+  id: number;
+  workstreamId: string;
+  runId: string;
+  handle: string;
+  /** The `seq` of the workstream's newest message when the turn this happened in began: the step comes after that message. */
+  after: number;
+  /** Something written on the way to the answer, a tool used, or what a command printed. */
+  kind: 'text' | 'tool' | 'output';
+  /** The words written, a few words on the tool ("Reading app.ts"), or what was printed. */
+  body: string;
+  /** The whole of what a tool was given, when the few words leave some out: the command, the path, the search. */
+  detail: string | null;
+  at: number;
+};
+
 /** What an agent is doing right now. Not kept: it is sent as it changes and with "workstreams.open". */
 export type Activity = {
   workstreamId: string;
@@ -221,6 +238,8 @@ export type Methods = {
   'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
   /** Its whole chat, oldest first. Makes it `current` and marks it read. */
   'workstreams.open': {params: {id: string}; result: {messages: Message[]; activity: Activity[]}};
+  /** Everything one agent did in a run, oldest first. */
+  'steps': {params: {workstreamId: string; runId: string; handle: string}; result: Step[]};
   /** Marks it read, for replies that arrive while it is on screen. */
   'workstreams.read': {params: {id: string}; result: null};
   /** The person writes in a workstream. With no @handle at the start of a line it goes to the orchestrator. */
@@ -233,6 +252,8 @@ export type Events = {
   snapshot: Snapshot;
   message: Message;
   activity: Activity;
+  /** In any workstream; the interface keeps those of the agent whose log is open. */
+  step: Step;
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

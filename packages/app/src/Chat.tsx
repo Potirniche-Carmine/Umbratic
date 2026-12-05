@@ -60,7 +60,7 @@ function ThreadsPill({run, agents, tip, onPress}: {run: Run; agents: Agent[]; ti
 }
 
 /** A dot that breathes while the team works. */
-function Pulse() {
+export function Pulse() {
   const styles = useStyles();
   const value = useRef(new Animated.Value(0.3)).current;
   useEffect(() => {

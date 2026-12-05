@@ -1,0 +1,84 @@
+import React, {useEffect, useId, useRef, useState, type ReactNode} from 'react';
+import {Animated, Pressable, ScrollView, StyleSheet, View, type StyleProp, type ViewStyle} from 'react-native';
+import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
+import {Icon} from './Icon';
+import {themed, useTheme} from './theme';
+
+const ABOVE = 22;
+const BELOW = 72;
+
+/** The surface's colour thinning out to nothing over `height`, from the edge the content runs under. */
+function Fade({colour, height, up}: {colour: string; height: number; up?: boolean}) {
+  const id = `fade${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
+  // Eased, so the content dissolves rather than meeting a visible band.
+  const stops = [[0, 0], [0.3, 0.42], [0.6, 0.8], [1, 1]];
+  return <Svg width="100%" height={height}>
+    <Defs>
+      <LinearGradient id={id} x1="0" y1={up ? '1' : '0'} x2="0" y2={up ? '0' : '1'}>
+        {stops.map(([at, solid]) => <Stop key={at} offset={at} stopColor={colour} stopOpacity={solid} />)}
+      </LinearGradient>
+    </Defs>
+    <Rect x="0" y="0" width="100%" height={height} fill={`url(#${id})`} />
+  </Svg>;
+}
+
+/**
+ * A scrolling column on a surface. Where there is more above or below, the content dissolves into the surface instead
+ * of being cut by its edge, and a round button at the foot scrolls on: a page with `onward="page"`, to the end with
+ * "end". With `follow` it keeps to the end as content arrives, as long as the person is there. All of it lies over
+ * the content and moves nothing.
+ */
+export function FadingScroll({surface, onward, label, follow, contentContainerStyle, children}: {
+  surface: string; onward: 'page' | 'end'; label: string; follow?: boolean; contentContainerStyle?: StyleProp<ViewStyle>; children: ReactNode;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const scroll = useRef<ScrollView>(null);
+  const at = useRef({y: 0, height: 0, content: 0});
+  const [more, setMore] = useState({above: false, below: false});
+  const above = useRef(new Animated.Value(0)).current;
+  const below = useRef(new Animated.Value(0)).current;
+  const look = () => {
+    const {y, height, content} = at.current;
+    const next = {above: y > 2, below: content - height - y > 2};
+    setMore(now => (now.above === next.above && now.below === next.below ? now : next));
+  };
+  useEffect(() => { Animated.timing(above, {toValue: more.above ? 1 : 0, duration: 160, useNativeDriver: false}).start(); }, [above, more.above]);
+  useEffect(() => { Animated.timing(below, {toValue: more.below ? 1 : 0, duration: 160, useNativeDriver: false}).start(); }, [below, more.below]);
+  const on = () => {
+    if (onward === 'end') scroll.current?.scrollToEnd({animated: true});
+    else scroll.current?.scrollTo({y: at.current.y + Math.max(120, at.current.height - BELOW - 24), animated: true});
+  };
+  return <View style={styles.frame}>
+    <ScrollView ref={scroll} style={styles.scroll} contentContainerStyle={contentContainerStyle} scrollEventThrottle={16}
+      onScroll={event => { at.current.y = event.nativeEvent.contentOffset.y; look(); }}
+      onLayout={event => { at.current.height = event.nativeEvent.layout.height; look(); }}
+      onContentSizeChange={(_, content) => {
+        const {y, height, content: before} = at.current;
+        at.current.content = content;
+        if (follow && content > before && before - height - y <= 24) scroll.current?.scrollToEnd({animated: false});
+        look();
+      }}>
+      {children}
+    </ScrollView>
+    <Animated.View pointerEvents="none" style={[styles.above, {opacity: above}]}><Fade colour={surface} height={ABOVE} up /></Animated.View>
+    <Animated.View pointerEvents="none" style={[styles.below, {opacity: below}]}><Fade colour={surface} height={BELOW} /></Animated.View>
+    <Animated.View pointerEvents={more.below ? 'box-none' : 'none'}
+      style={[styles.onward, {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
+      <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
+        style={({pressed}) => [styles.button, {backgroundColor: surface}, pressed && {transform: [{scale: 0.94}]}]}>
+        <Icon name="chevronDown" color={colors.secondary} size={16} />
+      </Pressable>
+    </Animated.View>
+  </View>;
+}
+
+const useStyles = themed(colors => StyleSheet.create({
+  frame: {flex: 1},
+  scroll: {flex: 1},
+  above: {position: 'absolute', top: 0, left: 0, right: 0, height: ABOVE},
+  below: {position: 'absolute', bottom: 0, left: 0, right: 0, height: BELOW},
+  onward: {position: 'absolute', bottom: 14, left: 0, right: 0, alignItems: 'center'},
+  button: {width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', paddingTop: 1,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder,
+    shadowColor: colors.shadow, shadowOpacity: 0.12, shadowRadius: 8, shadowOffset: {width: 0, height: 2}},
+}));

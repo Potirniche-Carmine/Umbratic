@@ -57,7 +57,10 @@ printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
 printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1900000000}}}}\n'
-printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}\n'
+printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_0","name":"Read","input":{"file_path":"%s/src/app.ts"}}]}}\n' "$(cat "$UMBRATIC_STAND_IN/folder")"
+printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_0","type":"tool_result","content":"1\\texport {}"}]}}\n'
+printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}\n'
+printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"test result: ok. 3 passed","is_error":false}]}}\n'
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
 printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$reply" "$session"
 "#;
@@ -85,7 +88,7 @@ printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$session"
 printf '{"type":"turn.started"}\n'
-printf '{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"npm test","status":"completed"}}\n'
+printf '{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"npm test","aggregated_output":"3 passing\\n","exit_code":0,"status":"completed"}}\n'
 printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"%s"}}\n' "$reply"
 printf '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n'
 "#;
@@ -283,7 +286,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
 
     // A folder comes with a first workstream; its team is put on three of the CLIs.
     ask(&engine, "folders.add", json!({"path": project})).await;
-    let workstream = ask(&engine, "snapshot", json!({})).await["workstreams"][0]["id"].as_str().unwrap().to_owned();
+    let snapshot = ask(&engine, "snapshot", json!({})).await;
+    let workstream = snapshot["workstreams"][0]["id"].as_str().unwrap().to_owned();
+    std::fs::write(state.join("folder"), snapshot["folders"][0]["path"].as_str().unwrap()).unwrap();
     // Each seat has an effort; worker-2's is one its model does not take, and a team kept before efforts has none.
     let team = json!({
         "orchestrator": {"provider": "antigravity", "model": "default"},
@@ -356,16 +361,46 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
         assert!(!told.contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
     // What the agents were doing reached the windows as they did it.
-    let mut notes = Vec::new();
+    let (mut notes, mut shown) = (Vec::new(), 0);
     while let Ok(event) = events.try_recv() {
         let event: Value = serde_json::from_str(&event).unwrap();
         if event["event"] == "activity" {
             notes.push(format!("{} {}", event["data"]["handle"].as_str().unwrap(), event["data"]["note"].as_str().unwrap()));
         }
+        shown += usize::from(event["event"] == "step");
     }
     for expected in ["worker-1 Running npm test", "qa Running cargo test", "orchestrator Writing"] {
         assert!(notes.iter().any(|note| note == expected), "no `{expected}` in {notes:?}");
     }
+
+    // Everything an agent did is kept as its log: each tool it used and what its commands printed, turn after turn,
+    // each between the message that set the turn off and the one it ended in. Its answer is the message, not a step.
+    // A file in the workstream's folder is told from the folder.
+    let log = |handle: &'static str| {
+        let engine = &engine;
+        let asked = json!({"workstreamId": workstream, "runId": run, "handle": handle});
+        async move { ask(engine, "steps", asked).await.as_array().cloned().unwrap() }
+    };
+    let did = |steps: &[Value]| steps.iter().map(|step| format!("{}: {}", step["kind"].as_str().unwrap(), step["body"].as_str().unwrap())).collect::<Vec<_>>();
+    let worker = log("worker-1").await;
+    assert_eq!(did(&worker), ["tool: Running npm test", "output: 3 passing", "tool: Running npm test", "output: 3 passing"]);
+    let reports: Vec<i64> = said("worker-1", "report").iter().map(|report| report["seq"].as_i64().unwrap()).collect();
+    let after: Vec<i64> = worker.iter().map(|step| step["after"].as_i64().unwrap()).collect();
+    assert!(after[1] < reports[0] && reports[0] <= after[2] && after[3] < reports[1], "{after:?} around {reports:?}");
+    let qa = log("qa").await;
+    assert_eq!(did(&qa), ["tool: Reading app.ts", "tool: Running cargo test", "output: test result: ok. 3 passed"].repeat(3));
+    assert_eq!((&qa[0]["detail"], &qa[1]["detail"], &worker[0]["detail"]), (&json!("src/app.ts"), &Value::Null, &Value::Null));
+    // What one turn did stays together, whatever arrived while it went on: its steps share one place, before the
+    // review the turn ended in.
+    let places: Vec<i64> = qa.iter().map(|step| step["after"].as_i64().unwrap()).collect();
+    let reviews: Vec<i64> = said("qa", "review").iter().map(|review| review["seq"].as_i64().unwrap()).collect();
+    assert_eq!(reviews.len(), 3);
+    assert!(
+        places.chunks(3).zip(&reviews).all(|(turn, review)| turn.iter().all(|place| *place == turn[0]) && turn[0] < *review),
+        "{places:?} before {reviews:?}"
+    );
+    assert!(log("orchestrator").await.is_empty());
+    assert_eq!(shown, worker.len() + qa.len() + log("worker-2").await.len());
 
     // A teammate the person names answers them directly, still through QA.
     let messages = request(&engine, &workstream, "@worker-2 Do part two.").await;

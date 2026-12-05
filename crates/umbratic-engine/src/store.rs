@@ -1,5 +1,5 @@
-//! What Umbratic keeps between launches: folders, workstreams with their teams, every message, and each agent's
-//! CLI session. One SQLite file in the data folder.
+//! What Umbratic keeps between launches: folders, workstreams with their teams, every message, what each agent did
+//! in its turns, and each agent's CLI session. One SQLite file in the data folder.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use crate::model::{Access, Author, Folder, Message, MessageKind, ProviderId, Seat, TeamChoice, Verdict, DEFAULT};
+use crate::model::{Access, Author, Folder, Message, MessageKind, ProviderId, Seat, Step, StepKind, TeamChoice, Verdict, DEFAULT};
 
 pub struct Store {
     db: Mutex<Connection>,
@@ -75,6 +75,10 @@ impl Store {
              create index if not exists messages_by_workstream on messages (workstream_id, seq);
              create table if not exists sessions (workstream_id text not null references workstreams(id) on delete cascade,
                handle text not null, provider text not null, session text not null, primary key (workstream_id, handle));
+             create table if not exists steps (id integer primary key autoincrement,
+               workstream_id text not null references workstreams(id) on delete cascade, run_id text not null, handle text not null,
+               after_seq integer not null, kind text not null, body text not null, detail text, at integer not null);
+             create index if not exists steps_by_agent on steps (workstream_id, run_id, handle, id);
              create table if not exists settings (key text primary key, value text not null);",
         )
         .map_err(failed)?;
@@ -229,6 +233,59 @@ impl Store {
         )
         .map_err(failed)?;
         Ok(message)
+    }
+
+    /// The `seq` of a workstream's newest message: 0 before its first.
+    pub fn newest(&self, workstream_id: &str) -> Result<i64> {
+        self.db().query_row("select coalesce(max(seq), 0) from messages where workstream_id = ?1", [workstream_id], |row| row.get(0)).map_err(failed)
+    }
+
+    /// Keeps one thing an agent did in a turn that began after the message with the `seq` `after`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_step(&self, workstream_id: &str, run_id: &str, handle: &str, after: i64, kind: StepKind, body: &str, detail: Option<&str>) -> Result<Step> {
+        let db = self.db();
+        let at = now();
+        db.execute(
+            "insert into steps (workstream_id, run_id, handle, after_seq, kind, body, detail, at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![workstream_id, run_id, handle, after, word(&kind), body, detail, at],
+        )
+        .map_err(failed)?;
+        Ok(Step {
+            id: db.last_insert_rowid(),
+            workstream_id: workstream_id.to_owned(),
+            run_id: run_id.to_owned(),
+            handle: handle.to_owned(),
+            after,
+            kind,
+            body: body.to_owned(),
+            detail: detail.map(str::to_owned),
+            at,
+        })
+    }
+
+    /// Everything one agent did in a run, oldest first.
+    pub fn steps(&self, workstream_id: &str, run_id: &str, handle: &str) -> Result<Vec<Step>> {
+        let db = self.db();
+        let mut query = db
+            .prepare("select id, after_seq, kind, body, detail, at from steps where workstream_id = ?1 and run_id = ?2 and handle = ?3 order by id")
+            .map_err(failed)?;
+        let rows = query
+            .query_map([workstream_id, run_id, handle], |row| {
+                let kind: String = row.get(2)?;
+                Ok(Step {
+                    id: row.get(0)?,
+                    workstream_id: workstream_id.to_owned(),
+                    run_id: run_id.to_owned(),
+                    handle: handle.to_owned(),
+                    after: row.get(1)?,
+                    kind: from_word(&kind).unwrap_or(StepKind::Text),
+                    body: row.get(3)?,
+                    detail: row.get(4)?,
+                    at: row.get(5)?,
+                })
+            })
+            .map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
     }
 
     pub fn messages(&self, workstream_id: &str) -> Result<Vec<Message>> {

@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Engine, type EngineStatus} from './engine';
-import type {Activity, Message, Methods, ProviderId, Settings, Snapshot, TeamChoice, Workstream} from './protocol';
+import type {Activity, Message, Methods, ProviderId, Settings, Snapshot, Step, TeamChoice, Workstream} from './protocol';
 
 /** Where the engine listens and the key of this launch, as the host got them from the engine's first line. */
 export type EngineProps = {url: string; key: string};
@@ -28,6 +28,8 @@ function fallback(snapshot: Snapshot, folderId: string | null): string | null {
 export function useEngine(props: EngineProps | undefined) {
   const engine = useMemo(() => (props ? new Engine(props.url, props.key) : null), [props?.url, props?.key]);
   const [status, setStatus] = useState<EngineStatus>('connecting');
+  /** How often everything was asked for again: what is on screen from before may have gaps. */
+  const [reloads, setReloads] = useState(0);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   /** The folder on screen; it can have no workstream yet. */
@@ -96,6 +98,7 @@ export function useEngine(props: EngineProps | undefined) {
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
       const shown = openRef.current;
+      setReloads(count => count + 1);
       engine.call('snapshot', {}).then(result => {
         accept(result);
         if (shown && shown === openRef.current) open(shown);
@@ -143,6 +146,13 @@ export function useEngine(props: EngineProps | undefined) {
       }, fail);
     },
     stop() { if (openRef.current) call('stop', {workstreamId: openRef.current}).catch(fail); },
+    /** Everything one agent did in a run of the open workstream, oldest first. */
+    loadSteps(runId: string, handle: string): Promise<Step[]> {
+      const id = openRef.current;
+      return id ? call('steps', {workstreamId: id, runId, handle}) : Promise.resolve([]);
+    },
+    /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
+    onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
     async createWorkstream(folder: string, name: string) {
       try { const created = await call('workstreams.create', {folderId: folder, name}); await refresh(); open(created.id); } catch (cause) { fail(cause); }
     },
@@ -204,11 +214,11 @@ export function useEngine(props: EngineProps | undefined) {
         setSettingsError(cause instanceof Error ? cause.message : String(cause));
       });
     },
-  }), [open, call, fail, accept, refresh]);
+  }), [engine, open, call, fail, accept, refresh]);
 
   const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, actions};
+  return {engine: !!engine, status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, reloads, actions};
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;

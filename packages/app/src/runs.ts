@@ -1,4 +1,4 @@
-import type {Message} from './protocol';
+import type {Message, Step} from './protocol';
 import {roleLabel} from './team';
 
 /** Everything one request set off, in the order it was written. */
@@ -60,13 +60,60 @@ export function pillAnchor(run: Run): string | null {
 
 const who = (handle: string) => (handle === 'user' ? 'You' : roleLabel(handle));
 
-/** The gray line over a message in a thread, saying what it is. */
-export function caption(message: Message): {text: string; tone: 'plain' | 'pass' | 'fail' | 'error'} {
+/** The gray line over a message in a thread, saying what it is. In the thread of `reader`, a report it was given
+ * says who wrote it, and a review it wrote says whose work it is of. */
+export function caption(message: Message, reader?: string): {text: string; tone: 'plain' | 'pass' | 'fail' | 'error'} {
+  const others = (handles: string[]) => handles.map(who).join(', ');
   switch (message.kind) {
     case 'task': return {text: `Task from ${who(message.from)}`, tone: 'plain'};
-    case 'report': return {text: `Report to ${message.to.map(who).join(', ')}`, tone: 'plain'};
-    case 'review': return message.verdict === 'pass' ? {text: 'QA review · Passed', tone: 'pass'} : {text: 'QA review · Sent back', tone: 'fail'};
+    case 'report': return {text: reader && message.to.includes(reader) ? `Report from ${who(message.from)}` : `Report to ${others(message.to)}`, tone: 'plain'};
+    case 'review': {
+      const review = message.from === reader ? `Review of ${others(message.to)}` : 'QA review';
+      return message.verdict === 'pass' ? {text: `${review} · Passed`, tone: 'pass'} : {text: `${review} · Sent back`, tone: 'fail'};
+    }
     case 'error': return {text: 'Error', tone: 'error'};
     default: return {text: `${who(message.from)} to ${message.to.map(who).join(', ')}`, tone: 'plain'};
   }
+}
+
+/** A review as the threads show it: without its `VERDICT:` line, the last one, which the line over it already says.
+ * A verdict line that says more than the verdict stays. */
+export function reviewBody(body: string): string {
+  const lines = body.split('\n');
+  const bare = lines.map(line => line.trim().replace(/^[*`_# ]+|[*`_# ]+$/g, ''));
+  let at = bare.length - 1;
+  while (at >= 0 && !/^VERDICT/i.test(bare[at])) at--;
+  if (at >= 0 && /^VERDICT[:*` ]*(PASS|FAIL)[.!]?$/i.test(bare[at])) lines.splice(at, 1);
+  return lines.join('\n').trim();
+}
+
+/** A part of an agent's log: a message of its thread, or what it did between two of them. `key` is the same for
+ * as long as the work is in the log. */
+export type LogItem = {type: 'message'; message: Message} | {type: 'work'; key: string; steps: Step[]};
+
+/** One sub-agent's whole log in a run: its thread, with what it did in each turn where it did it. */
+export function agentLog(run: Run, handle: string, steps: Step[]): LogItem[] {
+  const did = steps.filter(step => step.runId === run.id && step.handle === handle).sort((a, b) => a.id - b.id);
+  const items: LogItem[] = [];
+  let next = 0;
+  let last = 'start';
+  // A step comes after the message that was the newest when its turn began.
+  const work = (before: number) => {
+    const from = next;
+    while (next < did.length && did[next].after < before) next++;
+    if (next > from) items.push({type: 'work', key: `after-${last}`, steps: did.slice(from, next)});
+  };
+  for (const message of thread(run, handle)) {
+    work(message.seq);
+    items.push({type: 'message', message});
+    last = message.id;
+  }
+  work(Infinity);
+  return items;
+}
+
+/** The end of what a command printed, when it is longer than `most` lines, and how many lines it has in all. */
+export function outputEnd(output: string, most: number): {text: string; lines: number; cut: boolean} {
+  const lines = output.split('\n');
+  return lines.length > most ? {text: lines.slice(-most).join('\n'), lines: lines.length, cut: true} : {text: output, lines: lines.length, cut: false};
 }

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::model::{Access, Limit, Model, Provider, ProviderId, DEFAULT};
+use crate::model::{Access, Limit, Model, Provider, ProviderId, StepKind, DEFAULT};
 
 struct Facts {
     name: &'static str,
@@ -546,8 +546,18 @@ fn seconds_of(time: &str) -> Option<i64> {
 pub enum Heard {
     /// A few words on what the agent is doing.
     Doing(String),
+    /// Something the agent did, for its log.
+    Did(Did),
     /// How much of the account's usage limits is used.
     Limits(Vec<Limit>),
+}
+
+/// One thing an agent did in a turn: something it wrote on the way, a tool it used, what a command printed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Did {
+    pub kind: StepKind,
+    pub body: String,
+    pub detail: Option<String>,
 }
 
 /// One turn of one agent.
@@ -664,6 +674,96 @@ struct Progress {
     paused: bool,
     /// What the CLI just said of the account's limits.
     limits: Option<Vec<Limit>>,
+    /// What the agent did that is not told yet.
+    did: Vec<Did>,
+    /// The commands whose output is still to come, by the id their CLI gave the call.
+    commands: HashSet<String>,
+    /// The tool calls already in `did`, for a CLI that says a call more than once.
+    logged: HashSet<String>,
+    /// The step a CLI is still telling, with its number: it goes in `did` as it was last told, when another starts.
+    telling: Option<(Value, Vec<Did>)>,
+    /// The folder the turn works in. A path inside it is told from there.
+    folder: PathBuf,
+}
+
+/// The most of a command's output that is kept: its end, where the result is.
+const OUTPUT: usize = 4000;
+/// The most that is kept of what a tool was given.
+const DETAIL: usize = 2000;
+
+impl Progress {
+    fn wrote(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.did.push(Did { kind: StepKind::Text, body: text.trim().to_owned(), detail: None });
+        }
+    }
+
+    /// A tool the agent used: `doing` is the few words shown as it works, `given` the whole of what the tool got, with
+    /// a path in the turn's folder told from the folder.
+    fn used(&mut self, doing: &str, given: Option<String>) {
+        let inside = |line: &str| match Path::new(line).strip_prefix(&self.folder) {
+            Ok(inside) if !inside.as_os_str().is_empty() => inside.display().to_string(),
+            _ => line.to_owned(),
+        };
+        let given = given.map(|given| given.lines().map(inside).collect::<Vec<_>>().join("\n"));
+        self.tool(doing, given.as_deref().unwrap_or_default());
+    }
+
+    /// A command the agent ran, as it was run.
+    fn ran(&mut self, doing: &str, command: &str) {
+        self.tool(doing, command);
+    }
+
+    /// A tool goes in the log with what it was given, unless the words for it already end with that.
+    fn tool(&mut self, doing: &str, given: &str) {
+        let detail = (!given.is_empty() && !doing.ends_with(given)).then(|| match given.char_indices().nth(DETAIL) {
+            Some((end, _)) => format!("{}…", &given[..end]),
+            None => given.to_owned(),
+        });
+        self.did.push(Did { kind: StepKind::Tool, body: doing.to_owned(), detail });
+    }
+
+    fn printed(&mut self, output: &str) {
+        let output = output.trim_end();
+        if output.trim().is_empty() {
+            return;
+        }
+        let body = match output.char_indices().rev().nth(OUTPUT) {
+            Some((before, letter)) => format!("…{}", &output[before + letter.len_utf8()..]),
+            None => output.to_owned(),
+        };
+        self.did.push(Did { kind: StepKind::Output, body, detail: None });
+    }
+
+    /// The step that was being told is over: it goes in the log as it was last told.
+    fn told(&mut self) {
+        if let Some((_, did)) = self.telling.take() {
+            self.did.extend(did);
+        }
+    }
+
+    /// The steps to tell now. What the agent wrote last is kept back: it may be its answer, which is told as the reply.
+    fn ready(&mut self) -> Vec<Did> {
+        let kept = self.did.iter().rev().take_while(|did| did.kind == StepKind::Text).count();
+        self.did.drain(..self.did.len() - kept).collect()
+    }
+
+    /// What is left to tell when the turn has ended: what the agent wrote last, unless its answer says it. A turn
+    /// that failed has no answer, so all of it is told.
+    fn rest(&mut self) -> Vec<Did> {
+        self.told();
+        let answer = self.text.as_deref().filter(|_| self.error.is_none()).unwrap_or_default();
+        std::mem::take(&mut self.did).into_iter().filter(|did| did.kind != StepKind::Text || !answer.contains(&did.body)).collect()
+    }
+}
+
+/// What a tool this program does not know was given: the one thing it got, or all of it as its CLI wrote it.
+fn given(input: &Value) -> Option<String> {
+    let fields = input.as_object().filter(|fields| !fields.is_empty())?;
+    match fields.values().collect::<Vec<_>>().as_slice() {
+        [Value::String(only)] => Some(only.clone()),
+        _ => Some(input.to_string()),
+    }
 }
 
 fn clip(text: &str, length: usize) -> String {
@@ -684,7 +784,8 @@ fn text_of(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned).filter(|text| !text.is_empty())
 }
 
-/// Reads one line of a CLI's event stream. Returns a few words on what the agent is doing, when the line says.
+/// Reads one line of a CLI's event stream. Returns a few words on what the agent is doing, when the line says, and
+/// adds what it did to `progress`.
 fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<String> {
     match provider {
         ProviderId::Claude => match event["type"].as_str()? {
@@ -692,12 +793,46 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 progress.session = text_of(&event["session_id"]).or(progress.session.take());
                 None
             }
-            "assistant" => event["message"]["content"].as_array()?.iter().rev().find_map(|block| match block["type"].as_str()? {
-                "tool_use" => Some(claude_tool(block["name"].as_str().unwrap_or_default(), &block["input"])),
-                "thinking" => Some("Thinking".to_owned()),
-                "text" => Some("Writing".to_owned()),
-                _ => None,
-            }),
+            "assistant" => {
+                // What a sub-agent of the CLI's own does stays inside the tool call that started it.
+                let own = event["parent_tool_use_id"].is_null();
+                let mut doing = None;
+                for block in event["message"]["content"].as_array()? {
+                    match block["type"].as_str() {
+                        Some("tool_use") => {
+                            let (name, input) = (block["name"].as_str().unwrap_or_default(), &block["input"]);
+                            let tool = claude_tool(name, input);
+                            if own && matches!(name, "Bash" | "PowerShell") {
+                                progress.ran(&tool, input["command"].as_str().unwrap_or_default());
+                                progress.commands.extend(block["id"].as_str().map(str::to_owned));
+                            } else if own {
+                                progress.used(&tool, claude_given(name, input));
+                            }
+                            doing = Some(tool);
+                        }
+                        Some("thinking") => doing = Some("Thinking".to_owned()),
+                        Some("text") => {
+                            if own {
+                                progress.wrote(block["text"].as_str().unwrap_or_default());
+                            }
+                            doing = Some("Writing".to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                doing
+            }
+            // What its tools gave back. A command's output is kept; a file read or a search is not.
+            "user" => {
+                for block in event["message"]["content"].as_array()? {
+                    if block["type"] == "tool_result" && block["tool_use_id"].as_str().is_some_and(|id| progress.commands.remove(id)) {
+                        let said = &block["content"];
+                        let parts = said.as_array().map(|parts| parts.iter().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n"));
+                        progress.printed(parts.as_deref().or(said.as_str()).unwrap_or_default());
+                    }
+                }
+                None
+            }
             "rate_limit_event" => {
                 progress.limits = claude_limits(&event["rate_limit_info"]);
                 None
@@ -718,20 +853,40 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 progress.session = text_of(&event["thread_id"]);
                 None
             }
-            "item.started" | "item.updated" | "item.completed" => {
-                let item = &event["item"];
-                match item["type"].as_str()? {
+            // An item is said as it starts and again as it ends: it goes in the log once, when it has ended.
+            kind @ ("item.started" | "item.updated" | "item.completed") => {
+                let (item, done) = (&event["item"], kind == "item.completed");
+                let (doing, given) = match item["type"].as_str()? {
                     "agent_message" => {
                         progress.text = text_of(&item["text"]).or(progress.text.take());
-                        Some("Writing".to_owned())
+                        if done {
+                            progress.wrote(item["text"].as_str().unwrap_or_default());
+                        }
+                        return Some("Writing".to_owned());
                     }
-                    "reasoning" => Some("Thinking".to_owned()),
-                    "command_execution" => Some(format!("Running {}", clip(item["command"].as_str().unwrap_or_default(), 60))),
-                    "file_change" => Some("Editing files".to_owned()),
-                    "web_search" => Some("Searching the web".to_owned()),
-                    "todo_list" => Some("Planning".to_owned()),
-                    _ => None,
+                    "reasoning" => return Some("Thinking".to_owned()),
+                    "todo_list" => return Some("Planning".to_owned()),
+                    "command_execution" => {
+                        let command = item["command"].as_str().unwrap_or_default();
+                        let doing = format!("Running {}", clip(command, 60));
+                        if done {
+                            progress.ran(&doing, command);
+                            progress.printed(item["aggregated_output"].as_str().unwrap_or_default());
+                        }
+                        return Some(doing);
+                    }
+                    "file_change" => {
+                        let paths: Vec<&str> = item["changes"].as_array().into_iter().flatten().filter_map(|change| change["path"].as_str()).collect();
+                        ("Editing files".to_owned(), (!paths.is_empty()).then(|| paths.join("\n")))
+                    }
+                    "web_search" => ("Searching the web".to_owned(), text_of(&item["query"])),
+                    "mcp_tool_call" => (format!("Using {}", item["tool"].as_str().unwrap_or("a tool")), None),
+                    _ => return None,
+                };
+                if done {
+                    progress.used(&doing, given);
                 }
+                Some(doing)
             }
             "turn.failed" => {
                 progress.error = text_of(&event["error"]["message"]).or(Some("The turn failed.".to_owned()));
@@ -752,15 +907,39 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 let step = &event["step_update"];
                 progress.session = text_of(&step["conversation_id"]).or(progress.session.take());
                 match step["step_type"].as_str()? {
-                    "tool" => Some(match step["tool_info"]["parameters"]["CommandLine"].as_str() {
-                        Some(command) => format!("Running {}", clip(command, 60)),
-                        None => format!("Using {}", step["tool_name"].as_str().unwrap_or("a tool")),
-                    }),
-                    "agent_response" => Some("Writing".to_owned()),
+                    "tool" => {
+                        let info = &step["tool_info"];
+                        let command = info["parameters"]["CommandLine"].as_str();
+                        let doing = match command {
+                            Some(command) => format!("Running {}", clip(command, 60)),
+                            None => format!("Using {}", step["tool_name"].as_str().unwrap_or("a tool")),
+                        };
+                        // A step is told again as it goes on, and how it ends has more than one name: it goes in the
+                        // log once, as it was last told, when the next thing happens.
+                        let index = &step["step_index"];
+                        if index.is_null() || progress.telling.as_ref().is_some_and(|(told, _)| told != index) {
+                            progress.told();
+                        }
+                        let before = progress.did.len();
+                        match command {
+                            Some(command) => {
+                                progress.ran(&doing, command);
+                                progress.printed(info["output"].as_str().unwrap_or_default());
+                            }
+                            None => progress.used(&doing, given(&info["parameters"])),
+                        }
+                        progress.telling = Some((index.clone(), progress.did.split_off(before)));
+                        Some(doing)
+                    }
+                    "agent_response" => {
+                        progress.told();
+                        Some("Writing".to_owned())
+                    }
                     _ => None,
                 }
             }
             "result" => {
+                progress.told();
                 let result = &event["result"];
                 progress.session = text_of(&result["conversation_id"]).or(progress.session.take());
                 if result["status"].as_str() == Some("SUCCESS") {
@@ -787,8 +966,34 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             "thought" => Some("Thinking".to_owned()),
             "tool_call" => {
+                let doing = grok_tool(event);
+                let id = event["toolCallId"].as_str();
+                if id.is_none_or(|id| progress.logged.insert(id.to_owned())) {
+                    // What it wrote before this tool was on the way to its answer. If it writes nothing more, those
+                    // words are its answer as well.
+                    if let (false, Some(text)) = (progress.paused, progress.text.clone()) {
+                        progress.wrote(&text);
+                    }
+                    let input = &event["rawInput"];
+                    if event["kind"] == "execute" {
+                        progress.ran(&doing, input["command"].as_str().unwrap_or_default());
+                        progress.commands.extend(id.map(str::to_owned));
+                    } else {
+                        let given = ["path", "file_path", "target_file", "query", "pattern", "url"].iter().find_map(|key| text_of(&input[*key]));
+                        progress.used(&doing, given);
+                    }
+                }
                 progress.paused = true;
-                Some(grok_tool(event))
+                Some(doing)
+            }
+            // A command's output comes whole with each update: the one that ends the call is kept.
+            "tool_call_update" => {
+                if matches!(event["status"].as_str(), Some("completed" | "failed"))
+                    && event["toolCallId"].as_str().is_some_and(|id| progress.commands.remove(id))
+                {
+                    progress.printed(event["rawOutput"]["output_for_prompt"].as_str().unwrap_or_default());
+                }
+                None
             }
             "end" => {
                 progress.session = text_of(&event["sessionId"]).or(progress.session.take());
@@ -816,6 +1021,20 @@ fn grok_tool(call: &Value) -> String {
         "think" => "Thinking".to_owned(),
         _ => format!("Using {}", text_of(&call["toolName"]).or(text_of(&call["title"])).unwrap_or_else(|| "a tool".to_owned())),
     }
+}
+
+/// The whole of what one of Claude Code's tools was given: the path, the search, the task.
+fn claude_given(name: &str, input: &Value) -> Option<String> {
+    let key = match name {
+        "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
+        "NotebookEdit" => "notebook_path",
+        "Grep" | "Glob" => "pattern",
+        "WebSearch" => "query",
+        "WebFetch" => "url",
+        "Task" | "Agent" => "prompt",
+        _ => return given(input),
+    };
+    text_of(&input[key])
 }
 
 fn claude_tool(name: &str, input: &Value) -> String {
@@ -884,7 +1103,8 @@ pub fn stop_all() {
     }
 }
 
-/// Runs one turn to its end. `heard` gets what the agent is doing as it goes, and what its CLI says of its limits.
+/// Runs one turn to its end. `heard` gets what the agent is doing as it goes, each thing it did, and what its CLI says of
+/// its limits.
 pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) -> Result<Reply, String> {
     let facts = facts(turn.provider);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
@@ -913,17 +1133,19 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         text
     });
 
-    let mut progress = Progress::default();
+    let mut progress = Progress { folder: turn.folder.to_owned(), ..Progress::default() };
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
         if let Some(doing) = read(turn.provider, &event, &mut progress) {
             heard(Heard::Doing(doing));
         }
+        progress.ready().into_iter().for_each(|did| heard(Heard::Did(did)));
         if let Some(limits) = progress.limits.take() {
             heard(Heard::Limits(limits));
         }
     }
+    progress.rest().into_iter().for_each(|did| heard(Heard::Did(did)));
     let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
     running.ended();
     let complaints = complaints.await.unwrap_or_default();
@@ -962,6 +1184,194 @@ mod tests {
         let mut progress = Progress::default();
         let notes = lines.iter().filter_map(|line| read(provider, line, &mut progress)).collect();
         (progress, notes)
+    }
+
+    /// The steps a stream leaves in the agent's log, as `run` tells them for a turn in `/work`: kind, body, detail.
+    fn steps(provider: ProviderId, lines: &[Value]) -> Vec<(StepKind, String, Option<String>)> {
+        let mut progress = Progress { folder: PathBuf::from("/work"), ..Progress::default() };
+        let mut told = Vec::new();
+        for line in lines {
+            read(provider, line, &mut progress);
+            told.extend(progress.ready());
+        }
+        told.extend(progress.rest());
+        told.into_iter().map(|did| (did.kind, did.body, did.detail)).collect()
+    }
+
+    /// Claude Code's lines are the ones version 2.1.337 writes; the others are the shapes in their makers' documentation
+    /// and source.
+    #[test]
+    fn steps_logged() {
+        use StepKind::{Output, Text, Tool};
+        let step = |kind, body: &str, detail: Option<&str>| (kind, body.to_owned(), detail.map(str::to_owned));
+        let claude = steps(
+            ProviderId::Claude,
+            &[
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "I'll look first."}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls -la", "description": "List the files"}, "caller": {"type": "direct"}}]}}),
+                json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
+                    {"tool_use_id": "toolu_1", "type": "tool_result", "content": "total 12\nnote.txt\n", "is_error": false}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "/work/docs/note.txt"}}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_2b", "name": "Edit", "input": {"file_path": "/work/note.txt"}}]}}),
+                json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [{"tool_use_id": "toolu_2", "type": "tool_result", "content": "1\thello"}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_3", "name": "Agent", "input": {"description": "Look around", "prompt": "Find the tests."}}]}}),
+                // Inside the CLI's own sub-agent: not this agent's step.
+                json!({"type": "assistant", "parent_tool_use_id": "toolu_3", "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_4", "name": "Bash", "input": {"command": "find . -name '*.test.*'"}}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_5", "name": "Bash", "input": {"command": "npm test"}}]}}),
+                json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
+                    {"tool_use_id": "toolu_5", "type": "tool_result", "content": [{"type": "text", "text": "14 passed"}], "is_error": false}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_6", "name": "Bash", "input": {"command": "/work/bin/check --all", "description": "Check everything"}}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "One file."}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "Its tests pass."}]}}),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": "One file.\n\nIts tests pass.", "session_id": "s-1"}),
+            ],
+        );
+        assert_eq!(
+            claude,
+            [
+                step(Text, "I'll look first.", None),
+                step(Tool, "List the files", Some("ls -la")),
+                step(Output, "total 12\nnote.txt", None),
+                // A path in the turn's folder is told from the folder, and not at all when the few words end with it.
+                step(Tool, "Reading note.txt", Some("docs/note.txt")),
+                step(Tool, "Editing note.txt", None),
+                step(Tool, "Working with a sub-agent", Some("Find the tests.")),
+                // The few words say the whole command, so nothing is added to them.
+                step(Tool, "Running npm test", None),
+                step(Output, "14 passed", None),
+                // A command is told as it was run.
+                step(Tool, "Check everything", Some("/work/bin/check --all")),
+                // What it wrote last is its answer, in however many parts: that is the reply, not a step.
+            ]
+        );
+        // What it wrote before the part that became the answer stays in the log.
+        let two = steps(
+            ProviderId::Claude,
+            &[
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Checking."}]}}),
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "All good."}]}}),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": "All good."}),
+            ],
+        );
+        assert_eq!(two, [step(Text, "Checking.", None)]);
+        // A turn that fails keeps what it wrote last.
+        let failed = steps(
+            ProviderId::Claude,
+            &[
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Starting."}]}}),
+                json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "Not logged in"}),
+            ],
+        );
+        assert_eq!(failed, [step(Text, "Starting.", None)]);
+
+        let codex = steps(
+            ProviderId::Codex,
+            &[
+                json!({"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "bash -lc ls", "status": "in_progress"}}),
+                json!({"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "bash -lc ls",
+                    "aggregated_output": "docs\nsdk\n", "exit_code": 0, "status": "completed"}}),
+                json!({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "Now the change."}}),
+                json!({"type": "item.completed", "item": {"id": "item_3", "type": "file_change", "status": "completed",
+                    "changes": [{"path": "/work/docs/cli.md", "kind": "update"}, {"path": "/work/src/export.ts", "kind": "add"}]}}),
+                json!({"type": "item.completed", "item": {"id": "item_4", "type": "web_search", "query": "json flag conventions"}}),
+                json!({"type": "item.completed", "item": {"id": "item_5", "type": "agent_message", "text": "Done."}}),
+            ],
+        );
+        assert_eq!(
+            codex,
+            [
+                step(Tool, "Running bash -lc ls", None),
+                step(Output, "docs\nsdk", None),
+                step(Text, "Now the change.", None),
+                step(Tool, "Editing files", Some("docs/cli.md\nsrc/export.ts")),
+                step(Tool, "Searching the web", Some("json flag conventions")),
+            ]
+        );
+        let failed = steps(
+            ProviderId::Codex,
+            &[
+                json!({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "Let me check."}}),
+                json!({"type": "turn.failed", "error": {"message": "stream disconnected"}}),
+            ],
+        );
+        assert_eq!(failed, [step(Text, "Let me check.", None)]);
+
+        let antigravity = steps(
+            ProviderId::Antigravity,
+            &[
+                json!({"event": "step_update", "step_update": {"step_index": 4, "state": "RUNNING", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "echo hello_headless_demo"}}}}),
+                json!({"event": "step_update", "step_update": {"step_index": 4, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "echo hello_headless_demo"}, "output": "hello_headless_demo\r\n"}}}),
+                json!({"event": "step_update", "step_update": {"step_index": 5, "state": "DONE", "step_type": "tool", "tool_name": "view_file",
+                    "tool_info": {"name": "view_file", "parameters": {"AbsolutePath": "/work/a.md"}}}}),
+                json!({"event": "step_update", "step_update": {"step_index": 6, "state": "DONE", "step_type": "tool", "tool_name": "grep_search",
+                    "tool_info": {"name": "grep_search", "parameters": {"Query": "json", "SearchPath": "/work"}}}}),
+                // A step that ends badly is a step all the same.
+                json!({"event": "step_update", "step_update": {"step_index": 7, "state": "RUNNING", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "npm test"}}}}),
+                json!({"event": "step_update", "step_update": {"step_index": 7, "state": "ERROR", "step_type": "tool", "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "npm test"}, "output": "1 failing"}}}),
+                // Steps without a number are each their own.
+                json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "view_file", "tool_info": {"parameters": {"AbsolutePath": "/work/b.md"}}}}),
+                json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "view_file", "tool_info": {"parameters": {"AbsolutePath": "/work/c.md"}}}}),
+                json!({"event": "result", "result": {"status": "SUCCESS", "response": "Done."}}),
+            ],
+        );
+        assert_eq!(
+            antigravity,
+            [
+                step(Tool, "Running echo hello_headless_demo", None),
+                step(Output, "hello_headless_demo", None),
+                step(Tool, "Using view_file", Some("a.md")),
+                step(Tool, "Using grep_search", Some(r#"{"Query":"json","SearchPath":"/work"}"#)),
+                step(Tool, "Running npm test", None),
+                step(Output, "1 failing", None),
+                step(Tool, "Using view_file", Some("b.md")),
+                step(Tool, "Using view_file", Some("c.md")),
+            ]
+        );
+
+        let grok = steps(
+            ProviderId::Grok,
+            &[
+                json!({"type": "text", "data": "Let me run "}),
+                json!({"type": "text", "data": "the tests."}),
+                json!({"type": "tool_call", "toolCallId": "call_1", "title": "Run", "kind": "execute", "status": "in_progress", "toolName": "run_terminal_cmd",
+                    "rawInput": {"command": "cargo test --workspace --all-targets --quiet --no-fail-fast -- --test-threads 1 --nocapture"}}),
+                json!({"type": "tool_call_update", "toolCallId": "call_1", "status": "in_progress", "rawOutput": {"type": "Bash", "output_for_prompt": "running"}}),
+                json!({"type": "tool_call_update", "toolCallId": "call_1", "status": "completed", "rawOutput": {"type": "Bash", "output_for_prompt": "running\nok"}}),
+                json!({"type": "tool_call", "toolCallId": "call_2", "title": "Read", "kind": "read", "toolName": "read_file", "rawInput": {"path": "src/main.rs"}}),
+                json!({"type": "text", "data": "They pass."}),
+                json!({"type": "end", "sessionId": "abc123"}),
+            ],
+        );
+        assert_eq!(
+            grok,
+            [
+                step(Text, "Let me run the tests.", None),
+                step(
+                    Tool,
+                    "Running cargo test --workspace --all-targets --quiet --no-fail-fast …",
+                    Some("cargo test --workspace --all-targets --quiet --no-fail-fast -- --test-threads 1 --nocapture")
+                ),
+                step(Output, "running\nok", None),
+                step(Tool, "Reading main.rs", Some("src/main.rs")),
+            ]
+        );
+
+        // A long output keeps its end, and says that its start is gone.
+        let mut progress = Progress::default();
+        progress.printed(&format!("{}the end", "x".repeat(OUTPUT)));
+        let kept = &progress.did[0].body;
+        assert!(kept.starts_with('…') && kept.ends_with("the end") && kept.chars().count() == OUTPUT + 1);
     }
 
     #[test]

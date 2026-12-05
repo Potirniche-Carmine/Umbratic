@@ -3,6 +3,7 @@ import {Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable, IconButton, Segmented, Toggle} from './controls';
+import {useEscape} from './escape';
 import {Icon} from './Icon';
 import {Popover, type Rect} from './Menu';
 import type {Provider, Seat, Team, TeamChoice} from './protocol';
@@ -19,6 +20,8 @@ function Select({label, value, options, open, onOpen, onChange, style, menu}: {
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const current = options.find(option => option.id === value);
+  // Escape closes the open list before it closes what the list is in.
+  useEscape(() => onOpen(false), open);
   return <View style={[styles.select, style]}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${label}: ${current?.label ?? value}`} accessibilityState={{expanded: open}}
       onPress={() => onOpen(!open)} style={[styles.selectButton, open && {backgroundColor: colors.menuSelected}]}>

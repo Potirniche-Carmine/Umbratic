@@ -76,7 +76,11 @@ function Details({provider, now}: {provider: Provider; now: number}) {
  * limit in a card over the rings, and has the engine ask the CLI again; a click keeps the card open. The card opens
  * in one place whichever ring it is for. All of it lies over the window's corner and moves nothing.
  */
-export function LimitRings({team, providers, onAsk}: {team: Team; providers: Provider[]; onAsk: (id: ProviderId) => void}) {
+export function LimitRings({team, providers, taken = 0, onAsk}: {
+  team: Team; providers: Provider[];
+  /** The width at the window's right that something else has: the threads card, while it is open. */
+  taken?: number; onAsk: (id: ProviderId) => void;
+}) {
   const screen = useWindowDimensions();
   const styles = useStyles();
   const row = useRef<View>(null);
@@ -90,7 +94,7 @@ export function LimitRings({team, providers, onAsk}: {team: Team; providers: Pro
   const active = teamProviders(team).map(id => providers.find(provider => provider.id === id)).filter((provider): provider is Provider => !!provider);
   const width = active.length * RING + (active.length - 1) * GAP;
   // Beside the composer, never under it.
-  if (!active.length || screen.width < COMPOSER_WIDTH + 2 * (width + 40)) return null;
+  if (!active.length || screen.width - taken < COMPOSER_WIDTH + 2 * (width + 40)) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
   const show = (id: ProviderId, kept: boolean) => {
     setNow(Date.now());

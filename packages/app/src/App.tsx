@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {StyleSheet, Text, View} from 'react-native';
+import {Animated, StyleSheet, Text, View, useWindowDimensions} from 'react-native';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
 import {LimitRings} from './LimitRings';
@@ -17,7 +17,7 @@ import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {activeChords, binding, bindingError, rebind, shortcutAction, withShortcut, type ShortcutEvent} from './shortcuts';
 import {ThemeProvider, themed} from './theme';
-import {ThreadsPanel} from './ThreadsPanel';
+import {ThreadsPanel, threadsRoom} from './ThreadsPanel';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type EngineProps} from './useEngine';
@@ -64,7 +64,7 @@ function Main({engine}: {engine: EngineProps}) {
 
 function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const styles = useStyles();
-  const {status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, actions} = api;
+  const {status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, reloads, actions} = api;
   const [connecting, setConnecting] = useState(false);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -87,6 +87,12 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
   const runs = useMemo(() => groupRuns(messages), [messages]);
   const threadsRun = runs.find(run => run.id === threads) ?? null;
+  // A new source each time the window has asked for everything again: an open log then asks for its steps again too.
+  const stepsSource = useMemo(() => ({load: actions.loadSteps, listen: actions.onStep}), [actions, reloads]);
+  // The chat moves aside as the threads card comes in, by as much as the card takes.
+  const screen = useWindowDimensions();
+  const threadsShown = useRef(new Animated.Value(0)).current;
+  const room = threadsRoom(screen.width);
 
   const notice = status === 'reconnecting' ? 'Reconnecting…' : null;
   const close = () => setDialog(null);
@@ -166,20 +172,23 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   } else if (!snapshot.folders.length || !folder) body = <NoFolder onAdd={browseFolders} />;
   else {
     body = <>
-      {workstream
-        ? <Chat workstream={workstream} messages={messages} activity={activity} onOpenThreads={setThreads} threadsTip={tip('Open the threads', 'threads.toggle')} />
-        : <Centered>Make a workstream to start.</Centered>}
-      {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
-      {error && <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
-        <Text accessibilityRole="alert" style={styles.error} onPress={actions.dismissError}>{error}</Text>
-      </View></View>}
-      {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
-        maxWorkers={settings.maxWorkers}
-        tips={{send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`, stop: tip('Stop the team', 'run.stop'), team: tip('Edit team', 'team.edit')}}
-        onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)} onTeamEditor={onTeamEditor}
-        onPickFile={insert => setDialog({kind: 'browse', files: true, start: folder.path, choose: path => insert(relativePath(folder.path, path))})} />}
-      {workstream && <LimitRings team={workstream.team} providers={snapshot.providers} onAsk={actions.askLimits} />}
-      {threadsRun && <ThreadsPanel run={threadsRun} agents={workstream?.team.agents ?? []} onClose={() => setThreads(null)} />}
+      <Animated.View style={[styles.body, {paddingRight: threadsShown.interpolate({inputRange: [0, 1], outputRange: [0, room]})}]}>
+        {workstream
+          ? <Chat workstream={workstream} messages={messages} activity={activity} onOpenThreads={setThreads} threadsTip={tip('Open the threads', 'threads.toggle')} />
+          : <Centered>Make a workstream to start.</Centered>}
+        {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
+        {error && <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
+          <Text accessibilityRole="alert" style={styles.error} onPress={actions.dismissError}>{error}</Text>
+        </View></View>}
+        {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
+          maxWorkers={settings.maxWorkers}
+          tips={{send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`, stop: tip('Stop the team', 'run.stop'), team: tip('Edit team', 'team.edit')}}
+          onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)} onTeamEditor={onTeamEditor}
+          onPickFile={insert => setDialog({kind: 'browse', files: true, start: folder.path, choose: path => insert(relativePath(folder.path, path))})} />}
+      </Animated.View>
+      {workstream && <LimitRings team={workstream.team} providers={snapshot.providers} taken={threadsRun ? room : 0} onAsk={actions.askLimits} />}
+      <ThreadsPanel run={threadsRun} agents={workstream?.team.agents ?? []} activity={activity} steps={stepsSource} shown={threadsShown}
+        live={!!workstream?.working && !!threadsRun && threadsRun === runs[runs.length - 1]} onClose={() => setThreads(null)} />
     </>;
   }
 

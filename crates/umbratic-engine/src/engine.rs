@@ -375,6 +375,9 @@ impl Engine {
                 self.changed();
                 Ok(Value::Null)
             }
+            "steps" => {
+                answer(self.store.steps(&given::<String>(params, "workstreamId")?, &given::<String>(params, "runId")?, &given::<String>(params, "handle")?)?)
+            }
             "send" => answer(self.send(&given::<String>(params, "workstreamId")?, &given::<String>(params, "body")?)?),
             "stop" => {
                 self.stop(&given::<String>(params, "workstreamId")?, true).await;
@@ -757,6 +760,9 @@ impl Engine {
         let effort = if held(&self.providers).iter().any(takes) { agent.effort.as_str() } else { DEFAULT };
         let told = AtomicBool::new(false);
         let told = &told;
+        // What the agent does in this turn goes in its log after the message that is the newest now, all of it
+        // together, whatever else arrives while it works.
+        let after = self.store.newest(&context.workstream_id)?;
         let attempt = |session: Option<String>| async move {
             let briefed;
             let prompt = match session {
@@ -777,6 +783,13 @@ impl Engine {
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
+                Heard::Did(did) => {
+                    // A workstream removed while its team worked has nowhere to keep this.
+                    let kept = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, after, did.kind, &did.body, did.detail.as_deref());
+                    if let Ok(step) = kept {
+                        self.emit("step", &step);
+                    }
+                }
                 Heard::Limits(limits) => {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
