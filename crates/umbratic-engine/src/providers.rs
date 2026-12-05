@@ -481,7 +481,9 @@ fn claude_limits(said: &Value) -> Option<Vec<Limit>> {
 /// used and when it starts over. No windows for an account that has no plan limits, such as one signed in by a key.
 fn claude_usage(said: &Value) -> Option<Vec<Limit>> {
     let window = |minutes: u32, window: &Value| {
-        let used = window["utilization_precise"].as_f64().or_else(|| window["utilization"].as_f64())?;
+        // The finer number is for showing; it can stay just under 100 on an account that has reached the limit.
+        let (whole, finer) = (window["utilization"].as_f64(), window["utilization_precise"].as_f64());
+        let used = if whole.is_some_and(|whole| whole >= 100.0) { whole } else { finer.or(whole) }?;
         Some(Limit { minutes, used, resets_at: window["resets_at"].as_str().and_then(seconds_of) })
     };
     said.get("rate_limits_available")?;
@@ -505,7 +507,13 @@ fn grok_limits(said: &Value) -> Option<Vec<Limit>> {
     let config = if said["config"].is_object() { &said["config"] } else { &said["result"]["config"] };
     let period = &config["currentPeriod"];
     let minutes = if period["type"].as_str().is_some_and(|kind| kind.contains("MONTH")) { 43_200 } else { 10_080 };
-    Some(vec![Limit { minutes, used: config["creditUsagePercent"].as_f64()?, resets_at: period["end"].as_str().and_then(seconds_of) }])
+    // A percentage of zero is left out of the reply, so a period without one has nothing used yet.
+    let used = match config["creditUsagePercent"].as_f64() {
+        Some(used) => used,
+        None if period.is_object() => 0.0,
+        None => return None,
+    };
+    Some(vec![Limit { minutes, used, resets_at: period["end"].as_str().and_then(seconds_of) }])
 }
 
 /// The seconds since 1970 of a time written as "2026-12-07T00:00:00Z", with or without parts of a second and with
@@ -629,7 +637,8 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             match turn.access {
                 Access::Read => add(&["--sandbox", "read-only"]),
                 Access::Auto => add(&["--always-approve", "--sandbox", "workspace"]),
-                Access::Full => add(&["--always-approve"]),
+                // Named, because a continued session otherwise keeps the sandbox it was started with.
+                Access::Full => add(&["--always-approve", "--sandbox", "off"]),
             }
             if let Some(model) = model {
                 add(&["--model", model]);
@@ -1079,6 +1088,9 @@ mod tests {
             "rate_limits": {"five_hour": {"utilization": 42, "utilization_precise": 41.6, "resets_at": "2001-09-09T01:46:40.000000+00:00"},
                 "seven_day": {"utilization": 7, "resets_at": null}, "seven_day_opus": null, "extra_usage": null}});
         assert_eq!(claude_usage(&asked), Some(vec![limit(300, 41.6, Some(1_000_000_000)), limit(10_080, 7.0, None)]));
+        let reached =
+            json!({"rate_limits_available": true, "rate_limits": {"five_hour": {"utilization": 100, "utilization_precise": 99.4, "resets_at": null}}});
+        assert_eq!(claude_usage(&reached), Some(vec![limit(300, 100.0, None)]));
         assert_eq!(claude_usage(&json!({"subscription_type": null, "rate_limits_available": false, "rate_limits": null})), Some(Vec::new()));
         assert_eq!(claude_usage(&json!({})), None);
 
@@ -1091,7 +1103,10 @@ mod tests {
         assert_eq!(grok_limits(&grok), Some(vec![limit(10_080, 12.5, Some(1_000_000_000))]));
         let monthly = json!({"result": {"config": {"creditUsagePercent": 3.0, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_MONTHLY"}}}});
         assert_eq!(grok_limits(&monthly), Some(vec![limit(43_200, 3.0, None)]));
+        let unused = json!({"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2001-09-09T01:46:40Z"}}});
+        assert_eq!(grok_limits(&unused), Some(vec![limit(10_080, 0.0, Some(1_000_000_000))]));
         assert_eq!(grok_limits(&json!({"config": null})), None);
+        assert_eq!(grok_limits(&json!({"config": {}})), None);
     }
 
     #[test]
@@ -1143,7 +1158,7 @@ mod tests {
             "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --resume g-1"
         );
         assert_eq!(line(turn(ProviderId::Grok, Access::Read, None)), "--single=Do it. --output-format streaming-json --sandbox read-only --model m");
-        assert_eq!(line(turn(ProviderId::Grok, Access::Full, None)), "--single=Do it. --output-format streaming-json --always-approve --model m");
+        assert_eq!(line(turn(ProviderId::Grok, Access::Full, None)), "--single=Do it. --output-format streaming-json --always-approve --sandbox off --model m");
         let default = Turn { model: DEFAULT, ..turn(ProviderId::Claude, Access::Read, None) };
         assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode manual");
     }

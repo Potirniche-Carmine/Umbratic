@@ -442,10 +442,15 @@ impl Engine {
         });
     }
 
-    /// Keeps what a CLI said of its limits, shortest window first, and shows it.
-    fn limits(&self, id: ProviderId, mut limits: Vec<Limit>) {
+    /// Keeps what a CLI said of its limits, shortest window first, and shows it. An answer to the asking is `whole`;
+    /// a turn says only the windows that moved, which join the ones known. A CLI that is signed out by now has none.
+    fn limits(&self, id: ProviderId, mut limits: Vec<Limit>, whole: bool) {
+        let Some(known) = held(&self.providers).iter().find(|known| known.id == id && known.signed_in).map(|known| known.limits.clone()) else { return };
+        if !whole {
+            limits.extend(known.iter().filter(|kept| limits.iter().all(|said| said.minutes != kept.minutes)).cloned().collect::<Vec<_>>());
+        }
         limits.sort_by_key(|limit| limit.minutes);
-        if held(&self.providers).iter().any(|known| known.id == id && known.limits != limits) {
+        if known != limits {
             self.provider(id, |known| known.limits = limits);
         }
     }
@@ -469,7 +474,7 @@ impl Engine {
             tokio::time::sleep(wait).await;
             held(&engine.asked).insert(id, (Some(Instant::now()), false));
             if let Some(limits) = providers::limits(id, engine.paths()).await {
-                engine.limits(id, limits);
+                engine.limits(id, limits, true);
             }
         });
     }
@@ -774,7 +779,7 @@ impl Engine {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
                 Heard::Limits(limits) => {
                     told.store(true, Ordering::Relaxed);
-                    self.limits(agent.provider, limits);
+                    self.limits(agent.provider, limits, false);
                 }
             };
             providers::run(self.paths(), turn, heard).await

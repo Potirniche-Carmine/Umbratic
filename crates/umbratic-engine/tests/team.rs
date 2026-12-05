@@ -56,7 +56,7 @@ prompt=$(cat)
 printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
-printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1900000000},"seven_day":{"utilization":0.07,"resetsAt":1900400000}}}}\n'
+printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1900000000}}}}\n'
 printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}\n'
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
 printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$reply" "$session"
@@ -336,11 +336,11 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     }
     assert!(!calls.contains("ultra"), "an effort the model does not take reached a CLI:\n{calls}");
 
-    // Each CLI's usage limits show as the CLI itself gives them: one says them as its turn goes, which replaces
-    // what it answered before, one is asked after its turn, and one tells no other program.
+    // Each CLI's usage limits show as the CLI itself gives them: one says the window that moved as its turn goes,
+    // which joins what it answered before, one is asked after its turn, and one tells no other program.
     assert_eq!(
         limits(&engine, 0).await,
-        json!([{"minutes": 300, "used": 42.0, "resetsAt": 1900000000}, {"minutes": 10080, "used": 7.0, "resetsAt": 1900400000}])
+        json!([{"minutes": 300, "used": 42.0, "resetsAt": 1900000000}, {"minutes": 10080, "used": 6.0, "resetsAt": 1900400000}])
     );
     assert_eq!(
         limits(&engine, 1).await,

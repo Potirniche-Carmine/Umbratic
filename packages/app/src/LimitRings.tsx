@@ -65,7 +65,7 @@ function Details({provider, now}: {provider: Provider; now: number}) {
       </View>;
     })}
     {!provider.limits.length && <Text selectable={false} style={styles.none}>
-      {provider.tellsLimits ? 'No usage limit reported yet.' : `${provider.name} shows its limits only in its own /usage.`}
+      {provider.tellsLimits ? 'No usage limit reported.' : `${provider.name} shows its limits only in its own /usage.`}
     </Text>}
   </View>;
 }
@@ -80,6 +80,7 @@ export function LimitRings({team, providers, onAsk}: {team: Team; providers: Pro
   const screen = useWindowDimensions();
   const styles = useStyles();
   const row = useRef<View>(null);
+  const over = useRef<ProviderId | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect; kept: boolean} | null>(null);
   useEffect(() => {
@@ -94,11 +95,15 @@ export function LimitRings({team, providers, onAsk}: {team: Team; providers: Pro
   const show = (id: ProviderId, kept: boolean) => {
     setNow(Date.now());
     onAsk(id);
-    measure(row).then(anchor => setShown(current => (current?.kept && !kept ? current : {id, anchor, kept})));
+    // Measuring takes a moment: a pointer that has left the ring by then opens nothing.
+    measure(row).then(anchor => setShown(current => ((current?.kept || over.current !== id) && !kept ? current : {id, anchor, kept})));
   };
   return <View ref={row} collapsable={false} style={styles.rings}>
     {active.map(provider => <Ring key={provider.id} provider={provider} now={now} open={shown?.id === provider.id}
-      onHover={hovered => { if (hovered) show(provider.id, false); else setShown(current => (current && !current.kept && current.id === provider.id ? null : current)); }}
+      onHover={hovered => {
+        over.current = hovered ? provider.id : over.current === provider.id ? null : over.current;
+        if (hovered) show(provider.id, false); else setShown(current => (current && !current.kept && current.id === provider.id ? null : current));
+      }}
       onPress={() => { if (shown?.kept && shown.id === provider.id) setShown(null); else show(provider.id, true); }} />)}
     {shown && detailed && <Popover key={detailed.id} anchor={shown.anchor} width={CARD} above offset={10} label={`${detailed.name} usage limits`}
       passive={!shown.kept} onClose={() => setShown(null)}>
