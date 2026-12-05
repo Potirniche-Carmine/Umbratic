@@ -1,9 +1,10 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {forwardRef, useEffect, useImperativeHandle, useRef, useState} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {Avatar, AvatarStack} from './Avatar';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
-import {keyProps, macos, pressedKey, type KeyInfo} from './host';
+import {keyProps, macos, pressedKey, type KeyInfo, type WantedKey} from './host';
+import {Tip} from './controls';
 import {Icon} from './Icon';
 import {measure, Popover, type Rect} from './Menu';
 import type {Agent, Provider, TeamChoice, Workstream} from './protocol';
@@ -29,18 +30,26 @@ function candidates(agents: Agent[], query: string): Agent[] {
  * afresh for each workstream (its `key`), and starts from that workstream's draft. */
 const drafts = new Map<string, string>();
 
+/** What the shortcuts do to the composer from outside it. */
+export type ComposerHandle = {focus: () => void; toggleTeam: () => void};
+
 /**
- * Where the person writes to the team. Enter sends and Shift-Enter starts a new line; @ at the start of a word lists
- * the team's agents; + puts a file's path in; the team pill opens the team editor. While the team works, the send
- * button stops it, and Enter still sends (the message waits for the orchestrator). On macOS the field hands over plain
- * Enter (not Shift-Enter, which stays a new line) through `keyDownEvents`.
+ * Where the person writes to the team. With Send with Enter on, Enter sends and Shift-Enter starts a new line; off,
+ * Enter starts a new line and Mod-Enter sends. @ at the start of a word lists the team's agents; + puts a file's path
+ * in; the team pill opens the team editor. While the team works, the send button stops it, and Enter still sends (the
+ * message waits for the orchestrator). On macOS the field hands over only the keys it is told of (`keyDownEvents`),
+ * with exactly their modifiers, so the others stay the field's own.
  */
-export function Composer({workstream, providers, onSend, onStop, onSetTeam, onPickFile}: {
-  workstream: Workstream; providers: Provider[];
+export const Composer = forwardRef<ComposerHandle, {
+  workstream: Workstream; providers: Provider[]; sendWithEnter: boolean;
+  /** Tooltips, with the shortcuts as they are now. */
+  tips: {send: string; stop: string; team: string};
   onSend: (body: string) => void; onStop: () => void; onSetTeam: (team: TeamChoice) => void;
   /** Opens the folder browser on files; `insert` puts the chosen path in the draft. */
   onPickFile: (insert: (relative: string) => void) => void;
-}) {
+  /** The team editor opened or closed: while it is open, shortcuts are held. */
+  onTeamEditor?: (open: boolean) => void;
+}>(function Composer({workstream, providers, sendWithEnter, tips, onSend, onStop, onSetTeam, onPickFile, onTeamEditor}, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const [draft, setDraft] = useState(() => drafts.get(workstream.id) ?? '');
   const [caret, setCaret] = useState(0);
@@ -58,6 +67,12 @@ export function Composer({workstream, providers, onSend, onStop, onSetTeam, onPi
   const sent = useRef(false);
 
   useEffect(() => { drafts.set(workstream.id, draft); }, [workstream.id, draft]);
+  useEffect(() => { onTeamEditor?.(!!teamAnchor); }, [teamAnchor, onTeamEditor]);
+  useEffect(() => () => onTeamEditor?.(false), [onTeamEditor]);
+  useImperativeHandle(ref, () => ({
+    focus: () => input.current?.focus(),
+    toggleTeam: () => { if (teamAnchor) setTeamAnchor(null); else measure(pill).then(setTeamAnchor); },
+  }), [teamAnchor]);
 
   const agents = workstream.team.agents;
   const mention = mentionAt(draft, caret);
@@ -97,14 +112,14 @@ export function Composer({workstream, providers, onSend, onStop, onSetTeam, onPi
   };
 
   /** Returns true for a key it used. */
-  const onKey = ({key, shift}: KeyInfo): boolean => {
+  const onKey = ({key, shift, mod}: KeyInfo): boolean => {
     if (listing) {
       if (key === 'ArrowDown') { setHighlight(index => (index + 1) % options.length); return true; }
       if (key === 'ArrowUp') { setHighlight(index => (index - 1 + options.length) % options.length); return true; }
       if (key === 'Enter' || key === 'Tab') { insertMention(options[Math.min(highlight, options.length - 1)]); return true; }
       if (key === 'Escape') { setDismissed(mention!.start); return true; }
     }
-    if (key === 'Enter' && !shift) { send(); return true; }
+    if (key === 'Enter' && (sendWithEnter ? !shift && !mod : mod)) { send(); return true; }
     if (key === 'Escape') return pressEscape();
     return false;
   };
@@ -113,7 +128,8 @@ export function Composer({workstream, providers, onSend, onStop, onSetTeam, onPi
     if (onKey(pressedKey(event as unknown as {nativeEvent: {key: string; shiftKey?: boolean}}))) event.preventDefault();
   };
   // Arrows and Tab are taken from the field only while the mention list is up, so they still move the caret.
-  const macKeys = macos ? keyProps(listing ? ['ArrowDown', 'ArrowUp', 'Tab', 'Escape', 'Enter'] : ['Escape', 'Enter'], onKey) : {};
+  const enter: WantedKey = sendWithEnter ? 'Enter' : {key: 'Enter', mod: true};
+  const macKeys = macos ? keyProps(listing ? ['ArrowDown', 'ArrowUp', 'Tab', 'Escape', 'Enter'] : ['Escape', enter], onKey) : {};
 
   const working = workstream.working;
   const empty = !draft.trim();
@@ -137,21 +153,23 @@ export function Composer({workstream, providers, onSend, onStop, onSetTeam, onPi
           style={({pressed}) => [styles.plus, pressed && {opacity: 0.6}]}>
           <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
         </Pressable>
-        <Pressable ref={pill} accessibilityRole="button" accessibilityLabel={`Team: ${teamLabel(workstream.team)}. Edit team`}
-          onPress={() => measure(pill).then(setTeamAnchor)} style={({pressed}) => [styles.team, (pressed || teamAnchor) && {backgroundColor: colors.menuSelected}]}>
-          <AvatarStack providers={teamProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
-          <Text selectable={false} numberOfLines={1} style={styles.teamText}>{teamLabel(workstream.team)}</Text>
-          <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
-        </Pressable>
+        <Tip text={tips.team} style={styles.teamTip}>
+          <Pressable ref={pill} accessibilityRole="button" accessibilityLabel={`Team: ${teamLabel(workstream.team)}. Edit team`}
+            onPress={() => measure(pill).then(setTeamAnchor)} style={({pressed}) => [styles.team, (pressed || teamAnchor) && {backgroundColor: colors.menuSelected}]}>
+            <AvatarStack providers={teamProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
+            <Text selectable={false} numberOfLines={1} style={styles.teamText}>{teamLabel(workstream.team)}</Text>
+            <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
+          </Pressable>
+        </Tip>
         <View style={styles.spacer} />
         {working
-          ? <Pressable accessibilityRole="button" accessibilityLabel="Stop the team" onPress={onStop} style={({pressed}) => [styles.send, pressed && {opacity: 0.7}]}>
+          ? <Tip text={tips.stop}><Pressable accessibilityRole="button" accessibilityLabel="Stop the team" onPress={onStop} style={({pressed}) => [styles.send, pressed && {opacity: 0.7}]}>
             <View style={styles.stopSquare} />
-          </Pressable>
-          : <Pressable accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} onPress={send}
+          </Pressable></Tip>
+          : <Tip text={tips.send}><Pressable accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} onPress={send}
             style={({pressed}) => [styles.send, pressed && {opacity: 0.7}]}>
             <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
-          </Pressable>}
+          </Pressable></Tip>}
       </View>
     </View>
     {listing && mentionAnchor && <Popover anchor={{...mentionAnchor, x: mentionAnchor.x + 8}} above passive offset={6} width={280} label="Mention an agent"
@@ -166,7 +184,7 @@ export function Composer({workstream, providers, onSend, onStop, onSetTeam, onPi
     </Popover>}
     {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} onChange={onSetTeam} onClose={() => setTeamAnchor(null)} />}
   </View>;
-}
+});
 
 const useStyles = themed(colors => StyleSheet.create({
   wrap: {paddingHorizontal: 16, paddingBottom: 14},
@@ -180,6 +198,7 @@ const useStyles = themed(colors => StyleSheet.create({
   plus: {width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginRight: 10},
   team: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 28, borderRadius: 14, paddingLeft: 3, paddingRight: 10, backgroundColor: colors.fill, flexShrink: 1},
   teamText: {fontSize: 15, color: colors.text, flexShrink: 1},
+  teamTip: {flexShrink: 1, minWidth: 0},
   spacer: {flex: 1},
   send: {width: 28, height: 28, borderRadius: 14, backgroundColor: colors.ink, alignItems: 'center', justifyContent: 'center'},
   stopSquare: {width: 9, height: 9, borderRadius: 2, backgroundColor: colors.onInk},

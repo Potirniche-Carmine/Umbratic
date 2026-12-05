@@ -2,6 +2,7 @@ import React, {memo, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, AvatarStack} from './Avatar';
 import {themed, useTheme} from './theme';
+import {Tip} from './controls';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import type {Activity, Agent, Message, Workstream} from './protocol';
@@ -38,7 +39,7 @@ export const ChatMessage = memo(function ChatMessage({message}: {message: Messag
 });
 
 /** The pill under an answer that delegated: who worked on it and what QA said. Opens the run's threads. */
-function ThreadsPill({run, agents, onPress}: {run: Run; agents: Agent[]; onPress: () => void}) {
+function ThreadsPill({run, agents, tip, onPress}: {run: Run; agents: Agent[]; tip?: string; onPress: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const handles = subAgents(run);
@@ -47,13 +48,14 @@ function ThreadsPill({run, agents, onPress}: {run: Run; agents: Agent[]; onPress
     return written ?? agents.find(agent => agent.handle === handle)?.provider ?? null;
   });
   const text = pillText(run);
-  return <Pressable accessibilityRole="button" accessibilityLabel={`Open ${text}`} onPress={onPress}
+  const pill = <Pressable accessibilityRole="button" accessibilityLabel={`Open ${text}`} onPress={onPress}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     style={[styles.pill, hovered && {backgroundColor: colors.fill}]}>
     <AvatarStack providers={providers} ring={hovered ? colors.fill : colors.pill} />
     <Text selectable={false} numberOfLines={1} style={styles.pillText}>{text}</Text>
     <Icon name="chevronRight" color={colors.muted} size={13} stroke={2} />
   </Pressable>;
+  return tip ? <Tip text={tip}>{pill}</Tip> : pill;
 }
 
 /** A dot that breathes while the team works. */
@@ -92,8 +94,8 @@ function LiveRow({activity, agents}: {activity: Activity[]; agents: Agent[]}) {
  * The main chat of the open workstream, newest at the bottom. It follows new messages while the person is at the
  * bottom, and leaves them where they are when they have scrolled up to read.
  */
-export function Chat({workstream, messages, activity, onOpenThreads}: {
-  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; onOpenThreads: (runId: string) => void;
+export function Chat({workstream, messages, activity, threadsTip, onOpenThreads}: {
+  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; threadsTip?: string; onOpenThreads: (runId: string) => void;
 }) {
   const styles = useStyles();
   const scroll = useRef<ScrollView>(null);
@@ -122,7 +124,7 @@ export function Chat({workstream, messages, activity, onOpenThreads}: {
         return run.messages.filter(message => message.main).map(message => <View key={message.id}>
           <ChatMessage message={message} />
           {message.id === anchor && !(working && newest) && <View style={styles.pillRow}>
-            <ThreadsPill run={run} agents={agents} onPress={() => onOpenThreads(run.id)} />
+            <ThreadsPill run={run} agents={agents} tip={threadsTip} onPress={() => onOpenThreads(run.id)} />
           </View>}
         </View>);
       })}

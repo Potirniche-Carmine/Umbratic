@@ -4,7 +4,9 @@ import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
 import {hoverProps, secondaryProps} from './host';
 import {Icon, type IconName} from './Icon';
+import {appleKeys} from './keys';
 import {Portal} from './Portal';
+import {shortcutLabel} from './shortcuts';
 
 export type Rect = {x: number; y: number; width: number; height: number};
 
@@ -66,6 +68,12 @@ export function MenuRow({label, icon, selected, danger, right, onPress, onSecond
   </View>;
 }
 
+/** A menu row's shortcut, at its right, as a Mac menu shows it. */
+export function Accelerator({chord}: {chord: string | null}) {
+  const styles = useStyles();
+  return chord ? <Text selectable={false} style={styles.accelerator}>{shortcutLabel(chord, appleKeys())}</Text> : null;
+}
+
 export function MenuRule() {
   const styles = useStyles();
   return <View style={styles.rule} />;
@@ -85,6 +93,7 @@ const useStyles = themed(colors => StyleSheet.create({
   accessory: {position: 'absolute', right: 19, top: 0, bottom: 0, justifyContent: 'center'},
   rowIcon: {width: 30, alignItems: 'center', justifyContent: 'center', paddingLeft: 2},
   rowText: {flex: 1, fontSize: 15, color: colors.text},
+  accelerator: {fontSize: 13, color: colors.muted, marginLeft: 8},
   rule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.menuBorder, marginHorizontal: 8, marginVertical: 7},
   heading: {fontSize: 12, fontWeight: '500', letterSpacing: 0.6, color: colors.muted, marginLeft: 16, marginTop: 17, marginBottom: 7},
 }));

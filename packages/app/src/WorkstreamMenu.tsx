@@ -4,7 +4,7 @@ import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
 import {pressedKey} from './host';
 import {Icon} from './Icon';
-import {MenuHeading, MenuRow, MenuRule, Popover, type Rect} from './Menu';
+import {Accelerator, MenuHeading, MenuRow, MenuRule, Popover, type Rect} from './Menu';
 import type {Workstream} from './protocol';
 
 /** What sits at the right of a workstream's row: a check on the open one, its unread count, an orange dot while
@@ -23,8 +23,10 @@ function Trailing({workstream, current, hovered, onOptions}: {workstream: Workst
 
 /** The menu under the workstream's name: a search field, the folder's workstreams, and New workstream. A secondary
  * click on a row, or its three dots, turns the menu into that row's options. */
-export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCreate, onRename, onRemove, onClose}: {
+export function WorkstreamMenu({anchor, workstreams, currentId, newChord, onSelect, onCreate, onRename, onRemove, onClose}: {
   anchor: Rect; workstreams: Workstream[]; currentId: string | null;
+  /** The New workstream shortcut, shown beside it. */
+  newChord?: string | null;
   onSelect: (id: string) => void; onCreate: () => void; onRename: (workstream: Workstream) => void; onRemove: (workstream: Workstream) => void;
   onClose: () => void;
 }) {
@@ -55,7 +57,7 @@ export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCrea
       accessibilityLabel={`${item.name}${item.working ? ', working' : ''}${item.unread ? `, ${item.unread} unread` : ''}`}
       right={hovered => <Trailing workstream={item} current={item.id === currentId} hovered={hovered} onOptions={() => setOptions(item)} />} />)}
     <MenuRule />
-    <MenuRow label="New workstream" icon="plus" onPress={() => { onClose(); onCreate(); }} />
+    <MenuRow label="New workstream" icon="plus" onPress={() => { onClose(); onCreate(); }} right={<Accelerator chord={newChord ?? null} />} />
   </Popover>;
 }
 

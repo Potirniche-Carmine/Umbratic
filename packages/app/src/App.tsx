@@ -1,21 +1,25 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Chat} from './Chat';
-import {themed, useTheme} from './theme';
-import {Composer} from './Composer';
+import {Composer, type ComposerHandle} from './Composer';
 import {Connect, NoFolder} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pressEscape} from './escape';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {FolderMenu} from './FolderMenu';
 import {keyProps} from './host';
-import type {Rect} from './Menu';
+import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
+import {measure, type Rect} from './Menu';
 import {PortalHost} from './Portal';
 import type {Workstream} from './protocol';
-import {groupRuns} from './runs';
+import {groupRuns, subAgents} from './runs';
+import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
+import {activeChords, binding, bindingError, rebind, shortcutAction, withShortcut, type ShortcutEvent} from './shortcuts';
+import {ThemeProvider, themed} from './theme';
 import {ThreadsPanel} from './ThreadsPanel';
 import {TitleBar} from './TitleBar';
-import {useEngine, type EngineProps} from './useEngine';
+import {updates, useUpdateReady} from './updateHost';
+import {DEFAULT_SETTINGS, useEngine, type EngineProps} from './useEngine';
 import {WorkstreamMenu} from './WorkstreamMenu';
 
 type Menu = {kind: 'folder' | 'workstream'; anchor: Rect};
@@ -25,74 +29,169 @@ type DialogState =
   | {kind: 'renameFolder' | 'removeFolder'}
   | {kind: 'browse'; files?: boolean; start?: string; choose: (path: string) => void};
 
+/** What every screen keeps whatever the engine says: open Settings from anywhere, or at its Keyboard section. */
+const ALWAYS = ['settings.open', 'shortcuts.open'];
+
 function Centered({children}: {children: string}) {
   const styles = useStyles();
   return <View style={styles.centered}><Text style={styles.quiet}>{children}</Text></View>;
 }
 
-/** The whole interface. The host hands it the engine's address and token; everything else comes from the engine. */
+/** The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the engine. */
 export default function App(props: {engine?: EngineProps}) {
+  if (!props.engine) {
+    return <ThemeProvider theme={DEFAULT_SETTINGS.theme}><Frame>
+      <TitleBar folderName={null} workstreamName={null} open={null} onFolder={() => undefined} onWorkstream={() => undefined} />
+      <Centered>The Umbratic engine did not start.</Centered>
+    </Frame></ThemeProvider>;
+  }
+  return <Main engine={props.engine} />;
+}
+
+/** The window's background, where Escape lands when nothing else has the focus, and the layer menus draw in. */
+function Frame({children}: {children: React.ReactNode}) {
   const styles = useStyles();
   return <View style={styles.root} {...keyProps(['Escape'], () => pressEscape())}>
-    <PortalHost>
-      {props.engine ? <Main engine={props.engine} /> : <>
-        <TitleBar folderName={null} workstreamName={null} open={null} onFolder={() => undefined} onWorkstream={() => undefined} />
-        <Centered>The Umbratic engine did not start.</Centered>
-      </>}
-    </PortalHost>
+    <PortalHost>{children}</PortalHost>
   </View>;
 }
 
 function Main({engine}: {engine: EngineProps}) {
+  const api = useEngine(engine);
+  return <ThemeProvider theme={api.settings.theme}><Frame><Screens api={api} /></Frame></ThemeProvider>;
+}
+
+function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const styles = useStyles();
-  const {status, snapshot, workstream, folder, messages, activity, error, actions} = useEngine(engine);
+  const {status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, actions} = api;
   const [connecting, setConnecting] = useState(false);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [threads, setThreads] = useState<string | null>(null);
+  const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
+  const [recording, setRecording] = useState<Recording | null>(null);
+  const [teamOpen, setTeamOpen] = useState(false);
+  const composer = useRef<ComposerHandle>(null);
+  const workstreamButton = useRef<View>(null);
+  const updateReady = useUpdateReady();
+  const mac = appleKeys();
+  const overrides = settings.shortcuts;
 
   const signedIn = !!snapshot?.providers.some(provider => provider.signedIn);
   useEffect(() => { if (snapshot && !signedIn) setConnecting(true); }, [snapshot, signedIn]);
   useEffect(() => { setThreads(null); }, [workstream?.id]);
+  useEffect(() => { updates.setAutomatic(settings.checkUpdates); }, [settings.checkUpdates]);
+  useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
   const runs = useMemo(() => groupRuns(messages), [messages]);
   const threadsRun = runs.find(run => run.id === threads) ?? null;
 
   const notice = status === 'reconnecting' ? 'Reconnecting…' : null;
   const close = () => setDialog(null);
   const browseFolders = () => setDialog({kind: 'browse', start: snapshot?.home, choose: path => actions.addFolder(path)});
+  const openSettings = (section: SettingsSection) => { setMenu(null); setDialog(null); setThreads(null); setSettingsAt(section); };
+  const inMain = !!snapshot && !connecting && !!folder;
+  const folderWorkstreams = snapshot && folder ? snapshot.workstreams.filter(item => item.folderId === folder.id) : [];
+
+  // What the shortcuts do. Read through a ref, so the host's listener is set once and always sees the latest state.
+  const run = (event: ShortcutEvent) => {
+    if (recording) { record(event.chord); return; }
+    const action = shortcutAction(event, overrides);
+    if (!action) return;
+    if (action.id === 'settings.open') { openSettings(settingsAt ?? 'general'); return; }
+    if (action.id === 'shortcuts.open') { openSettings('keyboard'); return; }
+    if (!inMain || settingsAt) return;
+    switch (action.id) {
+      case 'workstream.new': setMenu(null); setDialog({kind: 'newWorkstream'}); break;
+      case 'workstream.switch':
+        if (menu?.kind === 'workstream') setMenu(null);
+        else measure(workstreamButton).then(anchor => setMenu({kind: 'workstream', anchor}));
+        break;
+      case 'workstream.jump': {
+        const target = folderWorkstreams[action.index ?? 0];
+        if (target) actions.open(target.id);
+        break;
+      }
+      case 'workstream.remove': if (workstream) setDialog({kind: 'removeWorkstream', workstream}); break;
+      case 'folder.add': browseFolders(); break;
+      case 'threads.toggle': {
+        if (threads) { setThreads(null); break; }
+        const latest = [...runs].reverse().find(item => subAgents(item).length > 0);
+        if (latest) setThreads(latest.id);
+        break;
+      }
+      case 'team.edit': composer.current?.toggleTeam(); break;
+      case 'composer.focus': composer.current?.focus(); break;
+      case 'run.stop': if (workstream?.working) actions.stop(); break;
+    }
+  };
+  /** A chord pressed while a shortcut is being recorded: Escape stops; anything else is checked, then kept or refused. */
+  const record = (chord: string) => {
+    if (!recording) return;
+    if (chord === 'Escape') { setRecording(null); return; }
+    const refusal = bindingError(recording.id, chord, overrides, mac);
+    if (refusal) { setRecording({id: recording.id, refusal}); return; }
+    actions.setSettings({shortcuts: rebind(recording.id, chord, overrides)});
+    setRecording(null);
+  };
+  const handler = useRef(run);
+  handler.current = run;
+  useEffect(() => listenShortcuts(event => handler.current(event)), []);
+
+  // Which chords the host takes now. While a dialog or a menu is open only Settings does; while recording, every key.
+  const held = !!dialog || !!menu || teamOpen;
+  const wanted = useMemo(() => {
+    if (held || settingsAt || !inMain) return activeChords(overrides, menu?.kind === 'workstream' ? [...ALWAYS, 'workstream.switch'] : ALWAYS);
+    return activeChords(overrides);
+  }, [held, settingsAt, inMain, overrides, menu?.kind]);
+  useEffect(() => {
+    // Every chord here holds ⌘/Ctrl or ⌥/Alt; those with ⌘/Ctrl also work from a text field, where ⌥ types a character.
+    configureShortcuts(recording ? [] : wanted, !!recording, recording ? [] : wanted.filter(chord => chord.split('+').includes('Mod')));
+  }, [wanted, recording]);
+
+  const tip = (label: string, id: string) => withShortcut(label, id, overrides, mac);
+  const onTeamEditor = useCallback((open: boolean) => setTeamOpen(open), []);
 
   let body: React.ReactNode;
   if (!snapshot) body = <Centered>{status === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</Centered>;
-  else if (connecting) {
+  else if (settingsAt) {
+    body = <SettingsPage section={settingsAt} onSection={setSettingsAt} settings={settings} error={settingsError} snapshot={snapshot}
+      working={snapshot.workstreams.some(item => item.working)} recording={recording} onRecord={id => setRecording(id ? {id, refusal: null} : null)}
+      onSet={actions.setSettings} onRefresh={actions.refreshProviders} onSignIn={actions.signIn} onCancelSignIn={actions.cancelSignIn}
+      onClose={() => { setRecording(null); setSettingsAt(null); }} />;
+  } else if (connecting) {
     body = <Connect providers={snapshot.providers} onRefresh={actions.refreshProviders} onSignIn={actions.signIn} onCancel={actions.cancelSignIn}
       onContinue={() => setConnecting(false)} />;
   } else if (!snapshot.folders.length || !folder) body = <NoFolder onAdd={browseFolders} />;
   else {
     body = <>
       {workstream
-        ? <Chat workstream={workstream} messages={messages} activity={activity} onOpenThreads={setThreads} />
+        ? <Chat workstream={workstream} messages={messages} activity={activity} onOpenThreads={setThreads} threadsTip={tip('Open the threads', 'threads.toggle')} />
         : <Centered>Make a workstream to start.</Centered>}
       {error && <View style={styles.errorRow}><Text style={styles.error} onPress={actions.dismissError}>{error}</Text></View>}
-      {workstream && <Composer key={workstream.id} workstream={workstream} providers={snapshot.providers}
-        onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)}
+      {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
+        tips={{send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`, stop: tip('Stop the team', 'run.stop'), team: tip('Edit team', 'team.edit')}}
+        onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)} onTeamEditor={onTeamEditor}
         onPickFile={insert => setDialog({kind: 'browse', files: true, start: folder.path, choose: path => insert(relativePath(folder.path, path))})} />}
       {threadsRun && <ThreadsPanel run={threadsRun} agents={workstream?.team.agents ?? []} onClose={() => setThreads(null)} />}
     </>;
   }
 
-  const inMain = !!snapshot && !connecting && !!folder;
   return <View style={styles.root}>
     <TitleBar folderName={inMain ? folder!.name : null} workstreamName={workstream?.name ?? null} open={menu?.kind ?? null} notice={notice}
+      switchTip={tip('Switch workstream', 'workstream.switch')} workstreamRef={workstreamButton}
+      updateReady={updateReady} onUpdate={() => openSettings('updates')}
       onFolder={anchor => setMenu({kind: 'folder', anchor})} onWorkstream={anchor => setMenu({kind: 'workstream', anchor})} />
     <View style={styles.body}>{body}</View>
 
     {menu?.kind === 'workstream' && snapshot && folder && <WorkstreamMenu anchor={menu.anchor} currentId={workstream?.id ?? null}
-      workstreams={snapshot.workstreams.filter(item => item.folderId === folder.id)} onClose={() => setMenu(null)}
-      onSelect={actions.open} onCreate={() => setDialog({kind: 'newWorkstream'})}
+      workstreams={folderWorkstreams} newChord={binding('workstream.new', overrides)} onClose={() => setMenu(null)}
+      onSelect={id => { setSettingsAt(null); actions.open(id); }} onCreate={() => setDialog({kind: 'newWorkstream'})}
       onRename={item => setDialog({kind: 'renameWorkstream', workstream: item})} onRemove={item => setDialog({kind: 'removeWorkstream', workstream: item})} />}
     {menu?.kind === 'folder' && snapshot && <FolderMenu anchor={menu.anchor} folders={snapshot.folders} currentId={folder?.id ?? null}
-      onClose={() => setMenu(null)} onSelect={actions.openFolder} onAdd={browseFolders}
-      onRename={() => setDialog({kind: 'renameFolder'})} onRemove={() => setDialog({kind: 'removeFolder'})} onConnections={() => setConnecting(true)} />}
+      chords={{add: binding('folder.add', overrides), settings: binding('settings.open', overrides)}}
+      onClose={() => setMenu(null)} onSelect={id => { setSettingsAt(null); actions.openFolder(id); }} onAdd={browseFolders}
+      onRename={() => setDialog({kind: 'renameFolder'})} onRemove={() => setDialog({kind: 'removeFolder'})}
+      onConnections={() => { setSettingsAt(null); setConnecting(true); }} onSettings={() => openSettings('general')} />}
 
     {dialog?.kind === 'newWorkstream' && folder && <PromptDialog title="New workstream" placeholder="Name" confirm="Create" onClose={close}
       onSubmit={name => actions.createWorkstream(folder.id, name)} />}

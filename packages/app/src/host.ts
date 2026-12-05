@@ -23,33 +23,41 @@ export function openLink(url: string) {
   Linking.openURL(url).catch(() => undefined);
 }
 
-export type KeyInfo = {key: string; shift: boolean};
+/** A key pressed in a view: Shift, and Mod (⌘ on a Mac, Ctrl elsewhere) as the platform reports them. */
+export type KeyInfo = {key: string; shift: boolean; mod: boolean};
+/** A key a view wants: by name, or by name with Mod held ("Mod+Enter" sends when Enter makes a new line). */
+export type WantedKey = string | {key: string; mod: true};
+
+type NativeKey = {nativeEvent: {key: string; shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean}};
 
 /**
  * Props that hand a view the keys pressed while the focus is inside it. A browser passes every key down; macOS only
- * those named in `keyDownEvents`, and only without modifiers, so Shift-Enter still reaches a text field. The handler
- * returns true for a key it used, so a browser does nothing more with it.
+ * those named in `keyDownEvents`, and only with exactly the modifiers named, so Shift-Enter still reaches a text field.
+ * The handler returns true for a key it used, so a browser does nothing more with it.
  */
-export function keyProps(keys: string[], handler: (key: KeyInfo) => boolean): object {
+export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean): object {
   if (macos) {
     return {
-      keyDownEvents: keys.map(key => ({key})),
-      onKeyDown: (event: {nativeEvent: {key: string; shiftKey?: boolean}}) => { handler({key: event.nativeEvent.key, shift: !!event.nativeEvent.shiftKey}); },
+      keyDownEvents: keys.map(key => (typeof key === 'string' ? {key} : {key: key.key, metaKey: true})),
+      onKeyDown: (event: NativeKey) => { handler(pressedKey(event)); },
     };
   }
   if (web) {
     return {
-      onKeyDown: (event: {key: string; shiftKey: boolean; preventDefault(): void; stopPropagation(): void}) => {
-        if (keys.includes(event.key) && handler({key: event.key, shift: event.shiftKey})) { event.preventDefault(); event.stopPropagation(); }
+      onKeyDown: (event: {key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; preventDefault(): void; stopPropagation(): void}) => {
+        const mod = event.metaKey || event.ctrlKey;
+        const wanted = keys.some(key => (typeof key === 'string' ? key === event.key : key.key === event.key && mod));
+        if (wanted && handler({key: event.key, shift: event.shiftKey, mod})) { event.preventDefault(); event.stopPropagation(); }
       },
     };
   }
   return {};
 }
 
-/** The key a `TextInput`'s `onKeyPress` reports, with Shift where the platform says. */
-export function pressedKey(event: {nativeEvent: {key: string; shiftKey?: boolean}}): KeyInfo {
-  return {key: event.nativeEvent.key, shift: !!event.nativeEvent.shiftKey};
+/** The key a `TextInput`'s `onKeyPress` reports, with Shift and Mod where the platform says. */
+export function pressedKey(event: NativeKey): KeyInfo {
+  const {key, shiftKey, metaKey, ctrlKey} = event.nativeEvent;
+  return {key, shift: !!shiftKey, mod: !!metaKey || (!macos && !!ctrlKey)};
 }
 
 /** Props that call `handler` on a secondary click: the right button, or Control-click on a Mac. A browser reports it
