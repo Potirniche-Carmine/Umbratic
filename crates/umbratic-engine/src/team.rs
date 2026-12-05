@@ -23,7 +23,8 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
              so do not give two teammates the same files.\n\n\
              {qa}You get every result of a round together, and can then delegate again or answer.\n\n\
              A reply with no line that starts with a handle is your answer to the person: it is all they read, so make it complete. \
-             Never start a line of that answer with a handle. Answer a small request yourself, without delegating.",
+             An @ sends work, so when you only speak of a teammate, in an answer or inside a task, write the name without it: worker-1, QA. \
+             Answer a small request yourself, without delegating.",
             team = named(team.iter().filter(|other| other.role != Role::Orchestrator).collect()),
             qa = if has_qa { "A worker's result is verified by @qa before it comes back to you. " } else { "" },
         ),
@@ -38,7 +39,9 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
         Role::Qa => format!(
             "You are @{QA}, the reviewer on a team of coding agents in Umbratic. The team works in the folder {folder}. \
              You receive a task and the report of the worker who did it ({workers}). Verify the work yourself before it reaches @{ORCHESTRATOR}, the lead: \
-             read the changes, run the tests or the program, and check that the task was done completely. Do not fix anything yourself.\n\n\
+             read the changes, run the tests or the program, and check that the task was done completely. Do not fix anything yourself. \
+             Workers work in this folder at the same time, each on a task of its own: a file or change that the task did not ask for may be \
+             another worker's, so name it in your review but do not fail the work for it.\n\n\
              End every review with exactly one line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, say exactly what has to change: your review goes back to the worker.",
             workers = named(others(Role::Worker).collect()),
         ),
@@ -178,22 +181,24 @@ pub struct Outcome {
 impl Outcome {
     /// The outcome in full: who, how QA judged it, the report, and QA's review.
     pub fn told(&self) -> String {
-        let handle = &self.handle;
+        // Names without the @: the orchestrator writes its answer in the words it was told the results in, and a
+        // line of an answer that starts with a handle would hand out work.
+        let name = if self.handle == QA { "QA" } else { self.handle.as_str() };
         let (heading, review) = match (&self.report, &self.checked) {
-            (Err(_), _) => (format!("@{handle} could not do the task"), None),
-            (_, Checked::NotAsked) => (format!("@{handle}"), None),
+            (Err(_), _) => (format!("{name} could not do the task"), None),
+            (_, Checked::NotAsked) => (name.to_owned(), None),
             (_, Checked::Reviewed(Verdict::Pass, review, rounds)) => {
-                (format!("@{handle} · verified by @{QA}{}", if *rounds > 1 { format!(" in round {rounds}") } else { String::new() }), Some(review))
+                (format!("{name} · verified by QA{}", if *rounds > 1 { format!(" in round {rounds}") } else { String::new() }), Some(review))
             }
             (_, Checked::Reviewed(Verdict::Fail, review, rounds)) => {
-                (format!("@{handle} · NOT verified: @{QA} still found problems after {rounds} round(s)"), Some(review))
+                (format!("{name} · NOT verified: QA still found problems after {rounds} round(s)"), Some(review))
             }
-            (_, Checked::Unavailable(why)) => (format!("@{handle} · NOT verified: @{QA} could not review it"), Some(why)),
+            (_, Checked::Unavailable(why)) => (format!("{name} · NOT verified: QA could not review it"), Some(why)),
         };
         let report = match &self.report {
             Ok(report) | Err(report) => report,
         };
-        let review = review.map(|review| format!("\n\nReview by @{QA}:\n\n{review}")).unwrap_or_default();
+        let review = review.map(|review| format!("\n\nReview by QA:\n\n{review}")).unwrap_or_default();
         format!("### {heading}\n\n{report}{review}")
     }
 }
@@ -202,9 +207,9 @@ impl Outcome {
 pub fn results_prompt(outcomes: &[Outcome], last_round: bool) -> String {
     let told: Vec<String> = outcomes.iter().map(Outcome::told).collect();
     let next = if last_round {
-        "That was the last round of delegation for this request. Answer the person now, with no line that starts with a handle."
+        "That was the last round of delegation for this request. Answer the person now, naming teammates without the @ (worker-1, QA)."
     } else {
-        "Delegate again if more is needed. Otherwise answer the person, with no line that starts with a handle."
+        "Delegate again if more is needed. Otherwise answer the person, naming teammates without the @ (worker-1, QA): a line that starts with @handle is always a new task."
     };
     format!("Results from your team:\n\n{}\n\n{next}", told.join("\n\n"))
 }
@@ -264,6 +269,22 @@ mod tests {
         assert_eq!(verdict("Looks fine.\n**Verdict: pass**\n"), Verdict::Pass);
         assert_eq!(verdict("VERDICT: PASS\nOn second thought:\nVERDICT: FAIL"), Verdict::Fail);
         assert_eq!(verdict("I think it passes."), Verdict::Fail);
+    }
+
+    /// The orchestrator answers in the words it was given: results that began a line with a handle would come back
+    /// as tasks.
+    #[test]
+    fn results_name_teammates_without_the_at() {
+        let outcomes = [
+            Outcome { handle: "worker-1".into(), report: Ok("Built the parser.".into()), checked: Checked::Reviewed(Verdict::Pass, "VERDICT: PASS".into(), 2) },
+            Outcome { handle: "worker-2".into(), report: Ok("Wrote the docs.".into()), checked: Checked::Reviewed(Verdict::Fail, "VERDICT: FAIL".into(), 3) },
+            Outcome { handle: QA.into(), report: Err("The CLI stopped.".into()), checked: Checked::NotAsked },
+        ];
+        for last_round in [false, true] {
+            let told = results_prompt(&outcomes, last_round);
+            assert!(told.contains("### worker-1 · verified by QA in round 2") && told.contains("### QA could not do the task"));
+            assert!(delegation(&told, &team(), ORCHESTRATOR).is_empty());
+        }
     }
 
     #[test]
