@@ -64,7 +64,7 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
     body = <>
       <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
       <ProviderList providers={snapshot.providers} onRefresh={onRefresh} onSignIn={onSignIn} onCancel={onCancelSignIn} />
-      <View style={styles.footer}><Button label="Look again" onPress={onRefresh} accessibilityLabel="Look again for the coding agents" /></View>
+      <View style={[styles.footer, styles.afterList]}><Button label="Look again" onPress={onRefresh} accessibilityLabel="Look again for the coding agents" /></View>
     </>;
   } else if (section === 'appearance') {
     body = <Group>
@@ -245,6 +245,7 @@ const useStyles = themed(colors => StyleSheet.create({
   access: {width: 290},
   theme: {width: 230},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
+  afterList: {marginTop: 12},
   about: {alignItems: 'center', paddingVertical: 10, marginBottom: 18},
   logo: {width: 32, height: 40},
   appName: {fontSize: 20, fontWeight: '600', color: colors.text, marginTop: 12},
