@@ -6,7 +6,7 @@ import type {Activity, Message, Methods, ProviderId, Settings, Snapshot, TeamCho
 export type EngineProps = {url: string; key: string};
 
 /** What an engine that has not said otherwise is taken to hold. */
-export const DEFAULT_SETTINGS: Settings = {theme: 'system', sendWithEnter: true, qaRounds: 3, access: 'auto', checkUpdates: true, shortcuts: {}};
+export const DEFAULT_SETTINGS: Settings = {theme: 'system', sendWithEnter: true, qaRounds: 3, maxWorkers: 6, access: 'auto', checkUpdates: true, shortcuts: {}};
 
 /** The workstream to show when the one on screen is gone: the engine's `current`, else the first of the folder, else any. */
 function fallback(snapshot: Snapshot, folderId: string | null): string | null {
@@ -166,9 +166,15 @@ export function useEngine(props: EngineProps | undefined) {
     },
     renameFolder(id: string, name: string) { call('folders.rename', {id, name}).then(refresh, fail); },
     removeFolder(id: string) { call('folders.remove', {id}).then(refresh, fail); },
-    refreshProviders() { call('providers.refresh', {}).then(accept, fail); },
+    /** Looks for the CLIs again; with `updates`, for their newest versions too. Ends when the engine has looked. */
+    refreshProviders(updates?: boolean) { return call('providers.refresh', {updates}).then(accept, fail); },
+    install(provider: ProviderId) { call('providers.install', {provider}).catch(fail); },
+    update(provider: ProviderId) { call('providers.update', {provider}).catch(fail); },
     signIn(provider: ProviderId) { call('providers.signIn', {provider}).catch(fail); },
-    cancelSignIn(provider: ProviderId) { call('providers.cancelSignIn', {provider}).catch(fail); },
+    /** Has the engine ask a CLI for its usage limits again. */
+    askLimits(provider: ProviderId) { call('providers.limits', {provider}).catch(fail); },
+    /** Stops an install, an update or a sign-in. */
+    cancel(provider: ProviderId) { call('providers.cancel', {provider}).catch(fail); },
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
     dismissError() { setError(null); },
     /**

@@ -2,6 +2,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
+import {LimitRings} from './LimitRings';
 import {Connect, NoFolder} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pressEscape} from './escape';
@@ -78,7 +79,9 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const overrides = settings.shortcuts;
 
   const signedIn = !!snapshot?.providers.some(provider => provider.signedIn);
+  // With no CLI signed in the Connect screen shows at once; having shown, it stays until Continue.
   useEffect(() => { if (snapshot && !signedIn) setConnecting(true); }, [snapshot, signedIn]);
+  const connect = connecting || (!!snapshot && !signedIn);
   useEffect(() => { setThreads(null); }, [workstream?.id]);
   useEffect(() => { updates.setAutomatic(settings.checkUpdates); }, [settings.checkUpdates]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
@@ -89,7 +92,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const close = () => setDialog(null);
   const browseFolders = () => setDialog({kind: 'browse', start: snapshot?.home, choose: path => actions.addFolder(path)});
   const openSettings = (section: SettingsSection) => { setMenu(null); setDialog(null); setThreads(null); setSettingsAt(section); };
-  const inMain = !!snapshot && !connecting && !!folder;
+  const inMain = !!snapshot && !connect && !!folder;
   const folderWorkstreams = snapshot && folder ? snapshot.workstreams.filter(item => item.folderId === folder.id) : [];
 
   // What the shortcuts do. Read through a ref, so the host's listener is set once and always sees the latest state.
@@ -149,6 +152,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   }, [wanted, recording]);
 
   const tip = (label: string, id: string) => withShortcut(label, id, overrides, mac);
+  const providerActions = {onRefresh: actions.refreshProviders, onInstall: actions.install, onUpdate: actions.update, onSignIn: actions.signIn, onCancel: actions.cancel};
   const onTeamEditor = useCallback((open: boolean) => setTeamOpen(open), []);
 
   let body: React.ReactNode;
@@ -156,22 +160,25 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   else if (settingsAt) {
     body = <SettingsPage section={settingsAt} onSection={setSettingsAt} settings={settings} error={settingsError} snapshot={snapshot}
       working={snapshot.workstreams.some(item => item.working)} recording={recording} onRecord={id => setRecording(id ? {id, refusal: null} : null)}
-      onSet={actions.setSettings} onRefresh={actions.refreshProviders} onSignIn={actions.signIn} onCancelSignIn={actions.cancelSignIn}
-      onClose={() => { setRecording(null); setSettingsAt(null); }} />;
-  } else if (connecting) {
-    body = <Connect providers={snapshot.providers} onRefresh={actions.refreshProviders} onSignIn={actions.signIn} onCancel={actions.cancelSignIn}
-      onContinue={() => setConnecting(false)} />;
+      onSet={actions.setSettings} providers={providerActions} onClose={() => { setRecording(null); setSettingsAt(null); }} />;
+  } else if (connect) {
+    body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (!snapshot.folders.length || !folder) body = <NoFolder onAdd={browseFolders} />;
   else {
     body = <>
       {workstream
         ? <Chat workstream={workstream} messages={messages} activity={activity} onOpenThreads={setThreads} threadsTip={tip('Open the threads', 'threads.toggle')} />
         : <Centered>Make a workstream to start.</Centered>}
-      {error && <View style={styles.errorRow}><Text style={styles.error} onPress={actions.dismissError}>{error}</Text></View>}
+      {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
+      {error && <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
+        <Text accessibilityRole="alert" style={styles.error} onPress={actions.dismissError}>{error}</Text>
+      </View></View>}
       {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
+        maxWorkers={settings.maxWorkers}
         tips={{send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`, stop: tip('Stop the team', 'run.stop'), team: tip('Edit team', 'team.edit')}}
         onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)} onTeamEditor={onTeamEditor}
         onPickFile={insert => setDialog({kind: 'browse', files: true, start: folder.path, choose: path => insert(relativePath(folder.path, path))})} />}
+      {workstream && <LimitRings team={workstream.team} providers={snapshot.providers} onAsk={actions.askLimits} />}
       {threadsRun && <ThreadsPanel run={threadsRun} agents={workstream?.team.agents ?? []} onClose={() => setThreads(null)} />}
     </>;
   }
@@ -212,6 +219,7 @@ const useStyles = themed(colors => StyleSheet.create({
   body: {flex: 1},
   centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
   quiet: {fontSize: 15, color: colors.muted, textAlign: 'center'},
-  errorRow: {alignItems: 'center', paddingHorizontal: 16, paddingBottom: 8},
+  errorRow: {height: 0, zIndex: 1},
+  errorPlace: {position: 'absolute', left: 16, right: 16, bottom: 8, alignItems: 'center'},
   error: {fontSize: 12.5, color: colors.danger, backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 5, overflow: 'hidden'},
 }));

@@ -9,6 +9,9 @@ const OPENAI = 'M101.228 164.247C96.2776 164.247 91.5751 163.307 87.1201 161.426
 /** Antigravity's mark, drawn here: an upward arch, like an "A" without its bar. */
 const ARCH = 'M5 20 C 7 14, 9 4, 12 4 C 15 4, 17 14, 19 20';
 
+/** Grok's mark, drawn here: a ring with a stroke through it. */
+const SLASHED_RING = 'M12 5.6a6.4 6.4 0 1 0 0 12.8a6.4 6.4 0 1 0 0-12.8M4.6 19.4L19.4 4.6';
+
 /** A provider's mark, alone. The avatar puts it in its circle; the Connect screen shows it beside the name. */
 export function ProviderMark({provider, size, color}: {provider: ProviderId; size: number; color?: string}) {
   switch (provider) {
@@ -18,5 +21,7 @@ export function ProviderMark({provider, size, color}: {provider: ProviderId; siz
       return <Svg width={size} height={size} viewBox="0 0 180 180"><Path d={OPENAI} fill={color ?? '#000000'} /></Svg>;
     case 'antigravity':
       return <Svg width={size} height={size} viewBox="0 0 24 24"><Path d={ARCH} stroke={color ?? '#4285F4'} strokeWidth={3} strokeLinecap="round" fill="none" /></Svg>;
+    case 'grok':
+      return <Svg width={size} height={size} viewBox="0 0 24 24"><Path d={SLASHED_RING} stroke={color ?? '#000000'} strokeWidth={2.4} strokeLinecap="round" fill="none" /></Svg>;
   }
 }

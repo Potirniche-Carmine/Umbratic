@@ -21,35 +21,53 @@
  * and {"event": "behind", "data": null} to a window that missed events: it asks for the snapshot and its chat again.
  */
 
-export type ProviderId = 'claude' | 'codex' | 'antigravity';
+export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok';
 
-export type Model = {id: string; label: string};
+/** Something a CLI can run. `efforts` are the reasoning efforts it takes, lowest first; empty when it has none to choose. */
+export type Model = {id: string; label: string; efforts: string[]};
 
-/** One of the three CLIs, as found on this computer. */
+/** One window of a CLI's usage limit, as the CLI itself reports it. */
+export type Limit = {
+  /** How long the window is, in minutes: 300 for a five-hour limit, 10080 for a weekly one. */
+  minutes: number;
+  /** How much of it is used, in percent. It can pass 100. */
+  used: number;
+  /** When it starts over, in seconds since 1970, when the CLI says. */
+  resetsAt: number | null;
+};
+
+/** One of the CLIs, as found on this computer. */
 export type Provider = {
   id: ProviderId;
-  /** The product that is connected: "Claude Code", "Codex", "Antigravity". */
+  /** The product that is connected: "Claude Code", "Codex", "Antigravity", "Grok Build". */
   name: string;
-  /** What an agent it runs is called in a chat: "Claude", "Codex", "Antigravity". */
+  /** What an agent it runs is called in a chat: "Claude", "Codex", "Antigravity", "Grok". */
   agent: string;
-  /** The command: "claude", "codex", "agy". */
+  /** The command: "claude", "codex", "agy", "grok". */
   cli: string;
   installed: boolean;
+  /** The installed version's number: "2.1.337". */
   version: string | null;
+  /** A newer version than the installed one, when the last look for updates found one. */
+  newer: string | null;
   signedIn: boolean;
   /** What it can run, its default first. Empty until it is installed. */
   models: Model[];
-  /** The command that installs the CLI, shown while it is not installed. */
+  /** The maker's installer as a terminal command: what "providers.install" runs, shown when that did not work. */
   install: string;
   /** The command that signs in from a terminal, shown when the engine cannot start the sign-in itself. */
   signIn: string;
   /** True when "providers.signIn" can start the sign-in; false when the person has to run `signIn` in a terminal. */
   canSignIn: boolean;
-  /** A sign-in started from the app is waiting for the person to finish in the browser. */
-  signingIn: boolean;
+  /** What the engine is doing with it now. While `signingIn` it waits for the person to finish in the browser. */
+  busy: 'installing' | 'updating' | 'signingIn' | null;
   /** The page the CLI asked the person to open while `signingIn`, when it printed one. */
   link: string | null;
   error: string | null;
+  /** The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has. */
+  limits: Limit[];
+  /** Whether the CLI reports its limits to other programs at all. */
+  tellsLimits: boolean;
 };
 
 export type Role = 'orchestrator' | 'worker' | 'qa';
@@ -57,8 +75,8 @@ export type Role = 'orchestrator' | 'worker' | 'qa';
 /** What a team's agents may do unattended in their folder: only read, each CLI's own auto mode, or everything. */
 export type Access = 'read' | 'auto' | 'full';
 
-/** A place on a team, as the person chooses it. */
-export type Seat = {provider: ProviderId; model: string};
+/** A place on a team, as the person chooses it. `model` and `effort` are "default" when left to the CLI. */
+export type Seat = {provider: ProviderId; model: string; effort: string};
 
 /** What "workstreams.setTeam" takes. */
 export type TeamChoice = {orchestrator: Seat; workers: Seat[]; qa: Seat | null; access: Access};
@@ -71,7 +89,10 @@ export type Agent = Seat & {
   name: string;
 };
 
-/** The orchestrator first, then the workers in order, then QA when there is one. */
+/**
+ * The orchestrator first, then the workers in order, then QA when there is one. Only the person sees who sits where:
+ * the agents are told each other's handles and nothing of the CLI, model or effort behind one.
+ */
 export type Team = {agents: Agent[]; access: Access};
 
 /** A folder on disk the agents work in. */
@@ -98,9 +119,11 @@ export type Settings = {
   sendWithEnter: boolean;
   /** How often QA may send a worker's result back before the orchestrator gets it unverified: 1 to 5. */
   qaRounds: number;
+  /** The most workers a team has, 1 to 8. Lowering it shortens every team with more workers to its first ones. */
+  maxWorkers: number;
   /** The access the team of a new folder starts with. */
   access: Access;
-  /** Look for a new version without being asked. */
+  /** Look for a new version of Umbratic and of the CLIs without being asked: as it opens, then every ten hours. */
   checkUpdates: boolean;
   /** The chords that differ from the shipped ones, by shortcut id. Null: the shortcut is off. */
   shortcuts: Record<string, string | null>;
@@ -170,11 +193,18 @@ export type Browse = {path: string; parent: string | null; entries: BrowseEntry[
 /** Every request: its params and its result. A change to what the snapshot holds is also sent as a `snapshot` event. */
 export type Methods = {
   'snapshot': {params: {}; result: Snapshot};
-  /** Looks for the three CLIs again. */
-  'providers.refresh': {params: {}; result: Snapshot};
-  /** Starts the CLI's own sign-in. Progress arrives in snapshots (`signingIn`, `link`, `signedIn`, `error`). */
+  /** Looks for the CLIs again. With `updates`, also asks their makers for the newest versions. */
+  'providers.refresh': {params: {updates?: boolean}; result: Snapshot};
+  /** Runs the maker's installer. Progress arrives in snapshots (`busy`, then `installed` or `error`). */
+  'providers.install': {params: {provider: ProviderId}; result: null};
+  /** Runs the CLI's own update. Progress arrives in snapshots (`busy`, then `version` or `error`). */
+  'providers.update': {params: {provider: ProviderId}; result: null};
+  /** Starts the CLI's own sign-in. Progress arrives in snapshots (`busy`, `link`, `signedIn`, `error`). */
   'providers.signIn': {params: {provider: ProviderId}; result: null};
-  'providers.cancelSignIn': {params: {provider: ProviderId}; result: null};
+  /** Asks the CLI for its usage limits again, at most once a minute. What it says arrives in snapshots (`limits`). */
+  'providers.limits': {params: {provider: ProviderId}; result: null};
+  /** Stops what the engine is doing with a CLI: an install, an update or a sign-in. */
+  'providers.cancel': {params: {provider: ProviderId}; result: null};
   /** Changes the settings named and keeps the others. */
   'settings.set': {params: Partial<Settings>; result: Settings};
   /** Lists a directory, folders first. No path: the home directory. `files` also lists files. */

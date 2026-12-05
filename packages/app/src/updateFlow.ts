@@ -17,14 +17,14 @@ type Operations = {
 };
 const running = (state: NativeUpdateState) => ['downloading', 'verifying', 'installing'].includes(state.status);
 const message = (cause: unknown) => cause instanceof Error ? cause.message : 'The update could not be completed. Try again.';
-/** The first automatic check waits this long after launch, so it does not compete with the engine starting. */
-export const FIRST_CHECK_MS = 30 * 1000;
-/** Then it looks again this often while the app is open. */
-export const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+/** The first automatic check runs as the app opens: a moment in, once the updater has said what it already holds. */
+export const FIRST_CHECK_MS = 5 * 1000;
+/** Then it looks again this often while the app stays open. The engine looks for newer CLIs at the same times. */
+export const CHECK_INTERVAL_MS = 10 * 60 * 60 * 1000;
 
 /**
- * The app and Settings share one controller. Native owns the download and staged files. Automatic checks (the first a
- * little after launch, then every few hours) run only while `setAutomatic(true)`; a check asked for in Settings always runs.
+ * The app and Settings share one controller. Native owns the download and staged files. Automatic checks (the first as
+ * the app opens, then every ten hours) run only while `setAutomatic(true)`; a check asked for in Settings always runs.
  */
 export function createUpdateController(operations: Operations, pollMs = 500, timing = {firstCheckMs: FIRST_CHECK_MS, intervalMs: CHECK_INTERVAL_MS}) {
   let snapshot: UpdateSnapshot = {build: null, release: null, native: {status: 'idle'}, loaded: false, stateError: false, checking: false, action: null, error: ''};

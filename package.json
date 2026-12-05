@@ -1,7 +1,7 @@
 {
   "name": "umbratic",
   "version": "0.1.0",
-  "description": "A team of coding agents in one chat: an orchestrator, workers and QA, run through the Claude Code, Codex and Antigravity CLIs.",
+  "description": "A team of coding agents in one chat: an orchestrator, workers and QA, run through the Claude Code, Codex, Antigravity and Grok Build CLIs.",
   "private": true,
   "license": "MIT",
   "repository": {

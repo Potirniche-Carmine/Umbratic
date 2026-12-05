@@ -2,29 +2,32 @@
 
 A team of coding agents in one chat.
 
-You write to an orchestrator. It splits the work between workers, a QA agent verifies what each worker did, and the orchestrator comes back to you with the result. Every agent is a coding CLI you already use — Claude Code, Codex or Antigravity — running in its own headless mode with its own tools. Umbratic is the room they work in.
+You write to an orchestrator. It splits the work between workers, a QA agent verifies what each worker did, and the orchestrator comes back to you with the result. Every agent is a coding CLI you already use — Claude Code, Codex, Antigravity or Grok Build — running in its own headless mode with its own tools. Umbratic is the room they work in.
 
 ## How it works
 
 - **Folders and workstreams.** Add a folder on your computer and open workstreams in it. A workstream is a channel: one chat with one team, working in that folder.
-- **A team.** Each workstream has an orchestrator, one to six workers, and QA if you want it. Choose the CLI and the model for every seat from the ones you are signed in to, so Claude can lead while Codex and Antigravity do the work, or any other mix.
+- **A team.** Each workstream has an orchestrator, workers, and QA if you want it. Choose the CLI, the model and the reasoning effort for every seat from the ones you are signed in to, so Claude can lead while Codex and Antigravity do the work, or any other mix. Settings has the most workers a team can have; the orchestrator decides how many of them a request needs.
+- **By role, not by name.** The agents know each other only as `@orchestrator`, `@worker-1`, `@qa`. Which CLI and model sits in a seat is yours to see and is never told to the team, so nobody can write for the reviewer they expect.
 - **One request, start to finish.** The orchestrator answers a small request itself. A larger one it hands out by starting a line with a teammate's handle, such as `@worker-1`. Workers run at the same time. Each worker's report goes to `@qa`, who checks the work and sends it back until it passes. Then everything returns to the orchestrator, which answers you.
 - **Read along.** Under an answer, **sub-agent threads** opens what the team said to each other: the tasks, the reports and QA's reviews.
 - **Talk to anyone.** Start a line with `@worker-2` or `@qa` to address a teammate directly.
 - **Access.** Per team: **Read only**, **Auto** (each CLI's own safe mode for unattended work) or **Full access**.
+- **Usage limits.** A ring for each CLI on the team shows how much of its five-hour or weekly limit is used, as the CLI itself reports it. Antigravity reports none.
 - **Yours and local.** Umbratic signs in nowhere and has no account. Each CLI keeps its own sign-in and its own conversation, which Umbratic continues turn after turn. Everything Umbratic stores is in one folder on your computer (`~/Library/Application Support/Umbratic` on a Mac), and what its two halves say to each other is encrypted with AES-256.
 
 ## Install
 
 Download the latest release for your Mac from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic updates itself from there.
 
-You need at least one of the three CLIs, installed and signed in. Umbratic shows which it found and can start the sign-in for you.
+You need at least one of the four CLIs, installed and signed in. Umbratic shows which it found, installs one with its maker's own installer, starts the sign-in, and offers an update when the maker has a newer version. In a terminal they are:
 
 | CLI | Install | Sign in |
 |---|---|---|
 | Claude Code | `curl -fsSL https://claude.ai/install.sh \| bash` | `claude auth login` |
-| Codex | `npm install -g @openai/codex` | `codex login` |
+| Codex | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `codex login` |
 | Antigravity | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | run `agy` once |
+| Grok Build | `curl -fsSL https://x.ai/cli/install.sh \| bash` | `grok login` |
 
 ## Build it
 

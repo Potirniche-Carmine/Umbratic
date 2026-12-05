@@ -15,7 +15,7 @@ export function UpdateSettings({version, working, controller = updates}: {
 }) {
   const styles = useStyles();
   if (!selfUpdating && controller === updates) {
-    return <View style={styles.block}>
+    return <View style={styles.plain}>
       <Text style={styles.title}>Umbratic {version}</Text>
       <Text style={styles.status}>Updates come with the Mac app.</Text>
     </View>;
@@ -56,12 +56,14 @@ function UpdateFlow({version, working, controller}: {version: string; working: b
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  block: {gap: 10},
+  block: {},
+  plain: {minHeight: 44, justifyContent: 'center', gap: 3},
   row: {flexDirection: 'row', alignItems: 'center', gap: 16, minHeight: 44},
   copy: {flex: 1, gap: 3},
   title: {fontSize: 14, fontWeight: '500', color: colors.text},
   status: {fontSize: 13, lineHeight: 18, color: colors.muted},
   action: {minWidth: 150, flexShrink: 0},
-  track: {height: 4, borderRadius: 2, backgroundColor: colors.fill, overflow: 'hidden'},
+  // Over the block's lower edge, in the padding of its frame: it comes and goes without moving a row.
+  track: {position: 'absolute', left: 0, right: 0, bottom: -8, height: 4, borderRadius: 2, backgroundColor: colors.fill, overflow: 'hidden'},
   fill: {height: 4, borderRadius: 2, backgroundColor: colors.ink},
 }));

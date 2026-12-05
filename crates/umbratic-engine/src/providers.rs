@@ -1,32 +1,35 @@
-//! The three CLIs: finding them on this computer, and running one headless turn of each.
+//! The CLIs: finding them on this computer, installing and updating them, and running one headless turn of each.
 //!
 //! Each CLI keeps its own harness: its tools, its sandbox, its saved sessions. A turn here is one run of
-//! `claude -p`, `codex exec` or `agy -p` that continues the agent's session, so the CLI's prompt cache is reused.
+//! `claude -p`, `codex exec`, `agy -p` or `grok -p` that continues the agent's session, so the CLI's prompt cache is
+//! reused.
+//! Installing is the maker's own installer and updating the CLI's own `update`: Umbratic downloads nothing itself.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::model::{Access, Model, Provider, ProviderId};
-
-/// The model a CLI picks by itself: no model is named on its command line.
-pub const DEFAULT_MODEL: &str = "default";
+use crate::model::{Access, Limit, Model, Provider, ProviderId, DEFAULT};
 
 struct Facts {
     name: &'static str,
     agent: &'static str,
     cli: &'static str,
+    /// The maker's installer, as one line for the system's shell.
     install: &'static str,
     sign_in: &'static str,
     /// The arguments that start the CLI's sign-in without a terminal, when it has such a command.
     sign_in_arguments: Option<&'static [&'static str]>,
+    /// Where the maker says which version is the newest: the same address its installer asks. It answers with JSON
+    /// that has a `version`, or with the version alone.
+    newest: String,
 }
 
 fn facts(id: ProviderId) -> Facts {
@@ -39,14 +42,16 @@ fn facts(id: ProviderId) -> Facts {
             install: if windows { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" },
             sign_in: "claude auth login",
             sign_in_arguments: Some(&["auth", "login"]),
+            newest: "https://downloads.claude.ai/claude-code-releases/latest".to_owned(),
         },
         ProviderId::Codex => Facts {
             name: "Codex",
             agent: "Codex",
             cli: "codex",
-            install: "npm install -g @openai/codex",
+            install: if windows { "irm https://chatgpt.com/codex/install.ps1 | iex" } else { "curl -fsSL https://chatgpt.com/codex/install.sh | sh" },
             sign_in: "codex login",
             sign_in_arguments: Some(&["login"]),
+            newest: "https://registry.npmjs.org/@openai/codex/latest".to_owned(),
         },
         // Antigravity signs in only inside its own terminal interface.
         ProviderId::Antigravity => Facts {
@@ -60,6 +65,27 @@ fn facts(id: ProviderId) -> Facts {
             },
             sign_in: "agy",
             sign_in_arguments: None,
+            newest: {
+                let system = match std::env::consts::OS {
+                    "macos" => "darwin",
+                    system => system,
+                };
+                let chip = match std::env::consts::ARCH {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    chip => chip,
+                };
+                format!("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{system}_{chip}.json")
+            },
+        },
+        ProviderId::Grok => Facts {
+            name: "Grok Build",
+            agent: "Grok",
+            cli: "grok",
+            install: if windows { "irm https://x.ai/cli/install.ps1 | iex" } else { "curl -fsSL https://x.ai/cli/install.sh | bash" },
+            sign_in: "grok login",
+            sign_in_arguments: Some(&["login"]),
+            newest: "https://x.ai/cli/stable".to_owned(),
         },
     }
 }
@@ -74,8 +100,13 @@ pub fn sign_in_arguments(id: ProviderId) -> Option<&'static [&'static str]> {
 }
 
 /// Where commands are looked for. An app started from the Dock gets a bare PATH, so the person's shell is asked
-/// for theirs, and the places the three CLIs install into are added.
+/// for theirs, and the places the CLIs install into are added.
 pub struct Paths {
+    ask_shell: bool,
+    places: RwLock<Places>,
+}
+
+struct Places {
     directories: Vec<PathBuf>,
     joined: OsString,
 }
@@ -86,29 +117,42 @@ pub fn home() -> PathBuf {
 
 impl Paths {
     pub async fn resolve(ask_shell: bool) -> Paths {
+        Paths { ask_shell, places: RwLock::new(Self::places(ask_shell).await) }
+    }
+
+    /// Asks again where commands are: an installer may have added a place to the person's PATH.
+    pub async fn look_again(&self) {
+        let places = Self::places(self.ask_shell).await;
+        *self.places.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = places;
+    }
+
+    async fn places(ask_shell: bool) -> Places {
         let mut directories: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
         if ask_shell {
             directories.extend(shell_path().await);
         }
         let home = home();
-        directories.extend([".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"].map(|place| home.join(place)));
+        directories
+            .extend([".local/bin", ".claude/local", ".grok/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"].map(|place| home.join(place)));
         if cfg!(unix) {
             directories.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
         }
         let mut seen = HashSet::new();
         directories.retain(|directory| !directory.as_os_str().is_empty() && seen.insert(directory.clone()));
         let joined = std::env::join_paths(&directories).unwrap_or_default();
-        Paths { directories, joined }
+        Places { directories, joined }
     }
 
     pub fn find(&self, command: &str) -> Option<PathBuf> {
         let names: Vec<String> = if cfg!(windows) { vec![format!("{command}.exe"), format!("{command}.cmd")] } else { vec![command.to_owned()] };
-        self.directories.iter().flat_map(|directory| names.iter().map(move |name| directory.join(name))).find(|file| file.is_file())
+        let places = self.places.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        places.directories.iter().flat_map(|directory| names.iter().map(move |name| directory.join(name))).find(|file| file.is_file())
     }
 
     fn command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
-        command.env("PATH", &self.joined).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let places = self.places.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        command.env("PATH", &places.joined).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         command
     }
 
@@ -153,23 +197,110 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         cli: facts.cli.to_owned(),
         installed: false,
         version: None,
+        newer: None,
         signed_in: false,
         models: Vec::new(),
         install: facts.install.to_owned(),
         sign_in: facts.sign_in.to_owned(),
         can_sign_in: facts.sign_in_arguments.is_some(),
-        signing_in: false,
+        busy: None,
         link: None,
         error: None,
+        limits: Vec::new(),
+        // Antigravity shows its limits only inside its own terminal interface.
+        tells_limits: tells_limits(id),
     };
     let Some(program) = paths.find(facts.cli) else { return provider };
     provider.installed = true;
     let (version, listed) = tokio::join!(paths.output(&program, &["--version"], QUICK), models(id, paths, &program));
-    provider.version = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
-    // Antigravity has no command that says whether it is signed in; it lists its models only when it is.
-    provider.signed_in = if id == ProviderId::Antigravity { listed.is_some() } else { signed_in(id, paths).await };
-    provider.models = std::iter::once(Model { id: DEFAULT_MODEL.to_owned(), label: "Default".to_owned() }).chain(listed.unwrap_or_default()).collect();
+    // "2.1.337 (Claude Code)", "codex-cli 0.174.0": the number is the version.
+    let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
+    provider.version = said.map(|line| version_in(&line).unwrap_or(line));
+    // Antigravity and Grok Build have no command that says whether they are signed in. Antigravity lists its models
+    // only when it is, and Grok Build says so above its list.
+    provider.signed_in = if matches!(id, ProviderId::Antigravity | ProviderId::Grok) { listed.is_some() } else { signed_in(id, paths).await };
+    let listed = listed.unwrap_or_default();
+    // What the CLI picks by itself takes the efforts every one of its models takes.
+    let shared = listed.first().map(|first| first.efforts.iter().filter(|effort| listed.iter().all(|model| model.efforts.contains(effort))).cloned().collect());
+    provider.models =
+        std::iter::once(Model { id: DEFAULT.to_owned(), label: "Default".to_owned(), efforts: shared.unwrap_or_default() }).chain(listed).collect();
     provider
+}
+
+/// The version in a line a CLI or its maker prints: the first number with dots in it.
+pub fn version_in(text: &str) -> Option<String> {
+    text.split(|letter: char| !(letter.is_ascii_digit() || letter == '.'))
+        .map(|word| word.trim_matches('.'))
+        .find(|word| word.contains('.') && word.split('.').all(|part| !part.is_empty()))
+        .map(str::to_owned)
+}
+
+/// Whether one version is later than another, number by number: 2.1.10 is later than 2.1.9.
+pub fn later(version: &str, than: &str) -> bool {
+    let numbers = |version: &str| version.split('.').map(|part| part.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let (mut version, mut than) = (numbers(version), numbers(than));
+    let length = version.len().max(than.len());
+    version.resize(length, 0);
+    than.resize(length, 0);
+    version > than
+}
+
+/// Asks the CLI's maker which version is the newest. None when it cannot be asked or the answer is not a version.
+pub async fn newest(id: ProviderId, paths: &Paths) -> Option<String> {
+    let curl = paths.find("curl")?;
+    let (succeeded, text) = paths.output(&curl, &["-fsSL", "--max-time", "20", &facts(id).newest], Duration::from_secs(25)).await?;
+    let text = text.trim();
+    let said = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(manifest)) => manifest.get("version")?.as_str()?.to_owned(),
+        // Anything longer is a page that says something went wrong.
+        _ if text.len() <= 32 => text.to_owned(),
+        _ => return None,
+    };
+    version_in(&said).filter(|version| succeeded && said.starts_with(version.as_str()))
+}
+
+/// How long an installer or an update may take.
+const SLOW: Duration = Duration::from_secs(900);
+
+/// Runs a command that changes what is installed to its end, in its own process group, so stopping it takes
+/// everything it started with it. When it fails, the end of what it printed is why.
+async fn tend(mut command: Command) -> Result<(), String> {
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.spawn().map_err(|error| format!("it could not be started: {error}."))?;
+    let running = Running::of(&child);
+    let output = match tokio::time::timeout(SLOW, child.wait_with_output()).await {
+        Ok(output) => output.map_err(|error| format!("it stopped unexpectedly: {error}."))?,
+        Err(_) => return Err("it took too long.".to_owned()),
+    };
+    running.ended();
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(clip_end(&format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))))
+}
+
+/// Installs a CLI with its maker's installer.
+pub async fn install(id: ProviderId, paths: &Paths) -> Result<(), String> {
+    let facts = facts(id);
+    let (shell, arguments): (&str, &[&str]) =
+        if cfg!(windows) { ("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]) } else { ("sh", &["-c"]) };
+    let program = paths.find(shell).ok_or_else(|| format!("{} could not be installed: this computer has no `{shell}`.", facts.name))?;
+    let mut command = paths.command(&program);
+    command.args(arguments).arg(facts.install);
+    // Nobody is at a keyboard to answer an installer. Codex's asks its questions on the terminal the engine was
+    // started from, when there is one, unless it is told not to; the others ask nothing.
+    command.env("CODEX_NON_INTERACTIVE", "1");
+    tend(command).await.map_err(|why| format!("{} could not be installed: {why}", facts.name))
+}
+
+/// Brings a CLI up to date with its own `update`, which knows how it was installed.
+pub async fn update(id: ProviderId, paths: &Paths) -> Result<(), String> {
+    let facts = facts(id);
+    let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
+    let mut command = paths.command(&program);
+    command.arg("update");
+    tend(command).await.map_err(|why| format!("{} could not be updated: {why}", facts.name))
 }
 
 /// Asks a CLI whether it is signed in.
@@ -182,15 +313,24 @@ pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
             .await
             .is_some_and(|(succeeded, text)| serde_json::from_str::<Value>(&text).ok().and_then(|status| status["loggedIn"].as_bool()).unwrap_or(succeeded)),
         ProviderId::Codex => paths.output(&program, &["login", "status"], QUICK).await.is_some_and(|(succeeded, _)| succeeded),
-        ProviderId::Antigravity => models(id, paths, &program).await.is_some(),
+        ProviderId::Antigravity | ProviderId::Grok => models(id, paths, &program).await.is_some(),
     }
 }
 
 async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Model>> {
-    let model = |id: &str, label: &str| Model { id: id.to_owned(), label: label.to_owned() };
+    let model = |id: &str, label: &str, efforts: Vec<String>| Model { id: id.to_owned(), label: label.to_owned(), efforts };
     match id {
-        // Claude Code names its newest models by these aliases and has no command that lists them.
-        ProviderId::Claude => Some(vec![model("fable", "Fable"), model("opus", "Opus"), model("sonnet", "Sonnet"), model("haiku", "Haiku")]),
+        // Claude Code names its newest models by these aliases and has no command that lists them. Each takes the
+        // efforts of `claude --effort`.
+        ProviderId::Claude => {
+            let efforts = || ["low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec();
+            Some(
+                [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                    .iter()
+                    .map(|(id, label)| model(id, label, efforts()))
+                    .collect(),
+            )
+        }
         ProviderId::Codex => {
             let mut catalog = paths.output(program, &["debug", "models"], QUICK).await;
             if !catalog.as_ref().is_some_and(|(succeeded, _)| *succeeded) {
@@ -198,27 +338,224 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             }
             let catalog: Value = serde_json::from_str(&catalog?.1).ok()?;
             let listed = catalog["models"].as_array()?.iter().filter(|entry| entry["visibility"].as_str().is_none_or(|shown| shown == "list"));
-            Some(listed.filter_map(|entry| Some(model(entry["slug"].as_str()?, entry["display_name"].as_str().or(entry["slug"].as_str())?))).collect())
+            let efforts = |entry: &Value| {
+                let levels = entry["supported_reasoning_levels"].as_array().map(Vec::as_slice).unwrap_or_default();
+                levels.iter().filter_map(|level| level["effort"].as_str()).filter(|effort| plain(effort)).map(str::to_owned).collect()
+            };
+            Some(
+                listed
+                    .filter_map(|entry| Some(model(entry["slug"].as_str()?, entry["display_name"].as_str().or(entry["slug"].as_str())?, efforts(entry))))
+                    .collect(),
+            )
         }
         ProviderId::Antigravity => {
             let (succeeded, text) = paths.output(program, &["models"], QUICK).await?;
             let listed: Vec<Model> = text.lines().filter_map(agy_model).collect();
             (succeeded && !listed.is_empty()).then_some(listed)
         }
+        // It prints who it is signed in as before it asks for its models, so what it printed counts even when the
+        // asking failed.
+        ProviderId::Grok => grok_models(&paths.output(program, &["models"], QUICK).await?.1),
     }
 }
 
-/// One line of `agy models`: a slug, then its label.
+/// What `grok models` prints: a line on how it is signed in, then its models, each after a `*` or a `-`. None when
+/// it is not signed in. It does not say which efforts a model takes; these are the ones every Grok model has.
+fn grok_models(text: &str) -> Option<Vec<Model>> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    if lines.next()? == "You are not authenticated." {
+        return None;
+    }
+    let listed = lines.filter_map(|line| line.strip_prefix("* ").or(line.strip_prefix("- "))?.split_whitespace().next());
+    Some(listed.map(|id| Model { id: id.to_owned(), label: id.to_owned(), efforts: ["low", "medium", "high"].map(str::to_owned).to_vec() }).collect())
+}
+
+/// One line of `agy models`: a slug, then its label. Antigravity's efforts are models of their own
+/// ("Gemini 4 Neon (High)"), so none is chosen beside one.
 fn agy_model(line: &str) -> Option<Model> {
     let (slug, label) = line.trim().split_once(char::is_whitespace)?;
     let is_slug = slug.contains('-') && slug.chars().all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || matches!(letter, '-' | '.'));
-    is_slug.then(|| Model { id: slug.to_owned(), label: label.trim().to_owned() })
+    is_slug.then(|| Model { id: slug.to_owned(), label: label.trim().to_owned(), efforts: Vec::new() })
+}
+
+/// An effort's name as the CLIs write them: a word, safe inside a command line and a configuration value.
+fn plain(effort: &str) -> bool {
+    !effort.is_empty() && effort.chars().all(|letter| letter.is_ascii_alphanumeric())
+}
+
+/// Whether a CLI says how much of the account's usage limits is used. Antigravity shows that only on its own screen.
+pub fn tells_limits(id: ProviderId) -> bool {
+    id != ProviderId::Antigravity
+}
+
+/// Asks a CLI how much of the account's usage limits is used, over the protocol it has for programs that embed it.
+/// The CLI asks its maker with its own sign-in. None when it cannot say.
+pub async fn limits(id: ProviderId, paths: &Paths) -> Option<Vec<Limit>> {
+    let program = paths.find(facts(id).cli)?;
+    let client = json!({"name": "umbratic", "title": "Umbratic", "version": env!("CARGO_PKG_VERSION")});
+    match id {
+        // A session that is sent no message: only the question a usage meter asks, which starts no turn.
+        ProviderId::Claude => {
+            let arguments =
+                ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config"];
+            let request = json!({"type": "control_request", "request_id": "limits", "request": {"subtype": "get_usage", "skip_behaviors": true}});
+            claude_usage(&converse(paths, &program, &arguments, &[request]).await?)
+        }
+        ProviderId::Codex => {
+            let requests = [
+                json!({"method": "initialize", "id": 0, "params": {"clientInfo": client}}),
+                json!({"method": "initialized", "params": {}}),
+                json!({"method": "account/rateLimits/read", "id": 1}),
+            ];
+            codex_limits(&converse(paths, &program, &["app-server"], &requests).await?)
+        }
+        ProviderId::Grok => {
+            let requests = [
+                json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": client}}),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "_x.ai/billing", "params": {}}),
+            ];
+            grok_limits(&converse(paths, &program, &["agent", "--no-leader", "stdio"], &requests).await?)
+        }
+        ProviderId::Antigravity => None,
+    }
+}
+
+/// Talks to a CLI over its own protocol of one JSON message a line: sends each request and, for one that names
+/// itself, waits for the reply that carries its name. Returns what the last reply held, and ends the CLI. It runs
+/// in the system's temporary folder, so that no project's settings come into it.
+async fn converse(paths: &Paths, program: &Path, arguments: &[&str], requests: &[Value]) -> Option<Value> {
+    let mut command = paths.command(program);
+    command.args(arguments).current_dir(std::env::temp_dir()).stdin(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let talk = async {
+        let mut result = None;
+        for request in requests {
+            stdin.write_all(format!("{request}\n").as_bytes()).await.ok()?;
+            // Claude Code names a request with `request_id`, the others with `id` as JSON-RPC does.
+            let name = if request["request_id"].is_null() { &request["id"] } else { &request["request_id"] };
+            if name.is_null() {
+                continue;
+            }
+            result = loop {
+                let Ok(reply) = serde_json::from_str::<Value>(&lines.next_line().await.ok()??) else { continue };
+                let (answers, held) = if reply["type"] == "control_response" {
+                    (&reply["response"]["request_id"], reply["response"].get("response"))
+                } else if reply["method"].is_null() {
+                    (&reply["id"], reply.get("result"))
+                } else {
+                    continue;
+                };
+                // A reply that holds nothing is the CLI saying it cannot answer.
+                if answers == name {
+                    break Some(held?.clone());
+                }
+            };
+        }
+        result
+    };
+    tokio::time::timeout(QUICK, talk).await.ok()?
+}
+
+/// What Claude Code says of the account's limits as a turn goes: each window with the fraction of it that is used
+/// and when it starts over. A Claude Code from before it named every window names the one that limits it now.
+fn claude_limits(said: &Value) -> Option<Vec<Limit>> {
+    // A fraction, kept to a tenth of a percent.
+    let used = |window: &Value| Some((window["utilization"].as_f64()? * 1000.0).round() / 10.0);
+    let window = |minutes: u32, window: &Value| Some(Limit { minutes, used: used(window)?, resets_at: window["resetsAt"].as_i64() });
+    let mut limits: Vec<Limit> =
+        [("five_hour", 300), ("seven_day", 10_080)].iter().filter_map(|(name, minutes)| window(*minutes, &said["unifiedWindows"][name])).collect();
+    if limits.is_empty() {
+        let minutes = match said["rateLimitType"].as_str()? {
+            "five_hour" => 300,
+            "seven_day" => 10_080,
+            _ => return None,
+        };
+        limits.extend(window(minutes, said));
+    }
+    (!limits.is_empty()).then_some(limits)
+}
+
+/// What Claude Code answers when asked for its usage: the plan's windows, each with the percentage of it that is
+/// used and when it starts over. No windows for an account that has no plan limits, such as one signed in by a key.
+fn claude_usage(said: &Value) -> Option<Vec<Limit>> {
+    let window = |minutes: u32, window: &Value| {
+        // The finer number is for showing; it can stay just under 100 on an account that has reached the limit.
+        let (whole, finer) = (window["utilization"].as_f64(), window["utilization_precise"].as_f64());
+        let used = if whole.is_some_and(|whole| whole >= 100.0) { whole } else { finer.or(whole) }?;
+        Some(Limit { minutes, used, resets_at: window["resets_at"].as_str().and_then(seconds_of) })
+    };
+    said.get("rate_limits_available")?;
+    Some([("five_hour", 300), ("seven_day", 10_080)].iter().filter_map(|(name, minutes)| window(*minutes, &said["rate_limits"][name])).collect())
+}
+
+/// The reply of Codex's `account/rateLimits/read`: up to two windows, each with its length.
+fn codex_limits(said: &Value) -> Option<Vec<Limit>> {
+    let window = |window: &Value| {
+        let minutes = u32::try_from(window["windowDurationMins"].as_i64()?).ok()?;
+        Some(Limit { minutes, used: window["usedPercent"].as_f64()?, resets_at: window["resetsAt"].as_i64() })
+    };
+    let limits = said.get("rateLimits")?;
+    let mut limits: Vec<Limit> = ["primary", "secondary"].iter().filter_map(|name| window(&limits[*name])).collect();
+    limits.sort_by_key(|limit| limit.minutes);
+    Some(limits)
+}
+
+/// The reply of Grok Build's billing request: one period, a week or a month, and how much of its allowance is used.
+fn grok_limits(said: &Value) -> Option<Vec<Limit>> {
+    let config = if said["config"].is_object() { &said["config"] } else { &said["result"]["config"] };
+    let period = &config["currentPeriod"];
+    let minutes = if period["type"].as_str().is_some_and(|kind| kind.contains("MONTH")) { 43_200 } else { 10_080 };
+    // A percentage of zero is left out of the reply, so a period without one has nothing used yet.
+    let used = match config["creditUsagePercent"].as_f64() {
+        Some(used) => used,
+        None if period.is_object() => 0.0,
+        None => return None,
+    };
+    Some(vec![Limit { minutes, used, resets_at: period["end"].as_str().and_then(seconds_of) }])
+}
+
+/// The seconds since 1970 of a time written as "2026-12-07T00:00:00Z", with or without parts of a second and with
+/// `Z` or an offset.
+fn seconds_of(time: &str) -> Option<i64> {
+    let number = |from: usize, to: usize| time.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day, hour, minute, second) = (number(0, 4)?, number(5, 7)?, number(8, 10)?, number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    let zone = time.get(19..)?.trim_start_matches(|letter: char| letter == '.' || letter.is_ascii_digit());
+    let offset = match zone.as_bytes().first() {
+        None | Some(b'Z' | b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let ahead = zone.get(1..3)?.parse::<i64>().ok()? * 3600 + zone.get(4..6)?.parse::<i64>().ok()? * 60;
+            if *sign == b'-' {
+                -ahead
+            } else {
+                ahead
+            }
+        }
+        _ => return None,
+    };
+    // The days from 1970 to a date, counted in 400-year eras that begin in March.
+    let year = if month <= 2 { year - 1 } else { year };
+    let (era, of_era) = (year.div_euclid(400), year.rem_euclid(400));
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// What a turn says while it runs.
+pub enum Heard {
+    /// A few words on what the agent is doing.
+    Doing(String),
+    /// How much of the account's usage limits is used.
+    Limits(Vec<Limit>),
 }
 
 /// One turn of one agent.
 pub struct Turn<'a> {
     pub provider: ProviderId,
     pub model: &'a str,
+    /// The reasoning effort, or `DEFAULT` for the model's own.
+    pub effort: &'a str,
     pub access: Access,
     pub folder: &'a Path,
     /// The CLI session to continue, or none to start one.
@@ -236,7 +573,9 @@ pub struct Reply {
 fn arguments(turn: &Turn) -> (Vec<String>, bool) {
     let mut arguments: Vec<String> = Vec::new();
     let mut add = |words: &[&str]| arguments.extend(words.iter().map(|word| (*word).to_owned()));
-    let model = (turn.model != DEFAULT_MODEL && !turn.model.is_empty()).then_some(turn.model);
+    let model = (turn.model != DEFAULT && !turn.model.is_empty()).then_some(turn.model);
+    let effort = (turn.effort != DEFAULT && plain(turn.effort)).then_some(turn.effort);
+    let reasoning = effort.map(|effort| format!("model_reasoning_effort=\"{effort}\""));
     match turn.provider {
         ProviderId::Claude => {
             add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--permission-mode"]);
@@ -247,6 +586,9 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             }]);
             if let Some(model) = model {
                 add(&["--model", model]);
+            }
+            if let Some(effort) = effort {
+                add(&["--effort", effort]);
             }
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
@@ -262,6 +604,9 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             }
             if let Some(model) = model {
                 add(&["--model", model]);
+            }
+            if let Some(reasoning) = &reasoning {
+                add(&["-c", reasoning]);
             }
             // What applies to the whole run goes before `resume`; `-` reads the prompt from stdin.
             if let Some(session) = turn.session {
@@ -285,6 +630,27 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             }
             (arguments, false)
         }
+        ProviderId::Grok => {
+            // One word with the prompt in it, so a prompt that starts with a dash is not read as an option.
+            add(&[&format!("--single={}", turn.prompt), "--output-format", "streaming-json"]);
+            // Headless, it refuses whatever would need a yes, so it is told to approve what its sandbox lets through.
+            match turn.access {
+                Access::Read => add(&["--sandbox", "read-only"]),
+                Access::Auto => add(&["--always-approve", "--sandbox", "workspace"]),
+                // Named, because a continued session otherwise keeps the sandbox it was started with.
+                Access::Full => add(&["--always-approve", "--sandbox", "off"]),
+            }
+            if let Some(model) = model {
+                add(&["--model", model]);
+            }
+            if let Some(effort) = effort {
+                add(&["--effort", effort]);
+            }
+            if let Some(session) = turn.session {
+                add(&["--resume", session]);
+            }
+            (arguments, false)
+        }
     }
 }
 
@@ -294,6 +660,10 @@ struct Progress {
     session: Option<String>,
     text: Option<String>,
     error: Option<String>,
+    /// The agent used a tool since it last wrote, so what it writes next starts its answer over.
+    paused: bool,
+    /// What the CLI just said of the account's limits.
+    limits: Option<Vec<Limit>>,
 }
 
 fn clip(text: &str, length: usize) -> String {
@@ -328,6 +698,10 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 "text" => Some("Writing".to_owned()),
                 _ => None,
             }),
+            "rate_limit_event" => {
+                progress.limits = claude_limits(&event["rate_limit_info"]);
+                None
+            }
             "result" => {
                 progress.session = text_of(&event["session_id"]).or(progress.session.take());
                 if event["is_error"].as_bool() == Some(true) {
@@ -398,6 +772,49 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             _ => None,
         },
+        // Grok Build writes its answer in pieces and never as a whole: the answer is what it wrote after its last tool.
+        ProviderId::Grok => match event["type"].as_str()? {
+            "text" => {
+                let piece = event["data"].as_str()?;
+                if progress.paused {
+                    if piece.trim().is_empty() {
+                        return None;
+                    }
+                    (progress.text, progress.paused) = (None, false);
+                }
+                progress.text.get_or_insert_default().push_str(piece);
+                Some("Writing".to_owned())
+            }
+            "thought" => Some("Thinking".to_owned()),
+            "tool_call" => {
+                progress.paused = true;
+                Some(grok_tool(event))
+            }
+            "end" => {
+                progress.session = text_of(&event["sessionId"]).or(progress.session.take());
+                None
+            }
+            "error" => {
+                progress.error = text_of(&event["message"]).or(Some("The turn failed.".to_owned()));
+                None
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Grok Build's tools differ from model to model, so a call is read by its kind and by what it was given.
+fn grok_tool(call: &Value) -> String {
+    let input = &call["rawInput"];
+    let file = || ["path", "file_path", "target_file"].iter().map(|key| file_name(&input[*key])).find(|name| !name.is_empty());
+    match call["kind"].as_str().unwrap_or_default() {
+        "execute" => text_of(&input["description"]).unwrap_or_else(|| format!("Running {}", clip(input["command"].as_str().unwrap_or("a command"), 60))),
+        "read" => format!("Reading {}", file().unwrap_or_else(|| "files".to_owned())),
+        "edit" | "delete" | "move" => format!("Editing {}", file().unwrap_or_else(|| "files".to_owned())),
+        "search" => "Searching the folder".to_owned(),
+        "fetch" => "Searching the web".to_owned(),
+        "think" => "Thinking".to_owned(),
+        _ => format!("Using {}", text_of(&call["toolName"]).or(text_of(&call["title"])).unwrap_or_else(|| "a tool".to_owned())),
     }
 }
 
@@ -467,8 +884,8 @@ pub fn stop_all() {
     }
 }
 
-/// Runs one turn to its end. `note` hears what the agent is doing as it goes.
-pub async fn run(paths: &Paths, turn: Turn<'_>, mut note: impl FnMut(String)) -> Result<Reply, String> {
+/// Runs one turn to its end. `heard` gets what the agent is doing as it goes, and what its CLI says of its limits.
+pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) -> Result<Reply, String> {
     let facts = facts(turn.provider);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
     if !turn.folder.is_dir() {
@@ -501,7 +918,10 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut note: impl FnMut(String)) ->
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
         if let Some(doing) = read(turn.provider, &event, &mut progress) {
-            note(doing);
+            heard(Heard::Doing(doing));
+        }
+        if let Some(limits) = progress.limits.take() {
+            heard(Heard::Limits(limits));
         }
     }
     let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
@@ -611,10 +1031,111 @@ mod tests {
         assert_eq!(failed.error.as_deref(), Some("authentication required"));
     }
 
+    /// The lines are the ones in Grok Build's guide to `grok -p --output-format streaming-json`, with a tool between
+    /// two things it wrote.
+    #[test]
+    fn grok_stream() {
+        let (progress, notes) = feed(
+            ProviderId::Grok,
+            &[
+                json!({"type": "thought", "data": "Analyzing the directory structure..."}),
+                json!({"type": "text", "data": "Let me read the file."}),
+                json!({"type": "tool_call", "toolCallId": "call_1", "title": "Read", "kind": "read", "status": "in_progress", "toolName": "read_file",
+                    "rawInput": {"path": "src/main.rs"}, "content": [], "locations": []}),
+                json!({"type": "tool_call_update", "toolCallId": "call_1", "status": "completed", "content": [], "rawOutput": null, "locations": []}),
+                json!({"type": "tool_call", "toolCallId": "call_2", "title": "Run", "kind": "execute", "status": "in_progress", "toolName": "run_terminal_cmd",
+                    "rawInput": {"command": "cargo test"}, "content": [], "locations": []}),
+                json!({"type": "text", "data": "\n"}),
+                json!({"type": "text", "data": "Here's a "}),
+                json!({"type": "text", "data": "summary"}),
+                json!({"type": "usage", "stopReason": "end_turn"}),
+                json!({"type": "end", "stopReason": "end_turn", "sessionId": "abc123", "requestId": "xyz789", "num_turns": 7}),
+            ],
+        );
+        assert_eq!(notes, ["Thinking", "Writing", "Reading main.rs", "Running cargo test", "Writing", "Writing"]);
+        assert_eq!((progress.text.as_deref(), progress.session.as_deref(), progress.error), (Some("Here's a summary"), Some("abc123"), None));
+        // An answer written before the last tool is still the answer.
+        let (early, _) = feed(
+            ProviderId::Grok,
+            &[
+                json!({"type": "text", "data": "All done."}),
+                json!({"type": "tool_call", "kind": "other", "toolName": "todo_write", "rawInput": {}}),
+                json!({"type": "text", "data": "\n"}),
+            ],
+        );
+        assert_eq!(early.text.as_deref(), Some("All done."));
+        let (failed, _) = feed(ProviderId::Grok, &[json!({"type": "error", "message": "Couldn't start session: ..."})]);
+        assert_eq!(failed.error.as_deref(), Some("Couldn't start session: ..."));
+    }
+
+    /// The event is the shape Claude Code 2.1.337 gives it; the replies are the shapes in Codex's and Grok Build's
+    /// published source.
+    #[test]
+    fn limits_said() {
+        let (progress, _) = feed(
+            ProviderId::Claude,
+            &[
+                json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1900000000, "rateLimitType": "five_hour", "utilization": 0.42,
+                "unifiedWindows": {"five_hour": {"utilization": 0.42, "resetsAt": 1900000000}, "seven_day": {"utilization": 1.04, "resetsAt": 1900400000, "status": "rejected"}}}}),
+            ],
+        );
+        let limit = |minutes, used, resets_at| Limit { minutes, used, resets_at };
+        assert_eq!(progress.limits, Some(vec![limit(300, 42.0, Some(1900000000)), limit(10_080, 104.0, Some(1900400000))]));
+        let older = json!({"status": "allowed_warning", "resetsAt": 1900400000, "rateLimitType": "seven_day", "utilization": 0.8});
+        assert_eq!(claude_limits(&older), Some(vec![limit(10_080, 80.0, Some(1900400000))]));
+        assert_eq!(claude_limits(&json!({"status": "allowed"})), None);
+        let asked = json!({"session": {"total_cost_usd": 0}, "subscription_type": "max", "rate_limits_available": true, "behaviors": null,
+            "rate_limits": {"five_hour": {"utilization": 42, "utilization_precise": 41.6, "resets_at": "2001-09-09T01:46:40.000000+00:00"},
+                "seven_day": {"utilization": 7, "resets_at": null}, "seven_day_opus": null, "extra_usage": null}});
+        assert_eq!(claude_usage(&asked), Some(vec![limit(300, 41.6, Some(1_000_000_000)), limit(10_080, 7.0, None)]));
+        let reached =
+            json!({"rate_limits_available": true, "rate_limits": {"five_hour": {"utilization": 100, "utilization_precise": 99.4, "resets_at": null}}});
+        assert_eq!(claude_usage(&reached), Some(vec![limit(300, 100.0, None)]));
+        assert_eq!(claude_usage(&json!({"subscription_type": null, "rate_limits_available": false, "rate_limits": null})), Some(Vec::new()));
+        assert_eq!(claude_usage(&json!({})), None);
+
+        let codex = json!({"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 25, "windowDurationMins": 10080, "resetsAt": 1900400000},
+            "secondary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": null}, "planType": "plus"}, "rateLimitsByLimitId": null});
+        assert_eq!(codex_limits(&codex), Some(vec![limit(300, 7.0, None), limit(10_080, 25.0, Some(1900400000))]));
+        assert_eq!(codex_limits(&json!({"rateLimits": {"primary": null, "secondary": null}})), Some(Vec::new()));
+
+        let grok = json!({"config": {"creditUsagePercent": 12.5, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2001-09-09T01:46:40Z"}}});
+        assert_eq!(grok_limits(&grok), Some(vec![limit(10_080, 12.5, Some(1_000_000_000))]));
+        let monthly = json!({"result": {"config": {"creditUsagePercent": 3.0, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_MONTHLY"}}}});
+        assert_eq!(grok_limits(&monthly), Some(vec![limit(43_200, 3.0, None)]));
+        let unused = json!({"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2001-09-09T01:46:40Z"}}});
+        assert_eq!(grok_limits(&unused), Some(vec![limit(10_080, 0.0, Some(1_000_000_000))]));
+        assert_eq!(grok_limits(&json!({"config": null})), None);
+        assert_eq!(grok_limits(&json!({"config": {}})), None);
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(seconds_of("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(seconds_of("2000-01-01T00:00:00Z"), Some(946_684_800));
+        assert_eq!(seconds_of("2001-09-09T01:46:40.123456Z"), Some(1_000_000_000));
+        assert_eq!(seconds_of("2001-09-09T03:46:40+02:00"), Some(1_000_000_000));
+        assert_eq!(seconds_of("2001-09-08T20:16:40-05:30"), Some(1_000_000_000));
+        assert_eq!(seconds_of("2024-02-29T12:00:00Z"), Some(1_709_208_000));
+        assert_eq!(seconds_of("next week"), None);
+    }
+
+    #[test]
+    fn grok_models_listed() {
+        let listed =
+            grok_models("You are logged in with grok.com.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n").unwrap();
+        assert_eq!(listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["grok-4.6", "grok-4.5"]);
+        assert_eq!(listed[0].efforts, ["low", "medium", "high"]);
+        // Signed in with a key, and its models could not be asked for: still signed in.
+        assert_eq!(grok_models("You are using XAI_API_KEY.\n\n"), Some(Vec::new()));
+        assert_eq!(grok_models("You are not authenticated.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n"), None);
+        assert_eq!(grok_models(""), None);
+    }
+
     #[test]
     fn command_lines() {
         let folder = Path::new("/work");
-        let turn = |provider, access, session| Turn { provider, model: "m", access, folder, session, prompt: "Do it." };
+        let turn = |provider, access, session| Turn { provider, model: "m", effort: DEFAULT, access, folder, session, prompt: "Do it." };
         let line = |turn: Turn| arguments(&turn).0.join(" ");
         assert_eq!(
             line(turn(ProviderId::Claude, Access::Auto, Some("s-1"))),
@@ -632,8 +1153,48 @@ mod tests {
             line(turn(ProviderId::Antigravity, Access::Full, Some("c-1"))),
             "-p Do it. --output-format stream-json --dangerously-skip-permissions --model m --conversation c-1"
         );
-        let default = Turn { model: DEFAULT_MODEL, ..turn(ProviderId::Claude, Access::Read, None) };
+        assert_eq!(
+            line(turn(ProviderId::Grok, Access::Auto, Some("g-1"))),
+            "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --resume g-1"
+        );
+        assert_eq!(line(turn(ProviderId::Grok, Access::Read, None)), "--single=Do it. --output-format streaming-json --sandbox read-only --model m");
+        assert_eq!(line(turn(ProviderId::Grok, Access::Full, None)), "--single=Do it. --output-format streaming-json --always-approve --sandbox off --model m");
+        let default = Turn { model: DEFAULT, ..turn(ProviderId::Claude, Access::Read, None) };
         assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode manual");
+    }
+
+    /// Claude, Codex and Grok Build take an effort beside the model; Antigravity's is part of its model, and a word
+    /// that is not an effort's name never reaches a command line.
+    #[test]
+    fn efforts() {
+        let folder = Path::new("/work");
+        let line =
+            |provider, effort| arguments(&Turn { provider, model: "m", effort, access: Access::Auto, folder, session: None, prompt: "Do it." }).0.join(" ");
+        assert_eq!(
+            line(ProviderId::Claude, "xhigh"),
+            "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --effort xhigh"
+        );
+        assert_eq!(
+            line(ProviderId::Codex, "high"),
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model m -c model_reasoning_effort=\"high\" -"
+        );
+        assert_eq!(line(ProviderId::Antigravity, "high"), "-p Do it. --output-format stream-json --mode auto --model m");
+        assert_eq!(
+            line(ProviderId::Grok, "high"),
+            "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --effort high"
+        );
+        assert!(!line(ProviderId::Codex, "high\" --oops").contains("oops"));
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(version_in("2.1.337 (Claude Code)").as_deref(), Some("2.1.337"));
+        assert_eq!(version_in("codex-cli 0.174.0").as_deref(), Some("0.174.0"));
+        assert_eq!(version_in("agy version 1.5.25-4542227695927296").as_deref(), Some("1.5.25"));
+        assert_eq!(version_in("grok 1.0.104 (0123abcd4567) [stable]").as_deref(), Some("1.0.104"));
+        assert_eq!(version_in("no number here."), None);
+        assert!(later("2.1.10", "2.1.9") && later("1.6", "1.5.25") && later("1.0.0.1", "1"));
+        assert!(!later("2.1.9", "2.1.9") && !later("2.1", "2.1.0") && !later("0.173.9", "0.174.0"));
     }
 
     #[test]

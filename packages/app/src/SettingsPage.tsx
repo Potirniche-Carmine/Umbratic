@@ -1,16 +1,15 @@
-import React, {type ReactNode} from 'react';
+import React, {useState, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
-import {Logo, ProviderList} from './Connect';
+import {Logo, ProviderList, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {useEscape} from './escape';
 import {copyText, openLink} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
-import type {ProviderId, Settings, Snapshot, Theme} from './protocol';
+import type {Settings, Snapshot, Theme} from './protocol';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {ACCESS} from './team';
 import {themed, useTheme} from './theme';
-import {selfUpdating} from './updateHost';
 import {UpdateSettings} from './UpdateSettings';
 
 export type SettingsSection = 'general' | 'connections' | 'appearance' | 'keyboard' | 'updates' | 'about';
@@ -22,6 +21,7 @@ const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
 const ROUNDS = [1, 2, 3, 4, 5].map(id => ({id, label: String(id)}));
+const WORKERS = [1, 2, 3, 4, 5, 6, 7, 8].map(id => ({id, label: String(id)}));
 const REPOSITORY = 'https://github.com/Potirniche-Carmine/Umbratic';
 
 /** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
@@ -31,14 +31,15 @@ export type Recording = {id: string; refusal: string | null};
  * Settings, over the whole window under the title bar: the sections at the left, their rows at the right. Every
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows.
  */
-export function SettingsPage({section, onSection, settings, error, snapshot, working, recording, onRecord, onSet, onRefresh, onSignIn, onCancelSignIn, onClose}: {
+export function SettingsPage({section, onSection, settings, error, snapshot, working, recording, onRecord, onSet, providers, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   settings: Settings; error: string | null; snapshot: Snapshot;
   /** A team is at work somewhere: a restart to update asks first. */
   working: boolean;
   recording: Recording | null; onRecord: (id: string | null) => void;
   onSet: (change: Partial<Settings>) => void;
-  onRefresh: () => void; onSignIn: (id: ProviderId) => void; onCancelSignIn: (id: ProviderId) => void;
+  /** What Connections does with the CLIs. Its refresh ends when the engine has looked. */
+  providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
   onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -56,15 +57,18 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
       <Row label="QA rounds" caption="How often QA may send a worker's result back before the orchestrator gets it unchecked.">
         <Segmented label="QA rounds" value={settings.qaRounds} options={ROUNDS} onChange={qaRounds => onSet({qaRounds})} style={styles.rounds} />
       </Row>
-      <Row label="New teams start with" caption={access.means} last>
+      <Row label="Most workers" caption="How many workers a team can have. The orchestrator decides how many of them a request needs.">
+        <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
+      </Row>
+      <Row label="New teams start with" caption={access.means} lines={2} last>
         <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
       </Row>
     </Group>;
   } else if (section === 'connections') {
     body = <>
       <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
-      <ProviderList providers={snapshot.providers} onRefresh={onRefresh} onSignIn={onSignIn} onCancel={onCancelSignIn} />
-      <View style={[styles.footer, styles.afterList]}><Button label="Look again" onPress={onRefresh} accessibilityLabel="Look again for the coding agents" /></View>
+      <ProviderList providers={snapshot.providers} {...providers} />
+      <View style={[styles.footer, styles.afterList]}><LookAgain look={() => providers.onRefresh(true)} /></View>
     </>;
   } else if (section === 'appearance') {
     body = <Group>
@@ -77,11 +81,11 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
   } else if (section === 'updates') {
     body = <>
       <Group><View style={styles.padded}><UpdateSettings version={snapshot.version} working={working} /></View></Group>
-      {selfUpdating && <Group>
-        <Row label="Check for updates automatically" caption="Umbratic looks for a new version a little after it opens, then every six hours." last>
+      <Group>
+        <Row label="Check for updates automatically" caption="Umbratic looks for a new version of itself and of the coding agents when it opens, then every ten hours." last>
           <Switch label="Check for updates automatically" value={settings.checkUpdates} onChange={checkUpdates => onSet({checkUpdates})} />
         </Row>
-      </Group>}
+      </Group>
     </>;
   } else {
     body = <>
@@ -119,14 +123,24 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
         <Text selectable={false} style={[styles.navText, item.id === section && styles.navTextOn]}>{item.label}</Text>
       </Hoverable>)}
     </View>
-    <ScrollView style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
+    <ScrollView key={section} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
       <View style={styles.column}>
-        <Text accessibilityRole="header" style={styles.title}>{title}</Text>
-        {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
+        <View style={styles.head}>
+          <Text accessibilityRole="header" style={styles.title}>{title}</Text>
+          {!!error && <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text>}
+        </View>
         {body}
       </View>
     </ScrollView>
   </View>;
+}
+
+/** Looks for the CLIs and their newest versions, and says so until the engine has. */
+function LookAgain({look}: {look: () => Promise<void>}) {
+  const styles = useStyles();
+  const [looking, setLooking] = useState(false);
+  return <Button label={looking ? 'Looking…' : 'Look again'} disabled={looking} accessibilityLabel="Look again for the coding agents and their updates"
+    style={styles.look} onPress={() => { setLooking(true); look().finally(() => setLooking(false)); }} />;
 }
 
 /** Rows in a rounded frame. */
@@ -136,13 +150,18 @@ function Group({children}: {children: ReactNode}) {
 }
 
 /** A setting: its name, a line on what it does, and its control at the right. */
-function Row({label, caption, children, last, below}: {label: string; caption?: string; children?: ReactNode; last?: boolean; below?: ReactNode}) {
+function Row({label, caption, lines, children, last, below}: {
+  label: string; caption?: string;
+  /** How many lines the caption's longest wording takes: its room is kept, so a shorter one moves nothing. */
+  lines?: number;
+  children?: ReactNode; last?: boolean; below?: ReactNode;
+}) {
   const styles = useStyles();
   return <View style={[styles.row, last && styles.rowLast]}>
     <View style={styles.rowTop}>
       <View style={styles.rowCopy}>
         <Text style={styles.label}>{label}</Text>
-        {caption ? <Text style={styles.caption}>{caption}</Text> : null}
+        {caption ? <Text style={[styles.caption, lines ? {minHeight: 17 * lines} : null]}>{caption}</Text> : null}
       </View>
       {children}
     </View>
@@ -178,8 +197,10 @@ function ShortcutRow({item, settings, recording, onRecord, onSet, last}: {
       {active ? <Text selectable={false} style={styles.press}>Press a chord…</Text>
         : chord ? <Keycaps chord={chord} /> : <Text selectable={false} style={styles.off}>Off</Text>}
     </Hoverable>;
-  return <Row label={item.label} last={last} below={refusal ? <Text accessibilityRole="alert" style={styles.refusal}>{refusal}</Text> : null}>
+  return <Row label={item.label} last={last}>
     <View style={styles.shortcutRight}>
+      {/* Why a chord was refused, in the row itself: the rows under it stay where they are. */}
+      {refusal ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.refusal}>{refusal}</Text> : null}
       {changed(item.id, overrides) && !active
         ? <IconButton icon="reset" label={`Reset ${item.label} to its shipped shortcut`} size={13} style={styles.reset}
           onPress={() => { const next = {...overrides}; delete next[item.id]; onSet({shortcuts: next}); }} />
@@ -229,8 +250,9 @@ const useStyles = themed(colors => StyleSheet.create({
   main: {flex: 1},
   mainContent: {paddingHorizontal: 40, paddingTop: 28, paddingBottom: 48},
   column: {width: '100%', maxWidth: 640},
-  title: {fontSize: 22, fontWeight: '600', color: colors.text, marginBottom: 18},
-  error: {fontSize: 13, color: colors.danger, backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 14, overflow: 'hidden'},
+  head: {flexDirection: 'row', alignItems: 'center', gap: 16, height: 30, marginBottom: 18},
+  title: {fontSize: 22, fontWeight: '600', color: colors.text},
+  error: {flex: 1, fontSize: 12.5, lineHeight: 15, color: colors.danger, textAlign: 'right'},
   lead: {fontSize: 13.5, lineHeight: 19, color: colors.secondary, marginBottom: 14},
   group: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, marginBottom: 18, backgroundColor: colors.raised},
   groupTitle: {fontSize: 12, fontWeight: '500', letterSpacing: 0.4, color: colors.muted, marginLeft: 4, marginBottom: 7, marginTop: 4},
@@ -242,10 +264,12 @@ const useStyles = themed(colors => StyleSheet.create({
   label: {fontSize: 14, color: colors.text},
   caption: {fontSize: 12.5, lineHeight: 17, color: colors.muted},
   rounds: {width: 190},
+  workers: {width: 290},
   access: {width: 290},
   theme: {width: 230},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},
+  look: {minWidth: 104},
   about: {alignItems: 'center', paddingVertical: 10, marginBottom: 18},
   logo: {width: 32, height: 40},
   appName: {fontSize: 20, fontWeight: '600', color: colors.text, marginTop: 12},
@@ -254,7 +278,7 @@ const useStyles = themed(colors => StyleSheet.create({
   value: {fontSize: 14, color: colors.secondary},
   link: {flexDirection: 'row', alignItems: 'center', gap: 5},
   linkText: {fontSize: 14, color: colors.mentionText},
-  shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},
   reset: {width: 24, height: 24},
   record: {minWidth: 128, height: 30, borderRadius: 8, paddingHorizontal: 6, alignItems: 'flex-end', justifyContent: 'center',
     borderWidth: StyleSheet.hairlineWidth, borderColor: 'transparent'},
@@ -269,5 +293,5 @@ const useStyles = themed(colors => StyleSheet.create({
     borderBottomWidth: 1, borderBottomColor: colors.inputBorder},
   capText: {fontSize: 12.5, color: colors.text},
   capFaint: {color: colors.secondary},
-  refusal: {fontSize: 12.5, color: colors.danger, marginTop: 6, textAlign: 'right'},
+  refusal: {flexShrink: 1, fontSize: 12, lineHeight: 15, color: colors.danger, textAlign: 'right', marginRight: 4},
 }));

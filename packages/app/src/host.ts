@@ -1,4 +1,4 @@
-import {Clipboard, Linking, NativeModules, Platform} from 'react-native';
+import {AppState, Clipboard, Linking, NativeModules, Platform} from 'react-native';
 
 /** What the macOS host adds to React Native. In a browser it is absent and each call does nothing. */
 type UmbraticWindow = {setDragRegion(x: number, y: number, width: number, height: number): void};
@@ -21,6 +21,12 @@ export function copyText(text: string) {
 
 export function openLink(url: string) {
   Linking.openURL(url).catch(() => undefined);
+}
+
+/** Calls `back` each time the person comes back to Umbratic from another app, a terminal for one. Returns what stops it. */
+export function onReturn(back: () => void): () => void {
+  const listening = AppState.addEventListener('change', state => { if (state === 'active') back(); });
+  return () => listening.remove();
 }
 
 /** A key pressed in a view: Shift, and Mod (⌘ on a Mac, Ctrl elsewhere) as the platform reports them. */

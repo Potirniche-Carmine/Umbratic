@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -18,16 +19,20 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Message, MessageKind, Provider, ProviderId, Role, Settings, Snapshot, Team, TeamChoice,
-    Verdict, Workstream, ORCHESTRATOR, USER,
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Limit, Message, MessageKind, Provider, ProviderId, Role, Settings, Snapshot, Team,
+    TeamChoice, Verdict, Workstream, DEFAULT, ORCHESTRATOR, USER,
 };
-use crate::providers::{self, Paths, Turn};
+use crate::providers::{self, Heard, Paths, Turn};
 use crate::store::{default_team, random_id, Draft, Store};
 use crate::team::{self, Checked, Outcome, Task};
 
-const MOST_WORKERS: usize = 6;
 const CURRENT: &str = "current";
 const SETTINGS: &str = "settings";
+const STILL_BUSY: &str = "Umbratic is still busy with that one.";
+/// How often the engine looks for newer versions of the CLIs while it runs, after the look as it starts.
+const LOOK_FOR_UPDATES: Duration = Duration::from_secs(10 * 60 * 60);
+/// The least time between two askings of one CLI for its limits.
+const ASK_LIMITS: Duration = Duration::from_secs(60);
 
 pub struct Engine {
     /// The data folder: the one place Umbratic keeps anything.
@@ -37,6 +42,8 @@ pub struct Engine {
     /// Where the CLIs are looked for. Known once the engine has looked for them, which every request waits for.
     paths: tokio::sync::OnceCell<Paths>,
     providers: Mutex<Vec<Provider>>,
+    /// The newest version of each CLI, as its maker last said.
+    newest: Mutex<HashMap<ProviderId, String>>,
     events: broadcast::Sender<String>,
     /// The run of each workstream whose team is at work.
     runs: Mutex<HashMap<String, Run>>,
@@ -44,7 +51,34 @@ pub struct Engine {
     activity: Mutex<Vec<Activity>>,
     /// An agent takes one turn at a time: its CLI session is one conversation.
     turns: Mutex<HashMap<Seat, Arc<tokio::sync::Mutex<()>>>>,
-    sign_ins: Mutex<HashMap<ProviderId, JoinHandle<()>>>,
+    jobs: Mutex<Jobs>,
+    /// When each CLI was last asked for its limits, and whether an asking is waiting for its minute to pass.
+    asked: Mutex<HashMap<ProviderId, (Option<Instant>, bool)>>,
+}
+
+/// What the engine is doing with each CLI: installing it, updating it, or waiting for its sign-in. One at a time.
+#[derive(Default)]
+struct Jobs {
+    running: HashMap<ProviderId, JoinHandle<()>>,
+    /// How many jobs have started or ended for each CLI. A look at the CLIs that one started or ended during leaves
+    /// that CLI as the job shows it.
+    changes: HashMap<ProviderId, u64>,
+}
+
+impl Jobs {
+    fn busy(&self, id: ProviderId) -> bool {
+        self.running.get(&id).is_some_and(|job| !job.is_finished())
+    }
+
+    fn start(&mut self, id: ProviderId, job: JoinHandle<()>) {
+        *self.changes.entry(id).or_default() += 1;
+        self.running.insert(id, job);
+    }
+
+    fn end(&mut self, id: ProviderId) -> Option<JoinHandle<()>> {
+        *self.changes.entry(id).or_default() += 1;
+        self.running.remove(&id)
+    }
 }
 
 /// An agent of a workstream: the workstream's id and the agent's handle.
@@ -109,15 +143,33 @@ impl Engine {
             ask_shell,
             paths: tokio::sync::OnceCell::new(),
             providers: Mutex::new(Vec::new()),
+            newest: Mutex::default(),
             events: broadcast::channel(256).0,
             runs: Mutex::default(),
             activity: Mutex::default(),
             turns: Mutex::default(),
-            sign_ins: Mutex::default(),
+            jobs: Mutex::default(),
+            asked: Mutex::default(),
         }))
     }
 
-    /// Looks for the three CLIs, once. It takes a moment, so the engine listens before it has looked, and what a
+    /// Looks for newer versions of the CLIs as the engine starts and every ten hours after, for as long as the
+    /// person has not turned that off.
+    pub async fn keep_looking_for_updates(self: Arc<Self>) {
+        let paths = self.ready().await;
+        // Each CLI is asked for its limits once as the engine starts, then as it takes turns.
+        for id in ProviderId::ALL {
+            self.ask_limits(id);
+        }
+        loop {
+            if self.settings().is_ok_and(|settings| settings.check_updates) {
+                self.look_for_updates(paths).await;
+            }
+            tokio::time::sleep(LOOK_FOR_UPDATES).await;
+        }
+    }
+
+    /// Looks for the CLIs, once. It takes a moment, so the engine listens before it has looked, and what a
     /// window asks meanwhile waits here: the first snapshot it gets is a true one.
     pub async fn ready(&self) -> &Paths {
         let look = || async {
@@ -143,13 +195,14 @@ impl Engine {
 
     fn snapshot(&self) -> Answer<Snapshot> {
         let working: Vec<String> = held(&self.runs).keys().cloned().collect();
+        let settings = self.settings()?;
         let workstreams: Vec<Workstream> = self
             .store
             .workstreams()?
             .into_iter()
             .map(|stored| Workstream {
                 working: working.contains(&stored.id),
-                team: Team { agents: agents(&stored.team, providers::agent_name), access: stored.team.access },
+                team: Team { agents: agents(&stored.team, settings.max_workers, providers::agent_name), access: stored.team.access },
                 id: stored.id,
                 folder_id: stored.folder_id,
                 name: stored.name,
@@ -162,7 +215,7 @@ impl Engine {
             folders: self.store.folders()?,
             workstreams,
             current,
-            settings: self.settings()?,
+            settings,
             home: providers::home().display().to_string(),
             data: self.data.display().to_string(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -188,6 +241,11 @@ impl Engine {
         let settings: Settings = serde_json::from_value(merged).map_err(|_| "Those settings cannot be kept.".to_owned())?;
         settings.check()?;
         self.store.set_setting(SETTINGS, &serde_json::to_string(&settings).map_err(|error| error.to_string())?)?;
+        // A lower cap shortens the teams that have more workers, so a team is stored as it works and is shown.
+        for mut stored in self.store.workstreams()?.into_iter().filter(|stored| stored.team.workers.len() > settings.max_workers) {
+            stored.team.workers.truncate(settings.max_workers);
+            self.store.set_team(&stored.id, &stored.team)?;
+        }
         self.changed();
         Ok(settings)
     }
@@ -209,14 +267,31 @@ impl Engine {
         match method {
             "snapshot" => answer(self.snapshot()?),
             "providers.refresh" => {
+                // A CLI that is not found may be in a place a terminal has just added to the PATH.
+                if held(&self.providers).iter().any(|provider| !provider.installed) {
+                    paths.look_again().await;
+                }
                 self.look_for_providers(paths).await;
+                if params["updates"].as_bool() == Some(true) {
+                    self.look_for_updates(paths).await;
+                }
+                self.changed();
                 answer(self.snapshot()?)
             }
+            "providers.install" => self.tend(given(params, "provider")?, Busy::Installing).map(|()| Value::Null),
+            "providers.update" => self.tend(given(params, "provider")?, Busy::Updating).map(|()| Value::Null),
             "providers.signIn" => self.sign_in(given(params, "provider")?).map(|()| Value::Null),
-            "providers.cancelSignIn" => {
+            "providers.limits" => {
+                self.ask_limits(given(params, "provider")?);
+                Ok(Value::Null)
+            }
+            "providers.cancel" => {
                 let provider = given(params, "provider")?;
-                if let Some(sign_in) = held(&self.sign_ins).remove(&provider) {
-                    sign_in.abort();
+                let job = held(&self.jobs).end(provider);
+                if let Some(job) = job {
+                    // What the job started ends with it: its command is stopped as it is dropped.
+                    job.abort();
+                    let _ = job.await;
                 }
                 self.found(providers::detect(provider, paths).await);
                 Ok(Value::Null)
@@ -277,8 +352,9 @@ impl Engine {
             "workstreams.setTeam" => {
                 let id: String = given(params, "id")?;
                 let team: TeamChoice = given(params, "team")?;
-                if team.workers.is_empty() || team.workers.len() > MOST_WORKERS {
-                    return Err(format!("A team has between 1 and {MOST_WORKERS} workers."));
+                let most = self.settings()?.max_workers;
+                if team.workers.is_empty() || team.workers.len() > most {
+                    return Err(format!("A team has between 1 and {most} workers. Settings has the most a team can have."));
                 }
                 self.store.workstream(&id)?;
                 self.store.set_team(&id, &team)?;
@@ -308,7 +384,7 @@ impl Engine {
         }
     }
 
-    // ---- The three CLIs
+    // ---- The CLIs
 
     fn default_team(&self) -> Answer<TeamChoice> {
         let signed_in: Vec<ProviderId> = held(&self.providers).iter().filter(|provider| provider.signed_in).map(|provider| provider.id).collect();
@@ -316,23 +392,91 @@ impl Engine {
     }
 
     async fn look_for_providers(&self, paths: &Paths) {
-        let [claude, codex, antigravity] = ProviderId::ALL.map(|id| providers::detect(id, paths));
-        let (claude, codex, antigravity) = tokio::join!(claude, codex, antigravity);
-        let waiting = held(&self.sign_ins);
+        let changes = held(&self.jobs).changes.clone();
+        let found = join_all(ProviderId::ALL.map(|id| providers::detect(id, paths))).await;
+        let jobs = held(&self.jobs);
+        let newest = held(&self.newest);
         let mut known = held(&self.providers);
-        let found = [claude, codex, antigravity].map(|mut found| {
-            // A sign-in that is still waiting for the browser stays shown as that.
-            if let Some(before) = known.iter().find(|before| before.id == found.id && waiting.contains_key(&found.id) && !found.signed_in) {
-                (found.signing_in, found.link) = (before.signing_in, before.link.clone());
+        let found = found.into_iter().map(|mut found| {
+            if let Some(before) = known.iter().find(|before| before.id == found.id) {
+                // A job at work on the CLI, or one that started or ended while it was looked at, shows what it found.
+                if jobs.busy(found.id) || jobs.changes.get(&found.id) != changes.get(&found.id) {
+                    return before.clone();
+                }
+                // What went wrong stays said while nothing it was about has changed.
+                if (before.installed, before.signed_in, &before.version) == (found.installed, found.signed_in, &found.version) {
+                    found.error = before.error.clone();
+                }
+                if found.signed_in {
+                    found.limits = before.limits.clone();
+                }
             }
+            found.newer = newer(&found, &newest);
             found
         });
-        *known = found.into();
+        *known = found.collect();
+    }
+
+    /// Asks each installed CLI's maker for its newest version, and shows which CLIs are behind.
+    async fn look_for_updates(&self, paths: &Paths) {
+        let installed: Vec<ProviderId> = held(&self.providers).iter().filter(|provider| provider.installed).map(|provider| provider.id).collect();
+        let said = join_all(installed.iter().map(|id| providers::newest(*id, paths))).await;
+        {
+            let mut newest = held(&self.newest);
+            newest.extend(installed.into_iter().zip(said).filter_map(|(id, version)| Some((id, version?))));
+            for known in held(&self.providers).iter_mut() {
+                known.newer = newer(known, &newest);
+            }
+        }
+        self.changed();
     }
 
     /// Replaces what is known of one CLI and tells the windows.
-    fn found(&self, provider: Provider) {
-        self.provider(provider.id, |known| *known = provider.clone());
+    fn found(&self, mut provider: Provider) {
+        provider.newer = newer(&provider, &held(&self.newest));
+        self.provider(provider.id, |known| {
+            if provider.signed_in {
+                provider.limits = std::mem::take(&mut known.limits);
+            }
+            *known = provider;
+        });
+    }
+
+    /// Keeps what a CLI said of its limits, shortest window first, and shows it. An answer to the asking is `whole`;
+    /// a turn says only the windows that moved, which join the ones known. A CLI that is signed out by now has none.
+    fn limits(&self, id: ProviderId, mut limits: Vec<Limit>, whole: bool) {
+        let Some(known) = held(&self.providers).iter().find(|known| known.id == id && known.signed_in).map(|known| known.limits.clone()) else { return };
+        if !whole {
+            limits.extend(known.iter().filter(|kept| limits.iter().all(|said| said.minutes != kept.minutes)).cloned().collect::<Vec<_>>());
+        }
+        limits.sort_by_key(|limit| limit.minutes);
+        if known != limits {
+            self.provider(id, |known| known.limits = limits);
+        }
+    }
+
+    /// Asks a CLI for its limits, at most once a minute: an asking that comes sooner waits for the minute to pass,
+    /// so what shows is never older than that after a turn.
+    fn ask_limits(self: &Arc<Self>, id: ProviderId) {
+        if !providers::tells_limits(id) || !held(&self.providers).iter().any(|known| known.id == id && known.signed_in) {
+            return;
+        }
+        let wait = {
+            let mut asked = held(&self.asked);
+            let (last, waiting) = asked.entry(id).or_default();
+            if std::mem::replace(waiting, true) {
+                return;
+            }
+            last.map_or(Duration::ZERO, |last| ASK_LIMITS.saturating_sub(last.elapsed()))
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            held(&engine.asked).insert(id, (Some(Instant::now()), false));
+            if let Some(limits) = providers::limits(id, engine.paths()).await {
+                engine.limits(id, limits, true);
+            }
+        });
     }
 
     fn provider(&self, id: ProviderId, change: impl FnOnce(&mut Provider)) {
@@ -342,14 +486,45 @@ impl Engine {
         self.changed();
     }
 
+    /// Installs a CLI or brings it up to date, then looks at it again. How it went shows on the CLI itself.
+    fn tend(self: &Arc<Self>, id: ProviderId, busy: Busy) -> Answer<()> {
+        let mut jobs = held(&self.jobs);
+        if jobs.busy(id) {
+            return Err(STILL_BUSY.to_owned());
+        }
+        self.provider(id, |known| (known.busy, known.link, known.error) = (Some(busy), None, None));
+        let engine = self.clone();
+        let job = tokio::spawn(async move {
+            let paths = engine.paths();
+            let done = if busy == Busy::Installing { providers::install(id, paths).await } else { providers::update(id, paths).await };
+            // An installer may have put the CLI in a place it has just added to the person's PATH.
+            paths.look_again().await;
+            let mut found = providers::detect(id, paths).await;
+            found.error = match done {
+                Err(why) => Some(why),
+                Ok(()) if !found.installed => Some(format!("The installer ended, but `{}` is still not on this computer.", found.cli)),
+                Ok(()) => None,
+            };
+            held(&engine.jobs).end(id);
+            engine.found(found);
+        });
+        jobs.start(id, job);
+        Ok(())
+    }
+
     /// Starts the CLI's own sign-in, which opens the browser, and waits for it to take.
     fn sign_in(self: &Arc<Self>, id: ProviderId) -> Answer<()> {
-        let known = held(&self.providers).iter().find(|known| known.id == id).cloned().ok_or("That is not one of the three CLIs.")?;
+        // Held until the job is in the list, so the job cannot end before it is there.
+        let mut jobs = held(&self.jobs);
+        if jobs.busy(id) {
+            return Err(STILL_BUSY.to_owned());
+        }
+        let known = held(&self.providers).iter().find(|known| known.id == id).cloned().ok_or("Umbratic does not know that CLI.")?;
         let (Some(arguments), Some(program)) = (providers::sign_in_arguments(id), self.paths().find(&known.cli)) else {
             return Err(format!("Run `{}` in a terminal to sign in to {}.", known.sign_in, known.name));
         };
         let mut child = self.paths().spawn(&program, arguments).map_err(|error| format!("{} could not be started: {error}.", known.name))?;
-        self.provider(id, |known| (known.signing_in, known.link, known.error) = (true, None, None));
+        self.provider(id, |known| (known.busy, known.link, known.error) = (Some(Busy::SigningIn), None, None));
         let engine = self.clone();
         let sign_in = tokio::spawn(async move {
             let (found, mut links) = mpsc::unbounded_channel();
@@ -373,12 +548,11 @@ impl Engine {
             if !found.signed_in {
                 found.error = Some(format!("The sign-in did not finish. Try again, or run `{}` in a terminal.", found.sign_in));
             }
-            held(&engine.sign_ins).remove(&id);
+            held(&engine.jobs).end(id);
             engine.found(found);
+            engine.ask_limits(id);
         });
-        if let Some(earlier) = held(&self.sign_ins).insert(id, sign_in) {
-            earlier.abort();
-        }
+        jobs.start(id, sign_in);
         Ok(())
     }
 
@@ -392,8 +566,9 @@ impl Engine {
         }
         let stored = self.store.workstream(workstream_id)?;
         let folder = self.store.folder(&stored.folder_id)?;
-        let team = agents(&stored.team, providers::agent_name);
-        let qa_rounds = self.settings()?.qa_rounds;
+        let settings = self.settings()?;
+        let team = agents(&stored.team, settings.max_workers, providers::agent_name);
+        let qa_rounds = settings.qa_rounds;
         let direct = team::addressed(body, &team);
         let to: Vec<String> = if direct.is_empty() { vec![ORCHESTRATOR.to_owned()] } else { direct.iter().map(|task| task.to.clone()).collect() };
 
@@ -434,7 +609,7 @@ impl Engine {
         // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle.
         let _ = run.task.await;
         if let (true, Ok(stored)) = (say, self.store.workstream(workstream_id)) {
-            let lead = agents(&stored.team, providers::agent_name).remove(0);
+            let lead = agents(&stored.team, 0, providers::agent_name).remove(0);
             let draft = Draft {
                 workstream_id,
                 run_id: &run.id,
@@ -516,7 +691,7 @@ impl Engine {
     }
 
     /// One task from start to end: the agent does it, and a worker's result goes to QA until QA passes it.
-    async fn task(&self, context: &Context, task: Task, from: &str) -> Outcome {
+    async fn task(self: &Arc<Self>, context: &Context, task: Task, from: &str) -> Outcome {
         let handle = task.to.clone();
         let Some(agent) = context.agent(&handle) else {
             return Outcome { handle, report: Err("That teammate is not on the team.".to_owned()), checked: Checked::NotAsked };
@@ -548,7 +723,7 @@ impl Engine {
                 Ok(review) => review,
                 Err(error) => {
                     self.say(context, &qa.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
-                    return Outcome { handle, report: Ok(report), checked: Checked::Unavailable(error) };
+                    return Outcome { handle, report: Ok(report), checked: Checked::Unavailable };
                 }
             };
             let verdict = team::verdict(&review);
@@ -563,32 +738,64 @@ impl Engine {
     }
 
     /// One turn of one agent: its CLI continues the agent's session, or starts one with the agent's brief.
-    async fn turn(&self, context: &Context, agent: &Agent, prompt: &str) -> Answer<String> {
+    async fn turn(self: &Arc<Self>, context: &Context, agent: &Agent, prompt: &str) -> Answer<String> {
         let key = (context.workstream_id.clone(), agent.handle.clone());
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
         let _working = Working::start(self, &context.workstream_id, &agent.handle);
-        let session = self.store.session(&context.workstream_id, &agent.handle, agent.provider)?;
+        let (session, told) =
+            self.store.session(&context.workstream_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
+        // A session that goes on after its team changed, or from before what it was told was kept, hears the team
+        // as it is now, once: its brief named the team as it was.
+        let roster = team::roster(agent, &context.team);
+        let retold = (!roster.is_empty() && told.as_deref() != Some(roster.as_str())).then(|| format!("{roster}\n\n{prompt}"));
+        let retold = retold.as_deref();
+        // An effort the seat's model does not take, because the model was changed since, is left to the model.
+        let takes = |provider: &Provider| {
+            provider.id == agent.provider && provider.models.iter().any(|model| model.id == agent.model && model.efforts.contains(&agent.effort))
+        };
+        let effort = if held(&self.providers).iter().any(takes) { agent.effort.as_str() } else { DEFAULT };
+        let told = AtomicBool::new(false);
+        let told = &told;
         let attempt = |session: Option<String>| async move {
             let briefed;
             let prompt = match session {
-                Some(_) => prompt,
+                Some(_) => retold.unwrap_or(prompt),
                 None => {
                     briefed = format!("{}\n\n{prompt}", team::brief(agent, &context.team, &context.folder.display().to_string()));
                     &briefed
                 }
             };
-            let turn =
-                Turn { provider: agent.provider, model: &agent.model, access: context.access, folder: &context.folder, session: session.as_deref(), prompt };
-            providers::run(self.paths(), turn, |note| self.doing(&context.workstream_id, &agent.handle, Some(note))).await
+            let turn = Turn {
+                provider: agent.provider,
+                model: &agent.model,
+                effort,
+                access: context.access,
+                folder: &context.folder,
+                session: session.as_deref(),
+                prompt,
+            };
+            let heard = |heard| match heard {
+                Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
+                Heard::Limits(limits) => {
+                    told.store(true, Ordering::Relaxed);
+                    self.limits(agent.provider, limits, false);
+                }
+            };
+            providers::run(self.paths(), turn, heard).await
         };
         let reply = match attempt(session.clone()).await {
             // A session the CLI no longer has cannot be continued: the agent starts a new one. If that fails too,
             // the first failure is the one to report.
-            Err(error) if session.is_some() => attempt(None).await.map_err(|_| error)?,
-            reply => reply?,
+            Err(error) if session.is_some() => attempt(None).await.map_err(|_| error),
+            reply => reply,
         };
-        self.store.set_session(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref())?;
+        // A CLI that did not say its limits as the turn went is asked for them.
+        if !told.load(Ordering::Relaxed) {
+            self.ask_limits(agent.provider);
+        }
+        let reply = reply?;
+        self.store.set_session(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref(), &roster)?;
         Ok(reply.text)
     }
 
@@ -630,6 +837,14 @@ impl Engine {
             }
         }
     }
+}
+
+/// The newer version of a CLI, when its maker's newest is later than the one installed.
+fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<String> {
+    let (installed, newest) = (provider.version.as_ref()?, newest.get(&provider.id)?);
+    // A version the CLI printed without a number in it cannot be compared.
+    providers::version_in(installed)?;
+    providers::later(newest, installed).then(|| newest.clone())
 }
 
 /// What the person wrote, ready to be kept.

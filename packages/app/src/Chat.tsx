@@ -1,5 +1,5 @@
 import React, {memo, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, AvatarStack} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Tip} from './controls';
@@ -8,6 +8,7 @@ import {Markdown} from './Markdown';
 import type {Activity, Agent, Message, Workstream} from './protocol';
 import {groupRuns, pillAnchor, pillText, subAgents, type Run} from './runs';
 import {authorLabel, roleLabel} from './team';
+import {TITLE_HEIGHT} from './TitleBar';
 
 /** The chat's column: wide enough for a long answer, centred in the window. */
 export const CHAT_WIDTH = 822;
@@ -73,20 +74,30 @@ function Pulse() {
   return <Animated.View style={[styles.pulse, {opacity: value}]} />;
 }
 
-/** Under the newest message while the team works: who is at work and on what. */
-function LiveRow({activity, agents}: {activity: Activity[]; agents: Agent[]}) {
+/**
+ * Under the newest message while the team works: a row for every seat of the team from the first moment, with what
+ * the ones at work are doing and the others dimmed. The rows are there for the whole run and the dot of an agent at
+ * work is on its face, so the rows and the chat above them hold still while agents start, change what they do and
+ * finish.
+ */
+function LiveRows({activity, agents}: {activity: Record<string, Activity>; agents: Agent[]}) {
   const styles = useStyles();
-  const working = activity.filter(item => item.working);
-  const rows = working.length ? working : [{handle: 'orchestrator', note: 'Thinking', working: true, workstreamId: ''}];
-  const provider = (handle: string) => agents.find(agent => agent.handle === handle)?.provider ?? null;
+  // Before the engine has said who is at work, the orchestrator is reading the message.
+  const started = agents.some(agent => activity[agent.handle]?.working);
   return <View accessibilityRole="summary" accessibilityLabel="The team is working" style={styles.live}>
-    {rows.map(item => <View key={item.handle} style={styles.liveRow}>
-      <Avatar provider={provider(item.handle)} size={20} />
-      <Text selectable={false} numberOfLines={1} style={styles.liveText}>
-        <Text style={styles.liveWho}>{roleLabel(item.handle)}</Text>{` · ${item.note || 'Working'}`}
-      </Text>
-      <Pulse />
-    </View>)}
+    {agents.map(agent => {
+      const working = started ? !!activity[agent.handle]?.working : agent.handle === 'orchestrator';
+      const note = (started && activity[agent.handle]?.note) || (started ? 'Working' : 'Thinking');
+      return <View key={agent.handle} style={styles.liveRow}>
+        <View style={working ? undefined : styles.liveFaceIdle}>
+          <Avatar provider={agent.provider} size={20} />
+          {working ? <View style={styles.badge}><Pulse /></View> : null}
+        </View>
+        <Text selectable={false} numberOfLines={1} style={[styles.liveText, !working && styles.liveIdle]}>
+          <Text style={working ? styles.liveWho : undefined}>{roleLabel(agent.handle)}</Text>{working ? ` · ${note}` : ''}
+        </Text>
+      </View>;
+    })}
   </View>;
 }
 
@@ -98,12 +109,12 @@ export function Chat({workstream, messages, activity, threadsTip, onOpenThreads}
   workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; threadsTip?: string; onOpenThreads: (runId: string) => void;
 }) {
   const styles = useStyles();
+  const screen = useWindowDimensions();
   const scroll = useRef<ScrollView>(null);
   const atBottom = useRef(true);
   const runs = useMemo(() => groupRuns(messages), [messages]);
   const agents = workstream?.team.agents ?? [];
   const working = !!workstream?.working;
-  const live = Object.values(activity);
 
   useEffect(() => { atBottom.current = true; }, [workstream?.id]);
   const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -112,7 +123,10 @@ export function Chat({workstream, messages, activity, threadsTip, onOpenThreads}
   };
 
   if (!messages.length && !working) {
-    return <View style={styles.empty}><Text style={styles.emptyText}>Tell the team what to do.</Text></View>;
+    // Placed from the window's height, not centred in what the composer leaves: it stays put as the composer grows.
+    return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((screen.height - TITLE_HEIGHT) / 2) - 80)}]}>
+      <Text style={styles.emptyText}>Tell the team what to do.</Text>
+    </View>;
   }
   return <ScrollView ref={scroll} style={styles.scroll} contentContainerStyle={styles.scrollContent}
     onScroll={onScroll} scrollEventThrottle={32}
@@ -128,7 +142,7 @@ export function Chat({workstream, messages, activity, threadsTip, onOpenThreads}
           </View>}
         </View>);
       })}
-      {working && <LiveRow activity={live} agents={agents} />}
+      {working && <LiveRows activity={activity} agents={agents} />}
     </View>
   </ScrollView>;
 }
@@ -150,10 +164,13 @@ const useStyles = themed(colors => StyleSheet.create({
     backgroundColor: colors.pill, borderWidth: 1, borderColor: colors.pillBorder},
   pillText: {fontSize: 13, color: colors.tagText, marginRight: 3},
   live: {paddingLeft: 35, marginTop: 14, gap: 6},
-  liveRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
-  liveText: {fontSize: 13, color: colors.muted, flexShrink: 1},
+  liveRow: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 20},
+  liveText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveWho: {color: colors.secondary, fontWeight: '500'},
+  liveIdle: {color: colors.faint},
+  liveFaceIdle: {opacity: 0.4},
+  badge: {position: 'absolute', right: -2, bottom: -2, width: 10, height: 10, borderRadius: 5, backgroundColor: colors.bg, alignItems: 'center', justifyContent: 'center'},
   pulse: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.working},
-  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingBottom: 40},
+  empty: {flex: 1, alignItems: 'center'},
   emptyText: {fontSize: 15, color: colors.muted},
 }));

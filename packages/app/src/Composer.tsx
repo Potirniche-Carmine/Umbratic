@@ -42,6 +42,8 @@ export type ComposerHandle = {focus: () => void; toggleTeam: () => void};
  */
 export const Composer = forwardRef<ComposerHandle, {
   workstream: Workstream; providers: Provider[]; sendWithEnter: boolean;
+  /** How many workers Settings lets a team have. */
+  maxWorkers: number;
   /** Tooltips, with the shortcuts as they are now. */
   tips: {send: string; stop: string; team: string};
   onSend: (body: string) => void; onStop: () => void; onSetTeam: (team: TeamChoice) => void;
@@ -49,7 +51,7 @@ export const Composer = forwardRef<ComposerHandle, {
   onPickFile: (insert: (relative: string) => void) => void;
   /** The team editor opened or closed: while it is open, shortcuts are held. */
   onTeamEditor?: (open: boolean) => void;
-}>(function Composer({workstream, providers, sendWithEnter, tips, onSend, onStop, onSetTeam, onPickFile, onTeamEditor}, ref) {
+}>(function Composer({workstream, providers, sendWithEnter, maxWorkers, tips, onSend, onStop, onSetTeam, onPickFile, onTeamEditor}, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const [draft, setDraft] = useState(() => drafts.get(workstream.id) ?? '');
   const [caret, setCaret] = useState(0);
@@ -182,7 +184,7 @@ export const Composer = forwardRef<ComposerHandle, {
         <Text selectable={false} numberOfLines={1} style={styles.who}>{agent.name} · {roleLabel(agent.handle)}</Text>
       </Pressable>)}
     </Popover>}
-    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} onChange={onSetTeam} onClose={() => setTeamAnchor(null)} />}
+    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} most={maxWorkers} onChange={onSetTeam} onClose={() => setTeamAnchor(null)} />}
   </View>;
 });
 

@@ -6,11 +6,12 @@ import type {ProviderId} from './protocol';
 import {ProviderMark} from './ProviderMark';
 
 /** Each provider's circle, as in the design: Claude's peach with its dark spark, Codex's black with its white knot,
- * Antigravity's arch on white. */
+ * Antigravity's arch and Grok's ring on white. */
 const faces: Record<ProviderId, {background: string; mark: string; border: boolean; scale: number}> = {
   claude: {background: '#E2AE96', mark: '#3A1C0E', border: false, scale: 0.66},
   codex: {background: '#000000', mark: '#ffffff', border: false, scale: 0.64},
   antigravity: {background: '#ffffff', mark: '#4285F4', border: true, scale: 0.62},
+  grok: {background: '#ffffff', mark: '#000000', border: true, scale: 0.7},
 };
 
 /** Who wrote something: the person (`provider` absent) or an agent of a provider. */

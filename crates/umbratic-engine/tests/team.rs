@@ -1,6 +1,7 @@
-//! Whole runs of a team through the engine, with stand-ins for the three CLIs: small programs that take the command
+//! Whole runs of a team through the engine, with stand-ins for the CLIs: small programs that take the command
 //! lines the engine gives the real ones and print what each real CLI's headless mode prints. What they answer
-//! depends only on what they are asked, so every seat can sit on any of them.
+//! depends only on what they are asked, so every seat can sit on any of them. A stand-in for `curl` plays the
+//! makers' installers and the places that say which version is the newest.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -26,8 +27,10 @@ case "$prompt" in
   *'Task from'*'part one'*) reply='Did part one, first try.' ;;
   *'Task from'*'part two'*) reply='Did part two.' ;;
   *'Task from'*'part three'*) reply='Did part three.' ;;
+  *'Task from'*'part four'*) echo "error: model gpt-stand-in is overloaded" >&2; exit 1 ;;
   *'Take your time'*) echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
   *'Ship part three'*) reply='@worker-1 Do part three.' ;;
+  *'Ship part four'*) reply='@worker-1 Do part four.' ;;
   *'Ship the feature'*) reply='Two parts, one each.\n\n@worker-1 Do part one.\n@worker-2 Do part two.' ;;
   *) reply='Hello.' ;;
 esac
@@ -35,15 +38,25 @@ esac
 
 const CLAUDE: &str = r#"#!/bin/sh
 case "$1" in
-  --version) echo "9.9.9 (stand-in)"; exit 0 ;;
+  --version) echo "$(cat "$UMBRATIC_STAND_IN/claude-version" 2>/dev/null || echo 9.9.9) (stand-in)"; exit 0 ;;
   auth) echo '{"loggedIn": true}'; exit 0 ;;
+  update) echo 9.9.10 > "$UMBRATIC_STAND_IN/claude-version"; echo "Updated to 9.9.10"; exit 0 ;;
+esac
+case "$*" in *--input-format*)
+  echo '{"type":"system","subtype":"init","session_id":"asked"}'
+  while read -r line; do
+    case "$line" in *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"limits","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":30,"utilization_precise":30.5,"resets_at":"2030-03-17T17:46:40+00:00"},"seven_day":{"utilization":6,"resets_at":"2030-03-22T08:53:20Z"}}}}}' ;; esac
+  done
+  exit 0 ;;
 esac
 echo "claude $*" >> "$UMBRATIC_STAND_IN/calls"
 session=claude-$$
 while [ $# -gt 0 ]; do [ "$1" = --resume ] && session=$2; shift; done
 prompt=$(cat)
+printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1900000000}}}}\n'
 printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}\n'
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
 printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$reply" "$session"
@@ -53,12 +66,22 @@ const CODEX: &str = r#"#!/bin/sh
 case "$1" in
   --version) echo "codex-cli 9.9.9"; exit 0 ;;
   login) echo "Logged in using ChatGPT"; exit 0 ;;
-  debug) echo '{"models":[{"slug":"gpt-stand-in","display_name":"GPT Stand-in","visibility":"list"},{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"}]}'; exit 0 ;;
+  debug) echo '{"models":[{"slug":"gpt-stand-in","display_name":"GPT Stand-in","visibility":"list","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-small","display_name":"GPT Small","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]},{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"}]}'; exit 0 ;;
+  update) echo "codex update failed: the stand-in has no network" >&2; exit 1 ;;
+  app-server)
+    while read -r line; do
+      case "$line" in
+        *'"initialize"'*) echo '{"id":0,"result":{"userAgent":"stand-in"}}' ;;
+        *account/rateLimits/read*) echo '{"method":"account/rateLimits/updated","params":{}}'; echo '{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":63,"windowDurationMins":300,"resetsAt":1900000000},"secondary":{"usedPercent":12,"windowDurationMins":10080,"resetsAt":1900400000}}}}' ;;
+      esac
+    done
+    exit 0 ;;
 esac
 echo "codex $*" >> "$UMBRATIC_STAND_IN/calls"
 session=codex-$$
 while [ $# -gt 0 ]; do [ "$1" = resume ] && session=$2; shift; done
 prompt=$(cat)
+printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$session"
 printf '{"type":"turn.started"}\n'
@@ -76,10 +99,56 @@ echo "agy $*" >> "$UMBRATIC_STAND_IN/calls"
 session=agy-$$
 prompt=$2
 while [ $# -gt 0 ]; do [ "$1" = --conversation ] && session=$2; shift; done
+printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"event":"init","conversation_id":"%s"}\n' "$session"
 printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_type":"agent_response"}}\n' "$session"
 printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"%s"}}\n' "$session" "$reply"
+"#;
+
+/// Grok Build takes its prompt as part of an option and writes its answer in pieces.
+const GROK: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo "grok 9.9.9 (0123abcd4567) [stable]"; exit 0 ;;
+  models) printf 'You are logged in with grok.com.\n\nDefault model: grok-stand-in\n\nAvailable models:\n  * grok-stand-in (default)\n  - grok-small\n'; exit 0 ;;
+  agent)
+    while read -r line; do
+      case "$line" in
+        *'"initialize"'*) echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}' ;;
+        *_x.ai/billing*) echo '{"jsonrpc":"2.0","id":1,"result":{"config":{"creditUsagePercent":88.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2030-03-17T17:46:40Z"}}}}' ;;
+      esac
+    done
+    exit 0 ;;
+esac
+session=grok-$$
+prompt=
+said=grok
+while [ $# -gt 0 ]; do
+  case "$1" in --single=*) prompt=${1#--single=} ;; *) said="$said $1" ;; esac
+  [ "$1" = --resume ] && session=$2
+  shift
+done
+echo "$said" >> "$UMBRATIC_STAND_IN/calls"
+printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
+. "$UMBRATIC_STAND_IN/brain"
+printf '{"type":"thought","data":"Looking."}\n'
+printf '{"type":"text","data":"Let me look."}\n'
+printf '{"type":"tool_call","toolCallId":"call_1","title":"Read","kind":"read","status":"in_progress","toolName":"read_file","rawInput":{"path":"src/main.rs"},"content":[],"locations":[]}\n'
+printf '{"type":"text","data":"%s"}\n' "$reply"
+printf '{"type":"end","stopReason":"end_turn","sessionId":"%s","requestId":"r-1"}\n' "$session"
+"#;
+
+/// The makers' servers: each CLI's newest version, and Antigravity's installer, which puts `agy` beside the others.
+const CURL: &str = r#"#!/bin/sh
+for last; do :; done
+case "$last" in
+  */claude-code-releases/latest) echo "9.9.10" ;;
+  */@openai/codex/latest) echo '{"name": "@openai/codex", "version": "9.9.9", "dist": {"tarball": "codex-9.9.9.tgz"}}' ;;
+  */manifests/*) echo '{"version": "9.9.9", "url": "agy.tar.gz", "sha512": "00"}' ;;
+  https://x.ai/cli/stable) echo "9.9.9" ;;
+  https://antigravity.google/cli/install.sh) echo "cp '$UMBRATIC_STAND_IN/agy' '$(dirname "$0")/agy' && chmod +x '$(dirname "$0")/agy' && echo Installed." ;;
+  *) echo "curl: (6) Could not resolve host" >&2; exit 6 ;;
+esac
 "#;
 
 async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
@@ -98,6 +167,30 @@ async fn request(engine: &Arc<Engine>, workstream: &str, body: &str) -> Vec<Valu
     panic!("the team never finished “{body}”");
 }
 
+/// Waits until a CLI has said how much of its limits is used. Returns what it said.
+async fn limits(engine: &Arc<Engine>, index: usize) -> Value {
+    for _ in 0..200 {
+        let limits = ask(engine, "snapshot", json!({})).await["providers"][index]["limits"].clone();
+        if limits != json!([]) {
+            return limits;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("CLI {index} never said its limits");
+}
+
+/// Waits until the engine is done installing, updating or signing in to a CLI. Returns the CLI as it is then.
+async fn settled(engine: &Arc<Engine>, index: usize) -> Value {
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let provider = ask(engine, "snapshot", json!({})).await["providers"][index].clone();
+        if provider["busy"].is_null() {
+            return provider;
+        }
+    }
+    panic!("the engine never finished with CLI {index}");
+}
+
 async fn chat(engine: &Arc<Engine>, workstream: &str) -> Vec<Value> {
     ask(engine, "workstreams.open", json!({"id": workstream})).await["messages"].as_array().cloned().unwrap()
 }
@@ -109,7 +202,7 @@ fn verdicts<'a>(messages: &'a [Value], run: &Value, worker: &str) -> Vec<&'a str
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
+async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     let scratch = tempfile::tempdir().unwrap();
     let place = |name: &str| {
         let place = scratch.path().join(name);
@@ -117,10 +210,11 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
         place
     };
     let (bin, state, home, data, project) = (place("bin"), place("state"), place("home"), scratch.path().join("data"), place("project"));
-    for (name, program) in [("claude", CLAUDE), ("codex", CODEX), ("agy", AGY)] {
+    for (name, program) in [("claude", CLAUDE), ("codex", CODEX), ("grok", GROK), ("curl", CURL)] {
         std::fs::write(bin.join(name), program).unwrap();
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    std::fs::write(state.join("agy"), AGY).unwrap();
     std::fs::write(state.join("brain"), BRAIN).unwrap();
     // The one test of this file, so nothing else reads the environment while it changes.
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
@@ -130,25 +224,76 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     let engine = Engine::start(&data, false).unwrap();
     let mut events = engine.events();
 
-    // All three are found, signed in, and say what they can run.
+    // All but one are on this computer. That one is installed from the app, with its maker's installer.
+    let snapshot = ask(&engine, "snapshot", json!({})).await;
+    assert_eq!(snapshot["providers"][2]["installed"], false);
+    ask(&engine, "providers.install", json!({"provider": "antigravity"})).await;
+    assert_eq!(ask(&engine, "snapshot", json!({})).await["providers"][2]["busy"], "installing");
+    let installed = settled(&engine, 2).await;
+    assert_eq!(
+        (&installed["installed"], &installed["signedIn"], &installed["version"], &installed["error"]),
+        (&json!(true), &json!(true), &json!("9.9.9"), &Value::Null)
+    );
+
+    // All are found, signed in, and say what they can run and with which efforts.
     let snapshot = ask(&engine, "snapshot", json!({})).await;
     let providers = snapshot["providers"].as_array().unwrap();
     assert!(providers.iter().all(|provider| provider["installed"] == true && provider["signedIn"] == true), "{providers:#?}");
     let models = |index: usize| providers[index]["models"].as_array().unwrap().iter().map(|model| model["id"].as_str().unwrap()).collect::<Vec<_>>();
-    assert_eq!(models(1), ["default", "gpt-stand-in"]);
+    assert_eq!(models(1), ["default", "gpt-stand-in", "gpt-small"]);
     assert_eq!(models(2), ["default", "stand-in-pro", "stand-in-flash"]);
+    assert_eq!(
+        providers[1]["models"],
+        json!([
+            {"id": "default", "label": "Default", "efforts": ["low"]},
+            {"id": "gpt-stand-in", "label": "GPT Stand-in", "efforts": ["low", "high"]},
+            {"id": "gpt-small", "label": "GPT Small", "efforts": ["low"]},
+        ])
+    );
+    assert_eq!(providers[0]["models"][4], json!({"id": "haiku", "label": "Haiku", "efforts": ["low", "medium", "high", "xhigh", "max"]}));
+    assert_eq!(providers[2]["models"][1]["efforts"], json!([]));
+    assert_eq!((&providers[3]["name"], &providers[3]["version"]), (&json!("Grok Build"), &json!("9.9.9")));
+    assert_eq!(models(3), ["default", "grok-stand-in", "grok-small"]);
+    assert_eq!(providers[3]["models"][2]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
 
-    // A folder comes with a first workstream; its team is put on all three CLIs.
+    // A CLI is asked how much of its usage limits is used without taking a turn: the windows it has, shortest first.
+    assert_eq!(providers[0]["limits"], json!([]));
+    ask(&engine, "providers.limits", json!({"provider": "claude"})).await;
+    assert_eq!(
+        limits(&engine, 0).await,
+        json!([{"minutes": 300, "used": 30.5, "resetsAt": 1900000000}, {"minutes": 10080, "used": 6.0, "resetsAt": 1900400000}])
+    );
+
+    // Looking for updates finds the one CLI whose maker has a newer version, and updating it is the CLI's own.
+    assert!(providers.iter().all(|provider| provider["newer"].is_null()));
+    let looked = ask(&engine, "providers.refresh", json!({"updates": true})).await;
+    assert_eq!((&looked["providers"][0]["version"], &looked["providers"][0]["newer"]), (&json!("9.9.9"), &json!("9.9.10")));
+    assert!((1..4).all(|index| looked["providers"][index]["newer"].is_null()));
+    ask(&engine, "providers.update", json!({"provider": "claude"})).await;
+    let updated = settled(&engine, 0).await;
+    assert_eq!((&updated["version"], &updated["newer"], &updated["error"]), (&json!("9.9.10"), &Value::Null, &Value::Null));
+    // An update that fails says why, in the CLI's own words, and changes nothing.
+    ask(&engine, "providers.update", json!({"provider": "codex"})).await;
+    let failed = settled(&engine, 1).await;
+    assert_eq!(failed["error"], "Codex could not be updated: codex update failed: the stand-in has no network");
+    assert_eq!((&failed["installed"], &failed["signedIn"]), (&json!(true), &json!(true)));
+    // It stays said when the window looks again and nothing about the CLI has changed.
+    assert_eq!(ask(&engine, "providers.refresh", json!({})).await["providers"][1]["error"], failed["error"]);
+
+    // A folder comes with a first workstream; its team is put on three of the CLIs.
     ask(&engine, "folders.add", json!({"path": project})).await;
     let workstream = ask(&engine, "snapshot", json!({})).await["workstreams"][0]["id"].as_str().unwrap().to_owned();
+    // Each seat has an effort; worker-2's is one its model does not take, and a team kept before efforts has none.
     let team = json!({
         "orchestrator": {"provider": "antigravity", "model": "default"},
-        "workers": [{"provider": "codex", "model": "gpt-stand-in"}, {"provider": "claude", "model": "default"}],
-        "qa": {"provider": "claude", "model": "haiku"},
+        "workers": [{"provider": "codex", "model": "gpt-stand-in", "effort": "high"}, {"provider": "claude", "model": "default", "effort": "ultra"}],
+        "qa": {"provider": "claude", "model": "haiku", "effort": "max"},
         "access": "auto",
     });
-    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
+    let set = ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
+    let efforts: Vec<&str> = set["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["effort"].as_str().unwrap()).collect();
+    assert_eq!(efforts, ["default", "high", "ultra", "max"]);
 
     // One request: the orchestrator hands out two tasks, QA sends the first back once, and the answer comes last.
     let messages = request(&engine, &workstream, "Ship the feature").await;
@@ -182,12 +327,33 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     for expected in [
         "--output-format stream-json --mode auto",
         "--conversation agy-",
-        "codex exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model gpt-stand-in -",
-        "--model gpt-stand-in resume codex-",
-        "claude -p --output-format stream-json --verbose --permission-prompts none --permission-mode auto",
-        "--permission-mode auto --model haiku --resume claude-",
+        "codex exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model gpt-stand-in -c model_reasoning_effort=\"high\" -",
+        "--model gpt-stand-in -c model_reasoning_effort=\"high\" resume codex-",
+        "claude -p --output-format stream-json --verbose --permission-prompts none --permission-mode auto\n",
+        "--permission-mode auto --model haiku --effort max --resume claude-",
     ] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
+    }
+    assert!(!calls.contains("ultra"), "an effort the model does not take reached a CLI:\n{calls}");
+
+    // Each CLI's usage limits show as the CLI itself gives them: one says the window that moved as its turn goes,
+    // which joins what it answered before, one is asked after its turn, and one tells no other program.
+    assert_eq!(
+        limits(&engine, 0).await,
+        json!([{"minutes": 300, "used": 42.0, "resetsAt": 1900000000}, {"minutes": 10080, "used": 6.0, "resetsAt": 1900400000}])
+    );
+    assert_eq!(
+        limits(&engine, 1).await,
+        json!([{"minutes": 300, "used": 63.0, "resetsAt": 1900000000}, {"minutes": 10080, "used": 12.0, "resetsAt": 1900400000}])
+    );
+    let providers = ask(&engine, "snapshot", json!({})).await["providers"].clone();
+    assert_eq!((&providers[2]["limits"], &providers[2]["tellsLimits"], &providers[0]["tellsLimits"]), (&json!([]), &json!(false), &json!(true)));
+
+    // What the agents were told names no CLI, no model and no effort: they know each other by handle alone.
+    let told = std::fs::read_to_string(state.join("prompts")).unwrap().replace(&scratch.path().display().to_string(), "").to_lowercase();
+    assert!(told.contains("you are @orchestrator") && told.contains("you are @worker-2") && told.contains("you are @qa"), "{told}");
+    for name in ["claude", "codex", "antigravity", "agy", "grok", "gpt", "haiku", "stand-in", "anthropic", "openai", "google", "gemini", "xai"] {
+        assert!(!told.contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
     // What the agents were doing reached the windows as they did it.
     let mut notes = Vec::new();
@@ -207,6 +373,26 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     assert_eq!((answer["from"].as_str(), answer["main"].as_bool(), answer["body"].as_str()), (Some("worker-2"), Some(true), Some("Did part two.")));
     assert_eq!(verdicts(&messages, &answer["runId"], "worker-2"), ["pass"]);
 
+    // The most workers a team has is a setting: lowering it shortens a team with more, as it is stored too, and the
+    // orchestrator, whose session goes on, is told its team changed at its next turn, once.
+    let handles =
+        |snapshot: &Value| snapshot["workstreams"][0]["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["handle"].clone()).collect::<Vec<_>>();
+    let retold =
+        |roster: &str| std::fs::read_to_string(state.join("prompts")).unwrap().matches(&format!("The team changed. Your team is now: {roster}.")).count();
+    assert_eq!(retold("@worker-1, @qa"), 0);
+    ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "qa"]);
+    let refused = engine.call("workstreams.setTeam", &json!({"id": workstream, "team": team})).await.unwrap_err();
+    assert_eq!(refused, "A team has between 1 and 1 workers. Settings has the most a team can have.");
+    assert!(engine.call("settings.set", &json!({"maxWorkers": 9})).await.is_err());
+    ask(&engine, "settings.set", json!({"maxWorkers": 6})).await;
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "qa"]);
+    request(&engine, &workstream, "Hello there").await;
+    request(&engine, &workstream, "Hello again").await;
+    assert_eq!(retold("@worker-1, @qa"), 1);
+    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "worker-2", "qa"]);
+
     // With one round of QA, a result QA fails goes back to the orchestrator as it is.
     ask(&engine, "settings.set", json!({"qaRounds": 1})).await;
     let messages = request(&engine, &workstream, "Ship the feature").await;
@@ -223,6 +409,42 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
         reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
         [("qa", "Did part three."), ("orchestrator", "BLOCKED: the task has to change before this can pass."),]
     );
+
+    // A worker whose CLI fails shows the person why; the orchestrator hears only that the turn did not finish.
+    let messages = request(&engine, &workstream, "Ship part four").await;
+    let run = &messages.last().unwrap()["runId"];
+    let failed: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "error").collect();
+    assert_eq!(failed[0]["from"], "worker-1");
+    assert!(failed[0]["body"].as_str().unwrap().starts_with("Codex could not run: error: model gpt-stand-in is overloaded"), "{failed:?}");
+    assert_eq!(retold("@worker-1, @worker-2, @qa"), 1);
+    let told = std::fs::read_to_string(state.join("prompts")).unwrap();
+    assert!(told.contains("### worker-1 could not do the task\n\nTheir turn could not finish."), "{told}");
+    for name in ["codex", "gpt", "overloaded"] {
+        assert!(!told.to_lowercase().contains(name), "`{name}` is in what the agents were told:\n{told}");
+    }
+
+    // The fourth CLI takes its prompt inside an option and writes its answer in pieces; what it wrote after its last
+    // tool is the answer, and its next turn continues its session.
+    let on_grok = json!({
+        "orchestrator": {"provider": "grok", "model": "grok-stand-in", "effort": "high"},
+        "workers": [{"provider": "grok", "model": "default"}],
+        "qa": null,
+        "access": "read",
+    });
+    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": on_grok})).await;
+    let messages = request(&engine, &workstream, "Hello, team").await;
+    let answer = messages.last().unwrap();
+    assert_eq!(
+        (answer["body"].as_str(), answer["author"]["name"].as_str(), answer["author"]["provider"].as_str()),
+        (Some("Hello."), Some("Grok"), Some("grok"))
+    );
+    request(&engine, &workstream, "Hello once more").await;
+    let calls = std::fs::read_to_string(state.join("calls")).unwrap();
+    for expected in ["grok --output-format streaming-json --sandbox read-only --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
+        assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
+    }
+    assert_eq!(limits(&engine, 3).await, json!([{"minutes": 10080, "used": 88.5, "resetsAt": 1900000000}]));
+    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
 
     // Stopping a team ends its CLI and says so in the chat.
     ask(&engine, "send", json!({"workstreamId": workstream, "body": "Take your time"})).await;

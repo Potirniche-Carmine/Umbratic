@@ -45,7 +45,7 @@ export const lightColors = {
   /** A switch that is off. */
   track: '#d9d9d5',
   knob: '#ffffff',
-  /** The edge of a white face (Antigravity's) on the window. */
+  /** The edge of a white face (Antigravity's, Grok's) on the window. */
   faceBorder: '#d4d4d0',
   /** The logo is drawn in this colour. */
   logo: '#1d1d1b',
