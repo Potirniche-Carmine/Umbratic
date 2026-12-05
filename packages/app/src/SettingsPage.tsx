@@ -60,7 +60,7 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
       <Row label="Most workers" caption="How many workers a team can have. The orchestrator decides how many of them a request needs.">
         <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
       </Row>
-      <Row label="New teams start with" caption={access.means} last>
+      <Row label="New teams start with" caption={access.means} lines={2} last>
         <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
       </Row>
     </Group>;
@@ -123,10 +123,12 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
         <Text selectable={false} style={[styles.navText, item.id === section && styles.navTextOn]}>{item.label}</Text>
       </Hoverable>)}
     </View>
-    <ScrollView style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
+    <ScrollView key={section} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
       <View style={styles.column}>
-        <Text accessibilityRole="header" style={styles.title}>{title}</Text>
-        {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
+        <View style={styles.head}>
+          <Text accessibilityRole="header" style={styles.title}>{title}</Text>
+          {!!error && <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text>}
+        </View>
         {body}
       </View>
     </ScrollView>
@@ -135,9 +137,10 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
 
 /** Looks for the CLIs and their newest versions, and says so until the engine has. */
 function LookAgain({look}: {look: () => Promise<void>}) {
+  const styles = useStyles();
   const [looking, setLooking] = useState(false);
   return <Button label={looking ? 'Looking…' : 'Look again'} disabled={looking} accessibilityLabel="Look again for the coding agents and their updates"
-    onPress={() => { setLooking(true); look().finally(() => setLooking(false)); }} />;
+    style={styles.look} onPress={() => { setLooking(true); look().finally(() => setLooking(false)); }} />;
 }
 
 /** Rows in a rounded frame. */
@@ -147,13 +150,18 @@ function Group({children}: {children: ReactNode}) {
 }
 
 /** A setting: its name, a line on what it does, and its control at the right. */
-function Row({label, caption, children, last, below}: {label: string; caption?: string; children?: ReactNode; last?: boolean; below?: ReactNode}) {
+function Row({label, caption, lines, children, last, below}: {
+  label: string; caption?: string;
+  /** How many lines the caption's longest wording takes: its room is kept, so a shorter one moves nothing. */
+  lines?: number;
+  children?: ReactNode; last?: boolean; below?: ReactNode;
+}) {
   const styles = useStyles();
   return <View style={[styles.row, last && styles.rowLast]}>
     <View style={styles.rowTop}>
       <View style={styles.rowCopy}>
         <Text style={styles.label}>{label}</Text>
-        {caption ? <Text style={styles.caption}>{caption}</Text> : null}
+        {caption ? <Text style={[styles.caption, lines ? {minHeight: 17 * lines} : null]}>{caption}</Text> : null}
       </View>
       {children}
     </View>
@@ -189,8 +197,10 @@ function ShortcutRow({item, settings, recording, onRecord, onSet, last}: {
       {active ? <Text selectable={false} style={styles.press}>Press a chord…</Text>
         : chord ? <Keycaps chord={chord} /> : <Text selectable={false} style={styles.off}>Off</Text>}
     </Hoverable>;
-  return <Row label={item.label} last={last} below={refusal ? <Text accessibilityRole="alert" style={styles.refusal}>{refusal}</Text> : null}>
+  return <Row label={item.label} last={last}>
     <View style={styles.shortcutRight}>
+      {/* Why a chord was refused, in the row itself: the rows under it stay where they are. */}
+      {refusal ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.refusal}>{refusal}</Text> : null}
       {changed(item.id, overrides) && !active
         ? <IconButton icon="reset" label={`Reset ${item.label} to its shipped shortcut`} size={13} style={styles.reset}
           onPress={() => { const next = {...overrides}; delete next[item.id]; onSet({shortcuts: next}); }} />
@@ -240,8 +250,9 @@ const useStyles = themed(colors => StyleSheet.create({
   main: {flex: 1},
   mainContent: {paddingHorizontal: 40, paddingTop: 28, paddingBottom: 48},
   column: {width: '100%', maxWidth: 640},
-  title: {fontSize: 22, fontWeight: '600', color: colors.text, marginBottom: 18},
-  error: {fontSize: 13, color: colors.danger, backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 14, overflow: 'hidden'},
+  head: {flexDirection: 'row', alignItems: 'center', gap: 16, height: 30, marginBottom: 18},
+  title: {fontSize: 22, fontWeight: '600', color: colors.text},
+  error: {flex: 1, fontSize: 12.5, lineHeight: 15, color: colors.danger, textAlign: 'right'},
   lead: {fontSize: 13.5, lineHeight: 19, color: colors.secondary, marginBottom: 14},
   group: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, marginBottom: 18, backgroundColor: colors.raised},
   groupTitle: {fontSize: 12, fontWeight: '500', letterSpacing: 0.4, color: colors.muted, marginLeft: 4, marginBottom: 7, marginTop: 4},
@@ -258,6 +269,7 @@ const useStyles = themed(colors => StyleSheet.create({
   theme: {width: 230},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},
+  look: {minWidth: 104},
   about: {alignItems: 'center', paddingVertical: 10, marginBottom: 18},
   logo: {width: 32, height: 40},
   appName: {fontSize: 20, fontWeight: '600', color: colors.text, marginTop: 12},
@@ -266,7 +278,7 @@ const useStyles = themed(colors => StyleSheet.create({
   value: {fontSize: 14, color: colors.secondary},
   link: {flexDirection: 'row', alignItems: 'center', gap: 5},
   linkText: {fontSize: 14, color: colors.mentionText},
-  shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},
   reset: {width: 24, height: 24},
   record: {minWidth: 128, height: 30, borderRadius: 8, paddingHorizontal: 6, alignItems: 'flex-end', justifyContent: 'center',
     borderWidth: StyleSheet.hairlineWidth, borderColor: 'transparent'},
@@ -281,5 +293,5 @@ const useStyles = themed(colors => StyleSheet.create({
     borderBottomWidth: 1, borderBottomColor: colors.inputBorder},
   capText: {fontSize: 12.5, color: colors.text},
   capFaint: {color: colors.secondary},
-  refusal: {fontSize: 12.5, color: colors.danger, marginTop: 6, textAlign: 'right'},
+  refusal: {flexShrink: 1, fontSize: 12, lineHeight: 15, color: colors.danger, textAlign: 'right', marginRight: 4},
 }));

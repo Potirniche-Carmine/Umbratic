@@ -95,9 +95,12 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
     {choice.workers.map((seat, index) => row(`worker-${index}`, `Worker ${index + 1}`, seat,
       next => update({workers: choice.workers.map((item, at) => (at === index ? next : item))}),
       choice.workers.length > 1 ? () => update({workers: choice.workers.filter((_, at) => at !== index)}) : undefined))}
-    {choice.workers.length < most && <View style={styles.add}>
-      <Button label="Add worker" icon="plus" quiet onPress={() => update({workers: [...choice.workers, choice.workers[choice.workers.length - 1] ?? firstSeat()]})} />
-    </View>}
+    {/* At the most workers Settings allows the button stays, dimmed, so the rows under it keep their place. */}
+    <View style={styles.add}>
+      <Button label="Add worker" icon="plus" quiet disabled={choice.workers.length >= most}
+        accessibilityLabel={choice.workers.length >= most ? `Add worker. Settings allows a team ${most}` : 'Add worker'}
+        onPress={() => update({workers: [...choice.workers, choice.workers[choice.workers.length - 1] ?? firstSeat()]})} />
+    </View>
     <View style={styles.rule} />
     <View style={styles.qa}>
       <Toggle label="QA checks workers' results" value={!!choice.qa} onChange={on => update({qa: on ? qaSeat() : null})} />

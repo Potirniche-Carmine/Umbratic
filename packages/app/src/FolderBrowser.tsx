@@ -37,6 +37,7 @@ export function FolderBrowser({start, files, browse, onChoose, onClose}: {
     else { onClose(); onChoose(entry.path); }
   };
   return <Dialog title={files ? 'Choose a file' : 'Choose a folder'} onClose={onClose} style={styles.card} actions={<>
+    <Text accessibilityRole={error ? 'alert' : undefined} numberOfLines={2} style={styles.error}>{error ?? ''}</Text>
     <Button label="Cancel" onPress={onClose} />
     {!files && <Button label="Use this folder" primary disabled={!listing} onPress={() => { if (listing) { onClose(); onChoose(listing.path); } }} />}
   </>}>
@@ -47,7 +48,6 @@ export function FolderBrowser({start, files, browse, onChoose, onClose}: {
         onKeyPress={event => { if (pressedKey(event).key === 'Escape') pressEscape(); }}
         style={[styles.input, styles.path]} />
     </View>
-    {error && <Text style={styles.error}>{error}</Text>}
     <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
       {listing?.entries.map(entry => <Hoverable key={entry.path} accessibilityRole="button"
         accessibilityLabel={entry.folder ? `Open folder ${entry.name}` : `Choose file ${entry.name}`} onPress={() => choose(entry)}
@@ -66,7 +66,7 @@ const useStyles = themed(colors => StyleSheet.create({
   card: {width: 520, height: 460, maxHeight: '90%'},
   pathRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
   path: {flex: 1},
-  error: {fontSize: 12, color: colors.danger},
+  error: {flex: 1, fontSize: 12, lineHeight: 15, color: colors.danger, alignSelf: 'center'},
   list: {flex: 1, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, borderRadius: 8},
   listContent: {padding: 4},
   entry: {flexDirection: 'row', alignItems: 'center', gap: 9, height: 30, paddingHorizontal: 8, borderRadius: 6},
