@@ -273,6 +273,9 @@ pub async fn install(id: ProviderId, paths: &Paths) -> Result<(), String> {
     let program = paths.find(shell).ok_or_else(|| format!("{} could not be installed: this computer has no `{shell}`.", facts.name))?;
     let mut command = paths.command(&program);
     command.args(arguments).arg(facts.install);
+    // Nobody is at a keyboard to answer an installer. Codex's asks its questions on the terminal the engine was
+    // started from, when there is one, unless it is told not to; the other two ask nothing.
+    command.env("CODEX_NON_INTERACTIVE", "1");
     tend(command).await.map_err(|why| format!("{} could not be installed: {why}", facts.name))
 }
 
