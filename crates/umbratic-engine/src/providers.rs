@@ -1,32 +1,34 @@
-//! The three CLIs: finding them on this computer, and running one headless turn of each.
+//! The three CLIs: finding them on this computer, installing and updating them, and running one headless turn of each.
 //!
 //! Each CLI keeps its own harness: its tools, its sandbox, its saved sessions. A turn here is one run of
 //! `claude -p`, `codex exec` or `agy -p` that continues the agent's session, so the CLI's prompt cache is reused.
+//! Installing is the maker's own installer and updating the CLI's own `update`: Umbratic downloads nothing itself.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::model::{Access, Model, Provider, ProviderId};
-
-/// The model a CLI picks by itself: no model is named on its command line.
-pub const DEFAULT_MODEL: &str = "default";
+use crate::model::{Access, Model, Provider, ProviderId, DEFAULT};
 
 struct Facts {
     name: &'static str,
     agent: &'static str,
     cli: &'static str,
+    /// The maker's installer, as one line for the system's shell.
     install: &'static str,
     sign_in: &'static str,
     /// The arguments that start the CLI's sign-in without a terminal, when it has such a command.
     sign_in_arguments: Option<&'static [&'static str]>,
+    /// Where the maker says which version is the newest: the same address its installer asks. It answers with JSON
+    /// that has a `version`, or with the version alone.
+    newest: String,
 }
 
 fn facts(id: ProviderId) -> Facts {
@@ -39,14 +41,16 @@ fn facts(id: ProviderId) -> Facts {
             install: if windows { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" },
             sign_in: "claude auth login",
             sign_in_arguments: Some(&["auth", "login"]),
+            newest: "https://downloads.claude.ai/claude-code-releases/latest".to_owned(),
         },
         ProviderId::Codex => Facts {
             name: "Codex",
             agent: "Codex",
             cli: "codex",
-            install: "npm install -g @openai/codex",
+            install: if windows { "irm https://chatgpt.com/codex/install.ps1 | iex" } else { "curl -fsSL https://chatgpt.com/codex/install.sh | sh" },
             sign_in: "codex login",
             sign_in_arguments: Some(&["login"]),
+            newest: "https://registry.npmjs.org/@openai/codex/latest".to_owned(),
         },
         // Antigravity signs in only inside its own terminal interface.
         ProviderId::Antigravity => Facts {
@@ -60,6 +64,18 @@ fn facts(id: ProviderId) -> Facts {
             },
             sign_in: "agy",
             sign_in_arguments: None,
+            newest: {
+                let system = match std::env::consts::OS {
+                    "macos" => "darwin",
+                    system => system,
+                };
+                let chip = match std::env::consts::ARCH {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    chip => chip,
+                };
+                format!("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{system}_{chip}.json")
+            },
         },
     }
 }
@@ -76,6 +92,11 @@ pub fn sign_in_arguments(id: ProviderId) -> Option<&'static [&'static str]> {
 /// Where commands are looked for. An app started from the Dock gets a bare PATH, so the person's shell is asked
 /// for theirs, and the places the three CLIs install into are added.
 pub struct Paths {
+    ask_shell: bool,
+    places: RwLock<Places>,
+}
+
+struct Places {
     directories: Vec<PathBuf>,
     joined: OsString,
 }
@@ -86,6 +107,16 @@ pub fn home() -> PathBuf {
 
 impl Paths {
     pub async fn resolve(ask_shell: bool) -> Paths {
+        Paths { ask_shell, places: RwLock::new(Self::places(ask_shell).await) }
+    }
+
+    /// Asks again where commands are: an installer may have added a place to the person's PATH.
+    pub async fn look_again(&self) {
+        let places = Self::places(self.ask_shell).await;
+        *self.places.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = places;
+    }
+
+    async fn places(ask_shell: bool) -> Places {
         let mut directories: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
         if ask_shell {
             directories.extend(shell_path().await);
@@ -98,17 +129,19 @@ impl Paths {
         let mut seen = HashSet::new();
         directories.retain(|directory| !directory.as_os_str().is_empty() && seen.insert(directory.clone()));
         let joined = std::env::join_paths(&directories).unwrap_or_default();
-        Paths { directories, joined }
+        Places { directories, joined }
     }
 
     pub fn find(&self, command: &str) -> Option<PathBuf> {
         let names: Vec<String> = if cfg!(windows) { vec![format!("{command}.exe"), format!("{command}.cmd")] } else { vec![command.to_owned()] };
-        self.directories.iter().flat_map(|directory| names.iter().map(move |name| directory.join(name))).find(|file| file.is_file())
+        let places = self.places.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        places.directories.iter().flat_map(|directory| names.iter().map(move |name| directory.join(name))).find(|file| file.is_file())
     }
 
     fn command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
-        command.env("PATH", &self.joined).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let places = self.places.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        command.env("PATH", &places.joined).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         command
     }
 
@@ -153,23 +186,103 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         cli: facts.cli.to_owned(),
         installed: false,
         version: None,
+        newer: None,
         signed_in: false,
         models: Vec::new(),
         install: facts.install.to_owned(),
         sign_in: facts.sign_in.to_owned(),
         can_sign_in: facts.sign_in_arguments.is_some(),
-        signing_in: false,
+        busy: None,
         link: None,
         error: None,
     };
     let Some(program) = paths.find(facts.cli) else { return provider };
     provider.installed = true;
     let (version, listed) = tokio::join!(paths.output(&program, &["--version"], QUICK), models(id, paths, &program));
-    provider.version = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
+    // "2.1.337 (Claude Code)", "codex-cli 0.174.0": the number is the version.
+    let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
+    provider.version = said.map(|line| version_in(&line).unwrap_or(line));
     // Antigravity has no command that says whether it is signed in; it lists its models only when it is.
     provider.signed_in = if id == ProviderId::Antigravity { listed.is_some() } else { signed_in(id, paths).await };
-    provider.models = std::iter::once(Model { id: DEFAULT_MODEL.to_owned(), label: "Default".to_owned() }).chain(listed.unwrap_or_default()).collect();
+    let listed = listed.unwrap_or_default();
+    // What the CLI picks by itself takes the efforts every one of its models takes.
+    let shared = listed.first().map(|first| first.efforts.iter().filter(|effort| listed.iter().all(|model| model.efforts.contains(effort))).cloned().collect());
+    provider.models =
+        std::iter::once(Model { id: DEFAULT.to_owned(), label: "Default".to_owned(), efforts: shared.unwrap_or_default() }).chain(listed).collect();
     provider
+}
+
+/// The version in a line a CLI or its maker prints: the first number with dots in it.
+fn version_in(text: &str) -> Option<String> {
+    text.split(|letter: char| !(letter.is_ascii_digit() || letter == '.'))
+        .map(|word| word.trim_matches('.'))
+        .find(|word| word.contains('.') && word.split('.').all(|part| !part.is_empty()))
+        .map(str::to_owned)
+}
+
+/// Whether one version is later than another, number by number: 2.1.10 is later than 2.1.9.
+pub fn later(version: &str, than: &str) -> bool {
+    let numbers = |version: &str| version.split('.').map(|part| part.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let (mut version, mut than) = (numbers(version), numbers(than));
+    let length = version.len().max(than.len());
+    version.resize(length, 0);
+    than.resize(length, 0);
+    version > than
+}
+
+/// Asks the CLI's maker which version is the newest. None when it cannot be asked or the answer is not a version.
+pub async fn newest(id: ProviderId, paths: &Paths) -> Option<String> {
+    let curl = paths.find("curl")?;
+    let (succeeded, text) = paths.output(&curl, &["-fsSL", "--max-time", "20", &facts(id).newest], Duration::from_secs(25)).await?;
+    let text = text.trim();
+    let said = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(manifest)) => manifest.get("version")?.as_str()?.to_owned(),
+        // Anything longer is a page that says something went wrong.
+        _ if text.len() <= 32 => text.to_owned(),
+        _ => return None,
+    };
+    version_in(&said).filter(|version| succeeded && said.starts_with(version.as_str()))
+}
+
+/// How long an installer or an update may take.
+const SLOW: Duration = Duration::from_secs(900);
+
+/// Runs a command that changes what is installed to its end, in its own process group, so stopping it takes
+/// everything it started with it. When it fails, the end of what it printed is why.
+async fn tend(mut command: Command) -> Result<(), String> {
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.spawn().map_err(|error| format!("it could not be started: {error}."))?;
+    let running = Running::of(&child);
+    let output = match tokio::time::timeout(SLOW, child.wait_with_output()).await {
+        Ok(output) => output.map_err(|error| format!("it stopped unexpectedly: {error}."))?,
+        Err(_) => return Err("it took too long.".to_owned()),
+    };
+    running.ended();
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(clip_end(&format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))))
+}
+
+/// Installs a CLI with its maker's installer.
+pub async fn install(id: ProviderId, paths: &Paths) -> Result<(), String> {
+    let facts = facts(id);
+    let (shell, arguments): (&str, &[&str]) =
+        if cfg!(windows) { ("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]) } else { ("sh", &["-c"]) };
+    let program = paths.find(shell).ok_or_else(|| format!("{} could not be installed: this computer has no `{shell}`.", facts.name))?;
+    let mut command = paths.command(&program);
+    command.args(arguments).arg(facts.install);
+    tend(command).await.map_err(|why| format!("{} could not be installed: {why}", facts.name))
+}
+
+/// Brings a CLI up to date with its own `update`, which knows how it was installed.
+pub async fn update(id: ProviderId, paths: &Paths) -> Result<(), String> {
+    let facts = facts(id);
+    let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
+    let mut command = paths.command(&program);
+    command.arg("update");
+    tend(command).await.map_err(|why| format!("{} could not be updated: {why}", facts.name))
 }
 
 /// Asks a CLI whether it is signed in.
@@ -187,10 +300,19 @@ pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
 }
 
 async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Model>> {
-    let model = |id: &str, label: &str| Model { id: id.to_owned(), label: label.to_owned() };
+    let model = |id: &str, label: &str, efforts: Vec<String>| Model { id: id.to_owned(), label: label.to_owned(), efforts };
     match id {
-        // Claude Code names its newest models by these aliases and has no command that lists them.
-        ProviderId::Claude => Some(vec![model("fable", "Fable"), model("opus", "Opus"), model("sonnet", "Sonnet"), model("haiku", "Haiku")]),
+        // Claude Code names its newest models by these aliases and has no command that lists them. Each takes the
+        // efforts of `claude --effort`.
+        ProviderId::Claude => {
+            let efforts = || ["low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec();
+            Some(
+                [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                    .iter()
+                    .map(|(id, label)| model(id, label, efforts()))
+                    .collect(),
+            )
+        }
         ProviderId::Codex => {
             let mut catalog = paths.output(program, &["debug", "models"], QUICK).await;
             if !catalog.as_ref().is_some_and(|(succeeded, _)| *succeeded) {
@@ -198,7 +320,15 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             }
             let catalog: Value = serde_json::from_str(&catalog?.1).ok()?;
             let listed = catalog["models"].as_array()?.iter().filter(|entry| entry["visibility"].as_str().is_none_or(|shown| shown == "list"));
-            Some(listed.filter_map(|entry| Some(model(entry["slug"].as_str()?, entry["display_name"].as_str().or(entry["slug"].as_str())?))).collect())
+            let efforts = |entry: &Value| {
+                let levels = entry["supported_reasoning_levels"].as_array().map(Vec::as_slice).unwrap_or_default();
+                levels.iter().filter_map(|level| level["effort"].as_str()).filter(|effort| plain(effort)).map(str::to_owned).collect()
+            };
+            Some(
+                listed
+                    .filter_map(|entry| Some(model(entry["slug"].as_str()?, entry["display_name"].as_str().or(entry["slug"].as_str())?, efforts(entry))))
+                    .collect(),
+            )
         }
         ProviderId::Antigravity => {
             let (succeeded, text) = paths.output(program, &["models"], QUICK).await?;
@@ -208,17 +338,25 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
     }
 }
 
-/// One line of `agy models`: a slug, then its label.
+/// One line of `agy models`: a slug, then its label. Antigravity's efforts are models of their own
+/// ("Gemini 4 Neon (High)"), so none is chosen beside one.
 fn agy_model(line: &str) -> Option<Model> {
     let (slug, label) = line.trim().split_once(char::is_whitespace)?;
     let is_slug = slug.contains('-') && slug.chars().all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || matches!(letter, '-' | '.'));
-    is_slug.then(|| Model { id: slug.to_owned(), label: label.trim().to_owned() })
+    is_slug.then(|| Model { id: slug.to_owned(), label: label.trim().to_owned(), efforts: Vec::new() })
+}
+
+/// An effort's name as the CLIs write them: a word, safe inside a command line and a configuration value.
+fn plain(effort: &str) -> bool {
+    !effort.is_empty() && effort.chars().all(|letter| letter.is_ascii_alphanumeric())
 }
 
 /// One turn of one agent.
 pub struct Turn<'a> {
     pub provider: ProviderId,
     pub model: &'a str,
+    /// The reasoning effort, or `DEFAULT` for the model's own.
+    pub effort: &'a str,
     pub access: Access,
     pub folder: &'a Path,
     /// The CLI session to continue, or none to start one.
@@ -236,7 +374,9 @@ pub struct Reply {
 fn arguments(turn: &Turn) -> (Vec<String>, bool) {
     let mut arguments: Vec<String> = Vec::new();
     let mut add = |words: &[&str]| arguments.extend(words.iter().map(|word| (*word).to_owned()));
-    let model = (turn.model != DEFAULT_MODEL && !turn.model.is_empty()).then_some(turn.model);
+    let model = (turn.model != DEFAULT && !turn.model.is_empty()).then_some(turn.model);
+    let effort = (turn.effort != DEFAULT && plain(turn.effort)).then_some(turn.effort);
+    let reasoning = effort.map(|effort| format!("model_reasoning_effort=\"{effort}\""));
     match turn.provider {
         ProviderId::Claude => {
             add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--permission-mode"]);
@@ -247,6 +387,9 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             }]);
             if let Some(model) = model {
                 add(&["--model", model]);
+            }
+            if let Some(effort) = effort {
+                add(&["--effort", effort]);
             }
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
@@ -262,6 +405,9 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             }
             if let Some(model) = model {
                 add(&["--model", model]);
+            }
+            if let Some(reasoning) = &reasoning {
+                add(&["-c", reasoning]);
             }
             // What applies to the whole run goes before `resume`; `-` reads the prompt from stdin.
             if let Some(session) = turn.session {
@@ -614,7 +760,7 @@ mod tests {
     #[test]
     fn command_lines() {
         let folder = Path::new("/work");
-        let turn = |provider, access, session| Turn { provider, model: "m", access, folder, session, prompt: "Do it." };
+        let turn = |provider, access, session| Turn { provider, model: "m", effort: DEFAULT, access, folder, session, prompt: "Do it." };
         let line = |turn: Turn| arguments(&turn).0.join(" ");
         assert_eq!(
             line(turn(ProviderId::Claude, Access::Auto, Some("s-1"))),
@@ -632,8 +778,37 @@ mod tests {
             line(turn(ProviderId::Antigravity, Access::Full, Some("c-1"))),
             "-p Do it. --output-format stream-json --dangerously-skip-permissions --model m --conversation c-1"
         );
-        let default = Turn { model: DEFAULT_MODEL, ..turn(ProviderId::Claude, Access::Read, None) };
+        let default = Turn { model: DEFAULT, ..turn(ProviderId::Claude, Access::Read, None) };
         assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode manual");
+    }
+
+    /// Claude and Codex take an effort beside the model; Antigravity's is part of its model, and a word that is
+    /// not an effort's name never reaches a command line.
+    #[test]
+    fn efforts() {
+        let folder = Path::new("/work");
+        let line =
+            |provider, effort| arguments(&Turn { provider, model: "m", effort, access: Access::Auto, folder, session: None, prompt: "Do it." }).0.join(" ");
+        assert_eq!(
+            line(ProviderId::Claude, "xhigh"),
+            "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --effort xhigh"
+        );
+        assert_eq!(
+            line(ProviderId::Codex, "high"),
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model m -c model_reasoning_effort=\"high\" -"
+        );
+        assert_eq!(line(ProviderId::Antigravity, "high"), "-p Do it. --output-format stream-json --mode auto --model m");
+        assert!(!line(ProviderId::Codex, "high\" --oops").contains("oops"));
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(version_in("2.1.337 (Claude Code)").as_deref(), Some("2.1.337"));
+        assert_eq!(version_in("codex-cli 0.174.0").as_deref(), Some("0.174.0"));
+        assert_eq!(version_in("agy version 1.5.25-4542227695927296").as_deref(), Some("1.5.25"));
+        assert_eq!(version_in("no number here."), None);
+        assert!(later("2.1.10", "2.1.9") && later("1.6", "1.5.25") && later("1.0.0.1", "1"));
+        assert!(!later("2.1.9", "2.1.9") && !later("2.1", "2.1.0") && !later("0.173.9", "0.174.0"));
     }
 
     #[test]

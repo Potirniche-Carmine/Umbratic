@@ -1,16 +1,15 @@
-import React, {type ReactNode} from 'react';
+import React, {useState, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
-import {Logo, ProviderList} from './Connect';
+import {Logo, ProviderList, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {useEscape} from './escape';
 import {copyText, openLink} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
-import type {ProviderId, Settings, Snapshot, Theme} from './protocol';
+import type {Settings, Snapshot, Theme} from './protocol';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {ACCESS} from './team';
 import {themed, useTheme} from './theme';
-import {selfUpdating} from './updateHost';
 import {UpdateSettings} from './UpdateSettings';
 
 export type SettingsSection = 'general' | 'connections' | 'appearance' | 'keyboard' | 'updates' | 'about';
@@ -22,6 +21,7 @@ const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
 const ROUNDS = [1, 2, 3, 4, 5].map(id => ({id, label: String(id)}));
+const WORKERS = [1, 2, 3, 4, 5, 6, 7, 8].map(id => ({id, label: String(id)}));
 const REPOSITORY = 'https://github.com/Potirniche-Carmine/Umbratic';
 
 /** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
@@ -31,14 +31,15 @@ export type Recording = {id: string; refusal: string | null};
  * Settings, over the whole window under the title bar: the sections at the left, their rows at the right. Every
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows.
  */
-export function SettingsPage({section, onSection, settings, error, snapshot, working, recording, onRecord, onSet, onRefresh, onSignIn, onCancelSignIn, onClose}: {
+export function SettingsPage({section, onSection, settings, error, snapshot, working, recording, onRecord, onSet, providers, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   settings: Settings; error: string | null; snapshot: Snapshot;
   /** A team is at work somewhere: a restart to update asks first. */
   working: boolean;
   recording: Recording | null; onRecord: (id: string | null) => void;
   onSet: (change: Partial<Settings>) => void;
-  onRefresh: () => void; onSignIn: (id: ProviderId) => void; onCancelSignIn: (id: ProviderId) => void;
+  /** What Connections does with the CLIs. Its refresh ends when the engine has looked. */
+  providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
   onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -56,6 +57,9 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
       <Row label="QA rounds" caption="How often QA may send a worker's result back before the orchestrator gets it unchecked.">
         <Segmented label="QA rounds" value={settings.qaRounds} options={ROUNDS} onChange={qaRounds => onSet({qaRounds})} style={styles.rounds} />
       </Row>
+      <Row label="Most workers" caption="How many workers a team can have. The orchestrator decides how many of them a request needs.">
+        <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
+      </Row>
       <Row label="New teams start with" caption={access.means} last>
         <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
       </Row>
@@ -63,8 +67,8 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
   } else if (section === 'connections') {
     body = <>
       <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
-      <ProviderList providers={snapshot.providers} onRefresh={onRefresh} onSignIn={onSignIn} onCancel={onCancelSignIn} />
-      <View style={[styles.footer, styles.afterList]}><Button label="Look again" onPress={onRefresh} accessibilityLabel="Look again for the coding agents" /></View>
+      <ProviderList providers={snapshot.providers} {...providers} />
+      <View style={[styles.footer, styles.afterList]}><LookAgain look={() => providers.onRefresh(true)} /></View>
     </>;
   } else if (section === 'appearance') {
     body = <Group>
@@ -77,11 +81,11 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
   } else if (section === 'updates') {
     body = <>
       <Group><View style={styles.padded}><UpdateSettings version={snapshot.version} working={working} /></View></Group>
-      {selfUpdating && <Group>
-        <Row label="Check for updates automatically" caption="Umbratic looks for a new version a little after it opens, then every six hours." last>
+      <Group>
+        <Row label="Check for updates automatically" caption="Umbratic looks for a new version of itself and of the coding agents when it opens, then every ten hours." last>
           <Switch label="Check for updates automatically" value={settings.checkUpdates} onChange={checkUpdates => onSet({checkUpdates})} />
         </Row>
-      </Group>}
+      </Group>
     </>;
   } else {
     body = <>
@@ -127,6 +131,13 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
       </View>
     </ScrollView>
   </View>;
+}
+
+/** Looks for the CLIs and their newest versions, and says so until the engine has. */
+function LookAgain({look}: {look: () => Promise<void>}) {
+  const [looking, setLooking] = useState(false);
+  return <Button label={looking ? 'Looking…' : 'Look again'} disabled={looking} accessibilityLabel="Look again for the coding agents and their updates"
+    onPress={() => { setLooking(true); look().finally(() => setLooking(false)); }} />;
 }
 
 /** Rows in a rounded frame. */
@@ -242,6 +253,7 @@ const useStyles = themed(colors => StyleSheet.create({
   label: {fontSize: 14, color: colors.text},
   caption: {fontSize: 12.5, lineHeight: 17, color: colors.muted},
   rounds: {width: 190},
+  workers: {width: 290},
   access: {width: 290},
   theme: {width: 230},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},

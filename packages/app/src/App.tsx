@@ -149,6 +149,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   }, [wanted, recording]);
 
   const tip = (label: string, id: string) => withShortcut(label, id, overrides, mac);
+  const providerActions = {onRefresh: actions.refreshProviders, onInstall: actions.install, onUpdate: actions.update, onSignIn: actions.signIn, onCancel: actions.cancel};
   const onTeamEditor = useCallback((open: boolean) => setTeamOpen(open), []);
 
   let body: React.ReactNode;
@@ -156,11 +157,9 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   else if (settingsAt) {
     body = <SettingsPage section={settingsAt} onSection={setSettingsAt} settings={settings} error={settingsError} snapshot={snapshot}
       working={snapshot.workstreams.some(item => item.working)} recording={recording} onRecord={id => setRecording(id ? {id, refusal: null} : null)}
-      onSet={actions.setSettings} onRefresh={actions.refreshProviders} onSignIn={actions.signIn} onCancelSignIn={actions.cancelSignIn}
-      onClose={() => { setRecording(null); setSettingsAt(null); }} />;
+      onSet={actions.setSettings} providers={providerActions} onClose={() => { setRecording(null); setSettingsAt(null); }} />;
   } else if (connecting) {
-    body = <Connect providers={snapshot.providers} onRefresh={actions.refreshProviders} onSignIn={actions.signIn} onCancel={actions.cancelSignIn}
-      onContinue={() => setConnecting(false)} />;
+    body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (!snapshot.folders.length || !folder) body = <NoFolder onAdd={browseFolders} />;
   else {
     body = <>
@@ -169,6 +168,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
         : <Centered>Make a workstream to start.</Centered>}
       {error && <View style={styles.errorRow}><Text style={styles.error} onPress={actions.dismissError}>{error}</Text></View>}
       {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
+        maxWorkers={settings.maxWorkers}
         tips={{send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`, stop: tip('Stop the team', 'run.stop'), team: tip('Edit team', 'team.edit')}}
         onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)} onTeamEditor={onTeamEditor}
         onPickFile={insert => setDialog({kind: 'browse', files: true, start: folder.path, choose: path => insert(relativePath(folder.path, path))})} />}

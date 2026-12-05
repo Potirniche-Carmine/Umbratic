@@ -1,6 +1,6 @@
 import type {Access, Agent, Author, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
 
-/** What a team may do on this computer, as the team editor and Settings word it. */
+/** What a team may do on this computer: the choices of the team editor and of Settings, where `means` explains one. */
 export const ACCESS: {id: Access; label: string; means: string}[] = [
   {id: 'read', label: 'Read only', means: 'Agents may only read.'},
   {id: 'auto', label: 'Auto', means: 'Agents may edit files and run commands in this folder under each CLI\'s own safety mode.'},
@@ -21,7 +21,7 @@ export function authorLabel(author: Author, handle: string): string {
   return author.role === 'worker' ? roleLabel(handle) : author.role === 'qa' ? 'QA' : 'Orchestrator';
 }
 
-const seat = (agent: Agent): Seat => ({provider: agent.provider, model: agent.model});
+const seat = (agent: Agent): Seat => ({provider: agent.provider, model: agent.model, effort: agent.effort});
 
 /** What "workstreams.setTeam" takes, from the team a workstream has. */
 export function teamChoice(team: Team): TeamChoice {
@@ -50,9 +50,22 @@ export function teamProviders(team: Team): ProviderId[] {
   return out;
 }
 
+/** What a seat's model or effort is while it is left to the CLI. */
+export const DEFAULT = 'default';
+
 /** A seat on a provider, on its first model. */
 export function seatOn(provider: Provider): Seat {
-  return {provider: provider.id, model: provider.models[0]?.id ?? ''};
+  return {provider: provider.id, model: provider.models[0]?.id ?? '', effort: DEFAULT};
 }
 
-export const MAX_WORKERS = 6;
+/** The efforts a seat's model takes. */
+export function effortsOf(seat: Seat, providers: Provider[]): string[] {
+  return providers.find(provider => provider.id === seat.provider)?.models.find(model => model.id === seat.model)?.efforts ?? [];
+}
+
+const EFFORTS: Record<string, string> = {default: 'Default', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra'};
+
+/** An effort as the team editor names it; one the CLIs add later reads as they spell it. */
+export function effortLabel(effort: string): string {
+  return EFFORTS[effort] ?? effort.charAt(0).toUpperCase() + effort.slice(1);
+}

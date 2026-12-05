@@ -54,7 +54,7 @@ function harness(overrides = {}) {
   return {controller, calls, state: value => { native = value; }, view: () => updatePresentation(controller.getSnapshot())};
 }
 
-test('the first automatic check waits half a minute after launch, then one runs every six hours', async t => {
+test('the first automatic check runs as the app opens, then one runs every ten hours', async t => {
   const timers = fakeTimers(t);
   const h = harness();
   const close = h.controller.subscribe(() => {}); t.after(close); await settle();

@@ -49,13 +49,9 @@ async fn run() -> Result<(), String> {
     if web.is_some() {
         eprintln!("Umbratic is at http://127.0.0.1:{port}/#{}", key.hex());
     }
-    // The app that started the engine has its address at once; finding the CLIs takes a moment longer.
-    tokio::spawn({
-        let engine = engine.clone();
-        async move {
-            engine.ready().await;
-        }
-    });
+    // The app that started the engine has its address at once; finding the CLIs takes a moment longer, and asking
+    // for their newest versions longer still.
+    tokio::spawn(engine.clone().keep_looking_for_updates());
 
     let closed = async {
         let mut stdin = tokio::io::stdin();

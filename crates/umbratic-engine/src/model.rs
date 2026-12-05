@@ -24,10 +24,28 @@ impl ProviderId {
     }
 }
 
+/// A seat's model or effort that is left to the CLI: nothing is named on its command line.
+pub const DEFAULT: &str = "default";
+
+fn unchosen() -> String {
+    DEFAULT.to_owned()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
     pub label: String,
+    /// The reasoning efforts it takes, lowest first. Empty when it has none to choose.
+    pub efforts: Vec<String>,
+}
+
+/// What the engine is doing with a CLI now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Busy {
+    Installing,
+    Updating,
+    SigningIn,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -39,12 +57,14 @@ pub struct Provider {
     pub cli: String,
     pub installed: bool,
     pub version: Option<String>,
+    /// A newer version than the installed one, when the last look for updates found one.
+    pub newer: Option<String>,
     pub signed_in: bool,
     pub models: Vec<Model>,
     pub install: String,
     pub sign_in: String,
     pub can_sign_in: bool,
-    pub signing_in: bool,
+    pub busy: Option<Busy>,
     pub link: Option<String>,
     pub error: Option<String>,
 }
@@ -69,6 +89,8 @@ pub enum Access {
 pub struct Seat {
     pub provider: ProviderId,
     pub model: String,
+    #[serde(default = "unchosen")]
+    pub effort: String,
 }
 
 /// A team as the person chose it and as it is stored.
@@ -87,6 +109,7 @@ pub struct Agent {
     pub name: String,
     pub provider: ProviderId,
     pub model: String,
+    pub effort: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -129,6 +152,8 @@ pub struct Settings {
     pub theme: Theme,
     pub send_with_enter: bool,
     pub qa_rounds: usize,
+    /// The most workers a team has: a team chosen with more works with its first ones.
+    pub max_workers: usize,
     pub access: Access,
     pub check_updates: bool,
     pub shortcuts: BTreeMap<String, Option<String>>,
@@ -136,6 +161,7 @@ pub struct Settings {
 
 impl Settings {
     pub const MOST_QA_ROUNDS: usize = 5;
+    pub const MOST_WORKERS: usize = 8;
     const MOST_SHORTCUTS: usize = 64;
     const LONGEST_CHORD: usize = 40;
 
@@ -143,6 +169,9 @@ impl Settings {
     pub fn check(&self) -> Result<(), String> {
         if !(1..=Self::MOST_QA_ROUNDS).contains(&self.qa_rounds) {
             return Err(format!("QA can send work back between 1 and {} times.", Self::MOST_QA_ROUNDS));
+        }
+        if !(1..=Self::MOST_WORKERS).contains(&self.max_workers) {
+            return Err(format!("A team can have between 1 and {} workers.", Self::MOST_WORKERS));
         }
         let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
         if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
@@ -154,7 +183,15 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Theme::System, send_with_enter: true, qa_rounds: 3, access: Access::Auto, check_updates: true, shortcuts: BTreeMap::new() }
+        Settings {
+            theme: Theme::System,
+            send_with_enter: true,
+            qa_rounds: 3,
+            max_workers: 6,
+            access: Access::Auto,
+            check_updates: true,
+            shortcuts: BTreeMap::new(),
+        }
     }
 }
 
@@ -246,11 +283,18 @@ pub const USER: &str = "user";
 pub const ORCHESTRATOR: &str = "orchestrator";
 pub const QA: &str = "qa";
 
-/// The agents of a team with their handles: the orchestrator, `worker-1`…, then `qa`.
-pub fn agents(team: &TeamChoice, name: impl Fn(ProviderId) -> String) -> Vec<Agent> {
-    let seat = |handle: String, role, seat: &Seat| Agent { handle, role, name: name(seat.provider), provider: seat.provider, model: seat.model.clone() };
+/// The agents of a team with their handles: the orchestrator, `worker-1`… up to `most` workers, then `qa`.
+pub fn agents(team: &TeamChoice, most: usize, name: impl Fn(ProviderId) -> String) -> Vec<Agent> {
+    let seat = |handle: String, role, seat: &Seat| Agent {
+        handle,
+        role,
+        name: name(seat.provider),
+        provider: seat.provider,
+        model: seat.model.clone(),
+        effort: seat.effort.clone(),
+    };
     let mut all = vec![seat(ORCHESTRATOR.into(), Role::Orchestrator, &team.orchestrator)];
-    all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
+    all.extend(team.workers.iter().take(most).enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
     all.extend(team.qa.iter().map(|qa| seat(QA.into(), Role::Qa, qa)));
     all
 }

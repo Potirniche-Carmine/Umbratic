@@ -1,6 +1,7 @@
 //! Whole runs of a team through the engine, with stand-ins for the three CLIs: small programs that take the command
 //! lines the engine gives the real ones and print what each real CLI's headless mode prints. What they answer
-//! depends only on what they are asked, so every seat can sit on any of them.
+//! depends only on what they are asked, so every seat can sit on any of them. A stand-in for `curl` plays the
+//! makers' installers and the places that say which version is the newest.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -35,13 +36,15 @@ esac
 
 const CLAUDE: &str = r#"#!/bin/sh
 case "$1" in
-  --version) echo "9.9.9 (stand-in)"; exit 0 ;;
+  --version) echo "$(cat "$UMBRATIC_STAND_IN/claude-version" 2>/dev/null || echo 9.9.9) (stand-in)"; exit 0 ;;
   auth) echo '{"loggedIn": true}'; exit 0 ;;
+  update) echo 9.9.10 > "$UMBRATIC_STAND_IN/claude-version"; echo "Updated to 9.9.10"; exit 0 ;;
 esac
 echo "claude $*" >> "$UMBRATIC_STAND_IN/calls"
 session=claude-$$
 while [ $# -gt 0 ]; do [ "$1" = --resume ] && session=$2; shift; done
 prompt=$(cat)
+printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
 printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}\n'
@@ -53,12 +56,14 @@ const CODEX: &str = r#"#!/bin/sh
 case "$1" in
   --version) echo "codex-cli 9.9.9"; exit 0 ;;
   login) echo "Logged in using ChatGPT"; exit 0 ;;
-  debug) echo '{"models":[{"slug":"gpt-stand-in","display_name":"GPT Stand-in","visibility":"list"},{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"}]}'; exit 0 ;;
+  debug) echo '{"models":[{"slug":"gpt-stand-in","display_name":"GPT Stand-in","visibility":"list","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-small","display_name":"GPT Small","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]},{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"}]}'; exit 0 ;;
+  update) echo "codex update failed: the stand-in has no network" >&2; exit 1 ;;
 esac
 echo "codex $*" >> "$UMBRATIC_STAND_IN/calls"
 session=codex-$$
 while [ $# -gt 0 ]; do [ "$1" = resume ] && session=$2; shift; done
 prompt=$(cat)
+printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$session"
 printf '{"type":"turn.started"}\n'
@@ -76,10 +81,23 @@ echo "agy $*" >> "$UMBRATIC_STAND_IN/calls"
 session=agy-$$
 prompt=$2
 while [ $# -gt 0 ]; do [ "$1" = --conversation ] && session=$2; shift; done
+printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"event":"init","conversation_id":"%s"}\n' "$session"
 printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_type":"agent_response"}}\n' "$session"
 printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"%s"}}\n' "$session" "$reply"
+"#;
+
+/// The makers' servers: each CLI's newest version, and Antigravity's installer, which puts `agy` beside the others.
+const CURL: &str = r#"#!/bin/sh
+for last; do :; done
+case "$last" in
+  */claude-code-releases/latest) echo "9.9.10" ;;
+  */@openai/codex/latest) echo '{"name": "@openai/codex", "version": "9.9.9", "dist": {"tarball": "codex-9.9.9.tgz"}}' ;;
+  */manifests/*) echo '{"version": "9.9.9", "url": "agy.tar.gz", "sha512": "00"}' ;;
+  https://antigravity.google/cli/install.sh) echo "cp '$UMBRATIC_STAND_IN/agy' '$(dirname "$0")/agy' && chmod +x '$(dirname "$0")/agy' && echo Installed." ;;
+  *) echo "curl: (6) Could not resolve host" >&2; exit 6 ;;
+esac
 "#;
 
 async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
@@ -96,6 +114,18 @@ async fn request(engine: &Arc<Engine>, workstream: &str, body: &str) -> Vec<Valu
         }
     }
     panic!("the team never finished “{body}”");
+}
+
+/// Waits until the engine is done installing, updating or signing in to a CLI. Returns the CLI as it is then.
+async fn settled(engine: &Arc<Engine>, index: usize) -> Value {
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let provider = ask(engine, "snapshot", json!({})).await["providers"][index].clone();
+        if provider["busy"].is_null() {
+            return provider;
+        }
+    }
+    panic!("the engine never finished with CLI {index}");
 }
 
 async fn chat(engine: &Arc<Engine>, workstream: &str) -> Vec<Value> {
@@ -117,10 +147,11 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
         place
     };
     let (bin, state, home, data, project) = (place("bin"), place("state"), place("home"), scratch.path().join("data"), place("project"));
-    for (name, program) in [("claude", CLAUDE), ("codex", CODEX), ("agy", AGY)] {
+    for (name, program) in [("claude", CLAUDE), ("codex", CODEX), ("curl", CURL)] {
         std::fs::write(bin.join(name), program).unwrap();
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    std::fs::write(state.join("agy"), AGY).unwrap();
     std::fs::write(state.join("brain"), BRAIN).unwrap();
     // The one test of this file, so nothing else reads the environment while it changes.
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
@@ -130,25 +161,63 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     let engine = Engine::start(&data, false).unwrap();
     let mut events = engine.events();
 
-    // All three are found, signed in, and say what they can run.
+    // Two of the three are on this computer. The third is installed from the app, with its maker's installer.
+    let snapshot = ask(&engine, "snapshot", json!({})).await;
+    assert_eq!(snapshot["providers"][2]["installed"], false);
+    ask(&engine, "providers.install", json!({"provider": "antigravity"})).await;
+    assert_eq!(ask(&engine, "snapshot", json!({})).await["providers"][2]["busy"], "installing");
+    let installed = settled(&engine, 2).await;
+    assert_eq!(
+        (&installed["installed"], &installed["signedIn"], &installed["version"], &installed["error"]),
+        (&json!(true), &json!(true), &json!("9.9.9"), &Value::Null)
+    );
+
+    // All three are found, signed in, and say what they can run and with which efforts.
     let snapshot = ask(&engine, "snapshot", json!({})).await;
     let providers = snapshot["providers"].as_array().unwrap();
     assert!(providers.iter().all(|provider| provider["installed"] == true && provider["signedIn"] == true), "{providers:#?}");
     let models = |index: usize| providers[index]["models"].as_array().unwrap().iter().map(|model| model["id"].as_str().unwrap()).collect::<Vec<_>>();
-    assert_eq!(models(1), ["default", "gpt-stand-in"]);
+    assert_eq!(models(1), ["default", "gpt-stand-in", "gpt-small"]);
     assert_eq!(models(2), ["default", "stand-in-pro", "stand-in-flash"]);
+    assert_eq!(
+        providers[1]["models"],
+        json!([
+            {"id": "default", "label": "Default", "efforts": ["low"]},
+            {"id": "gpt-stand-in", "label": "GPT Stand-in", "efforts": ["low", "high"]},
+            {"id": "gpt-small", "label": "GPT Small", "efforts": ["low"]},
+        ])
+    );
+    assert_eq!(providers[0]["models"][4], json!({"id": "haiku", "label": "Haiku", "efforts": ["low", "medium", "high", "xhigh", "max"]}));
+    assert_eq!(providers[2]["models"][1]["efforts"], json!([]));
     assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
+
+    // Looking for updates finds the one CLI whose maker has a newer version, and updating it is the CLI's own.
+    assert!(providers.iter().all(|provider| provider["newer"].is_null()));
+    let looked = ask(&engine, "providers.refresh", json!({"updates": true})).await;
+    assert_eq!((&looked["providers"][0]["version"], &looked["providers"][0]["newer"]), (&json!("9.9.9"), &json!("9.9.10")));
+    assert!(looked["providers"][1]["newer"].is_null() && looked["providers"][2]["newer"].is_null());
+    ask(&engine, "providers.update", json!({"provider": "claude"})).await;
+    let updated = settled(&engine, 0).await;
+    assert_eq!((&updated["version"], &updated["newer"], &updated["error"]), (&json!("9.9.10"), &Value::Null, &Value::Null));
+    // An update that fails says why, in the CLI's own words, and changes nothing.
+    ask(&engine, "providers.update", json!({"provider": "codex"})).await;
+    let failed = settled(&engine, 1).await;
+    assert_eq!(failed["error"], "Codex could not be updated: codex update failed: the stand-in has no network");
+    assert_eq!((&failed["installed"], &failed["signedIn"]), (&json!(true), &json!(true)));
 
     // A folder comes with a first workstream; its team is put on all three CLIs.
     ask(&engine, "folders.add", json!({"path": project})).await;
     let workstream = ask(&engine, "snapshot", json!({})).await["workstreams"][0]["id"].as_str().unwrap().to_owned();
+    // Each seat has an effort; worker-2's is one its model does not take, and a team kept before efforts has none.
     let team = json!({
         "orchestrator": {"provider": "antigravity", "model": "default"},
-        "workers": [{"provider": "codex", "model": "gpt-stand-in"}, {"provider": "claude", "model": "default"}],
-        "qa": {"provider": "claude", "model": "haiku"},
+        "workers": [{"provider": "codex", "model": "gpt-stand-in", "effort": "high"}, {"provider": "claude", "model": "default", "effort": "ultra"}],
+        "qa": {"provider": "claude", "model": "haiku", "effort": "max"},
         "access": "auto",
     });
-    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
+    let set = ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
+    let efforts: Vec<&str> = set["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["effort"].as_str().unwrap()).collect();
+    assert_eq!(efforts, ["default", "high", "ultra", "max"]);
 
     // One request: the orchestrator hands out two tasks, QA sends the first back once, and the answer comes last.
     let messages = request(&engine, &workstream, "Ship the feature").await;
@@ -182,12 +251,20 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     for expected in [
         "--output-format stream-json --mode auto",
         "--conversation agy-",
-        "codex exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model gpt-stand-in -",
-        "--model gpt-stand-in resume codex-",
-        "claude -p --output-format stream-json --verbose --permission-prompts none --permission-mode auto",
-        "--permission-mode auto --model haiku --resume claude-",
+        "codex exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model gpt-stand-in -c model_reasoning_effort=\"high\" -",
+        "--model gpt-stand-in -c model_reasoning_effort=\"high\" resume codex-",
+        "claude -p --output-format stream-json --verbose --permission-prompts none --permission-mode auto\n",
+        "--permission-mode auto --model haiku --effort max --resume claude-",
     ] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
+    }
+    assert!(!calls.contains("ultra"), "an effort the model does not take reached a CLI:\n{calls}");
+
+    // What the agents were told names no CLI, no model and no effort: they know each other by handle alone.
+    let told = std::fs::read_to_string(state.join("prompts")).unwrap().replace(&scratch.path().display().to_string(), "").to_lowercase();
+    assert!(told.contains("you are @orchestrator") && told.contains("you are @worker-2") && told.contains("you are @qa"), "{told}");
+    for name in ["claude", "codex", "antigravity", "agy", "gpt", "haiku", "stand-in", "anthropic", "openai", "google", "gemini"] {
+        assert!(!told.contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
     // What the agents were doing reached the windows as they did it.
     let mut notes = Vec::new();
@@ -206,6 +283,18 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     let answer = messages.last().unwrap();
     assert_eq!((answer["from"].as_str(), answer["main"].as_bool(), answer["body"].as_str()), (Some("worker-2"), Some(true), Some("Did part two.")));
     assert_eq!(verdicts(&messages, &answer["runId"], "worker-2"), ["pass"]);
+
+    // The most workers a team has is a setting: a team chosen with more works with its first ones, and gets them
+    // back when the setting allows them again.
+    let handles =
+        |snapshot: &Value| snapshot["workstreams"][0]["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["handle"].clone()).collect::<Vec<_>>();
+    ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "qa"]);
+    let refused = engine.call("workstreams.setTeam", &json!({"id": workstream, "team": team})).await.unwrap_err();
+    assert_eq!(refused, "A team has between 1 and 1 workers. Settings has the most a team can have.");
+    assert!(engine.call("settings.set", &json!({"maxWorkers": 9})).await.is_err());
+    ask(&engine, "settings.set", json!({"maxWorkers": 6})).await;
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "worker-2", "qa"]);
 
     // With one round of QA, a result QA fails goes back to the orchestrator as it is.
     ask(&engine, "settings.set", json!({"qaRounds": 1})).await;

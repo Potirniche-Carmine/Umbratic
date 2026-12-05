@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use crate::model::{Access, Author, Folder, Message, MessageKind, ProviderId, Seat, TeamChoice, Verdict};
+use crate::model::{Access, Author, Folder, Message, MessageKind, ProviderId, Seat, TeamChoice, Verdict, DEFAULT};
 
 pub struct Store {
     db: Mutex<Connection>,
@@ -295,6 +295,6 @@ impl Store {
 /// one when there is another.
 pub fn default_team(signed_in: &[ProviderId], access: Access) -> TeamChoice {
     let first = signed_in.first().copied().unwrap_or(ProviderId::Claude);
-    let seat = |provider| Seat { provider, model: crate::providers::DEFAULT_MODEL.to_owned() };
+    let seat = |provider| Seat { provider, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() };
     TeamChoice { orchestrator: seat(first), workers: vec![seat(first), seat(first)], qa: Some(seat(signed_in.get(1).copied().unwrap_or(first))), access }
 }
