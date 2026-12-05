@@ -13,3 +13,5 @@ xcuserdata/
 .env
 .env.*
 *.sqlite*
+__pycache__/
+*.pyc
