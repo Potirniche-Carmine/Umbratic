@@ -16,14 +16,18 @@ const BRAIN: &str = r#"
 case "$prompt" in
   *'End with `VERDICT: PASS`'*)
     case "$prompt" in
+      *'part three'*) reply='Part three cannot work as it was asked.\nVERDICT: FAIL' ;;
       *'first try'*) reply='The tests are missing.\nVERDICT: FAIL' ;;
       *) reply='Ran the tests; they pass.\nVERDICT: PASS' ;;
     esac ;;
   *'Results from your team:'*) reply='All done: both parts are verified.' ;;
+  *'sent it back'*'cannot work'*) reply='BLOCKED: the task has to change before this can pass.' ;;
   *'sent it back'*) reply='Did part one again, with tests. Fixed.' ;;
   *'Task from'*'part one'*) reply='Did part one, first try.' ;;
   *'Task from'*'part two'*) reply='Did part two.' ;;
+  *'Task from'*'part three'*) reply='Did part three.' ;;
   *'Take your time'*) echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
+  *'Ship part three'*) reply='@worker-1 Do part three.' ;;
   *'Ship the feature'*) reply='Two parts, one each.\n\n@worker-1 Do part one.\n@worker-2 Do part two.' ;;
   *) reply='Hello.' ;;
 esac
@@ -208,6 +212,17 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     let messages = request(&engine, &workstream, "Ship the feature").await;
     assert_eq!(verdicts(&messages, &messages.last().unwrap()["runId"], "worker-1"), ["fail"]);
     assert_eq!(messages.last().unwrap()["body"], "All done: both parts are verified.");
+
+    // A worker who tells QA that the task itself has to change goes straight back to the orchestrator.
+    ask(&engine, "settings.set", json!({"qaRounds": 5})).await;
+    let messages = request(&engine, &workstream, "Ship part three").await;
+    let run = &messages.last().unwrap()["runId"];
+    assert_eq!(verdicts(&messages, run, "worker-1"), ["fail"]);
+    let reports: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "report").collect();
+    assert_eq!(
+        reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("qa", "Did part three."), ("orchestrator", "BLOCKED: the task has to change before this can pass."),]
+    );
 
     // Stopping a team ends its CLI and says so in the chat.
     ask(&engine, "send", json!({"workstreamId": workstream, "body": "Take your time"})).await;

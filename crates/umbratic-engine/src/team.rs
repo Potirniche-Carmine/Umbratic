@@ -143,7 +143,18 @@ pub fn review_prompt(worker: &str, task: &str, report: &str, round: usize) -> St
 }
 
 pub fn rework_prompt(review: &str) -> String {
-    format!("@{QA} verified your work and sent it back:\n\n{review}\n\nFix what they found, then report again.")
+    format!(
+        "@{QA} verified your work and sent it back:\n\n{review}\n\nFix what they found, then report again. If it cannot be fixed within your task, \
+         because the task itself has to change, do not repeat the work: start your reply with `BLOCKED:` and say what the lead has to decide."
+    )
+}
+
+/// A worker's answer to QA that says the task itself has to change: more rounds with QA would change nothing.
+pub fn blocked(report: &str) -> bool {
+    report
+        .trim_start_matches(|letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>'))
+        .to_ascii_uppercase()
+        .starts_with("BLOCKED")
 }
 
 /// What QA made of a worker's result.
@@ -253,5 +264,12 @@ mod tests {
         assert_eq!(verdict("Looks fine.\n**Verdict: pass**\n"), Verdict::Pass);
         assert_eq!(verdict("VERDICT: PASS\nOn second thought:\nVERDICT: FAIL"), Verdict::Fail);
         assert_eq!(verdict("I think it passes."), Verdict::Fail);
+    }
+
+    #[test]
+    fn a_worker_can_say_the_task_has_to_change() {
+        assert!(blocked("BLOCKED: package.json says ES modules, the task says CommonJS."));
+        assert!(blocked("\n**Blocked:** the lead has to decide."));
+        assert!(!blocked("Fixed it. Nothing is blocked now."));
     }
 }

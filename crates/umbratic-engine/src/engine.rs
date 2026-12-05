@@ -525,6 +525,7 @@ impl Engine {
         let qa = context.team.iter().find(|other| other.role == Role::Qa).filter(|_| agent.role == Role::Worker);
         let mut prompt = team::task_prompt(from, &task.body);
         let mut round = 1;
+        let mut sent_back: Option<String> = None;
         loop {
             let report = match self.turn(context, agent, &prompt).await {
                 Ok(report) => report,
@@ -537,6 +538,11 @@ impl Engine {
                 self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
                 return Outcome { handle, report: Ok(report), checked: Checked::NotAsked };
             };
+            // A worker who answers QA that the task itself has to change goes back to whoever gave it, with QA's review.
+            if let Some(review) = sent_back.take().filter(|_| team::blocked(&report)) {
+                self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
+                return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(Verdict::Fail, review, round - 1) };
+            }
             self.say(context, &handle, &[qa.handle.as_str()], MessageKind::Report, false, &report, None);
             let review = match self.turn(context, qa, &team::review_prompt(&handle, &task.body, &report, round)).await {
                 Ok(review) => review,
@@ -551,6 +557,7 @@ impl Engine {
                 return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(verdict, review, round) };
             }
             prompt = team::rework_prompt(&review);
+            sent_back = Some(review);
             round += 1;
         }
     }
