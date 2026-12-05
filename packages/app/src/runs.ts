@@ -1,4 +1,4 @@
-import type {Message} from './protocol';
+import type {Message, Step} from './protocol';
 import {roleLabel} from './team';
 
 /** Everything one request set off, in the order it was written. */
@@ -69,4 +69,37 @@ export function caption(message: Message): {text: string; tone: 'plain' | 'pass'
     case 'error': return {text: 'Error', tone: 'error'};
     default: return {text: `${who(message.from)} to ${message.to.map(who).join(', ')}`, tone: 'plain'};
   }
+}
+
+/** A review as the threads show it: without the `VERDICT:` line, which the line over it already says. */
+export function reviewBody(body: string): string {
+  return body.split('\n').filter(line => !/^[\s*`]*VERDICT\b/i.test(line)).join('\n').trim();
+}
+
+/** A part of an agent's log: a message of its thread, or what it did in a turn, between two of them. */
+export type LogItem = {type: 'message'; message: Message} | {type: 'work'; steps: Step[]};
+
+/** One sub-agent's whole log in a run: its thread, with what it did in each turn where it did it. */
+export function agentLog(run: Run, handle: string, steps: Step[]): LogItem[] {
+  const did = steps.filter(step => step.runId === run.id && step.handle === handle).sort((a, b) => a.id - b.id);
+  const items: LogItem[] = [];
+  let next = 0;
+  // A step comes after the message that was the newest when it happened.
+  const work = (before: number) => {
+    const from = next;
+    while (next < did.length && did[next].after < before) next++;
+    if (next > from) items.push({type: 'work', steps: did.slice(from, next)});
+  };
+  for (const message of thread(run, handle)) {
+    work(message.seq);
+    items.push({type: 'message', message});
+  }
+  work(Infinity);
+  return items;
+}
+
+/** The end of what a command printed, when it is longer than `most` lines, and how many lines it has in all. */
+export function outputEnd(output: string, most: number): {text: string; lines: number; cut: boolean} {
+  const lines = output.split('\n');
+  return lines.length > most ? {text: lines.slice(-most).join('\n'), lines: lines.length, cut: true} : {text: output, lines: lines.length, cut: false};
 }

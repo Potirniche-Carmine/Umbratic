@@ -273,6 +273,36 @@ pub struct Message {
     pub at: i64,
 }
 
+/// What a step of a turn is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepKind {
+    /// Something the agent wrote on the way to its answer.
+    Text,
+    /// A tool it used.
+    Tool,
+    /// What a command it ran printed.
+    Output,
+}
+
+/// One thing an agent did in a turn, as its CLI said it: the detail behind its thread.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Step {
+    pub id: i64,
+    pub workstream_id: String,
+    pub run_id: String,
+    pub handle: String,
+    /// The `seq` of the workstream's newest message when this happened: the step comes after that message.
+    pub after: i64,
+    pub kind: StepKind,
+    /// The words written, a few words on the tool ("Reading app.ts"), or what was printed.
+    pub body: String,
+    /// The whole of what a tool was given, when the few words leave some out: the command, the path, the search.
+    pub detail: Option<String>,
+    pub at: i64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Activity {

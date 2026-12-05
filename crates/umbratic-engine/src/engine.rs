@@ -375,6 +375,9 @@ impl Engine {
                 self.changed();
                 Ok(Value::Null)
             }
+            "steps" => {
+                answer(self.store.steps(&given::<String>(params, "workstreamId")?, &given::<String>(params, "runId")?, &given::<String>(params, "handle")?)?)
+            }
             "send" => answer(self.send(&given::<String>(params, "workstreamId")?, &given::<String>(params, "body")?)?),
             "stop" => {
                 self.stop(&given::<String>(params, "workstreamId")?, true).await;
@@ -777,6 +780,16 @@ impl Engine {
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
+                Heard::Did(did) => {
+                    // A path in the workstream's folder is told from the folder, and not at all when the step's words
+                    // already end with it.
+                    let inside = did.detail.as_deref().and_then(|given| Path::new(given).strip_prefix(&context.folder).ok());
+                    let detail = inside.map(|rest| rest.display().to_string()).or(did.detail).filter(|given| !did.body.ends_with(given.as_str()));
+                    // A workstream removed while its team worked has nowhere to keep this.
+                    if let Ok(step) = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, did.kind, &did.body, detail.as_deref()) {
+                        self.emit("step", &step);
+                    }
+                }
                 Heard::Limits(limits) => {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
