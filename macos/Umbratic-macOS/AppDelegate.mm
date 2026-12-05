@@ -1,0 +1,387 @@
+#import "AppDelegate.h"
+
+#import <RCTDefaultReactNativeFactoryDelegate.h>
+#import <RCTReactNativeFactory.h>
+#import <React/RCTBundleURLProvider.h>
+#import <React/RCTRootView.h>
+#import <ReactAppDependencyProvider/RCTAppDependencyProvider.h>
+
+#import "../../native/macos/UMUpdateSupport.h"
+
+#include <fcntl.h>
+
+// A diagnostic for development builds; the app people install writes no log.
+#if DEBUG
+#define UmbraticLog(...) NSLog(__VA_ARGS__)
+#else
+#define UmbraticLog(...) do {} while (0)
+#endif
+
+// native/macos/UmbraticWindow.mm: white in light appearance, #1C1C1E in dark.
+NSColor *UmbraticWindowBackground(void);
+
+// The interface draws a bar of this height across the top of the window (logo, breadcrumb);
+// the traffic lights sit in its middle, this far from the left edge.
+static const CGFloat UmbraticTitleBarHeight = 58;
+static const CGFloat UmbraticTrafficLightInset = 20;
+static const NSSize UmbraticWindowSize = {1028, 636};
+static const NSSize UmbraticWindowMinimumSize = {720, 480};
+// How long the engine has to print its address.
+static const NSTimeInterval UmbraticEngineTimeout = 10;
+
+@interface ReactNativeDelegate : RCTDefaultReactNativeFactoryDelegate
+@end
+
+@implementation ReactNativeDelegate
+
+- (NSURL *)sourceURLForBridge:(RCTBridge *)bridge
+{
+  return [self bundleURL];
+}
+
+- (NSURL *)bundleURL
+{
+#if DEBUG
+  return [[RCTBundleURLProvider sharedSettings] jsBundleURLForBundleRoot:@"index"];
+#else
+  return [[NSBundle mainBundle] URLForResource:@"main" withExtension:@"jsbundle"];
+#endif
+}
+
+@end
+
+// The engine's one line, {"url":"ws://127.0.0.1:…/ws","key":"<64 hex>"}, as the interface's `engine` prop, passed on
+// unchanged; nil if it is not that.
+static NSDictionary *UmbraticEngineFromLine(NSData *line)
+{
+  id json = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
+  if (![json isKindOfClass:NSDictionary.class]) return nil;
+  id url = ((NSDictionary *)json)[@"url"];
+  id key = ((NSDictionary *)json)[@"key"];
+  if (![url isKindOfClass:NSString.class] || ![key isKindOfClass:NSString.class] || ((NSString *)url).length == 0 || ((NSString *)key).length == 0) return nil;
+  return @{@"url": url, @"key": key};
+}
+
+// Umbratic keeps its data in one folder: UMBRATIC_HOME when set, else ~/Library/Application Support/Umbratic.
+// The engine follows the same rule and creates the folder.
+static NSString *UmbraticDataFolder(void)
+{
+  NSString *home = NSProcessInfo.processInfo.environment[@"UMBRATIC_HOME"];
+  return home.length ? home.stringByExpandingTildeInPath : UMDefaultDataRoot();
+}
+
+// The window's frame is remembered in window.json in the data folder, not in the app's defaults.
+static NSString *UmbraticWindowFile(void)
+{
+  return [UmbraticDataFolder() stringByAppendingPathComponent:@"window.json"];
+}
+
+// A saved frame is used only when its title bar is on a screen, so the window can always be reached and moved.
+static BOOL UmbraticFrameUsable(NSRect frame)
+{
+  if (!(frame.size.width >= UmbraticWindowMinimumSize.width && frame.size.height >= UmbraticWindowMinimumSize.height) ||
+      frame.size.width > 100000 || frame.size.height > 100000) return NO;
+  NSRect bar = NSMakeRect(NSMinX(frame), NSMaxY(frame) - UmbraticTitleBarHeight, NSWidth(frame), UmbraticTitleBarHeight);
+  for (NSScreen *screen in NSScreen.screens) {
+    NSRect visible = NSIntersectionRect(bar, screen.visibleFrame);
+    if (NSWidth(visible) >= 100 && NSHeight(visible) >= 20) return YES;
+  }
+  return NO;
+}
+
+static NSRect UmbraticSavedFrame(void)
+{
+  NSData *data = [NSData dataWithContentsOfFile:UmbraticWindowFile()];
+  id json = data.length && data.length < 4096 ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  if (![json isKindOfClass:NSDictionary.class]) return NSZeroRect;
+  NSDictionary *saved = json;
+  for (NSString *name in @[@"x", @"y", @"width", @"height"]) {
+    if (![saved[name] isKindOfClass:NSNumber.class] || !isfinite([saved[name] doubleValue])) return NSZeroRect;
+  }
+  NSRect frame = NSMakeRect([saved[@"x"] doubleValue], [saved[@"y"] doubleValue], [saved[@"width"] doubleValue], [saved[@"height"] doubleValue]);
+  return UmbraticFrameUsable(frame) ? frame : NSZeroRect;
+}
+
+@implementation AppDelegate {
+  // The factory holds its delegate weakly.
+  ReactNativeDelegate *_reactNativeDelegate;
+  RCTReactNativeFactory *_reactNativeFactory;
+  NSTask *_engine;
+  // The engine runs with --owned: it exits when its standard input closes. The write end stays open,
+  // and is never written to, for as long as the app runs, so the engine goes with the app even on a crash.
+  NSPipe *_engineInput;
+  NSPipe *_engineOutput;
+  NSRect _savedFrame;
+}
+
+static __weak AppDelegate *UmbraticDelegate;
+
+// For native/macos/UmbraticUpdate.mm: the update helper replaces the bundle the engine runs from.
+void UmbraticStopEngine(void)
+{
+  [UmbraticDelegate stopEngine];
+}
+
+// No saved application state: Umbratic keeps nothing outside its data folder, and opens its one window itself.
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app
+{
+  return YES;
+}
+
+- (void)applicationWillFinishLaunching:(NSNotification *)notification
+{
+  UmbraticDelegate = self;
+  [NSApp disableRelaunchOnLogin];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification
+{
+  _reactNativeDelegate = [ReactNativeDelegate new];
+  _reactNativeDelegate.dependencyProvider = [RCTAppDependencyProvider new];
+  _reactNativeFactory = [[RCTReactNativeFactory alloc] initWithDelegate:_reactNativeDelegate];
+  NSDictionary *launchOptions = notification.userInfo;
+  [self startEngine:^(NSDictionary *engine) {
+    // Without an engine the interface gets no `engine` prop and says so on screen.
+    self.initialProps = engine ? @{@"engine": engine} : @{};
+    [self loadReactNativeWindow:launchOptions];
+  }];
+}
+
+#pragma mark - Engine
+
+// UMBRATIC_ENGINE (a development build: scripts/run-macos.sh), else the engine beside the app's own executable.
+- (NSString *)enginePath
+{
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *override = NSProcessInfo.processInfo.environment[@"UMBRATIC_ENGINE"];
+  if (override.length) {
+    NSString *path = override.stringByExpandingTildeInPath;
+    if ([files isExecutableFileAtPath:path]) return path;
+    UmbraticLog(@"Umbratic: UMBRATIC_ENGINE is set but %@ is not an executable file; using the bundled engine.", path);
+  }
+  NSString *bundled = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"umbratic-engine"];
+  if ([files isExecutableFileAtPath:bundled]) return bundled;
+  UmbraticLog(@"Umbratic: no engine at %@.", bundled);
+  return nil;
+}
+
+// Starts the engine and calls `completion` once, on the main thread, with its address or nil.
+- (void)startEngine:(void (^)(NSDictionary *engine))completion
+{
+  __block BOOL finished = NO;
+  void (^finish)(NSDictionary *) = ^(NSDictionary *engine) {
+    if (finished) return;
+    finished = YES;
+    // An engine that never answered is of no use; with --owned it would only go when the app does.
+    if (!engine && self->_engine.running) [self->_engine terminate];
+    completion(engine);
+  };
+
+  NSString *path = [self enginePath];
+  if (!path) {
+    finish(nil);
+    return;
+  }
+  NSTask *task = [NSTask new];
+  task.executableURL = [NSURL fileURLWithPath:path];
+  task.arguments = @[@"--owned", @"--port", @"0"];
+  // The engine inherits the app's environment, UMBRATIC_HOME included when it is set.
+  _engineInput = [NSPipe pipe];
+  _engineOutput = [NSPipe pipe];
+  // Only the engine may hold the read end of its input; no other child may inherit the write end.
+  fcntl(_engineInput.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC);
+  task.standardInput = _engineInput;
+  task.standardOutput = _engineOutput;
+  task.standardError = [NSFileHandle fileHandleWithNullDevice];
+
+  // The engine prints one line when it is listening and should print nothing after. Read up to the first
+  // newline; anything after it is read and dropped, so a stray print can never fill the pipe and stall the engine.
+  // The handler runs on one background queue at a time, so `buffer` and `answered` need no lock.
+  NSMutableData *buffer = [NSMutableData data];
+  __block BOOL answered = NO;
+  _engineOutput.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
+    NSData *chunk = handle.availableData;
+    if (chunk.length == 0) {
+      // End of file: the engine closed its output or exited.
+      handle.readabilityHandler = nil;
+      if (!answered) dispatch_async(dispatch_get_main_queue(), ^{ finish(nil); });
+      answered = YES;
+      return;
+    }
+    if (answered) return;
+    [buffer appendData:chunk];
+    NSRange newline = [buffer rangeOfData:[NSData dataWithBytes:"\n" length:1] options:0 range:NSMakeRange(0, buffer.length)];
+    if (newline.location == NSNotFound) {
+      if (buffer.length > 64 * 1024) {
+        answered = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ finish(nil); });
+      }
+      return;
+    }
+    answered = YES;
+    NSDictionary *engine = UmbraticEngineFromLine([buffer subdataWithRange:NSMakeRange(0, newline.location)]);
+    if (!engine) UmbraticLog(@"Umbratic: the engine's first line was not its address.");
+    dispatch_async(dispatch_get_main_queue(), ^{ finish(engine); });
+  };
+
+  NSError *error = nil;
+  if (![task launchAndReturnError:&error]) {
+    UmbraticLog(@"Umbratic: could not start the engine at %@: %@", path, error.localizedDescription);
+    _engineOutput.fileHandleForReading.readabilityHandler = nil;
+    finish(nil);
+    return;
+  }
+  _engine = task;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(UmbraticEngineTimeout * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (!finished) UmbraticLog(@"Umbratic: the engine did not answer within %.0f seconds.", UmbraticEngineTimeout);
+    finish(nil);
+  });
+}
+
+// Ends the engine and waits for it, at most a few seconds.
+- (void)stopEngine
+{
+  if (!_engine.running) return;
+  [_engine terminate];
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (_engine.running && deadline.timeIntervalSinceNow > 0) usleep(20000);
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification
+{
+  [self saveWindowFrame];
+  [self stopEngine];
+}
+
+#pragma mark - Window
+
+- (void)loadReactNativeWindow:(NSDictionary *)launchOptions
+{
+  NSView *root = [_reactNativeFactory.rootViewFactory viewWithModuleName:@"Umbratic" initialProperties:self.initialProps launchOptions:launchOptions];
+  root.frame = NSMakeRect(0, 0, UmbraticWindowSize.width, UmbraticWindowSize.height);
+  root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  NSWindow *window = [[NSWindow alloc] initWithContentRect:root.frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+  // Closing the window only hides it: the app and the engine keep working, and the Dock icon brings it back.
+  window.releasedWhenClosed = NO;
+  window.delegate = self;
+  window.title = @"Umbratic";
+  window.titleVisibility = NSWindowTitleHidden;
+  window.titlebarAppearsTransparent = YES;
+  // The interface reports the empty part of its bar, which UmbraticWindow.mm makes drag the window.
+  window.movableByWindowBackground = NO;
+  window.minSize = UmbraticWindowMinimumSize;
+  // The window's color shows through the root view, and follows the appearance (UmbraticWindow's setAppearance).
+  window.backgroundColor = UmbraticWindowBackground();
+  window.acceptsMouseMovedEvents = YES;
+  window.restorable = NO;
+  root.wantsLayer = YES;
+  root.layer.backgroundColor = NSColor.clearColor.CGColor;
+  if ([root respondsToSelector:@selector(setBackgroundColor:)]) [(RCTRootView *)root setBackgroundColor:NSColor.clearColor];
+  NSViewController *controller = [NSViewController new];
+  controller.view = root;
+  window.contentViewController = controller;
+  self.window = window;
+  NSRect saved = UmbraticSavedFrame();
+  if (NSIsEmptyRect(saved)) [window center];
+  else [window setFrame:saved display:NO];
+  _savedFrame = window.frame;
+  [window makeKeyAndOrderFront:self];
+  [NSApp activate];
+  [self positionTrafficLights];
+  // Once more after AppKit's first layout of the title bar.
+  dispatch_async(dispatch_get_main_queue(), ^{ [self positionTrafficLights]; });
+  [self fitReactContentToWindow];
+}
+
+// Writes the window's frame to window.json, unless it is in full screen. Written whole, then moved into place.
+- (void)saveWindowFrame
+{
+  NSWindow *window = self.window;
+  if (!window || (window.styleMask & NSWindowStyleMaskFullScreen) || window.miniaturized) return;
+  NSRect frame = window.frame;
+  if (NSEqualRects(frame, _savedFrame)) return;
+  NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"x": @(NSMinX(frame)), @"y": @(NSMinY(frame)), @"width": @(NSWidth(frame)), @"height": @(NSHeight(frame))} options:0 error:nil];
+  NSString *folder = UmbraticDataFolder();
+  if (!data || ![NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil]) return;
+  if ([data writeToFile:UmbraticWindowFile() options:NSDataWritingAtomic error:nil]) _savedFrame = frame;
+}
+
+// AppKit puts the traffic lights in a 28pt title bar. Stretch the title bar's container to the interface's
+// bar and centre the buttons in it, 20pt from the left. AppKit lays the title bar out again on resize and
+// when leaving full screen, so this runs again then.
+- (void)positionTrafficLights
+{
+  NSWindow *window = self.window;
+  if (!window || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
+  NSButton *close = [window standardWindowButton:NSWindowCloseButton];
+  NSButton *miniaturize = [window standardWindowButton:NSWindowMiniaturizeButton];
+  NSButton *zoom = [window standardWindowButton:NSWindowZoomButton];
+  NSView *container = close.superview.superview;
+  if (!close || !miniaturize || !zoom || !container) return;
+  NSRect bar = container.frame;
+  bar.size.height = UmbraticTitleBarHeight;
+  bar.origin.y = NSHeight(window.frame) - UmbraticTitleBarHeight;
+  container.frame = bar;
+  CGFloat spacing = NSMinX(miniaturize.frame) - NSMinX(close.frame);
+  if (spacing <= 0) spacing = 20;
+  NSArray<NSButton *> *buttons = @[close, miniaturize, zoom];
+  for (NSUInteger index = 0; index < buttons.count; index++) {
+    NSButton *button = buttons[index];
+    CGFloat y = round((UmbraticTitleBarHeight - NSHeight(button.frame)) / 2);
+    [button setFrameOrigin:NSMakePoint(UmbraticTrafficLightInset + index * spacing, y)];
+  }
+}
+
+// React lays out against the size its content view last reported. AppKit resizes the
+// root view with the window but does not always ask it to lay out again, so a zoom or
+// a full screen change could leave React at the old size in a corner of the window.
+- (void)fitReactContentToWindow
+{
+  NSView *root = self.window.contentViewController.view;
+  if (!root) return;
+  root.needsLayout = YES;
+  // The content view is replaced whenever the JavaScript bundle loads again.
+  for (NSView *view in root.subviews) {
+    if (![NSStringFromClass(view.class) isEqualToString:@"RCTRootContentView"]) continue;
+    if (!NSEqualRects(view.frame, root.bounds)) view.frame = root.bounds;
+    view.needsLayout = YES;
+  }
+  [root layoutSubtreeIfNeeded];
+}
+
+- (void)windowDidResize:(NSNotification *)notification
+{
+  [self positionTrafficLights];
+  [self fitReactContentToWindow];
+  // A zoom or a tiling resizes without a live resize; a drag is saved once it ends.
+  if (!self.window.inLiveResize) [self saveWindowFrame];
+}
+- (void)windowDidEndLiveResize:(NSNotification *)notification
+{
+  [self fitReactContentToWindow];
+  [self saveWindowFrame];
+}
+- (void)windowDidMove:(NSNotification *)notification { [self saveWindowFrame]; }
+- (void)windowWillClose:(NSNotification *)notification { [self saveWindowFrame]; }
+- (void)windowDidEnterFullScreen:(NSNotification *)notification { [self fitReactContentToWindow]; }
+- (void)windowDidExitFullScreen:(NSNotification *)notification
+{
+  [self positionTrafficLights];
+  [self fitReactContentToWindow];
+}
+- (void)windowDidChangeScreen:(NSNotification *)notification { [self fitReactContentToWindow]; }
+
+#pragma mark - Staying alive
+
+// The team keeps working with the window closed; Quit ends the app, and with it the engine.
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return NO; }
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag
+{
+  if (flag || !self.window) return YES;
+  [self.window makeKeyAndOrderFront:self];
+  [self positionTrafficLights];
+  return NO;
+}
+
+@end

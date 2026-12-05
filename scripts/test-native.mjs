@@ -1,0 +1,38 @@
+// Compiles and runs each shared C++ header test in tests/native/*.test.cpp.
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync, readdirSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const directory = join(root, 'tests', 'native');
+const tests = readdirSync(directory).filter(name => name.endsWith('.test.cpp')).sort();
+if (!tests.length) throw new Error('No native tests were found.');
+const windows = process.platform === 'win32';
+const stage = mkdtempSync(join(tmpdir(), 'umbratic-native-tests-'));
+const run = (command, args) => spawnSync(command, args, {cwd: stage, stdio: 'inherit'});
+let failed = 0;
+try {
+  for (const name of tests) {
+    const source = join(directory, name);
+    const program = join(stage, name.replace(/\.test\.cpp$/, windows ? '.exe' : ''));
+    // The tests rely on assert, so they are built without NDEBUG.
+    const compiled = windows ? run('cl', ['/nologo', '/std:c++17', '/EHsc', '/W3', `/Fe:${program}`, source])
+      : process.platform === 'darwin' ? run('xcrun', ['clang++', '-std=c++17', '-Wall', '-Wextra', source, '-o', program])
+        : run(process.env.CXX || 'c++', ['-std=c++17', '-Wall', '-Wextra', source, '-o', program]);
+    if (compiled.error?.code === 'ENOENT') {
+      throw new Error(windows ? 'cl.exe was not found. Run this from a Developer PowerShell for Visual Studio.' : 'A C++17 compiler was not found.');
+    }
+    const passed = compiled.status === 0 && run(program, []).status === 0;
+    console.log(`${passed ? '✔' : '✖'} ${name}`);
+    if (!passed) failed++;
+  }
+} catch (error) {
+  console.error(error.message);
+  failed++;
+} finally {
+  rmSync(stage, {recursive: true, force: true});
+}
+if (failed) console.error(`${failed} native test ${failed === 1 ? 'file' : 'files'} failed.`);
+process.exit(failed ? 1 : 0);
