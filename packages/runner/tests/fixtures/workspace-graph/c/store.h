@@ -1,1 +1,0 @@
-int save(int value);
