@@ -21,19 +21,19 @@
  * and {"event": "behind", "data": null} to a window that missed events: it asks for the snapshot and its chat again.
  */
 
-export type ProviderId = 'claude' | 'codex' | 'antigravity';
+export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok';
 
 /** Something a CLI can run. `efforts` are the reasoning efforts it takes, lowest first; empty when it has none to choose. */
 export type Model = {id: string; label: string; efforts: string[]};
 
-/** One of the three CLIs, as found on this computer. */
+/** One of the CLIs, as found on this computer. */
 export type Provider = {
   id: ProviderId;
-  /** The product that is connected: "Claude Code", "Codex", "Antigravity". */
+  /** The product that is connected: "Claude Code", "Codex", "Antigravity", "Grok Build". */
   name: string;
-  /** What an agent it runs is called in a chat: "Claude", "Codex", "Antigravity". */
+  /** What an agent it runs is called in a chat: "Claude", "Codex", "Antigravity", "Grok". */
   agent: string;
-  /** The command: "claude", "codex", "agy". */
+  /** The command: "claude", "codex", "agy", "grok". */
   cli: string;
   installed: boolean;
   /** The installed version's number: "2.1.337". */
@@ -179,7 +179,7 @@ export type Browse = {path: string; parent: string | null; entries: BrowseEntry[
 /** Every request: its params and its result. A change to what the snapshot holds is also sent as a `snapshot` event. */
 export type Methods = {
   'snapshot': {params: {}; result: Snapshot};
-  /** Looks for the three CLIs again. With `updates`, also asks their makers for the newest versions. */
+  /** Looks for the CLIs again. With `updates`, also asks their makers for the newest versions. */
   'providers.refresh': {params: {updates?: boolean}; result: Snapshot};
   /** Runs the maker's installer. Progress arrives in snapshots (`busy`, then `installed` or `error`). */
   'providers.install': {params: {provider: ProviderId}; result: null};

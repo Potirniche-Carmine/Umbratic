@@ -2,7 +2,7 @@
 
 A team of coding agents in one chat.
 
-You write to an orchestrator. It splits the work between workers, a QA agent verifies what each worker did, and the orchestrator comes back to you with the result. Every agent is a coding CLI you already use — Claude Code, Codex or Antigravity — running in its own headless mode with its own tools. Umbratic is the room they work in.
+You write to an orchestrator. It splits the work between workers, a QA agent verifies what each worker did, and the orchestrator comes back to you with the result. Every agent is a coding CLI you already use — Claude Code, Codex, Antigravity or Grok Build — running in its own headless mode with its own tools. Umbratic is the room they work in.
 
 ## How it works
 
@@ -19,13 +19,14 @@ You write to an orchestrator. It splits the work between workers, a QA agent ver
 
 Download the latest release for your Mac from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic updates itself from there.
 
-You need at least one of the three CLIs, installed and signed in. Umbratic shows which it found, installs one with its maker's own installer, starts the sign-in, and offers an update when the maker has a newer version. In a terminal they are:
+You need at least one of the four CLIs, installed and signed in. Umbratic shows which it found, installs one with its maker's own installer, starts the sign-in, and offers an update when the maker has a newer version. In a terminal they are:
 
 | CLI | Install | Sign in |
 |---|---|---|
 | Claude Code | `curl -fsSL https://claude.ai/install.sh \| bash` | `claude auth login` |
 | Codex | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `codex login` |
 | Antigravity | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | run `agy` once |
+| Grok Build | `curl -fsSL https://x.ai/cli/install.sh \| bash` | `grok login` |
 
 ## Build it
 

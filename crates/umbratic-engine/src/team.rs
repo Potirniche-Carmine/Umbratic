@@ -263,10 +263,10 @@ mod tests {
     use crate::model::{agents, Access, ProviderId, Seat, TeamChoice};
     use crate::providers::agent_name;
 
-    /// One seat on each CLI and a fourth, each on a model whose name is nowhere else.
+    /// One seat on each CLI, each on a model whose name is nowhere else.
     fn team() -> Vec<Agent> {
         let seat = |provider, model: &str| Seat { provider, model: model.into(), effort: "xhigh".into() };
-        let workers = vec![seat(ProviderId::Codex, "gpt-6.2-sol"), seat(ProviderId::Claude, "haiku")];
+        let workers = vec![seat(ProviderId::Codex, "gpt-6.2-sol"), seat(ProviderId::Grok, "grok-4.6")];
         let team = TeamChoice {
             orchestrator: seat(ProviderId::Claude, "fable"),
             workers,
@@ -300,7 +300,7 @@ mod tests {
             team.iter().flat_map(|agent| [agent.name.clone(), agent.model.clone(), agent.provider.as_str().to_owned(), agent.effort.clone()]).collect();
         for text in &read {
             let lower = text.to_lowercase();
-            for name in names.iter().map(String::as_str).chain(["anthropic", "openai", "google", "gemini", "gpt", "agy"]) {
+            for name in names.iter().map(String::as_str).chain(["anthropic", "openai", "google", "gemini", "gpt", "agy", "xai"]) {
                 assert!(!lower.contains(&name.to_lowercase()), "`{name}` is in what an agent reads:\n{text}");
             }
         }

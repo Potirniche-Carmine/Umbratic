@@ -10,16 +10,18 @@ pub enum ProviderId {
     Claude,
     Codex,
     Antigravity,
+    Grok,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 3] = [ProviderId::Claude, ProviderId::Codex, ProviderId::Antigravity];
+    pub const ALL: [ProviderId; 4] = [ProviderId::Claude, ProviderId::Codex, ProviderId::Antigravity, ProviderId::Grok];
 
     pub fn as_str(self) -> &'static str {
         match self {
             ProviderId::Claude => "claude",
             ProviderId::Codex => "codex",
             ProviderId::Antigravity => "antigravity",
+            ProviderId::Grok => "grok",
         }
     }
 }

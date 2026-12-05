@@ -1,4 +1,4 @@
-//! Whole runs of a team through the engine, with stand-ins for the three CLIs: small programs that take the command
+//! Whole runs of a team through the engine, with stand-ins for the CLIs: small programs that take the command
 //! lines the engine gives the real ones and print what each real CLI's headless mode prints. What they answer
 //! depends only on what they are asked, so every seat can sit on any of them. A stand-in for `curl` plays the
 //! makers' installers and the places that say which version is the newest.
@@ -90,6 +90,30 @@ printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_type"
 printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"%s"}}\n' "$session" "$reply"
 "#;
 
+/// Grok Build takes its prompt as part of an option and writes its answer in pieces.
+const GROK: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo "grok 9.9.9 (0123abcd4567) [stable]"; exit 0 ;;
+  models) printf 'You are logged in with grok.com.\n\nDefault model: grok-stand-in\n\nAvailable models:\n  * grok-stand-in (default)\n  - grok-small\n'; exit 0 ;;
+esac
+session=grok-$$
+prompt=
+said=grok
+while [ $# -gt 0 ]; do
+  case "$1" in --single=*) prompt=${1#--single=} ;; *) said="$said $1" ;; esac
+  [ "$1" = --resume ] && session=$2
+  shift
+done
+echo "$said" >> "$UMBRATIC_STAND_IN/calls"
+printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
+. "$UMBRATIC_STAND_IN/brain"
+printf '{"type":"thought","data":"Looking."}\n'
+printf '{"type":"text","data":"Let me look."}\n'
+printf '{"type":"tool_call","toolCallId":"call_1","title":"Read","kind":"read","status":"in_progress","toolName":"read_file","rawInput":{"path":"src/main.rs"},"content":[],"locations":[]}\n'
+printf '{"type":"text","data":"%s"}\n' "$reply"
+printf '{"type":"end","stopReason":"end_turn","sessionId":"%s","requestId":"r-1"}\n' "$session"
+"#;
+
 /// The makers' servers: each CLI's newest version, and Antigravity's installer, which puts `agy` beside the others.
 const CURL: &str = r#"#!/bin/sh
 for last; do :; done
@@ -97,6 +121,7 @@ case "$last" in
   */claude-code-releases/latest) echo "9.9.10" ;;
   */@openai/codex/latest) echo '{"name": "@openai/codex", "version": "9.9.9", "dist": {"tarball": "codex-9.9.9.tgz"}}' ;;
   */manifests/*) echo '{"version": "9.9.9", "url": "agy.tar.gz", "sha512": "00"}' ;;
+  https://x.ai/cli/stable) echo "9.9.9" ;;
   https://antigravity.google/cli/install.sh) echo "cp '$UMBRATIC_STAND_IN/agy' '$(dirname "$0")/agy' && chmod +x '$(dirname "$0")/agy' && echo Installed." ;;
   *) echo "curl: (6) Could not resolve host" >&2; exit 6 ;;
 esac
@@ -141,7 +166,7 @@ fn verdicts<'a>(messages: &'a [Value], run: &Value, worker: &str) -> Vec<&'a str
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
+async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     let scratch = tempfile::tempdir().unwrap();
     let place = |name: &str| {
         let place = scratch.path().join(name);
@@ -149,7 +174,7 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
         place
     };
     let (bin, state, home, data, project) = (place("bin"), place("state"), place("home"), scratch.path().join("data"), place("project"));
-    for (name, program) in [("claude", CLAUDE), ("codex", CODEX), ("curl", CURL)] {
+    for (name, program) in [("claude", CLAUDE), ("codex", CODEX), ("grok", GROK), ("curl", CURL)] {
         std::fs::write(bin.join(name), program).unwrap();
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -163,7 +188,7 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     let engine = Engine::start(&data, false).unwrap();
     let mut events = engine.events();
 
-    // Two of the three are on this computer. The third is installed from the app, with its maker's installer.
+    // All but one are on this computer. That one is installed from the app, with its maker's installer.
     let snapshot = ask(&engine, "snapshot", json!({})).await;
     assert_eq!(snapshot["providers"][2]["installed"], false);
     ask(&engine, "providers.install", json!({"provider": "antigravity"})).await;
@@ -174,7 +199,7 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
         (&json!(true), &json!(true), &json!("9.9.9"), &Value::Null)
     );
 
-    // All three are found, signed in, and say what they can run and with which efforts.
+    // All are found, signed in, and say what they can run and with which efforts.
     let snapshot = ask(&engine, "snapshot", json!({})).await;
     let providers = snapshot["providers"].as_array().unwrap();
     assert!(providers.iter().all(|provider| provider["installed"] == true && provider["signedIn"] == true), "{providers:#?}");
@@ -191,13 +216,16 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     );
     assert_eq!(providers[0]["models"][4], json!({"id": "haiku", "label": "Haiku", "efforts": ["low", "medium", "high", "xhigh", "max"]}));
     assert_eq!(providers[2]["models"][1]["efforts"], json!([]));
+    assert_eq!((&providers[3]["name"], &providers[3]["version"]), (&json!("Grok Build"), &json!("9.9.9")));
+    assert_eq!(models(3), ["default", "grok-stand-in", "grok-small"]);
+    assert_eq!(providers[3]["models"][2]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
 
     // Looking for updates finds the one CLI whose maker has a newer version, and updating it is the CLI's own.
     assert!(providers.iter().all(|provider| provider["newer"].is_null()));
     let looked = ask(&engine, "providers.refresh", json!({"updates": true})).await;
     assert_eq!((&looked["providers"][0]["version"], &looked["providers"][0]["newer"]), (&json!("9.9.9"), &json!("9.9.10")));
-    assert!(looked["providers"][1]["newer"].is_null() && looked["providers"][2]["newer"].is_null());
+    assert!((1..4).all(|index| looked["providers"][index]["newer"].is_null()));
     ask(&engine, "providers.update", json!({"provider": "claude"})).await;
     let updated = settled(&engine, 0).await;
     assert_eq!((&updated["version"], &updated["newer"], &updated["error"]), (&json!("9.9.10"), &Value::Null, &Value::Null));
@@ -209,7 +237,7 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     // It stays said when the window looks again and nothing about the CLI has changed.
     assert_eq!(ask(&engine, "providers.refresh", json!({})).await["providers"][1]["error"], failed["error"]);
 
-    // A folder comes with a first workstream; its team is put on all three CLIs.
+    // A folder comes with a first workstream; its team is put on three of the CLIs.
     ask(&engine, "folders.add", json!({"path": project})).await;
     let workstream = ask(&engine, "snapshot", json!({})).await["workstreams"][0]["id"].as_str().unwrap().to_owned();
     // Each seat has an effort; worker-2's is one its model does not take, and a team kept before efforts has none.
@@ -267,7 +295,7 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     // What the agents were told names no CLI, no model and no effort: they know each other by handle alone.
     let told = std::fs::read_to_string(state.join("prompts")).unwrap().replace(&scratch.path().display().to_string(), "").to_lowercase();
     assert!(told.contains("you are @orchestrator") && told.contains("you are @worker-2") && told.contains("you are @qa"), "{told}");
-    for name in ["claude", "codex", "antigravity", "agy", "gpt", "haiku", "stand-in", "anthropic", "openai", "google", "gemini"] {
+    for name in ["claude", "codex", "antigravity", "agy", "grok", "gpt", "haiku", "stand-in", "anthropic", "openai", "google", "gemini", "xai"] {
         assert!(!told.contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
     // What the agents were doing reached the windows as they did it.
@@ -337,6 +365,28 @@ async fn a_team_on_three_clis_takes_a_request_through_workers_and_qa() {
     for name in ["codex", "gpt", "overloaded"] {
         assert!(!told.to_lowercase().contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
+
+    // The fourth CLI takes its prompt inside an option and writes its answer in pieces; what it wrote after its last
+    // tool is the answer, and its next turn continues its session.
+    let on_grok = json!({
+        "orchestrator": {"provider": "grok", "model": "grok-stand-in", "effort": "high"},
+        "workers": [{"provider": "grok", "model": "default"}],
+        "qa": null,
+        "access": "read",
+    });
+    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": on_grok})).await;
+    let messages = request(&engine, &workstream, "Hello, team").await;
+    let answer = messages.last().unwrap();
+    assert_eq!(
+        (answer["body"].as_str(), answer["author"]["name"].as_str(), answer["author"]["provider"].as_str()),
+        (Some("Hello."), Some("Grok"), Some("grok"))
+    );
+    request(&engine, &workstream, "Hello once more").await;
+    let calls = std::fs::read_to_string(state.join("calls")).unwrap();
+    for expected in ["grok --output-format streaming-json --sandbox read-only --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
+        assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
+    }
+    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
 
     // Stopping a team ends its CLI and says so in the chat.
     ask(&engine, "send", json!({"workstreamId": workstream, "body": "Take your time"})).await;

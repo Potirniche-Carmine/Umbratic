@@ -1,7 +1,8 @@
-//! The three CLIs: finding them on this computer, installing and updating them, and running one headless turn of each.
+//! The CLIs: finding them on this computer, installing and updating them, and running one headless turn of each.
 //!
 //! Each CLI keeps its own harness: its tools, its sandbox, its saved sessions. A turn here is one run of
-//! `claude -p`, `codex exec` or `agy -p` that continues the agent's session, so the CLI's prompt cache is reused.
+//! `claude -p`, `codex exec`, `agy -p` or `grok -p` that continues the agent's session, so the CLI's prompt cache is
+//! reused.
 //! Installing is the maker's own installer and updating the CLI's own `update`: Umbratic downloads nothing itself.
 
 use std::collections::HashSet;
@@ -77,6 +78,15 @@ fn facts(id: ProviderId) -> Facts {
                 format!("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{system}_{chip}.json")
             },
         },
+        ProviderId::Grok => Facts {
+            name: "Grok Build",
+            agent: "Grok",
+            cli: "grok",
+            install: if windows { "irm https://x.ai/cli/install.ps1 | iex" } else { "curl -fsSL https://x.ai/cli/install.sh | bash" },
+            sign_in: "grok login",
+            sign_in_arguments: Some(&["login"]),
+            newest: "https://x.ai/cli/stable".to_owned(),
+        },
     }
 }
 
@@ -90,7 +100,7 @@ pub fn sign_in_arguments(id: ProviderId) -> Option<&'static [&'static str]> {
 }
 
 /// Where commands are looked for. An app started from the Dock gets a bare PATH, so the person's shell is asked
-/// for theirs, and the places the three CLIs install into are added.
+/// for theirs, and the places the CLIs install into are added.
 pub struct Paths {
     ask_shell: bool,
     places: RwLock<Places>,
@@ -122,7 +132,8 @@ impl Paths {
             directories.extend(shell_path().await);
         }
         let home = home();
-        directories.extend([".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"].map(|place| home.join(place)));
+        directories
+            .extend([".local/bin", ".claude/local", ".grok/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"].map(|place| home.join(place)));
         if cfg!(unix) {
             directories.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
         }
@@ -202,8 +213,9 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     // "2.1.337 (Claude Code)", "codex-cli 0.174.0": the number is the version.
     let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
     provider.version = said.map(|line| version_in(&line).unwrap_or(line));
-    // Antigravity has no command that says whether it is signed in; it lists its models only when it is.
-    provider.signed_in = if id == ProviderId::Antigravity { listed.is_some() } else { signed_in(id, paths).await };
+    // Antigravity and Grok Build have no command that says whether they are signed in. Antigravity lists its models
+    // only when it is, and Grok Build says so above its list.
+    provider.signed_in = if matches!(id, ProviderId::Antigravity | ProviderId::Grok) { listed.is_some() } else { signed_in(id, paths).await };
     let listed = listed.unwrap_or_default();
     // What the CLI picks by itself takes the efforts every one of its models takes.
     let shared = listed.first().map(|first| first.efforts.iter().filter(|effort| listed.iter().all(|model| model.efforts.contains(effort))).cloned().collect());
@@ -274,7 +286,7 @@ pub async fn install(id: ProviderId, paths: &Paths) -> Result<(), String> {
     let mut command = paths.command(&program);
     command.args(arguments).arg(facts.install);
     // Nobody is at a keyboard to answer an installer. Codex's asks its questions on the terminal the engine was
-    // started from, when there is one, unless it is told not to; the other two ask nothing.
+    // started from, when there is one, unless it is told not to; the others ask nothing.
     command.env("CODEX_NON_INTERACTIVE", "1");
     tend(command).await.map_err(|why| format!("{} could not be installed: {why}", facts.name))
 }
@@ -298,7 +310,7 @@ pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
             .await
             .is_some_and(|(succeeded, text)| serde_json::from_str::<Value>(&text).ok().and_then(|status| status["loggedIn"].as_bool()).unwrap_or(succeeded)),
         ProviderId::Codex => paths.output(&program, &["login", "status"], QUICK).await.is_some_and(|(succeeded, _)| succeeded),
-        ProviderId::Antigravity => models(id, paths, &program).await.is_some(),
+        ProviderId::Antigravity | ProviderId::Grok => models(id, paths, &program).await.is_some(),
     }
 }
 
@@ -338,7 +350,21 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             let listed: Vec<Model> = text.lines().filter_map(agy_model).collect();
             (succeeded && !listed.is_empty()).then_some(listed)
         }
+        // It prints who it is signed in as before it asks for its models, so what it printed counts even when the
+        // asking failed.
+        ProviderId::Grok => grok_models(&paths.output(program, &["models"], QUICK).await?.1),
     }
+}
+
+/// What `grok models` prints: a line on how it is signed in, then its models, each after a `*` or a `-`. None when
+/// it is not signed in. It does not say which efforts a model takes; these are the ones every Grok model has.
+fn grok_models(text: &str) -> Option<Vec<Model>> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    if lines.next()? == "You are not authenticated." {
+        return None;
+    }
+    let listed = lines.filter_map(|line| line.strip_prefix("* ").or(line.strip_prefix("- "))?.split_whitespace().next());
+    Some(listed.map(|id| Model { id: id.to_owned(), label: id.to_owned(), efforts: ["low", "medium", "high"].map(str::to_owned).to_vec() }).collect())
 }
 
 /// One line of `agy models`: a slug, then its label. Antigravity's efforts are models of their own
@@ -434,6 +460,26 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             }
             (arguments, false)
         }
+        ProviderId::Grok => {
+            // One word with the prompt in it, so a prompt that starts with a dash is not read as an option.
+            add(&[&format!("--single={}", turn.prompt), "--output-format", "streaming-json"]);
+            // Headless, it refuses whatever would need a yes, so it is told to approve what its sandbox lets through.
+            match turn.access {
+                Access::Read => add(&["--sandbox", "read-only"]),
+                Access::Auto => add(&["--always-approve", "--sandbox", "workspace"]),
+                Access::Full => add(&["--always-approve"]),
+            }
+            if let Some(model) = model {
+                add(&["--model", model]);
+            }
+            if let Some(effort) = effort {
+                add(&["--effort", effort]);
+            }
+            if let Some(session) = turn.session {
+                add(&["--resume", session]);
+            }
+            (arguments, false)
+        }
     }
 }
 
@@ -443,6 +489,8 @@ struct Progress {
     session: Option<String>,
     text: Option<String>,
     error: Option<String>,
+    /// The agent used a tool since it last wrote, so what it writes next starts its answer over.
+    paused: bool,
 }
 
 fn clip(text: &str, length: usize) -> String {
@@ -547,6 +595,49 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             _ => None,
         },
+        // Grok Build writes its answer in pieces and never as a whole: the answer is what it wrote after its last tool.
+        ProviderId::Grok => match event["type"].as_str()? {
+            "text" => {
+                let piece = event["data"].as_str()?;
+                if progress.paused {
+                    if piece.trim().is_empty() {
+                        return None;
+                    }
+                    (progress.text, progress.paused) = (None, false);
+                }
+                progress.text.get_or_insert_default().push_str(piece);
+                Some("Writing".to_owned())
+            }
+            "thought" => Some("Thinking".to_owned()),
+            "tool_call" => {
+                progress.paused = true;
+                Some(grok_tool(event))
+            }
+            "end" => {
+                progress.session = text_of(&event["sessionId"]).or(progress.session.take());
+                None
+            }
+            "error" => {
+                progress.error = text_of(&event["message"]).or(Some("The turn failed.".to_owned()));
+                None
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Grok Build's tools differ from model to model, so a call is read by its kind and by what it was given.
+fn grok_tool(call: &Value) -> String {
+    let input = &call["rawInput"];
+    let file = || ["path", "file_path", "target_file"].iter().map(|key| file_name(&input[*key])).find(|name| !name.is_empty());
+    match call["kind"].as_str().unwrap_or_default() {
+        "execute" => text_of(&input["description"]).unwrap_or_else(|| format!("Running {}", clip(input["command"].as_str().unwrap_or("a command"), 60))),
+        "read" => format!("Reading {}", file().unwrap_or_else(|| "files".to_owned())),
+        "edit" | "delete" | "move" => format!("Editing {}", file().unwrap_or_else(|| "files".to_owned())),
+        "search" => "Searching the folder".to_owned(),
+        "fetch" => "Searching the web".to_owned(),
+        "think" => "Thinking".to_owned(),
+        _ => format!("Using {}", text_of(&call["toolName"]).or(text_of(&call["title"])).unwrap_or_else(|| "a tool".to_owned())),
     }
 }
 
@@ -760,6 +851,55 @@ mod tests {
         assert_eq!(failed.error.as_deref(), Some("authentication required"));
     }
 
+    /// The lines are the ones in Grok Build's guide to `grok -p --output-format streaming-json`, with a tool between
+    /// two things it wrote.
+    #[test]
+    fn grok_stream() {
+        let (progress, notes) = feed(
+            ProviderId::Grok,
+            &[
+                json!({"type": "thought", "data": "Analyzing the directory structure..."}),
+                json!({"type": "text", "data": "Let me read the file."}),
+                json!({"type": "tool_call", "toolCallId": "call_1", "title": "Read", "kind": "read", "status": "in_progress", "toolName": "read_file",
+                    "rawInput": {"path": "src/main.rs"}, "content": [], "locations": []}),
+                json!({"type": "tool_call_update", "toolCallId": "call_1", "status": "completed", "content": [], "rawOutput": null, "locations": []}),
+                json!({"type": "tool_call", "toolCallId": "call_2", "title": "Run", "kind": "execute", "status": "in_progress", "toolName": "run_terminal_cmd",
+                    "rawInput": {"command": "cargo test"}, "content": [], "locations": []}),
+                json!({"type": "text", "data": "\n"}),
+                json!({"type": "text", "data": "Here's a "}),
+                json!({"type": "text", "data": "summary"}),
+                json!({"type": "usage", "stopReason": "end_turn"}),
+                json!({"type": "end", "stopReason": "end_turn", "sessionId": "abc123", "requestId": "xyz789", "num_turns": 7}),
+            ],
+        );
+        assert_eq!(notes, ["Thinking", "Writing", "Reading main.rs", "Running cargo test", "Writing", "Writing"]);
+        assert_eq!((progress.text.as_deref(), progress.session.as_deref(), progress.error), (Some("Here's a summary"), Some("abc123"), None));
+        // An answer written before the last tool is still the answer.
+        let (early, _) = feed(
+            ProviderId::Grok,
+            &[
+                json!({"type": "text", "data": "All done."}),
+                json!({"type": "tool_call", "kind": "other", "toolName": "todo_write", "rawInput": {}}),
+                json!({"type": "text", "data": "\n"}),
+            ],
+        );
+        assert_eq!(early.text.as_deref(), Some("All done."));
+        let (failed, _) = feed(ProviderId::Grok, &[json!({"type": "error", "message": "Couldn't start session: ..."})]);
+        assert_eq!(failed.error.as_deref(), Some("Couldn't start session: ..."));
+    }
+
+    #[test]
+    fn grok_models_listed() {
+        let listed =
+            grok_models("You are logged in with grok.com.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n").unwrap();
+        assert_eq!(listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["grok-4.6", "grok-4.5"]);
+        assert_eq!(listed[0].efforts, ["low", "medium", "high"]);
+        // Signed in with a key, and its models could not be asked for: still signed in.
+        assert_eq!(grok_models("You are using XAI_API_KEY.\n\n"), Some(Vec::new()));
+        assert_eq!(grok_models("You are not authenticated.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n"), None);
+        assert_eq!(grok_models(""), None);
+    }
+
     #[test]
     fn command_lines() {
         let folder = Path::new("/work");
@@ -781,12 +921,18 @@ mod tests {
             line(turn(ProviderId::Antigravity, Access::Full, Some("c-1"))),
             "-p Do it. --output-format stream-json --dangerously-skip-permissions --model m --conversation c-1"
         );
+        assert_eq!(
+            line(turn(ProviderId::Grok, Access::Auto, Some("g-1"))),
+            "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --resume g-1"
+        );
+        assert_eq!(line(turn(ProviderId::Grok, Access::Read, None)), "--single=Do it. --output-format streaming-json --sandbox read-only --model m");
+        assert_eq!(line(turn(ProviderId::Grok, Access::Full, None)), "--single=Do it. --output-format streaming-json --always-approve --model m");
         let default = Turn { model: DEFAULT, ..turn(ProviderId::Claude, Access::Read, None) };
         assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode manual");
     }
 
-    /// Claude and Codex take an effort beside the model; Antigravity's is part of its model, and a word that is
-    /// not an effort's name never reaches a command line.
+    /// Claude, Codex and Grok Build take an effort beside the model; Antigravity's is part of its model, and a word
+    /// that is not an effort's name never reaches a command line.
     #[test]
     fn efforts() {
         let folder = Path::new("/work");
@@ -801,6 +947,10 @@ mod tests {
             "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model m -c model_reasoning_effort=\"high\" -"
         );
         assert_eq!(line(ProviderId::Antigravity, "high"), "-p Do it. --output-format stream-json --mode auto --model m");
+        assert_eq!(
+            line(ProviderId::Grok, "high"),
+            "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --effort high"
+        );
         assert!(!line(ProviderId::Codex, "high\" --oops").contains("oops"));
     }
 
@@ -809,6 +959,7 @@ mod tests {
         assert_eq!(version_in("2.1.337 (Claude Code)").as_deref(), Some("2.1.337"));
         assert_eq!(version_in("codex-cli 0.174.0").as_deref(), Some("0.174.0"));
         assert_eq!(version_in("agy version 1.5.25-4542227695927296").as_deref(), Some("1.5.25"));
+        assert_eq!(version_in("grok 1.0.104 (0123abcd4567) [stable]").as_deref(), Some("1.0.104"));
         assert_eq!(version_in("no number here."), None);
         assert!(later("2.1.10", "2.1.9") && later("1.6", "1.5.25") && later("1.0.0.1", "1"));
         assert!(!later("2.1.9", "2.1.9") && !later("2.1", "2.1.0") && !later("0.173.9", "0.174.0"));

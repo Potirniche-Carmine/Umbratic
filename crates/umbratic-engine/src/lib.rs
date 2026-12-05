@@ -1,5 +1,5 @@
 //! The Umbratic engine: it keeps the folders, workstreams and chats, runs the teams' agents through the Claude
-//! Code, Codex and Antigravity CLIs, and talks to the interface over one sealed WebSocket on this
+//! Code, Codex, Antigravity and Grok Build CLIs, and talks to the interface over one sealed WebSocket on this
 //! computer.
 
 pub mod engine;

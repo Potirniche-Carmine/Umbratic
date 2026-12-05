@@ -36,20 +36,20 @@ function ProviderRow({provider, last, onDetails, onInstall, onUpdate, onSignIn, 
     const doing = {installing: 'installing', updating: 'updating', signingIn: 'signing in to'}[busy];
     actions = <>
       {busy === 'signingIn' && provider.link ? <Button label="Open sign-in page" icon="external" quiet onPress={() => openLink(provider.link!)} /> : null}
-      <Button label="Cancel" onPress={() => onCancel(provider.id)} accessibilityLabel={`Cancel ${doing} ${provider.name}`} />
+      <Button label="Cancel" style={styles.next} onPress={() => onCancel(provider.id)} accessibilityLabel={`Cancel ${doing} ${provider.name}`} />
     </>;
   } else {
     const details = error ? <Button label="Details" quiet onPress={onDetails} accessibilityLabel={`What went wrong with ${provider.name}`} /> : null;
     const next = provider.signedIn
       ? provider.newer ? <Button label={`Update to ${provider.newer}`} onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name} to ${provider.newer}`} /> : null
-      : !provider.installed ? <Button label="Install" primary onPress={() => onInstall(provider.id)} accessibilityLabel={`Install ${provider.name}`} />
-      : provider.canSignIn ? <Button label="Sign in" primary onPress={() => onSignIn(provider.id)} accessibilityLabel={`Sign in to ${provider.name}`} />
+      : !provider.installed ? <Button label="Install" primary style={styles.next} onPress={() => onInstall(provider.id)} accessibilityLabel={`Install ${provider.name}`} />
+      : provider.canSignIn ? <Button label="Sign in" primary style={styles.next} onPress={() => onSignIn(provider.id)} accessibilityLabel={`Sign in to ${provider.name}`} />
       // A CLI that signs in only in a terminal: the dialog has its command.
-      : <Button label="Sign in…" primary onPress={onDetails} accessibilityLabel={`How to sign in to ${provider.name}`} />;
+      : <Button label="Sign in…" primary style={styles.next} onPress={onDetails} accessibilityLabel={`How to sign in to ${provider.name}`} />;
     actions = <>{details}{next}</>;
   }
   return <View style={[styles.provider, last && {borderBottomWidth: 0}]}>
-    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' ? colors.text : undefined} /></View>
+    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' || provider.id === 'grok' ? colors.text : undefined} /></View>
     <View style={styles.copy}>
       <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
       <View style={styles.lineRow}>
@@ -110,7 +110,7 @@ export function Logo({style}: {style?: StyleProp<ImageStyle>}) {
   return <Image source={logo} accessibilityLabel="Umbratic" style={[style, dark && {tintColor: colors.logo}]} resizeMode="contain" />;
 }
 
-/** Shown until a CLI is connected, and from Connections in the folder menu: the three CLIs and how to connect each. */
+/** Shown until a CLI is connected, and from Connections in the folder menu: the CLIs and how to connect each. */
 export function Connect({providers, onContinue, ...actions}: {providers: Provider[]; onContinue: () => void} & ProviderActions) {
   const styles = useStyles();
   const ready = providers.some(provider => provider.signedIn);
@@ -156,6 +156,8 @@ const useStyles = themed(colors => StyleSheet.create({
   dot: {width: 7, height: 7, borderRadius: 3.5},
   line: {flexShrink: 1, fontSize: 13, lineHeight: 18, color: colors.muted},
   actions: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  // Install, Sign in and Cancel take each other's place: one width, so the swap moves nothing.
+  next: {minWidth: 76},
   details: {width: 460},
   detailsError: {fontSize: 13, lineHeight: 19, color: colors.danger},
   detailsLead: {fontSize: 13, lineHeight: 19, color: colors.secondary, marginBottom: -6},

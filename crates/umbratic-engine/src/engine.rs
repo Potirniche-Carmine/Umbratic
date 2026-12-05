@@ -159,7 +159,7 @@ impl Engine {
         }
     }
 
-    /// Looks for the three CLIs, once. It takes a moment, so the engine listens before it has looked, and what a
+    /// Looks for the CLIs, once. It takes a moment, so the engine listens before it has looked, and what a
     /// window asks meanwhile waits here: the first snapshot it gets is a true one.
     pub async fn ready(&self) -> &Paths {
         let look = || async {
@@ -370,7 +370,7 @@ impl Engine {
         }
     }
 
-    // ---- The three CLIs
+    // ---- The CLIs
 
     fn default_team(&self) -> Answer<TeamChoice> {
         let signed_in: Vec<ProviderId> = held(&self.providers).iter().filter(|provider| provider.signed_in).map(|provider| provider.id).collect();
@@ -379,12 +379,11 @@ impl Engine {
 
     async fn look_for_providers(&self, paths: &Paths) {
         let changes = held(&self.jobs).changes.clone();
-        let [claude, codex, antigravity] = ProviderId::ALL.map(|id| providers::detect(id, paths));
-        let (claude, codex, antigravity) = tokio::join!(claude, codex, antigravity);
+        let found = join_all(ProviderId::ALL.map(|id| providers::detect(id, paths))).await;
         let jobs = held(&self.jobs);
         let newest = held(&self.newest);
         let mut known = held(&self.providers);
-        let found = [claude, codex, antigravity].map(|mut found| {
+        let found = found.into_iter().map(|mut found| {
             if let Some(before) = known.iter().find(|before| before.id == found.id) {
                 // A job at work on the CLI, or one that started or ended while it was looked at, shows what it found.
                 if jobs.busy(found.id) || jobs.changes.get(&found.id) != changes.get(&found.id) {
@@ -398,7 +397,7 @@ impl Engine {
             found.newer = newer(&found, &newest);
             found
         });
-        *known = found.into();
+        *known = found.collect();
     }
 
     /// Asks each installed CLI's maker for its newest version, and shows which CLIs are behind.
@@ -461,7 +460,7 @@ impl Engine {
         if jobs.busy(id) {
             return Err(STILL_BUSY.to_owned());
         }
-        let known = held(&self.providers).iter().find(|known| known.id == id).cloned().ok_or("That is not one of the three CLIs.")?;
+        let known = held(&self.providers).iter().find(|known| known.id == id).cloned().ok_or("Umbratic does not know that CLI.")?;
         let (Some(arguments), Some(program)) = (providers::sign_in_arguments(id), self.paths().find(&known.cli)) else {
             return Err(format!("Run `{}` in a terminal to sign in to {}.", known.sign_in, known.name));
         };
