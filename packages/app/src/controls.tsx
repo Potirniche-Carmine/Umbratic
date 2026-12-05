@@ -56,11 +56,11 @@ export function Switch({label, value, onChange}: {label: string; value: boolean;
 }
 
 /** Text in a monospace box with a Copy button: a command to run in a terminal. */
-export function CommandBox({command, onCopy}: {command: string; onCopy: () => void}) {
+export function CommandBox({command, onCopy, label}: {command: string; onCopy: () => void; label?: string}) {
   const styles = useStyles();
   return <View style={styles.command}>
     <Text selectable style={styles.commandText}>{command}</Text>
-    <Button label="Copy" icon="copy" quiet onPress={onCopy} accessibilityLabel={`Copy ${command}`} style={styles.copy} />
+    <Button label="Copy" icon="copy" quiet onPress={onCopy} accessibilityLabel={`Copy ${label ?? command}`} style={styles.copy} />
   </View>;
 }
 
@@ -77,7 +77,7 @@ const useStyles = themed(colors => StyleSheet.create({
   track: {width: 32, height: 19, borderRadius: 10, backgroundColor: colors.track, padding: 2},
   trackOn: {backgroundColor: colors.ink},
   knob: {width: 15, height: 15, borderRadius: 8, backgroundColor: colors.knob},
-  knobOn: {transform: [{translateX: 13}]},
+  knobOn: {transform: [{translateX: 13}], backgroundColor: colors.onInk},
   command: {flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.code, borderRadius: 8, paddingLeft: 10, paddingVertical: 3, paddingRight: 3},
   commandText: {flex: 1, fontFamily: mono, fontSize: 12.5, color: colors.text},
   copy: {height: 26, paddingHorizontal: 8},

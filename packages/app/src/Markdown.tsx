@@ -15,7 +15,7 @@ type Block =
   | {type: 'list'; ordered: boolean; items: {marker: string; text: string}[]};
 
 /** How wide a paragraph may run before it wraps. */
-const PARAGRAPH_WIDTH = 528;
+const PARAGRAPH_WIDTH = 520;
 
 const LIST_ITEM = /^\s*([-*+]|\d+[.)])\s+(.*)$/;
 
@@ -108,7 +108,7 @@ export const Markdown = memo(function Markdown({body, style}: {body: string; sty
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  text: {fontSize: 16, lineHeight: 24, color: colors.text},
+  text: {fontSize: 16, lineHeight: 23, color: colors.text},
   // A paragraph wraps well short of the column, as in the design; a list runs on further.
   paragraph: {maxWidth: PARAGRAPH_WIDTH},
   bold: {fontWeight: '600'},

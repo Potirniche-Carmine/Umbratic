@@ -184,7 +184,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     <View style={styles.body}>{body}</View>
 
     {menu?.kind === 'workstream' && snapshot && folder && <WorkstreamMenu anchor={menu.anchor} currentId={workstream?.id ?? null}
-      workstreams={folderWorkstreams} newChord={binding('workstream.new', overrides)} onClose={() => setMenu(null)}
+      workstreams={folderWorkstreams} onClose={() => setMenu(null)}
       onSelect={id => { setSettingsAt(null); actions.open(id); }} onCreate={() => setDialog({kind: 'newWorkstream'})}
       onRename={item => setDialog({kind: 'renameWorkstream', workstream: item})} onRemove={item => setDialog({kind: 'removeWorkstream', workstream: item})} />}
     {menu?.kind === 'folder' && snapshot && <FolderMenu anchor={menu.anchor} folders={snapshot.folders} currentId={folder?.id ?? null}

@@ -1,8 +1,7 @@
 import React, {type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
-import {mono} from './colors';
 import {Logo, ProviderList} from './Connect';
-import {Button, Hoverable, IconButton, Segmented, Switch} from './controls';
+import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {useEscape} from './escape';
 import {copyText, openLink} from './host';
 import {Icon} from './Icon';
@@ -92,12 +91,8 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
         <Text selectable style={styles.version}>Version {snapshot.version}</Text>
       </View>
       <Group>
-        <Row label="Data" caption="Everything Umbratic keeps (folders, workstreams, chats and settings) is in this one folder.">
-          <View style={styles.data}>
-            <Text selectable numberOfLines={1} style={styles.path}>{snapshot.data}</Text>
-            <IconButton icon="copy" label="Copy the data folder's path" size={14} onPress={() => copyText(snapshot.data)} />
-          </View>
-        </Row>
+        <Row label="Data" caption="Everything Umbratic keeps (folders, workstreams, chats and settings) is in this one folder."
+          below={<View style={styles.data}><CommandBox command={snapshot.data} onCopy={() => copyText(snapshot.data)} label="the data folder's path" /></View>} />
         <Row label="Licence"><Text style={styles.value}>MIT</Text></Row>
         <Row label="Source" last>
           <Hoverable accessibilityRole="link" accessibilityLabel="Open Umbratic on GitHub" onPress={() => openLink(REPOSITORY)}
@@ -254,8 +249,7 @@ const useStyles = themed(colors => StyleSheet.create({
   logo: {width: 32, height: 40},
   appName: {fontSize: 20, fontWeight: '600', color: colors.text, marginTop: 12},
   version: {fontSize: 13, color: colors.muted, marginTop: 3},
-  data: {flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: 300},
-  path: {flexShrink: 1, fontFamily: mono, fontSize: 12.5, color: colors.text},
+  data: {marginTop: 10},
   value: {fontSize: 14, color: colors.secondary},
   link: {flexDirection: 'row', alignItems: 'center', gap: 5},
   linkText: {fontSize: 14, color: colors.mentionText},
