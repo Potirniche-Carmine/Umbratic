@@ -21,8 +21,10 @@ test('the updater never requests plain HTTP', () => {
     assert.doesNotMatch(read(path), /["'`]http:\/\//, `${path} must use HTTPS.`);
 });
 
-test('the engine picks a free port, and the host keeps nothing in user defaults', () => {
+test('the engine picks a free port, and the host keeps nothing in user defaults or HTTP storage', () => {
   const delegate = read('macos/Umbratic-macOS/AppDelegate.mm');
   assert.match(delegate, /@\[@"--owned", @"--port", @"0"\]/);
   assert.doesNotMatch(delegate, /NSUserDefaults|setFrameAutosaveName/);
+  assert.match(delegate, /RCTSetCustomNSURLSessionConfigurationProvider/);
+  assert.match(delegate, /ephemeralSessionConfiguration/);
 });

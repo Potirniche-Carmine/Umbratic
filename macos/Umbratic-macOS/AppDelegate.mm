@@ -3,6 +3,7 @@
 #import <RCTDefaultReactNativeFactoryDelegate.h>
 #import <RCTReactNativeFactory.h>
 #import <React/RCTBundleURLProvider.h>
+#import <React/RCTHTTPRequestHandler.h>
 #import <React/RCTRootView.h>
 #import <ReactAppDependencyProvider/RCTAppDependencyProvider.h>
 
@@ -134,6 +135,15 @@ void UmbraticStopEngine(void)
 {
   UmbraticDelegate = self;
   [NSApp disableRelaunchOnLogin];
+  // Keep React Native's HTTP requests in memory so macOS does not create ~/Library/HTTPStorages/ai.umbratic.app.
+  NSURLCache.sharedURLCache = [[NSURLCache alloc] initWithMemoryCapacity:0 diskCapacity:0 directoryURL:nil];
+  RCTSetCustomNSURLSessionConfigurationProvider(^NSURLSessionConfiguration *{
+    NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    configuration.HTTPCookieStorage = nil;
+    configuration.URLCredentialStorage = nil;
+    configuration.URLCache = nil;
+    return configuration;
+  });
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification
