@@ -1,4 +1,4 @@
-import {NativeEventEmitter, NativeModules} from 'react-native';
+import {NativeEventEmitter, NativeModules, Platform} from 'react-native';
 import type {ShortcutEvent} from './shortcuts';
 
 /**
@@ -44,4 +44,16 @@ export function deliverChord(chord: string, repeat: boolean, editing: boolean): 
   }
   listeners.forEach(listener => listener({chord, repeat}));
   return true;
+}
+
+let apple = Platform.OS === 'macos' || Platform.OS === 'ios';
+
+/** Whether chords are drawn with the Mac's symbols (⌘ ⌥ ⇧) or as Ctrl, Alt and Shift. A browser host says which. */
+export function appleKeys(): boolean {
+  return apple;
+}
+
+/** For a browser host: the keyboard in front of the person is a Mac's. */
+export function setAppleKeys(value: boolean) {
+  apple = value;
 }

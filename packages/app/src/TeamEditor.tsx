@@ -2,11 +2,11 @@ import React, {useState} from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
-import {Button, Hoverable, IconButton, Toggle} from './controls';
+import {Button, Hoverable, IconButton, Segmented, Toggle} from './controls';
 import {Icon} from './Icon';
 import {Popover, type Rect} from './Menu';
-import type {Access, Provider, Seat, Team, TeamChoice} from './protocol';
-import {MAX_WORKERS, seatOn, teamChoice} from './team';
+import type {Provider, Seat, Team, TeamChoice} from './protocol';
+import {ACCESS, MAX_WORKERS, seatOn, teamChoice} from './team';
 
 type Option = {id: string; label: string; disabled?: boolean; note?: string};
 
@@ -35,11 +35,6 @@ function Select({label, value, options, open, onOpen, onChange}: {
   </View>;
 }
 
-const ACCESS: {id: Access; label: string; means: string}[] = [
-  {id: 'read', label: 'Read only', means: 'Agents may only read.'},
-  {id: 'auto', label: 'Auto', means: 'Agents may edit files and run commands in this folder under each CLI\'s own safety mode.'},
-  {id: 'full', label: 'Full access', means: 'Nothing is blocked. Agents can change anything on this computer.'},
-];
 
 /**
  * The team of the open workstream, above the team pill: the orchestrator, the workers, QA, each a provider and a
@@ -96,12 +91,7 @@ export function TeamEditor({anchor, team, providers, onChange, onClose}: {
     {choice.qa && row('qa', 'QA', choice.qa, seat => update({qa: seat}))}
     <View style={styles.rule} />
     <Text selectable={false} style={styles.heading}>Access</Text>
-    <View accessibilityRole="radiogroup" accessibilityLabel="Access" style={styles.segments}>
-      {ACCESS.map(item => <Pressable key={item.id} accessibilityRole="radio" accessibilityLabel={item.label} accessibilityState={{checked: item.id === choice.access}}
-        onPress={() => update({access: item.id})} style={[styles.segment, item.id === choice.access && styles.segmentOn]}>
-        <Text selectable={false} style={[styles.segmentText, item.id === choice.access && styles.segmentTextOn]}>{item.label}</Text>
-      </Pressable>)}
-    </View>
+    <Segmented label="Access" value={choice.access} options={ACCESS} onChange={access => update({access})} />
     <Text style={styles.means}>{access.means}</Text>
   </Popover>;
 }
@@ -117,11 +107,6 @@ const useStyles = themed(colors => StyleSheet.create({
   rule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 10},
   qa: {paddingVertical: 4},
   heading: {fontSize: 13, fontWeight: '500', color: colors.text, marginBottom: 8},
-  segments: {flexDirection: 'row', backgroundColor: colors.fill, borderRadius: 8, padding: 2},
-  segment: {flex: 1, height: 26, alignItems: 'center', justifyContent: 'center', borderRadius: 6},
-  segmentOn: {backgroundColor: colors.raised, shadowColor: colors.shadow, shadowOpacity: 0.08, shadowRadius: 2, shadowOffset: {width: 0, height: 1}},
-  segmentText: {fontSize: 12.5, color: colors.secondary},
-  segmentTextOn: {color: colors.text, fontWeight: '500'},
   means: {fontSize: 12, lineHeight: 17, color: colors.muted, marginTop: 8},
   select: {flex: 1, minWidth: 0},
   selectButton: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, paddingHorizontal: 8, borderRadius: 6, backgroundColor: colors.fill},

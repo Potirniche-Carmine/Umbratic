@@ -1,5 +1,5 @@
 import React from 'react';
-import {Image, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Image, ScrollView, StyleSheet, Text, View, type ImageStyle, type StyleProp} from 'react-native';
 import {themed, useTheme} from './theme';
 import {Button, CommandBox} from './controls';
 import {copyText, openLink} from './host';
@@ -48,7 +48,7 @@ function ProviderRow({provider, last, onRefresh, onSignIn, onCancel}: {
   }
   return <View style={[styles.provider, last && {borderBottomWidth: 0}]}>
     <View style={styles.providerTop}>
-      <View style={styles.mark}><ProviderMark provider={provider.id} size={18} /></View>
+      <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' ? colors.text : undefined} /></View>
       <Text style={styles.name}>{provider.name}</Text>
       {state}
     </View>
@@ -57,19 +57,31 @@ function ProviderRow({provider, last, onRefresh, onSignIn, onCancel}: {
   </View>;
 }
 
+type ProviderActions = {onRefresh: () => void; onSignIn: (id: ProviderId) => void; onCancel: (id: ProviderId) => void};
+
+/** The three CLIs in a framed list, each with what it needs next. The Connect screen and Settings both show it. */
+export function ProviderList({providers, ...actions}: {providers: Provider[]} & ProviderActions) {
+  const styles = useStyles();
+  return <View style={styles.list}>
+    {providers.map((provider, index) => <ProviderRow key={provider.id} provider={provider} last={index === providers.length - 1} {...actions} />)}
+  </View>;
+}
+
+/** The logo, drawn in the theme's ink. */
+export function Logo({style}: {style?: StyleProp<ImageStyle>}) {
+  const {colors, dark} = useTheme();
+  return <Image source={logo} accessibilityLabel="Umbratic" style={[style, dark && {tintColor: colors.logo}]} resizeMode="contain" />;
+}
+
 /** Shown until a CLI is connected, and from Connections in the folder menu: the three CLIs and how to connect each. */
-export function Connect({providers, onRefresh, onSignIn, onCancel, onContinue}: {
-  providers: Provider[]; onRefresh: () => void; onSignIn: (id: ProviderId) => void; onCancel: (id: ProviderId) => void; onContinue: () => void;
-}) {
+export function Connect({providers, onRefresh, onSignIn, onCancel, onContinue}: {providers: Provider[]; onContinue: () => void} & ProviderActions) {
   const styles = useStyles();
   const ready = providers.some(provider => provider.signedIn);
   return <ScrollView contentContainerStyle={styles.page}>
     <View style={styles.column}>
-      <Image source={logo} accessibilityLabel="Umbratic" style={styles.logo} resizeMode="contain" />
+      <Logo style={styles.logo} />
       <Text style={styles.title}>Connect at least one</Text>
-      <View style={styles.list}>
-        {providers.map((provider, index) => <ProviderRow key={provider.id} provider={provider} last={index === providers.length - 1} onRefresh={onRefresh} onSignIn={onSignIn} onCancel={onCancel} />)}
-      </View>
+      <ProviderList providers={providers} onRefresh={onRefresh} onSignIn={onSignIn} onCancel={onCancel} />
       <Button label="Continue" primary disabled={!ready} onPress={onContinue} style={styles.continue} />
     </View>
   </ScrollView>;
@@ -80,7 +92,7 @@ export function NoFolder({onAdd}: {onAdd: () => void}) {
   const styles = useStyles();
   return <View style={styles.page}>
     <View style={[styles.column, styles.center]}>
-      <Image source={logo} accessibilityLabel="Umbratic" style={styles.logo} resizeMode="contain" />
+      <Logo style={styles.logo} />
       <Text style={[styles.title, styles.titleOnly]}>Add a folder for your team to work in</Text>
       <Button label="Choose folder…" primary onPress={onAdd} style={styles.continue} />
     </View>

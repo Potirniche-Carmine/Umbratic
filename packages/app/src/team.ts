@@ -1,4 +1,11 @@
-import type {Agent, Author, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
+import type {Access, Agent, Author, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
+
+/** What a team may do on this computer, as the team editor and Settings word it. */
+export const ACCESS: {id: Access; label: string; means: string}[] = [
+  {id: 'read', label: 'Read only', means: 'Agents may only read.'},
+  {id: 'auto', label: 'Auto', means: 'Agents may edit files and run commands in this folder under each CLI\'s own safety mode.'},
+  {id: 'full', label: 'Full access', means: 'Nothing is blocked. Agents can change anything on this computer.'},
+];
 
 /** "Orchestrator", "Worker 1", "QA": the tag beside an agent's name, from its handle. */
 export function roleLabel(handle: string): string {
