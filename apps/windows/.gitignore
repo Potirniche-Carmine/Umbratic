@@ -1,0 +1,8 @@
+.vs/
+**/bin/
+**/obj/
+**/Generated Files/
+**/Bundle/
+**/AppPackages/
+**/packages.lock.json
+Umbratic/umbratic-engine.exe

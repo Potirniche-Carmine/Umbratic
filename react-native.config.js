@@ -1,6 +1,8 @@
-// The Mac app is the only native project. React Native macOS reads its project from the ios entry,
-// so both name ./macos.
+const isWindows = process.platform === 'win32';
+// React Native macOS reads its project from the ios entry; Windows uses ./apps/windows.
 module.exports = {
-  reactNativePath: './node_modules/react-native-macos',
-  project: {macos: {sourceDir: './macos'}, ios: {sourceDir: './macos'}},
+  reactNativePath: isWindows ? './node_modules/react-native' : './node_modules/react-native-macos',
+  project: isWindows ? {windows: {sourceDir: './apps/windows'}}
+    : {macos: {sourceDir: './macos'}, ios: {sourceDir: './macos'}},
+  dependencies: {'react-native-windows': {platforms: {macos: null, ios: null, android: null}}},
 };

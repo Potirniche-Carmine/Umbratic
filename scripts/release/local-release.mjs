@@ -15,9 +15,10 @@ const sourceMarker = /<!-- umbratic-source: ([a-f0-9]{40}) -->/;
 
 export const help = `Usage: npm run release -- VERSION [--arch arm64|x64] [--skip-build] [--no-upload] [--unsigned] [--publish]
 
-Builds Umbratic for both Mac CPUs (Apple silicon and Intel) on this Mac, checks each package
-installs, and adds the installers and update archives to the draft release vVERSION in
-${distributionRepository}. The draft stays private until you pass --publish.
+Builds Umbratic for both CPU types of this computer's system (macOS or Windows), checks each
+package, and adds the installers and update archives to the draft release vVERSION in
+${distributionRepository}. Run it on the Mac and on the Windows PC, in either order, from the
+same commit. The draft stays private until you pass --publish.
 
 VERSION must be the app's current version. Change it first with: npm run version:prepare -- VERSION
 Run it from a clean checkout of main or release/VERSION, with the commit pushed, and with the
@@ -28,9 +29,12 @@ release notes in docs/releases/VERSION.md.
 --unsigned    build development packages without signing or notarization
 --publish     make the draft public once all ${releaseAssetNames.length} files are present
 
-Packages are signed with the Developer ID Application certificate in your keychain and
+Mac packages are signed with the Developer ID Application certificate in your keychain and
 notarized with the notarytool keychain profile "${defaultNotaryProfile}". Set UMBRATIC_MACOS_SIGN_IDENTITY
-or UMBRATIC_NOTARY_PROFILE to choose others. GitHub is reached through the signed-in gh CLI (gh auth login).`;
+or UMBRATIC_NOTARY_PROFILE to choose others. Windows packages are signed with Azure Artifact
+Signing through the signed-in Azure CLI (az login); set UMBRATIC_WINDOWS_SIGN_ACCOUNT,
+UMBRATIC_WINDOWS_SIGN_PROFILE and UMBRATIC_WINDOWS_SIGN_ENDPOINT. GitHub is reached through
+the signed-in gh CLI (gh auth login).`;
 
 export function parseArgs(args) {
   const options = {};
@@ -53,13 +57,12 @@ export function parseArgs(args) {
 }
 
 export function localTargets(platform, architecture) {
-  // Windows will be built on a Windows PC and add its own files to the same draft.
-  const system = {darwin: 'macos'}[platform];
-  assert.ok(system, 'Umbratic releases are built on a Mac.');
+  const system = {darwin: 'macos', win32: 'windows'}[platform];
+  assert.ok(system, 'Umbratic releases are built on macOS or Windows.');
   return (architecture ? [architecture] : architectures).map(value => `${system}-${value}`);
 }
 
-export const packageDirectory = (root, target) => join(root, 'dist/packages');
+export const packageDirectory = (root, _target) => join(root, 'dist/packages');
 
 function execute(program, args, {cwd, env, capture = false} = {}) {
   const result = spawnSync(program, args, {cwd, env: {...process.env, ...env}, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
@@ -84,18 +87,35 @@ function macSigning(run, env) {
   return {UMBRATIC_MACOS_SIGN_IDENTITY: identity, UMBRATIC_NOTARY_PROFILE: profile};
 }
 
+// A module path inherited from PowerShell 7 hides Windows PowerShell's own modules.
+const windowsEnv = () => Object.fromEntries(Object.keys(process.env).filter(key => key.toLowerCase() === 'psmodulepath').map(key => [key, undefined]));
+
+// Authentication is the signed-in Azure CLI; sign.ps1 -Check names whatever is missing.
+function windowsSigning(run, root) {
+  try { run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'scripts/windows/sign.ps1', '-Check'], {cwd: root, env: windowsEnv(), capture: true}); }
+  catch (error) { throw new Error(`${error.message.replace(/^[^:]*failed: /, '')}\nOr pass --unsigned for a development package.`); }
+  return {};
+}
+
 const unsignedEnvironment = {UMBRATIC_MACOS_SIGN_IDENTITY: undefined, UMBRATIC_NOTARY_PROFILE: undefined};
 
-function buildTarget(target, first, {root, run, staging, signing}) {
+function buildTarget(target, first, {root, run, staging, signing, signed}) {
   const architecture = target.split('-')[1];
-  assert.ok(target.startsWith('macos-'), `Unsupported release target: ${target}`);
-  // The checks run once, with the first build.
-  const quick = first ? {} : {UMBRATIC_SKIP_TESTS: '1'};
-  // The build signs ad hoc; packaging signs the final bundle with the Developer ID and notarizes it.
-  run('bash', ['scripts/build-macos.sh'], {cwd: root, env: {UMBRATIC_BUILD_ARCH: architecture, ...quick, ...unsignedEnvironment}});
-  run('bash', ['scripts/package-macos.sh'], {cwd: root, env: {UMBRATIC_PACKAGE_ARCH: architecture, ...signing}});
-  const packages = packageDirectory(root, target);
-  run('bash', ['scripts/ci/verify-macos-install.sh', join(packages, `Umbratic-${target}.dmg`), join(packages, `Umbratic-${target}.tar.gz`), join(staging, `verify-${target}`)], {cwd: root});
+  if (target.startsWith('macos-')) {
+    // The checks run once, with the first build.
+    const quick = first ? {} : {UMBRATIC_SKIP_TESTS: '1'};
+    // The build signs ad hoc; packaging signs the final bundle with the Developer ID and notarizes it.
+    run('bash', ['scripts/build-macos.sh'], {cwd: root, env: {UMBRATIC_BUILD_ARCH: architecture, ...quick, ...unsignedEnvironment}});
+    run('bash', ['scripts/package-macos.sh'], {cwd: root, env: {UMBRATIC_PACKAGE_ARCH: architecture, ...signing}});
+    const packages = packageDirectory(root, target);
+    run('bash', ['scripts/ci/verify-macos-install.sh', join(packages, `Umbratic-${target}.dmg`), join(packages, `Umbratic-${target}.tar.gz`), join(staging, `verify-${target}`)], {cwd: root});
+  } else {
+    const env = windowsEnv(), sign = signed ? ['-Sign'] : [];
+    const script = (name, extra = []) => run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', `scripts/windows/${name}.ps1`, '-Architecture', architecture, ...extra], {cwd: root, env});
+    script('build', first ? [] : ['-SkipNpmInstall', '-SkipTests']);
+    script('package', sign);
+    script('setup', sign);
+  }
 }
 
 function checkedPackages(root, target) {
@@ -137,10 +157,13 @@ export function release(options, dependencies = {}) {
   // Fail on a published version or a mismatched draft before spending time on the build.
   let existing = options.noUpload ? null : draft();
 
-  const signed = !options.unsigned;
+  const mac = platform === 'darwin', signed = !options.unsigned;
   // Unsigned packages ignore any signing settings in the environment.
-  const signing = signed && !options.skipBuild ? macSigning(run, dependencies.env ?? process.env) : unsignedEnvironment;
-  if (!signed && options.publish) log('These Mac packages are not signed; macOS will refuse to open them on other Macs.');
+  const signing = signed && !options.skipBuild
+    ? (mac ? macSigning(run, dependencies.env ?? process.env) : windowsSigning(run, root))
+    : unsignedEnvironment;
+  if (!signed && options.publish) log(mac ? 'These Mac packages are not signed; macOS will refuse to open them on other Macs.'
+    : 'These Windows packages are not signed; Windows will warn people who download them.');
   const staging = join(root, 'build', `release-${options.version}-${Date.now()}`);
   mkdirSync(staging, {recursive: true});
   const stamp = target => join(root, 'build/release-stamps', `${target}.json`);
@@ -150,7 +173,7 @@ export function release(options, dependencies = {}) {
       assert.ok(existsSync(stamp(target)) && readFileSync(stamp(target), 'utf8') === identity, `No ${signed ? 'signed ' : ''}${target} package was built for ${tag} at this commit. Run again without --skip-build.`);
     } else {
       log(`Building ${target}…`);
-      buildTarget(target, index === 0, {root, run, staging, signing});
+      buildTarget(target, index === 0, {root, run, staging, signing, signed});
       mkdirSync(join(root, 'build/release-stamps'), {recursive: true});
       writeFileSync(stamp(target), identity);
     }

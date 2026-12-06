@@ -3,7 +3,7 @@ import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
 import {pressEscape} from './escape';
-import {keyProps, macos, noFocusRing, pressedKey, type KeyInfo} from './host';
+import {desktop, keyProps, noFocusRing, pressedKey, type KeyInfo} from './host';
 import {Icon} from './Icon';
 import {MenuHeading, MenuRow, MenuRule, Popover, type Rect} from './Menu';
 import type {Workstream} from './protocol';
@@ -48,7 +48,7 @@ export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCrea
     }
     return false;
   };
-  const macKeys = macos ? keyProps(['ArrowDown', 'ArrowUp', 'Enter', 'Escape'], onKey) : {};
+  const desktopKeys = desktop ? keyProps(['ArrowDown', 'ArrowUp', 'Enter', 'Escape'], onKey) : {};
 
   if (options) {
     return <Popover anchor={anchor} width={255} offset={11} notch label={`Options for ${options.name}`} onClose={onClose}>
@@ -63,7 +63,7 @@ export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCrea
       <TextInput autoFocus {...noFocusRing} value={query} onChangeText={setQuery} placeholder="Search workstreams…" placeholderTextColor={colors.placeholder}
         accessibilityLabel="Search workstreams" style={styles.searchInput}
         onSubmitEditing={() => { const target = shown[Math.min(highlight ?? 0, shown.length - 1)]; if (target) pick(target.id); }}
-        onKeyPress={event => { if (!macos && onKey(pressedKey(event))) event.preventDefault(); }} {...macKeys} />
+        onKeyPress={event => { if (!desktop && onKey(pressedKey(event))) event.preventDefault(); }} {...desktopKeys} />
       <Icon name="search" color={colors.secondary} size={17} />
     </View>
     <MenuHeading>WORKSTREAMS</MenuHeading>

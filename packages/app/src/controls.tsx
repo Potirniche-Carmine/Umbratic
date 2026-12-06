@@ -2,7 +2,7 @@ import React, {forwardRef, useEffect, useRef, useState, type ReactNode} from 're
 import {Pressable, StyleSheet, Text, View, type PressableProps, type StyleProp, type ViewStyle} from 'react-native';
 import {mono} from './colors';
 import {themed, useTheme} from './theme';
-import {hoverProps, macos, noFocusRing, web} from './host';
+import {desktop, hoverProps, noFocusRing, web} from './host';
 import {Icon, type IconName} from './Icon';
 import {measure, type Rect} from './Menu';
 import {Portal} from './Portal';
@@ -140,7 +140,7 @@ export function Tip({text, children, style}: {text: string; children: ReactNode;
     const timer = setTimeout(() => { measure(ref).then(setAnchor); }, 600);
     return () => clearTimeout(timer);
   }, [hovered]);
-  if (macos) return <View style={style} {...{tooltip: text}}>{children}</View>;
+  if (desktop) return <View style={style} {...{tooltip: text}}>{children}</View>;
   return <View ref={ref} style={style} collapsable={false} {...hoverProps(setHovered)}>
     {children}
     {anchor && <Portal>

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="..\ExperimentalFeatures.props"/>
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|ARM64"><Configuration>Debug</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{A4E29C81-5B6D-4F12-9A3E-71B8C204D511}</ProjectGuid><RootNamespace>Umbratic</RootNamespace><ProjectName>Umbratic</ProjectName><AppxPackage>false</AppxPackage>
+    <WindowsTargetPlatformVersion>10.0.22621.0</WindowsTargetPlatformVersion><WindowsTargetPlatformMinVersion>10.0.19041.0</WindowsTargetPlatformMinVersion>
+    <MinimumVisualStudioVersion>17.0</MinimumVisualStudioVersion><CppWinRTOptimized>true</CppWinRTOptimized><CppWinRTRootNamespaceAutoMerge>true</CppWinRTRootNamespaceAutoMerge>
+    <ReactNativeWindowsDir>$(MSBuildThisFileDirectory)..\..\..\node_modules\react-native-windows\</ReactNativeWindowsDir>
+    <UmbraticRoot>$(MSBuildThisFileDirectory)..\..\..\</UmbraticRoot>
+  </PropertyGroup>
+  <Import Project="$(ReactNativeWindowsDir)PropertySheets\External\Microsoft.ReactNative.WindowsSdk.Default.props"/>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props"/>
+  <PropertyGroup Label="Configuration"><ConfigurationType>Application</ConfigurationType><PlatformToolset>v143</PlatformToolset><CharacterSet>Unicode</CharacterSet><UseDebugLibraries>false</UseDebugLibraries></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props"/>
+  <Import Project="$(ReactNativeWindowsDir)PropertySheets\External\Microsoft.ReactNative.Uwp.CppApp.props"/>
+  <!-- This desktop host consumes WinMD from its modules but defines no IDL.
+       Avoid parallel WAP metadata inference cycles (microsoft/cppwinrt#950). -->
+  <PropertyGroup><CppWinRTGenerateWindowsMetadata>false</CppWinRTGenerateWindowsMetadata></PropertyGroup>
+  <PropertyGroup><OutDir>$(UmbraticRoot)build\windows\$(Platform)\$(Configuration)\</OutDir><IntDir>$(UmbraticRoot)build\windows\obj\$(Platform)\$(Configuration)\</IntDir><UseBundle>false</UseBundle><GenerateManifest>true</GenerateManifest></PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile><LanguageStandard>stdcpp20</LanguageStandard><PrecompiledHeader>NotUsing</PrecompiledHeader><MultiProcessorCompilation>true</MultiProcessorCompilation><WarningLevel>Level4</WarningLevel><AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions><AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions><RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary></ClCompile>
+    <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>windowsapp.lib;CoreMessaging.lib;shlwapi.lib;ole32.lib;shell32.lib;advapi32.lib;dwmapi.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <Manifest><AdditionalManifestFiles>Application.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles></Manifest>
+  </ItemDefinitionGroup>
+  <ItemGroup><ClCompile Include="AutolinkedNativeModules.g.cpp"/><ClCompile Include="Main.cpp"/><ClCompile Include="UmbraticModule.cpp"/><ClCompile Include="UmbraticUpdater.cpp"/></ItemGroup>
+  <ItemGroup><ClInclude Include="pch.h"/><ClInclude Include="UmbraticModule.h"/><ClInclude Include="UmbraticVersion.h"/><ClInclude Include="UpdatePolicy.h"/></ItemGroup>
+  <ItemGroup><ResourceCompile Include="Umbratic.rc"/></ItemGroup>
+  <ItemGroup><Content Include="Bundle\**\*"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory><DeploymentContent>true</DeploymentContent></Content></ItemGroup>
+  <ItemGroup><Content Include="Updater\**\*"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory><DeploymentContent>true</DeploymentContent></Content></ItemGroup>
+  <ItemGroup><Content Include="umbratic-engine.exe"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory><DeploymentContent>true</DeploymentContent></Content></ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"/>
+  <Import Project="$(ReactNativeWindowsDir)PropertySheets\External\Microsoft.ReactNative.Uwp.CppApp.targets"/>
+  <ItemGroup><PackageReference Update="Microsoft.ReactNative.Cxx" PrivateAssets="all"/></ItemGroup>
+  <Target Name="CopyEmbeddedBundle" AfterTargets="Build"><ItemGroup><EmbeddedBundle Include="Bundle\**\*"/></ItemGroup><Copy SourceFiles="@(EmbeddedBundle)" DestinationFiles="@(EmbeddedBundle->'$(OutDir)Bundle\%(RecursiveDir)%(Filename)%(Extension)')"/></Target>
+  <Target Name="CopyUpdateHelper" AfterTargets="Build"><ItemGroup><UpdateHelper Include="Updater\**\*"/></ItemGroup><Copy SourceFiles="@(UpdateHelper)" DestinationFiles="@(UpdateHelper->'$(OutDir)Updater\%(RecursiveDir)%(Filename)%(Extension)')"/></Target>
+  <Target Name="CopyEngineBinary" AfterTargets="Build" Condition="Exists('$(MSBuildThisFileDirectory)umbratic-engine.exe')"><Copy SourceFiles="$(MSBuildThisFileDirectory)umbratic-engine.exe" DestinationFiles="$(OutDir)umbratic-engine.exe"/></Target>
+</Project>

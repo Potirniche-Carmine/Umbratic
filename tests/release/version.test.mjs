@@ -5,7 +5,15 @@ import {dirname, join} from 'node:path';
 import test from 'node:test';
 import {checkVersion, prepareVersion, repositoryRoot, validateVersion} from '../../scripts/release/version.mjs';
 
-const files = ['package.json', 'package-lock.json', 'Cargo.lock', 'crates/umbratic-engine/Cargo.toml', 'macos/Umbratic-macOS/Info.plist'];
+const files = [
+  'package.json',
+  'package-lock.json',
+  'Cargo.lock',
+  'crates/umbratic-engine/Cargo.toml',
+  'macos/Umbratic-macOS/Info.plist',
+  'apps/windows/Umbratic/UmbraticVersion.h',
+  'apps/windows/Umbratic.Package/Package.appxmanifest',
+];
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'umbratic-versions-'));
   t.after(() => rmSync(root, {recursive: true, force: true}));
@@ -32,6 +40,8 @@ test('version preparation updates every identity and preserves dependency versio
     assert.equal(checkVersion(root), version);
     assert.equal(plistValue(root, 'CFBundleShortVersionString'), version);
     assert.equal(plistValue(root, 'CFBundleVersion'), version);
+    assert.match(readFileSync(join(root, 'apps/windows/Umbratic/UmbraticVersion.h'), 'utf8'), new RegExp(`#define UMBRATIC_VERSION "${version}"`));
+    assert.match(readFileSync(join(root, 'apps/windows/Umbratic.Package/Package.appxmanifest'), 'utf8'), new RegExp(`Version="${version}\\.0"`));
     const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
     for (const [path, pkg] of Object.entries(originalLock.packages)) {
       if (path) assert.deepEqual(lock.packages[path], pkg);

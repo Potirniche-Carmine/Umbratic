@@ -17,7 +17,7 @@ export function UpdateSettings({version, working, controller = updates}: {
   if (!selfUpdating && controller === updates) {
     return <View style={styles.plain}>
       <Text style={styles.title}>Umbratic {version}</Text>
-      <Text style={styles.status}>Updates come with the Mac app.</Text>
+      <Text style={styles.status}>Updates come with the desktop app.</Text>
     </View>;
   }
   return <UpdateFlow version={version} working={working} controller={controller} />;

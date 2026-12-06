@@ -33,7 +33,7 @@ try {
   console.error(error.message);
   failed++;
 } finally {
-  rmSync(stage, {recursive: true, force: true});
+  try { rmSync(stage, {recursive: true, force: true, maxRetries: 5, retryDelay: 100}); } catch {}
 }
 if (failed) console.error(`${failed} native test ${failed === 1 ? 'file' : 'files'} failed.`);
 process.exit(failed ? 1 : 0);

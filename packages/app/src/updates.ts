@@ -1,8 +1,8 @@
 /**
- * Which version of Umbratic is out, read from the GitHub releases of its repository and nothing else. The Mac host
+ * Which version of Umbratic is out, read from the GitHub releases of its repository and nothing else. The desktop host
  * downloads and checks the archive itself (`UmbraticUpdate`): it is handed a release's tag, never a URL from GitHub.
  */
-export type AppBuild = {version: string; platform: 'macos'; architecture: 'arm64' | 'x64'};
+export type AppBuild = {version: string; platform: 'macos' | 'windows'; architecture: 'arm64' | 'x64'};
 export type UpdateResult =
   | {kind: 'current'}
   | {kind: 'unpublished'}
@@ -52,11 +52,11 @@ export function compareVersions(left: string, right: string): number | null {
   return 0;
 }
 
-/** The archive a release carries for this Mac: `Umbratic-macos-arm64.tar.gz` or `Umbratic-macos-x64.tar.gz`. */
+/** The archive a release carries for this computer: `.tar.gz` on macOS and `.zip` on Windows. */
 export function updateAssetName(build: AppBuild): string {
-  if (build.platform !== 'macos' || (build.architecture !== 'arm64' && build.architecture !== 'x64'))
+  if ((build.platform !== 'macos' && build.platform !== 'windows') || (build.architecture !== 'arm64' && build.architecture !== 'x64'))
     throw new Error('Updates are not available for this computer.');
-  return `Umbratic-macos-${build.architecture}.tar.gz`;
+  return `Umbratic-${build.platform}-${build.architecture}.${build.platform === 'macos' ? 'tar.gz' : 'zip'}`;
 }
 
 function record(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value); }

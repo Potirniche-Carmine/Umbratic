@@ -1,0 +1,486 @@
+#include "pch.h"
+#include "UmbraticModule.h"
+#include "UmbraticVersion.h"
+#include "AutolinkedNativeModules.g.h"
+#include <string>
+#include <thread>
+#include <fstream>
+#include <dwmapi.h>
+#include <winrt/Windows.UI.Xaml.Interop.h>
+#include <winrt/Windows.UI.Xaml.Markup.h>
+#include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
+
+using namespace winrt;
+using namespace Windows::UI::Xaml;
+using namespace Windows::UI::Xaml::Hosting;
+using namespace Microsoft::ReactNative;
+
+// XAML Islands need the WinUI metadata provider for default control templates.
+struct DesktopApplication : ApplicationT<DesktopApplication, Markup::IXamlMetadataProvider> {
+  winrt::Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider provider;
+  Markup::IXamlType GetXamlType(hstring const& name) { return provider.GetXamlType(name); }
+  Markup::IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const& type) { return provider.GetXamlType(type); }
+  com_array<Markup::XmlnsDefinition> GetXmlnsDefinitions() { return provider.GetXmlnsDefinitions(); }
+};
+
+static DesktopWindowXamlSource island{nullptr};
+static HWND islandWindow{};
+static HWND resizeWindow{};
+static Controls::Grid islandSurface{nullptr};
+static FrameworkElement appearanceRoot{nullptr};
+static hstring appearance{L"system"};
+static COLORREF surfaceColor = RGB(28, 28, 30);
+
+// Engine child process handles. Holding engineInWrite open keeps `umbratic-engine.exe --owned` alive;
+// closing it (or crashing) ends the engine cleanly without leaving orphans.
+static std::mutex engineMutex;
+static HANDLE engineProcess{};
+static HANDLE engineInWrite{};
+
+struct EngineConnection {
+  std::string url;
+  std::string key;
+};
+
+static std::filesystem::path EngineBinaryPath() {
+  DWORD size = GetEnvironmentVariableW(L"UMBRATIC_ENGINE", nullptr, 0);
+  if (size > 0) {
+    std::wstring override(size, L'\0');
+    override.resize(GetEnvironmentVariableW(L"UMBRATIC_ENGINE", override.data(), size));
+    std::filesystem::path path(override);
+    if (std::filesystem::is_regular_file(path)) return path;
+  }
+  wchar_t executable[MAX_PATH]{};
+  GetModuleFileNameW(nullptr, executable, MAX_PATH);
+  auto bundled = std::filesystem::path(executable).parent_path() / L"umbratic-engine.exe";
+  if (std::filesystem::is_regular_file(bundled)) return bundled;
+  return {};
+}
+
+static EngineConnection StartEngine() {
+  auto path = EngineBinaryPath();
+  if (path.empty()) return {};
+
+  // Keep the engine on the same data directory Setup or install.ps1 wrote to umbratic-root.txt.
+  if (GetEnvironmentVariableW(L"UMBRATIC_HOME", nullptr, 0) == 0) {
+    try {
+      auto dataDir = umbratic::windows::DataDirectory();
+      if (!dataDir.empty()) SetEnvironmentVariableW(L"UMBRATIC_HOME", to_hstring(dataDir).c_str());
+    } catch (...) {}
+  }
+
+  SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+  HANDLE inRead{}, inWrite{}, outRead{}, outWrite{};
+  if (!CreatePipe(&inRead, &inWrite, &inheritable, 0)) return {};
+  if (!CreatePipe(&outRead, &outWrite, &inheritable, 0)) { CloseHandle(inRead); CloseHandle(inWrite); return {}; }
+  SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+  HANDLE errNull = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0, nullptr);
+
+  std::wstring command = L"\"" + path.wstring() + L"\" --owned --port 0";
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = inRead;
+  startup.hStdOutput = outWrite;
+  startup.hStdError = errNull != INVALID_HANDLE_VALUE ? errNull : outWrite;
+  PROCESS_INFORMATION info{};
+  BOOL ok = CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &info);
+  CloseHandle(inRead);
+  CloseHandle(outWrite);
+  if (errNull != INVALID_HANDLE_VALUE) CloseHandle(errNull);
+  if (!ok) { CloseHandle(inWrite); CloseHandle(outRead); return {}; }
+  CloseHandle(info.hThread);
+
+  // Read the engine's opening JSON line with a 10-second timeout.
+  std::string line;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  bool foundNewline = false;
+  while (std::chrono::steady_clock::now() < deadline && line.size() < 65536) {
+    DWORD available{};
+    if (!PeekNamedPipe(outRead, nullptr, 0, nullptr, &available, nullptr)) break;
+    if (available > 0) {
+      char chunk[1024];
+      DWORD count{};
+      if (!ReadFile(outRead, chunk, std::min<DWORD>(available, sizeof(chunk)), &count, nullptr) || count == 0) break;
+      line.append(chunk, count);
+      auto nl = line.find('\n');
+      if (nl != std::string::npos) {
+        line.resize(nl);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        foundNewline = true;
+        break;
+      }
+    } else if (WaitForSingleObject(info.hProcess, 0) != WAIT_TIMEOUT) {
+      break;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+  }
+
+  EngineConnection connection;
+  if (foundNewline) {
+    try {
+      auto json = Windows::Data::Json::JsonObject::Parse(to_hstring(line));
+      auto url = to_string(json.GetNamedString(L"url", L""));
+      auto key = to_string(json.GetNamedString(L"key", L""));
+      if (!url.empty() && !key.empty()) connection = {std::move(url), std::move(key)};
+    } catch (...) {}
+  }
+
+  if (connection.url.empty()) {
+    CloseHandle(inWrite);
+    CloseHandle(outRead);
+    TerminateProcess(info.hProcess, 1);
+    CloseHandle(info.hProcess);
+    return {};
+  }
+
+  {
+    std::lock_guard lock(engineMutex);
+    engineProcess = info.hProcess;
+    engineInWrite = inWrite;
+  }
+  // Drain any further stdout in the background so the pipe can never stall the engine.
+  std::thread([outRead]() {
+    char discard[1024];
+    DWORD count{};
+    while (ReadFile(outRead, discard, sizeof(discard), &count, nullptr) && count > 0) {}
+    CloseHandle(outRead);
+  }).detach();
+  return connection;
+}
+
+void umbratic::windows::StopEngine() {
+  HANDLE process{}, inWrite{};
+  {
+    std::lock_guard lock(engineMutex);
+    process = engineProcess;
+    inWrite = engineInWrite;
+    engineProcess = nullptr;
+    engineInWrite = nullptr;
+  }
+  if (inWrite) CloseHandle(inWrite);
+  if (process) {
+    if (WaitForSingleObject(process, 5000) == WAIT_TIMEOUT) TerminateProcess(process, 0);
+    CloseHandle(process);
+  }
+}
+
+static bool SystemDark() {
+  DWORD light = 1, size = sizeof(light);
+  RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+  return light == 0;
+}
+
+static void ApplySurface(bool dark) {
+  surfaceColor = dark ? RGB(28, 28, 30) : RGB(255, 255, 255);
+  if (islandSurface) {
+    islandSurface.Background(Media::SolidColorBrush{Windows::UI::Color{255, GetRValue(surfaceColor), GetGValue(surfaceColor), GetBValue(surfaceColor)}});
+  }
+  if (umbratic::windows::mainWindow) {
+    DwmSetWindowAttribute(umbratic::windows::mainWindow, DWMWA_BORDER_COLOR, &surfaceColor, sizeof(surfaceColor));
+    InvalidateRect(umbratic::windows::mainWindow, nullptr, FALSE);
+  }
+}
+
+void umbratic::windows::ApplyAppearance(hstring const& theme) {
+  appearance = theme;
+  bool dark = theme == L"dark" || (theme == L"system" && SystemDark());
+  if (appearanceRoot) {
+    appearanceRoot.RequestedTheme(theme == L"dark" ? ElementTheme::Dark : theme == L"light" ? ElementTheme::Light : ElementTheme::Default);
+  }
+  BOOL darkFlag = dark ? TRUE : FALSE;
+  if (mainWindow) DwmSetWindowAttribute(mainWindow, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkFlag, sizeof(darkFlag));
+  ApplySurface(dark);
+}
+
+static int ResizeBand(HWND window) {
+  if (IsZoomed(window) || !(GetWindowLongPtrW(window, GWL_STYLE) & WS_THICKFRAME)) return 0;
+  return MulDiv(5, GetDpiForWindow(window), 96);
+}
+
+static void PaintSurface(HWND window) {
+  PAINTSTRUCT paint{};
+  auto context = BeginPaint(window, &paint);
+  auto brush = CreateSolidBrush(surfaceColor);
+  FillRect(context, &paint.rcPaint, brush);
+  DeleteObject(brush);
+  EndPaint(window, &paint);
+}
+
+static LRESULT CALLBACK ResizeProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+  switch (message) {
+    case WM_NCHITTEST:
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONDBLCLK:
+      return SendMessageW(GetParent(window), message, wParam, lParam);
+  }
+  return DefWindowProcW(window, message, wParam, lParam);
+}
+
+static HWND dragWindow{};
+static double dragRegion[4]{};
+
+static LRESULT CALLBACK DragProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+  switch (message) {
+    case WM_NCHITTEST: return HTCAPTION;
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONDBLCLK: {
+      static DWORD lastPress{};
+      static POINT lastPoint{};
+      auto parent = GetParent(window);
+      POINT point{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+      auto now = GetMessageTime();
+      bool second = message == WM_NCLBUTTONDBLCLK ||
+        (lastPress && static_cast<DWORD>(now) - lastPress <= GetDoubleClickTime() &&
+          std::abs(point.x - lastPoint.x) <= GetSystemMetrics(SM_CXDOUBLECLK) &&
+          std::abs(point.y - lastPoint.y) <= GetSystemMetrics(SM_CYDOUBLECLK));
+      lastPress = second ? 0 : static_cast<DWORD>(now);
+      lastPoint = point;
+      if (second) return SendMessageW(parent, WM_SYSCOMMAND, IsZoomed(parent) ? SC_RESTORE : SC_MAXIMIZE, 0);
+      return SendMessageW(parent, WM_NCLBUTTONDOWN, HTCAPTION, lParam);
+    }
+    case WM_NCRBUTTONDOWN:
+    case WM_NCRBUTTONUP:
+      return SendMessageW(GetParent(window), message, HTCAPTION, lParam);
+  }
+  return DefWindowProcW(window, message, wParam, lParam);
+}
+
+static void LayoutDragRegion(HWND window) {
+  if (!dragWindow) return;
+  auto scale = GetDpiForWindow(window) / 96.0;
+  auto width = static_cast<int>(dragRegion[2] * scale);
+  auto height = static_cast<int>(dragRegion[3] * scale);
+  if (width <= 0 || height <= 0) { ShowWindow(dragWindow, SW_HIDE); return; }
+  SetWindowPos(dragWindow, HWND_TOP, static_cast<int>(dragRegion[0] * scale), ResizeBand(window) + static_cast<int>(dragRegion[1] * scale), width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void umbratic::windows::SetDragRegion(double x, double y, double width, double height) {
+  dragRegion[0] = x; dragRegion[1] = y; dragRegion[2] = width; dragRegion[3] = height;
+  if (mainWindow) LayoutDragRegion(mainWindow);
+}
+
+static void LayoutIsland(HWND window) {
+  if (!islandWindow) return;
+  RECT client{};
+  GetClientRect(window, &client);
+  auto band = ResizeBand(window);
+  auto inset = band * 96.0 / GetDpiForWindow(window);
+  if (appearanceRoot && appearanceRoot.Margin().Top != inset) appearanceRoot.Margin(Thickness{0, inset, 0, 0});
+  SetWindowPos(islandWindow, nullptr, 0, 0, client.right, client.bottom, SWP_NOZORDER);
+  if (resizeWindow) {
+    auto visibility = band > 0 ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+    SetWindowPos(resizeWindow, HWND_TOP, 0, 0, client.right, band, SWP_NOACTIVATE | visibility);
+  }
+  LayoutDragRegion(window);
+}
+
+static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+  switch (message) {
+    case WM_GETMINMAXINFO: {
+      auto& info = *reinterpret_cast<MINMAXINFO*>(lParam);
+      auto dpi = GetDpiForWindow(window);
+      info.ptMinTrackSize.x = MulDiv(720, dpi, 96);
+      info.ptMinTrackSize.y = MulDiv(480, dpi, 96);
+      return 0;
+    }
+    case WM_SIZE:
+      LayoutIsland(window);
+      if (wParam != SIZE_MINIMIZED) umbratic::windows::NotifyWindowState(wParam == SIZE_MAXIMIZED);
+      return 0;
+    case WM_NCCALCSIZE:
+      if (wParam) {
+        auto& params = *reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+        auto top = params.rgrc[0].top;
+        DefWindowProcW(window, message, wParam, lParam);
+        auto dpi = GetDpiForWindow(window);
+        bool framed = (GetWindowLongPtrW(window, GWL_STYLE) & WS_THICKFRAME) != 0;
+        params.rgrc[0].top = top + (IsZoomed(window) && framed ? GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) : 0);
+        return 0;
+      }
+      break;
+    case WM_NCHITTEST: {
+      auto hit = DefWindowProcW(window, message, wParam, lParam);
+      if (hit != HTCLIENT) return hit;
+      POINT point{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+      ScreenToClient(window, &point);
+      if (point.y >= ResizeBand(window)) return hit;
+      RECT client{};
+      GetClientRect(window, &client);
+      auto corner = MulDiv(16, GetDpiForWindow(window), 96);
+      return point.x < corner ? HTTOPLEFT : point.x >= client.right - corner ? HTTOPRIGHT : HTTOP;
+    }
+    case WM_SETFOCUS:
+      if (island && island.Content()) {
+        SetFocus(islandWindow);
+        island.NavigateFocus(XamlSourceFocusNavigationRequest{XamlSourceFocusNavigationReason::Restore});
+        return 0;
+      }
+      break;
+    case WM_ACTIVATE:
+      if (LOWORD(wParam) != WA_INACTIVE) umbratic::windows::NotifyWindowActive();
+      break;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: PaintSurface(window); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+      umbratic::windows::ApplyAppearance(appearance);
+      break;
+  }
+  return DefWindowProcW(window, message, wParam, lParam);
+}
+
+static void RegisterInstalledVersion() {
+  HKEY key{};
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Umbratic.Desktop_is1", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+  wchar_t location[MAX_PATH * 2]{}, executable[MAX_PATH * 2]{}, shown[64]{};
+  DWORD size = sizeof(location) - sizeof(wchar_t);
+  auto length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+  if (RegGetValueW(key, nullptr, L"InstallLocation", RRF_RT_REG_SZ, nullptr, location, &size) == ERROR_SUCCESS && length > 0 && length < std::size(executable)) {
+    auto folder = wcslen(location);
+    if (folder > 0 && _wcsnicmp(executable, location, folder) == 0) {
+      std::wstring version;
+      for (const char* digit = UMBRATIC_VERSION; *digit; ++digit) version.push_back(static_cast<wchar_t>(*digit));
+      size = sizeof(shown) - sizeof(wchar_t);
+      if (RegGetValueW(key, nullptr, L"DisplayVersion", RRF_RT_REG_SZ, nullptr, shown, &size) != ERROR_SUCCESS || version != shown) {
+        RegSetValueExW(key, L"DisplayVersion", 0, REG_SZ, reinterpret_cast<const BYTE*>(version.c_str()), static_cast<DWORD>((version.size() + 1) * sizeof(wchar_t)));
+        wchar_t* rest{};
+        DWORD major = wcstoul(version.c_str(), &rest, 10), minor = rest && *rest == L'.' ? wcstoul(rest + 1, nullptr, 10) : 0;
+        for (auto name : {L"MajorVersion", L"VersionMajor"}) RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&major), sizeof(major));
+        for (auto name : {L"MinorVersion", L"VersionMinor"}) RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&minor), sizeof(minor));
+      }
+    }
+  }
+  RegCloseKey(key);
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+  init_apartment(apartment_type::single_threaded);
+  RegisterInstalledVersion();
+  try {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    auto engine = StartEngine();
+
+    Windows::System::DispatcherQueueController dispatcher{nullptr};
+    if (!Windows::System::DispatcherQueue::GetForCurrentThread()) {
+      DispatcherQueueOptions options{sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_STA};
+      check_hresult(CreateDispatcherQueueController(options, reinterpret_cast<ABI::Windows::System::IDispatcherQueueController**>(put_abi(dispatcher))));
+    }
+    auto xamlApplication = make<DesktopApplication>();
+    auto manager = WindowsXamlManager::InitializeForCurrentThread();
+    Application::Current().Resources().MergedDictionaries().Append(winrt::Microsoft::UI::Xaml::Controls::XamlControlsResources{});
+    Style edges{xaml_typename<Controls::Grid>()};
+    edges.Setters().Append(Setter{Controls::Grid::BackgroundSizingProperty(), box_value(Controls::BackgroundSizing::OuterBorderEdge)});
+    Application::Current().Resources().Insert(box_value(xaml_typename<Controls::Grid>()), edges);
+
+    WNDCLASSEXW cls{sizeof(WNDCLASSEXW)};
+    cls.lpfnWndProc = WindowProcedure;
+    cls.hInstance = instance;
+    cls.lpszClassName = L"UmbraticWindow";
+    cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    RegisterClassExW(&cls);
+
+    auto window = CreateWindowExW(0, cls.lpszClassName, L"Umbratic", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1028, 636, nullptr, nullptr, instance, nullptr);
+    if (!window) check_win32(GetLastError());
+    umbratic::windows::mainWindow = window;
+    auto dpi = GetDpiForWindow(window);
+    SetWindowPos(window, nullptr, 0, 0, MulDiv(1028, dpi, 96), MulDiv(636, dpi, 96), SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+
+    islandSurface = Controls::Grid{};
+    island = DesktopWindowXamlSource{};
+    auto native = island.as<IDesktopWindowXamlSourceNative>();
+    check_hresult(native->AttachToWindow(window));
+    check_hresult(native->get_WindowHandle(&islandWindow));
+
+    ReactNativeHost host;
+    host.InstanceSettings().UseDeveloperSupport(false);
+    host.InstanceSettings().UseFastRefresh(false);
+    host.InstanceSettings().UseDirectDebugger(false);
+    wchar_t executable[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, executable, MAX_PATH);
+    auto bundle = std::filesystem::path(executable).parent_path() / L"Bundle";
+    host.InstanceSettings().BundleRootPath(bundle.wstring());
+    host.InstanceSettings().JavaScriptBundleFile(L"index.windows");
+    RegisterAutolinkedNativeModulePackages(host.PackageProviders());
+    host.PackageProviders().Append(make<umbratic::windows::PackageProvider>());
+
+    ReactRootView root;
+    root.ComponentName(L"Umbratic");
+    root.ReactNativeHost(host);
+    root.InitialProps([url = engine.url, key = engine.key](IJSValueWriter const& writer) {
+      writer.WriteObjectBegin();
+      if (!url.empty() && !key.empty()) {
+        writer.WritePropertyName(L"engine");
+        writer.WriteObjectBegin();
+        writer.WritePropertyName(L"url");
+        writer.WriteString(to_hstring(url));
+        writer.WritePropertyName(L"key");
+        writer.WriteString(to_hstring(key));
+        writer.WriteObjectEnd();
+      }
+      writer.WriteObjectEnd();
+    });
+
+    appearanceRoot = root;
+    umbratic::windows::ApplyAppearance(appearance);
+    islandSurface.Children().Append(root);
+    island.Content(islandSurface);
+    XamlUIService::SetXamlRoot(host.InstanceSettings().Properties(), islandSurface.XamlRoot());
+    XamlUIService::SetIslandWindowHandle(host.InstanceSettings().Properties(), reinterpret_cast<uint64_t>(islandWindow));
+    XamlUIService::SetAccessibleRoot(host.InstanceSettings().Properties(), root);
+    host.LoadInstance();
+
+    WNDCLASSEXW dragClass{sizeof(WNDCLASSEXW)};
+    dragClass.lpfnWndProc = DragProcedure;
+    dragClass.hInstance = instance;
+    dragClass.lpszClassName = L"UmbraticDragRegion";
+    dragClass.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassExW(&dragClass);
+    dragWindow = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP, dragClass.lpszClassName, L"", WS_CHILD, 0, 0, 0, 0, window, nullptr, instance, nullptr);
+    if (dragWindow) SetLayeredWindowAttributes(dragWindow, 0, 255, LWA_ALPHA);
+
+    WNDCLASSEXW resizeClass{sizeof(WNDCLASSEXW)};
+    resizeClass.lpfnWndProc = ResizeProcedure;
+    resizeClass.hInstance = instance;
+    resizeClass.lpszClassName = L"UmbraticResizeBand";
+    if (!RegisterClassExW(&resizeClass)) check_win32(GetLastError());
+    resizeWindow = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP, resizeClass.lpszClassName, L"", WS_CHILD, 0, 0, 0, 0, window, nullptr, instance, nullptr);
+    if (!resizeWindow) check_win32(GetLastError());
+    if (!SetLayeredWindowAttributes(resizeWindow, 0, 255, LWA_ALPHA)) check_win32(GetLastError());
+
+    LayoutIsland(window);
+    ShowWindow(islandWindow, SW_SHOW);
+    ShowWindow(window, show);
+    UpdateWindow(window);
+
+    MSG message{};
+    auto native2 = island.as<IDesktopWindowXamlSourceNative2>();
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+      if (umbratic::windows::HandleShortcut(message)) continue;
+      BOOL handled{};
+      native2->PreTranslateMessage(&message, &handled);
+      if (!handled) { TranslateMessage(&message); DispatchMessageW(&message); }
+    }
+
+    appearanceRoot = nullptr;
+    island.Content(nullptr);
+    islandSurface = nullptr;
+    host.UnloadInstance();
+    island.Close();
+    manager.Close();
+    umbratic::windows::StopEngine();
+    return 0;
+  } catch (hresult_error const& error) {
+    umbratic::windows::StopEngine();
+    MessageBoxW(nullptr, error.message().c_str(), L"Umbratic could not start", MB_ICONERROR);
+  } catch (std::exception const& error) {
+    umbratic::windows::StopEngine();
+    MessageBoxW(nullptr, to_hstring(error.what()).c_str(), L"Umbratic could not start", MB_ICONERROR);
+  }
+  return 1;
+}

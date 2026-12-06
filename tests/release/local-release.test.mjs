@@ -10,7 +10,15 @@ import {checkVersion, repositoryRoot} from '../../scripts/release/version.mjs';
 
 const commit = 'c'.repeat(40);
 const sha256 = data => createHash('sha256').update(data).digest('hex');
-const versionFiles = ['package.json', 'package-lock.json', 'Cargo.lock', 'crates/umbratic-engine/Cargo.toml', 'macos/Umbratic-macOS/Info.plist'];
+const versionFiles = [
+  'package.json',
+  'package-lock.json',
+  'Cargo.lock',
+  'crates/umbratic-engine/Cargo.toml',
+  'macos/Umbratic-macOS/Info.plist',
+  'apps/windows/Umbratic/UmbraticVersion.h',
+  'apps/windows/Umbratic.Package/Package.appxmanifest',
+];
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'umbratic-local-release-'));
@@ -22,8 +30,11 @@ function fixture(t) {
   const version = checkVersion(root), tag = `v${version}`;
   mkdirSync(join(root, 'docs/releases'), {recursive: true});
   writeFileSync(join(root, `docs/releases/${version}.md`), `Umbratic ${version}\n`);
-  const state = {root, version, tag, release: null, dirty: '', commit, branch: 'main', pushed: true, builds: [], packaged: [], verified: [], writes: [], logs: [], signing: [], profile: true, created: null,
-    identities: `  1) ${'A'.repeat(40)} "Developer ID Application: Fixture (TEAM123456)"\n     1 valid identities found\n`};
+  const state = {
+    root, version, tag, release: null, dirty: '', commit, branch: 'main', pushed: true,
+    builds: [], packaged: [], verified: [], writes: [], logs: [], signing: [], profile: true, windowsSignOk: true, created: null,
+    identities: `  1) ${'A'.repeat(40)} "Developer ID Application: Fixture (TEAM123456)"\n     1 valid identities found\n`,
+  };
   const write = target => {
     const directory = packageDirectory(root, target);
     mkdirSync(directory, {recursive: true});
@@ -66,6 +77,28 @@ function fixture(t) {
     }
     if (program === '/usr/bin/security') return state.identities;
     if (program === '/usr/bin/xcrun') { assert.equal(args.at(-1), 'Umbratic'); if (!state.profile) throw new Error('no profile'); return ''; }
+    if (program === 'powershell.exe') {
+      const script = args[args.indexOf('-File') + 1];
+      if (script === 'scripts/windows/sign.ps1') {
+        assert.ok(args.includes('-Check'));
+        if (!state.windowsSignOk) throw new Error('powershell.exe -NoProfile failed: Sign in to Azure with: az login');
+        return '';
+      }
+      const arch = args[args.indexOf('-Architecture') + 1];
+      if (script === 'scripts/windows/build.ps1') {
+        state.builds.push({platform: 'windows', arch, skipTests: args.includes('-SkipTests')});
+        return '';
+      }
+      if (script === 'scripts/windows/package.ps1') {
+        state.packaged.push(`windows-${arch}`);
+        state.signing.push(['windows', args.includes('-Sign')]);
+        write(`windows-${arch}`);
+        return '';
+      }
+      assert.equal(script, 'scripts/windows/setup.ps1');
+      state.verified.push(`Umbratic-windows-${arch}-setup.exe`);
+      return '';
+    }
     assert.equal(program, 'bash');
     if (args[0] === 'scripts/build-macos.sh') {
       // The build itself always signs ad hoc; packaging signs for distribution.
@@ -73,7 +106,7 @@ function fixture(t) {
       state.builds.push(settings.env); write(`macos-${settings.env.UMBRATIC_BUILD_ARCH}`); return '';
     }
     if (args[0] === 'scripts/package-macos.sh') {
-      state.packaged.push(settings.env.UMBRATIC_PACKAGE_ARCH);
+      state.packaged.push(`macos-${settings.env.UMBRATIC_PACKAGE_ARCH}`);
       state.signing.push([settings.env.UMBRATIC_MACOS_SIGN_IDENTITY, settings.env.UMBRATIC_NOTARY_PROFILE]); return '';
     }
     assert.equal(args[0], 'scripts/ci/verify-macos-install.sh');
@@ -90,47 +123,47 @@ test('arguments and platform targets', () => {
     assert.throws(() => parseArgs(args));
   assert.deepEqual(localTargets('darwin'), ['macos-arm64', 'macos-x64']);
   assert.deepEqual(localTargets('darwin', 'x64'), ['macos-x64']);
-  assert.throws(() => localTargets('win32'), /built on a Mac/);
-  assert.throws(() => localTargets('linux'));
+  assert.deepEqual(localTargets('win32'), ['windows-arm64', 'windows-x64']);
+  assert.deepEqual(localTargets('win32', 'arm64'), ['windows-arm64']);
+  assert.throws(() => localTargets('linux'), /macOS or Windows/);
 });
 
-test('the release is in the source repository, with both Mac CPUs and their checksums', () => {
+test('the release holds both macOS and Windows builds with their checksums', () => {
   assert.equal(distributionRepository, 'Potirniche-Carmine/Umbratic');
   assert.deepEqual(releaseAssetNames, [
     'Umbratic-macos-arm64.tar.gz', 'Umbratic-macos-arm64.tar.gz.sha256', 'Umbratic-macos-arm64.dmg', 'Umbratic-macos-arm64.dmg.sha256',
     'Umbratic-macos-x64.tar.gz', 'Umbratic-macos-x64.tar.gz.sha256', 'Umbratic-macos-x64.dmg', 'Umbratic-macos-x64.dmg.sha256',
+    'Umbratic-windows-arm64.zip', 'Umbratic-windows-arm64.zip.sha256', 'Umbratic-windows-arm64-setup.exe', 'Umbratic-windows-arm64-setup.exe.sha256',
+    'Umbratic-windows-x64.zip', 'Umbratic-windows-x64.zip.sha256', 'Umbratic-windows-x64-setup.exe', 'Umbratic-windows-x64-setup.exe.sha256',
   ]);
 });
 
-test('builds, checks and uploads both CPUs to a draft; publication is explicit', t => {
+test('Mac and Windows upload to the same draft; publishing waits until all 16 files exist', t => {
   const state = fixture(t);
-  const result = state.go();
-  assert.equal(result.published, false);
-  assert.deepEqual(result.missing, []);
+  const macResult = state.go({}, 'darwin');
+  assert.equal(macResult.published, false);
+  assert.equal(macResult.missing.length, 8);
+  assert.ok(macResult.missing.every(name => name.includes('windows-')));
   assert.equal(state.release.isDraft, true);
   assert.match(state.release.body, new RegExp(`<!-- umbratic-source: ${commit} -->`));
   assert.equal(state.created[state.created.indexOf('--target') + 1], commit);
   assert.equal(state.created[state.created.indexOf('--title') + 1], `Umbratic ${state.tag}`);
-  assert.deepEqual(state.builds.map(env => env.UMBRATIC_BUILD_ARCH), ['arm64', 'x64']);
-  assert.equal(state.builds[0].UMBRATIC_SKIP_TESTS, undefined);
-  assert.equal(state.builds[1].UMBRATIC_SKIP_TESTS, '1');
-  assert.deepEqual(state.packaged, ['arm64', 'x64']);
-  assert.deepEqual(state.verified, ['Umbratic-macos-arm64.dmg', 'Umbratic-macos-x64.dmg']);
-  assert.deepEqual(state.signing, Array(2).fill(['A'.repeat(40), 'Umbratic']));
-  assert.deepEqual(state.release.assets.map(asset => asset.name).sort(), [...releaseAssetNames].sort());
-  assert.deepEqual(state.writes, ['create', 'upload']);
-  assert.equal(state.go({skipBuild: true, publish: true}).published, true);
-  assert.deepEqual(state.writes, ['create', 'upload', 'upload', 'edit']);
-  assert.throws(() => state.go({skipBuild: true}), /already published/);
-});
-
-test('publishing refuses a draft that is missing a CPU', t => {
-  const state = fixture(t);
-  state.go({architecture: 'arm64'});
-  assert.throws(() => state.go({skipBuild: true, publish: true, architecture: 'arm64'}), /still needs .*x64/);
+  assert.throws(() => state.go({skipBuild: true, publish: true}, 'darwin'), /still needs .*windows-arm64/);
   assert.equal(state.release.isDraft, true);
-  state.go({architecture: 'x64'});
-  assert.equal(state.go({skipBuild: true, publish: true}).published, true);
+
+  const winResult = state.go({}, 'win32');
+  assert.equal(winResult.published, false);
+  assert.deepEqual(winResult.missing, []);
+  assert.deepEqual(state.release.assets.map(asset => asset.name).sort(), [...releaseAssetNames].sort());
+  assert.deepEqual(state.packaged, ['macos-arm64', 'macos-x64', 'windows-arm64', 'windows-x64']);
+  assert.deepEqual(state.verified, ['Umbratic-macos-arm64.dmg', 'Umbratic-macos-x64.dmg', 'Umbratic-windows-arm64-setup.exe', 'Umbratic-windows-x64-setup.exe']);
+  assert.deepEqual(state.signing, [
+    ['A'.repeat(40), 'Umbratic'], ['A'.repeat(40), 'Umbratic'],
+    ['windows', true], ['windows', true],
+  ]);
+
+  assert.equal(state.go({skipBuild: true, publish: true}, 'win32').published, true);
+  assert.throws(() => state.go({skipBuild: true}, 'darwin'), /already published/);
 });
 
 test('stops before building on a wrong version, missing notes, uncommitted changes, another branch or another commit', t => {
@@ -148,7 +181,7 @@ test('stops before building on a wrong version, missing notes, uncommitted chang
   state.branch = `release/${state.version}`;
   state.go({architecture: 'arm64'});
   state.commit = 'd'.repeat(40);
-  assert.throws(() => state.go(), /started from commit/);
+  assert.throws(() => state.go({}, 'win32'), /started from commit/);
   assert.throws(() => state.go({skipBuild: true, noUpload: true}), /Run again without --skip-build/);
   assert.equal(state.builds.length, 1);
 });
@@ -160,23 +193,30 @@ test('a commit GitHub does not have yet is not released', t => {
   assert.equal(state.release, null);
 });
 
-test('--no-upload never contacts GitHub', t => {
+test('--no-upload never contacts GitHub on macOS or Windows', t => {
   const state = fixture(t);
-  const result = state.go({noUpload: true, architecture: 'x64'});
-  assert.equal(result.uploaded, false);
-  assert.deepEqual(result.packages.map(item => item.name), packageNames('macos-x64').flatMap(name => [name, `${name}.sha256`]));
+  const mac = state.go({noUpload: true, architecture: 'x64'}, 'darwin');
+  assert.equal(mac.uploaded, false);
+  assert.deepEqual(mac.packages.map(item => item.name), packageNames('macos-x64').flatMap(name => [name, `${name}.sha256`]));
+  const win = state.go({noUpload: true, architecture: 'arm64', unsigned: true}, 'win32');
+  assert.equal(win.uploaded, false);
+  assert.deepEqual(win.packages.map(item => item.name), packageNames('windows-arm64').flatMap(name => [name, `${name}.sha256`]));
   assert.equal(state.release, null);
   assert.deepEqual(state.writes, []);
 });
 
-test('Mac releases are signed unless a development package is requested', t => {
+test('Mac and Windows releases are signed unless a development package is requested', t => {
   const state = fixture(t);
   state.profile = false;
-  assert.throws(() => state.go({noUpload: true}), /notarytool store-credentials Umbratic/);
+  assert.throws(() => state.go({noUpload: true}, 'darwin'), /notarytool store-credentials Umbratic/);
   state.profile = true; state.identities = '     0 valid identities found\n';
-  assert.throws(() => state.go({noUpload: true}), /No Developer ID Application certificate/);
+  assert.throws(() => state.go({noUpload: true}, 'darwin'), /No Developer ID Application certificate/);
+  state.windowsSignOk = false;
+  assert.throws(() => state.go({noUpload: true}, 'win32'), /az login/);
   assert.equal(state.builds.length, 0);
-  state.go({noUpload: true, unsigned: true, architecture: 'arm64'});
-  assert.deepEqual(state.signing, [[undefined, undefined]]);
-  assert.throws(() => state.go({noUpload: true, skipBuild: true, architecture: 'arm64'}), /No signed macos-arm64 package/);
+  state.go({noUpload: true, unsigned: true, architecture: 'arm64'}, 'darwin');
+  state.go({noUpload: true, unsigned: true, architecture: 'arm64'}, 'win32');
+  assert.deepEqual(state.signing, [[undefined, undefined], ['windows', false]]);
+  assert.throws(() => state.go({noUpload: true, skipBuild: true, architecture: 'arm64'}, 'darwin'), /No signed macos-arm64 package/);
+  assert.throws(() => state.go({noUpload: true, skipBuild: true, architecture: 'arm64'}, 'win32'), /No signed windows-arm64 package/);
 });
