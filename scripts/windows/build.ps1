@@ -21,6 +21,17 @@ if (-not $vsInstalls) { throw 'Visual Studio 2022 with C++ tools is required. Ru
 # The MSIX packaging project needs the DesktopBridge targets.
 $vs = $vsInstalls | Where-Object { Test-Path (Join-Path $_ 'MSBuild\Microsoft\DesktopBridge\Microsoft.DesktopBridge.props') } | Select-Object -First 1
 if (-not $vs) { throw 'No Visual Studio 2022 install has the Windows app packaging tools (MSBuild\Microsoft\DesktopBridge). Run scripts/windows/bootstrap.ps1.' }
+function Find-Command([string]$Name) {
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd) { throw "Required tool '$Name' was not found on PATH." }
+    return $cmd.Source
+}
+$node = Find-Command 'node'
+$npm = Find-Command 'npm'
+$npx = Find-Command 'npx'
+$cargo = Find-Command 'cargo'
+$rustup = Find-Command 'rustup'
+
 $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
 & cmd.exe /d /s /c "call `"$devcmd`" -no_logo -arch=x64 -host_arch=x64 && set" | ForEach-Object {
     if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process') }
@@ -33,18 +44,18 @@ function Run([string]$Exe, [string[]]$Arguments) {
 New-Item -ItemType Directory -Path (Join-Path $root 'build\windows') -Force | Out-Null
 Push-Location $root
 try {
-    Run 'node.exe' @('scripts/ci/check-version.mjs')
-    if (-not $SkipNpmInstall) { Run 'npm.cmd' @('ci', '--no-audit', '--no-fund') }
-    Run 'rustup.exe' @('target', 'add', $rustTarget)
+    Run $node @('scripts/ci/check-version.mjs')
+    if (-not $SkipNpmInstall) { Run $npm @('ci', '--no-audit', '--no-fund') }
+    Run $rustup @('target', 'add', $rustTarget)
     # The offline notice collector needs all target dependency metadata.
-    Run 'cargo.exe' @('fetch', '--locked', '--target', $rustTarget)
+    Run $cargo @('fetch', '--locked', '--target', $rustTarget)
     if (-not $SkipTests) {
-        Run 'cargo.exe' @('test', '--workspace', '--locked')
-        Run 'npm.cmd' @('run', 'typecheck')
-        Run 'npm.cmd' @('run', 'test:ui')
-        Run 'npm.cmd' @('run', 'test:native')
+        Run $cargo @('test', '--workspace', '--locked')
+        Run $npm @('run', 'typecheck')
+        Run $npm @('run', 'test:ui')
+        Run $npm @('run', 'test:native')
     }
-    Run 'cargo.exe' @('build', '--locked', '--release', '--target', $rustTarget, '-p', 'umbratic-engine')
+    Run $cargo @('build', '--locked', '--release', '--target', $rustTarget, '-p', 'umbratic-engine')
     $engineBinary = Join-Path $root "target\$rustTarget\release\umbratic-engine.exe"
     if (-not (Test-Path -LiteralPath $engineBinary)) { throw "Built engine binary not found at $engineBinary." }
     Copy-Item -LiteralPath $engineBinary -Destination (Join-Path $root 'apps\windows\Umbratic\umbratic-engine.exe') -Force
@@ -52,8 +63,8 @@ try {
     $bundle = Join-Path $root 'apps\windows\Umbratic\Bundle'
     if (Test-Path -LiteralPath $bundle) { Remove-Item -LiteralPath $bundle -Recurse -Force }
     New-Item -ItemType Directory -Path $bundle -Force | Out-Null
-    Run 'npx.cmd' @('--no-install', 'react-native', 'bundle', '--entry-file', 'index.js', '--platform', 'windows', '--dev', 'false', '--minify', 'true', '--bundle-output', (Join-Path $bundle 'index.windows.bundle'), '--assets-dest', $bundle)
-    Run 'npx.cmd' @('--no-install', '@react-native-community/cli', 'autolink-windows', '--sln', 'apps\windows\Umbratic.sln', '--proj', 'apps\windows\Umbratic\Umbratic.vcxproj')
+    Run $npx @('--no-install', 'react-native', 'bundle', '--entry-file', 'index.js', '--platform', 'windows', '--dev', 'false', '--minify', 'true', '--bundle-output', (Join-Path $bundle 'index.windows.bundle'), '--assets-dest', $bundle)
+    Run $npx @('--no-install', '@react-native-community/cli', 'autolink-windows', '--sln', 'apps\windows\Umbratic.sln', '--proj', 'apps\windows\Umbratic\Umbratic.vcxproj')
     $msbuild = Join-Path $vs 'MSBuild\Current\Bin\MSBuild.exe'
     $packages = Join-Path $root "build\windows\packages\$Architecture\"
     Run $msbuild @('apps\windows\Umbratic.sln', '/restore', '/m', "/p:Configuration=$Configuration", "/p:Platform=$nativePlatform", '/p:AppxBundle=Never', "/p:AppxBundlePlatforms=$nativePlatform", '/p:AppxPackageSigningEnabled=false', '/p:GenerateAppxPackageOnBuild=true', '/p:UapAppxPackageBuildMode=SideloadOnly', "/p:AppxPackageDir=$packages", '/verbosity:minimal', "/bl:build\windows\build-$Architecture-$Configuration.binlog")
