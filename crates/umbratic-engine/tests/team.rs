@@ -329,14 +329,14 @@ async fn chat(engine: &Arc<Engine>, workstream: &str) -> Vec<Value> {
     ask(engine, "workstreams.open", json!({"id": workstream})).await["messages"].as_array().cloned().unwrap()
 }
 
-/// The verdicts QA gave one worker in a run, in order.
+/// The verdicts the reviewer gave one worker in a run, in order.
 fn verdicts<'a>(messages: &'a [Value], run: &Value, worker: &str) -> Vec<&'a str> {
     let reviews = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "review" && message["to"] == json!([worker]));
     reviews.map(|review| review["verdict"].as_str().unwrap()).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
+async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     let scratch = tempfile::tempdir().unwrap();
     let place = |name: &str| {
         let place = scratch.path().join(name);
@@ -422,22 +422,22 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     std::fs::write(state.join("folder"), snapshot["folders"][0]["path"].as_str().unwrap()).unwrap();
     // Each seat has an effort; worker-2's is one its model does not take, and a team kept before efforts has none.
     let team = json!({
-        "orchestrator": {"provider": "antigravity", "model": "default"},
+        "lead": {"provider": "antigravity", "model": "default"},
         "workers": [{"provider": "codex", "model": "gpt-stand-in", "effort": "high"}, {"provider": "claude", "model": "default", "effort": "ultra"}],
-        "qa": {"provider": "claude", "model": "haiku", "effort": "max"},
+        "reviewer": {"provider": "claude", "model": "haiku", "effort": "max"},
         "access": "auto",
     });
     let set = ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
     let efforts: Vec<&str> = set["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["effort"].as_str().unwrap()).collect();
     assert_eq!(efforts, ["default", "high", "ultra", "max"]);
 
-    // One request: the orchestrator says what it is starting and hands out two tasks, QA sends the first back once,
+    // One request: the lead says what it is starting and hands out two tasks, the reviewer sends the first back once,
     // and the answer comes last.
     let messages = request(&engine, &workstream, "Ship the feature").await;
     let run = &messages[0]["runId"];
     let said = |from: &str, kind: &str| messages.iter().filter(|message| message["from"] == from && message["kind"] == kind).collect::<Vec<_>>();
     assert_eq!((messages[0]["from"].as_str(), messages[0]["main"].as_bool()), (Some("user"), Some(true)));
-    let tasks = said("orchestrator", "task");
+    let tasks = said("lead", "task");
     assert_eq!(
         tasks.iter().map(|task| (&task["to"][0], &task["body"])).collect::<Vec<_>>(),
         [(&json!("worker-1"), &json!("Do part one.")), (&json!("worker-2"), &json!("Do part two."))]
@@ -447,24 +447,21 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
         ["Did part one, first try.", "Did part one again, with tests. Fixed."]
     );
     assert_eq!(said("worker-2", "report").len(), 1);
-    assert!(said("worker-1", "report").iter().all(|report| report["to"] == json!(["qa"]) && report["main"] == false));
+    assert!(said("worker-1", "report").iter().all(|report| report["to"] == json!(["reviewer"]) && report["main"] == false));
     assert_eq!(verdicts(&messages, run, "worker-1"), ["fail", "pass"]);
     assert_eq!(verdicts(&messages, run, "worker-2"), ["pass"]);
     let answer = messages.last().unwrap();
-    assert_eq!((answer["from"].as_str(), answer["to"][0].as_str(), answer["main"].as_bool()), (Some("orchestrator"), Some("user"), Some(true)));
+    assert_eq!((answer["from"].as_str(), answer["to"][0].as_str(), answer["main"].as_bool()), (Some("lead"), Some("user"), Some(true)));
     assert_eq!(answer["body"], "All done: both parts are verified.");
-    // What the orchestrator wrote before its tasks reached the person before the team started.
+    // What the lead wrote before its tasks reached the person before the team started.
     let shown: Vec<&Value> = messages.iter().filter(|message| message["main"] == true).collect();
     assert_eq!(shown.len(), 3);
-    assert_eq!(
-        (shown[1]["from"].as_str(), shown[1]["to"][0].as_str(), shown[1]["body"].as_str()),
-        (Some("orchestrator"), Some("user"), Some("Two parts, one each."))
-    );
+    assert_eq!((shown[1]["from"].as_str(), shown[1]["to"][0].as_str(), shown[1]["body"].as_str()), (Some("lead"), Some("user"), Some("Two parts, one each.")));
     assert!(shown[1]["seq"].as_i64() < tasks[0]["seq"].as_i64());
     assert!(messages.iter().all(|message| message["runId"] == *run));
-    assert_eq!(answer["author"], json!({"name": "Antigravity", "role": "orchestrator", "provider": "antigravity", "model": "default"}));
+    assert_eq!(answer["author"], json!({"name": "Antigravity", "role": "lead", "provider": "antigravity", "model": "default"}));
     assert_eq!(said("worker-1", "report")[0]["author"]["provider"], "codex");
-    assert_eq!(said("qa", "review")[0]["author"]["model"], "haiku");
+    assert_eq!(said("reviewer", "review")[0]["author"]["model"], "haiku");
 
     // Each CLI got its own headless command line, and continued its agent's session on the agent's next turn.
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
@@ -499,7 +496,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
 
     // What the agents were told names no CLI, no model and no effort: they know each other by handle alone.
     let told = std::fs::read_to_string(state.join("prompts")).unwrap().replace(&scratch.path().display().to_string(), "").to_lowercase();
-    assert!(told.contains("you are @orchestrator") && told.contains("you are @worker-2") && told.contains("you are @qa"), "{told}");
+    assert!(told.contains("you are @lead") && told.contains("you are @worker-2") && told.contains("you are @reviewer"), "{told}");
     for name in ["claude", "codex", "antigravity", "agy", "grok", "gpt", "haiku", "stand-in", "anthropic", "openai", "google", "gemini", "xai"] {
         assert!(!told.contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
@@ -512,7 +509,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
         }
         shown += usize::from(event["event"] == "step");
     }
-    for expected in ["worker-1 Running npm test", "qa Running cargo test", "orchestrator Writing"] {
+    for expected in ["worker-1 Running npm test", "reviewer Running cargo test", "lead Writing"] {
         assert!(notes.iter().any(|note| note == expected), "no `{expected}` in {notes:?}");
     }
 
@@ -530,73 +527,73 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     let reports: Vec<i64> = said("worker-1", "report").iter().map(|report| report["seq"].as_i64().unwrap()).collect();
     let after: Vec<i64> = worker.iter().map(|step| step["after"].as_i64().unwrap()).collect();
     assert!(after[1] < reports[0] && reports[0] <= after[2] && after[3] < reports[1], "{after:?} around {reports:?}");
-    let qa = log("qa").await;
-    assert_eq!(did(&qa), ["tool: Reading app.ts", "tool: Running cargo test", "output: test result: ok. 3 passed"].repeat(3));
-    assert_eq!((&qa[0]["detail"], &qa[1]["detail"], &worker[0]["detail"]), (&json!("src/app.ts"), &Value::Null, &Value::Null));
+    let reviewer = log("reviewer").await;
+    assert_eq!(did(&reviewer), ["tool: Reading app.ts", "tool: Running cargo test", "output: test result: ok. 3 passed"].repeat(3));
+    assert_eq!((&reviewer[0]["detail"], &reviewer[1]["detail"], &worker[0]["detail"]), (&json!("src/app.ts"), &Value::Null, &Value::Null));
     // What one turn did stays together, whatever arrived while it went on: its steps share one place, before the
     // review the turn ended in.
-    let places: Vec<i64> = qa.iter().map(|step| step["after"].as_i64().unwrap()).collect();
-    let reviews: Vec<i64> = said("qa", "review").iter().map(|review| review["seq"].as_i64().unwrap()).collect();
+    let places: Vec<i64> = reviewer.iter().map(|step| step["after"].as_i64().unwrap()).collect();
+    let reviews: Vec<i64> = said("reviewer", "review").iter().map(|review| review["seq"].as_i64().unwrap()).collect();
     assert_eq!(reviews.len(), 3);
     assert!(
         places.chunks(3).zip(&reviews).all(|(turn, review)| turn.iter().all(|place| *place == turn[0]) && turn[0] < *review),
         "{places:?} before {reviews:?}"
     );
-    assert!(log("orchestrator").await.is_empty());
-    assert_eq!(shown, worker.len() + qa.len() + log("worker-2").await.len());
+    assert!(log("lead").await.is_empty());
+    assert_eq!(shown, worker.len() + reviewer.len() + log("worker-2").await.len());
 
-    // Whoever the person names, it is the orchestrator they write to: it reads the message as it is and decides.
+    // Whoever the person names, it is the lead they write to: it reads the message as it is and decides.
     let messages = request(&engine, &workstream, "@worker-2 Say hello.").await;
     let answer = messages.last().unwrap();
-    assert_eq!((answer["from"].as_str(), answer["main"].as_bool(), answer["body"].as_str()), (Some("orchestrator"), Some(true), Some("Hello.")));
+    assert_eq!((answer["from"].as_str(), answer["main"].as_bool(), answer["body"].as_str()), (Some("lead"), Some(true), Some("Hello.")));
     let asked: Vec<&Value> = messages.iter().filter(|message| message["runId"] == answer["runId"]).collect();
     assert_eq!(asked.len(), 2);
-    assert_eq!((asked[0]["from"].as_str(), &asked[0]["to"]), (Some("user"), &json!(["orchestrator"])));
+    assert_eq!((asked[0]["from"].as_str(), &asked[0]["to"]), (Some("user"), &json!(["lead"])));
 
     // The most workers a team has is a setting: lowering it shortens a team with more, as it is stored too, and the
-    // orchestrator, whose session goes on, is told its team changed at its next turn, once.
+    // The lead, whose session goes on, is told its team changed at its next turn, once.
     let handles =
         |snapshot: &Value| snapshot["workstreams"][0]["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["handle"].clone()).collect::<Vec<_>>();
     let retold =
         |roster: &str| std::fs::read_to_string(state.join("prompts")).unwrap().matches(&format!("The team changed. Your team is now: {roster}.")).count();
-    assert_eq!(retold("@worker-1, @qa"), 0);
+    assert_eq!(retold("@worker-1, @reviewer"), 0);
     ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;
-    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "qa"]);
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["lead", "worker-1", "reviewer"]);
     let refused = engine.call("workstreams.setTeam", &json!({"id": workstream, "team": team})).await.unwrap_err();
     assert_eq!(refused, "A team has between 1 and 1 workers. Settings has the most a team can have.");
     assert!(engine.call("settings.set", &json!({"maxWorkers": 9})).await.is_err());
     ask(&engine, "settings.set", json!({"maxWorkers": 6})).await;
-    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "qa"]);
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["lead", "worker-1", "reviewer"]);
     request(&engine, &workstream, "Hello there").await;
     request(&engine, &workstream, "Hello again").await;
-    assert_eq!(retold("@worker-1, @qa"), 1);
+    assert_eq!(retold("@worker-1, @reviewer"), 1);
     ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
-    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["orchestrator", "worker-1", "worker-2", "qa"]);
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["lead", "worker-1", "worker-2", "reviewer"]);
 
-    // With one round of QA, a result QA fails goes back to the orchestrator as it is.
-    ask(&engine, "settings.set", json!({"qaRounds": 1})).await;
+    // With one round of the reviewer, a result the reviewer fails goes back to the lead as it is.
+    ask(&engine, "settings.set", json!({"reviewRounds": 1})).await;
     let messages = request(&engine, &workstream, "Ship the feature").await;
     assert_eq!(verdicts(&messages, &messages.last().unwrap()["runId"], "worker-1"), ["fail"]);
     assert_eq!(messages.last().unwrap()["body"], "All done: both parts are verified.");
 
-    // A worker who tells QA that the task itself has to change goes straight back to the orchestrator.
-    ask(&engine, "settings.set", json!({"qaRounds": 5})).await;
+    // A worker who tells the reviewer that the task itself has to change goes straight back to the lead.
+    ask(&engine, "settings.set", json!({"reviewRounds": 5})).await;
     let messages = request(&engine, &workstream, "Ship part three").await;
     let run = &messages.last().unwrap()["runId"];
     assert_eq!(verdicts(&messages, run, "worker-1"), ["fail"]);
     let reports: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "report").collect();
     assert_eq!(
         reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
-        [("qa", "Did part three."), ("orchestrator", "BLOCKED: the task has to change before this can pass."),]
+        [("reviewer", "Did part three."), ("lead", "BLOCKED: the task has to change before this can pass."),]
     );
 
-    // A worker whose CLI fails shows the person why; the orchestrator hears only that the turn did not finish.
+    // A worker whose CLI fails shows the person why; the lead hears only that the turn did not finish.
     let messages = request(&engine, &workstream, "Ship part four").await;
     let run = &messages.last().unwrap()["runId"];
     let failed: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "error").collect();
     assert_eq!(failed[0]["from"], "worker-1");
     assert!(failed[0]["body"].as_str().unwrap().starts_with("Codex could not run: error: model gpt-stand-in is overloaded"), "{failed:?}");
-    assert_eq!(retold("@worker-1, @worker-2, @qa"), 1);
+    assert_eq!(retold("@worker-1, @worker-2, @reviewer"), 1);
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
     assert!(told.contains("### worker-1 could not do the task\n\nTheir turn could not finish."), "{told}");
     for name in ["codex", "gpt", "overloaded"] {
@@ -606,9 +603,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     // The fourth CLI takes its prompt inside an option and writes its answer in pieces; what it wrote after its last
     // tool is the answer, and its next turn continues its session.
     let on_grok = json!({
-        "orchestrator": {"provider": "grok", "model": "grok-stand-in", "effort": "high"},
+        "lead": {"provider": "grok", "model": "grok-stand-in", "effort": "high"},
         "workers": [{"provider": "grok", "model": "default"}],
-        "qa": null,
+        "reviewer": null,
         "access": "read",
     });
     ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": on_grok})).await;

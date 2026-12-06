@@ -177,9 +177,9 @@ pub enum ExtensionAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    Orchestrator,
+    Lead,
     Worker,
-    Qa,
+    Reviewer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,9 +201,9 @@ pub struct Seat {
 /// A team as the person chose it and as it is stored.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TeamChoice {
-    pub orchestrator: Seat,
+    pub lead: Seat,
     pub workers: Vec<Seat>,
-    pub qa: Option<Seat>,
+    pub reviewer: Option<Seat>,
     pub access: Access,
 }
 
@@ -256,7 +256,7 @@ pub enum Theme {
 pub struct Settings {
     pub theme: Theme,
     pub send_with_enter: bool,
-    pub qa_rounds: usize,
+    pub review_rounds: usize,
     /// The most workers a team has. Lowering it shortens every team with more workers to its first ones.
     pub max_workers: usize,
     pub access: Access,
@@ -271,7 +271,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub const MOST_QA_ROUNDS: usize = 5;
+    pub const MOST_REVIEW_ROUNDS: usize = 5;
     pub const MOST_WORKERS: usize = 8;
     const MOST_SHORTCUTS: usize = 64;
     const LONGEST_CHORD: usize = 40;
@@ -283,8 +283,8 @@ impl Settings {
 
     /// Says what is wrong with settings the interface sent, if anything is.
     pub fn check(&self) -> Result<(), String> {
-        if !(1..=Self::MOST_QA_ROUNDS).contains(&self.qa_rounds) {
-            return Err(format!("QA can send work back between 1 and {} times.", Self::MOST_QA_ROUNDS));
+        if !(1..=Self::MOST_REVIEW_ROUNDS).contains(&self.review_rounds) {
+            return Err(format!("The reviewer can send work back between 1 and {} times.", Self::MOST_REVIEW_ROUNDS));
         }
         if !(1..=Self::MOST_WORKERS).contains(&self.max_workers) {
             return Err(format!("A team can have between 1 and {} workers.", Self::MOST_WORKERS));
@@ -315,7 +315,7 @@ impl Default for Settings {
         Settings {
             theme: Theme::System,
             send_with_enter: true,
-            qa_rounds: 3,
+            review_rounds: 3,
             max_workers: 6,
             access: Access::Auto,
             check_updates: true,
@@ -443,10 +443,10 @@ pub struct Browse {
 
 /// The person, as a message's `from` or `to`.
 pub const USER: &str = "user";
-pub const ORCHESTRATOR: &str = "orchestrator";
-pub const QA: &str = "qa";
+pub const LEAD: &str = "lead";
+pub const REVIEWER: &str = "reviewer";
 
-/// The agents of a team with their handles: the orchestrator, `worker-1`… up to `most` workers, then `qa`.
+/// The agents of a team with their handles: the lead, `worker-1`… up to `most` workers, then `reviewer`.
 pub fn agents(team: &TeamChoice, most: usize, name: impl Fn(ProviderId) -> String) -> Vec<Agent> {
     let seat = |handle: String, role, seat: &Seat| Agent {
         handle,
@@ -456,8 +456,8 @@ pub fn agents(team: &TeamChoice, most: usize, name: impl Fn(ProviderId) -> Strin
         model: seat.model.clone(),
         effort: seat.effort.clone(),
     };
-    let mut all = vec![seat(ORCHESTRATOR.into(), Role::Orchestrator, &team.orchestrator)];
+    let mut all = vec![seat(LEAD.into(), Role::Lead, &team.lead)];
     all.extend(team.workers.iter().take(most).enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
-    all.extend(team.qa.iter().map(|qa| seat(QA.into(), Role::Qa, qa)));
+    all.extend(team.reviewer.iter().map(|reviewer| seat(REVIEWER.into(), Role::Reviewer, reviewer)));
     all
 }

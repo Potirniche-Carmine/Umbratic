@@ -7,10 +7,10 @@ export const ACCESS: {id: Access; label: string; means: string}[] = [
   {id: 'full', label: 'Full access', means: 'Nothing is blocked. Agents can change anything on this computer.'},
 ];
 
-/** "Orchestrator", "Worker 1", "QA": the tag beside an agent's name, from its handle. */
+/** "Lead", "Worker 1", "Reviewer": the tag beside an agent's name, from its handle. */
 export function roleLabel(handle: string): string {
-  if (handle === 'orchestrator') return 'Orchestrator';
-  if (handle === 'qa') return 'QA';
+  if (handle === 'lead') return 'Lead';
+  if (handle === 'reviewer') return 'Reviewer';
   const worker = /^worker-(\d+)$/.exec(handle);
   if (worker) return `Worker ${worker[1]}`;
   return handle;
@@ -18,47 +18,47 @@ export function roleLabel(handle: string): string {
 
 /** The same tag for a message's author, which keeps only the role: workers are told apart by the handle. */
 export function authorLabel(author: Author, handle: string): string {
-  return author.role === 'worker' ? roleLabel(handle) : author.role === 'qa' ? 'QA' : 'Orchestrator';
+  return author.role === 'worker' ? roleLabel(handle) : author.role === 'reviewer' ? 'Reviewer' : 'Lead';
 }
 
 const seat = (agent: Agent): Seat => ({provider: agent.provider, model: agent.model, effort: agent.effort});
 
 /** What "workstreams.setTeam" takes, from the team a workstream has. */
 export function teamChoice(team: Team): TeamChoice {
-  const orchestrator = team.agents.find(agent => agent.role === 'orchestrator') ?? team.agents[0];
-  const qa = team.agents.find(agent => agent.role === 'qa');
+  const lead = team.agents.find(agent => agent.role === 'lead') ?? team.agents[0];
+  const reviewer = team.agents.find(agent => agent.role === 'reviewer');
   return {
-    orchestrator: seat(orchestrator),
+    lead: seat(lead),
     workers: team.agents.filter(agent => agent.role === 'worker').map(seat),
-    qa: qa ? seat(qa) : null,
+    reviewer: reviewer ? seat(reviewer) : null,
     access: team.access,
   };
 }
 
-/** Agents ordered strictly by role: orchestrator first, workers in seat order, QA last. */
+/** Agents ordered strictly by role: lead first, workers in seat order, the reviewer last. */
 export function orderedAgents(team: Team): Agent[] {
-  const orchestrator = team.agents.filter(agent => agent.role === 'orchestrator');
+  const lead = team.agents.filter(agent => agent.role === 'lead');
   const workers = team.agents.filter(agent => agent.role === 'worker');
-  const qa = team.agents.filter(agent => agent.role === 'qa');
-  return [...orchestrator, ...workers, ...qa];
+  const reviewer = team.agents.filter(agent => agent.role === 'reviewer');
+  return [...lead, ...workers, ...reviewer];
 }
 
-/** Unique providers on the team in strict Orchestrator → Workers → QA order (used for usage rings). */
+/** Unique providers on the team in strict Lead → Workers → Reviewer order (used for usage rings). */
 export function teamProviders(team: Team): ProviderId[] {
   const out: ProviderId[] = [];
   for (const agent of orderedAgents(team)) if (!out.includes(agent.provider)) out.push(agent.provider);
   return out;
 }
 
-/** Provider icons for the composer team pill in strict Orchestrator → Workers → QA order. Collapses to one icon
- * when every seat shares the same provider, otherwise keeps Orchestrator, distinct Workers, and QA in order. */
+/** Provider icons for the composer team pill in strict Lead → Workers → Reviewer order. Collapses to one icon
+ * when every seat shares the same provider, otherwise keeps Lead, distinct Workers, and Reviewer in order. */
 export function teamPillProviders(team: Team): ProviderId[] {
   const ordered = orderedAgents(team);
   const unique = teamProviders(team);
   if (unique.length <= 1) return unique;
   const out: ProviderId[] = [];
-  const orchestrator = ordered.find(agent => agent.role === 'orchestrator');
-  if (orchestrator) out.push(orchestrator.provider);
+  const lead = ordered.find(agent => agent.role === 'lead');
+  if (lead) out.push(lead.provider);
   const seenWorkers: ProviderId[] = [];
   for (const worker of ordered.filter(agent => agent.role === 'worker')) {
     if (!seenWorkers.includes(worker.provider)) {
@@ -66,8 +66,8 @@ export function teamPillProviders(team: Team): ProviderId[] {
       out.push(worker.provider);
     }
   }
-  const qa = ordered.find(agent => agent.role === 'qa');
-  if (qa) out.push(qa.provider);
+  const reviewer = ordered.find(agent => agent.role === 'reviewer');
+  if (reviewer) out.push(reviewer.provider);
   return out;
 }
 

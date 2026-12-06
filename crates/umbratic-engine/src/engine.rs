@@ -1,9 +1,9 @@
 //! The engine itself: it answers the interface's requests and runs the teams.
 //!
-//! A run is what one request from the person sets off. The orchestrator gets the request, whoever it names; each
+//! A run is what one request from the person sets off. The lead gets the request, whoever it names; each
 //! line of its reply that starts with a teammate's handle is a task for that teammate, and what it wrote before the
-//! first of them is shown to the person at once; a worker's report goes to QA until QA passes it; all results of a
-//! round go back to the orchestrator together; a reply with no task in it is the answer.
+//! first of them is shown to the person at once; a worker's report goes to the reviewer until the reviewer passes
+//! it; all results of a round go back to the lead together; a reply with no task in it is the answer.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Extensions, Limit, Message, MessageKind, Provider, ProviderId, Role, Settings,
-    Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, ORCHESTRATOR, USER,
+    Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn};
 use crate::store::{default_team, random_id, Draft, Store};
@@ -107,7 +107,7 @@ type Seat = (String, String);
 struct Run {
     id: String,
     task: JoinHandle<()>,
-    /// What the person wrote while the team was at work: the orchestrator reads it at its next turn.
+    /// What the person wrote while the team was at work: the lead reads it at its next turn.
     waiting: Vec<String>,
 }
 
@@ -118,8 +118,8 @@ struct Context {
     folder: PathBuf,
     team: Vec<Agent>,
     access: Access,
-    /// How often QA may send a worker's result back before the orchestrator gets it as it is.
-    qa_rounds: usize,
+    /// How often the reviewer may send a worker's result back before the lead gets it as it is.
+    review_rounds: usize,
 }
 
 impl Context {
@@ -714,11 +714,11 @@ impl Engine {
         let folder = self.store.folder(&stored.folder_id)?;
         let settings = self.settings()?;
         let team = agents(&stored.team, settings.max_workers, providers::agent_name);
-        let qa_rounds = settings.qa_rounds;
+        let review_rounds = settings.review_rounds;
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(workstream_id) {
-            // The team is at work: the orchestrator reads this at its next turn.
+            // The team is at work: the lead reads this at its next turn.
             Some(run) => {
                 let message = self.store.post(written(workstream_id, &run.id, body))?;
                 run.waiting.push(body.to_owned());
@@ -733,7 +733,7 @@ impl Engine {
                     folder: PathBuf::from(folder.path),
                     team,
                     access: stored.team.access,
-                    qa_rounds,
+                    review_rounds,
                 };
                 let task = tokio::spawn(self.clone().run(context, body.to_owned()));
                 runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new() });
@@ -757,7 +757,7 @@ impl Engine {
             let draft = Draft {
                 workstream_id,
                 run_id: &run.id,
-                from: ORCHESTRATOR,
+                from: LEAD,
                 to: vec![USER.to_owned()],
                 kind: MessageKind::Error,
                 main: true,
@@ -772,7 +772,7 @@ impl Engine {
         self.changed();
     }
 
-    /// Ends a run, unless the person wrote meanwhile: then that is what the orchestrator reads next.
+    /// Ends a run, unless the person wrote meanwhile: then that is what the lead reads next.
     fn finish(&self, workstream_id: &str) -> Vec<String> {
         let mut runs = held(&self.runs);
         let waiting = runs.get_mut(workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
@@ -788,16 +788,16 @@ impl Engine {
         loop {
             let tasks = match self.turn(&context, &context.team[0], &prompt).await {
                 Ok(reply) => {
-                    let tasks = if rounds < team::DELEGATION_ROUNDS { team::delegation(&reply, &context.team, ORCHESTRATOR) } else { Vec::new() };
+                    let tasks = if rounds < team::DELEGATION_ROUNDS { team::delegation(&reply, &context.team, LEAD) } else { Vec::new() };
                     // With no task in it the reply is the answer; with tasks, what comes before them is for the person.
-                    let said = if tasks.is_empty() { reply } else { team::opening(&reply, &context.team, ORCHESTRATOR) };
+                    let said = if tasks.is_empty() { reply } else { team::opening(&reply, &context.team, LEAD) };
                     if !said.is_empty() {
-                        self.say(&context, ORCHESTRATOR, &[USER], MessageKind::Message, true, &said, None);
+                        self.say(&context, LEAD, &[USER], MessageKind::Message, true, &said, None);
                     }
                     tasks
                 }
                 Err(error) => {
-                    self.say(&context, ORCHESTRATOR, &[USER], MessageKind::Error, true, &error, None);
+                    self.say(&context, LEAD, &[USER], MessageKind::Error, true, &error, None);
                     Vec::new()
                 }
             };
@@ -819,16 +819,16 @@ impl Engine {
         }
     }
 
-    /// One task of the orchestrator's from start to end: the agent does it, and a worker's result goes to QA until
-    /// QA passes it.
+    /// One task of the lead's from start to end: the agent does it, and a worker's result goes to the reviewer until
+    /// the reviewer passes it.
     async fn task(self: &Arc<Self>, context: &Context, task: Task) -> Outcome {
-        let from = ORCHESTRATOR;
+        let from = LEAD;
         let handle = task.to.clone();
         let Some(agent) = context.agent(&handle) else {
             return Outcome { handle, report: Err("That teammate is not on the team.".to_owned()), checked: Checked::NotAsked };
         };
         self.say(context, from, &[handle.as_str()], MessageKind::Task, false, &task.body, None);
-        let qa = context.team.iter().find(|other| other.role == Role::Qa).filter(|_| agent.role == Role::Worker);
+        let reviewer = context.team.iter().find(|other| other.role == Role::Reviewer).filter(|_| agent.role == Role::Worker);
         let mut prompt = team::task_prompt(&task.body);
         let mut round = 1;
         let mut sent_back: Option<String> = None;
@@ -840,26 +840,27 @@ impl Engine {
                     return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
                 }
             };
-            let Some(qa) = qa else {
+            let Some(reviewer) = reviewer else {
                 self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
                 return Outcome { handle, report: Ok(report), checked: Checked::NotAsked };
             };
-            // A worker who answers QA that the task itself has to change goes back to whoever gave it, with QA's review.
+            // A worker who answers the reviewer that the task itself has to change goes back to whoever gave it, with
+            // the review.
             if let Some(review) = sent_back.take().filter(|_| team::blocked(&report)) {
                 self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
                 return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(Verdict::Fail, review, round - 1) };
             }
-            self.say(context, &handle, &[qa.handle.as_str()], MessageKind::Report, false, &report, None);
-            let review = match self.turn(context, qa, &team::review_prompt(&handle, &task.body, &report, round)).await {
+            self.say(context, &handle, &[reviewer.handle.as_str()], MessageKind::Report, false, &report, None);
+            let review = match self.turn(context, reviewer, &team::review_prompt(&handle, &task.body, &report, round)).await {
                 Ok(review) => review,
                 Err(error) => {
-                    self.say(context, &qa.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
+                    self.say(context, &reviewer.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
                     return Outcome { handle, report: Ok(report), checked: Checked::Unavailable };
                 }
             };
             let verdict = team::verdict(&review);
-            self.say(context, &qa.handle, &[handle.as_str()], MessageKind::Review, false, &review, Some(verdict));
-            if verdict == Verdict::Pass || round >= context.qa_rounds {
+            self.say(context, &reviewer.handle, &[handle.as_str()], MessageKind::Review, false, &review, Some(verdict));
+            if verdict == Verdict::Pass || round >= context.review_rounds {
                 return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(verdict, review, round) };
             }
             prompt = team::rework_prompt(&review);
@@ -988,9 +989,9 @@ fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<St
     providers::later(newest, installed).then(|| newest.clone())
 }
 
-/// What the person wrote, ready to be kept. It is the orchestrator they write to.
+/// What the person wrote, ready to be kept. It is the lead they write to.
 fn written<'a>(workstream_id: &'a str, run_id: &'a str, body: &'a str) -> Draft<'a> {
-    Draft { workstream_id, run_id, from: USER, to: vec![ORCHESTRATOR.to_owned()], kind: MessageKind::Message, main: true, body, verdict: None, author: None }
+    Draft { workstream_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, verdict: None, author: None }
 }
 
 /// An agent shown as working for as long as its turn lasts, however the turn ends.

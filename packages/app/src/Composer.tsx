@@ -27,9 +27,9 @@ const drafts = new Map<string, string>();
 export type ComposerHandle = {focus: () => void; toggleTeam: () => void};
 
 /**
- * Where the person writes to the orchestrator. With Send with Enter on, Enter sends and Shift-Enter starts a new line;
+ * Where the person writes to the lead. With Send with Enter on, Enter sends and Shift-Enter starts a new line;
  * off, Enter starts a new line and Mod-Enter sends. + puts a file's path in; the team pill opens the team editor.
- * While the team works, the send button stops it, and Enter still sends (the message waits for the orchestrator). On
+ * While the team works, the send button stops it, and Enter still sends (the message waits for the lead). On
  * macOS the field hands over only the keys it is told of (`keyDownEvents`), with exactly their modifiers, so the
  * others stay the field's own.
  */
@@ -195,8 +195,8 @@ export const Composer = forwardRef<ComposerHandle, {
           {`${draft}\u200b`}
         </Text>
       </View>
-      <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder="Message the orchestrator…"
-        placeholderTextColor={colors.placeholder} accessibilityLabel="Message to the orchestrator"
+      <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder="Message the lead…"
+        placeholderTextColor={colors.placeholder} accessibilityLabel="Message to the lead"
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         onKeyPress={onKeyPress} {...desktopKeys}
         onLayout={event => setWidth(event.nativeEvent.layout.width)}

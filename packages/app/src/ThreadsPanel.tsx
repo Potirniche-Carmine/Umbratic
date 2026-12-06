@@ -36,10 +36,10 @@ export type StepsSource = {load: (runId: string, handle: string) => Promise<Step
 
 const NOBODY: Record<string, Activity> = {};
 
-/** Full activity log for the orchestrator, including main messages and tool steps in order. */
-function orchestratorLog(run: Run, steps: Step[]): LogItem[] {
-  const did = steps.filter(step => step.runId === run.id && step.handle === 'orchestrator').sort((a, b) => a.id - b.id);
-  const relevant = run.messages.filter(message => message.from === 'orchestrator' || message.to.includes('orchestrator'));
+/** Full activity log for the lead, including main messages and tool steps in order. */
+function leadLog(run: Run, steps: Step[]): LogItem[] {
+  const did = steps.filter(step => step.runId === run.id && step.handle === 'lead').sort((a, b) => a.id - b.id);
+  const relevant = run.messages.filter(message => message.from === 'lead' || message.to.includes('lead'));
   const items: LogItem[] = [];
   let next = 0;
   let last = 'start';
@@ -196,7 +196,7 @@ function Face({provider, userName, size, working}: {provider?: Provider['id'] | 
   </View>;
 }
 
-/** QA's verdict in a word, with a mark that tells the two apart without its colour. */
+/** The reviewer's verdict in a word, with a mark that tells the two apart without its colour. */
 function Verdict({passed, label}: {passed: boolean; label: string}) {
   const {colors} = useTheme(); const styles = useStyles();
   return <View style={styles.verdict}>
@@ -263,7 +263,7 @@ function RosterView({agents, providers, runs, activity, working, userName, onSel
       <View style={styles.divider} />
 
       {agents.map(agent => {
-        const active = working && (started ? !!activity[agent.handle]?.working : agent.handle === 'orchestrator');
+        const active = working && (started ? !!activity[agent.handle]?.working : agent.handle === 'lead');
         const note = active ? (activity[agent.handle]?.note || (started ? 'Working' : 'Thinking')) : null;
         return <RosterMember key={agent.handle} agent={agent} summary={agentSummary(agent, providers)}
           active={active} note={note} onSelect={() => onSelectAgent(agent.handle)} />;
@@ -276,7 +276,7 @@ function RosterView({agents, providers, runs, activity, working, userName, onSel
           onPress={() => onOpenThreads(latestDelegated.id)}
           style={({hovered, pressed}) => [styles.threadsShortcut, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
           <Text selectable={false} numberOfLines={1} style={styles.shortcutLabel}>Latest delegation</Text>
-          {latestVerdict && <Verdict passed={latestVerdict.passed} label={latestVerdict.passed ? 'QA passed' : 'QA sent work back'} />}
+          {latestVerdict && <Verdict passed={latestVerdict.passed} label={latestVerdict.passed ? 'Reviewer passed' : 'Reviewer sent work back'} />}
           <AnimatedChevron hovered={delegationHovered} color={colors.muted} activeColor={colors.text} size={14} />
         </Hoverable>
       </>}
@@ -374,7 +374,7 @@ function AgentView({handle, run, agents, providers, doing, steps, backLabel, onB
   </>;
 }
 
-/** One message of a thread: a line saying what it is, with QA's verdict marked, and under it what was written. */
+/** One message of a thread: a line saying what it is, with the reviewer's verdict marked, and under it what was written. */
 function Entry({message, reader}: {message: Message; reader: string}) {
   const {colors} = useTheme(); const styles = useStyles();
   const said = caption(message, reader);
@@ -413,7 +413,7 @@ function useSteps(source: StepsSource, runId: string, handle: string): Step[] {
 function AgentLog({run, handle, doing, steps: source}: {run: Run; handle: string; doing?: Activity; steps: StepsSource}) {
   const {colors} = useTheme(); const styles = useStyles();
   const steps = useSteps(source, run.id, handle);
-  const items = useMemo(() => (handle === 'orchestrator' ? orchestratorLog(run, steps) : agentLog(run, handle, steps)), [run, handle, steps]);
+  const items = useMemo(() => (handle === 'lead' ? leadLog(run, steps) : agentLog(run, handle, steps)), [run, handle, steps]);
   if (!items.length && !doing?.working) {
     return <View style={styles.emptyAgent}>
       <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this run.</Text>

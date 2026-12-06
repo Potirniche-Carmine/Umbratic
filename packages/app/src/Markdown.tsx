@@ -83,7 +83,7 @@ export function namesFile(code: string): boolean {
 }
 
 /** The handles a team has: only these are a teammate's name in a text, not any word after an @. */
-const HANDLE = /^(orchestrator|qa|worker-\d+)$/;
+const HANDLE = /^(lead|reviewer|worker-\d+)$/;
 
 /** The runs of a line of text, each drawn with its style. */
 export function inline(text: string, styles: InlineStyles, key = '', onMentionPress?: (handle: string) => void): ReactNode[] {

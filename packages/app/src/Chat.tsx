@@ -41,7 +41,7 @@ export function Pulse() {
 }
 
 /**
- * The choices under a question of the orchestrator's. Pressing one sends it as the person's answer. Once the person
+ * The choices under a question of the lead's. Pressing one sends it as the person's answer. Once the person
  * has answered, by a choice or in their own words, the choices stay as they were asked, with the one taken marked.
  */
 function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string | null; onChoose?: (choice: string) => void}) {
@@ -68,7 +68,7 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
 }
 
 /**
- * One message of the main chat, on the line of its thread: the request, what the orchestrator said it is starting,
+ * One message of the main chat, on the line of its thread: the request, what the lead said it is starting,
  * and its answer hang on one line down the faces, so what belongs together reads as one. `head` draws the face and
  * the name over it: the first of several from the same sender has it, the ones after sit under it. `first` and
  * `last` say where the thread's line begins and ends. `answer` is what the person wrote back next, or null when they
@@ -128,11 +128,11 @@ function LiveLine({activity, agents, onOpenAgent, onOpenThreads}: {
   activity: Record<string, Activity>; agents: Agent[]; onOpenAgent: (handle: string) => void; onOpenThreads: () => void;
 }) {
   const busy = agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle);
-  // Before the engine has said who is at work, the orchestrator is reading the message.
+  // Before the engine has said who is at work, the lead is reading the message.
   const text = busy.length > 1 ? `${names(busy)} are working`
     : busy.length ? `${roleLabel(busy[0])} · ${activity[busy[0]]?.note || 'Working'}`
-      : 'Orchestrator · Thinking';
-  return <Line live text={text} onPress={() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'orchestrator'))} />;
+      : 'Lead · Thinking';
+  return <Line live text={text} onPress={() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'lead'))} />;
 }
 
 /** What the chat draws, top to bottom: a message, or the steps between two of them. */
@@ -146,7 +146,7 @@ type Thread = {key: string; blocks: Block[]};
 
 /**
  * The main chat of the open workstream, newest at the bottom, a thread for each request: what the person asked, a
- * line for each step the team took, and what the orchestrator answered, on one line down the page. It follows new
+ * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
 export function Chat({workstream, messages, activity, userName, onSend, onOpenThreads, onOpenAgent}: {

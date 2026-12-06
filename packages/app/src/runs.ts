@@ -15,14 +15,15 @@ export function groupRuns(messages: Message[]): Run[] {
   return [...runs.values()];
 }
 
-const lead = (handle: string) => handle !== 'orchestrator' && handle !== 'user';
+/** Whether it is one of the team the lead hands work to. */
+const led = (handle: string) => handle !== 'lead' && handle !== 'user';
 
 /** The sub-agents a run's delegation went through, in the order they first appear. */
 export function subAgents(run: Run): string[] {
   const out: string[] = [];
   for (const message of run.messages) {
     if (message.main) continue;
-    for (const handle of [message.from, ...message.to]) if (lead(handle) && !out.includes(handle)) out.push(handle);
+    for (const handle of [message.from, ...message.to]) if (led(handle) && !out.includes(handle)) out.push(handle);
   }
   return out;
 }
@@ -32,14 +33,14 @@ export function thread(run: Run, handle: string): Message[] {
   return run.messages.filter(message => !message.main && (message.from === handle || message.to.includes(handle)));
 }
 
-/** QA's verdict on the run: passed when the last review of every reviewed worker passed. Null without reviews. */
+/** The reviewer's verdict on the run: passed when the last review of every reviewed worker passed. Null without reviews. */
 export function review(run: Run): {passed: boolean; by: string} | null {
   const reviews = run.messages.filter(message => message.kind === 'review');
   if (!reviews.length) return null;
   const last = new Map<string, Message>();
   for (const item of reviews) last.set(item.to[0] ?? '', item);
   const passed = [...last.values()].every(item => item.verdict === 'pass');
-  return {passed, by: reviews[reviews.length - 1].author?.name ?? 'QA'};
+  return {passed, by: reviews[reviews.length - 1].author?.name ?? 'Reviewer'};
 }
 
 /** "Worker 1", "Worker 1 and Worker 2", "Worker 1, Worker 2 and Worker 3". */
@@ -71,15 +72,15 @@ export function timeline(run: Run): Moment[] {
         starting.text = `${names(starting.handles)} started`;
         break;
       case 'report':
-        if (to === 'qa') step(message, `${roleLabel(message.from)} sent its work to QA`, message.from);
+        if (to === 'reviewer') step(message, `${roleLabel(message.from)} sent its work to the reviewer`, message.from);
         else if (/^\s*BLOCKED:/.test(message.body)) step(message, `${roleLabel(message.from)} says the task has to change`, message.from);
         else step(message, `${roleLabel(message.from)} finished`, message.from);
         break;
       case 'review':
-        step(message, message.verdict === 'pass' ? `QA passed ${roleLabel(to)}'s work` : `QA sent ${roleLabel(to)}'s work back`, to);
+        step(message, message.verdict === 'pass' ? `The reviewer passed ${roleLabel(to)}'s work` : `The reviewer sent ${roleLabel(to)}'s work back`, to);
         break;
       case 'error':
-        if (message.from === 'qa' && lead(to)) step(message, `QA could not check ${roleLabel(to)}'s work`, 'qa');
+        if (message.from === 'reviewer' && led(to)) step(message, `The reviewer could not check ${roleLabel(to)}'s work`, 'reviewer');
         else step(message, `${roleLabel(message.from)} could not finish`, message.from);
         break;
       default:
@@ -92,7 +93,7 @@ export function timeline(run: Run): Moment[] {
 const QUESTION = /^[*_\s]*QUESTION:[*_\s]*(.*?)[*_\s]*$/i;
 const CHOICE = /^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$/;
 
-/** One choice under a question: what the person picks, and what picking it means, when the orchestrator said. */
+/** One choice under a question: what the person picks, and what picking it means, when the lead said. */
 export type Choice = {label: string; detail: string};
 
 /** `SQLite (recommended): one file, nothing to install`, with the label in bold or not and a dash for the colon. */
@@ -106,7 +107,7 @@ function choiceOf(text: string): Choice {
 }
 
 /**
- * A question the orchestrator ends its answer with, as it is told to: a line that starts with `QUESTION:` and the
+ * A question the lead ends its answer with, as it is told to: a line that starts with `QUESTION:` and the
  * choices under it as a list. `before` is what the answer says above the question: why it is asked. Null for an
  * answer that ends any other way, which is drawn as it was written.
  */
@@ -134,7 +135,7 @@ export function chosen(label: string): string {
   return label.replace(RECOMMENDED, '').trim();
 }
 
-/** Whether the orchestrator marked a choice as the one it recommends. */
+/** Whether the lead marked a choice as the one it recommends. */
 export function recommended(label: string): boolean {
   return RECOMMENDED.test(label);
 }
@@ -149,7 +150,7 @@ export function caption(message: Message, reader?: string): {text: string; tone:
     case 'task': return {text: `Task from ${who(message.from)}`, tone: 'plain'};
     case 'report': return {text: reader && message.to.includes(reader) ? `Report from ${who(message.from)}` : `Report to ${others(message.to)}`, tone: 'plain'};
     case 'review': {
-      const review = message.from === reader ? `Review of ${others(message.to)}` : 'QA review';
+      const review = message.from === reader ? `Review of ${others(message.to)}` : 'Review';
       return message.verdict === 'pass' ? {text: `${review} · Passed`, tone: 'pass'} : {text: `${review} · Sent back`, tone: 'fail'};
     }
     case 'error': return {text: 'Error', tone: 'error'};
@@ -170,7 +171,7 @@ export function reviewBody(body: string): string {
 
 /**
  * The message body as a sub-agent thread card shows it: strips redundant routing lines that the card header already
- * states (such as a standalone `@qa` line at the top of a report, or a bare `VERDICT:` line at the end of a review).
+ * states (such as a standalone `@reviewer` line at the top of a report, or a bare `VERDICT:` line at the end of a review).
  */
 export function threadBody(message: Message): string {
   if (message.kind === 'review') return reviewBody(message.body);

@@ -10,17 +10,17 @@ const providers = [
 ];
 const agent = (handle, role, provider, model, effort) => ({handle, role, name: provider, provider, model, effort});
 const team = {access: 'auto', agents: [
-  agent('orchestrator', 'orchestrator', 'claude', 'fable', 'max'),
+  agent('lead', 'lead', 'claude', 'fable', 'max'),
   agent('worker-1', 'worker', 'claude', 'haiku', 'high'),
   agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon', 'xhigh'),
-  agent('qa', 'qa', 'antigravity', 'gemini-4-plain', 'default'),
+  agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'),
 ]};
 
 test('a team goes back to the engine with each seat\'s model and effort', () => {
   assert.deepEqual(teamChoice(team), {
-    orchestrator: {provider: 'claude', model: 'fable', effort: 'max'},
+    lead: {provider: 'claude', model: 'fable', effort: 'max'},
     workers: [{provider: 'claude', model: 'haiku', effort: 'high'}, {provider: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh'}],
-    qa: {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'},
+    reviewer: {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'},
     access: 'auto',
   });
   assert.deepEqual(teamPillProviders(team), ['claude', 'claude', 'antigravity', 'antigravity']);
@@ -32,7 +32,7 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'}, providers), []);
   assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt', effort: 'default'}, providers), []);
   assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'fable', effort: 'medium'});
-  assert.equal(agentSummary({...agent('orchestrator', 'orchestrator', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Claude Fable Extra');
+  assert.equal(agentSummary({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Claude Fable Extra');
 });
 
 test('efforts read as words, also one a CLI adds later', () => {

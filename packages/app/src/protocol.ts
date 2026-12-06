@@ -142,7 +142,7 @@ export type Extend = {
   target?: string;
 };
 
-export type Role = 'orchestrator' | 'worker' | 'qa';
+export type Role = 'lead' | 'worker' | 'reviewer';
 
 /** What a team's agents may do unattended in their folder: only read, each CLI's own auto mode, or everything. */
 export type Access = 'read' | 'auto' | 'full';
@@ -151,10 +151,10 @@ export type Access = 'read' | 'auto' | 'full';
 export type Seat = {provider: ProviderId; model: string; effort: string};
 
 /** What "workstreams.setTeam" takes. */
-export type TeamChoice = {orchestrator: Seat; workers: Seat[]; qa: Seat | null; access: Access};
+export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access};
 
 export type Agent = Seat & {
-  /** What follows the @: "orchestrator", "worker-1", "worker-2", "qa". */
+  /** What follows the @: "lead", "worker-1", "worker-2", "reviewer". */
   handle: string;
   role: Role;
   /** The provider's `agent` name. */
@@ -162,7 +162,7 @@ export type Agent = Seat & {
 };
 
 /**
- * The orchestrator first, then the workers in order, then QA when there is one. Only the person sees who sits where:
+ * The lead first, then the workers in order, then the reviewer when there is one. Only the person sees who sits where:
  * the agents are told each other's handles and nothing of the CLI, model or effort behind one.
  */
 export type Team = {agents: Agent[]; access: Access};
@@ -189,8 +189,8 @@ export type Settings = {
   theme: Theme;
   /** Enter sends and Shift+Enter starts a line; off, Enter starts a line and Mod+Enter sends. */
   sendWithEnter: boolean;
-  /** How often QA may send a worker's result back before the orchestrator gets it unverified: 1 to 5. */
-  qaRounds: number;
+  /** How often the reviewer may send a worker's result back before the lead gets it unverified: 1 to 5. */
+  reviewRounds: number;
   /** The most workers a team has, 1 to 8. Lowering it shortens every team with more workers to its first ones. */
   maxWorkers: number;
   /** The access the team of a new folder starts with. */
@@ -223,11 +223,11 @@ export type Snapshot = {
 };
 
 /**
- * - `message`: the main chat. From the person, or the orchestrator's to the person: what it says as it hands work
+ * - `message`: the main chat. From the person, or the lead's to the person: what it says as it hands work
  *   out, and its answer.
  * - `task`: work handed to an agent (`to` is that agent).
- * - `report`: what a worker did (`to` is QA when the team has one, otherwise whoever asked).
- * - `review`: QA's verdict on a report (`to` is the worker, `verdict` is set).
+ * - `report`: what a worker did (`to` is the reviewer when the team has one, otherwise whoever asked).
+ * - `review`: the reviewer's verdict on a report (`to` is the worker, `verdict` is set).
  * - `error`: a turn that could not run or failed.
  */
 export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error';
@@ -337,7 +337,7 @@ export type Methods = {
   'steps': {params: {workstreamId: string; runId: string; handle: string}; result: Step[]};
   /** Marks it read, for replies that arrive while it is on screen. */
   'workstreams.read': {params: {id: string}; result: null};
-  /** The person writes in a workstream: to its orchestrator, whoever the message names. */
+  /** The person writes in a workstream: to its lead, whoever the message names. */
   'send': {params: {workstreamId: string; body: string}; result: Message};
   /** Stops the team's work in a workstream. */
   'stop': {params: {workstreamId: string}; result: null};

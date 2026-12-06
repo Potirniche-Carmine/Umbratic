@@ -57,7 +57,7 @@ function Select({label, value, options, onChange, style, menu = 176}: {
 
 
 /**
- * The team of the open workstream, above the team pill: the orchestrator, the workers, QA, each a provider, a model
+ * The team of the open workstream, above the team pill: the lead, the workers, the reviewer, each a provider, a model
  * and an effort, and what the team may do on this computer. Every change is saved at once. `most` is how many
  * workers Settings lets a team have.
  */
@@ -81,10 +81,10 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
     const efforts = effortsOf(next, providers);
     return efforts.includes(seat.effort) ? next : {...next, effort: preferredEffort(efforts)};
   };
-  const firstSeat = (): Seat => (connected[0] ? seatOn(connected[0]) : choice.orchestrator);
-  /** QA on another provider than the orchestrator's when one is connected: a second opinion. */
-  const qaSeat = (): Seat => {
-    const other = connected.find(provider => provider.id !== choice.orchestrator.provider);
+  const firstSeat = (): Seat => (connected[0] ? seatOn(connected[0]) : choice.lead);
+  /** The reviewer on another provider than the lead's when one is connected: a second opinion. */
+  const reviewerSeat = (): Seat => {
+    const other = connected.find(provider => provider.id !== choice.lead.provider);
     return other ? seatOn(other) : firstSeat();
   };
 
@@ -107,7 +107,7 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
   };
 
   return <Popover anchor={anchor} above width={560} offset={10} label="Team" onClose={onClose} style={styles.panel}>
-    {row('orchestrator', 'Orchestrator', choice.orchestrator, seat => update({orchestrator: seat}))}
+    {row('lead', 'Lead', choice.lead, seat => update({lead: seat}))}
     {choice.workers.map((seat, index) => row(`worker-${index}`, `Worker ${index + 1}`, seat,
       next => update({workers: choice.workers.map((item, at) => (at === index ? next : item))}),
       choice.workers.length > 1 ? () => update({workers: choice.workers.filter((_, at) => at !== index)}) : undefined))}
@@ -118,10 +118,10 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
         onPress={() => update({workers: [...choice.workers, choice.workers[choice.workers.length - 1] ?? firstSeat()]})} />
     </View>
     <View style={styles.rule} />
-    <View style={styles.qa}>
-      <Toggle label="QA checks workers' results" value={!!choice.qa} onChange={on => update({qa: on ? qaSeat() : null})} />
+    <View style={styles.reviewer}>
+      <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} onChange={on => update({reviewer: on ? reviewerSeat() : null})} />
     </View>
-    {choice.qa && row('qa', 'QA', choice.qa, seat => update({qa: seat}))}
+    {choice.reviewer && row('reviewer', 'Reviewer', choice.reviewer, seat => update({reviewer: seat}))}
     <View style={styles.rule} />
     <Text selectable={false} style={styles.heading}>Access</Text>
     <Segmented label="Access" value={choice.access} options={ACCESS} onChange={access => update({access})} />
@@ -136,7 +136,7 @@ const useStyles = themed(colors => StyleSheet.create({
   removeButton: {width: 22, height: 22},
   add: {flexDirection: 'row', marginLeft: 20, marginTop: 2},
   rule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 10},
-  qa: {paddingVertical: 4},
+  reviewer: {paddingVertical: 4},
   heading: {fontSize: 13, fontWeight: '500', color: colors.text, marginBottom: 8},
   select: {flex: 1, minWidth: 0},
   provider: {flex: 0, width: 116},

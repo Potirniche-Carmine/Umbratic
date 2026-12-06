@@ -88,6 +88,23 @@ impl Store {
         if !has_roster {
             db.execute_batch("alter table sessions add column roster text").map_err(failed)?;
         }
+        // The lead was the orchestrator and the reviewer was QA, by handle `orchestrator` and `qa`. What was kept
+        // under those names is carried over. An agent's CLI session was told the old ones, so the agents of such a
+        // workstream start anew: the chat stays, and each is told its team again at its next turn.
+        db.execute_batch(
+            r#"delete from sessions where workstream_id in (select workstream_id from sessions where handle in ('orchestrator', 'qa'));
+               update workstreams set team = replace(replace(team, '"orchestrator":', '"lead":'), '"qa":', '"reviewer":') where team like '%"orchestrator":%';
+               update messages set sender = 'lead' where sender = 'orchestrator';
+               update messages set sender = 'reviewer' where sender = 'qa';
+               update messages set recipients = replace(replace(recipients, '"orchestrator"', '"lead"'), '"qa"', '"reviewer"')
+                 where recipients like '%"orchestrator"%' or recipients like '%"qa"%';
+               update messages set author = replace(replace(author, '"role":"orchestrator"', '"role":"lead"'), '"role":"qa"', '"role":"reviewer"')
+                 where author like '%"role":"orchestrator"%' or author like '%"role":"qa"%';
+               update steps set handle = 'lead' where handle = 'orchestrator';
+               update steps set handle = 'reviewer' where handle = 'qa';
+               update settings set value = replace(value, '"qaRounds":', '"reviewRounds":') where value like '%"qaRounds":%';"#,
+        )
+        .map_err(failed)?;
         Ok(Store { db: Mutex::new(db) })
     }
 
@@ -365,8 +382,8 @@ fn preferred_effort(efforts: &[String]) -> String {
     efforts.first().cloned().unwrap_or_else(|| DEFAULT.to_owned())
 }
 
-/// The team a first workstream starts with: everything on the first provider that is signed in, and QA on another
-/// one when there is another, each on a concrete model and effort instead of an opaque "default".
+/// The team a first workstream starts with: everything on the first provider that is signed in, and the reviewer on
+/// another one when there is another, each on a concrete model and effort instead of an opaque "default".
 pub fn default_team(providers: &[Provider], access: Access) -> TeamChoice {
     let signed_in: Vec<&Provider> = providers.iter().filter(|provider| provider.signed_in).collect();
     let seat_for = |provider: Option<&Provider>, fallback: ProviderId| {
@@ -381,9 +398,53 @@ pub fn default_team(providers: &[Provider], access: Access) -> TeamChoice {
     let first = signed_in.first().copied();
     let second = signed_in.get(1).copied().or(first);
     TeamChoice {
-        orchestrator: seat_for(first, ProviderId::Claude),
+        lead: seat_for(first, ProviderId::Claude),
         workers: vec![seat_for(first, ProviderId::Claude), seat_for(first, ProviderId::Claude)],
-        qa: Some(seat_for(second, ProviderId::Claude)),
+        reviewer: Some(seat_for(second, ProviderId::Claude)),
         access,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Role, LEAD, REVIEWER};
+
+    /// A workstream kept when the lead was the orchestrator and the reviewer was QA opens under the names they have
+    /// now, with its chat and its steps. Its agents' CLI sessions, which were told the old names, are let go.
+    #[test]
+    fn what_was_kept_under_the_old_names_is_carried_over() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("umbratic.sqlite");
+        Store::open(&file)
+            .unwrap()
+            .db()
+            .execute_batch(
+                r#"insert into folders values ('f', 'atlas', '/atlas', 1);
+                   insert into workstreams (id, folder_id, name, team, created_at) values ('w', 'f', 'Overview',
+                     '{"orchestrator":{"provider":"claude","model":"fable","effort":"high"},"workers":[{"provider":"claude","model":"fable","effort":"low"}],"qa":{"provider":"codex","model":"gpt","effort":"high"},"access":"auto"}', 1);
+                   insert into workstreams (id, folder_id, name, team, created_at) values ('alone', 'f', 'Alone',
+                     '{"orchestrator":{"provider":"claude","model":"fable","effort":"high"},"workers":[],"qa":null,"access":"read"}', 2);
+                   insert into messages values ('m1', 'w', 'r', 1, 'user', '["orchestrator"]', 'message', 1, 'Ask @qa.', null, null, 1);
+                   insert into messages values ('m2', 'w', 'r', 2, 'qa', '["worker-1"]', 'review', 0, 'VERDICT: PASS', 'pass',
+                     '{"name":"Codex","role":"qa","provider":"codex","model":"gpt"}', 2);
+                   insert into sessions (workstream_id, handle, provider, session) values ('w', 'orchestrator', 'claude', 's1'), ('w', 'worker-1', 'claude', 's2');
+                   insert into steps (workstream_id, run_id, handle, after_seq, kind, body, at) values ('w', 'r', 'qa', 1, 'text', 'Reading.', 1);
+                   insert into settings values ('settings', '{"qaRounds":2}');"#,
+            )
+            .unwrap();
+
+        let store = Store::open(&file).unwrap();
+        let team = store.workstream("w").unwrap().team;
+        assert_eq!((team.lead.effort.as_str(), team.reviewer.map(|seat| seat.model), team.workers.len()), ("high", Some("gpt".to_owned()), 1));
+        assert_eq!(store.workstream("alone").unwrap().team.reviewer, None);
+        let messages = store.messages("w").unwrap();
+        // What a person or an agent wrote is theirs and stays as it was written.
+        assert_eq!((messages[0].to.as_slice(), messages[0].body.as_str()), ([LEAD.to_owned()].as_slice(), "Ask @qa."));
+        assert_eq!((messages[1].from.as_str(), messages[1].author.as_ref().map(|author| author.role)), (REVIEWER, Some(Role::Reviewer)));
+        assert_eq!(store.steps("w", "r", REVIEWER).unwrap().len(), 1);
+        assert_eq!(store.session("w", LEAD, ProviderId::Claude).unwrap(), None);
+        assert_eq!(store.session("w", "worker-1", ProviderId::Claude).unwrap(), None);
+        assert_eq!(store.setting("settings").unwrap().as_deref(), Some(r#"{"reviewRounds":2}"#));
     }
 }

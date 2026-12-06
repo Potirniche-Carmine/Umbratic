@@ -6,14 +6,14 @@ let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
 const message = (runId, from, to, kind, main, extra = {}) => ({
   id: `m${++seq}`, workstreamId: 'w1', runId, seq, from, to, kind, main, body: `${kind} from ${from}`, verdict: null,
-  author: from === 'user' ? null : author(from === 'qa' ? 'Codex' : 'Claude', from === 'orchestrator' ? 'orchestrator' : from === 'qa' ? 'qa' : 'worker', from === 'qa' ? 'codex' : 'claude'),
+  author: from === 'user' ? null : author(from === 'reviewer' ? 'Codex' : 'Claude', from === 'lead' ? 'lead' : from === 'reviewer' ? 'reviewer' : 'worker', from === 'reviewer' ? 'codex' : 'claude'),
   at: seq, ...extra,
 });
 
 test('groups messages into runs in the order the runs started, each in sequence', () => {
-  const a1 = message('a', 'user', ['orchestrator'], 'message', true);
-  const b1 = message('b', 'user', ['orchestrator'], 'message', true);
-  const a2 = message('a', 'orchestrator', ['user'], 'message', true);
+  const a1 = message('a', 'user', ['lead'], 'message', true);
+  const b1 = message('b', 'user', ['lead'], 'message', true);
+  const a2 = message('a', 'lead', ['user'], 'message', true);
   const runs = groupRuns([a2, b1, a1]);
   assert.deepEqual(runs.map(run => run.id), ['a', 'b']);
   assert.deepEqual(runs[0].messages.map(item => item.id), [a1.id, a2.id]);
@@ -22,32 +22,32 @@ test('groups messages into runs in the order the runs started, each in sequence'
 
 test('a delegated run lists its sub-agents, threads, verdict and the steps the chat shows', () => {
   const list = [
-    message('r', 'user', ['orchestrator'], 'message', true),
-    message('r', 'orchestrator', ['worker-1'], 'task', false),
-    message('r', 'orchestrator', ['worker-2'], 'task', false),
-    message('r', 'worker-1', ['qa'], 'report', false),
-    message('r', 'qa', ['worker-1'], 'review', false, {verdict: 'fail'}),
-    message('r', 'worker-1', ['qa'], 'report', false),
-    message('r', 'qa', ['worker-1'], 'review', false, {verdict: 'pass'}),
-    message('r', 'worker-2', ['qa'], 'report', false),
-    message('r', 'qa', ['worker-2'], 'review', false, {verdict: 'pass'}),
-    message('r', 'orchestrator', ['user'], 'message', true),
+    message('r', 'user', ['lead'], 'message', true),
+    message('r', 'lead', ['worker-1'], 'task', false),
+    message('r', 'lead', ['worker-2'], 'task', false),
+    message('r', 'worker-1', ['reviewer'], 'report', false),
+    message('r', 'reviewer', ['worker-1'], 'review', false, {verdict: 'fail'}),
+    message('r', 'worker-1', ['reviewer'], 'report', false),
+    message('r', 'reviewer', ['worker-1'], 'review', false, {verdict: 'pass'}),
+    message('r', 'worker-2', ['reviewer'], 'report', false),
+    message('r', 'reviewer', ['worker-2'], 'review', false, {verdict: 'pass'}),
+    message('r', 'lead', ['user'], 'message', true),
   ];
   const [run] = groupRuns(list);
-  assert.deepEqual(subAgents(run), ['worker-1', 'worker-2', 'qa']);
+  assert.deepEqual(subAgents(run), ['worker-1', 'worker-2', 'reviewer']);
   assert.equal(thread(run, 'worker-1').length, 5);
   assert.deepEqual(review(run), {passed: true, by: 'Codex'});
   const shown = timeline(run);
   assert.deepEqual(shown.map(moment => (moment.type === 'message' ? moment.message.from : moment.text)), [
     'user',
     'Worker 1 and Worker 2 started',
-    'Worker 1 sent its work to QA',
-    "QA sent Worker 1's work back",
-    'Worker 1 sent its work to QA',
-    "QA passed Worker 1's work",
-    'Worker 2 sent its work to QA',
-    "QA passed Worker 2's work",
-    'orchestrator',
+    'Worker 1 sent its work to the reviewer',
+    "The reviewer sent Worker 1's work back",
+    'Worker 1 sent its work to the reviewer',
+    "The reviewer passed Worker 1's work",
+    'Worker 2 sent its work to the reviewer',
+    "The reviewer passed Worker 2's work",
+    'lead',
   ]);
   // The tasks of a round are one line, about every worker that was handed one; any other line is about one agent.
   assert.deepEqual(shown[1].handles, ['worker-1', 'worker-2']);
@@ -55,25 +55,25 @@ test('a delegated run lists its sub-agents, threads, verdict and the steps the c
   assert.equal(shown[1].key, list[1].id);
 });
 
-test('the steps say when there is no QA, when a worker is blocked or fails, and nothing without delegation', () => {
+test('the steps say when there is no reviewer, when a worker is blocked or fails, and nothing without delegation', () => {
   const text = list => timeline(groupRuns(list)[0]).filter(moment => moment.type === 'step').map(moment => moment.text);
   assert.deepEqual(text([
-    message('n', 'orchestrator', ['worker-1'], 'task', false),
-    message('n', 'worker-1', ['orchestrator'], 'report', false),
-    message('n', 'orchestrator', ['worker-1'], 'task', false),
-    message('n', 'worker-1', ['orchestrator'], 'report', false, {body: 'BLOCKED: the task has to change.'}),
-    message('n', 'orchestrator', ['worker-2'], 'task', false),
-    message('n', 'worker-2', ['orchestrator'], 'error', false),
-    message('n', 'orchestrator', ['worker-3'], 'task', false),
-    message('n', 'worker-3', ['qa'], 'report', false),
-    message('n', 'qa', ['worker-3'], 'error', false),
+    message('n', 'lead', ['worker-1'], 'task', false),
+    message('n', 'worker-1', ['lead'], 'report', false),
+    message('n', 'lead', ['worker-1'], 'task', false),
+    message('n', 'worker-1', ['lead'], 'report', false, {body: 'BLOCKED: the task has to change.'}),
+    message('n', 'lead', ['worker-2'], 'task', false),
+    message('n', 'worker-2', ['lead'], 'error', false),
+    message('n', 'lead', ['worker-3'], 'task', false),
+    message('n', 'worker-3', ['reviewer'], 'report', false),
+    message('n', 'reviewer', ['worker-3'], 'error', false),
   ]), ['Worker 1 started', 'Worker 1 finished', 'Worker 1 started', 'Worker 1 says the task has to change', 'Worker 2 started', 'Worker 2 could not finish',
-    'Worker 3 started', 'Worker 3 sent its work to QA', "QA could not check Worker 3's work"]);
-  const direct = groupRuns([message('d', 'user', ['orchestrator'], 'message', true), message('d', 'orchestrator', ['user'], 'message', true)])[0];
+    'Worker 3 started', 'Worker 3 sent its work to the reviewer', "The reviewer could not check Worker 3's work"]);
+  const direct = groupRuns([message('d', 'user', ['lead'], 'message', true), message('d', 'lead', ['user'], 'message', true)])[0];
   assert.deepEqual(timeline(direct).map(moment => moment.type), ['message', 'message']);
   assert.deepEqual(subAgents(direct), []);
   assert.equal(names(['worker-1']), 'Worker 1');
-  assert.equal(names(['worker-1', 'worker-2', 'qa']), 'Worker 1, Worker 2 and QA');
+  assert.equal(names(['worker-1', 'worker-2', 'reviewer']), 'Worker 1, Worker 2 and Reviewer');
 });
 
 test('an answer that ends with a question and its choices is read as one', () => {
@@ -92,7 +92,7 @@ test('an answer that ends with a question and its choices is read as one', () =>
   assert.equal(recommended('Postgres'), false);
 });
 
-test('a choice carries what choosing it means, however the orchestrator set it off', () => {
+test('a choice carries what choosing it means, however the lead set it off', () => {
   const asked = question('QUESTION: Which database?\n- SQLite (recommended): one file, nothing to install\n- **Postgres** \u2014 when several machines share it\n- **Neither:** keep it in memory\n- Ask me later');
   assert.deepEqual(asked.choices, [
     {label: 'SQLite (recommended)', detail: 'One file, nothing to install'},
@@ -105,27 +105,27 @@ test('a choice carries what choosing it means, however the orchestrator set it o
 });
 
 test('captions say what a thread message is', () => {
-  assert.deepEqual(caption(message('c', 'orchestrator', ['worker-1'], 'task', false)), {text: 'Task from Orchestrator', tone: 'plain'});
-  assert.deepEqual(caption(message('c', 'worker-2', ['qa'], 'report', false)), {text: 'Report to QA', tone: 'plain'});
-  assert.deepEqual(caption(message('c', 'qa', ['worker-1'], 'review', false, {verdict: 'pass'})), {text: 'QA review · Passed', tone: 'pass'});
-  assert.deepEqual(caption(message('c', 'qa', ['worker-1'], 'review', false, {verdict: 'fail'})), {text: 'QA review · Sent back', tone: 'fail'});
-  assert.deepEqual(caption(message('c', 'worker-1', ['orchestrator'], 'error', false)), {text: 'Error', tone: 'error'});
-  // In QA's own thread, where the reports of every worker meet, each says whose it is.
-  assert.equal(caption(message('c', 'worker-2', ['qa'], 'report', false), 'qa').text, 'Report from Worker 2');
-  assert.equal(caption(message('c', 'worker-2', ['qa'], 'report', false), 'worker-2').text, 'Report to QA');
-  assert.deepEqual(caption(message('c', 'qa', ['worker-1'], 'review', false, {verdict: 'fail'}), 'qa'), {text: 'Review of Worker 1 · Sent back', tone: 'fail'});
-  assert.equal(caption(message('c', 'qa', ['worker-1'], 'review', false, {verdict: 'pass'}), 'worker-1').text, 'QA review · Passed');
+  assert.deepEqual(caption(message('c', 'lead', ['worker-1'], 'task', false)), {text: 'Task from Lead', tone: 'plain'});
+  assert.deepEqual(caption(message('c', 'worker-2', ['reviewer'], 'report', false)), {text: 'Report to Reviewer', tone: 'plain'});
+  assert.deepEqual(caption(message('c', 'reviewer', ['worker-1'], 'review', false, {verdict: 'pass'})), {text: 'Review · Passed', tone: 'pass'});
+  assert.deepEqual(caption(message('c', 'reviewer', ['worker-1'], 'review', false, {verdict: 'fail'})), {text: 'Review · Sent back', tone: 'fail'});
+  assert.deepEqual(caption(message('c', 'worker-1', ['lead'], 'error', false)), {text: 'Error', tone: 'error'});
+  // In the reviewer's own thread, where the reports of every worker meet, each says whose it is.
+  assert.equal(caption(message('c', 'worker-2', ['reviewer'], 'report', false), 'reviewer').text, 'Report from Worker 2');
+  assert.equal(caption(message('c', 'worker-2', ['reviewer'], 'report', false), 'worker-2').text, 'Report to Reviewer');
+  assert.deepEqual(caption(message('c', 'reviewer', ['worker-1'], 'review', false, {verdict: 'fail'}), 'reviewer'), {text: 'Review of Worker 1 · Sent back', tone: 'fail'});
+  assert.equal(caption(message('c', 'reviewer', ['worker-1'], 'review', false, {verdict: 'pass'}), 'worker-1').text, 'Review · Passed');
 });
 
 test("an agent's log is its thread with what it did in each turn between the messages", () => {
   const list = [
-    message('r', 'user', ['orchestrator'], 'message', true),
-    message('r', 'orchestrator', ['worker-1'], 'task', false),
-    message('r', 'orchestrator', ['worker-2'], 'task', false),
-    message('r', 'worker-1', ['qa'], 'report', false),
-    message('r', 'qa', ['worker-1'], 'review', false, {verdict: 'fail'}),
-    message('r', 'worker-1', ['qa'], 'report', false),
-    message('r', 'qa', ['worker-1'], 'review', false, {verdict: 'pass'}),
+    message('r', 'user', ['lead'], 'message', true),
+    message('r', 'lead', ['worker-1'], 'task', false),
+    message('r', 'lead', ['worker-2'], 'task', false),
+    message('r', 'worker-1', ['reviewer'], 'report', false),
+    message('r', 'reviewer', ['worker-1'], 'review', false, {verdict: 'fail'}),
+    message('r', 'worker-1', ['reviewer'], 'report', false),
+    message('r', 'reviewer', ['worker-1'], 'review', false, {verdict: 'pass'}),
   ];
   const [run] = groupRuns(list);
   const [task, other, first, sentBack, second, passed] = list.slice(1).map(item => item.seq);
@@ -135,14 +135,14 @@ test("an agent's log is its thread with what it did in each turn between the mes
     step('worker-1', other, 'tool', 'Reading a.ts'),
     step('worker-2', other, 'tool', 'Reading b.ts'),
     step('worker-1', other, 'output', 'ok'),
-    step('qa', first, 'tool', 'Running npm test'),
+    step('reviewer', first, 'tool', 'Running npm test'),
     step('worker-1', sentBack, 'text', 'Adding the tests.'),
     step('worker-1', sentBack, 'tool', 'Editing a.test.ts'),
     step('worker-1', passed, 'tool', 'Another run', 'other'),
   ];
   const shape = handle => agentLog(run, handle, steps).map(item => (item.type === 'message' ? item.message.seq : item.steps.map(one => one.body)));
   assert.deepEqual(shape('worker-1'), [task, ['Reading a.ts', 'ok'], first, sentBack, ['Adding the tests.', 'Editing a.test.ts'], second, passed]);
-  assert.deepEqual(shape('qa'), [first, ['Running npm test'], sentBack, second, passed]);
+  assert.deepEqual(shape('reviewer'), [first, ['Running npm test'], sentBack, second, passed]);
   // Steps that arrive out of order, or before the message that ends their turn, still land in their place.
   assert.deepEqual(agentLog(run, 'worker-1', [...steps].reverse()).map(item => item.type), shape('worker-1').map(item => (Array.isArray(item) ? 'work' : 'message')));
   assert.deepEqual(agentLog({id: 'r', messages: list.slice(0, 2)}, 'worker-1', steps.slice(0, 3)).map(item => item.type), ['message', 'work']);
@@ -166,8 +166,8 @@ test('a review is shown without its verdict line, and a long output by its end',
 });
 
 test('threadBody strips redundant routing mentions on reports and tasks while preserving inline content', () => {
-  assert.equal(threadBody(message('t', 'worker-1', ['qa'], 'report', false, {body: '@qa\n\nAdded farewell export.'})), 'Added farewell export.');
-  assert.equal(threadBody(message('t', 'worker-1', ['qa'], 'report', false, {body: '@qa: All checks pass.'})), 'All checks pass.');
-  assert.equal(threadBody(message('t', 'worker-1', ['qa'], 'report', false, {body: 'Checked @worker-2 output.'})), 'Checked @worker-2 output.');
-  assert.equal(threadBody(message('t', 'qa', ['worker-1'], 'review', false, {body: 'Looks good.\nVERDICT: PASS', verdict: 'pass'})), 'Looks good.');
+  assert.equal(threadBody(message('t', 'worker-1', ['reviewer'], 'report', false, {body: '@reviewer\n\nAdded farewell export.'})), 'Added farewell export.');
+  assert.equal(threadBody(message('t', 'worker-1', ['reviewer'], 'report', false, {body: '@reviewer: All checks pass.'})), 'All checks pass.');
+  assert.equal(threadBody(message('t', 'worker-1', ['reviewer'], 'report', false, {body: 'Checked @worker-2 output.'})), 'Checked @worker-2 output.');
+  assert.equal(threadBody(message('t', 'reviewer', ['worker-1'], 'review', false, {body: 'Looks good.\nVERDICT: PASS', verdict: 'pass'})), 'Looks good.');
 });
