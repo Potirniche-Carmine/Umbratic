@@ -1,9 +1,17 @@
 import React from 'react';
-import {StyleSheet, View} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle, Path} from 'react-native-svg';
 import {themed, useTheme} from './theme';
 import type {ProviderId} from './protocol';
 import {ProviderMark} from './ProviderMark';
+
+/** First and last name initials, keeping non-Latin letters and combining marks. */
+export function initialsForName(name: string): string {
+  const parts = name.normalize('NFC').trim().split(/\s+/u).filter(part => /[\p{L}\p{N}]/u.test(part));
+  const initial = (part: string) => part.toUpperCase().match(/[\p{L}\p{N}]\p{M}*/u)?.[0] ?? '';
+  if (!parts.length) return '';
+  return initial(parts[0]) + (parts.length > 1 ? initial(parts[parts.length - 1]) : '');
+}
 
 /** Each provider's circle, as in the design: Claude's peach with its dark spark, Codex's black with its white knot,
  * Antigravity's arch and Grok's ring on white. */
@@ -14,16 +22,19 @@ const faces: Record<ProviderId, {background: string; mark: string; border: boole
   grok: {background: '#ffffff', mark: '#000000', border: true, scale: 0.7},
 };
 
-/** Who wrote something: the person (`provider` absent) or an agent of a provider. */
-export function Avatar({provider, size = 26}: {provider?: ProviderId | null; size?: number}) {
+/** Who wrote something: the person (`provider` absent, showing initials when named) or an agent of a provider. */
+export function Avatar({provider, userName, size = 26}: {provider?: ProviderId | null; userName?: string; size?: number}) {
   const {colors} = useTheme(); const styles = useStyles();
   const box = {width: size, height: size, borderRadius: size / 2};
   if (!provider) {
+    const initials = userName ? initialsForName(userName) : '';
     return <View style={[styles.circle, box, {backgroundColor: colors.user}]}>
-      <Svg width={size * 0.62} height={size * 0.62} viewBox="0 0 24 24">
-        <Circle cx={12} cy={8.5} r={4.5} fill="#ffffff" />
-        <Path d="M3.5 22c0.8-5 4.4-7.5 8.5-7.5s7.7 2.5 8.5 7.5z" fill="#ffffff" />
-      </Svg>
+      {initials
+        ? <Text selectable={false} numberOfLines={1} style={[styles.initials, {fontSize: Math.max(9, Math.round(size * 0.42))}]}>{initials}</Text>
+        : <Svg width={size * 0.62} height={size * 0.62} viewBox="0 0 24 24">
+          <Circle cx={12} cy={8.5} r={4.5} fill="#ffffff" />
+          <Path d="M3.5 22c0.8-5 4.4-7.5 8.5-7.5s7.7 2.5 8.5 7.5z" fill="#ffffff" />
+        </Svg>}
     </View>;
   }
   const face = faces[provider];
@@ -46,6 +57,7 @@ export function AvatarStack({providers, size = 20, ring}: {providers: (ProviderI
 
 const useStyles = themed(colors => StyleSheet.create({
   circle: {alignItems: 'center', justifyContent: 'center', overflow: 'hidden'},
+  initials: {color: '#ffffff', fontWeight: '600', letterSpacing: 0.3, textAlign: 'center'},
   border: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.faceBorder},
   ring: {padding: 1.5},
   stack: {flexDirection: 'row', alignItems: 'center'},

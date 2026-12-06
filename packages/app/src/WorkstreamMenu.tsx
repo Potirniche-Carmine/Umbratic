@@ -1,8 +1,9 @@
-import React, {useState} from 'react';
-import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import React, {useEffect, useState} from 'react';
+import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {themed, useTheme} from './theme';
+import {Hoverable} from './controls';
 import {pressEscape} from './escape';
-import {pressedKey} from './host';
+import {keyProps, macos, noFocusRing, pressedKey, type KeyInfo} from './host';
 import {Icon} from './Icon';
 import {MenuHeading, MenuRow, MenuRule, Popover, type Rect} from './Menu';
 import type {Workstream} from './protocol';
@@ -12,9 +13,10 @@ import type {Workstream} from './protocol';
 function Trailing({workstream, current, hovered, onOptions}: {workstream: Workstream; current: boolean; hovered: boolean; onOptions: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   return <View style={styles.trailing}>
-    {hovered && <Pressable accessibilityRole="button" accessibilityLabel={`Options for ${workstream.name}`} onPress={onOptions} style={styles.more}>
+    {hovered && <Hoverable accessibilityRole="button" accessibilityLabel={`Options for ${workstream.name}`} hitSlop={6} onPress={onOptions}
+      style={({hovered: over, pressed}) => [styles.more, over && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.7}]}>
       <Icon name="more" color={colors.secondary} size={15} />
-    </Pressable>}
+    </Hoverable>}
     {workstream.working && !current && <View style={styles.dot} />}
     {workstream.unread > 0 && !current && <View style={styles.badge}><Text selectable={false} style={styles.badgeText}>{workstream.unread}</Text></View>}
     {current && <Icon name="check" color={colors.text} size={16} stroke={2} />}
@@ -32,7 +34,21 @@ export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCrea
   const [query, setQuery] = useState('');
   const [options, setOptions] = useState<Workstream | null>(null);
   const shown = workstreams.filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const [highlight, setHighlight] = useState<number | null>(null);
+  useEffect(() => { setHighlight(query.trim() && shown.length ? 0 : null); }, [query, shown.length]);
   const pick = (id: string) => { onClose(); onSelect(id); };
+  const onKey = ({key}: KeyInfo): boolean => {
+    if (key === 'Escape') return pressEscape();
+    if (!shown.length) return false;
+    if (key === 'ArrowDown') { setHighlight(index => (index === null ? 0 : (index + 1) % shown.length)); return true; }
+    if (key === 'ArrowUp') { setHighlight(index => (index === null ? shown.length - 1 : (index - 1 + shown.length) % shown.length)); return true; }
+    if (key === 'Enter') {
+      const target = shown[Math.min(highlight ?? 0, shown.length - 1)];
+      if (target) { pick(target.id); return true; }
+    }
+    return false;
+  };
+  const macKeys = macos ? keyProps(['ArrowDown', 'ArrowUp', 'Enter', 'Escape'], onKey) : {};
 
   if (options) {
     return <Popover anchor={anchor} width={255} offset={11} notch label={`Options for ${options.name}`} onClose={onClose}>
@@ -44,16 +60,19 @@ export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCrea
   }
   return <Popover anchor={anchor} width={255} offset={11} notch label="Workstreams" onClose={onClose} style={styles.panel}>
     <View style={styles.search}>
-      <TextInput autoFocus value={query} onChangeText={setQuery} placeholder="Search workstreams…" placeholderTextColor={colors.placeholder}
+      <TextInput autoFocus {...noFocusRing} value={query} onChangeText={setQuery} placeholder="Search workstreams…" placeholderTextColor={colors.placeholder}
         accessibilityLabel="Search workstreams" style={styles.searchInput}
-        onSubmitEditing={() => { if (shown[0]) pick(shown[0].id); }}
-        onKeyPress={event => { if (pressedKey(event).key === 'Escape') pressEscape(); }} />
+        onSubmitEditing={() => { const target = shown[Math.min(highlight ?? 0, shown.length - 1)]; if (target) pick(target.id); }}
+        onKeyPress={event => { if (!macos && onKey(pressedKey(event))) event.preventDefault(); }} {...macKeys} />
       <Icon name="search" color={colors.secondary} size={17} />
     </View>
     <MenuHeading>WORKSTREAMS</MenuHeading>
-    {shown.map(item => <MenuRow key={item.id} label={item.name} selected={item.id === currentId} onPress={() => pick(item.id)} onSecondary={() => setOptions(item)}
-      accessibilityLabel={`${item.name}${item.working ? ', working' : ''}${item.unread ? `, ${item.unread} unread` : ''}`}
-      right={hovered => <Trailing workstream={item} current={item.id === currentId} hovered={hovered} onOptions={() => setOptions(item)} />} />)}
+    <ScrollView {...noFocusRing} style={styles.list} keyboardShouldPersistTaps="handled">
+      {shown.map((item, index) => <MenuRow key={item.id} label={item.name} selected={highlight === index || (highlight === null && item.id === currentId)}
+        onPress={() => pick(item.id)} onSecondary={() => setOptions(item)}
+        accessibilityLabel={`${item.name}${item.working ? ', working' : ''}${item.unread ? `, ${item.unread} unread` : ''}`}
+        right={hovered => <Trailing workstream={item} current={item.id === currentId} hovered={hovered} onOptions={() => setOptions(item)} />} />)}
+    </ScrollView>
     <MenuRule />
     <MenuRow label="New workstream" icon="plus" onPress={() => { onClose(); onCreate(); }} />
   </Popover>;
@@ -61,8 +80,9 @@ export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCrea
 
 const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingTop: 10, paddingBottom: 6},
+  list: {maxHeight: 280},
   search: {flexDirection: 'row', alignItems: 'center', height: 34, marginHorizontal: 11, borderRadius: 8, backgroundColor: colors.menuField, paddingLeft: 10, paddingRight: 10},
-  searchInput: {flex: 1, minWidth: 0, fontSize: 15, color: colors.text, height: 34},
+  searchInput: {flex: 1, minWidth: 0, fontSize: 14.5, color: colors.text, height: 28, paddingVertical: 0},
   trailing: {flexDirection: 'row', alignItems: 'center', gap: 6},
   more: {width: 22, height: 20, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
   dot: {width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.working, marginRight: 3},

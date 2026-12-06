@@ -1,5 +1,6 @@
 import React from 'react';
-import {themed, useTheme} from './theme';
+import {ScrollView} from 'react-native';
+import {useTheme} from './theme';
 import {Icon} from './Icon';
 import {Accelerator, MenuRow, MenuRule, Popover, type Rect} from './Menu';
 import type {Folder} from './protocol';
@@ -15,9 +16,11 @@ export function FolderMenu({anchor, folders, currentId, chords, onSelect, onAdd,
   const {colors} = useTheme();
   const run = (action: () => void) => () => { onClose(); action(); };
   return <Popover anchor={anchor} width={255} offset={11} notch label="Folders" onClose={onClose}>
-    {folders.map(folder => <MenuRow key={folder.id} label={folder.name} selected={folder.id === currentId} onPress={run(() => onSelect(folder.id))}
-      accessibilityLabel={`${folder.name}, ${folder.path}`}
-      right={folder.id === currentId ? <Icon name="check" color={colors.text} size={16} stroke={2} /> : null} />)}
+    <ScrollView style={{maxHeight: 240}} keyboardShouldPersistTaps="handled">
+      {folders.map(folder => <MenuRow key={folder.id} label={folder.name} selected={folder.id === currentId} onPress={run(() => onSelect(folder.id))}
+        accessibilityLabel={`${folder.name}, ${folder.path}`}
+        right={folder.id === currentId ? <Icon name="check" color={colors.text} size={16} stroke={2} /> : null} />)}
+    </ScrollView>
     <MenuRule />
     <MenuRow label="Add folder…" icon="plus" onPress={run(onAdd)} right={<Accelerator chord={chords?.add ?? null} />} />
     <MenuRow label="Rename folder…" icon="pencil" onPress={run(onRename)} />

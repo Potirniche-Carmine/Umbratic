@@ -1,9 +1,10 @@
 import React, {useState, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Avatar} from './Avatar';
 import {Logo, ProviderList, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {useEscape} from './escape';
-import {copyText, openLink} from './host';
+import {copyText, noFocusRing, openLink} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import type {Settings, Snapshot, Theme} from './protocol';
@@ -31,7 +32,7 @@ export type Recording = {id: string; refusal: string | null};
  * Settings, over the whole window under the title bar: the sections at the left, their rows at the right. Every
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows.
  */
-export function SettingsPage({section, onSection, settings, error, snapshot, working, recording, onRecord, onSet, providers, onClose}: {
+export function SettingsPage({section, onSection, settings, error, snapshot, working, recording, onRecord, onSet, providers, onEditProfile, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   settings: Settings; error: string | null; snapshot: Snapshot;
   /** A team is at work somewhere: a restart to update asks first. */
@@ -40,6 +41,7 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
   onSet: (change: Partial<Settings>) => void;
   /** What Connections does with the CLIs. Its refresh ends when the engine has looked. */
   providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
+  onEditProfile?: () => void;
   onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -50,7 +52,15 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
   let body: ReactNode = null;
   if (section === 'general') {
     const access = ACCESS.find(item => item.id === settings.access) ?? ACCESS[1];
+    const displayName = settings.userName.trim();
     body = <Group>
+      <Row label="Your name" caption="Shown on your messages and in the top-right profile badge.">
+        <View style={styles.profileRow}>
+          <Avatar userName={displayName} size={24} />
+          <Text numberOfLines={1} style={styles.profileValue}>{displayName || 'You'}</Text>
+          {onEditProfile ? <Button label={displayName ? 'Change' : 'Set name'} onPress={onEditProfile} /> : null}
+        </View>
+      </Row>
       <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
         <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
       </Row>
@@ -92,7 +102,7 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
       <View style={styles.about}>
         <Logo style={styles.logo} />
         <Text style={styles.appName}>Umbratic</Text>
-        <Text selectable style={styles.version}>Version {snapshot.version}</Text>
+        <Text selectable {...noFocusRing} style={styles.version}>Version {snapshot.version}</Text>
       </View>
       <Group>
         <Row label="Data" caption="Everything Umbratic keeps (folders, workstreams, chats and settings) is in this one folder."
@@ -123,7 +133,7 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
         <Text selectable={false} style={[styles.navText, item.id === section && styles.navTextOn]}>{item.label}</Text>
       </Hoverable>)}
     </View>
-    <ScrollView key={section} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
+    <ScrollView key={section} {...noFocusRing} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
       <View style={styles.column}>
         <View style={styles.head}>
           <Text accessibilityRole="header" style={styles.title}>{title}</Text>
@@ -276,6 +286,8 @@ const useStyles = themed(colors => StyleSheet.create({
   version: {fontSize: 13, color: colors.muted, marginTop: 3},
   data: {marginTop: 10},
   value: {fontSize: 14, color: colors.secondary},
+  profileRow: {flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 260},
+  profileValue: {fontSize: 13.5, color: colors.secondary, flexShrink: 1},
   link: {flexDirection: 'row', alignItems: 'center', gap: 5},
   linkText: {fontSize: 14, color: colors.mentionText},
   shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},

@@ -1,36 +1,37 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {effortLabel, effortsOf, seatOn, teamChoice, teamLabel} from '../../packages/app/src/team.ts';
+import {agentSummary, effortLabel, effortsOf, seatOn, teamChoice, teamLabel} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, error: null});
 const providers = [
-  provider('claude', [{id: 'default', label: 'Default', efforts: ['low', 'high', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
-  provider('antigravity', [{id: 'default', label: 'Default', efforts: []}, {id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', efforts: []}]),
+  provider('claude', [{id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
+  provider('antigravity', [{id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-plain', label: 'Gemini 4 Plain', efforts: []}]),
 ];
 const agent = (handle, role, provider, model, effort) => ({handle, role, name: provider, provider, model, effort});
 const team = {access: 'auto', agents: [
-  agent('orchestrator', 'orchestrator', 'claude', 'default', 'max'),
+  agent('orchestrator', 'orchestrator', 'claude', 'fable', 'max'),
   agent('worker-1', 'worker', 'claude', 'haiku', 'high'),
-  agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon-high', 'default'),
-  agent('qa', 'qa', 'antigravity', 'default', 'default'),
+  agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon', 'xhigh'),
+  agent('qa', 'qa', 'antigravity', 'gemini-4-plain', 'default'),
 ]};
 
 test('a team goes back to the engine with each seat\'s model and effort', () => {
   assert.deepEqual(teamChoice(team), {
-    orchestrator: {provider: 'claude', model: 'default', effort: 'max'},
-    workers: [{provider: 'claude', model: 'haiku', effort: 'high'}, {provider: 'antigravity', model: 'gemini-4-neon-high', effort: 'default'}],
-    qa: {provider: 'antigravity', model: 'default', effort: 'default'},
+    orchestrator: {provider: 'claude', model: 'fable', effort: 'max'},
+    workers: [{provider: 'claude', model: 'haiku', effort: 'high'}, {provider: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh'}],
+    qa: {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'},
     access: 'auto',
   });
   assert.equal(teamLabel(team), 'claude · 2 Workers · QA');
 });
 
-test('a seat offers the efforts its model takes, and a new seat leaves the effort to the CLI', () => {
-  assert.deepEqual(effortsOf({provider: 'claude', model: 'haiku', effort: 'default'}, providers), ['low', 'high']);
-  assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-neon-high', effort: 'default'}, providers), []);
+test('a seat offers the efforts its model takes, and a new seat picks a concrete model and effort', () => {
+  assert.deepEqual(effortsOf({provider: 'claude', model: 'haiku', effort: 'high'}, providers), ['low', 'high']);
+  assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'}, providers), []);
   assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt', effort: 'default'}, providers), []);
-  assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'default', effort: 'default'});
+  assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'fable', effort: 'medium'});
+  assert.equal(agentSummary({...agent('orchestrator', 'orchestrator', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Claude Fable Extra');
 });
 
 test('efforts read as words, also one a CLI adds later', () => {

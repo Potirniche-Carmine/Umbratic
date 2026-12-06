@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use crate::model::{Access, Author, Folder, Message, MessageKind, ProviderId, Seat, Step, StepKind, TeamChoice, Verdict, DEFAULT};
+use crate::model::{Access, Author, Folder, Message, MessageKind, Provider, ProviderId, Seat, Step, StepKind, TeamChoice, Verdict, DEFAULT};
 
 pub struct Store {
     db: Mutex<Connection>,
@@ -355,10 +355,35 @@ impl Store {
     }
 }
 
+/// Picks a sensible concrete effort for a model when creating a default seat.
+fn preferred_effort(efforts: &[String]) -> String {
+    for want in ["medium", "high"] {
+        if let Some(found) = efforts.iter().find(|effort| effort.as_str() == want) {
+            return found.clone();
+        }
+    }
+    efforts.first().cloned().unwrap_or_else(|| DEFAULT.to_owned())
+}
+
 /// The team a first workstream starts with: everything on the first provider that is signed in, and QA on another
-/// one when there is another.
-pub fn default_team(signed_in: &[ProviderId], access: Access) -> TeamChoice {
-    let first = signed_in.first().copied().unwrap_or(ProviderId::Claude);
-    let seat = |provider| Seat { provider, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() };
-    TeamChoice { orchestrator: seat(first), workers: vec![seat(first), seat(first)], qa: Some(seat(signed_in.get(1).copied().unwrap_or(first))), access }
+/// one when there is another, each on a concrete model and effort instead of an opaque "default".
+pub fn default_team(providers: &[Provider], access: Access) -> TeamChoice {
+    let signed_in: Vec<&Provider> = providers.iter().filter(|provider| provider.signed_in).collect();
+    let seat_for = |provider: Option<&Provider>, fallback: ProviderId| {
+        if let Some(provider) = provider {
+            if let Some(first) = provider.models.first() {
+                return Seat { provider: provider.id, model: first.id.clone(), effort: preferred_effort(&first.efforts) };
+            }
+            return Seat { provider: provider.id, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() };
+        }
+        Seat { provider: fallback, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() }
+    };
+    let first = signed_in.first().copied();
+    let second = signed_in.get(1).copied().or(first);
+    TeamChoice {
+        orchestrator: seat_for(first, ProviderId::Claude),
+        workers: vec![seat_for(first, ProviderId::Claude), seat_for(first, ProviderId::Claude)],
+        qa: Some(seat_for(second, ProviderId::Claude)),
+        access,
+    }
 }

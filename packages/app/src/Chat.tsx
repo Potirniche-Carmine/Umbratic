@@ -3,6 +3,7 @@ import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, useWind
 import {Avatar, AvatarStack} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Tip} from './controls';
+import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import type {Activity, Agent, Message, Workstream} from './protocol';
@@ -10,10 +11,10 @@ import {groupRuns, pillAnchor, pillText, subAgents, type Run} from './runs';
 import {authorLabel, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
-/** The chat's column: wide enough for a long answer, centred in the window. */
-export const CHAT_WIDTH = 822;
-/** A message's width, its face included: a long line wraps well before the column's edge. */
-const TEXT_WIDTH = 680;
+/** The chat's column: spacious across desktop screens while staying comfortable to read. */
+export const CHAT_WIDTH = 960;
+/** A message's width, its face included: fills the chat column cleanly. */
+const TEXT_WIDTH = 920;
 
 /** A name, with the role tag after it for an agent. */
 export function NameLine({name, tag}: {name: string; tag?: string}) {
@@ -25,15 +26,18 @@ export function NameLine({name, tag}: {name: string; tag?: string}) {
 }
 
 /** One message of the main chat: the face, the name, and under the name the body. */
-export const ChatMessage = memo(function ChatMessage({message}: {message: Message}) {
+export const ChatMessage = memo(function ChatMessage({message, userName, onMentionPress}: {
+  message: Message; userName?: string; onMentionPress?: (handle: string) => void;
+}) {
   const styles = useStyles();
   const author = message.author;
+  const sender = author?.name ?? (userName?.trim() || 'You');
   return <View style={styles.message}>
-    <Avatar provider={author?.provider ?? null} />
+    <Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} />
     <View style={styles.content}>
-      <NameLine name={author?.name ?? 'You'} tag={author ? authorLabel(author, message.from) : undefined} />
+      <NameLine name={sender} tag={author ? authorLabel(author, message.from) : undefined} />
       <View style={message.kind === 'error' && styles.error}>
-        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} />
+        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} onMentionPress={onMentionPress} />
       </View>
     </View>
   </View>;
@@ -49,9 +53,9 @@ function ThreadsPill({run, agents, tip, onPress}: {run: Run; agents: Agent[]; ti
     return written ?? agents.find(agent => agent.handle === handle)?.provider ?? null;
   });
   const text = pillText(run);
-  const pill = <Pressable accessibilityRole="button" accessibilityLabel={`Open ${text}`} onPress={onPress}
+  const pill = <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Open ${text}`} onPress={onPress}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    style={[styles.pill, hovered && {backgroundColor: colors.fill}]}>
+    style={({pressed}) => [styles.pill, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
     <AvatarStack providers={providers} ring={hovered ? colors.fill : colors.pill} />
     <Text selectable={false} numberOfLines={1} style={styles.pillText}>{text}</Text>
     <Icon name="chevronRight" color={colors.muted} size={13} stroke={2} />
@@ -80,15 +84,19 @@ export function Pulse() {
  * work is on its face, so the rows and the chat above them hold still while agents start, change what they do and
  * finish.
  */
-function LiveRows({activity, agents}: {activity: Record<string, Activity>; agents: Agent[]}) {
-  const styles = useStyles();
+function LiveRows({activity, agents, onSelectAgent}: {
+  activity: Record<string, Activity>; agents: Agent[]; onSelectAgent?: (handle: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
   // Before the engine has said who is at work, the orchestrator is reading the message.
   const started = agents.some(agent => activity[agent.handle]?.working);
   return <View accessibilityRole="summary" accessibilityLabel="The team is working" style={styles.live}>
     {agents.map(agent => {
       const working = started ? !!activity[agent.handle]?.working : agent.handle === 'orchestrator';
       const note = (started && activity[agent.handle]?.note) || (started ? 'Working' : 'Thinking');
-      return <View key={agent.handle} style={styles.liveRow}>
+      return <Pressable key={agent.handle} {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}`}
+        onPress={() => onSelectAgent?.(agent.handle)}
+        style={({pressed}) => [styles.liveRow, pressed && {opacity: 0.7, backgroundColor: colors.fill}]}>
         <View style={working ? undefined : styles.liveFaceIdle}>
           <Avatar provider={agent.provider} size={20} />
           {working ? <View style={styles.badge}><Pulse /></View> : null}
@@ -96,7 +104,7 @@ function LiveRows({activity, agents}: {activity: Record<string, Activity>; agent
         <Text selectable={false} numberOfLines={1} style={[styles.liveText, !working && styles.liveIdle]}>
           <Text style={working ? styles.liveWho : undefined}>{roleLabel(agent.handle)}</Text>{working ? ` · ${note}` : ''}
         </Text>
-      </View>;
+      </Pressable>;
     })}
   </View>;
 }
@@ -105,8 +113,9 @@ function LiveRows({activity, agents}: {activity: Record<string, Activity>; agent
  * The main chat of the open workstream, newest at the bottom. It follows new messages while the person is at the
  * bottom, and leaves them where they are when they have scrolled up to read.
  */
-export function Chat({workstream, messages, activity, threadsTip, onOpenThreads}: {
-  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; threadsTip?: string; onOpenThreads: (runId: string) => void;
+export function Chat({workstream, messages, activity, userName, threadsTip, onOpenThreads, onMentionPress}: {
+  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string;
+  threadsTip?: string; onOpenThreads: (runId: string) => void; onMentionPress?: (handle: string, runId?: string) => void;
 }) {
   const styles = useStyles();
   const screen = useWindowDimensions();
@@ -128,7 +137,7 @@ export function Chat({workstream, messages, activity, threadsTip, onOpenThreads}
       <Text style={styles.emptyText}>Tell the team what to do.</Text>
     </View>;
   }
-  return <ScrollView ref={scroll} style={styles.scroll} contentContainerStyle={styles.scrollContent}
+  return <ScrollView ref={scroll} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
     onScroll={onScroll} scrollEventThrottle={32}
     onContentSizeChange={() => { if (atBottom.current) scroll.current?.scrollToEnd({animated: false}); }}>
     <View style={styles.column}>
@@ -136,22 +145,22 @@ export function Chat({workstream, messages, activity, threadsTip, onOpenThreads}
         const anchor = pillAnchor(run);
         const newest = index === runs.length - 1;
         return run.messages.filter(message => message.main).map(message => <View key={message.id}>
-          <ChatMessage message={message} />
+          <ChatMessage message={message} userName={userName} onMentionPress={onMentionPress ? handle => onMentionPress(handle, run.id) : undefined} />
           {message.id === anchor && !(working && newest) && <View style={styles.pillRow}>
             <ThreadsPill run={run} agents={agents} tip={threadsTip} onPress={() => onOpenThreads(run.id)} />
           </View>}
         </View>);
       })}
-      {working && <LiveRows activity={activity} agents={agents} />}
+      {working && <LiveRows activity={activity} agents={agents} onSelectAgent={handle => onMentionPress?.(handle, runs[runs.length - 1]?.id)} />}
     </View>
   </ScrollView>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
   scroll: {flex: 1},
-  scrollContent: {flexGrow: 1, justifyContent: 'flex-end', paddingTop: 24, paddingBottom: 74},
-  column: {width: '100%', maxWidth: CHAT_WIDTH + 40, paddingHorizontal: 20, alignSelf: 'center'},
-  message: {flexDirection: 'row', gap: 9, maxWidth: TEXT_WIDTH, marginTop: 15},
+  scrollContent: {flexGrow: 1, justifyContent: 'flex-end', paddingTop: 20, paddingBottom: 24},
+  column: {width: '100%', maxWidth: CHAT_WIDTH, paddingHorizontal: 28, alignSelf: 'center'},
+  message: {flexDirection: 'row', gap: 10, width: '100%', maxWidth: TEXT_WIDTH, marginTop: 15},
   content: {flex: 1, minWidth: 0},
   header: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 26},
   name: {fontSize: 16, fontWeight: '600', color: colors.text},
@@ -164,7 +173,7 @@ const useStyles = themed(colors => StyleSheet.create({
     backgroundColor: colors.pill, borderWidth: 1, borderColor: colors.pillBorder},
   pillText: {fontSize: 13, color: colors.tagText, marginRight: 3},
   live: {paddingLeft: 35, marginTop: 14, gap: 6},
-  liveRow: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 20},
+  liveRow: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 24, borderRadius: 6, paddingHorizontal: 4, marginLeft: -4, alignSelf: 'flex-start'},
   liveText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveWho: {color: colors.secondary, fontWeight: '500'},
   liveIdle: {color: colors.faint},

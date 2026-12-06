@@ -175,6 +175,8 @@ pub struct Settings {
     pub access: Access,
     pub check_updates: bool,
     pub shortcuts: BTreeMap<String, Option<String>>,
+    /// The person's display name for chat messages and the top-right profile badge. Blank shows "You".
+    pub user_name: String,
 }
 
 impl Settings {
@@ -182,6 +184,7 @@ impl Settings {
     pub const MOST_WORKERS: usize = 8;
     const MOST_SHORTCUTS: usize = 64;
     const LONGEST_CHORD: usize = 40;
+    const LONGEST_NAME: usize = 80;
 
     /// Says what is wrong with settings the interface sent, if anything is.
     pub fn check(&self) -> Result<(), String> {
@@ -190,6 +193,9 @@ impl Settings {
         }
         if !(1..=Self::MOST_WORKERS).contains(&self.max_workers) {
             return Err(format!("A team can have between 1 and {} workers.", Self::MOST_WORKERS));
+        }
+        if self.user_name.chars().count() > Self::LONGEST_NAME {
+            return Err(format!("Your name can be at most {} characters.", Self::LONGEST_NAME));
         }
         let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
         if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
@@ -209,6 +215,7 @@ impl Default for Settings {
             access: Access::Auto,
             check_updates: true,
             shortcuts: BTreeMap::new(),
+            user_name: String::new(),
         }
     }
 }

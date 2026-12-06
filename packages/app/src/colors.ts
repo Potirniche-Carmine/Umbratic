@@ -4,6 +4,8 @@ import {Platform} from 'react-native';
  * screenshot: a white window, warm light grays for fills, near-black text. */
 export const lightColors = {
   bg: '#ffffff',
+  /** A grounded side panel or composer footer surface, slightly stepped from `bg`. */
+  panel: '#f7f7f5',
   /** What sits on the window: the composer, a dialog, the threads panel, a field. White on white in light. */
   raised: '#ffffff',
   text: '#1d1d1b',
@@ -57,6 +59,7 @@ export type Colors = typeof lightColors;
  * send button and the logo in white. */
 export const darkColors: Colors = {
   bg: '#1c1c1e',
+  panel: '#222224',
   raised: '#2c2c2e',
   text: '#ececea',
   secondary: '#c4c4c0',

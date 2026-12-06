@@ -1,4 +1,4 @@
-import type {Access, Agent, Author, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
+import type {Access, Agent, Author, Model, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
 
 /** What a team may do on this computer: the choices of the team editor and of Settings, where `means` explains one. */
 export const ACCESS: {id: Access; label: string; means: string}[] = [
@@ -50,22 +50,48 @@ export function teamProviders(team: Team): ProviderId[] {
   return out;
 }
 
-/** What a seat's model or effort is while it is left to the CLI. */
+/** Legacy fallback when a provider has not listed models or efforts yet. */
 export const DEFAULT = 'default';
 
-/** A seat on a provider, on its first model. */
+/** Picks a sensible concrete effort from the list a model supports. */
+export function preferredEffort(efforts: string[]): string {
+  for (const want of ['medium', 'high']) if (efforts.includes(want)) return want;
+  return efforts[0] ?? DEFAULT;
+}
+
+/** A seat on a provider, on its first concrete model and preferred effort. */
 export function seatOn(provider: Provider): Seat {
-  return {provider: provider.id, model: provider.models[0]?.id ?? '', effort: DEFAULT};
+  const first = provider.models[0];
+  return {provider: provider.id, model: first?.id ?? '', effort: preferredEffort(first?.efforts ?? [])};
+}
+
+/** The model a seat points to, resolving any legacy "default" to the provider's first listed model. */
+export function resolvedModel(seat: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): Model | undefined {
+  const models = providers.find(provider => provider.id === seat.provider)?.models ?? [];
+  return models.find(model => model.id === seat.model) ?? (seat.model === DEFAULT || !seat.model ? models[0] : undefined);
 }
 
 /** The efforts a seat's model takes. */
 export function effortsOf(seat: Seat, providers: Provider[]): string[] {
-  return providers.find(provider => provider.id === seat.provider)?.models.find(model => model.id === seat.model)?.efforts ?? [];
+  return resolvedModel(seat, providers)?.efforts ?? [];
 }
 
 const EFFORTS: Record<string, string> = {default: 'Default', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra'};
+const SHORT_EFFORTS: Record<string, string> = {minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra', max: 'Max', ultra: 'Ultra'};
 
 /** An effort as the team editor names it; one the CLIs add later reads as they spell it. */
 export function effortLabel(effort: string): string {
   return EFFORTS[effort] ?? effort.charAt(0).toUpperCase() + effort.slice(1);
+}
+
+/** Clean human summary of an agent's provider, model and effort, e.g. "Claude Fable Extra" or "Grok 4.7 Medium". */
+export function agentSummary(agent: Agent, providers: Provider[]): string {
+  const model = resolvedModel(agent, providers);
+  const modelLabel = model?.label ?? (agent.model && agent.model !== DEFAULT ? agent.model : '');
+  const effortId = agent.effort && agent.effort !== DEFAULT && (!model || model.efforts.includes(agent.effort))
+    ? agent.effort
+    : (model?.efforts.length ? preferredEffort(model.efforts) : '');
+  const effortWord = effortId && effortId !== DEFAULT ? (SHORT_EFFORTS[effortId] ?? effortLabel(effortId)) : '';
+  const lead = modelLabel && modelLabel.toLowerCase().startsWith(agent.name.toLowerCase()) ? modelLabel : [agent.name, modelLabel].filter(Boolean).join(' ');
+  return [lead, effortWord].filter(Boolean).join(' ');
 }

@@ -1,9 +1,10 @@
 import React, {useEffect, useRef, useState, type RefObject} from 'react';
 import {Pressable, StyleSheet, Text, View, useWindowDimensions} from 'react-native';
+import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
-import {setDragRegion, TITLE_INSET} from './host';
+import {noFocusRing, setDragRegion, TITLE_INSET} from './host';
 import {Logo} from './Connect';
-import {Tip} from './controls';
+import {Hoverable, IconButton, Tip} from './controls';
 import {Icon} from './Icon';
 import {measure, type Rect} from './Menu';
 import type {UpdateNotice} from './updateHost';
@@ -31,10 +32,10 @@ function NameButton({label, accessibilityLabel, open, onOpen, buttonRef}: {
   const own = useRef<View>(null);
   const ref = buttonRef ?? own;
   const [hovered, setHovered] = useState(false);
-  return <Pressable ref={ref} accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{expanded: open}}
+  return <Pressable ref={ref} {...noFocusRing} accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{expanded: open}}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     onPress={() => { measure(ref).then(onOpen); }}
-    style={[styles.name, (open || hovered) && {backgroundColor: colors.fill}]}>
+    style={({pressed}) => [styles.name, (open || hovered) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
     <Text selectable={false} numberOfLines={1} style={styles.nameText}>{label}</Text>
     <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
   </Pressable>;
@@ -42,15 +43,18 @@ function NameButton({label, accessibilityLabel, open, onOpen, buttonRef}: {
 
 /**
  * The logo, then the folder's name and the workstream's name, each opening its menu; the rest drags the window. At the
- * right end, a notice while the engine is away, and "Update available" once a newer version is out, "Update ready" once
- * it is downloaded and waits for a restart.
+ * right end: notices, the team panel toggle, Settings, and the person's profile initials badge.
  */
-export function TitleBar({folderName, workstreamName, open, notice, switchTip, workstreamRef, update, onUpdate, onFolder, onWorkstream}: {
+export function TitleBar({folderName, workstreamName, open, notice, switchTip, settingsTip, panelTip, panelOpen, settingsOpen, userName,
+  workstreamRef, update, onUpdate, onFolder, onWorkstream, onTogglePanel, onSettings, onProfile}: {
   folderName: string | null; workstreamName: string | null; open: 'folder' | 'workstream' | null; notice?: string | null;
   /** What the workstream's name says when the pointer rests on it, with its shortcut. */
-  switchTip?: string; workstreamRef?: RefObject<View | null>;
+  switchTip?: string; settingsTip?: string; panelTip?: string;
+  panelOpen?: boolean; settingsOpen?: boolean; userName?: string;
+  workstreamRef?: RefObject<View | null>;
   update?: UpdateNotice; onUpdate?: () => void;
   onFolder: (anchor: Rect) => void; onWorkstream: (anchor: Rect) => void;
+  onTogglePanel?: () => void; onSettings?: () => void; onProfile?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const workstreamButton = <NameButton label={workstreamName ?? 'New workstream'} accessibilityLabel={`Workstream ${workstreamName ?? 'none'}. Choose workstream`}
@@ -63,18 +67,32 @@ export function TitleBar({folderName, workstreamName, open, notice, switchTip, w
       <Text selectable={false} style={styles.slash}>/</Text>
       {switchTip ? <Tip text={switchTip} style={styles.tip}>{workstreamButton}</Tip> : workstreamButton}
     </>}
-    <WindowDragSpace layoutKey={`${folderName}/${workstreamName}/${notice}/${update}`} />
+    <WindowDragSpace layoutKey={`${folderName}/${workstreamName}/${notice}/${update}/${panelOpen}/${settingsOpen}/${userName}`} />
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
-    {update && onUpdate ? <Pressable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
-      style={({pressed}) => [styles.update, pressed && {opacity: 0.75}]}>
+    {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
+      style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
       <View style={[styles.updateDot, {backgroundColor: colors.pass}]} />
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
-    </Pressable> : null}
+    </Hoverable> : null}
+    <View style={styles.rightControls}>
+      {onTogglePanel && !panelOpen && folderName !== null ? <Tip text={panelTip ?? 'Show team panel'}>
+        <IconButton icon="panelRight" label="Show team panel" onPress={onTogglePanel} />
+      </Tip> : null}
+      {onSettings ? <Tip text={settingsTip ?? 'Settings'}>
+        <IconButton icon="settings" label="Settings" active={settingsOpen} onPress={onSettings} />
+      </Tip> : null}
+      {onProfile ? <Tip text={userName?.trim() ? `Profile: ${userName.trim()}` : 'Set your name'}>
+        <Hoverable accessibilityRole="button" accessibilityLabel={userName?.trim() ? `Profile: ${userName.trim()}` : 'Set your name'} hitSlop={4} onPress={onProfile}
+          style={({hovered, pressed}) => [styles.profileButton, hovered && {opacity: 0.85}, pressed && {opacity: 0.7, transform: [{scale: 0.94}]}]}>
+          <Avatar userName={userName} size={28} />
+        </Hoverable>
+      </Tip> : null}
+    </View>
   </View>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: 16,
+  bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: 14,
     borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline, backgroundColor: colors.bg},
   logo: {width: 16, height: 20, marginLeft: TITLE_INSET > 20 ? 39 : 6, marginRight: 14},
   slash: {fontSize: 17, color: colors.faint, marginHorizontal: 3},
@@ -87,4 +105,6 @@ const useStyles = themed(colors => StyleSheet.create({
     backgroundColor: colors.fill},
   updateDot: {width: 7, height: 7, borderRadius: 3.5},
   updateText: {fontSize: 12.5, fontWeight: '500', color: colors.text},
+  rightControls: {flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 10},
+  profileButton: {width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center'},
 }));

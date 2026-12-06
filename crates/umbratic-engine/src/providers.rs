@@ -218,11 +218,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     // Antigravity and Grok Build have no command that says whether they are signed in. Antigravity lists its models
     // only when it is, and Grok Build says so above its list.
     provider.signed_in = if matches!(id, ProviderId::Antigravity | ProviderId::Grok) { listed.is_some() } else { signed_in(id, paths).await };
-    let listed = listed.unwrap_or_default();
-    // What the CLI picks by itself takes the efforts every one of its models takes.
-    let shared = listed.first().map(|first| first.efforts.iter().filter(|effort| listed.iter().all(|model| model.efforts.contains(effort))).cloned().collect());
-    provider.models =
-        std::iter::once(Model { id: DEFAULT.to_owned(), label: "Default".to_owned(), efforts: shared.unwrap_or_default() }).chain(listed).collect();
+    provider.models = listed.unwrap_or_default();
     provider
 }
 
@@ -349,7 +345,7 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
         }
         ProviderId::Antigravity => {
             let (succeeded, text) = paths.output(program, &["models"], QUICK).await?;
-            let listed: Vec<Model> = text.lines().filter_map(agy_model).collect();
+            let listed = agy_models(&text);
             (succeeded && !listed.is_empty()).then_some(listed)
         }
         // It prints who it is signed in as before it asks for its models, so what it printed counts even when the
@@ -369,12 +365,40 @@ fn grok_models(text: &str) -> Option<Vec<Model>> {
     Some(listed.map(|id| Model { id: id.to_owned(), label: id.to_owned(), efforts: ["low", "medium", "high"].map(str::to_owned).to_vec() }).collect())
 }
 
-/// One line of `agy models`: a slug, then its label. Antigravity's efforts are models of their own
-/// ("Gemini 4 Neon (High)"), so none is chosen beside one.
-fn agy_model(line: &str) -> Option<Model> {
-    let (slug, label) = line.trim().split_once(char::is_whitespace)?;
-    let is_slug = slug.contains('-') && slug.chars().all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || matches!(letter, '-' | '.'));
-    is_slug.then(|| Model { id: slug.to_owned(), label: label.trim().to_owned(), efforts: Vec::new() })
+/// Parses `agy models` into base models with separate reasoning efforts. Slugs like `gemini-4-neon-high`
+/// ("Gemini 4 Neon (High)") collapse into one model (`gemini-4-neon`, "Gemini 4 Neon") whose efforts are
+/// passed via `--effort`, matching Claude, Codex and Grok Build.
+fn agy_models(text: &str) -> Vec<Model> {
+    const ORDER: [(&str, &str); 5] = [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max")];
+    let mut models: Vec<Model> = Vec::new();
+    for line in text.lines() {
+        let Some((slug, raw_label)) = line.trim().split_once(char::is_whitespace) else { continue };
+        let is_slug = slug.contains('-') && slug.chars().all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit() || matches!(letter, '-' | '.'));
+        if !is_slug {
+            continue;
+        }
+        let label = raw_label.trim();
+        let split = ORDER.iter().find_map(|(effort, tag)| {
+            let base_id = slug.strip_suffix(&format!("-{effort}"))?;
+            let base_label = label.strip_suffix(&format!(" ({tag})"))?;
+            Some((base_id, base_label, *effort))
+        });
+        if let Some((base_id, base_label, effort)) = split {
+            if let Some(existing) = models.iter_mut().find(|model| model.id == base_id) {
+                if !existing.efforts.iter().any(|item| item == effort) {
+                    existing.efforts.push(effort.to_owned());
+                }
+            } else {
+                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()] });
+            }
+        } else {
+            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new() });
+        }
+    }
+    for model in &mut models {
+        model.efforts.sort_by_key(|effort| ORDER.iter().position(|(name, _)| name == effort).unwrap_or(ORDER.len()));
+    }
+    models
 }
 
 /// An effort's name as the CLIs write them: a word, safe inside a command line and a configuration value.
@@ -663,12 +687,15 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
         ProviderId::Antigravity => {
             add(&["-p", turn.prompt, "--output-format", "stream-json"]);
             match turn.access {
-                Access::Read => add(&["--mode", "plan"]),
-                Access::Auto => add(&["--mode", "auto"]),
+                Access::Read => add(&["--mode", "plan", "--sandbox"]),
+                Access::Auto => add(&["--mode", "auto", "--sandbox"]),
                 Access::Full => add(&["--dangerously-skip-permissions"]),
             }
             if let Some(model) = model {
                 add(&["--model", model]);
+            }
+            if let Some(effort) = effort {
+                add(&["--effort", effort]);
             }
             if let Some(session) = turn.session {
                 add(&["--conversation", session]);
@@ -719,6 +746,8 @@ struct Progress {
     telling: Option<(Value, Vec<Did>)>,
     /// Text a CLI is streaming in pieces for one step (`step_index`), written into `did` once that step ends.
     writing: Option<(Value, String)>,
+    /// Grok Build pre-tool commentary plus any tool steps after it, held until post-tool text confirms it is not the reply.
+    grok_pending: Option<(String, Vec<Did>)>,
     /// The folder the turn works in. A path inside it is told from there.
     folder: PathBuf,
 }
@@ -790,6 +819,15 @@ impl Progress {
         }
     }
 
+    fn flush_grok_pending(&mut self, keep_text: bool) {
+        if let Some((text, steps)) = self.grok_pending.take() {
+            if keep_text {
+                self.wrote(&text);
+            }
+            self.did.extend(steps);
+        }
+    }
+
     /// The steps to tell now. What the agent wrote last is kept back: it may be its answer, which is told as the reply.
     fn ready(&mut self) -> Vec<Did> {
         let kept = self.did.iter().rev().take_while(|did| did.kind == StepKind::Text).count();
@@ -800,6 +838,7 @@ impl Progress {
     /// that failed has no answer, so all of it is told.
     fn rest(&mut self) -> Vec<Did> {
         self.told();
+        self.flush_grok_pending(self.error.is_some());
         let answer = self.text.as_deref().filter(|_| self.error.is_none()).unwrap_or_default();
         std::mem::take(&mut self.did).into_iter().filter(|did| did.kind != StepKind::Text || !answer.contains(&did.body)).collect()
     }
@@ -1029,6 +1068,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     if piece.trim().is_empty() {
                         return None;
                     }
+                    progress.flush_grok_pending(true);
                     (progress.text, progress.paused) = (None, false);
                 }
                 progress.text.get_or_insert_default().push_str(piece);
@@ -1039,11 +1079,12 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 let doing = grok_tool(event);
                 let id = event["toolCallId"].as_str();
                 if id.is_none_or(|id| progress.logged.insert(id.to_owned())) {
-                    // What it wrote before this tool was on the way to its answer. If it writes nothing more, those
-                    // words are its answer as well.
+                    // Hold pre-tool text beside the tool calls after it until post-tool text proves it is not the reply.
                     if let (false, Some(text)) = (progress.paused, progress.text.clone()) {
-                        progress.wrote(&text);
+                        progress.flush_grok_pending(true);
+                        progress.grok_pending = Some((text, Vec::new()));
                     }
+                    let before = progress.did.len();
                     let input = &event["rawInput"];
                     if event["kind"] == "execute" {
                         progress.ran(&doing, input["command"].as_str().unwrap_or_default());
@@ -1051,6 +1092,9 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     } else {
                         let given = ["path", "file_path", "target_file", "query", "pattern", "url"].iter().find_map(|key| text_of(&input[*key]));
                         progress.used(&doing, given);
+                    }
+                    if let Some((_, pending)) = &mut progress.grok_pending {
+                        pending.extend(progress.did.drain(before..));
                     }
                 }
                 progress.paused = true;
@@ -1061,7 +1105,11 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 if matches!(event["status"].as_str(), Some("completed" | "failed"))
                     && event["toolCallId"].as_str().is_some_and(|id| progress.commands.remove(id))
                 {
+                    let before = progress.did.len();
                     progress.printed(event["rawOutput"]["output_for_prompt"].as_str().unwrap_or_default());
+                    if let Some((_, pending)) = &mut progress.grok_pending {
+                        pending.extend(progress.did.drain(before..));
+                    }
                 }
                 None
             }
@@ -1158,11 +1206,48 @@ impl Drop for Running {
 
 fn stop_group(id: u32) {
     #[cfg(unix)]
-    // SAFETY: `killpg` only sends a signal; the group was created by this program for the CLI it started.
-    unsafe {
-        libc::killpg(id as libc::pid_t, libc::SIGKILL);
+    {
+        // Some CLIs (such as Codex unified_exec) spawn shell children in new sessions, so killpg alone
+        // misses them. Walk the process tree first, then signal both descendants and the process group.
+        let mut descendants = Vec::new();
+        if let Ok(output) = std::process::Command::new("ps").args(["-eo", "pid=,ppid="]).output() {
+            let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+                })
+                .collect();
+            let mut queue = vec![id];
+            while let Some(parent) = queue.pop() {
+                for &(child, ppid) in &pairs {
+                    if ppid == parent && child != id && !descendants.contains(&child) {
+                        descendants.push(child);
+                        queue.push(child);
+                    }
+                }
+            }
+        }
+        // SAFETY: `kill` / `killpg` only send SIGKILL to the CLI process group and its descendants.
+        unsafe {
+            for child in descendants {
+                libc::kill(child as libc::pid_t, libc::SIGKILL);
+            }
+            libc::killpg(id as libc::pid_t, libc::SIGKILL);
+        }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &id.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = id;
 }
 
@@ -1490,6 +1575,19 @@ mod tests {
                 step(Tool, "Reading main.rs", Some("src/main.rs")),
             ]
         );
+        // Real grok 1.0.104 ending on a tool call: its last words are the reply, not duplicated in the log.
+        let grok_ending_on_tool = steps(
+            ProviderId::Grok,
+            &[
+                json!({"type": "text", "data": "All done."}),
+                json!({"type": "tool_call", "toolCallId": "call-1", "title": "run_terminal_command", "kind": "execute", "status": "pending",
+                    "toolName": "run_terminal_command", "rawInput": {"command": "cat hello.txt", "description": "Print hello.txt"}}),
+                json!({"type": "tool_call_update", "toolCallId": "call-1", "status": "completed",
+                    "rawOutput": {"type": "Bash", "output_for_prompt": "exit: 0\nhello\n", "exit_code": 0}}),
+                json!({"type": "end", "stopReason": "end_turn", "sessionId": "01a2488b-d3d1-78f0-84a3-4d2f0bfd1014"}),
+            ],
+        );
+        assert_eq!(grok_ending_on_tool, [step(Tool, "Print hello.txt", Some("cat hello.txt")), step(Output, "exit: 0\nhello", None)]);
 
         // A long output keeps its end, and says that its start is gone.
         let mut progress = Progress::default();
@@ -1710,8 +1808,7 @@ mod tests {
         assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode manual");
     }
 
-    /// Claude, Codex and Grok Build take an effort beside the model; Antigravity's is part of its model, and a word
-    /// that is not an effort's name never reaches a command line.
+    /// All four CLIs take an effort beside the model, and a word that is not an effort's name never reaches a command line.
     #[test]
     fn efforts() {
         let folder = Path::new("/work");
@@ -1725,7 +1822,7 @@ mod tests {
             line(ProviderId::Codex, "high"),
             "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model m -c model_reasoning_effort=\"high\" -"
         );
-        assert_eq!(line(ProviderId::Antigravity, "high"), "-p Do it. --output-format stream-json --mode auto --model m");
+        assert_eq!(line(ProviderId::Antigravity, "high"), "-p Do it. --output-format stream-json --mode auto --sandbox --model m --effort high");
         assert_eq!(
             line(ProviderId::Grok, "high"),
             "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --effort high"
@@ -1746,13 +1843,15 @@ mod tests {
 
     #[test]
     fn antigravity_models() {
-        let listed: Vec<Model> = "Available models:\n  gemini-4-neon-high   Gemini 4 Neon (High)\ngemini-3.8-flash-medium  Gemini 3.8 Flash (Medium)\n"
-            .lines()
-            .filter_map(agy_model)
-            .collect();
+        let listed = agy_models(
+            "Available models:\n  gemini-4-neon-high   Gemini 4 Neon (High)\n  gemini-4-neon-xhigh  Gemini 4 Neon (XHigh)\n  gemini-4-neon-low    Gemini 4 Neon (Low)\n  gemini-pro-orchestrator-neon   Orchestrator (Neon)\n",
+        );
         assert_eq!(
-            listed.iter().map(|model| (model.id.as_str(), model.label.as_str())).collect::<Vec<_>>(),
-            [("gemini-4-neon-high", "Gemini 4 Neon (High)"), ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)")]
+            listed.iter().map(|model| (model.id.as_str(), model.label.as_str(), model.efforts.as_slice())).collect::<Vec<_>>(),
+            [
+                ("gemini-4-neon", "Gemini 4 Neon", &["low".to_owned(), "high".to_owned(), "xhigh".to_owned()][..]),
+                ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", &[][..]),
+            ]
         );
     }
 }
