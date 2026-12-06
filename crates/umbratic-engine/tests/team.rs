@@ -36,8 +36,99 @@ case "$prompt" in
 esac
 "#;
 
+/// The `plugin` and `mcp` commands of every stand-in. What is installed is kept as files, a folder for each CLI.
+/// Claude Code says in JSON how a change went and lists its servers as text; Antigravity lists the installed
+/// plugins alone and keeps its servers in its own file; the others list both as JSON.
+const EXTENSIONS: &str = r#"
+kept="$UMBRATIC_STAND_IN/kept-$cli"; mkdir -p "$kept/plugins" "$kept/servers" "$kept/off"
+market=stand-in-plugins
+plugin=${3%@*}
+said() {
+  if [ "$cli" = claude ]; then echo "{\"command\":\"$2\",\"outcome\":\"$1\",\"message\":\"$3\"}"
+  elif [ "$1" = ok ]; then echo "$3"; else echo "$3" >&2; fi
+  [ "$1" = ok ]; exit
+}
+offered() { case "$plugin" in commit-commands|code-review|frontend-design) ;; *) said failed "$1" "Plugin $plugin not found in any marketplace" ;; esac; }
+servers() {
+  [ "$cli" = agy ] || return 0
+  mkdir -p "$HOME/.gemini/config"; list=
+  for server in "$kept"/servers/*; do
+    [ -f "$server" ] || continue
+    reached=$(cat "$server"); case "$reached" in http*) how="\"serverUrl\":\"$reached\"" ;; *) how="\"command\":\"$reached\"" ;; esac
+    [ -f "$kept/off/$(basename "$server")" ] && how="$how,\"disabled\":true"
+    list="$list${list:+,}\"$(basename "$server")\":{$how}"
+  done
+  echo "{\"mcpServers\":{$list}}" > "$HOME/.gemini/config/mcp_config.json"
+}
+case "$1 $2" in
+  'plugin marketplace')
+    case "$3" in
+      list) if [ -f "$kept/market" ]; then echo "[{\"name\":\"$market\",\"source\":\"github\"}]"; else echo '[]'; fi ;;
+      add) echo "$4" > "$kept/market"; echo "Successfully added marketplace: $market" ;;
+    esac ;;
+  'plugin list')
+    installed=; available=
+    while IFS='|' read -r name about; do
+      entry="\"pluginId\":\"$name@$market\",\"id\":\"$name@$market\",\"name\":\"$name\",\"marketplaceName\":\"$market\",\"version\":\"1.0.0\""
+      if [ -f "$kept/plugins/$name" ]; then installed="$installed${installed:+,}{$entry,\"enabled\":$(cat "$kept/plugins/$name")}"
+      else available="$available${available:+,}{$entry,\"description\":\"$about\"}"; fi
+    done <<LIST
+commit-commands|Commit, push and open a pull request in one step.
+code-review|Reviews a change with several agents and reports what holds.
+frontend-design|Guidance for interfaces that do not look generated.
+LIST
+    if [ "$cli" = claude ] && [ ! -f "$kept/market" ]; then available=; fi
+    if [ "$cli" = agy ]; then echo "[$installed]"; else echo "{\"installed\":[$installed],\"available\":[$available]}"; fi ;;
+  'plugin install'|'plugin add') offered install; echo true > "$kept/plugins/$plugin"; said ok install "Successfully installed plugin: $3" ;;
+  'plugin uninstall'|'plugin remove') rm -f "$kept/plugins/$plugin"; said ok uninstall "Successfully uninstalled plugin: $3" ;;
+  'plugin enable')
+    if [ "$(cat "$kept/plugins/$plugin")" = true ]; then echo "{\"command\":\"enable\",\"outcome\":\"failed\",\"message\":\"Plugin $plugin is already enabled\",\"alreadyInGoalState\":true}"; exit 1; fi
+    echo true > "$kept/plugins/$plugin"; said ok enable "Enabled $3" ;;
+  'plugin disable') echo false > "$kept/plugins/$plugin"; said ok disable "Disabled $3" ;;
+  'mcp list')
+    case "$*" in
+      *--json*)
+        list=
+        for server in "$kept"/servers/*; do
+          [ -f "$server" ] || continue
+          reached=$(cat "$server"); case "$reached" in http*) how="\"type\":\"streamable_http\",\"url\":\"$reached\"" ;; *) how="\"type\":\"stdio\",\"command\":\"${reached%% *}\",\"args\":[\"${reached#* }\"],\"env\":{\"KEY\":\"kept-to-itself\"}" ;; esac
+          list="$list${list:+,}{\"name\":\"$(basename "$server")\",\"enabled\":true,\"transport\":{$how}}"
+        done
+        echo "[$list]" ;;
+      *)
+        echo 'Checking MCP server health...'; echo; found=
+        for server in "$kept"/servers/*; do
+          [ -f "$server" ] || continue
+          found=1; reached=$(cat "$server")
+          case "$reached" in http*) echo "$(basename "$server"): $reached (HTTP) - ! Needs authentication" ;; *) echo "$(basename "$server"): $reached - ✓ Connected" ;; esac
+        done
+        [ -n "$found" ] || echo 'No MCP servers configured. Use `claude mcp add` to add a server.' ;;
+    esac ;;
+  'mcp add')
+    shift 2; name=; reached=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --scope|--transport|-t) shift ;;
+        --url) reached=$2; shift ;;
+        --) shift; reached="$*"; break ;;
+        *) if [ -z "$name" ]; then name=$1; else reached=$1; fi ;;
+      esac
+      shift
+    done
+    if [ -f "$kept/servers/$name" ]; then echo "MCP server $name already exists" >&2; exit 1; fi
+    echo "$reached" > "$kept/servers/$name"; servers; echo "Added MCP server $name" ;;
+  'mcp remove')
+    if [ ! -f "$kept/servers/$3" ]; then echo "No MCP server found with name: $3" >&2; exit 1; fi
+    rm -f "$kept/servers/$3" "$kept/off/$3"; servers; echo "Removed MCP server $3" ;;
+  'mcp disable') : > "$kept/off/$3"; servers ;;
+  'mcp enable') rm -f "$kept/off/$3"; servers ;;
+esac
+exit 0
+"#;
+
 const CLAUDE: &str = r#"#!/bin/sh
 case "$1" in
+  plugin|mcp) cli=claude; . "$UMBRATIC_STAND_IN/extensions" ;;
   --version) echo "$(cat "$UMBRATIC_STAND_IN/claude-version" 2>/dev/null || echo 9.9.9) (stand-in)"; exit 0 ;;
   auth) echo '{"loggedIn": true}'; exit 0 ;;
   update) echo 9.9.10 > "$UMBRATIC_STAND_IN/claude-version"; echo "Updated to 9.9.10"; exit 0 ;;
@@ -67,6 +158,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","ses
 
 const CODEX: &str = r#"#!/bin/sh
 case "$1" in
+  plugin|mcp) cli=codex; . "$UMBRATIC_STAND_IN/extensions" ;;
   --version) echo "codex-cli 9.9.9"; exit 0 ;;
   login) echo "Logged in using ChatGPT"; exit 0 ;;
   debug) echo '{"models":[{"slug":"gpt-stand-in","display_name":"GPT Stand-in","visibility":"list","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-small","display_name":"GPT Small","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]},{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"}]}'; exit 0 ;;
@@ -95,6 +187,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n
 
 const AGY: &str = r#"#!/bin/sh
 case "$1" in
+  plugin|mcp) cli=agy; . "$UMBRATIC_STAND_IN/extensions" ;;
   --version) echo "agy 9.9.9"; exit 0 ;;
   models) printf 'stand-in-pro    Stand-in Pro\nstand-in-flash  Stand-in Flash\n'; exit 0 ;;
   usage) echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.95,"reset_time":"2030-03-17T17:46:40Z"},{"window":"weekly","remaining_fraction":0.98,"reset_time":"2030-03-22T08:53:20Z"}]}]}}}'; exit 0 ;;
@@ -113,6 +206,7 @@ printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","r
 /// Grok Build takes its prompt as part of an option and writes its answer in pieces.
 const GROK: &str = r#"#!/bin/sh
 case "$1" in
+  plugin|mcp) cli=grok; . "$UMBRATIC_STAND_IN/extensions" ;;
   --version) echo "grok 9.9.9 (0123abcd4567) [stable]"; exit 0 ;;
   models) printf 'You are logged in with grok.com.\n\nDefault model: grok-stand-in\n\nAvailable models:\n  * grok-stand-in (default)\n  - grok-small\n'; exit 0 ;;
   agent)
@@ -220,6 +314,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     }
     std::fs::write(state.join("agy"), AGY).unwrap();
     std::fs::write(state.join("brain"), BRAIN).unwrap();
+    std::fs::write(state.join("extensions"), EXTENSIONS).unwrap();
     // The one test of this file, so nothing else reads the environment while it changes.
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     std::env::set_var("HOME", &home);
@@ -520,6 +615,93 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!alive(process), "the stopped turn's CLI is still running");
+
+    // A CLI's plugins, connectors and skills are its own: its own commands list and change them, for the person
+    // and not for a folder. Claude Code knows no marketplace until its maker's is added.
+    let extend = |provider: &'static str, kind: &'static str, action: &'static str, name: &'static str, target: Option<&'static str>| {
+        let engine = engine.clone();
+        async move { engine.call("providers.extend", &json!({"provider": provider, "kind": kind, "action": action, "name": name, "target": target})).await }
+    };
+    std::fs::create_dir_all(home.join(".claude/skills/release-notes")).unwrap();
+    std::fs::write(home.join(".claude/skills/release-notes/SKILL.md"), "---\nname: release-notes\ndescription: Writes the notes for a release.\n---\n")
+        .unwrap();
+    let claude = ask(&engine, "providers.extensions", json!({"provider": "claude"})).await;
+    assert_eq!((&claude["plugins"], &claude["connectors"], &claude["marketplace"]), (&json!([]), &json!([]), &json!("anthropics/claude-plugins-official")));
+    assert_eq!((&claude["pluginsError"], &claude["connectorsError"]), (&Value::Null, &Value::Null));
+    assert_eq!(claude["skills"], json!([{"name": "release-notes", "description": "Writes the notes for a release."}]));
+    assert_eq!((&claude["switchesPlugins"], &claude["switchesConnectors"]), (&json!(true), &json!(false)));
+    assert!(extend("claude", "marketplace", "install", "someone/else", None).await.is_err());
+    let claude = extend("claude", "marketplace", "install", "anthropics/claude-plugins-official", None).await.unwrap();
+    assert_eq!(claude["marketplace"], Value::Null);
+    let offered = |listed: &Value| {
+        listed["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|plugin| (plugin["name"].as_str().unwrap().to_owned(), plugin["installed"] == true, plugin["enabled"] == true))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offered(&claude),
+        [("commit-commands".to_owned(), false, false), ("code-review".to_owned(), false, false), ("frontend-design".to_owned(), false, false)]
+    );
+    assert_eq!(claude["plugins"][1]["description"], "Reviews a change with several agents and reports what holds.");
+
+    // Installed, a plugin leads the list; it is switched off and on, and to ask for what already is goes well.
+    let claude = extend("claude", "plugin", "install", "code-review@stand-in-plugins", None).await.unwrap();
+    assert_eq!(
+        claude["plugins"][0],
+        json!({"id": "code-review@stand-in-plugins", "name": "code-review", "from": "stand-in-plugins", "version": "1.0.0", "description": null, "installed": true, "enabled": true})
+    );
+    assert_eq!(
+        offered(&extend("claude", "plugin", "disable", "code-review@stand-in-plugins", None).await.unwrap())[0],
+        ("code-review".to_owned(), true, false)
+    );
+    extend("claude", "plugin", "enable", "code-review@stand-in-plugins", None).await.unwrap();
+    assert_eq!(offered(&extend("claude", "plugin", "enable", "code-review@stand-in-plugins", None).await.unwrap())[0], ("code-review".to_owned(), true, true));
+    assert_eq!(
+        extend("claude", "plugin", "install", "nowhere@stand-in-plugins", None).await.unwrap_err(),
+        "Claude Code could not do that: Plugin nowhere not found in any marketplace"
+    );
+    assert!(extend("claude", "plugin", "install", "--scope", None).await.is_err());
+    assert_eq!(
+        offered(&extend("claude", "plugin", "remove", "code-review@stand-in-plugins", None).await.unwrap())[1],
+        ("code-review".to_owned(), false, false)
+    );
+    // Codex installs with `add`, and has no command that switches a plugin off.
+    assert_eq!(
+        offered(&extend("codex", "plugin", "install", "commit-commands@stand-in-plugins", None).await.unwrap())[0],
+        ("commit-commands".to_owned(), true, true)
+    );
+    assert_eq!(extend("codex", "plugin", "disable", "commit-commands@stand-in-plugins", None).await.unwrap_err(), "Codex has no command for that.");
+
+    // A connector is an address or a command under a name. What it signs in with is never read out.
+    let claude = extend("claude", "connector", "install", "linear", Some("https://mcp.linear.app/mcp?key=kept-to-itself")).await.unwrap();
+    assert_eq!(
+        claude["connectors"],
+        json!([{"name": "linear", "target": "https://mcp.linear.app/mcp", "status": "Needs authentication", "enabled": true, "removable": true}])
+    );
+    assert_eq!(
+        extend("claude", "connector", "install", "linear", Some("https://mcp.linear.app/mcp")).await.unwrap_err(),
+        "Claude Code could not do that: MCP server linear already exists"
+    );
+    assert_eq!(extend("claude", "connector", "remove", "linear", None).await.unwrap()["connectors"], json!([]));
+    let codex = extend("codex", "connector", "install", "context7", Some("npx -y @upstash/context7-mcp")).await.unwrap();
+    assert_eq!(
+        codex["connectors"],
+        json!([{"name": "context7", "target": "npx -y @upstash/context7-mcp", "status": null, "enabled": true, "removable": true}])
+    );
+    assert!(!codex.to_string().contains("kept-to-itself"));
+    // Antigravity keeps its connectors in its own file, and switches one off without forgetting it.
+    extend("antigravity", "connector", "install", "files", Some("node files.js")).await.unwrap();
+    let antigravity = extend("antigravity", "connector", "disable", "files", None).await.unwrap();
+    assert_eq!(
+        (&antigravity["connectors"][0]["name"], &antigravity["connectors"][0]["enabled"], &antigravity["switchesConnectors"]),
+        (&json!("files"), &json!(false), &json!(true))
+    );
+    // These are the CLIs' own folders in the person's home, written here by the stand-ins and by this test.
+    std::fs::remove_dir_all(home.join(".claude")).unwrap();
+    std::fs::remove_dir_all(home.join(".gemini")).unwrap();
 
     // Everything Umbratic keeps is in its data folder.
     let kept: Vec<String> = std::fs::read_dir(&data).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();

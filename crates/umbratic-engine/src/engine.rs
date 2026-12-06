@@ -23,7 +23,7 @@ use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Limit, Message, MessageKind, Provider, ProviderId, Role, Settings, Snapshot, Team,
     TeamChoice, Verdict, Workstream, DEFAULT, ORCHESTRATOR, USER,
 };
-use crate::providers::{self, Heard, Paths, Turn};
+use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn};
 use crate::store::{default_team, random_id, Draft, Store};
 use crate::team::{self, Checked, Outcome, Task};
 
@@ -289,6 +289,13 @@ impl Engine {
             "providers.limits" => {
                 self.ask_limits(given(params, "provider")?);
                 Ok(Value::Null)
+            }
+            "providers.extensions" => answer(extensions::list(given(params, "provider")?, paths).await?),
+            "providers.extend" => {
+                let provider = given(params, "provider")?;
+                let name: String = given(params, "name")?;
+                extensions::change(provider, paths, given(params, "kind")?, given(params, "action")?, &name, params["target"].as_str()).await?;
+                answer(extensions::list(provider, paths).await?)
             }
             "providers.cancel" => {
                 let provider = given(params, "provider")?;
@@ -925,24 +932,6 @@ fn only_mine(folder: &Path) {
 enum SignInSignal {
     Link(String),
     NeedsCode,
-}
-
-fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' && matches!(chars.peek(), Some('[')) {
-            chars.next();
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn asks_for_code(line: &str) -> bool {

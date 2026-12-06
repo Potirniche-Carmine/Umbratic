@@ -74,6 +74,68 @@ export type Provider = {
   tellsLimits: boolean;
 };
 
+/** Something a CLI's plugin system has: installed on this computer, or offered by a marketplace the CLI knows. */
+export type Plugin = {
+  /** What the CLI's own commands take: "formatter@acme". */
+  id: string;
+  name: string;
+  /** The marketplace it comes from, when the CLI says. */
+  from: string | null;
+  version: string | null;
+  description: string | null;
+  installed: boolean;
+  /** Switched on. An installed plugin can be off. */
+  enabled: boolean;
+};
+
+/** An MCP server a CLI is set up with: its connector to a tool or a service. */
+export type Connector = {
+  name: string;
+  /** The address it is reached at, or the command that starts it. Never its headers or its environment. */
+  target: string;
+  /** What the CLI says of it: "Connected", "Needs authentication". Null when it does not say. */
+  status: string | null;
+  enabled: boolean;
+  /** The person added it and can remove it. One that came with a plugin or an account goes with that. */
+  removable: boolean;
+};
+
+/** A skill in one of the CLI's own skill folders: its name and the line that says what it is for. */
+export type Skill = {name: string; description: string | null};
+
+/**
+ * What a CLI has beyond its own tools, as the CLI itself lists it. Asked for when its page opens and kept nowhere:
+ * all of it lives in the CLI's own files.
+ */
+export type Extensions = {
+  provider: ProviderId;
+  /** The installed ones first, then the ones a marketplace offers. */
+  plugins: Plugin[];
+  /** Why the plugins could not be listed, in the CLI's words. */
+  pluginsError: string | null;
+  connectors: Connector[];
+  connectorsError: string | null;
+  skills: Skill[];
+  /** The CLI has a command that switches a plugin on and off, and one that does it for a connector. */
+  switchesPlugins: boolean;
+  switchesConnectors: boolean;
+  /** A marketplace to add when the CLI knows none yet: its maker's own. */
+  marketplace: string | null;
+};
+
+/**
+ * One change to a CLI's plugins or connectors, made by the CLI's own command. `install` adds: a plugin from a
+ * marketplace, a connector under `name` at `target` (its address, or the command that starts it), or the marketplace
+ * that `Extensions.marketplace` offered.
+ */
+export type Extend = {
+  provider: ProviderId;
+  kind: 'plugin' | 'connector' | 'marketplace';
+  action: 'install' | 'remove' | 'enable' | 'disable';
+  name: string;
+  target?: string;
+};
+
 export type Role = 'orchestrator' | 'worker' | 'qa';
 
 /** What a team's agents may do unattended in their folder: only read, each CLI's own auto mode, or everything. */
@@ -235,6 +297,10 @@ export type Methods = {
   'providers.limits': {params: {provider: ProviderId}; result: null};
   /** Stops what the engine is doing with a CLI: an install, an update or a sign-in. */
   'providers.cancel': {params: {provider: ProviderId}; result: null};
+  /** Asks the CLI for its plugins, connectors and skills. It may take a few seconds: the CLI tries each connector. */
+  'providers.extensions': {params: {provider: ProviderId}; result: Extensions};
+  /** Makes one change with the CLI's own command, and answers with the lists as they are after it. */
+  'providers.extend': {params: Extend; result: Extensions};
   /** Changes the settings named and keeps the others. */
   'settings.set': {params: Partial<Settings>; result: Settings};
   /** Lists a directory, folders first. No path: the home directory. `files` also lists files. */

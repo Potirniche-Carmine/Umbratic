@@ -92,6 +92,82 @@ pub struct Provider {
     pub tells_limits: bool,
 }
 
+/// Something a CLI's plugin system has: installed on this computer, or offered by a marketplace the CLI knows.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Plugin {
+    /// What the CLI's own commands take: "formatter@acme".
+    pub id: String,
+    pub name: String,
+    /// The marketplace it comes from, when the CLI says.
+    pub from: Option<String>,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub installed: bool,
+    /// Switched on. An installed plugin can be off.
+    pub enabled: bool,
+}
+
+/// An MCP server a CLI is set up with: its connector to a tool or a service.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connector {
+    pub name: String,
+    /// The address it is reached at, or the command that starts it. Never its headers or its environment.
+    pub target: String,
+    /// What the CLI says of it: "Connected", "Needs authentication". None when it does not say.
+    pub status: Option<String>,
+    pub enabled: bool,
+    /// The person added it and can remove it. One that came with a plugin or an account goes with that.
+    pub removable: bool,
+}
+
+/// A skill in one of the CLI's own skill folders: its name and the line that says when it is for.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Skill {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// What a CLI has beyond its own tools, as the CLI itself lists it. Asked for when its page opens and kept nowhere:
+/// all of it lives in the CLI's own files.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Extensions {
+    pub provider: ProviderId,
+    /// The installed ones first, then the ones a marketplace offers.
+    pub plugins: Vec<Plugin>,
+    /// Why the plugins could not be listed, in the CLI's words.
+    pub plugins_error: Option<String>,
+    pub connectors: Vec<Connector>,
+    pub connectors_error: Option<String>,
+    pub skills: Vec<Skill>,
+    /// The CLI has a command that switches a plugin on and off, and one that does it for a connector.
+    pub switches_plugins: bool,
+    pub switches_connectors: bool,
+    /// A marketplace to add when the CLI knows none yet: its maker's own.
+    pub marketplace: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtensionKind {
+    Plugin,
+    Connector,
+    Marketplace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtensionAction {
+    /// A plugin from a marketplace, a new connector (`target` is its address or its command), or a marketplace.
+    Install,
+    Remove,
+    Enable,
+    Disable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {

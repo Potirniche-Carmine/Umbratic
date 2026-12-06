@@ -18,6 +18,8 @@ use tokio::process::Command;
 
 use crate::model::{Access, Limit, Model, Provider, ProviderId, StepKind, DEFAULT};
 
+pub mod extensions;
+
 struct Facts {
     name: &'static str,
     agent: &'static str,
@@ -1394,6 +1396,25 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         _ if status.success() => Err(format!("{} ended its turn without an answer.", facts.name)),
         _ => Err(format!("{} could not run: {}", facts.name, clip_end(&complaints))),
     }
+}
+
+/// What a CLI printed without the colours a terminal would draw it in.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && matches!(chars.peek(), Some('[')) {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// The end of what a CLI complained about: the last lines say what went wrong.
