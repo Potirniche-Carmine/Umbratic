@@ -128,21 +128,21 @@ test('arguments and platform targets', () => {
   assert.throws(() => localTargets('linux'), /macOS or Windows/);
 });
 
-test('the release holds both macOS and Windows builds with their checksums', () => {
+test('the release holds both macOS and Windows builds without .sha256 sidecars', () => {
   assert.equal(distributionRepository, 'Potirniche-Carmine/umbratic-releases');
   assert.deepEqual(releaseAssetNames, [
-    'Umbratic-macos-arm64.tar.gz', 'Umbratic-macos-arm64.tar.gz.sha256', 'Umbratic-macos-arm64.dmg', 'Umbratic-macos-arm64.dmg.sha256',
-    'Umbratic-macos-x64.tar.gz', 'Umbratic-macos-x64.tar.gz.sha256', 'Umbratic-macos-x64.dmg', 'Umbratic-macos-x64.dmg.sha256',
-    'Umbratic-windows-arm64.zip', 'Umbratic-windows-arm64.zip.sha256', 'Umbratic-windows-arm64-setup.exe', 'Umbratic-windows-arm64-setup.exe.sha256',
-    'Umbratic-windows-x64.zip', 'Umbratic-windows-x64.zip.sha256', 'Umbratic-windows-x64-setup.exe', 'Umbratic-windows-x64-setup.exe.sha256',
+    'Umbratic-macos-arm64.tar.gz', 'Umbratic-macos-arm64.dmg',
+    'Umbratic-macos-x64.tar.gz', 'Umbratic-macos-x64.dmg',
+    'Umbratic-windows-arm64.zip', 'Umbratic-windows-arm64-setup.exe',
+    'Umbratic-windows-x64.zip', 'Umbratic-windows-x64-setup.exe',
   ]);
 });
 
-test('Mac and Windows upload to the same draft; publishing waits until all 16 files exist', t => {
+test('Mac and Windows upload to the same draft; publishing waits until all 8 files exist', t => {
   const state = fixture(t);
   const macResult = state.go({}, 'darwin');
   assert.equal(macResult.published, false);
-  assert.equal(macResult.missing.length, 8);
+  assert.equal(macResult.missing.length, 4);
   assert.ok(macResult.missing.every(name => name.includes('windows-')));
   assert.equal(state.release.isDraft, true);
   assert.match(state.release.body, new RegExp(`<!-- umbratic-source: ${commit} -->`));
@@ -198,10 +198,10 @@ test('--no-upload never contacts GitHub on macOS or Windows', t => {
   const state = fixture(t);
   const mac = state.go({noUpload: true, architecture: 'x64'}, 'darwin');
   assert.equal(mac.uploaded, false);
-  assert.deepEqual(mac.packages.map(item => item.name), packageNames('macos-x64').flatMap(name => [name, `${name}.sha256`]));
+  assert.deepEqual(mac.packages.map(item => item.name), packageNames('macos-x64'));
   const win = state.go({noUpload: true, architecture: 'arm64', unsigned: true}, 'win32');
   assert.equal(win.uploaded, false);
-  assert.deepEqual(win.packages.map(item => item.name), packageNames('windows-arm64').flatMap(name => [name, `${name}.sha256`]));
+  assert.deepEqual(win.packages.map(item => item.name), packageNames('windows-arm64'));
   assert.equal(state.release, null);
   assert.deepEqual(state.writes, []);
 });

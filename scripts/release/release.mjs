@@ -4,7 +4,5 @@ export const archiveName = target => `Umbratic-${target}.${target.startsWith('ma
 // The update archive and the installer for one target.
 export const packageNames = target => target.startsWith('macos-')
   ? [archiveName(target), `Umbratic-${target}.dmg`] : [archiveName(target), `Umbratic-${target}-setup.exe`];
-// Each is uploaded with its SHA-256 beside it: the in-app updater prefers the digest GitHub reports for an
-// asset and falls back to the .sha256 file.
-export const assetNames = target => packageNames(target).flatMap(name => [name, `${name}.sha256`]);
-export const releaseAssetNames = targets.flatMap(assetNames);
+// GitHub reports each uploaded asset's SHA-256 digest natively, which the in-app updater verifies.
+export const releaseAssetNames = targets.flatMap(packageNames);

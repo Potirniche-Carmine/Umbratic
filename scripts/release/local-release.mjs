@@ -134,10 +134,8 @@ function checkedPackages(root, target) {
     assert.ok(existsSync(file) && existsSync(`${file}.sha256`), `Missing package: ${file}`);
     const sha256 = createHash('sha256').update(readFileSync(file)).digest('hex');
     assert.equal(readFileSync(`${file}.sha256`, 'utf8').trim().split(/\s+/)[0].toLowerCase(), sha256, `Checksum mismatch for ${name}.`);
-    const sidecar = `${file}.sha256`;
-    return [{name, file, size: statSync(file).size, sha256},
-      {name: `${name}.sha256`, file: sidecar, size: statSync(sidecar).size, sha256: createHash('sha256').update(readFileSync(sidecar)).digest('hex')}];
-  }).flat();
+    return {name, file, size: statSync(file).size, sha256};
+  });
 }
 
 export function release(options, dependencies = {}) {
