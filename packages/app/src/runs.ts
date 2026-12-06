@@ -87,6 +87,32 @@ export function reviewBody(body: string): string {
   return lines.join('\n').trim();
 }
 
+/**
+ * The message body as a sub-agent thread card shows it: strips redundant routing lines that the card header already
+ * states (such as a standalone `@qa` line at the top of a report, or a bare `VERDICT:` line at the end of a review).
+ */
+export function threadBody(message: Message): string {
+  if (message.kind === 'review') return reviewBody(message.body);
+  if (message.kind !== 'report' && message.kind !== 'task') return message.body;
+  const targets = new Set(message.to.map(handle => handle.toLowerCase()));
+  if (!targets.size) return message.body;
+  const lines = message.body.replace(/\r\n?/g, '\n').split('\n');
+  while (lines.length && !lines[0].trim()) lines.shift();
+  if (!lines.length) return '';
+  const leadLine = lines[0].trim().replace(/^[*`_]+|[*`_]+$/g, '');
+  const solo = /^@([A-Za-z][\w-]*)[:.,]?$/.exec(leadLine);
+  if (solo && targets.has(solo[1].toLowerCase())) {
+    lines.shift();
+    return lines.join('\n').trim();
+  }
+  const inlineLead = /^@([A-Za-z][\w-]*)[:,]?\s+(.*)$/.exec(lines[0].trim());
+  if (inlineLead && targets.has(inlineLead[1].toLowerCase())) {
+    lines[0] = inlineLead[2];
+    return lines.join('\n').trim();
+  }
+  return message.body.trim();
+}
+
 /** A part of an agent's log: a message of its thread, or what it did between two of them. `key` is the same for
  * as long as the work is in the log. */
 export type LogItem = {type: 'message'; message: Message} | {type: 'work'; key: string; steps: Step[]};

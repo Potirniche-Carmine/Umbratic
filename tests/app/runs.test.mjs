@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, groupRuns, outputEnd, pillAnchor, pillText, review, reviewBody, subAgents, thread} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, groupRuns, outputEnd, pillAnchor, pillText, review, reviewBody, subAgents, thread, threadBody} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -114,4 +114,11 @@ test('a review is shown without its verdict line, and a long output by its end',
   assert.equal(reviewBody('**VERDICT: FAIL** - the tests break'), '**VERDICT: FAIL** - the tests break');
   assert.deepEqual(outputEnd('a\nb\nc', 3), {text: 'a\nb\nc', lines: 3, cut: false});
   assert.deepEqual(outputEnd('a\nb\nc\nd', 3), {text: 'b\nc\nd', lines: 4, cut: true});
+});
+
+test('threadBody strips redundant routing mentions on reports and tasks while preserving inline content', () => {
+  assert.equal(threadBody(message('t', 'worker-1', ['qa'], 'report', false, {body: '@qa\n\nAdded farewell export.'})), 'Added farewell export.');
+  assert.equal(threadBody(message('t', 'worker-1', ['qa'], 'report', false, {body: '@qa: All checks pass.'})), 'All checks pass.');
+  assert.equal(threadBody(message('t', 'worker-1', ['qa'], 'report', false, {body: 'Checked @worker-2 output.'})), 'Checked @worker-2 output.');
+  assert.equal(threadBody(message('t', 'qa', ['worker-1'], 'review', false, {body: 'Looks good.\nVERDICT: PASS', verdict: 'pass'})), 'Looks good.');
 });

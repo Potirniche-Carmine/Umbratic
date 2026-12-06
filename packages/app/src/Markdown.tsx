@@ -1,6 +1,6 @@
 import React, {memo, useEffect, useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
-import {mono} from './colors';
+import {mono, roleToneOrNull, type Colors} from './colors';
 import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {themed, useTheme} from './theme';
@@ -65,7 +65,7 @@ const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n
 type InlineStyles = {code: TextStyle; bold: TextStyle; italic: TextStyle; mention: TextStyle};
 
 /** The runs of a line of text, each drawn with its style. */
-export function inline(text: string, styles: InlineStyles, key = '', onMentionPress?: (handle: string) => void): ReactNode[] {
+export function inline(text: string, styles: InlineStyles, key = '', onMentionPress?: (handle: string) => void, colors?: Colors): ReactNode[] {
   const out: ReactNode[] = [];
   let at = 0;
   for (const match of text.matchAll(INLINE)) {
@@ -76,10 +76,17 @@ export function inline(text: string, styles: InlineStyles, key = '', onMentionPr
     if (start > at) out.push(text.slice(at, start));
     const id = `${key}${start}`;
     if (match[1]) out.push(<Text key={id} style={styles.code}>{token.slice(1, -1)}</Text>);
-    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress)}</Text>);
-    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress)}</Text>);
+    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress, colors)}</Text>);
+    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress, colors)}</Text>);
     else if (match[5]) out.push(token.slice(1, token.indexOf('](')));
-    else out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(token.slice(1).toLowerCase()) : undefined} style={styles.mention}>{token}</Text>);
+    else {
+      const handle = token.slice(1).toLowerCase();
+      const tone = colors ? roleToneOrNull(handle, colors) : null;
+      out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(handle) : undefined}
+        style={[styles.mention, tone && {color: tone.text, backgroundColor: tone.tint}]}>
+        {`\u00A0${token}\u00A0`}
+      </Text>);
+    }
     at = start + token.length;
   }
   if (at < text.length) out.push(text.slice(at));
@@ -122,19 +129,19 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
 }
 
 export const Markdown = memo(function Markdown({body, style, onMentionPress}: {body: string; style?: StyleProp<TextStyle>; onMentionPress?: (handle: string) => void}) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   const blocks = parseBlocks(body);
   return <View style={styles.root}>
     {blocks.map((block, index) => {
       const gap = index === 0 ? 0 : block.type === 'list' ? 2 : block.type === 'heading' ? 12 : 10;
       switch (block.type) {
-        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
-        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
+        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, colors)}</Text>;
+        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, colors)}</Text>;
         case 'code': return <CodeBlock key={index} text={block.text} lang={block.lang} marginTop={gap} />;
         case 'list': return <View key={index} style={{marginTop: gap, gap: 2}}>
           {block.items.map((item, row) => <View key={row} style={styles.item}>
             <Text selectable={false} style={[styles.text, styles.listText, style, styles.marker, block.ordered && styles.number]}>{block.ordered ? item.marker : '•'}</Text>
-            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress)}</Text>
+            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress, colors)}</Text>
           </View>)}
         </View>;
       }
@@ -149,7 +156,7 @@ const useStyles = themed(colors => StyleSheet.create({
   bold: {fontWeight: '600'},
   italic: {fontStyle: 'italic'},
   code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text},
-  mention: {color: colors.mentionText, backgroundColor: colors.mention, borderRadius: 4},
+  mention: {color: colors.mentionText, backgroundColor: colors.mention, fontWeight: '600', borderRadius: 4},
   codeBlock: {backgroundColor: colors.code, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden'},
   codeBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 12, paddingRight: 6, paddingTop: 5, paddingBottom: 2},
   codeLang: {fontSize: 11, fontWeight: '500', color: colors.muted, textTransform: 'lowercase'},

@@ -1,6 +1,7 @@
 import React, {forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState} from 'react';
 import {PanResponder, Pressable, StyleSheet, Text, TextInput, View, useWindowDimensions, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {Avatar, AvatarStack} from './Avatar';
+import {RoleBadge} from './Chat';
 import {themed, useTheme} from './theme';
 import {pressEscape, useEscape} from './escape';
 import {cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, useHoverCursor, type KeyInfo, type WantedKey} from './host';
@@ -278,7 +279,7 @@ export const Composer = forwardRef<ComposerHandle, {
         onHoverIn={() => setHighlight(index)} onPress={() => insertMention(agent)}
         style={[styles.option, cursorStyle('pointer'), index === highlight && {backgroundColor: colors.menuSelected}]}>
         <Avatar provider={agent.provider} size={20} />
-        <Text selectable={false} style={styles.handle}>@{agent.handle}</Text>
+        <RoleBadge handle={agent.handle} label={`@${agent.handle}`} />
         <Text selectable={false} numberOfLines={1} style={styles.who}>{agent.name} · {roleLabel(agent.handle)}</Text>
       </Pressable>)}
     </Popover>}
