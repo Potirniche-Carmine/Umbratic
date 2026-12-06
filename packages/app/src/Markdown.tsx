@@ -1,14 +1,15 @@
 import React, {memo, useEffect, useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
-import {mono} from './colors';
+import {mono, sans} from './colors';
 import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {themed, useTheme} from './theme';
 
 /**
- * The part of Markdown agents write in chat, drawn with plain Text: paragraphs, **bold**, *italic*, `code`, fenced
- * code, lists, headings as bold lines, links as their text, and a teammate's @handle as a chip that opens what it
- * did. Written here rather than taken from a library so it stays small and draws the same on every host.
+ * The part of Markdown agents write in chat, drawn with plain Text: paragraphs, **bold**, *italic*, `code` on a gray
+ * ground, a file's name or path in blue without one, fenced code, lists, headings as bold lines, links as their
+ * text, and a teammate's @handle in blue, which opens what it did. Written here rather than taken from a library so
+ * it stays small and draws the same on every host.
  */
 type Block =
   | {type: 'paragraph'; text: string}
@@ -62,7 +63,24 @@ export function parseBlocks(source: string): Block[] {
 
 const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n]*?_)|(\[[^\]\n]+\]\([^)\s]+\))|(@[A-Za-z][\w-]*)/g;
 
-type InlineStyles = {code: TextStyle; bold: TextStyle; italic: TextStyle; mention: TextStyle};
+type InlineStyles = {code: TextStyle; codeEdge: TextStyle; file: TextStyle; bold: TextStyle; italic: TextStyle; mention: TextStyle};
+
+/** The endings of the files agents name. A bare `name.ext` is a file only with one of them: `event.type` has the
+ * same shape. */
+const ENDING = /\.(?:[cm]?[jt]sx?|jsonc?|rs|py|rb|go|java|kts?|swift|mm?|[ch](?:pp)?|cc|cs|s?css|html?|xml|svg|mdx?|txt|toml|ya?ml|lock|sh|ps1|sql|sqlite|db|ini|conf|plist|proto|vue|svelte|php|lua|dart|zig|csv|log|png|jpe?g|gif|webp|pdf|zip|gz|dmg|wasm|xcodeproj)$/i;
+/** Files that have no such ending: the ones a folder is known by, and the ones that start with a dot. */
+const KNOWN = /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|Gemfile|Podfile|\.(?:git\w+|env(?:\.[\w.-]+)?|\w+rc(?:\.\w+)?|\w+ignore|editorconfig))$/;
+
+/**
+ * Whether a piece of inline code names a file or a folder, which is drawn as a name and not as code: a path
+ * (`packages/app`, `src/engine.rs:120`), or a file's name (`App.tsx`, `.gitignore`). A command, an option, an
+ * address and an expression are not.
+ */
+export function namesFile(code: string): boolean {
+  const name = code.replace(/(?::\d+){1,2}$|#L\d+(?:-L?\d+)?$/, '');
+  if (!/^(?:[A-Za-z]:)?[\w.~/\\*+-]+$/.test(name) || name.startsWith('-')) return false;
+  return /[/\\]/.test(name) ? /[A-Za-z]\w/.test(name) : ENDING.test(name) || KNOWN.test(name);
+}
 
 /** The handles a team has: only these are a teammate's name in a text, not any word after an @. */
 const HANDLE = /^(orchestrator|qa|worker-\d+)$/;
@@ -79,16 +97,19 @@ export function inline(text: string, styles: InlineStyles, key = '', onMentionPr
     if (match[6] && !HANDLE.test(token.slice(1).toLowerCase())) continue;
     if (start > at) out.push(text.slice(at, start));
     const id = `${key}${start}`;
-    if (match[1]) out.push(<Text key={id} style={styles.code}>{token.slice(1, -1)}</Text>);
+    if (match[1]) {
+      const code = token.slice(1, -1);
+      // A background ends where its letters do, so code gets a narrow space of its own ground at each end.
+      out.push(namesFile(code) ? <Text key={id} style={styles.file}>{code}</Text>
+        : <Text key={id} style={styles.code}><Text style={styles.codeEdge}> </Text>{code}<Text style={styles.codeEdge}> </Text></Text>);
+    }
     else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress)}</Text>);
     else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress)}</Text>);
     else if (match[5]) out.push(token.slice(1, token.indexOf('](')));
     else {
       const handle = token.slice(1).toLowerCase();
       out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(handle) : undefined}
-        style={[styles.mention, onMentionPress && cursorStyle('pointer')]}>
-        {`\u00A0${token}\u00A0`}
-      </Text>);
+        style={[styles.mention, onMentionPress && cursorStyle('pointer')]}>{token}</Text>);
     }
     at = start + token.length;
   }
@@ -158,8 +179,11 @@ const useStyles = themed(colors => StyleSheet.create({
   paragraph: {maxWidth: 860},
   bold: {fontWeight: '600'},
   italic: {fontStyle: 'italic'},
-  code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text},
-  mention: {color: colors.text, backgroundColor: colors.tag, fontWeight: '500', borderRadius: 4},
+  code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text, borderRadius: 4},
+  // A space in the font of the words around the code, which is narrower than one of the code's own.
+  codeEdge: {fontFamily: sans},
+  file: {fontFamily: mono, fontSize: 13, color: colors.link},
+  mention: {color: colors.link, fontWeight: '500'},
   codeBlock: {backgroundColor: colors.code, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden'},
   codeBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 12, paddingRight: 6, paddingTop: 5, paddingBottom: 2},
   codeLang: {fontSize: 11, fontWeight: '500', color: colors.muted, textTransform: 'lowercase'},

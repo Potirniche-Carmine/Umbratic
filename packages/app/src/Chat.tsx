@@ -90,15 +90,13 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}
     {head ? <View style={styles.face}><Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} size={FACE} /></View> : null}
     <View style={styles.content}>
-      {head ? <View style={styles.header}>
-        <Text selectable={false} numberOfLines={1} style={styles.name}>{sender}</Text>
-        {author ? <Text selectable={false} numberOfLines={1} style={styles.role}>{authorLabel(author, message.from)}</Text> : null}
+      {/* One line of text, so that the name, the role after it and who it is to stand on one baseline. */}
+      {head ? <Text selectable={false} numberOfLines={1} style={styles.header}>
+        <Text style={styles.name}>{sender}</Text>
+        {author ? `  ${authorLabel(author, message.from)}` : null}
         {/* Whose request this answers: the person it is written back to. */}
-        {author && message.to.includes('user') ? <>
-          <Text selectable={false} style={styles.role}>to</Text>
-          <Text selectable={false} numberOfLines={1} style={styles.to}>@{person.split(/\s+/)[0]}</Text>
-        </> : null}
-      </View> : null}
+        {author && message.to.includes('user') ? <>{'  to  '}<Text style={styles.to}>@{person.split(/\s+/)[0]}</Text></> : null}
+      </Text> : null}
       {asked ? <>
         {asked.before ? <Markdown body={asked.before} onMentionPress={openAgent} /> : null}
         <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
@@ -251,11 +249,9 @@ const useStyles = themed(colors => StyleSheet.create({
   rail: {position: 'absolute', left: FACE / 2 - 0.5, width: 1, backgroundColor: colors.hairline},
   face: {width: GUTTER, paddingTop: 1},
   content: {flex: 1, minWidth: 0},
-  header: {flexDirection: 'row', alignItems: 'baseline', gap: 7, height: 22, marginBottom: 1},
-  name: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text, flexShrink: 1},
-  role: {fontSize: 13, lineHeight: 22, color: colors.muted},
-  to: {fontSize: 13, lineHeight: 20, fontWeight: '500', color: colors.text, backgroundColor: colors.tag, borderRadius: 4, overflow: 'hidden',
-    paddingHorizontal: 5, marginLeft: -2, flexShrink: 1},
+  header: {height: 22, marginBottom: 1, fontSize: 13, lineHeight: 22, color: colors.muted},
+  name: {fontSize: 15, fontWeight: '600', color: colors.text},
+  to: {fontWeight: '500', color: colors.link},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},

@@ -2,7 +2,8 @@ import {Platform} from 'react-native';
 
 /** Every colour the interface draws with, light and dark side by side. The light one is taken from the design's
  * screenshot: a white window, warm light grays for fills, near-black text. Everything is a gray but what has to be
- * told at a glance: a team at work, an answer not yet read, a verdict, a danger, and each CLI's own face. */
+ * told at a glance: a team at work, an answer not yet read, a verdict, a danger, a name in a text that stands for
+ * something (a file, a teammate, you), and each CLI's own face. */
 export const lightColors = {
   bg: '#ffffff',
   /** A grounded side panel or composer footer surface, slightly stepped from `bg`. */
@@ -37,6 +38,8 @@ export const lightColors = {
   /** The dot of a workstream with an answer not yet read. */
   unread: '#58a8ee',
   code: '#f4f4f1',
+  /** A name in a text that stands for something: a file, a teammate, the person an answer is for. */
+  link: '#1f6dc4',
   danger: '#c2372c',
   dangerTint: '#fdf0ee',
   pass: '#2f8a4a',
@@ -81,6 +84,7 @@ export const darkColors: Colors = {
   working: '#f0c33c',
   unread: '#74b9f5',
   code: '#ffffff0f',
+  link: '#7db9f2',
   danger: '#ff6f61',
   dangerTint: '#ff6f611f',
   pass: '#5cc27a',
@@ -92,6 +96,9 @@ export const darkColors: Colors = {
   faceBorder: '#ffffff24',
   logo: '#ffffff',
 };
+
+/** What words are set in, for where it has to be named inside code. */
+export const sans = Platform.select({web: 'system-ui, -apple-system, sans-serif', windows: 'Segoe UI', default: 'System'});
 
 /** Code and commands. A browser takes the first it has; React Native wants one name. */
 export const mono = Platform.select({web: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', windows: 'Consolas', default: 'Menlo'});
