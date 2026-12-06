@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
+import {CircleDot} from './Avatar';
 import {mono} from './colors';
 import {ProviderList, type ProviderActions} from './Connect';
 import {Button, Hoverable, IconButton, Segmented, Switch} from './controls';
@@ -267,7 +268,7 @@ function ConnectorRow({connector, switches, changing, onRemove, onSwitch}: {
       {connector.target ? <Text numberOfLines={1} style={styles.target}>{connector.target}</Text> : null}
     </View>
     {status ? <View style={styles.status}>
-      <View style={[styles.dot, {backgroundColor: dot}]} />
+      <CircleDot size={7} color={dot} />
       <Text numberOfLines={1} style={styles.statusText}>{status}</Text>
     </View> : null}
     <View style={styles.controls}>
@@ -338,7 +339,6 @@ const useStyles = themed(colors => StyleSheet.create({
   install: {minWidth: 92},
   named: {flex: 1, height: 32},
   status: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, maxWidth: 220},
-  dot: {width: 7, height: 7, borderRadius: 3.5},
   statusText: {flexShrink: 1, fontSize: 12.5, color: colors.secondary},
   dialog: {width: 440},
   typed: {fontFamily: mono, fontSize: 13},

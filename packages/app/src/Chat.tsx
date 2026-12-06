@@ -1,6 +1,6 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
-import {Avatar} from './Avatar';
+import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
 import {noFocusRing} from './host';
@@ -27,8 +27,8 @@ const THREAD = 40;
 type Step = Extract<Moment, {type: 'step'}>;
 
 /** A dot that breathes while the team works. */
-export function Pulse() {
-  const styles = useStyles();
+export function Pulse({size = 7, color}: {size?: number; color?: string}) {
+  const {colors} = useTheme();
   const value = useRef(new Animated.Value(0.35)).current;
   useEffect(() => {
     const loop = Animated.loop(Animated.sequence([
@@ -38,7 +38,9 @@ export function Pulse() {
     loop.start();
     return () => loop.stop();
   }, [value]);
-  return <Animated.View style={[styles.pulse, {opacity: value}]} />;
+  return <Animated.View style={{opacity: value}}>
+    <CircleDot size={size} color={color ?? colors.working} />
+  </Animated.View>;
 }
 
 /**
@@ -117,7 +119,12 @@ function Line({text, live, onPress}: {text: string; live?: boolean; onPress: () 
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${text}. Open the details`} onPress={onPress}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
-    {live ? <View style={[styles.node, styles.nodeLive]}><Pulse /></View> : <View style={styles.node} />}
+    {live
+      ? <View style={styles.nodeLive}>
+        <CircleFill size={11} fill={colors.bg} style={StyleSheet.absoluteFill} />
+        <Pulse />
+      </View>
+      : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>}
     <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && {color: colors.text}]}>{text}</Text>
     <View style={{opacity: hovered ? 1 : 0}}><Icon name="chevronRight" color={colors.muted} size={13} /></View>
   </Hoverable>;
@@ -268,12 +275,10 @@ const useStyles = themed(colors => StyleSheet.create({
   // A line down from the face of the message that set the team to work, with a node on it for each step.
   steps: {marginLeft: FACE / 2 - 0.5, paddingTop: 8, paddingLeft: GUTTER - FACE / 2 - 0.5, borderLeftWidth: 1, borderColor: colors.hairline},
   step: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, alignSelf: 'flex-start', maxWidth: '100%'},
-  node: {position: 'absolute', left: -(GUTTER - FACE / 2) - 3.5, top: 9.5, width: 7, height: 7, borderRadius: 3.5,
-    backgroundColor: colors.bg, borderWidth: 1.5, borderColor: colors.faint},
-  nodeLive: {left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, borderRadius: 5.5, borderWidth: 0, alignItems: 'center', justifyContent: 'center'},
+  node: {position: 'absolute', left: -(GUTTER - FACE / 2) - 4, top: 9, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
+  nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},
   stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveText: {color: colors.secondary},
-  pulse: {width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.working},
   empty: {flex: 1, alignItems: 'center'},
   emptyText: {fontSize: 15, color: colors.muted},
 }));

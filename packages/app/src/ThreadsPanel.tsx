@@ -1,6 +1,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {PanResponder, StyleSheet, Text, View} from 'react-native';
-import {Avatar} from './Avatar';
+import {Avatar, CircleFill} from './Avatar';
 import {Pulse} from './Chat';
 import {mono} from './colors';
 import {AnimatedChevron, Hoverable, IconButton} from './controls';
@@ -182,11 +182,14 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
 }
 
 /** A face, with the dot of an agent at work on its corner. */
-function Face({provider, userName, size, working}: {provider?: Provider['id'] | null; userName?: string; size: number; working?: boolean}) {
-  const styles = useStyles();
-  return <View>
+function Face({provider, userName, size, working, ring}: {provider?: Provider['id'] | null; userName?: string; size: number; working?: boolean; ring?: string}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <View style={{width: size, height: size}}>
     <Avatar provider={provider} userName={userName} size={size} />
-    {working ? <View style={styles.atWork}><Pulse /></View> : null}
+    {working ? <View style={styles.atWork}>
+      <CircleFill size={13} fill={ring ?? colors.panel} style={StyleSheet.absoluteFill} />
+      <Pulse size={7} />
+    </View> : null}
   </View>;
 }
 
@@ -434,11 +437,11 @@ function AgentLog({run, handle, doing, steps: source}: {run: Run; handle: string
 
 /** One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. */
 function Did({step}: {step: Step}) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} />;
   if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
   return <View style={styles.tool}>
-    <View style={styles.node} />
+    <View style={styles.node}><CircleFill size={8} fill={colors.panel} stroke={colors.faint} strokeWidth={1.5} /></View>
     <Text selectable {...noFocusRing} style={styles.toolText}>{step.body}</Text>
     {step.detail ? <Mono text={step.detail} most={GIVEN_LINES} /> : null}
   </View>;
@@ -489,7 +492,7 @@ const useStyles = themed(colors => StyleSheet.create({
   memberRole: {flexShrink: 0},
   // What it did, in the room the role leaves on its line.
   memberStep: {flex: 1, minWidth: 0, fontSize: 12, color: colors.muted, textAlign: 'right'},
-  atWork: {position: 'absolute', right: -3, bottom: -3, width: 13, height: 13, borderRadius: 6.5, backgroundColor: colors.panel, alignItems: 'center', justifyContent: 'center'},
+  atWork: {position: 'absolute', right: -3, bottom: -3, width: 13, height: 13, alignItems: 'center', justifyContent: 'center'},
   verdict: {flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0},
   verdictText: {fontSize: 12, color: colors.secondary},
   divider: {height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 6, marginHorizontal: 6},
@@ -516,7 +519,7 @@ const useStyles = themed(colors => StyleSheet.create({
     paddingHorizontal: 12, paddingVertical: 10, overflow: 'hidden'},
   work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
   tool: {gap: 3, minWidth: 0, maxWidth: '100%'},
-  node: {position: 'absolute', left: -20, top: 6.5, width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.panel, borderWidth: 1.5, borderColor: colors.faint},
+  node: {position: 'absolute', left: -20.5, top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
   toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary, flexShrink: 1},
   said: {fontSize: 13, lineHeight: 19, color: colors.secondary},
   monoWrap: {minWidth: 0, maxWidth: '100%'},

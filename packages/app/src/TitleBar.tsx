@@ -1,6 +1,6 @@
 import React, {useEffect, useRef, useState, type RefObject} from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
-import {Avatar} from './Avatar';
+import {Avatar, CircleDot} from './Avatar';
 import {themed, useTheme} from './theme';
 import {noFocusRing, setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
 import {Logo} from './Connect';
@@ -96,7 +96,7 @@ export function TitleBar({folderName, workstreamName, open, notice, switchTip, s
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
     {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
       style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
-      <View style={[styles.updateDot, {backgroundColor: colors.unread}]} />
+      <CircleDot size={7} color={colors.unread} />
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Hoverable> : null}
     <View style={styles.rightControls}>
@@ -129,10 +129,9 @@ const useStyles = themed(colors => StyleSheet.create({
   tip: {flexShrink: 1, minWidth: 0},
   update: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 26, paddingHorizontal: 10, marginLeft: 10, borderRadius: 13,
     backgroundColor: colors.fill},
-  updateDot: {width: 7, height: 7, borderRadius: 3.5},
   updateText: {fontSize: 12.5, fontWeight: '500', color: colors.text},
   rightControls: {flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 10, marginRight: windows ? 6 : 0},
-  profileButton: {width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center'},
+  profileButton: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   captionGroup: {flexDirection: 'row', alignItems: 'stretch', height: TITLE_HEIGHT},
   captionButton: {width: 44, height: TITLE_HEIGHT, alignItems: 'center', justifyContent: 'center'},
   closeHover: {backgroundColor: '#c42b1c'},

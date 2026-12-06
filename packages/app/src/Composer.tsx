@@ -1,6 +1,6 @@
 import React, {forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState} from 'react';
 import {PanResponder, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
-import {AvatarStack} from './Avatar';
+import {AvatarStack, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
 import {cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, useHoverCursor, windows, type KeyInfo, type WantedKey} from './host';
@@ -62,6 +62,7 @@ export const Composer = forwardRef<ComposerHandle, {
   const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
   const [resizingX, setResizingX] = useState<'left' | 'right' | null>(null);
   const [sideHovered, setSideHovered] = useState<'left' | 'right' | null>(null);
+  const [plusHovered, setPlusHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [width, setWidth] = useState(0);
   const [teamAnchor, setTeamAnchor] = useState<Rect | null>(null);
@@ -205,7 +206,9 @@ export const Composer = forwardRef<ComposerHandle, {
         style={[styles.text, styles.input, !macos && {lineHeight: LINE}, {height: shownHeight}]} />
       <View style={styles.row}>
         <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel="Add a file's path" hitSlop={6} onPress={() => onPickFile(insertPath)}
-          style={({hovered, pressed}) => [styles.plus, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.65}]}>
+          onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
+          style={({pressed}) => [styles.plus, pressed && {opacity: 0.65}]}>
+          {plusHovered ? <CircleFill size={28} fill={colors.fill} style={StyleSheet.absoluteFill} /> : null}
           <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
         </Hoverable>
         <View ref={pill} collapsable={false} style={styles.teamTip}>
@@ -223,10 +226,12 @@ export const Composer = forwardRef<ComposerHandle, {
         {working
           ? <Tip text={tips.stop}><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
             style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
+            <CircleFill size={28} fill={colors.ink} style={StyleSheet.absoluteFill} />
             <View style={styles.stopSquare} />
           </Hoverable></Tip>
           : <Tip text={tips.send}><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
             style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.88}, pressed && !empty && {opacity: 0.72}]}>
+            <CircleFill size={28} fill={colors.ink} style={StyleSheet.absoluteFill} />
             <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
           </Hoverable></Tip>}
       </View>
@@ -254,12 +259,12 @@ const useStyles = themed(colors => StyleSheet.create({
   input: {marginTop: 0, marginHorizontal: 12, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
     backgroundColor: 'transparent', borderWidth: 0},
   row: {flexDirection: 'row', alignItems: 'center', height: 28, marginTop: 10, marginBottom: 7, paddingLeft: 7, paddingRight: 7},
-  plus: {width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginRight: 10},
+  plus: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center', marginRight: 10},
   team: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 28, borderRadius: 14, paddingLeft: 3, paddingRight: 10, backgroundColor: colors.fill, flexShrink: 1},
   teamText: {fontSize: 14, color: colors.text, flexShrink: 1},
   teamTip: {flexShrink: 1, minWidth: 0},
   spacer: {flex: 1},
-  send: {width: 28, height: 28, borderRadius: 14, backgroundColor: colors.ink, alignItems: 'center', justifyContent: 'center'},
+  send: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   sendDisabled: {opacity: 0.35},
   stopSquare: {width: 9, height: 9, borderRadius: 2, backgroundColor: colors.onInk},
 }));
