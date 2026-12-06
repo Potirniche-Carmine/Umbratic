@@ -121,6 +121,8 @@ struct Context {
     access: Access,
     /// How often the reviewer may send a worker's result back before the lead gets it as it is.
     review_rounds: usize,
+    /// The person's `@`-mention handle so the lead can address them directly.
+    person: String,
 }
 
 impl Context {
@@ -750,6 +752,7 @@ impl Engine {
         let settings = self.settings()?;
         let team = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
         let review_rounds = settings.review_rounds;
+        let person = team::user_handle(&settings.user_name);
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(workstream_id) {
@@ -769,6 +772,7 @@ impl Engine {
                     team,
                     access: stored.team.access,
                     review_rounds,
+                    person,
                 };
                 let task = tokio::spawn(self.clone().run(context, body.to_owned()));
                 runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new() });
@@ -846,7 +850,7 @@ impl Engine {
             }
             rounds += 1;
             let outcomes = join_all(tasks.into_iter().map(|task| self.task(&context, task))).await;
-            prompt = team::results_prompt(&outcomes, rounds >= team::DELEGATION_ROUNDS);
+            prompt = team::results_prompt(&outcomes, rounds >= team::DELEGATION_ROUNDS, &context.person);
             let waiting = held(&self.runs).get_mut(&context.workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
             if !waiting.is_empty() {
                 prompt = format!("{prompt}\n\n{}", team::followup_prompt(&waiting));
@@ -932,7 +936,7 @@ impl Engine {
             let prompt = match session {
                 Some(_) => retold.unwrap_or(prompt),
                 None => {
-                    briefed = format!("{}\n\n{prompt}", team::brief(agent, &context.team, &context.folder.display().to_string()));
+                    briefed = format!("{}\n\n{prompt}", team::brief(agent, &context.team, &context.folder.display().to_string(), &context.person));
                     &briefed
                 }
             };

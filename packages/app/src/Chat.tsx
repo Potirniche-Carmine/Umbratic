@@ -5,12 +5,12 @@ import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
-import {Markdown, mentioned} from './Markdown';
+import {Markdown} from './Markdown';
 import {Arrive} from './motion';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Workstream} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment} from './runs';
-import {authorLabel, roleLabel} from './team';
+import {roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
@@ -93,19 +93,15 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}
     {head ? <View style={styles.face}><Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} size={FACE} /></View> : null}
     <View style={styles.content}>
-      {/* One line of text, so that the name, the role after it and who it is to stand on one baseline. */}
       {head ? <Text selectable={false} numberOfLines={1} style={styles.header}>
         <Text style={styles.name}>{sender}</Text>
-        {author ? `  ${authorLabel(author, message.from)}` : null}
-        {/* Whose request this answers: the person it is written back to. */}
-        {author && message.to.includes('user') ? <>{'  to '}<Text style={styles.to}>{mentioned(`@${person.split(/\s+/)[0]}`)}</Text></> : null}
       </Text> : null}
       {asked ? <>
-        {asked.before ? <Markdown body={asked.before} onMentionPress={openAgent} /> : null}
+        {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} /> : null}
         <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
       </> : <View style={message.kind === 'error' && styles.error}>
-        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} onMentionPress={openAgent} />
+        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} userName={userName} onMentionPress={openAgent} />
       </View>}
     </View>
   </View>;
@@ -259,7 +255,6 @@ const useStyles = themed(colors => StyleSheet.create({
   content: {flex: 1, minWidth: 0},
   header: {height: 22, marginBottom: 1, fontSize: 13, lineHeight: 22, color: colors.muted},
   name: {fontSize: 15, fontWeight: '600', color: colors.text},
-  to: {fontWeight: '600', color: colors.link, backgroundColor: colors.mention, borderRadius: 4},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},

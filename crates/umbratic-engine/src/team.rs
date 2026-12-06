@@ -10,8 +10,26 @@ use crate::model::{Agent, Role, Verdict, LEAD, REVIEWER};
 /// How often the lead may delegate for one request before it has to answer.
 pub const DELEGATION_ROUNDS: usize = 8;
 
+/// The person's `@`-mention handle: the first word of their display name (stripped to handle characters), or `"You"`.
+/// Falls back to `"You"` if empty or if it would collide with a teammate handle (`lead`, `reviewer`, `worker-*`).
+pub fn user_handle(user_name: &str) -> String {
+    let first = user_name.split_whitespace().next().unwrap_or("");
+    let cleaned: String = first
+        .trim_start_matches('@')
+        .chars()
+        .filter(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+        .collect();
+    let lower = cleaned.to_ascii_lowercase();
+    let collides = lower == LEAD || lower == REVIEWER || lower.starts_with("worker-");
+    if !collides && cleaned.chars().next().is_some_and(char::is_alphabetic) {
+        cleaned
+    } else {
+        "You".to_owned()
+    }
+}
+
 /// What an agent is told once, at the start of its session.
-pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
+pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str) -> String {
     let teammates: Vec<String> = team.iter().filter(|other| other.role != Role::Lead).map(|other| format!("@{}", other.handle)).collect();
     let has_reviewer = team.iter().any(|other| other.role == Role::Reviewer);
     // The same for everyone, with the thing that agent writes for a teammate to read.
@@ -23,7 +41,8 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
     };
     match agent.role {
         Role::Lead => format!(
-            "You are @{LEAD}, the lead of a team of coding agents in Umbratic. The team works in the folder {folder} for the person who writes to you. \
+            "You are @{LEAD}, the lead of a team of coding agents in Umbratic. The team works in the folder {folder} for @{person}. \
+             Whenever you speak directly to @{person} — whether in your opening line before delegating or in your final answer — start your message by mentioning @{person} (for example: `@{person} ...`). \
              You are the only one they talk to: whoever they name in what they write, it is you they are writing to, and you decide who does what.\n\n\
              Your team: {team}.\n\n\
              To hand work to a teammate, start a line with their handle and write the task after it:\n\n\
@@ -31,13 +50,13 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
              Everything up to the next line that starts with a handle is that teammate's task. A teammate knows nothing of this conversation, \
              so each task must stand on its own: the goal, the files, what done looks like. Tasks given in the same reply run at the same time, \
              so do not give two teammates the same files.\n\n\
-             Before the first task of a reply, write the person a line or two, as you would to a colleague in a chat: what you are starting and who is on it. \
+             Before the first task of a reply, write @{person} a line or two starting with @{person}, as you would to a colleague in a chat: what you are starting and who is on it. \
              They read that at once, while the team works.\n\n\
              {reviewed}You get every result of a round together, and can then delegate again or answer.\n\n\
-             A reply with no line that starts with a handle is your answer to the person. They do not read what your teammates wrote, so make it complete. \
-             An @ sends work, so when you only speak of a teammate, to the person or inside a task, write the name without it: worker-1, reviewer. \
+             A reply with no line that starts with a handle is your answer to @{person}; start it with @{person}. They do not read what your teammates wrote, so make it complete. \
+             An @ with a teammate's handle sends work, so when you only speak of a teammate, to @{person} or inside a task, write the name without it: worker-1, reviewer. \
              Answer a small request yourself, without delegating.\n\n\
-             When only the person can decide something, do not guess: ask them as your answer. Say first, in a short paragraph, what you found \
+             When only @{person} can decide something, do not guess: ask them as your answer. Say first, in a short paragraph, what you found \
              and why the decision is theirs. If there are choices, end the reply with a line that starts with `QUESTION:` and the choices under it \
              as a list, the one you recommend first and marked so, each with what choosing it means after a colon:\n\n\
              QUESTION: Which database should the export use?\n\
@@ -264,12 +283,16 @@ impl Outcome {
 }
 
 /// What the lead is told when a round of its delegation is over.
-pub fn results_prompt(outcomes: &[Outcome], last_round: bool) -> String {
+pub fn results_prompt(outcomes: &[Outcome], last_round: bool, person: &str) -> String {
     let told: Vec<String> = outcomes.iter().map(Outcome::told).collect();
     let next = if last_round {
-        "That was the last round of delegation for this request. Answer the person now, naming teammates without the @ (worker-1, reviewer)."
+        format!(
+            "That was the last round of delegation for this request. Answer @{person} now (start with @{person}), naming teammates without the @ (worker-1, reviewer)."
+        )
     } else {
-        "Delegate again if more is needed. Otherwise answer the person, naming teammates without the @ (worker-1, reviewer): a line that starts with @handle is always a new task."
+        format!(
+            "Delegate again if more is needed. Otherwise answer @{person} (start with @{person}), naming teammates without the @ (worker-1, reviewer): a line that starts with a teammate's @handle is always a new task."
+        )
     };
     format!("Results from your team:\n\n{}\n\n{next}", told.join("\n\n"))
 }
@@ -299,6 +322,19 @@ mod tests {
         agents(&team, agent_name)
     }
 
+    #[test]
+    fn user_handle_derives_safe_mention_handle() {
+        assert_eq!(user_handle(""), "You");
+        assert_eq!(user_handle("   "), "You");
+        assert_eq!(user_handle("Carmine Potirniche"), "Carmine");
+        assert_eq!(user_handle("@alex_dev!"), "alex_dev");
+        assert_eq!(user_handle("12345"), "You");
+        // Collisions with team handles fall back to "You" so they cannot trigger delegation.
+        assert_eq!(user_handle("lead"), "You");
+        assert_eq!(user_handle("Reviewer"), "You");
+        assert_eq!(user_handle("worker-1"), "You");
+    }
+
     /// What one agent reads says nothing of who the others are: no CLI, no model, no maker, no effort.
     #[test]
     fn agents_know_each_other_by_handle_alone() {
@@ -309,12 +345,12 @@ mod tests {
             Outcome { handle: "worker-2".into(), report: Err("Codex could not run: gpt-6.2-sol is not available.".into()), checked: Checked::NotAsked },
             Outcome { handle: "worker-1".into(), report: Ok("Wrote the docs.".into()), checked: Checked::Unavailable },
         ];
-        let mut read: Vec<String> = team.iter().map(|agent| brief(agent, &team, "/work/project")).collect();
+        let mut read: Vec<String> = team.iter().map(|agent| brief(agent, &team, "/work/project", "Carmine")).collect();
         read.extend([
             task_prompt("Build the parser."),
             review_prompt("worker-1", "Build the parser.", "Built the parser.", 2),
             rework_prompt("The tests are missing.\nVERDICT: FAIL"),
-            results_prompt(&outcomes, false),
+            results_prompt(&outcomes, false, "Carmine"),
             followup_prompt(&["Also the docs.".into()]),
         ]);
         read.extend(team.iter().map(|agent| roster(agent, &team)));
@@ -326,7 +362,8 @@ mod tests {
                 assert!(!lower.contains(&name.to_lowercase()), "`{name}` is in what an agent reads:\n{text}");
             }
         }
-        // The lead still knows whom it can ask.
+        // The lead knows whom it works for and whom it can delegate to.
+        assert!(read[0].contains("start your message by mentioning @Carmine"), "{}", read[0]);
         assert!(read[0].contains("Your team: @worker-1, @worker-2, @reviewer."), "{}", read[0]);
     }
 
@@ -352,12 +389,13 @@ mod tests {
 
     #[test]
     fn handle_lines_become_tasks() {
-        let text = "I'll split this in two.\n\n@worker-1 Build the parser.\nKeep it in `src/parse.rs`.\n\n**@worker-2**: Write the docs.\n\n```\n@worker-1 not a task\n```\nThanks.";
+        let text = "@You I'll split this in two.\n\n@worker-1 Build the parser.\nKeep it in `src/parse.rs`.\n\n**@worker-2**: Write the docs.\n\n```\n@worker-1 not a task\n```\nThanks.";
         let tasks = delegation(text, &team(), LEAD);
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0], Task { to: "worker-1".into(), body: "Build the parser.\nKeep it in `src/parse.rs`.".into() });
         assert_eq!(tasks[1].to, "worker-2");
         assert_eq!(tasks[1].body, "Write the docs.\n\n```\n@worker-1 not a task\n```\nThanks.");
+        assert_eq!(opening(text, &team(), LEAD), "@You I'll split this in two.");
     }
 
     #[test]
@@ -371,7 +409,7 @@ mod tests {
     #[test]
     fn an_answer_is_not_a_delegation() {
         let team = team();
-        assert!(delegation("Done. Thanks to @worker-1 the parser works, and @reviewer verified it.", &team, LEAD).is_empty());
+        assert!(delegation("@You Done. Thanks to @worker-1 the parser works, and @reviewer verified it.", &team, LEAD).is_empty());
         assert!(delegation("@lead talks to itself\n@nobody is not on the team", &team, LEAD).is_empty());
         assert!(delegation("@worker-10 is not @worker-1", &team, LEAD).is_empty());
     }
@@ -405,8 +443,9 @@ mod tests {
             Outcome { handle: REVIEWER.into(), report: Err("The CLI stopped.".into()), checked: Checked::NotAsked },
         ];
         for last_round in [false, true] {
-            let told = results_prompt(&outcomes, last_round);
+            let told = results_prompt(&outcomes, last_round, "You");
             assert!(told.contains("### worker-1 · verified by the reviewer in round 2") && told.contains("### reviewer could not do the task"));
+            assert!(told.contains("@You"));
             assert!(delegation(&told, &team(), LEAD).is_empty());
         }
     }
