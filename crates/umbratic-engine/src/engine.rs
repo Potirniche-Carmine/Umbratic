@@ -454,9 +454,15 @@ impl Engine {
     fn limits(&self, id: ProviderId, mut limits: Vec<Limit>, whole: bool) {
         let Some(known) = held(&self.providers).iter().find(|known| known.id == id && known.signed_in).map(|known| known.limits.clone()) else { return };
         if !whole {
-            limits.extend(known.iter().filter(|kept| limits.iter().all(|said| said.minutes != kept.minutes)).cloned().collect::<Vec<_>>());
+            limits.extend(
+                known
+                    .iter()
+                    .filter(|kept| limits.iter().all(|said| (said.minutes, said.label.as_deref()) != (kept.minutes, kept.label.as_deref())))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
         }
-        limits.sort_by_key(|limit| limit.minutes);
+        limits.sort_by(|a, b| (a.label.is_some(), a.minutes, a.label.as_deref()).cmp(&(b.label.is_some(), b.minutes, b.label.as_deref())));
         if known != limits {
             self.provider(id, |known| known.limits = limits);
         }

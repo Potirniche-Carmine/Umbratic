@@ -1,10 +1,11 @@
 import {useEffect, useState} from 'react';
-import {AppState, Clipboard, Linking, NativeEventEmitter, NativeModules, Platform} from 'react-native';
+import {AppState, Clipboard, Linking, NativeEventEmitter, NativeModules, Platform, type ViewStyle} from 'react-native';
 
 /** What the desktop host (macOS or Windows) adds to React Native. In a browser it is absent and each call does nothing. */
 type UmbraticWindow = {
   setDragRegion(x: number, y: number, width: number, height: number): void;
   windowCommand?(name: 'minimize' | 'maximize' | 'close'): void;
+  setCursor?(kind: string): void;
   addListener?(name: string): void;
   removeListeners?(count: number): void;
 };
@@ -29,6 +30,42 @@ export function setDragRegion(x: number, y: number, width: number, height: numbe
 /** Sends a window chrome command on Windows (minimize, maximize/restore, close). */
 export function windowCommand(name: 'minimize' | 'maximize' | 'close') {
   window_?.windowCommand?.(name);
+}
+
+export type CursorKind = 'default' | 'pointer' | 'col-resize';
+
+let dragCursor: CursorKind | null = null;
+let hoverPointers = 0;
+let hoverResizes = 0;
+
+function syncCursor() {
+  const next: CursorKind = dragCursor ?? (hoverResizes > 0 ? 'col-resize' : hoverPointers > 0 ? 'pointer' : 'default');
+  window_?.setCursor?.(next);
+}
+
+/** Locks the cursor during an active resize drag on desktop hosts, and releases it when called with null. */
+export function lockDragCursor(kind: CursorKind | null) {
+  dragCursor = kind;
+  if (desktop) syncCursor();
+}
+
+/** Style prop for hover cursors on macOS and web (Windows updates the cursor natively via useHoverCursor). */
+export function cursorStyle(kind: CursorKind): ViewStyle {
+  return macos || web ? ({cursor: kind} as ViewStyle) : {};
+}
+
+/** Tracks hover cursors on Windows with reference counting so unmounting a hovered control never leaves a stale cursor. */
+export function useHoverCursor(kind: 'pointer' | 'col-resize', active: boolean) {
+  useEffect(() => {
+    if (!windows || !active) return;
+    if (kind === 'col-resize') hoverResizes++; else hoverPointers++;
+    syncCursor();
+    return () => {
+      if (kind === 'col-resize') hoverResizes = Math.max(0, hoverResizes - 1);
+      else hoverPointers = Math.max(0, hoverPointers - 1);
+      syncCursor();
+    };
+  }, [kind, active]);
 }
 
 /** Tracks whether the native Windows window is maximized so the title bar draws the right restore/maximize glyph. */

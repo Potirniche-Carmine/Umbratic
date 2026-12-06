@@ -70,7 +70,10 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const [menu, setMenu] = useState<Menu | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [panelOpen, setPanelOpen] = useState(() => screen.width >= DOCK_MIN_WINDOW);
-  const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
+  const [panelWidth, setPanelWidth] = useState(() => settings.panelWidth ?? DEFAULT_PANEL_WIDTH);
+  useEffect(() => {
+    if (settings.panelWidth != null) setPanelWidth(settings.panelWidth);
+  }, [settings.panelWidth]);
   const [panelView, setPanelView] = useState<PanelView>({kind: 'roster'});
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
@@ -205,6 +208,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
         </View></View>}
         {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
           maxWorkers={settings.maxWorkers} autoFocus={!held && !settingsAt}
+          savedWidth={settings.composerWidth} onSaveWidth={composerWidth => actions.setSettings({composerWidth})}
           tips={{send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`, stop: tip('Stop the team', 'run.stop'), team: tip('Edit team', 'team.edit')}}
           onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)} onTeamEditor={onTeamEditor}
           onAskLimits={actions.askLimits}
@@ -213,8 +217,9 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
       {workstream && <ThreadsPanel open={panelOpen} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents}
         providers={snapshot.providers} activity={activity}
         working={workstream.working} userName={settings.userName} steps={stepsSource}
-        onView={setPanelView} onResize={setPanelWidth} onMention={handle => composer.current?.mention(handle)}
-        onEditTeam={() => composer.current?.toggleTeam()} onEditProfile={() => setDialog({kind: 'profile'})}
+        onView={setPanelView} onResize={setPanelWidth} onResizeEnd={nextWidth => actions.setSettings({panelWidth: nextWidth})}
+        onMention={handle => composer.current?.mention(handle)}
+        onEditProfile={() => setDialog({kind: 'profile'})}
         onClose={() => setPanelOpen(false)} />}
     </View>;
   }

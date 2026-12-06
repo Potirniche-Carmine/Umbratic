@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentSummary, effortLabel, effortsOf, seatOn, teamChoice, teamLabel} from '../../packages/app/src/team.ts';
+import {agentSummary, effortLabel, effortsOf, seatOn, teamChoice, teamLabel, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, error: null});
@@ -23,7 +23,9 @@ test('a team goes back to the engine with each seat\'s model and effort', () => 
     qa: {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'},
     access: 'auto',
   });
-  assert.equal(teamLabel(team), 'claude · 2 Workers · QA');
+  assert.equal(teamLabel(team), 'Models · 2 Workers · QA');
+  assert.deepEqual(teamPillProviders(team), ['claude', 'claude', 'antigravity', 'antigravity']);
+  assert.deepEqual(teamPillProviders({...team, agents: team.agents.map(item => ({...item, provider: 'grok'}))}), ['grok']);
 });
 
 test('a seat offers the efforts its model takes, and a new seat picks a concrete model and effort', () => {

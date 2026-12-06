@@ -1,13 +1,14 @@
 import React, {memo, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, AvatarStack} from './Avatar';
+import {roleTone} from './colors';
 import {themed, useTheme} from './theme';
-import {Tip} from './controls';
-import {noFocusRing} from './host';
+import {AnimatedChevron, Hoverable, Tip} from './controls';
+import {cursorStyle, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import type {Activity, Agent, Message, Workstream} from './protocol';
-import {groupRuns, pillAnchor, pillText, subAgents, type Run} from './runs';
+import {groupRuns, pillAnchor, pillText, review, subAgents, type Run} from './runs';
 import {authorLabel, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
@@ -16,12 +17,36 @@ export const CHAT_WIDTH = 960;
 /** A message's width, its face included: fills the chat column cleanly. */
 const TEXT_WIDTH = 920;
 
-/** A name, with the role tag after it for an agent. */
-export function NameLine({name, tag}: {name: string; tag?: string}) {
+/** Colorblind-safe role badge pairing a distinct accent dot, tinted pill, and explicit label. */
+export function RoleBadge({handle, label}: {handle: string; label?: string}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const tone = roleTone(handle, colors);
+  return <View style={[styles.roleBadge, {backgroundColor: tone.tint, borderColor: tone.border}]}>
+    <View style={[styles.roleDot, {backgroundColor: tone.accent}]} />
+    <Text selectable={false} numberOfLines={1} style={[styles.roleBadgeText, {color: tone.text}]}>{label ?? roleLabel(handle)}</Text>
+  </View>;
+}
+
+/** Colorblind-safe QA verdict badge pairing an icon, high-contrast tint, and explicit status label. */
+export function VerdictBadge({passed, label}: {passed: boolean; label?: string}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const tone = passed ? colors.verdict.pass : colors.verdict.fail;
+  return <View style={[styles.verdictBadge, {backgroundColor: tone.tint, borderColor: tone.border}]}>
+    <Icon name={passed ? 'circleCheck' : 'circleAlert'} color={tone.accent} size={12} stroke={2.1} />
+    <Text selectable={false} numberOfLines={1} style={[styles.verdictText, {color: tone.text}]}>
+      {label ?? (passed ? 'Passed' : 'Needs rework')}
+    </Text>
+  </View>;
+}
+
+/** A name, with a role-colored tag after it for an agent. */
+export function NameLine({name, tag, handle}: {name: string; tag?: string; handle?: string}) {
   const styles = useStyles();
   return <View style={styles.header}>
-    <Text selectable={false} style={styles.name}>{name}</Text>
-    {tag ? <View style={styles.tag}><Text selectable={false} style={styles.tagText}>{tag}</Text></View> : null}
+    <Text selectable={false} numberOfLines={1} style={styles.name}>{name}</Text>
+    {tag ? (handle
+      ? <RoleBadge handle={handle} label={tag} />
+      : <View style={styles.tag}><Text selectable={false} style={styles.tagText}>{tag}</Text></View>) : null}
   </View>;
 }
 
@@ -35,7 +60,7 @@ export const ChatMessage = memo(function ChatMessage({message, userName, onMenti
   return <View style={styles.message}>
     <Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} />
     <View style={styles.content}>
-      <NameLine name={sender} tag={author ? authorLabel(author, message.from) : undefined} />
+      <NameLine name={sender} tag={author ? authorLabel(author, message.from) : undefined} handle={author ? message.from : undefined} />
       <View style={message.kind === 'error' && styles.error}>
         <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} onMentionPress={onMentionPress} />
       </View>
@@ -47,18 +72,25 @@ export const ChatMessage = memo(function ChatMessage({message, userName, onMenti
 function ThreadsPill({run, agents, tip, onPress}: {run: Run; agents: Agent[]; tip?: string; onPress: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
+  useHoverCursor('pointer', hovered);
   const handles = subAgents(run);
   const providers = handles.map(handle => {
     const written = run.messages.find(message => message.from === handle)?.author?.provider;
     return written ?? agents.find(agent => agent.handle === handle)?.provider ?? null;
   });
-  const text = pillText(run);
-  const pill = <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Open ${text}`} onPress={onPress}
+  const verdict = review(run);
+  const count = handles.length;
+  const summary = `${count} sub-agent thread${count === 1 ? '' : 's'}`;
+  const label = pillText(run);
+  const pill = <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Open ${label}`} onPress={onPress}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    style={({pressed}) => [styles.pill, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+    style={({pressed}) => [styles.pill, cursorStyle('pointer'),
+      hovered && {backgroundColor: colors.fill, borderColor: colors.muted, transform: [{scale: 1.01}]},
+      pressed && {opacity: 0.78, transform: [{scale: 0.985}]}]}>
     <AvatarStack providers={providers} ring={hovered ? colors.fill : colors.pill} />
-    <Text selectable={false} numberOfLines={1} style={styles.pillText}>{text}</Text>
-    <Icon name="chevronRight" color={colors.muted} size={13} stroke={2} />
+    <Text selectable={false} numberOfLines={1} style={styles.pillText}>{summary}</Text>
+    {verdict && <VerdictBadge passed={verdict.passed} label={verdict.passed ? `QA passed · ${verdict.by}` : 'QA flagged'} />}
+    <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={13} stroke={2} />
   </Pressable>;
   return tip ? <Tip text={tip}>{pill}</Tip> : pill;
 }
@@ -88,23 +120,30 @@ function LiveRows({activity, agents, onSelectAgent}: {
   activity: Record<string, Activity>; agents: Agent[]; onSelectAgent?: (handle: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const [hoveredHandle, setHoveredHandle] = useState<string | null>(null);
   // Before the engine has said who is at work, the orchestrator is reading the message.
   const started = agents.some(agent => activity[agent.handle]?.working);
   return <View accessibilityRole="summary" accessibilityLabel="The team is working" style={styles.live}>
     {agents.map(agent => {
       const working = started ? !!activity[agent.handle]?.working : agent.handle === 'orchestrator';
       const note = (started && activity[agent.handle]?.note) || (started ? 'Working' : 'Thinking');
-      return <Pressable key={agent.handle} {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}`}
+      const tone = roleTone(agent.handle, colors);
+      const isHovered = hoveredHandle === agent.handle;
+      return <Hoverable key={agent.handle} accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}`}
+        onHoverIn={() => setHoveredHandle(agent.handle)}
+        onHoverOut={() => setHoveredHandle(cur => (cur === agent.handle ? null : cur))}
         onPress={() => onSelectAgent?.(agent.handle)}
-        style={({pressed}) => [styles.liveRow, pressed && {opacity: 0.7, backgroundColor: colors.fill}]}>
+        style={({hovered, pressed}) => [styles.liveRow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
         <View style={working ? undefined : styles.liveFaceIdle}>
           <Avatar provider={agent.provider} size={20} />
           {working ? <View style={styles.badge}><Pulse /></View> : null}
         </View>
+        <View style={[styles.roleDot, {backgroundColor: tone.accent, opacity: working ? 1 : 0.45}]} />
         <Text selectable={false} numberOfLines={1} style={[styles.liveText, !working && styles.liveIdle]}>
-          <Text style={working ? styles.liveWho : undefined}>{roleLabel(agent.handle)}</Text>{working ? ` · ${note}` : ''}
+          <Text style={working ? [styles.liveWho, {color: tone.text}] : undefined}>{roleLabel(agent.handle)}</Text>{working ? ` · ${note}` : ''}
         </Text>
-      </Pressable>;
+        {isHovered ? <AnimatedChevron hovered={isHovered} color={colors.muted} activeColor={colors.text} size={12} /> : null}
+      </Hoverable>;
     })}
   </View>;
 }
@@ -163,19 +202,24 @@ const useStyles = themed(colors => StyleSheet.create({
   message: {flexDirection: 'row', gap: 10, width: '100%', maxWidth: TEXT_WIDTH, marginTop: 15},
   content: {flex: 1, minWidth: 0},
   header: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 26},
-  name: {fontSize: 16, fontWeight: '600', color: colors.text},
+  name: {fontSize: 16, fontWeight: '600', color: colors.text, flexShrink: 1},
   tag: {backgroundColor: colors.tag, borderRadius: 5, paddingHorizontal: 5, height: 19, justifyContent: 'center'},
   tagText: {fontSize: 11.5, color: colors.tagText},
+  roleBadge: {flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 6, height: 19, borderRadius: 6, borderWidth: StyleSheet.hairlineWidth},
+  roleDot: {width: 6, height: 6, borderRadius: 3},
+  roleBadgeText: {fontSize: 11, fontWeight: '600'},
+  verdictBadge: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 21, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth},
+  verdictText: {fontSize: 11.5, fontWeight: '600'},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   pillRow: {flexDirection: 'row', paddingLeft: 35, marginTop: 12},
-  pill: {flexDirection: 'row', alignItems: 'center', gap: 5, height: 32, borderRadius: 16, paddingLeft: 3, paddingRight: 12,
+  pill: {flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 34, borderRadius: 17, paddingLeft: 4, paddingRight: 11, paddingVertical: 3,
     backgroundColor: colors.pill, borderWidth: 1, borderColor: colors.pillBorder},
-  pillText: {fontSize: 13, color: colors.tagText, marginRight: 3},
+  pillText: {fontSize: 13, fontWeight: '500', color: colors.text},
   live: {paddingLeft: 35, marginTop: 14, gap: 6},
-  liveRow: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 24, borderRadius: 6, paddingHorizontal: 4, marginLeft: -4, alignSelf: 'flex-start'},
+  liveRow: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 26, borderRadius: 7, paddingHorizontal: 6, marginLeft: -6, alignSelf: 'flex-start'},
   liveText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
-  liveWho: {color: colors.secondary, fontWeight: '500'},
+  liveWho: {fontWeight: '600'},
   liveIdle: {color: colors.faint},
   liveFaceIdle: {opacity: 0.4},
   badge: {position: 'absolute', right: -2, bottom: -2, width: 10, height: 10, borderRadius: 5, backgroundColor: colors.bg, alignItems: 'center', justifyContent: 'center'},

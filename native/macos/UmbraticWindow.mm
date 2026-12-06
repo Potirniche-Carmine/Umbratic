@@ -30,6 +30,8 @@ NSColor *UmbraticWindowBackground(void)
   id _dragMonitor;
   NSRect _dragRegion;
   id _keyMonitor;
+  id _cursorMonitor;
+  NSCursor *_lockedCursor;
   NSSet<NSString *> *_shortcuts;
   NSSet<NSString *> *_typingShortcuts;
   BOOL _recordShortcut;
@@ -147,6 +149,47 @@ RCT_EXPORT_METHOD(setAppearance:(NSString *)theme)
   }
 }
 
+#pragma mark - Cursor
+
+- (void)clearCursorLock
+{
+  if (_cursorMonitor) {
+    [NSEvent removeMonitor:_cursorMonitor];
+    _cursorMonitor = nil;
+  }
+  _lockedCursor = nil;
+}
+
+RCT_EXPORT_METHOD(setCursor:(NSString *)kind)
+{
+  [self clearCursorLock];
+  NSCursor *cursor = nil;
+  if ([kind isEqualToString:@"col-resize"] || [kind isEqualToString:@"ew-resize"]) {
+    if (@available(macOS 15.0, *)) {
+      cursor = [NSCursor columnResizeCursor];
+    } else {
+      cursor = [NSCursor resizeLeftRightCursor];
+    }
+  } else if ([kind isEqualToString:@"pointer"]) {
+    cursor = [NSCursor pointingHandCursor];
+  }
+  if (!cursor) {
+    [[NSCursor arrowCursor] set];
+    NSWindow *window = NSApp.mainWindow;
+    if (window.contentView) [window invalidateCursorRectsForView:window.contentView];
+    return;
+  }
+  _lockedCursor = cursor;
+  [cursor set];
+  __weak UmbraticWindow *weakSelf = self;
+  _cursorMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDragged | NSEventMaskMouseMoved | NSEventMaskCursorUpdate) handler:^NSEvent *(NSEvent *event) {
+    UmbraticWindow *strongSelf = weakSelf;
+    if (!strongSelf || !strongSelf->_lockedCursor) return event;
+    [strongSelf->_lockedCursor set];
+    return event.type == NSEventTypeCursorUpdate ? nil : event;
+  }];
+}
+
 #pragma mark - Lifetime
 
 // A reload creates a new module; the old one's monitors must not outlive it.
@@ -155,10 +198,12 @@ RCT_EXPORT_METHOD(setAppearance:(NSString *)theme)
   if (NSThread.isMainThread) {
     [self removeDragMonitor];
     [self stopObserving];
+    [self clearCursorLock];
   } else {
     dispatch_async(dispatch_get_main_queue(), ^{
       [self removeDragMonitor];
       [self stopObserving];
+      [self clearCursorLock];
     });
   }
   [super invalidate];

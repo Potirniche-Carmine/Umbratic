@@ -1,7 +1,8 @@
-import React, {memo, type ReactNode} from 'react';
-import {ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
-import {mono} from './colors';
-import {noFocusRing} from './host';
+import React, {memo, useEffect, useRef, useState, type ReactNode} from 'react';
+import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import {mono, roleToneOrNull, type Colors} from './colors';
+import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
+import {Icon} from './Icon';
 import {themed, useTheme} from './theme';
 
 /**
@@ -12,7 +13,7 @@ import {themed, useTheme} from './theme';
 type Block =
   | {type: 'paragraph'; text: string}
   | {type: 'heading'; text: string}
-  | {type: 'code'; text: string}
+  | {type: 'code'; text: string; lang?: string}
   | {type: 'list'; ordered: boolean; items: {marker: string; text: string}[]};
 
 /** Blocks fill their parent container cleanly instead of pinching wide screens into a narrow strip. */
@@ -25,11 +26,13 @@ export function parseBlocks(source: string): Block[] {
   const flush = () => { if (paragraph.length) { blocks.push({type: 'paragraph', text: paragraph.join('\n')}); paragraph = []; } };
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
-    if (/^\s*```/.test(line)) {
+    const fence = /^\s*```([\w.+-]*)/.exec(line);
+    if (fence) {
       flush();
+      const lang = fence[1]?.trim() || undefined;
       const code: string[] = [];
       while (++index < lines.length && !/^\s*```/.test(lines[index])) code.push(lines[index]);
-      blocks.push({type: 'code', text: code.join('\n')});
+      blocks.push({type: 'code', text: code.join('\n'), lang});
       continue;
     }
     const heading = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/.exec(line);
@@ -62,7 +65,7 @@ const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n
 type InlineStyles = {code: TextStyle; bold: TextStyle; italic: TextStyle; mention: TextStyle};
 
 /** The runs of a line of text, each drawn with its style. */
-export function inline(text: string, styles: InlineStyles, key = '', onMentionPress?: (handle: string) => void): ReactNode[] {
+export function inline(text: string, styles: InlineStyles, key = '', onMentionPress?: (handle: string) => void, colors?: Colors): ReactNode[] {
   const out: ReactNode[] = [];
   let at = 0;
   for (const match of text.matchAll(INLINE)) {
@@ -73,32 +76,72 @@ export function inline(text: string, styles: InlineStyles, key = '', onMentionPr
     if (start > at) out.push(text.slice(at, start));
     const id = `${key}${start}`;
     if (match[1]) out.push(<Text key={id} style={styles.code}>{token.slice(1, -1)}</Text>);
-    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress)}</Text>);
-    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress)}</Text>);
+    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress, colors)}</Text>);
+    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress, colors)}</Text>);
     else if (match[5]) out.push(token.slice(1, token.indexOf('](')));
-    else out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(token.slice(1).toLowerCase()) : undefined} style={styles.mention}>{token}</Text>);
+    else {
+      const handle = token.slice(1).toLowerCase();
+      const tone = colors ? roleToneOrNull(handle, colors) : null;
+      out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(handle) : undefined}
+        style={[styles.mention, tone && {color: tone.text, backgroundColor: tone.tint}]}>
+        {`\u00A0${token}\u00A0`}
+      </Text>);
+    }
     at = start + token.length;
   }
   if (at < text.length) out.push(text.slice(at));
   return out;
 }
 
+/**
+ * Fenced code block rendered without a nested ScrollView so vertical wheel scrolling over code always scrolls the
+ * enclosing chat or sidebar cleanly on macOS, Windows, and web. Long lines wrap and can be copied with one click.
+ */
+function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; marginTop: number}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [copyHovered, setCopyHovered] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useHoverCursor('pointer', copyHovered);
+  useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
+  const onCopy = () => {
+    copyText(text);
+    setCopied(true);
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1600);
+  };
+  return <View {...hoverProps(setHovered)} style={[styles.codeBlock, {marginTop}]}>
+    <View style={styles.codeBar}>
+      <Text selectable={false} style={styles.codeLang}>{lang ?? ''}</Text>
+      <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy code" onPress={onCopy} hitSlop={4}
+        onHoverIn={() => setCopyHovered(true)} onHoverOut={() => setCopyHovered(false)}
+        style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), (hovered || copyHovered || copied) && styles.copyBtnVisible,
+          copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7, transform: [{scale: 0.95}]}]}>
+        <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.pass : colors.muted} size={12} />
+        <Text selectable={false} style={[styles.copyText, copied && {color: colors.pass}]}>{copied ? 'Copied' : 'Copy'}</Text>
+      </Pressable>
+    </View>
+    <View style={styles.codeInner}>
+      <Text selectable {...noFocusRing} style={styles.codeText}>{text}</Text>
+    </View>
+  </View>;
+}
+
 export const Markdown = memo(function Markdown({body, style, onMentionPress}: {body: string; style?: StyleProp<TextStyle>; onMentionPress?: (handle: string) => void}) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   const blocks = parseBlocks(body);
   return <View style={styles.root}>
     {blocks.map((block, index) => {
       const gap = index === 0 ? 0 : block.type === 'list' ? 2 : block.type === 'heading' ? 12 : 10;
       switch (block.type) {
-        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
-        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
-        case 'code': return <ScrollView key={index} horizontal {...noFocusRing} style={[styles.codeBlock, {marginTop: gap}]} contentContainerStyle={styles.codeInner}>
-          <Text selectable {...noFocusRing} style={styles.codeText}>{block.text}</Text>
-        </ScrollView>;
+        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, colors)}</Text>;
+        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, colors)}</Text>;
+        case 'code': return <CodeBlock key={index} text={block.text} lang={block.lang} marginTop={gap} />;
         case 'list': return <View key={index} style={{marginTop: gap, gap: 2}}>
           {block.items.map((item, row) => <View key={row} style={styles.item}>
             <Text selectable={false} style={[styles.text, styles.listText, style, styles.marker, block.ordered && styles.number]}>{block.ordered ? item.marker : '•'}</Text>
-            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress)}</Text>
+            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress, colors)}</Text>
           </View>)}
         </View>;
       }
@@ -113,9 +156,14 @@ const useStyles = themed(colors => StyleSheet.create({
   bold: {fontWeight: '600'},
   italic: {fontStyle: 'italic'},
   code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text},
-  mention: {color: colors.mentionText, backgroundColor: colors.mention, borderRadius: 4},
-  codeBlock: {backgroundColor: colors.code, borderRadius: 8, flexGrow: 0},
-  codeInner: {paddingHorizontal: 12, paddingVertical: 10},
+  mention: {color: colors.mentionText, backgroundColor: colors.mention, fontWeight: '600', borderRadius: 4},
+  codeBlock: {backgroundColor: colors.code, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden'},
+  codeBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 12, paddingRight: 6, paddingTop: 5, paddingBottom: 2},
+  codeLang: {fontSize: 11, fontWeight: '500', color: colors.muted, textTransform: 'lowercase'},
+  copyBtn: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 22, borderRadius: 6, opacity: 0.65},
+  copyBtnVisible: {opacity: 1},
+  copyText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
+  codeInner: {paddingHorizontal: 12, paddingTop: 2, paddingBottom: 10},
   codeText: {fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.text},
   // A list sits a step smaller than the paragraph that leads into it, as in the design.
   listText: {fontSize: 14.5, lineHeight: 22},

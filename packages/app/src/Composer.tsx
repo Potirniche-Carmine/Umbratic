@@ -1,15 +1,16 @@
 import React, {forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState} from 'react';
 import {PanResponder, Pressable, StyleSheet, Text, TextInput, View, useWindowDimensions, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {Avatar, AvatarStack} from './Avatar';
+import {RoleBadge} from './Chat';
 import {themed, useTheme} from './theme';
 import {pressEscape, useEscape} from './escape';
-import {desktop, hoverProps, keyProps, macos, noFocusRing, pressedKey, type KeyInfo, type WantedKey} from './host';
+import {cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, useHoverCursor, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {LimitRings, ringMetrics} from './LimitRings';
 import {measure, Popover, type Rect} from './Menu';
 import type {Agent, Provider, ProviderId, TeamChoice, Workstream} from './protocol';
-import {roleLabel, teamLabel, teamProviders} from './team';
+import {roleLabel, teamLabel, teamPillProviders, teamProviders} from './team';
 import {TeamEditor} from './TeamEditor';
 
 export const COMPOSER_WIDTH = 860;
@@ -18,7 +19,6 @@ const MAX_COMPOSER_WIDTH = 1200;
 const LINE = 22;
 const MIN_HEIGHT = 28;
 const MAX_LINES = 8;
-const MAX_USER_HEIGHT = 320;
 
 /** The word being typed at the caret, when it starts with @: what the mention list filters on. */
 function mentionAt(text: string, caret: number): {start: number; query: string} | null {
@@ -58,9 +58,13 @@ export const Composer = forwardRef<ComposerHandle, {
   onPickFile: (insert: (relative: string) => void) => void;
   /** Usage-limit rings rendered at the bottom left of the composer tray. */
   onAskLimits?: (id: ProviderId) => void;
+  /** Persisted horizontal width from Settings, if the person dragged the sides. */
+  savedWidth?: number | null;
+  /** Called on drag release to persist the chosen horizontal width in SQLite Settings. */
+  onSaveWidth?: (width: number) => void;
   /** The team editor opened or closed: while it is open, shortcuts are held. */
   onTeamEditor?: (open: boolean) => void;
-}>(function Composer({workstream, providers, sendWithEnter, maxWorkers, autoFocus, tips, onSend, onStop, onSetTeam, onPickFile, onAskLimits, onTeamEditor}, ref) {
+}>(function Composer({workstream, providers, sendWithEnter, maxWorkers, autoFocus, tips, onSend, onStop, onSetTeam, onPickFile, onAskLimits, savedWidth, onSaveWidth, onTeamEditor}, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const screen = useWindowDimensions();
   const [trayWidth, setTrayWidth] = useState(0);
@@ -68,11 +72,8 @@ export const Composer = forwardRef<ComposerHandle, {
   const [caret, setCaret] = useState(0);
   const [selection, setSelection] = useState<{start: number; end: number} | undefined>(undefined);
   const [height, setHeight] = useState(MIN_HEIGHT);
-  const [userHeight, setUserHeight] = useState<number | null>(null);
-  const [userWidth, setUserWidth] = useState<number | null>(null);
-  const [resizing, setResizing] = useState(false);
+  const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
   const [resizingX, setResizingX] = useState<'left' | 'right' | null>(null);
-  const [gripHovered, setGripHovered] = useState(false);
   const [sideHovered, setSideHovered] = useState<'left' | 'right' | null>(null);
   const [focused, setFocused] = useState(false);
   const [width, setWidth] = useState(0);
@@ -85,8 +86,11 @@ export const Composer = forwardRef<ComposerHandle, {
   const pill = useRef<View>(null);
   /** Set when Enter has sent, so the newline a native field may still insert after it is dropped. */
   const sent = useRef(false);
-  const maxHeight = Math.max(LINE * MAX_LINES, Math.min(MAX_USER_HEIGHT, Math.round(screen.height * 0.45)));
-  const shownHeight = Math.min(maxHeight, Math.max(height, userHeight ?? MIN_HEIGHT));
+  useEffect(() => {
+    if (!resizingX && savedWidth !== undefined) setUserWidth(savedWidth);
+  }, [savedWidth, resizingX]);
+  const maxHeight = LINE * MAX_LINES;
+  const shownHeight = Math.min(maxHeight, Math.max(MIN_HEIGHT, height));
   const trayAvailable = trayWidth || screen.width;
   const activeCount = teamProviders(workstream.team).filter(id => providers.some(provider => provider.id === id)).length;
   const rawMaxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(MIN_COMPOSER_WIDTH, trayAvailable - 36));
@@ -96,11 +100,6 @@ export const Composer = forwardRef<ComposerHandle, {
   const maxBoxWidth = inlineRings ? Math.max(MIN_COMPOSER_WIDTH, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - metrics!.total - 52)) : rawMaxBoxWidth;
   const shownWidth = Math.min(maxBoxWidth, Math.max(MIN_COMPOSER_WIDTH, userWidth ?? COMPOSER_WIDTH));
 
-  const dragStart = useRef(MIN_HEIGHT);
-  const shownHeightRef = useRef(shownHeight);
-  shownHeightRef.current = shownHeight;
-  const maxHeightRef = useRef(maxHeight);
-  maxHeightRef.current = maxHeight;
   const dragStartWidth = useRef(COMPOSER_WIDTH);
   const shownWidthRef = useRef(shownWidth);
   shownWidthRef.current = shownWidth;
@@ -108,30 +107,39 @@ export const Composer = forwardRef<ComposerHandle, {
   maxWidthRef.current = maxBoxWidth;
   const inlineRingsRef = useRef(inlineRings);
   inlineRingsRef.current = inlineRings;
+  const lastDraggedWidth = useRef<number | null>(null);
+  const onSaveWidthRef = useRef(onSaveWidth);
+  onSaveWidthRef.current = onSaveWidth;
 
-  const pan = useMemo(() => PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 2,
-    onPanResponderGrant: () => { dragStart.current = shownHeightRef.current; setResizing(true); },
-    onPanResponderMove: (_, g) => {
-      const next = Math.round(Math.max(MIN_HEIGHT, Math.min(maxHeightRef.current, dragStart.current - g.dy)));
-      setUserHeight(next <= MIN_HEIGHT + 2 ? null : next);
-    },
-    onPanResponderRelease: () => setResizing(false),
-    onPanResponderTerminate: () => setResizing(false),
-  }), []);
+  useHoverCursor('col-resize', sideHovered !== null);
+  useEffect(() => () => { lockDragCursor(null); }, []);
+
   const makeSidePan = (side: 'left' | 'right') => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
-    onPanResponderGrant: () => { dragStartWidth.current = shownWidthRef.current; setResizingX(side); },
+    onPanResponderGrant: () => {
+      dragStartWidth.current = shownWidthRef.current;
+      lastDraggedWidth.current = shownWidthRef.current;
+      setResizingX(side);
+      lockDragCursor('col-resize');
+    },
     onPanResponderMove: (_, g) => {
       const factor = inlineRingsRef.current ? 1 : 2;
       const delta = side === 'right' ? g.dx * factor : -g.dx * factor;
       const next = Math.round(Math.max(MIN_COMPOSER_WIDTH, Math.min(maxWidthRef.current, dragStartWidth.current + delta)));
+      lastDraggedWidth.current = next;
       setUserWidth(next);
     },
-    onPanResponderRelease: () => setResizingX(null),
-    onPanResponderTerminate: () => setResizingX(null),
+    onPanResponderRelease: () => {
+      setResizingX(null);
+      lockDragCursor(null);
+      if (lastDraggedWidth.current !== null) onSaveWidthRef.current?.(lastDraggedWidth.current);
+    },
+    onPanResponderTerminate: () => {
+      setResizingX(null);
+      lockDragCursor(null);
+      if (lastDraggedWidth.current !== null) onSaveWidthRef.current?.(lastDraggedWidth.current);
+    },
   });
   const panLeft = useMemo(() => makeSidePan('left'), []);
   const panRight = useMemo(() => makeSidePan('right'), []);
@@ -216,19 +224,15 @@ export const Composer = forwardRef<ComposerHandle, {
   const wideEnoughToResizeX = maxBoxWidth > MIN_COMPOSER_WIDTH + 20;
   return <View style={[styles.wrap, inlineRings && styles.wrapRow]} onLayout={event => setTrayWidth(event.nativeEvent.layout.width)}>
     {onAskLimits && metrics && <LimitRings team={workstream.team} providers={providers} availableWidth={trayAvailable} composerWidth={shownWidth} onAsk={onAskLimits} />}
-    <View ref={box} style={[styles.box, inlineRings && styles.boxInline, {maxWidth: shownWidth}, (focused || resizing || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
+    <View ref={box} style={[styles.box, inlineRings && styles.boxInline, {maxWidth: shownWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
       {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
-        accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft]}>
+        accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>
         <View style={[styles.sideGrip, (sideHovered === 'left' || resizingX === 'left') && styles.resizeGripActive]} />
       </View>}
       {wideEnoughToResizeX && <View {...panRight.panHandlers} {...hoverProps(over => setSideHovered(over ? 'right' : current => (current === 'right' ? null : current)))}
-        accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight]}>
+        accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight, cursorStyle('col-resize')]}>
         <View style={[styles.sideGrip, (sideHovered === 'right' || resizingX === 'right') && styles.resizeGripActive]} />
       </View>}
-      {/* Drag the top edge up or down to scale the prompt box. */}
-      <View {...pan.panHandlers} {...hoverProps(setGripHovered)} accessibilityLabel="Resize message box height" style={styles.resizeStrip}>
-        <View style={[styles.resizeGrip, (gripHovered || resizing) && styles.resizeGripActive]} />
-      </View>
       {/* The draft again, unseen, at the field's width: its height is the field's, up to eight lines. */}
       <View style={[styles.mirror, {width}]} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
         <Text style={styles.mirrorText} onLayout={event => setHeight(Math.min(LINE * MAX_LINES, Math.max(MIN_HEIGHT, Math.ceil(event.nativeEvent.layout.height) + 6)))}>
@@ -241,18 +245,18 @@ export const Composer = forwardRef<ComposerHandle, {
         onSelectionChange={event => { setCaret(event.nativeEvent.selection.end); setSelection(undefined); }} selection={selection}
         onKeyPress={onKeyPress} {...desktopKeys}
         onLayout={event => setWidth(event.nativeEvent.layout.width)}
-        scrollEnabled={macos || shownHeight >= LINE * MAX_LINES || (userHeight !== null && height > userHeight)}
+        scrollEnabled={macos || shownHeight >= LINE * MAX_LINES}
         style={[styles.text, styles.input, !macos && {lineHeight: LINE}, {height: shownHeight}]} />
       <View style={styles.row}>
         <Hoverable accessibilityRole="button" accessibilityLabel="Add a file's path" hitSlop={6} onPress={() => onPickFile(insertPath)}
-          style={({hovered, pressed}) => [styles.plus, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.65, transform: [{scale: 0.94}]}]}>
+          style={({hovered, pressed}) => [styles.plus, hovered && {backgroundColor: colors.fill, transform: [{scale: 1.06}]}, pressed && {opacity: 0.65, transform: [{scale: 0.92}]}]}>
           <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
         </Hoverable>
         <Tip text={tips.team} style={styles.teamTip}>
           <Hoverable ref={pill} accessibilityRole="button" accessibilityLabel={`Team: ${teamLabel(workstream.team)}. Edit team`}
             onPress={() => measure(pill).then(setTeamAnchor)}
-            style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
-            <AvatarStack providers={teamProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
+            style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, hovered && !pressed && {transform: [{scale: 1.015}]}, pressed && {opacity: 0.8, transform: [{scale: 0.98}]}]}>
+            <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
             <Text selectable={false} numberOfLines={1} style={styles.teamText}>{teamLabel(workstream.team)}</Text>
             <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
           </Hoverable>
@@ -260,11 +264,11 @@ export const Composer = forwardRef<ComposerHandle, {
         <View style={styles.spacer} />
         {working
           ? <Tip text={tips.stop}><Hoverable accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
-            style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.86}, pressed && {opacity: 0.7, transform: [{scale: 0.94}]}]}>
+            style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.9, transform: [{scale: 1.06}]}, pressed && {opacity: 0.72, transform: [{scale: 0.92}]}]}>
             <View style={styles.stopSquare} />
           </Hoverable></Tip>
           : <Tip text={tips.send}><Hoverable accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
-            style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.86}, pressed && !empty && {opacity: 0.7, transform: [{scale: 0.94}]}]}>
+            style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.9, transform: [{scale: 1.06}]}, pressed && !empty && {opacity: 0.72, transform: [{scale: 0.92}]}]}>
             <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
           </Hoverable></Tip>}
       </View>
@@ -273,9 +277,9 @@ export const Composer = forwardRef<ComposerHandle, {
       onClose={() => setDismissed(mention!.start)} style={styles.mentions}>
       {options.map((agent, index) => <Pressable key={agent.handle} accessibilityRole="menuitem" accessibilityLabel={`Mention ${agent.handle}`}
         onHoverIn={() => setHighlight(index)} onPress={() => insertMention(agent)}
-        style={[styles.option, index === highlight && {backgroundColor: colors.menuSelected}]}>
+        style={[styles.option, cursorStyle('pointer'), index === highlight && {backgroundColor: colors.menuSelected}]}>
         <Avatar provider={agent.provider} size={20} />
-        <Text selectable={false} style={styles.handle}>@{agent.handle}</Text>
+        <RoleBadge handle={agent.handle} label={`@${agent.handle}`} />
         <Text selectable={false} numberOfLines={1} style={styles.who}>{agent.name} · {roleLabel(agent.handle)}</Text>
       </Pressable>)}
     </Popover>}
@@ -288,11 +292,9 @@ const useStyles = themed(colors => StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   wrapRow: {flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'center', gap: 12},
   box: {width: '100%', maxWidth: COMPOSER_WIDTH, alignSelf: 'center', backgroundColor: colors.raised, borderRadius: 14,
-    borderWidth: 1, borderColor: colors.inputBorder,
+    paddingTop: 11, borderWidth: 1, borderColor: colors.inputBorder,
     shadowColor: colors.shadow, shadowOpacity: 0.1, shadowRadius: 12, shadowOffset: {width: 0, height: 4}},
   boxInline: {flex: 1, width: undefined, alignSelf: 'auto'},
-  resizeStrip: {height: 14, alignItems: 'center', justifyContent: 'center'},
-  resizeGrip: {width: 28, height: 3, borderRadius: 1.5, backgroundColor: colors.hairline},
   resizeGripActive: {backgroundColor: colors.muted},
   sideStrip: {position: 'absolute', top: 10, bottom: 10, width: 10, alignItems: 'center', justifyContent: 'center', zIndex: 3},
   sideLeft: {left: -5},
@@ -300,7 +302,7 @@ const useStyles = themed(colors => StyleSheet.create({
   sideGrip: {width: 3, height: 24, borderRadius: 1.5, backgroundColor: 'transparent'},
   text: {fontSize: 15, color: colors.text},
   mirrorText: {fontSize: 15, lineHeight: LINE, color: colors.text},
-  mirror: {position: 'absolute', opacity: 0, left: 12, top: 14},
+  mirror: {position: 'absolute', opacity: 0, left: 12, top: 11},
   input: {marginTop: 0, marginHorizontal: 12, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
     backgroundColor: 'transparent', borderWidth: 0},
   row: {flexDirection: 'row', alignItems: 'center', height: 28, marginTop: 10, marginBottom: 7, paddingLeft: 7, paddingRight: 7},

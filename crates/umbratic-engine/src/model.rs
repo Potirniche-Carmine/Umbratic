@@ -60,6 +60,9 @@ pub struct Limit {
     pub used: f64,
     /// When it starts over, in seconds since 1970, when the CLI says.
     pub resets_at: Option<i64>,
+    /// Optional model-scoped label, such as "Fable weekly limit", when the limit applies to a specific model bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -179,6 +182,10 @@ pub struct Settings {
     pub shortcuts: BTreeMap<String, Option<String>>,
     /// The person's display name for chat messages and the top-right profile badge. Blank shows "You".
     pub user_name: String,
+    /// Saved horizontal width of the composer prompt box in logical pixels; None uses the default width.
+    pub composer_width: Option<u32>,
+    /// Saved horizontal width of the right-hand team panel in logical pixels; None uses the default width.
+    pub panel_width: Option<u32>,
 }
 
 impl Settings {
@@ -187,6 +194,10 @@ impl Settings {
     const MOST_SHORTCUTS: usize = 64;
     const LONGEST_CHORD: usize = 40;
     const LONGEST_NAME: usize = 80;
+    const MIN_COMPOSER_WIDTH: u32 = 440;
+    const MAX_COMPOSER_WIDTH: u32 = 1200;
+    const MIN_PANEL_WIDTH: u32 = 260;
+    const MAX_PANEL_WIDTH: u32 = 540;
 
     /// Says what is wrong with settings the interface sent, if anything is.
     pub fn check(&self) -> Result<(), String> {
@@ -198,6 +209,16 @@ impl Settings {
         }
         if self.user_name.chars().count() > Self::LONGEST_NAME {
             return Err(format!("Your name can be at most {} characters.", Self::LONGEST_NAME));
+        }
+        if let Some(width) = self.composer_width {
+            if !(Self::MIN_COMPOSER_WIDTH..=Self::MAX_COMPOSER_WIDTH).contains(&width) {
+                return Err(format!("Message box width must be between {} and {} pixels.", Self::MIN_COMPOSER_WIDTH, Self::MAX_COMPOSER_WIDTH));
+            }
+        }
+        if let Some(width) = self.panel_width {
+            if !(Self::MIN_PANEL_WIDTH..=Self::MAX_PANEL_WIDTH).contains(&width) {
+                return Err(format!("Team panel width must be between {} and {} pixels.", Self::MIN_PANEL_WIDTH, Self::MAX_PANEL_WIDTH));
+            }
         }
         let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
         if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
@@ -218,6 +239,8 @@ impl Default for Settings {
             check_updates: true,
             shortcuts: BTreeMap::new(),
             user_name: String::new(),
+            composer_width: None,
+            panel_width: None,
         }
     }
 }

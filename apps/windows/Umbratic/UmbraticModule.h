@@ -7,6 +7,7 @@ void ApplyAppearance(winrt::hstring const& theme);
 void NotifyWindowState(bool maximized);
 void NotifyWindowActive();
 void SetDragRegion(double x, double y, double width, double height);
+void SetCursorKind(std::string const& kind);
 void StopEngine();
 std::string DataDirectory();
 std::filesystem::path LocalAppData();
@@ -29,6 +30,8 @@ struct UmbraticWindowModule {
   void ConfigureShortcuts(std::vector<std::string> chords, bool recording, std::vector<std::string> typingShortcuts) noexcept;
   REACT_METHOD(WindowCommand, L"windowCommand")
   void WindowCommand(std::string name) noexcept;
+  REACT_METHOD(SetCursor, L"setCursor")
+  void SetCursor(std::string kind) noexcept;
   REACT_METHOD(AddListener, L"addListener")
   void AddListener(std::string) noexcept {}
   REACT_METHOD(RemoveListeners, L"removeListeners")
