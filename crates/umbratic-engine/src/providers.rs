@@ -531,7 +531,7 @@ async fn converse(paths: &Paths, program: &Path, arguments: &[&str], requests: &
 fn claude_limits(said: &Value) -> Option<Vec<Limit>> {
     // A fraction, kept to a tenth of a percent.
     let used = |window: &Value| Some((window["utilization"].as_f64()? * 1000.0).round() / 10.0);
-    let window = |minutes: u32, window: &Value| Some(Limit { minutes, used: used(window)?, resets_at: window["resetsAt"].as_i64() });
+    let window = |minutes: u32, window: &Value| Some(Limit { minutes, used: used(window)?, resets_at: window["resetsAt"].as_i64(), label: None });
     let mut limits: Vec<Limit> =
         [("five_hour", 300), ("seven_day", 10_080)].iter().filter_map(|(name, minutes)| window(*minutes, &said["unifiedWindows"][name])).collect();
     if limits.is_empty() {
@@ -545,24 +545,68 @@ fn claude_limits(said: &Value) -> Option<Vec<Limit>> {
     (!limits.is_empty()).then_some(limits)
 }
 
-/// What Claude Code answers when asked for its usage: the plan's windows, each with the percentage of it that is
-/// used and when it starts over. No windows for an account that has no plan limits, such as one signed in by a key.
+/// What Claude Code answers when asked for its usage: the plan's windows plus any model-scoped weekly buckets
+/// (such as Fable), each with the percentage used and reset timestamp.
 fn claude_usage(said: &Value) -> Option<Vec<Limit>> {
-    let window = |minutes: u32, window: &Value| {
+    let pick_used = |whole: Option<f64>, finer: Option<f64>| {
         // The finer number is for showing; it can stay just under 100 on an account that has reached the limit.
-        let (whole, finer) = (window["utilization"].as_f64(), window["utilization_precise"].as_f64());
-        let used = if whole.is_some_and(|whole| whole >= 100.0) { whole } else { finer.or(whole) }?;
-        Some(Limit { minutes, used, resets_at: window["resets_at"].as_str().and_then(seconds_of) })
+        if whole.is_some_and(|whole| whole >= 100.0) {
+            whole
+        } else {
+            finer.or(whole)
+        }
+    };
+    let window = |minutes: u32, label: Option<String>, window: &Value| {
+        let used = pick_used(window["utilization"].as_f64(), window["utilization_precise"].as_f64())?;
+        Some(Limit { minutes, used, resets_at: window["resets_at"].as_str().and_then(seconds_of), label })
     };
     said.get("rate_limits_available")?;
-    Some([("five_hour", 300), ("seven_day", 10_080)].iter().filter_map(|(name, minutes)| window(*minutes, &said["rate_limits"][name])).collect())
+    let mut out: Vec<Limit> =
+        [("five_hour", 300), ("seven_day", 10_080)].iter().filter_map(|(name, minutes)| window(*minutes, None, &said["rate_limits"][name])).collect();
+    let mut seen_scoped: HashSet<String> = HashSet::new();
+    let mut push_scoped = |display_name: &str, minutes: u32, used: f64, resets_at: Option<i64>| {
+        let name = display_name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let key = name.to_ascii_lowercase();
+        if seen_scoped.insert(key) {
+            let period = if minutes == 10_080 { "weekly" } else { "session" };
+            out.push(Limit { minutes, used, resets_at, label: Some(format!("{name} {period} limit")) });
+        }
+    };
+    if let Some(scoped) = said["model_scoped"].as_array() {
+        for item in scoped {
+            if let (Some(name), Some(used)) = (item["display_name"].as_str(), pick_used(item["utilization"].as_f64(), item["utilization_precise"].as_f64())) {
+                push_scoped(name, 10_080, used, item["resets_at"].as_str().and_then(seconds_of));
+            }
+        }
+    }
+    if let Some(entries) = said["limits"].as_array() {
+        for item in entries {
+            if item["kind"].as_str() != Some("weekly_scoped") {
+                continue;
+            }
+            if let (Some(name), Some(used)) =
+                (item["scope"]["model"]["display_name"].as_str(), pick_used(item["percent"].as_f64(), item["percent_precise"].as_f64()))
+            {
+                push_scoped(name, 10_080, used, item["resets_at"].as_str().and_then(seconds_of));
+            }
+        }
+    }
+    for (field, name) in [("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet")] {
+        if let Some(used) = pick_used(said["rate_limits"][field]["utilization"].as_f64(), said["rate_limits"][field]["utilization_precise"].as_f64()) {
+            push_scoped(name, 10_080, used, said["rate_limits"][field]["resets_at"].as_str().and_then(seconds_of));
+        }
+    }
+    Some(out)
 }
 
 /// The reply of Codex's `account/rateLimits/read`: up to two windows, each with its length.
 fn codex_limits(said: &Value) -> Option<Vec<Limit>> {
     let window = |window: &Value| {
         let minutes = u32::try_from(window["windowDurationMins"].as_i64()?).ok()?;
-        Some(Limit { minutes, used: window["usedPercent"].as_f64()?, resets_at: window["resetsAt"].as_i64() })
+        Some(Limit { minutes, used: window["usedPercent"].as_f64()?, resets_at: window["resetsAt"].as_i64(), label: None })
     };
     let limits = said.get("rateLimits")?;
     let mut limits: Vec<Limit> = ["primary", "secondary"].iter().filter_map(|name| window(&limits[*name])).collect();
@@ -590,7 +634,7 @@ fn antigravity_limits(said: &Value) -> Option<Vec<Limit>> {
                 (existing.used, existing.resets_at) = (used, resets_at);
             }
         } else {
-            by_window.push(Limit { minutes, used, resets_at });
+            by_window.push(Limit { minutes, used, resets_at, label: None });
         }
     }
     by_window.sort_by_key(|limit| limit.minutes);
@@ -608,7 +652,7 @@ fn grok_limits(said: &Value) -> Option<Vec<Limit>> {
         None if period.is_object() => 0.0,
         None => return None,
     };
-    Some(vec![Limit { minutes, used, resets_at: period["end"].as_str().and_then(seconds_of) }])
+    Some(vec![Limit { minutes, used, resets_at: period["end"].as_str().and_then(seconds_of), label: None }])
 }
 
 /// The seconds since 1970 of a time written as "2026-12-07T00:00:00Z", with or without parts of a second and with
@@ -1747,15 +1791,23 @@ mod tests {
                 "unifiedWindows": {"five_hour": {"utilization": 0.42, "resetsAt": 1900000000}, "seven_day": {"utilization": 1.04, "resetsAt": 1900400000, "status": "rejected"}}}}),
             ],
         );
-        let limit = |minutes, used, resets_at| Limit { minutes, used, resets_at };
+        let limit = |minutes, used, resets_at| Limit { minutes, used, resets_at, label: None };
         assert_eq!(progress.limits, Some(vec![limit(300, 42.0, Some(1900000000)), limit(10_080, 104.0, Some(1900400000))]));
         let older = json!({"status": "allowed_warning", "resetsAt": 1900400000, "rateLimitType": "seven_day", "utilization": 0.8});
         assert_eq!(claude_limits(&older), Some(vec![limit(10_080, 80.0, Some(1900400000))]));
         assert_eq!(claude_limits(&json!({"status": "allowed"})), None);
         let asked = json!({"session": {"total_cost_usd": 0}, "subscription_type": "max", "rate_limits_available": true, "behaviors": null,
             "rate_limits": {"five_hour": {"utilization": 42, "utilization_precise": 41.6, "resets_at": "2001-09-09T01:46:40.000000+00:00"},
-                "seven_day": {"utilization": 7, "resets_at": null}, "seven_day_opus": null, "extra_usage": null}});
-        assert_eq!(claude_usage(&asked), Some(vec![limit(300, 41.6, Some(1_000_000_000)), limit(10_080, 7.0, None)]));
+                "seven_day": {"utilization": 7, "resets_at": null}, "seven_day_opus": null, "extra_usage": null},
+            "model_scoped": [{"display_name": "Fable", "utilization": 76, "utilization_precise": 75.1, "resets_at": "2001-09-09T01:46:40.000000+00:00"}]});
+        assert_eq!(
+            claude_usage(&asked),
+            Some(vec![
+                limit(300, 41.6, Some(1_000_000_000)),
+                limit(10_080, 7.0, None),
+                Limit { minutes: 10_080, used: 75.1, resets_at: Some(1_000_000_000), label: Some("Fable weekly limit".to_owned()) },
+            ])
+        );
         let reached =
             json!({"rate_limits_available": true, "rate_limits": {"five_hour": {"utilization": 100, "utilization_precise": 99.4, "resets_at": null}}});
         assert_eq!(claude_usage(&reached), Some(vec![limit(300, 100.0, None)]));

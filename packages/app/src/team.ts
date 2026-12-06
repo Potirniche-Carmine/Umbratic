@@ -35,18 +35,46 @@ export function teamChoice(team: Team): TeamChoice {
   };
 }
 
-/** "Claude · 2 Workers · QA". */
+/** "Models · 2 Workers · QA" (provider-agnostic; the stacked icons show Orchestrator → Workers → QA). */
 export function teamLabel(team: Team): string {
-  const orchestrator = team.agents.find(agent => agent.role === 'orchestrator');
   const workers = team.agents.filter(agent => agent.role === 'worker').length;
   const qa = team.agents.some(agent => agent.role === 'qa');
-  return `${orchestrator?.name ?? 'Team'} · ${workers} Worker${workers === 1 ? '' : 's'}${qa ? ' · QA' : ''}`;
+  return `Models · ${workers} Worker${workers === 1 ? '' : 's'}${qa ? ' · QA' : ''}`;
 }
 
-/** The faces on the team pill: the orchestrator's provider, then each other provider on the team once. */
+/** Agents ordered strictly by role: orchestrator first, workers in seat order, QA last. */
+export function orderedAgents(team: Team): Agent[] {
+  const orchestrator = team.agents.filter(agent => agent.role === 'orchestrator');
+  const workers = team.agents.filter(agent => agent.role === 'worker');
+  const qa = team.agents.filter(agent => agent.role === 'qa');
+  return [...orchestrator, ...workers, ...qa];
+}
+
+/** Unique providers on the team in strict Orchestrator → Workers → QA order (used for usage rings). */
 export function teamProviders(team: Team): ProviderId[] {
   const out: ProviderId[] = [];
-  for (const agent of team.agents) if (!out.includes(agent.provider)) out.push(agent.provider);
+  for (const agent of orderedAgents(team)) if (!out.includes(agent.provider)) out.push(agent.provider);
+  return out;
+}
+
+/** Provider icons for the composer team pill in strict Orchestrator → Workers → QA order. Collapses to one icon
+ * when every seat shares the same provider, otherwise keeps Orchestrator, distinct Workers, and QA in order. */
+export function teamPillProviders(team: Team): ProviderId[] {
+  const ordered = orderedAgents(team);
+  const unique = teamProviders(team);
+  if (unique.length <= 1) return unique;
+  const out: ProviderId[] = [];
+  const orchestrator = ordered.find(agent => agent.role === 'orchestrator');
+  if (orchestrator) out.push(orchestrator.provider);
+  const seenWorkers: ProviderId[] = [];
+  for (const worker of ordered.filter(agent => agent.role === 'worker')) {
+    if (!seenWorkers.includes(worker.provider)) {
+      seenWorkers.push(worker.provider);
+      out.push(worker.provider);
+    }
+  }
+  const qa = ordered.find(agent => agent.role === 'qa');
+  if (qa) out.push(qa.provider);
   return out;
 }
 

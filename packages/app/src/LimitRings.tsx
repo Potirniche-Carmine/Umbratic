@@ -4,7 +4,7 @@ import Svg, {Circle} from 'react-native-svg';
 import {themed, useTheme} from './theme';
 import {COMPOSER_WIDTH} from './Composer';
 import {hoverProps, noFocusRing} from './host';
-import {limitLabel, percent, resetLabel, shownLimit, usedAt} from './limits';
+import {limitTitle, percent, resetLabel, shownLimit, usedAt} from './limits';
 import {Popover, measure, type Rect} from './Menu';
 import type {Provider, ProviderId, Team} from './protocol';
 import {ProviderMark} from './ProviderMark';
@@ -54,7 +54,7 @@ function Ring({provider, now, open, size, stroke, icon, onHover, onPress}: {
   const colour = ink(provider.id, colors.text);
   const radius = (size - stroke) / 2;
   const around = 2 * Math.PI * radius;
-  const label = limit ? `${provider.name}: ${percent(used)} of the ${limitLabel(limit.minutes).toLowerCase()} used` : `${provider.name}: usage limit not reported`;
+  const label = limit ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used` : `${provider.name}: usage limit not reported`;
   return <View {...hoverProps(onHover)}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{expanded: open}} hitSlop={4} onPress={onPress}
       style={({pressed}) => [styles.ring, {width: size, height: size, borderRadius: size / 2}, open && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
@@ -73,11 +73,11 @@ function Details({provider, now}: {provider: Provider; now: number}) {
   const {colors} = useTheme(); const styles = useStyles();
   return <View style={styles.details}>
     <Text selectable={false} style={styles.name}>{provider.name}</Text>
-    {provider.limits.map(limit => {
+    {provider.limits.map((limit, index) => {
       const used = usedAt(limit, now);
-      return <View key={limit.minutes} style={styles.window}>
+      return <View key={`${limit.minutes}:${limit.label ?? index}`} style={styles.window}>
         <View style={styles.windowHead}>
-          <Text selectable={false} style={styles.windowName}>{limitLabel(limit.minutes)}</Text>
+          <Text selectable={false} style={styles.windowName}>{limitTitle(limit)}</Text>
           <Text selectable={false} style={styles.windowUsed}>{percent(used)} used</Text>
         </View>
         <View style={styles.bar}>

@@ -16,7 +16,7 @@ export function initialsForName(name: string): string {
 /** Each provider's circle using its official brand badge colors and mark. */
 const faces: Record<ProviderId, {background: string; mark?: string; border: boolean; scale: number}> = {
   claude: {background: '#D97757', mark: '#ffffff', border: false, scale: 0.64},
-  codex: {background: '#ffffff', border: true, scale: 0.66},
+  codex: {background: '#ffffff', border: true, scale: 0.72},
   antigravity: {background: '#ffffff', border: true, scale: 0.62},
   grok: {background: '#000000', mark: '#ffffff', border: true, scale: 0.66},
 };

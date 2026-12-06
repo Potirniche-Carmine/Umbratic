@@ -34,6 +34,8 @@ export type Limit = {
   used: number;
   /** When it starts over, in seconds since 1970, when the CLI says. */
   resetsAt: number | null;
+  /** Optional model-scoped label, such as "Fable weekly limit". */
+  label?: string | null;
 };
 
 /** One of the CLIs, as found on this computer. */
@@ -131,6 +133,10 @@ export type Settings = {
   shortcuts: Record<string, string | null>;
   /** Display name for the person's messages and top-right initials badge. Blank shows "You". */
   userName: string;
+  /** Saved horizontal width of the composer prompt box; null uses the default. */
+  composerWidth: number | null;
+  /** Saved horizontal width of the right-hand team panel; null uses the default. */
+  panelWidth: number | null;
 };
 
 export type Snapshot = {

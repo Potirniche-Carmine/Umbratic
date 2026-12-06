@@ -76,7 +76,7 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
  * width across all views so clicking an agent causes zero layout shift. On narrow windows it opens as a dismissible
  * drawer over a subtle backdrop.
  */
-export function ThreadsPanel({open, view, width, runs, agents, providers, activity, working, userName, steps, onView, onResize, onMention, onEditTeam, onEditProfile, onClose}: {
+export function ThreadsPanel({open, view, width, runs, agents, providers, activity, working, userName, steps, onView, onResize, onResizeEnd, onMention, onEditProfile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
@@ -89,8 +89,8 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
   steps: StepsSource;
   onView: (next: PanelView) => void;
   onResize: (width: number) => void;
+  onResizeEnd?: (width: number) => void;
   onMention?: (handle: string) => void;
-  onEditTeam?: () => void;
   onEditProfile?: () => void;
   onClose: () => void;
 }) {
@@ -109,17 +109,31 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
   maxWidthRef.current = maxWidth;
   const onResizeRef = useRef(onResize);
   onResizeRef.current = onResize;
+  const onResizeEndRef = useRef(onResizeEnd);
+  onResizeEndRef.current = onResizeEnd;
+  const lastDraggedWidth = useRef<number | null>(null);
 
   const sashPan = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
-    onPanResponderGrant: () => { startWidth.current = currentWidth.current; setResizing(true); },
+    onPanResponderGrant: () => {
+      startWidth.current = currentWidth.current;
+      lastDraggedWidth.current = currentWidth.current;
+      setResizing(true);
+    },
     onPanResponderMove: (_, g) => {
       const next = Math.round(Math.max(MIN_PANEL_WIDTH, Math.min(maxWidthRef.current, startWidth.current - g.dx)));
+      lastDraggedWidth.current = next;
       onResizeRef.current(next);
     },
-    onPanResponderRelease: () => setResizing(false),
-    onPanResponderTerminate: () => setResizing(false),
+    onPanResponderRelease: () => {
+      setResizing(false);
+      if (lastDraggedWidth.current !== null) onResizeEndRef.current?.(lastDraggedWidth.current);
+    },
+    onPanResponderTerminate: () => {
+      setResizing(false);
+      if (lastDraggedWidth.current !== null) onResizeEndRef.current?.(lastDraggedWidth.current);
+    },
   }), []);
 
   const canGoBack = view.kind !== 'roster';
@@ -149,7 +163,7 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
       : <RosterView agents={agents} providers={providers} runs={runs} activity={working ? activity : NOBODY} working={working} userName={userName}
         onSelectAgent={handle => onView({kind: 'agent', handle})}
         onOpenThreads={runId => onView({kind: 'threads', runId})}
-        onEditTeam={onEditTeam} onEditProfile={onEditProfile} onClose={onClose} />;
+        onEditProfile={onEditProfile} onClose={onClose} />;
 
   if (docked) {
     return <View accessibilityLabel="Team panel" style={[styles.docked, {width: clampedWidth}]}>
@@ -169,10 +183,10 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
 }
 
 /** Everyone in this workstream: the person and each agent on the team, with live working state. */
-function RosterView({agents, providers, runs, activity, working, userName, onSelectAgent, onOpenThreads, onEditTeam, onEditProfile, onClose}: {
+function RosterView({agents, providers, runs, activity, working, userName, onSelectAgent, onOpenThreads, onEditProfile, onClose}: {
   agents: Agent[]; providers: Provider[]; runs: Run[]; activity: Record<string, Activity>; working: boolean; userName?: string;
   onSelectAgent: (handle: string) => void; onOpenThreads: (runId: string) => void;
-  onEditTeam?: () => void; onEditProfile?: () => void; onClose: () => void;
+  onEditProfile?: () => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const started = agents.some(agent => activity[agent.handle]?.working);
@@ -186,7 +200,6 @@ function RosterView({agents, providers, runs, activity, working, userName, onSel
         <View style={styles.countBadge}><Text selectable={false} style={styles.countText}>{agents.length + 1}</Text></View>
       </View>
       <View style={styles.topActions}>
-        {onEditTeam ? <Button label="Edit" quiet onPress={onEditTeam} accessibilityLabel="Edit team" style={styles.editButton} /> : null}
         <IconButton icon="close" label="Close team panel" onPress={onClose} />
       </View>
     </View>

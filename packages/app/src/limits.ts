@@ -3,9 +3,14 @@ import type {Limit} from './protocol';
 const FIVE_HOURS = 300;
 const WEEK = 10080;
 
-/** The limit a CLI's ring shows: the five-hour one when there is one, or else the weekly one, or else the shortest. */
+/** The limit a CLI's ring shows: the general five-hour one when there is one, else the general weekly one, else the first. */
 export function shownLimit(limits: Limit[]): Limit | null {
-  return limits.find(limit => limit.minutes === FIVE_HOURS) ?? limits.find(limit => limit.minutes === WEEK) ?? limits[0] ?? null;
+  const general = limits.filter(limit => !limit.label);
+  return general.find(limit => limit.minutes === FIVE_HOURS)
+    ?? general.find(limit => limit.minutes === WEEK)
+    ?? general[0]
+    ?? limits[0]
+    ?? null;
 }
 
 /** How much of a limit is used at a moment, in percent: a window that has started over since the CLI spoke is unused again. */
@@ -20,6 +25,11 @@ export function limitLabel(minutes: number): string {
   if (minutes % 1440 === 0) return `${minutes / 1440}-day limit`;
   if (minutes % 60 === 0) return `${minutes / 60}-hour limit`;
   return `${minutes}-minute limit`;
+}
+
+/** What a limit row shows: the CLI's model-scoped label (such as "Fable weekly limit") or the window's length. */
+export function limitTitle(limit: Limit): string {
+  return limit.label?.trim() || limitLabel(limit.minutes);
 }
 
 /** When a window starts over, as far as the CLI said: "Resets in 2 h 14 min". */

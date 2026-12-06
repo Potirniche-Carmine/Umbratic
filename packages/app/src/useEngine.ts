@@ -6,7 +6,7 @@ import type {Activity, Message, Methods, ProviderId, Settings, Snapshot, Step, T
 export type EngineProps = {url: string; key: string};
 
 /** What an engine that has not said otherwise is taken to hold. */
-export const DEFAULT_SETTINGS: Settings = {theme: 'system', sendWithEnter: true, qaRounds: 3, maxWorkers: 6, access: 'auto', checkUpdates: true, shortcuts: {}, userName: ''};
+export const DEFAULT_SETTINGS: Settings = {theme: 'system', sendWithEnter: true, qaRounds: 3, maxWorkers: 6, access: 'auto', checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null};
 
 /** The workstream to show when the one on screen is gone: the engine's `current`, else the first of the folder, else any. */
 function fallback(snapshot: Snapshot, folderId: string | null): string | null {
