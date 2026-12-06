@@ -65,6 +65,7 @@ case "$1 $2" in
     case "$3" in
       list) if [ -f "$kept/market" ]; then echo "[{\"name\":\"$market\",\"source\":\"github\"}]"; else echo '[]'; fi ;;
       add) echo "$4" > "$kept/market"; echo "Successfully added marketplace: $market" ;;
+      update|upgrade) echo "$3" >> "$kept/refreshed" ;;
     esac ;;
   'plugin list')
     installed=; available=
@@ -617,7 +618,8 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     assert!(!alive(process), "the stopped turn's CLI is still running");
 
     // A CLI's plugins, connectors and skills are its own: its own commands list and change them, for the person
-    // and not for a folder. Claude Code knows no marketplace until its maker's is added.
+    // and not for a folder. Which plugins there are is what its marketplaces say. Claude Code, never opened in a
+    // terminal, knows no marketplace: it is given its maker's own, as it gives itself there.
     let extend = |provider: &'static str, kind: &'static str, action: &'static str, name: &'static str, target: Option<&'static str>| {
         let engine = engine.clone();
         async move { engine.call("providers.extend", &json!({"provider": provider, "kind": kind, "action": action, "name": name, "target": target})).await }
@@ -626,13 +628,14 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     std::fs::write(home.join(".claude/skills/release-notes/SKILL.md"), "---\nname: release-notes\ndescription: Writes the notes for a release.\n---\n")
         .unwrap();
     let claude = ask(&engine, "providers.extensions", json!({"provider": "claude"})).await;
-    assert_eq!((&claude["plugins"], &claude["connectors"], &claude["marketplace"]), (&json!([]), &json!([]), &json!("anthropics/claude-plugins-official")));
+    assert_eq!(std::fs::read_to_string(state.join("kept-claude/market")).unwrap().trim(), "anthropics/claude-plugins-official");
+    assert_eq!((&claude["offered"], &claude["connectors"]), (&json!(3), &json!([])));
     assert_eq!((&claude["pluginsError"], &claude["connectorsError"]), (&Value::Null, &Value::Null));
     assert_eq!(claude["skills"], json!([{"name": "release-notes", "description": "Writes the notes for a release."}]));
     assert_eq!((&claude["switchesPlugins"], &claude["switchesConnectors"]), (&json!(true), &json!(false)));
-    assert!(extend("claude", "marketplace", "install", "someone/else", None).await.is_err());
-    let claude = extend("claude", "marketplace", "install", "anthropics/claude-plugins-official", None).await.unwrap();
-    assert_eq!(claude["marketplace"], Value::Null);
+    // The CLI brought its marketplaces up to date for that, and does not again for the next asking.
+    ask(&engine, "providers.extensions", json!({"provider": "claude"})).await;
+    assert_eq!(std::fs::read_to_string(state.join("kept-claude/refreshed")).unwrap(), "update\n");
     let offered = |listed: &Value| {
         listed["plugins"]
             .as_array()
@@ -646,12 +649,19 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
         [("commit-commands".to_owned(), false, false), ("code-review".to_owned(), false, false), ("frontend-design".to_owned(), false, false)]
     );
     assert_eq!(claude["plugins"][1]["description"], "Reviews a change with several agents and reports what holds.");
+    // A search looks through all of them, whatever the page started with.
+    let found = ask(&engine, "providers.plugins", json!({"provider": "claude", "query": "several agents", "most": 40})).await;
+    assert_eq!(found.as_array().unwrap().iter().map(|plugin| plugin["id"].as_str().unwrap()).collect::<Vec<_>>(), ["code-review@stand-in-plugins"]);
+    assert_eq!(ask(&engine, "providers.plugins", json!({"provider": "grok", "query": "front", "most": 40})).await[0]["name"], "frontend-design");
 
     // Installed, a plugin leads the list; it is switched off and on, and to ask for what already is goes well.
     let claude = extend("claude", "plugin", "install", "code-review@stand-in-plugins", None).await.unwrap();
     assert_eq!(
         claude["plugins"][0],
-        json!({"id": "code-review@stand-in-plugins", "name": "code-review", "from": "stand-in-plugins", "version": "1.0.0", "description": null, "installed": true, "enabled": true})
+        json!({
+            "id": "code-review@stand-in-plugins", "name": "code-review", "from": "stand-in-plugins", "version": "1.0.0", "description": null,
+            "installed": true, "enabled": true, "removable": true
+        })
     );
     assert_eq!(
         offered(&extend("claude", "plugin", "disable", "code-review@stand-in-plugins", None).await.unwrap())[0],

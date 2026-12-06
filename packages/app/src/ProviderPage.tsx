@@ -11,14 +11,19 @@ import {themed, useTheme} from './theme';
 
 type Tab = 'plugins' | 'connectors' | 'skills';
 const TABS: {id: Tab; label: string}[] = [{id: 'plugins', label: 'Plugins'}, {id: 'connectors', label: 'Connectors'}, {id: 'skills', label: 'Skills'}];
-/** How many plugins a marketplace's list shows before it is asked for the rest. */
-const FIRST = 30;
-
 /** How the page asks a CLI for what it has, and changes it. Both go to the CLI's own commands. */
 export type ExtensionActions = {
   load: (provider: ProviderId) => Promise<Extensions>;
+  /** The first `most` matches among everything the CLI's marketplaces offer, which can be thousands. */
+  search: (provider: ProviderId, query: string, most: number) => Promise<Plugin[]>;
   change: (change: Extend) => Promise<Extensions>;
 };
+
+/** How many plugins a search shows, and how many **Show more** adds. */
+const MORE = 40;
+
+/** 3878 as 3,878. */
+const counted = (count: number) => String(count).replace(/\B(?=(\d{3})+$)/g, ',');
 
 const said = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
@@ -26,6 +31,8 @@ const said = (cause: unknown) => (cause instanceof Error ? cause.message : Strin
  * One CLI's page in Settings: how it stands and its usage limits, then what it has beyond its own tools. Plugins are
  * installed, switched and removed; connectors (its MCP servers) added, switched and removed; its skills are listed.
  * Every list is the CLI's own and every change its own command, one at a time: each rewrites the CLI's settings.
+ * The plugins on offer are whatever the CLI's marketplaces say: the page starts with the first of them, shows more
+ * when asked, and the search looks through them all.
  */
 export function ProviderPage({provider, actions, extensions, onAskLimits, onError}: {
   provider: Provider; actions: ProviderActions; extensions: ExtensionActions;
@@ -40,7 +47,10 @@ export function ProviderPage({provider, actions, extensions, onAskLimits, onErro
   /** The change being made, as `install:`, `remove:` or `switch:` and what it is made to. The others wait for it. */
   const [changing, setChanging] = useState<string | null>(null);
   const [query, setQuery] = useState('');
-  const [all, setAll] = useState(false);
+  /** How many plugins **Show more** has added to the ones the page started with, or to what a search shows. */
+  const [more, setMore] = useState(0);
+  /** What the engine found for `query`, once it has looked, and how many it was asked for. */
+  const [found, setFound] = useState<{query: string; most: number; plugins: Plugin[]} | null>(null);
   const [named, setNamed] = useState('');
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<Connector | null>(null);
@@ -66,6 +76,18 @@ export function ProviderPage({provider, actions, extensions, onAskLimits, onErro
     return () => clearInterval(tick);
   }, [onAskLimits, id]);
   useEffect(() => () => onError(null), [onError]);
+  // The page's own list is the engine's first answer. A search, and more than that list, is asked for once the
+  // typing pauses, and again when the lists change under it.
+  const wanted = query.trim().toLowerCase();
+  const most = listed && (wanted || more) ? (wanted ? MORE : listed.plugins.length) + more : 0;
+  useEffect(() => {
+    if (!most) { setFound(null); return; }
+    let current = true;
+    const timer = setTimeout(() => {
+      extensions.search(id, wanted, most).then(plugins => { if (current) setFound({query: wanted, most, plugins}); }, () => undefined);
+    }, 160);
+    return () => { current = false; clearTimeout(timer); };
+  }, [extensions, id, wanted, most, listed]);
 
   /** Makes one change. Answers with why it did not take, or null. */
   const change = (key: string, request: Omit<Extend, 'provider'>): Promise<string | null> => {
@@ -85,33 +107,25 @@ export function ProviderPage({provider, actions, extensions, onAskLimits, onErro
   if (!listed) {
     rows = [<Note key="note" danger={!!failed}>{failed ?? `Asking ${provider.name}…`}</Note>];
   } else if (tab === 'plugins') {
-    const wanted = query.trim().toLowerCase();
-    const matching = listed.plugins.filter(plugin => !wanted || [plugin.name, plugin.from, plugin.description].some(text => text?.toLowerCase().includes(wanted)));
-    const shown = all || wanted ? matching : matching.slice(0, Math.max(FIRST, matching.filter(plugin => plugin.installed).length));
+    const looked = most && found?.query === wanted ? found : null;
+    // Until the engine has looked through everything, what is on the page that matches.
+    const shown = !most ? listed.plugins : looked ? looked.plugins
+      : listed.plugins.filter(plugin => [plugin.name, plugin.from, plugin.description].some(text => text?.toLowerCase().includes(wanted)));
+    const held = listed.plugins.filter(plugin => plugin.installed).length;
+    // There is more when the engine gave as many as it was asked for.
+    const further = most ? !!looked && looked.plugins.length >= looked.most : listed.plugins.length < held + listed.offered;
     if (listed.plugins.length > 8) {
-      tool = <SingleLineInput value={query} onChangeText={setQuery} placeholder="Search plugins" accessibilityLabel={`Search ${provider.name}'s plugins`}
-        autoCorrect={false} autoCapitalize="none" style={styles.search} />;
+      tool = <SingleLineInput value={query} onChangeText={text => { setQuery(text); setMore(0); }} placeholder={`Search ${counted(held + listed.offered)} plugins`}
+        accessibilityLabel={`Search ${provider.name}'s plugins`} autoCorrect={false} autoCapitalize="none" style={styles.search} />;
     }
     if (listed.pluginsError) rows.push(<Note key="error" danger>{`${provider.name} could not list its plugins: ${listed.pluginsError}`}</Note>);
     rows.push(...shown.map(plugin => <PluginRow key={plugin.id} plugin={plugin} switches={listed.switchesPlugins} changing={changing}
       onInstall={() => act(`install:${plugin.id}`, {kind: 'plugin', action: 'install', name: plugin.id})}
       onRemove={() => act(`remove:${plugin.id}`, {kind: 'plugin', action: 'remove', name: plugin.id})}
       onSwitch={on => act(`switch:${plugin.id}`, {kind: 'plugin', action: on ? 'enable' : 'disable', name: plugin.id})} />));
-    if (shown.length < matching.length) {
-      rows.push(<View key="more" style={[styles.row, styles.center]}><Button label={`Show all ${matching.length}`} quiet onPress={() => setAll(true)} /></View>);
-    }
-    if (wanted && !matching.length) rows.push(<Note key="none">{`No plugin matches “${query.trim()}”.`}</Note>);
-    if (listed.marketplace) {
-      const marketplace = listed.marketplace;
-      rows.push(<View key="marketplace" style={styles.row}>
-        <View style={styles.copy}>
-          <Text numberOfLines={1} style={styles.name}>{marketplace}</Text>
-          <Text numberOfLines={2} style={styles.about}>{`The plugins ${provider.name}'s maker offers. Add it to pick from them.`}</Text>
-        </View>
-        <Button label={changing === 'marketplace' ? 'Adding…' : 'Add marketplace'} disabled={!!changing}
-          onPress={() => act('marketplace', {kind: 'marketplace', action: 'install', name: marketplace})} />
-      </View>);
-    } else if (!wanted && !listed.plugins.some(plugin => !plugin.installed)) {
+    if (further) rows.push(<View key="more" style={[styles.row, styles.center]}><Button label="Show more" quiet onPress={() => setMore(more + MORE)} /></View>);
+    if (wanted && !shown.length && looked) rows.push(<Note key="none">{`No plugin matches “${query.trim()}”.`}</Note>);
+    if (!wanted && !listed.offered) {
       // Nothing to pick from: this CLI does not say what its marketplaces offer, so a plugin is asked for by name.
       const name = named.trim();
       const install = () => { if (name) change('named', {kind: 'plugin', action: 'install', name}).then(error => { onError(error); if (!error) setNamed(''); }); };
@@ -183,7 +197,7 @@ function PluginRow({plugin, switches, changing, onInstall, onRemove, onSwitch}: 
     {plugin.installed ? <View style={styles.controls}>
       {/* The switch goes over at once and comes back if the CLI refuses. */}
       {switches ? <Switch label={`${plugin.name} plugin`} value={switching ? !plugin.enabled : plugin.enabled} onChange={onSwitch} /> : null}
-      <IconButton icon="trash" label={`Remove the ${plugin.name} plugin`} size={15} onPress={onRemove} />
+      {plugin.removable ? <IconButton icon="trash" label={`Remove the ${plugin.name} plugin`} size={15} onPress={onRemove} /> : <View style={styles.noButton} />}
     </View> : <Button label={changing === `install:${plugin.id}` ? 'Installing…' : 'Install'} disabled={!!changing} style={styles.install} onPress={onInstall}
       accessibilityLabel={`Install the ${plugin.name} plugin`} />}
   </View>;
@@ -247,12 +261,12 @@ const useStyles = themed(colors => StyleSheet.create({
   usage: {marginTop: 12, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 8},
   bar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, height: 30, marginTop: 22, marginBottom: 10},
   tabs: {width: 300},
-  search: {width: 200, height: 30},
+  search: {width: 220, height: 30},
+  center: {justifyContent: 'center'},
   list: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, overflow: 'hidden', backgroundColor: colors.raised},
   // The line under each row is drawn over the frame's own at the last one, where it does not show.
   row: {flexDirection: 'row', alignItems: 'center', gap: 14, minHeight: 52, paddingHorizontal: 16, paddingVertical: 10, marginBottom: -StyleSheet.hairlineWidth,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
-  center: {justifyContent: 'center'},
   // Being removed: the CLI is at it.
   leaving: {opacity: 0.45},
   copy: {flex: 1, minWidth: 0, gap: 2},

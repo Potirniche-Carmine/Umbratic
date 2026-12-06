@@ -106,6 +106,8 @@ pub struct Plugin {
     pub installed: bool,
     /// Switched on. An installed plugin can be off.
     pub enabled: bool,
+    /// The person installed it and can remove it. One that came with the CLI or with an account stays.
+    pub removable: bool,
 }
 
 /// An MCP server a CLI is set up with: its connector to a tool or a service.
@@ -130,14 +132,16 @@ pub struct Skill {
     pub description: Option<String>,
 }
 
-/// What a CLI has beyond its own tools, as the CLI itself lists it. Asked for when its page opens and kept nowhere:
-/// all of it lives in the CLI's own files.
+/// What a CLI has beyond its own tools, as the CLI itself lists it. Asked for when its page opens and never
+/// written down: all of it lives in the CLI's own files.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Extensions {
     pub provider: ProviderId,
-    /// The installed ones first, then the ones a marketplace offers.
+    /// The installed ones, then the first of the ones its marketplaces offer, in the CLI's own order.
     pub plugins: Vec<Plugin>,
+    /// How many plugins its marketplaces offer in all. A search finds the ones that are not in `plugins`.
+    pub offered: usize,
     /// Why the plugins could not be listed, in the CLI's words.
     pub plugins_error: Option<String>,
     pub connectors: Vec<Connector>,
@@ -146,8 +150,6 @@ pub struct Extensions {
     /// The CLI has a command that switches a plugin on and off, and one that does it for a connector.
     pub switches_plugins: bool,
     pub switches_connectors: bool,
-    /// A marketplace to add when the CLI knows none yet: its maker's own.
-    pub marketplace: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -155,13 +157,12 @@ pub struct Extensions {
 pub enum ExtensionKind {
     Plugin,
     Connector,
-    Marketplace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExtensionAction {
-    /// A plugin from a marketplace, a new connector (`target` is its address or its command), or a marketplace.
+    /// A plugin from a marketplace, or a new connector, whose `target` is its address or its command.
     Install,
     Remove,
     Enable,

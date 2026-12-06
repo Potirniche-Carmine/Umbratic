@@ -86,6 +86,8 @@ export type Plugin = {
   installed: boolean;
   /** Switched on. An installed plugin can be off. */
   enabled: boolean;
+  /** The person installed it and can remove it. One that came with the CLI or with an account stays. */
+  removable: boolean;
 };
 
 /** An MCP server a CLI is set up with: its connector to a tool or a service. */
@@ -104,13 +106,15 @@ export type Connector = {
 export type Skill = {name: string; description: string | null};
 
 /**
- * What a CLI has beyond its own tools, as the CLI itself lists it. Asked for when its page opens and kept nowhere:
- * all of it lives in the CLI's own files.
+ * What a CLI has beyond its own tools, as the CLI itself lists it. Asked for when its page opens and never written
+ * down: all of it lives in the CLI's own files.
  */
 export type Extensions = {
   provider: ProviderId;
-  /** The installed ones first, then the ones a marketplace offers. */
+  /** The installed ones, then the first of the ones its marketplaces offer, in the CLI's own order. */
   plugins: Plugin[];
+  /** How many plugins its marketplaces offer in all. `providers.plugins` gives the ones that are not in `plugins`. */
+  offered: number;
   /** Why the plugins could not be listed, in the CLI's words. */
   pluginsError: string | null;
   connectors: Connector[];
@@ -119,18 +123,15 @@ export type Extensions = {
   /** The CLI has a command that switches a plugin on and off, and one that does it for a connector. */
   switchesPlugins: boolean;
   switchesConnectors: boolean;
-  /** A marketplace to add when the CLI knows none yet: its maker's own. */
-  marketplace: string | null;
 };
 
 /**
  * One change to a CLI's plugins or connectors, made by the CLI's own command. `install` adds: a plugin from a
- * marketplace, a connector under `name` at `target` (its address, or the command that starts it), or the marketplace
- * that `Extensions.marketplace` offered.
+ * marketplace, or a connector under `name` at `target`, its address or the command that starts it.
  */
 export type Extend = {
   provider: ProviderId;
-  kind: 'plugin' | 'connector' | 'marketplace';
+  kind: 'plugin' | 'connector';
   action: 'install' | 'remove' | 'enable' | 'disable';
   name: string;
   target?: string;
@@ -297,8 +298,16 @@ export type Methods = {
   'providers.limits': {params: {provider: ProviderId}; result: null};
   /** Stops what the engine is doing with a CLI: an install, an update or a sign-in. */
   'providers.cancel': {params: {provider: ProviderId}; result: null};
-  /** Asks the CLI for its plugins, connectors and skills. It may take a few seconds: the CLI tries each connector. */
+  /**
+   * Asks the CLI for its plugins, connectors and skills. It may take a few seconds: the CLI tries each connector. A
+   * CLI whose marketplaces offer nothing because it knows none yet is first given its maker's own.
+   */
   'providers.extensions': {params: {provider: ProviderId}; result: Extensions};
+  /**
+   * The first `most` plugins that match what was typed, among all the CLI last listed: the installed ones, then the
+   * best matches in the CLI's own order. With nothing typed they all match, which is how the page shows more of them.
+   */
+  'providers.plugins': {params: {provider: ProviderId; query: string; most: number}; result: Plugin[]};
   /** Makes one change with the CLI's own command, and answers with the lists as they are after it. */
   'providers.extend': {params: Extend; result: Extensions};
   /** Changes the settings named and keeps the others. */

@@ -20,8 +20,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Limit, Message, MessageKind, Provider, ProviderId, Role, Settings, Snapshot, Team,
-    TeamChoice, Verdict, Workstream, DEFAULT, ORCHESTRATOR, USER,
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Extensions, Limit, Message, MessageKind, Plugin, Provider, ProviderId, Role, Settings,
+    Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, ORCHESTRATOR, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn};
 use crate::store::{default_team, random_id, Draft, Store};
@@ -55,6 +55,10 @@ pub struct Engine {
     jobs: Mutex<Jobs>,
     /// When each CLI was last asked for its limits, and whether an asking is waiting for its minute to pass.
     asked: Mutex<HashMap<ProviderId, (Option<Instant>, bool)>>,
+    /// Every plugin each CLI last listed, installed or offered by its marketplaces, for a search to look through,
+    /// with when the CLI last brought its marketplaces up to date. In memory only, as the limits are: it is the
+    /// CLI's to say again.
+    plugins: Mutex<HashMap<ProviderId, (Instant, Vec<Plugin>)>>,
 }
 
 /// What the engine is doing with each CLI: installing it, updating it, or waiting for its sign-in. One at a time.
@@ -154,6 +158,7 @@ impl Engine {
             turns: Mutex::default(),
             jobs: Mutex::default(),
             asked: Mutex::default(),
+            plugins: Mutex::default(),
         }))
     }
 
@@ -290,12 +295,21 @@ impl Engine {
                 self.ask_limits(given(params, "provider")?);
                 Ok(Value::Null)
             }
-            "providers.extensions" => answer(extensions::list(given(params, "provider")?, paths).await?),
+            "providers.extensions" => answer(self.extensions(given(params, "provider")?, paths).await?),
             "providers.extend" => {
                 let provider = given(params, "provider")?;
                 let name: String = given(params, "name")?;
                 extensions::change(provider, paths, given(params, "kind")?, given(params, "action")?, &name, params["target"].as_str()).await?;
-                answer(extensions::list(provider, paths).await?)
+                answer(self.extensions(provider, paths).await?)
+            }
+            "providers.plugins" => {
+                let provider: ProviderId = given(params, "provider")?;
+                let query: String = given(params, "query")?;
+                if !held(&self.plugins).contains_key(&provider) {
+                    self.extensions(provider, paths).await?;
+                }
+                let most: usize = given(params, "most")?;
+                answer(extensions::search(held(&self.plugins).get(&provider).map(|(_, plugins)| plugins.as_slice()).unwrap_or_default(), &query, most))
             }
             "providers.cancel" => {
                 let provider = given(params, "provider")?;
@@ -400,6 +414,15 @@ impl Engine {
     }
 
     // ---- The CLIs
+
+    /// Asks a CLI for its plugins, connectors and skills, and holds on to all its plugins for a search. The CLI
+    /// brings its marketplaces up to date the first time, and again when that was as long ago as a look for updates.
+    async fn extensions(&self, id: ProviderId, paths: &Paths) -> Answer<Extensions> {
+        let refreshed = held(&self.plugins).get(&id).map(|(when, _)| *when).filter(|when| when.elapsed() < LOOK_FOR_UPDATES);
+        let listed = extensions::list(id, paths, refreshed.is_none()).await?;
+        held(&self.plugins).insert(id, (refreshed.unwrap_or_else(Instant::now), listed.plugins));
+        Ok(listed.shown)
+    }
 
     fn default_team(&self) -> Answer<TeamChoice> {
         let providers = held(&self.providers).clone();

@@ -189,6 +189,8 @@ export function useEngine(props: EngineProps | undefined) {
     cancel(provider: ProviderId) { call('providers.cancel', {provider}).catch(fail); },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
     extensions(provider: ProviderId) { return call('providers.extensions', {provider}); },
+    /** The first `most` plugins that match what was typed, among everything the CLI's marketplaces offer. */
+    plugins(provider: ProviderId, query: string, most: number) { return call('providers.plugins', {provider, query, most}); },
     /** One change to a CLI's plugins or connectors, made by its own command; the lists as they are after it. */
     extend(change: Extend) { return call('providers.extend', change); },
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },

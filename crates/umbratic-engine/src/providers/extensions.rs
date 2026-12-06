@@ -2,9 +2,11 @@
 //!
 //! All of it is the CLI's own. A plugin or a connector is listed and changed by the CLI's own `plugin` and `mcp`
 //! commands, for the person on this computer and not for one folder. Where a CLI has no command that lists a thing,
-//! the file its maker documents is read: Antigravity's connectors, and every CLI's skill folders. Umbratic keeps
-//! none of it, and never reads out what a connector signs in with: its headers and its environment.
+//! the file its maker documents is read: Antigravity's connectors, and every CLI's skill folders. Which plugins
+//! there are is never written here: a CLI's marketplaces say, and what they say is what is shown. Umbratic writes
+//! none of it down, and never reads out what a connector signs in with: its headers and its environment.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,8 +19,13 @@ use crate::model::{Connector, ExtensionAction, ExtensionKind, Extensions, Plugin
 const LIST: Duration = Duration::from_secs(45);
 /// An install downloads the plugin.
 const CHANGE: Duration = Duration::from_secs(180);
+/// Bringing the marketplaces up to date is not waited for longer: what the CLI already has of them is shown.
+const REFRESH: Duration = Duration::from_secs(20);
 const MOST: usize = 600;
 const WORDS: usize = 300;
+/// How many of the plugins a CLI's marketplaces offer its page starts with. A marketplace can offer thousands.
+const FIRST: usize = 40;
+const CATALOGUE: usize = 20_000;
 
 struct Ways {
     /// The arguments that list the plugins as JSON: with the ones a marketplace offers first, then without.
@@ -28,7 +35,10 @@ struct Ways {
     /// The CLI has a command that switches a plugin on and off, and one that does it for a connector.
     switches_plugins: bool,
     switches_connectors: bool,
-    /// Its maker's own marketplace, when a CLI that has not been opened yet knows none.
+    /// The arguments that bring the CLI's copy of its marketplaces up to date, which it otherwise does only while
+    /// it is open in a terminal.
+    refresh: Option<&'static [&'static str]>,
+    /// Where its maker's own marketplace is, for a CLI that knows it only once it has been opened in a terminal.
     marketplace: Option<&'static str>,
     /// The skill folders in the person's home.
     skills: &'static [&'static str],
@@ -42,24 +52,29 @@ fn ways(id: ProviderId) -> Ways {
             remove: "uninstall",
             switches_plugins: true,
             switches_connectors: false,
+            refresh: Some(&["plugin", "marketplace", "update"]),
             marketplace: Some("anthropics/claude-plugins-official"),
             skills: &[".claude/skills"],
         },
+        // Codex has its maker's marketplace built in, and brings that one up to date as it starts a turn.
         ProviderId::Codex => Ways {
             plugins: &[&["plugin", "list", "--available", "--json"], &["plugin", "list", "--json"]],
             install: "add",
             remove: "remove",
             switches_plugins: false,
             switches_connectors: false,
+            refresh: Some(&["plugin", "marketplace", "upgrade"]),
             marketplace: None,
             skills: &[".agents/skills", ".codex/skills"],
         },
+        // Antigravity shows what its marketplaces offer only on its own screen: it has no command that lists them.
         ProviderId::Antigravity => Ways {
             plugins: &[&["plugin", "list", "--json"]],
             install: "install",
             remove: "uninstall",
             switches_plugins: true,
             switches_connectors: true,
+            refresh: None,
             marketplace: None,
             skills: &[".gemini/config/skills", ".gemini/antigravity-cli/skills", ".gemini/skills"],
         },
@@ -71,7 +86,8 @@ fn ways(id: ProviderId) -> Ways {
             remove: "uninstall",
             switches_plugins: true,
             switches_connectors: false,
-            marketplace: None,
+            refresh: Some(&["plugin", "marketplace", "update"]),
+            marketplace: Some("xai-org/plugin-marketplace"),
             skills: &[".grok/skills", ".agents/skills"],
         },
     }
@@ -105,26 +121,91 @@ async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Duration)
     }
 }
 
-/// Everything the CLI lists, asked for at once.
-pub async fn list(id: ProviderId, paths: &Paths) -> Result<Extensions, String> {
+/// What a CLI listed: what its page starts with, and every plugin, for a search to look through.
+pub struct Listed {
+    pub shown: Extensions,
+    pub plugins: Vec<Plugin>,
+}
+
+/// Everything the CLI lists, asked for at once. With `refresh`, the CLI first brings its copy of its marketplaces up
+/// to date, and one whose marketplaces then offer nothing because it knows none yet is given its maker's own: both
+/// are what the CLI does for itself when it is open in a terminal, which a CLI that only works in a team never is.
+pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed, String> {
     let facts = facts(id);
     let ways = ways(id);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed.", facts.name))?;
-    let ((plugins, plugins_error), (connectors, connectors_error), marketplace) =
-        tokio::join!(plugins(id, paths, &program), connectors(id, paths, &program), marketplace(id, paths, &program));
+    let offered = async {
+        if let Some(arguments) = ways.refresh.filter(|_| refresh) {
+            // Offline, or a marketplace that is gone: what the CLI has is listed all the same.
+            let _ = say(paths, &program, arguments, REFRESH).await;
+        }
+        let mut listed = plugins(id, paths, &program).await;
+        if refresh && listed.1.is_none() && listed.0.iter().all(|plugin| plugin.installed) && add_marketplace(id, paths, &program).await {
+            listed = plugins(id, paths, &program).await;
+        }
+        listed
+    };
+    let ((plugins, plugins_error), (connectors, connectors_error)) = tokio::join!(offered, connectors(id, paths, &program));
     let home = home();
     let folders: Vec<PathBuf> = ways.skills.iter().map(|folder| home.join(folder)).collect();
-    Ok(Extensions {
-        provider: id,
+    // The installed ones lead the list.
+    let offered = plugins.iter().filter(|plugin| !plugin.installed).count();
+    let shown = plugins[..plugins.len() - offered + offered.min(FIRST)].to_vec();
+    Ok(Listed {
+        shown: Extensions {
+            provider: id,
+            plugins: shown,
+            offered,
+            plugins_error,
+            connectors,
+            connectors_error,
+            skills: skills_in(&folders),
+            switches_plugins: ways.switches_plugins,
+            switches_connectors: ways.switches_connectors,
+        },
         plugins,
-        plugins_error,
-        connectors,
-        connectors_error,
-        skills: skills_in(&folders),
-        switches_plugins: ways.switches_plugins,
-        switches_connectors: ways.switches_connectors,
-        marketplace,
     })
+}
+
+/// The first `most` of the plugins that match what was typed, in the CLI's own order, which puts the ones most used
+/// first: those whose name starts with it, then those with it in their name, then those with it in what they are
+/// for or where they come from. Every word typed has to be there, and with nothing typed they all match.
+pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
+    let query = query.trim().to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let mut found: Vec<(u8, &Plugin)> = plugins
+        .iter()
+        .filter_map(|plugin| {
+            if words.is_empty() {
+                return Some((0, plugin));
+            }
+            let name = plugin.name.to_lowercase();
+            let rest = format!("{} {}", plugin.from.as_deref().unwrap_or_default(), plugin.description.as_deref().unwrap_or_default()).to_lowercase();
+            if !words.iter().all(|word| name.contains(word) || rest.contains(word)) {
+                return None;
+            }
+            let rank = if name.starts_with(&query) {
+                0
+            } else if words.iter().all(|word| name.contains(word)) {
+                1
+            } else {
+                2
+            };
+            Some((rank, plugin))
+        })
+        .collect();
+    found.sort_by_key(|(rank, plugin)| (!plugin.installed, *rank));
+    found.into_iter().take(most.min(MOST)).map(|(_, plugin)| plugin.clone()).collect()
+}
+
+/// Adds the maker's marketplace to a CLI that knows none. True when it was added.
+async fn add_marketplace(id: ProviderId, paths: &Paths, program: &Path) -> bool {
+    let Some(source) = ways(id).marketplace else { return false };
+    let known = say(paths, program, &["plugin", "marketplace", "list", "--json"], LIST).await.ok().filter(|said| said.ok).and_then(|said| json_in(&said.out));
+    if !known.is_some_and(|known| known.as_array().is_some_and(Vec::is_empty)) {
+        return false;
+    }
+    say(paths, program, &["plugin", "marketplace", "add", source], CHANGE).await.is_ok_and(|said| said.ok)
 }
 
 async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>, Option<String>) {
@@ -166,6 +247,7 @@ fn plugins_in(listed: &Value) -> Vec<Plugin> {
         _ => (listed["installed"].as_array().unwrap_or(&none), listed["available"].as_array().unwrap_or(&none)),
     };
     let mut plugins: Vec<Plugin> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
     for (entry, there) in installed.iter().map(|entry| (entry, true)).chain(available.iter().map(|entry| (entry, false))) {
         let Some(id) = text_at(entry, &["pluginId", "id", "name"]) else { continue };
         // What is not a plugin's name is never put on a command line, so it is not offered. Claude Code also lists
@@ -174,6 +256,10 @@ fn plugins_in(listed: &Value) -> Vec<Plugin> {
             continue;
         }
         let installed = entry["installed"].as_bool().unwrap_or(there);
+        // Codex also lists what a marketplace names and does not let anyone install.
+        if !installed && text_at(entry, &["installPolicy"]).is_some_and(|policy| policy.to_lowercase().replace(['_', '-', ' '], "") == "notavailable") {
+            continue;
+        }
         let (short, market) = id.split_once('@').map_or((id, None), |(short, market)| (short, Some(market)));
         let plugin = Plugin {
             id: id.to_owned(),
@@ -183,25 +269,22 @@ fn plugins_in(listed: &Value) -> Vec<Plugin> {
             description: text_at(entry, &["description"]).map(|words| clip(words, WORDS)),
             installed,
             enabled: installed && entry["enabled"].as_bool().unwrap_or(true),
+            // What came with the CLI or was synced from an account is not the person's to uninstall.
+            removable: installed && !matches!(market, Some("builtin" | "synced")),
         };
         // Listed as installed and again as offered: one plugin, and the offer says what it is for.
-        if let Some(known) = plugins.iter_mut().find(|known| known.id == plugin.id) {
+        if let Some(known) = at.get(&plugin.id).map(|index| &mut plugins[*index]) {
             known.description = known.description.take().or(plugin.description);
             known.installed |= plugin.installed;
             known.enabled |= plugin.enabled;
-        } else if plugins.len() < MOST {
+            known.removable |= plugin.removable;
+        } else if plugins.len() < CATALOGUE {
+            at.insert(plugin.id.clone(), plugins.len());
             plugins.push(plugin);
         }
     }
     plugins.sort_by_key(|plugin| !plugin.installed);
     plugins
-}
-
-/// Claude Code knows its maker's marketplace only once it has been opened in a terminal: until then it is offered.
-async fn marketplace(id: ProviderId, paths: &Paths, program: &Path) -> Option<String> {
-    let offered = ways(id).marketplace?;
-    let said = say(paths, program, &["plugin", "marketplace", "list", "--json"], LIST).await.ok().filter(|said| said.ok)?;
-    json_in(&said.out)?.as_array().filter(|known| known.is_empty()).map(|_| offered.to_owned())
 }
 
 async fn connectors(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Connector>, Option<String>) {
@@ -420,11 +503,6 @@ fn arguments(id: ProviderId, kind: ExtensionKind, action: ExtensionAction, name:
     let line = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<String>>();
     let name = name.trim();
     match kind {
-        // A marketplace is a list of what the CLI will run: only the maker's own is added from here.
-        ExtensionKind::Marketplace => match action {
-            Install if ways.marketplace == Some(name) => Ok(line(&["plugin", "marketplace", "add", name])),
-            _ => Err(cannot()),
-        },
         ExtensionKind::Plugin => {
             if !plugin_id(name) {
                 return Err("A plugin is named in letters, digits, dots and dashes, with its marketplace after an @.".to_owned());
@@ -437,9 +515,12 @@ fn arguments(id: ProviderId, kind: ExtensionKind, action: ExtensionAction, name:
                 _ => return Err(cannot()),
             };
             let mut arguments = line(&["plugin", verb, name]);
-            // Claude Code then says how it went in one line of JSON.
-            if id == ProviderId::Claude {
-                arguments.push("--json".to_owned());
+            match (id, action) {
+                // Claude Code then says how it went in one line of JSON.
+                (ProviderId::Claude, _) => arguments.push("--json".to_owned()),
+                // Grok Build asks whether the plugin is trusted, and nobody is there to answer: pressing Install was the answer.
+                (ProviderId::Grok, Install) => arguments.push("--trust".to_owned()),
+                _ => {}
             }
             Ok(arguments)
         }
@@ -495,7 +576,7 @@ fn outcome(said: &Said) -> Result<(), String> {
 }
 
 /// Makes one change with the CLI's own command: a plugin installed, removed or switched, a connector added, removed
-/// or switched, the maker's marketplace added. `name` is the plugin, the connector or the marketplace.
+/// or switched. `name` is the plugin or the connector.
 pub async fn change(id: ProviderId, paths: &Paths, kind: ExtensionKind, action: ExtensionAction, name: &str, target: Option<&str>) -> Result<(), String> {
     let facts = facts(id);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed.", facts.name))?;
@@ -525,7 +606,7 @@ mod tests {
         });
         let plugins = plugins_in(&listed);
         assert_eq!(plugins.iter().map(|plugin| plugin.id.as_str()).collect::<Vec<_>>(), ["formatter@acme", "reviewer@acme"]);
-        assert!(plugins[0].installed && !plugins[0].enabled);
+        assert!(plugins[0].installed && !plugins[0].enabled && plugins[0].removable && !plugins[1].removable);
         assert_eq!(plugins[0].from.as_deref(), Some("acme"));
         assert_eq!(plugins[0].description.as_deref(), Some("Formats on save."));
         assert!(!plugins[1].installed && !plugins[1].enabled);
@@ -533,14 +614,60 @@ mod tests {
     }
 
     #[test]
+    fn what_came_with_the_cli_or_an_account_is_not_the_persons_to_remove() {
+        // As Claude Code 2.1 lists them.
+        let listed = json!({"installed": [
+            {"id": "cc-plugin-privacy@builtin", "version": "1.0.0", "scope": "user", "enabled": true, "installPath": "/x"},
+            {"id": "sales@synced", "version": "0.4.1", "scope": "synced", "enabled": true, "installPath": "/y"},
+            {"id": "superpowers@anthropic-plugin-directory", "version": "7.0.2", "scope": "user", "enabled": true, "installPath": "/z"},
+        ], "available": []});
+        assert_eq!(plugins_in(&listed).iter().map(|plugin| plugin.removable).collect::<Vec<_>>(), [false, false, true]);
+    }
+
+    #[test]
+    fn a_search_looks_through_everything_the_marketplaces_offer() {
+        let plugin = |name: &str, about: &str, installed: bool| Plugin {
+            id: format!("{name}@directory"),
+            name: name.to_owned(),
+            from: Some("directory".to_owned()),
+            version: None,
+            description: Some(about.to_owned()),
+            installed,
+            enabled: installed,
+            removable: installed,
+        };
+        let mut plugins = vec![
+            plugin("superpowers", "Core skills: TDD, debugging, design review", false),
+            plugin("frontend-design", "Design skill for interfaces", false),
+            plugin("design", "Design critique and handoff", false),
+            plugin("redesign-notes", "Keeps notes", true),
+        ];
+        plugins.extend((0..100).map(|number| plugin(&format!("filler-{number}"), "Nothing to see", false)));
+        let names = |query: &str| search(&plugins, query, FIRST).iter().map(|plugin| plugin.name.clone()).collect::<Vec<_>>();
+        // The installed one, then the name that starts with it, the names with it, and those that only speak of it.
+        assert_eq!(names(" Design "), ["redesign-notes", "design", "frontend-design", "superpowers"]);
+        // Every word has to be there; among equals the CLI's own order stands.
+        assert_eq!(names("design skill"), ["superpowers", "frontend-design"]);
+        assert_eq!(names("directory filler-9").len(), 11);
+        assert_eq!(names("filler").len(), FIRST);
+        assert!(names("nowhere").is_empty());
+        // Nothing typed is all of them, the installed one first, as far as was asked for.
+        assert_eq!(names("")[..2], ["redesign-notes", "superpowers"]);
+        assert_eq!((names("").len(), search(&plugins, "", 90).len(), search(&plugins, "", 5000).len()), (FIRST, 90, 104));
+    }
+
+    #[test]
     fn a_list_of_the_installed_plugins_alone_is_read_too() {
         // Codex says in each entry whether it is installed; Antigravity prints the installed ones as an array.
         let codex = json!({"installed": [], "available": [
             {"pluginId": "linear@openai", "name": "linear", "marketplaceName": "openai", "installed": true, "enabled": true, "version": "0.3.0"},
-            {"pluginId": "figma@openai", "name": "figma", "marketplaceName": "openai", "installed": false, "enabled": false},
+            {"pluginId": "figma@openai", "name": "figma", "marketplaceName": "openai", "installed": false, "enabled": false, "installPolicy": "AVAILABLE"},
+            {"pluginId": "held@openai", "name": "held", "marketplaceName": "openai", "installed": false, "enabled": false, "installPolicy": "NOT_AVAILABLE"},
         ]});
         let plugins = plugins_in(&codex);
         assert!(plugins[0].installed && plugins[0].enabled && !plugins[1].installed);
+        // What nobody may install is not offered.
+        assert_eq!(plugins.len(), 2);
         let antigravity = json!([{"name": "firebase", "enabled": true, "version": "2.0.0", "source": "antigravity-plugins-official", "skills": ["deploy"]}]);
         let plugins = plugins_in(&antigravity);
         assert_eq!((plugins[0].id.as_str(), plugins[0].installed, plugins[0].from.as_deref()), ("firebase", true, None));
@@ -609,7 +736,7 @@ mod tests {
     #[test]
     fn a_change_is_the_clis_own_command() {
         use ExtensionAction::{Disable, Enable, Install, Remove};
-        use ExtensionKind::{Connector, Marketplace, Plugin};
+        use ExtensionKind::{Connector, Plugin};
         let line = |id, kind, action, name, target| arguments(id, kind, action, name, target).map(|arguments| arguments.join(" "));
         assert_eq!(line(ProviderId::Claude, Plugin, Install, "formatter@acme", None).unwrap(), "plugin install formatter@acme --json");
         assert_eq!(line(ProviderId::Claude, Plugin, Disable, "formatter@acme", None).unwrap(), "plugin disable formatter@acme --json");
@@ -618,6 +745,7 @@ mod tests {
         assert!(line(ProviderId::Codex, Plugin, Enable, "linear@openai", None).is_err());
         assert_eq!(line(ProviderId::Antigravity, Plugin, Remove, "firebase", None).unwrap(), "plugin uninstall firebase");
         assert_eq!(line(ProviderId::Grok, Plugin, Enable, "formatter", None).unwrap(), "plugin enable formatter");
+        assert_eq!(line(ProviderId::Grok, Plugin, Install, "vercel@xai-official", None).unwrap(), "plugin install vercel@xai-official --trust");
 
         let address = Some("https://mcp.linear.app/mcp");
         assert_eq!(
@@ -637,13 +765,6 @@ mod tests {
         assert_eq!(line(ProviderId::Antigravity, Connector, Disable, "context7", None).unwrap(), "mcp disable context7");
         assert!(line(ProviderId::Claude, Connector, Disable, "context7", None).is_err());
         assert_eq!(line(ProviderId::Grok, Connector, Remove, "context7", None).unwrap(), "mcp remove context7");
-
-        assert_eq!(
-            line(ProviderId::Claude, Marketplace, Install, "anthropics/claude-plugins-official", None).unwrap(),
-            "plugin marketplace add anthropics/claude-plugins-official"
-        );
-        assert!(line(ProviderId::Claude, Marketplace, Install, "someone/else", None).is_err());
-        assert!(line(ProviderId::Codex, Marketplace, Install, "anthropics/claude-plugins-official", None).is_err());
     }
 
     #[test]
