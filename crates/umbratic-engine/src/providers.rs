@@ -561,8 +561,9 @@ fn claude_usage(said: &Value) -> Option<Vec<Limit>> {
         Some(Limit { minutes, used, resets_at: window["resets_at"].as_str().and_then(seconds_of), label })
     };
     said.get("rate_limits_available")?;
+    let rate_limits = &said["rate_limits"];
     let mut out: Vec<Limit> =
-        [("five_hour", 300), ("seven_day", 10_080)].iter().filter_map(|(name, minutes)| window(*minutes, None, &said["rate_limits"][name])).collect();
+        [("five_hour", 300), ("seven_day", 10_080)].iter().filter_map(|(name, minutes)| window(*minutes, None, &rate_limits[name])).collect();
     let mut seen_scoped: HashSet<String> = HashSet::new();
     let mut push_scoped = |display_name: &str, minutes: u32, used: f64, resets_at: Option<i64>| {
         let name = display_name.trim();
@@ -575,14 +576,14 @@ fn claude_usage(said: &Value) -> Option<Vec<Limit>> {
             out.push(Limit { minutes, used, resets_at, label: Some(format!("{name} {period} limit")) });
         }
     };
-    if let Some(scoped) = said["model_scoped"].as_array() {
+    for scoped in [rate_limits["model_scoped"].as_array(), said["model_scoped"].as_array()].into_iter().flatten() {
         for item in scoped {
             if let (Some(name), Some(used)) = (item["display_name"].as_str(), pick_used(item["utilization"].as_f64(), item["utilization_precise"].as_f64())) {
                 push_scoped(name, 10_080, used, item["resets_at"].as_str().and_then(seconds_of));
             }
         }
     }
-    if let Some(entries) = said["limits"].as_array() {
+    for entries in [rate_limits["limits"].as_array(), said["limits"].as_array()].into_iter().flatten() {
         for item in entries {
             if item["kind"].as_str() != Some("weekly_scoped") {
                 continue;
@@ -595,8 +596,8 @@ fn claude_usage(said: &Value) -> Option<Vec<Limit>> {
         }
     }
     for (field, name) in [("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet")] {
-        if let Some(used) = pick_used(said["rate_limits"][field]["utilization"].as_f64(), said["rate_limits"][field]["utilization_precise"].as_f64()) {
-            push_scoped(name, 10_080, used, said["rate_limits"][field]["resets_at"].as_str().and_then(seconds_of));
+        if let Some(used) = pick_used(rate_limits[field]["utilization"].as_f64(), rate_limits[field]["utilization_precise"].as_f64()) {
+            push_scoped(name, 10_080, used, rate_limits[field]["resets_at"].as_str().and_then(seconds_of));
         }
     }
     Some(out)
@@ -1798,8 +1799,8 @@ mod tests {
         assert_eq!(claude_limits(&json!({"status": "allowed"})), None);
         let asked = json!({"session": {"total_cost_usd": 0}, "subscription_type": "max", "rate_limits_available": true, "behaviors": null,
             "rate_limits": {"five_hour": {"utilization": 42, "utilization_precise": 41.6, "resets_at": "2001-09-09T01:46:40.000000+00:00"},
-                "seven_day": {"utilization": 7, "resets_at": null}, "seven_day_opus": null, "extra_usage": null},
-            "model_scoped": [{"display_name": "Fable", "utilization": 76, "utilization_precise": 75.1, "resets_at": "2001-09-09T01:46:40.000000+00:00"}]});
+                "seven_day": {"utilization": 7, "resets_at": null}, "seven_day_opus": null, "extra_usage": null,
+                "model_scoped": [{"display_name": "Fable", "utilization": 76, "utilization_precise": 75.1, "resets_at": "2001-09-09T01:46:40.000000+00:00"}]}});
         assert_eq!(
             claude_usage(&asked),
             Some(vec![
