@@ -137,6 +137,14 @@ impl Paths {
         if cfg!(unix) {
             directories.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
         }
+        if cfg!(windows) {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                directories.extend(["Programs\\OpenAI\\Codex\\bin", "agy\\bin", "Microsoft\\WindowsApps"].map(|place| local.join(place)));
+            }
+            if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+                directories.push(roaming.join("npm"));
+            }
+        }
         let mut seen = HashSet::new();
         directories.retain(|directory| !directory.as_os_str().is_empty() && seen.insert(directory.clone()));
         let joined = std::env::join_paths(&directories).unwrap_or_default();
@@ -153,6 +161,9 @@ impl Paths {
         let mut command = Command::new(program);
         let places = self.places.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         command.env("PATH", &places.joined).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        // Prevent console windows from flashing when the Windows desktop app spawns CLIs or helpers.
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
         command
     }
 
@@ -180,7 +191,28 @@ async fn shell_path() -> Vec<PathBuf> {
     std::env::split_paths(path).collect()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+async fn shell_path() -> Vec<PathBuf> {
+    // Re-read User and Machine PATH from the Windows environment so newly installed CLIs are found without restarting.
+    let mut command = Command::new("powershell.exe");
+    command
+        .env_remove("PSModulePath")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine')",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .creation_flags(0x0800_0000);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), command.output()).await else { return Vec::new() };
+    let text = String::from_utf8_lossy(&output.stdout);
+    std::env::split_paths(text.trim()).collect()
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn shell_path() -> Vec<PathBuf> {
     Vec::new()
 }
@@ -282,6 +314,9 @@ pub async fn install(id: ProviderId, paths: &Paths) -> Result<(), String> {
         if cfg!(windows) { ("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]) } else { ("sh", &["-c"]) };
     let program = paths.find(shell).ok_or_else(|| format!("{} could not be installed: this computer has no `{shell}`.", facts.name))?;
     let mut command = paths.command(&program);
+    if cfg!(windows) {
+        command.env_remove("PSModulePath");
+    }
     command.args(arguments).arg(facts.install);
     // Nobody is at a keyboard to answer an installer. Codex's asks its questions on the terminal the engine was
     // started from, when there is one, unless it is told not to; the others ask nothing.

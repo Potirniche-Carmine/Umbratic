@@ -23,7 +23,9 @@ function fixture(t) {
   return {app, directory};
 }
 
-test('signing order handles framework versions, engine, helper, spaces and resource-only bundles', t => {
+const posixOnly = process.platform === 'win32' ? {skip: 'POSIX symlinks required'} : {};
+
+test('signing order handles framework versions, engine, helper, spaces and resource-only bundles', posixOnly, t => {
   const {app} = fixture(t), plan = signingPlan(app);
   assert.equal(plan.at(-1), app);
   assert.ok(plan.indexOf(path.join(app, 'Contents/Frameworks/hermes.framework/Versions/0/hermes')) < plan.indexOf(path.join(app, 'Contents/Frameworks/hermes.framework/Versions/0')));
@@ -34,7 +36,7 @@ test('signing order handles framework versions, engine, helper, spaces and resou
   assert.ok(!plan.some(item => item.endsWith('privacy.bundle') || item.endsWith('Versions/Current')));
   assert.ok(!plan.includes(path.join(app, 'Contents/MacOS/Umbratic')));
 });
-test('signing rejects a missing helper or engine and links outside the bundle', t => {
+test('signing rejects a missing helper or engine and links outside the bundle', posixOnly, t => {
   const {app, directory} = fixture(t);
   fs.symlinkSync(directory, path.join(app, 'Contents/escape'));
   assert.throws(() => signingPlan(app), /escapes/);
@@ -55,7 +57,7 @@ test('only an exact, unambiguous Developer ID identity may sign distribution cod
   assert.throws(() => resolveSigner(fingerprint, () => identities.replace('Developer ID Application:', 'Apple Development:')), /Developer ID Application/);
   assert.equal(resolveSigner(undefined, () => assert.fail('Development must not inspect the keychain')).identity, '-');
 });
-test('distribution signing timestamps every code object and grants entitlements only to the app', t => {
+test('distribution signing timestamps every code object and grants entitlements only to the app', posixOnly, t => {
   const {app} = fixture(t), calls = [];
   signApp(app, {identity: fingerprint, run: (program, args) => {
     calls.push({program, args});
@@ -75,12 +77,12 @@ test('distribution signing timestamps every code object and grants entitlements 
   assert.ok(fs.existsSync(appEntitlements));
   assert.deepEqual(calls.at(-1).args, ['--verify', '--deep', '--strict', app]);
 });
-test('ad-hoc packaging refuses an existing Developer ID signature before modifying it', t => {
+test('ad-hoc packaging refuses an existing Developer ID signature before modifying it', posixOnly, t => {
   const {app} = fixture(t), calls = [];
   assert.throws(() => signApp(app, {identity: '-', run: (_program, args) => { calls.push(args); return metadata; }}), /Refusing/);
   assert.equal(calls.some(args => args.includes('--sign')), false);
 });
-test('signing failure stops without any fallback identity', t => {
+test('signing failure stops without any fallback identity', posixOnly, t => {
   const {app} = fixture(t), signs = [];
   assert.throws(() => signApp(app, {identity: fingerprint, run: (program, args) => {
     if (program.endsWith('security')) return identities;
@@ -95,7 +97,7 @@ test('distribution verification requires runtime, timestamp and requested team',
     assert.throws(() => requireDistributionSignature(metadata.split('\n').filter(value => !value.startsWith(line)).join('\n')), /requires/);
   assert.throws(() => requireDistributionSignature(metadata, {name, team: 'XXXXXXXXXX'}), /does not match/);
 });
-test('stapling retries transient failures without resubmitting, then gives up', t => {
+test('stapling retries transient failures without resubmitting, then gives up', posixOnly, t => {
   const {app, directory} = fixture(t);
   const submit = () => ({status: 0, stdout: JSON.stringify({id: '12345678-1234-1234-1234-123456789abc', status: 'Accepted'})});
   const attempt = (failures, name) => {
@@ -112,13 +114,13 @@ test('stapling retries transient failures without resubmitting, then gives up', 
   assert.throws(exhausted.outcome, /network connection was lost/);
   assert.deepEqual(exhausted.counts(), {staples: 5, submissions: 1, waits: [15000, 30000, 45000, 60000]});
 });
-test('notarization refuses missing profile or ad-hoc app before upload', t => {
+test('notarization refuses missing profile or ad-hoc app before upload', posixOnly, t => {
   const {app, directory} = fixture(t);
   const submit = () => assert.fail('Unexpected submission');
   assert.throws(() => notarizeApp(app, {profile: '', submit}), /keychain profile/);
   assert.throws(() => notarizeApp(app, {profile: 'release', run: () => 'Signature=adhoc', submit, outputDirectory: path.join(directory, 'notary')}), /Distribution requires/);
 });
-test('accepted notarization staples before verification and never re-signs', t => {
+test('accepted notarization staples before verification and never re-signs', posixOnly, t => {
   const {app, directory} = fixture(t), calls = [];
   const receipt = notarizeApp(app, {profile: 'profile with spaces', outputDirectory: path.join(directory, 'notary'),
     run: (program, args) => { calls.push([program, ...args]); return metadata; },
@@ -136,7 +138,7 @@ test('accepted notarization staples before verification and never re-signs', t =
   assert.ok(calls.findIndex(args => args.includes('validate')) > staple);
   assert.equal(calls.at(-1)[0], '/usr/sbin/spctl');
 });
-test('notary rejection and timeouts preserve diagnostics without stapling or resubmitting', t => {
+test('notary rejection and timeouts preserve diagnostics without stapling or resubmitting', posixOnly, t => {
   const {app, directory} = fixture(t);
   for (const status of ['Invalid', 'In Progress']) {
     const calls = []; let submissions = 0;
