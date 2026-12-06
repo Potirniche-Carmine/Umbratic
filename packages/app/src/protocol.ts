@@ -82,15 +82,12 @@ export type Plugin = {
   /** The marketplace it comes from, when the CLI says. */
   from: string | null;
   version: string | null;
+  /** What it is for, in full: its row shows the start, and all of it when clicked. */
   description: string | null;
   /** Who its own manifest, or its marketplace's list, says made it. */
   author: string | null;
   /** Where to read more of it, as an address a browser opens: the repository it comes from, or its maker's page. */
   link: string | null;
-  /** What its marketplace files it under: "Productivity". */
-  category: string | null;
-  /** How many times it has been installed, where the CLI counts that. */
-  installs: number | null;
   installed: boolean;
   /** Switched on. An installed plugin can be off. */
   enabled: boolean;

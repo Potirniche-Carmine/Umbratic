@@ -28,6 +28,8 @@ const WORDS: usize = 300;
 /// How many of the plugins a CLI's marketplaces offer its page starts with. A marketplace can offer thousands.
 const FIRST: usize = 40;
 const CATALOGUE: usize = 20_000;
+/// What a plugin is for is kept whole, to a length no description reaches.
+const ABOUT: usize = 2_000;
 /// How many plugins' own manifests one listing opens.
 const MANIFESTS: usize = 2_000;
 
@@ -197,10 +199,8 @@ pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
                 return Some((0, plugin));
             }
             let name = plugin.name.to_lowercase();
-            let rest = [&plugin.from, &plugin.description, &plugin.author, &plugin.category, &plugin.link]
-                .map(|text| text.as_deref().unwrap_or_default())
-                .join(" ")
-                .to_lowercase();
+            let rest =
+                [&plugin.from, &plugin.description, &plugin.author, &plugin.link].map(|text| text.as_deref().unwrap_or_default()).join(" ").to_lowercase();
             if !words.iter().all(|word| name.contains(word) || rest.contains(word)) {
                 return None;
             }
@@ -314,7 +314,6 @@ struct Told {
     description: Option<String>,
     author: Option<String>,
     link: Option<String>,
-    category: Option<String>,
 }
 
 /// An author is a name, or `{"name": ...}`; Codex keeps what a person is shown under `interface`. The address is the
@@ -325,7 +324,7 @@ fn told(manifest: &Value) -> Told {
     let author = &manifest["author"];
     let pages = [text_at(manifest, &["homepage", "repository"]), text_at(&manifest["repository"], &["url"]), text_at(shown, &["websiteURL"])];
     Told {
-        description: text_at(manifest, &["description"]).or_else(|| text_at(shown, &["shortDescription"])).map(|words| clip(words, WORDS)),
+        description: text_at(manifest, &["description"]).or_else(|| text_at(shown, &["shortDescription", "longDescription"])).map(about),
         author: author
             .as_str()
             .map(str::trim)
@@ -334,7 +333,15 @@ fn told(manifest: &Value) -> Told {
             .or_else(|| text_at(shown, &["developerName"]))
             .map(|name| clip(name, 80)),
         link: repository(&manifest["source"]).or_else(|| pages.into_iter().flatten().find_map(link)),
-        category: text_at(manifest, &["category"]).or_else(|| text_at(shown, &["category"])).map(|kind| clip(kind, 40)),
+    }
+}
+
+/// What a plugin is for, as it was written: its row shows the start of it, and all of it when asked.
+fn about(text: &str) -> String {
+    if text.chars().count() <= ABOUT {
+        text.to_owned()
+    } else {
+        format!("{}…", text.chars().take(ABOUT).collect::<String>().trim_end())
     }
 }
 
@@ -397,18 +404,12 @@ fn told_of(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> Vec<Plugin>
         if let Some(folder) = folder.filter(|_| opened < MANIFESTS && (plugin.description.is_none() || says.author.is_none())) {
             opened += 1;
             if let Some(own) = ways.manifests.iter().find_map(|name| json_at(&folder.join(name), 1 << 20)).map(|manifest| told(&manifest)) {
-                says = Told {
-                    description: says.description.or(own.description),
-                    author: own.author.or(says.author),
-                    link: says.link.or(own.link),
-                    category: says.category.or(own.category),
-                };
+                says = Told { description: says.description.or(own.description), author: own.author.or(says.author), link: says.link.or(own.link) };
             }
         }
         plugin.description = plugin.description.or(says.description);
         plugin.author = says.author;
         plugin.link = plugin.link.or(says.link).or_else(|| market.filter(|_| inside).and_then(|market| market.link.clone()));
-        plugin.category = says.category;
         plugin
     };
     found.into_iter().map(complete).collect()
@@ -471,11 +472,9 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
             name: text_at(entry, &["name"]).unwrap_or(short).to_owned(),
             from: text_at(entry, &["marketplaceName", "marketplace"]).or(market).map(str::to_owned),
             version: text_at(entry, &["version"]).filter(|version| *version != "unknown").map(str::to_owned),
-            description: text_at(entry, &["description"]).map(|words| clip(words, WORDS)),
+            description: text_at(entry, &["description"]).map(about),
             author: None,
             link: repository(source),
-            category: None,
-            installs: entry["installCount"].as_u64(),
             installed,
             enabled: installed && entry["enabled"].as_bool().unwrap_or(true),
             // What came with the CLI or was synced from an account is not the person's to uninstall.
@@ -486,7 +485,6 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
         if let Some(known) = at.get(&plugin.id).map(|index| &mut plugins[*index]) {
             known.plugin.description = known.plugin.description.take().or(plugin.description);
             known.plugin.link = known.plugin.link.take().or(plugin.link);
-            known.plugin.installs = known.plugin.installs.or(plugin.installs);
             known.plugin.installed |= plugin.installed;
             known.plugin.enabled |= plugin.enabled;
             known.plugin.removable |= plugin.removable;
@@ -819,7 +817,7 @@ mod tests {
             ],
             "available": [
                 {"pluginId": "formatter@acme", "name": "formatter", "marketplaceName": "acme", "description": "Formats on save.", "version": "1.2.0"},
-                {"pluginId": "reviewer@acme", "name": "reviewer", "marketplaceName": "acme", "description": "Reviews a change.", "installCount": 12},
+                {"pluginId": "reviewer@acme", "name": "reviewer", "marketplaceName": "acme", "description": "Reviews a change."},
                 {"pluginId": "--yes", "name": "trick", "marketplaceName": "acme"},
             ],
         });
@@ -853,8 +851,6 @@ mod tests {
             description: Some(about.to_owned()),
             author: (name == "superpowers").then(|| "Jesse Vincent".to_owned()),
             link: Some(format!("https://github.com/someone/{name}")),
-            category: None,
-            installs: None,
             installed,
             enabled: installed,
             removable: installed,
@@ -905,18 +901,21 @@ mod tests {
     }
 
     #[test]
-    fn the_list_says_where_a_plugin_comes_from_and_how_often_it_was_installed() {
+    fn the_list_says_where_a_plugin_comes_from_and_all_of_what_it_is_for() {
         // As Claude Code 2.1 lists what its marketplaces offer.
+        let long = format!("Core skills library.\n\n{}", "Debugging, review and planning. ".repeat(20).trim_end());
         let listed = json!({"installed": [], "available": [
-            {"pluginId": "superpowers@directory", "name": "superpowers", "marketplaceName": "directory", "version": "7.0.2", "installCount": 52100,
+            {"pluginId": "superpowers@directory", "name": "superpowers", "marketplaceName": "directory", "version": "7.0.2", "description": long,
                 "source": {"source": "url", "url": "https://github.com/obra/superpowers.git", "sha": "22f0b46"}},
             {"pluginId": "frontend-design@directory", "name": "frontend-design", "marketplaceName": "directory",
                 "source": {"source": "git-subdir", "url": "https://github.com/anthropics/claude-plugins-official", "path": "plugins/frontend-design", "sha": "6690391"}},
             {"pluginId": "formatter@acme", "name": "formatter", "marketplaceName": "acme", "source": "./plugins/formatter"},
         ]});
         let found = plugins_in(&listed);
-        assert_eq!((found[0].plugin.link.as_deref(), found[0].plugin.installs), (Some("https://github.com/obra/superpowers"), Some(52100)));
-        assert_eq!((found[1].plugin.link.as_deref(), found[1].plugin.installs), (Some("https://github.com/anthropics/claude-plugins-official"), None));
+        assert_eq!(found[0].plugin.link.as_deref(), Some("https://github.com/obra/superpowers"));
+        assert_eq!(found[1].plugin.link.as_deref(), Some("https://github.com/anthropics/claude-plugins-official"));
+        // What it is for is kept whole, its second paragraph too.
+        assert_eq!(found[0].plugin.description.as_deref(), Some(long.as_str()));
         // One kept in its marketplace's own folder is read there, and comes from where the marketplace does.
         assert_eq!((found[2].plugin.link.as_deref(), found[2].folder.as_deref(), found[2].inside), (None, Some("./plugins/formatter"), true));
         assert!(!found[0].inside && found[0].folder.is_none());
@@ -937,7 +936,7 @@ mod tests {
         write(
             "acme/.claude-plugin/marketplace.json",
             json!({"name": "acme", "owner": {"name": "Acme"}, "plugins": [
-                {"name": "formatter", "source": "./plugins/formatter", "author": {"name": "Acme Tools", "email": "tools@acme.example"}, "category": "development"},
+                {"name": "formatter", "source": "./plugins/formatter", "author": {"name": "Acme Tools", "email": "tools@acme.example"}},
                 {"name": "reviewer", "source": {"source": "github", "repo": "someone/reviewer"}, "author": "Someone", "homepage": "https://reviewer.example"},
                 {"name": "quiet", "source": "./plugins/quiet"},
             ]}),
@@ -971,7 +970,6 @@ mod tests {
         assert_eq!(said("formatter"), ("Acme Tools".to_owned(), "https://github.com/acme/plugins".to_owned(), "Formats on save.".to_owned()));
         assert_eq!(said("quiet"), ("A Quiet One".to_owned(), "https://github.com/acme/plugins".to_owned(), "Says little.".to_owned()));
         assert_eq!(said("stray"), (String::new(), "https://github.com/acme/plugins".to_owned(), String::new()));
-        assert_eq!(plugins.iter().find(|plugin| plugin.name == "formatter").unwrap().category.as_deref(), Some("development"));
 
         // Codex: its list has no word of what a plugin is for, and the plugin's manifest in its marketplace has.
         write(
@@ -988,8 +986,8 @@ mod tests {
         ]});
         let plugins = told_of(ProviderId::Codex, plugins_in(&listed), &markets);
         assert_eq!(
-            (plugins[0].description.as_deref(), plugins[0].author.as_deref(), plugins[0].category.as_deref(), plugins[0].link.as_deref()),
-            (Some("Linear in Codex."), Some("OpenAI"), Some("Productivity"), Some("https://github.com/openai/plugins"))
+            (plugins[0].description.as_deref(), plugins[0].author.as_deref(), plugins[0].link.as_deref()),
+            (Some("Linear in Codex."), Some("OpenAI"), Some("https://github.com/openai/plugins"))
         );
         assert_eq!((&plugins[1].description, &plugins[1].author, &plugins[1].link), (&None, &None, &None));
         let _ = std::fs::remove_dir_all(&folder);

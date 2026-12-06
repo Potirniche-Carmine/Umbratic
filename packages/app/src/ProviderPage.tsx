@@ -195,31 +195,33 @@ function Whose({plugin}: {plugin: Plugin}) {
   </Hoverable>;
 }
 
+/** What is for sure shorter than the two lines a row gives it, however narrow the window. */
+const TWO_LINES = 100;
+
 /**
- * A plugin: its name, whose it is, its marketplace and what it is for. Offered, it has Install; installed, its switch
- * and Remove.
+ * A plugin: its name, whose it is and the start of what it is for. A click on it shows all of that, and another
+ * folds it again. Offered, it has Install; installed, its switch and Remove.
  */
 function PluginRow({plugin, switches, changing, onInstall, onRemove, onSwitch}: {
   plugin: Plugin; switches: boolean; changing: string | null;
   onInstall: () => void; onRemove: () => void; onSwitch: (on: boolean) => void;
 }) {
   const styles = useStyles();
+  const {colors} = useTheme();
   const switching = changing === `switch:${plugin.id}`;
-  const whose = !!(plugin.author ?? plugin.link);
-  // What is cut off when the row is narrow comes last.
-  const facts = [plugin.installed ? plugin.version : null, plugin.installs === null ? null : `${counted(plugin.installs)} installs`, plugin.category, plugin.from]
-    .filter(Boolean).join(' · ');
-  return <View style={[styles.row, changing === `remove:${plugin.id}` && styles.leaving]}>
-    <View style={styles.copy}>
+  const [open, setOpen] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const about = plugin.description;
+  const more = !!about && (about.length > TWO_LINES || about.includes('\n'));
+  return <View style={[styles.row, changing === `remove:${plugin.id}` && styles.leaving, hovered && more && {backgroundColor: colors.fill}]}>
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${plugin.name}: ${open ? 'show less of' : 'show all of'} what it is for`} accessibilityState={{expanded: open}}
+      disabled={!more} onPress={() => setOpen(!open)} onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)} style={() => styles.copy}>
       <View style={styles.nameRow}>
         <Text numberOfLines={1} style={styles.name}>{plugin.name}</Text>
-        <View style={styles.facts}>
-          <Whose plugin={plugin} />
-          {facts ? <Text numberOfLines={1} style={styles.meta}>{whose ? `· ${facts}` : facts}</Text> : null}
-        </View>
+        <Whose plugin={plugin} />
       </View>
-      {plugin.description ? <Text numberOfLines={2} style={styles.about}>{plugin.description}</Text> : null}
-    </View>
+      {about ? <Text numberOfLines={open ? undefined : 2} style={styles.about}>{about}</Text> : null}
+    </Hoverable>
     {plugin.installed ? <View style={styles.controls}>
       {/* The switch goes over at once and comes back if the CLI refuses. */}
       {switches ? <Switch label={`${plugin.name} plugin`} value={switching ? !plugin.enabled : plugin.enabled} onChange={onSwitch} /> : null}
@@ -299,8 +301,7 @@ const useStyles = themed(colors => StyleSheet.create({
   nameRow: {flexDirection: 'row', alignItems: 'baseline', gap: 8},
   name: {flexShrink: 0, maxWidth: '100%', fontSize: 14, lineHeight: 19, fontWeight: '500', color: colors.text},
   meta: {flexShrink: 1, fontSize: 12.5, lineHeight: 19, color: colors.muted},
-  facts: {flexShrink: 1, minWidth: 0, flexDirection: 'row', alignItems: 'baseline', gap: 4},
-  whose: {flexShrink: 0, maxWidth: '60%'},
+  whose: {flexShrink: 1, minWidth: 0},
   linked: {color: colors.text, textDecorationLine: 'underline'},
   about: {fontSize: 12.5, lineHeight: 17, color: colors.secondary},
   target: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.muted},
