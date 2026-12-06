@@ -5,4 +5,7 @@
 **/Bundle/
 **/AppPackages/
 **/packages.lock.json
+ARM64/
+x64/
+Win32/
 Umbratic/umbratic-engine.exe
