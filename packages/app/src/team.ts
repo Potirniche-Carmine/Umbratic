@@ -35,13 +35,6 @@ export function teamChoice(team: Team): TeamChoice {
   };
 }
 
-/** "Models · 2 Workers · QA" (provider-agnostic; the stacked icons show Orchestrator → Workers → QA). */
-export function teamLabel(team: Team): string {
-  const workers = team.agents.filter(agent => agent.role === 'worker').length;
-  const qa = team.agents.some(agent => agent.role === 'qa');
-  return `Models · ${workers} Worker${workers === 1 ? '' : 's'}${qa ? ' · QA' : ''}`;
-}
-
 /** Agents ordered strictly by role: orchestrator first, workers in seat order, QA last. */
 export function orderedAgents(team: Team): Agent[] {
   const orchestrator = team.agents.filter(agent => agent.role === 'orchestrator');

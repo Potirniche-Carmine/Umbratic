@@ -9,7 +9,7 @@ import {Icon} from './Icon';
 import {LimitRings, ringMetrics} from './LimitRings';
 import {measure, type Rect} from './Menu';
 import type {Provider, ProviderId, TeamChoice, Workstream} from './protocol';
-import {teamLabel, teamPillProviders, teamProviders} from './team';
+import {teamPillProviders, teamProviders} from './team';
 import {TeamEditor} from './TeamEditor';
 
 export const COMPOSER_WIDTH = 860;
@@ -200,27 +200,27 @@ export const Composer = forwardRef<ComposerHandle, {
         scrollEnabled={macos || shownHeight >= LINE * MAX_LINES}
         style={[styles.text, styles.input, !macos && {lineHeight: LINE}, {height: shownHeight}]} />
       <View style={styles.row}>
-        <Hoverable accessibilityRole="button" accessibilityLabel="Add a file's path" hitSlop={6} onPress={() => onPickFile(insertPath)}
-          style={({hovered, pressed}) => [styles.plus, hovered && {backgroundColor: colors.fill, transform: [{scale: 1.06}]}, pressed && {opacity: 0.65, transform: [{scale: 0.92}]}]}>
+        <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel="Add a file's path" hitSlop={6} onPress={() => onPickFile(insertPath)}
+          style={({hovered, pressed}) => [styles.plus, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.65}]}>
           <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
         </Hoverable>
         <Tip text={tips.team} style={styles.teamTip}>
-          <Hoverable ref={pill} accessibilityRole="button" accessibilityLabel={`Team: ${teamLabel(workstream.team)}. Edit team`}
+          <Hoverable ref={pill} press={0.97} accessibilityRole="button" accessibilityLabel="Models. Edit team" accessibilityState={{expanded: !!teamAnchor}}
             onPress={() => measure(pill).then(setTeamAnchor)}
-            style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, hovered && !pressed && {transform: [{scale: 1.015}]}, pressed && {opacity: 0.8, transform: [{scale: 0.98}]}]}>
+            style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
             <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
-            <Text selectable={false} numberOfLines={1} style={styles.teamText}>{teamLabel(workstream.team)}</Text>
+            <Text selectable={false} numberOfLines={1} style={styles.teamText}>Models</Text>
             <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
           </Hoverable>
         </Tip>
         <View style={styles.spacer} />
         {working
-          ? <Tip text={tips.stop}><Hoverable accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
-            style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.9, transform: [{scale: 1.06}]}, pressed && {opacity: 0.72, transform: [{scale: 0.92}]}]}>
+          ? <Tip text={tips.stop}><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
+            style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
             <View style={styles.stopSquare} />
           </Hoverable></Tip>
-          : <Tip text={tips.send}><Hoverable accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
-            style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.9, transform: [{scale: 1.06}]}, pressed && !empty && {opacity: 0.72, transform: [{scale: 0.92}]}]}>
+          : <Tip text={tips.send}><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
+            style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.88}, pressed && !empty && {opacity: 0.72}]}>
             <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
           </Hoverable></Tip>}
       </View>
@@ -250,7 +250,7 @@ const useStyles = themed(colors => StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', height: 28, marginTop: 10, marginBottom: 7, paddingLeft: 7, paddingRight: 7},
   plus: {width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginRight: 10},
   team: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 28, borderRadius: 14, paddingLeft: 3, paddingRight: 10, backgroundColor: colors.fill, flexShrink: 1},
-  teamText: {fontSize: 15, color: colors.text, flexShrink: 1},
+  teamText: {fontSize: 14, color: colors.text, flexShrink: 1},
   teamTip: {flexShrink: 1, minWidth: 0},
   spacer: {flex: 1},
   send: {width: 28, height: 28, borderRadius: 14, backgroundColor: colors.ink, alignItems: 'center', justifyContent: 'center'},

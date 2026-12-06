@@ -1,9 +1,9 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {Pressable, StyleSheet, Text, View, useWindowDimensions} from 'react-native';
+import {StyleSheet, Text, View, useWindowDimensions} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {themed, useTheme} from './theme';
 import {COMPOSER_WIDTH} from './Composer';
-import {cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
+import {hoverProps} from './host';
 import {limitTitle, percent, resetLabel, shownLimit, usedAt} from './limits';
 import {Popover, measure, type Rect} from './Menu';
 import type {Provider, ProviderId, Team} from './protocol';
@@ -43,33 +43,25 @@ function ink(provider: ProviderId, text: string): string {
   return provider === 'claude' ? '#D97757' : provider === 'antigravity' ? '#4285F4' : text;
 }
 
-/** One CLI's mark inside a ring that is as full as its limit is used. An empty ring when the CLI has not said. */
-function Ring({provider, now, open, size, stroke, icon, onHover, onPress}: {
-  provider: Provider; now: number; open: boolean; size: number; stroke: number; icon: number;
-  onHover: (hovered: boolean) => void; onPress: () => void;
+/** One CLI's mark inside a ring that is as full as its limit is used. An empty ring when the CLI has not said. It is
+ * there to be read: pointing at it shows the rest, and pressing it does nothing. */
+function Ring({provider, now, size, stroke, icon, onHover}: {
+  provider: Provider; now: number; size: number; stroke: number; icon: number; onHover: (hovered: boolean) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [hovered, setHovered] = useState(false);
-  useHoverCursor('pointer', hovered);
   const limit = shownLimit(provider.limits);
   const used = limit ? usedAt(limit, now) : 0;
   const colour = ink(provider.id, colors.text);
   const radius = (size - stroke) / 2;
   const around = 2 * Math.PI * radius;
   const label = limit ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used` : `${provider.name}: usage limit not reported`;
-  return <View {...hoverProps(over => { setHovered(over); onHover(over); })}>
-    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{expanded: open}} hitSlop={4} onPress={onPress}
-      style={({pressed}) => [styles.ring, cursorStyle('pointer'), {width: size, height: size, borderRadius: size / 2},
-        (open || hovered) && {backgroundColor: colors.fill},
-        hovered && !pressed && {transform: [{scale: 1.07}]},
-        pressed && {opacity: 0.72, transform: [{scale: 0.94}]}]}>
-      <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
-        <Circle cx={size / 2} cy={size / 2} r={radius} stroke={colors.hairline} strokeWidth={stroke} fill="none" />
-        {used > 0 && <Circle cx={size / 2} cy={size / 2} r={radius} stroke={used >= NEARLY ? colors.danger : colour} strokeWidth={stroke} fill="none"
-          strokeLinecap="round" strokeDasharray={`${around * Math.min(1, used / 100)} ${around}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />}
-      </Svg>
-      <ProviderMark provider={provider.id} size={icon} color={colour} />
-    </Pressable>
+  return <View {...hoverProps(onHover)} accessible accessibilityRole="image" accessibilityLabel={label} style={[styles.ring, {width: size, height: size}]}>
+    <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
+      <Circle cx={size / 2} cy={size / 2} r={radius} stroke={colors.hairline} strokeWidth={stroke} fill="none" />
+      {used > 0 && <Circle cx={size / 2} cy={size / 2} r={radius} stroke={used >= NEARLY ? colors.danger : colour} strokeWidth={stroke} fill="none"
+        strokeLinecap="round" strokeDasharray={`${around * Math.min(1, used / 100)} ${around}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />}
+    </Svg>
+    <ProviderMark provider={provider.id} size={icon} color={colour} />
   </View>;
 }
 
@@ -100,8 +92,8 @@ function Details({provider, now}: {provider: Provider; now: number}) {
 /**
  * At the composer tray's lower left: a ring for each CLI on the open workstream's team, as full as its five-hour limit
  * is used, or its weekly one when it has no five-hour limit. Resting the pointer on a ring shows every window of its
- * limit in a card over the rings, and has the engine ask the CLI again; a click keeps the card open. Scales with the
- * available tray width so it stays visible beside the composer without overlapping it.
+ * limit in a card over the rings, and has the engine ask the CLI again. Scales with the available tray width so it
+ * stays visible beside the composer without overlapping it.
  */
 export function LimitRings({team, providers, availableWidth, composerWidth, onAsk}: {
   team: Team; providers: Provider[];
@@ -113,7 +105,7 @@ export function LimitRings({team, providers, availableWidth, composerWidth, onAs
   const row = useRef<View>(null);
   const over = useRef<ProviderId | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [shown, setShown] = useState<{id: ProviderId; anchor: Rect; kept: boolean} | null>(null);
+  const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(tick);
@@ -122,22 +114,21 @@ export function LimitRings({team, providers, availableWidth, composerWidth, onAs
   const metrics = ringMetrics(availableWidth ?? screen.width, active.length, composerWidth);
   if (!metrics) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
-  const show = (id: ProviderId, kept: boolean) => {
+  const show = (id: ProviderId) => {
     setNow(Date.now());
     onAsk(id);
     // Measuring takes a moment: a pointer that has left the ring by then opens nothing.
-    measure(row).then(anchor => setShown(current => ((current?.kept || over.current !== id) && !kept ? current : {id, anchor, kept})));
+    measure(row).then(anchor => { if (over.current === id) setShown({id, anchor}); });
   };
   return <View ref={row} collapsable={false} style={[metrics.floating ? styles.floating : styles.inline, {gap: metrics.gap}]}>
-    {active.map(provider => <Ring key={provider.id} provider={provider} now={now} open={shown?.id === provider.id}
+    {active.map(provider => <Ring key={provider.id} provider={provider} now={now}
       size={metrics.size} stroke={metrics.stroke} icon={metrics.icon}
       onHover={hovered => {
         over.current = hovered ? provider.id : over.current === provider.id ? null : over.current;
-        if (hovered) show(provider.id, false); else setShown(current => (current && !current.kept && current.id === provider.id ? null : current));
-      }}
-      onPress={() => { if (shown?.kept && shown.id === provider.id) setShown(null); else show(provider.id, true); }} />)}
+        if (hovered) show(provider.id); else setShown(current => (current?.id === provider.id ? null : current));
+      }} />)}
     {shown && detailed && <Popover key={detailed.id} anchor={shown.anchor} width={CARD} above offset={10} label={`${detailed.name} usage limits`}
-      passive={!shown.kept} onClose={() => setShown(null)}>
+      passive onClose={() => setShown(null)}>
       <Details provider={detailed} now={now} />
     </Popover>}
   </View>;
