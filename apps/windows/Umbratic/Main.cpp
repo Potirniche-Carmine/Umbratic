@@ -459,7 +459,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (!window) check_win32(GetLastError());
     umbratic::windows::mainWindow = window;
     auto dpi = GetDpiForWindow(window);
-    SetWindowPos(window, nullptr, 0, 0, MulDiv(1028, dpi, 96), MulDiv(636, dpi, 96), SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    int initialWidth = MulDiv(1028, dpi, 96);
+    int initialHeight = MulDiv(636, dpi, 96);
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+      int workW = monitor.rcWork.right - monitor.rcWork.left;
+      int workH = monitor.rcWork.bottom - monitor.rcWork.top;
+      initialWidth = (std::min)(initialWidth, workW);
+      initialHeight = (std::min)(initialHeight, workH);
+      int x = monitor.rcWork.left + (workW - initialWidth) / 2;
+      int y = monitor.rcWork.top + (workH - initialHeight) / 2;
+      SetWindowPos(window, nullptr, x, y, initialWidth, initialHeight, SWP_NOZORDER | SWP_FRAMECHANGED);
+    } else {
+      SetWindowPos(window, nullptr, 0, 0, initialWidth, initialHeight, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
 
     islandSurface = Controls::Grid{};
     island = DesktopWindowXamlSource{};
