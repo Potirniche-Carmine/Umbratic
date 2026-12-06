@@ -2,6 +2,7 @@
 #include "UmbraticModule.h"
 #include "UmbraticVersion.h"
 #include "AutolinkedNativeModules.g.h"
+#include <cmath>
 #include <string>
 #include <thread>
 #include <fstream>
@@ -200,7 +201,7 @@ void umbratic::windows::ApplyAppearance(hstring const& theme) {
 
 static int ResizeBand(HWND window) {
   if (IsZoomed(window) || !(GetWindowLongPtrW(window, GWL_STYLE) & WS_THICKFRAME)) return 0;
-  return MulDiv(5, GetDpiForWindow(window), 96);
+  return MulDiv(4, GetDpiForWindow(window), 96);
 }
 
 static void PaintSurface(HWND window) {
@@ -254,10 +255,15 @@ static LRESULT CALLBACK DragProcedure(HWND window, UINT message, WPARAM wParam, 
 static void LayoutDragRegion(HWND window) {
   if (!dragWindow) return;
   auto scale = GetDpiForWindow(window) / 96.0;
-  auto width = static_cast<int>(dragRegion[2] * scale);
-  auto height = static_cast<int>(dragRegion[3] * scale);
+  auto band = ResizeBand(window);
+  auto left = static_cast<int>(std::lround(dragRegion[0] * scale));
+  auto top = static_cast<int>(std::lround(dragRegion[1] * scale));
+  auto bottom = static_cast<int>(std::lround((dragRegion[1] + dragRegion[3]) * scale));
+  if (top < band) top = band;
+  auto width = static_cast<int>(std::lround(dragRegion[2] * scale));
+  auto height = bottom - top;
   if (width <= 0 || height <= 0) { ShowWindow(dragWindow, SW_HIDE); return; }
-  SetWindowPos(dragWindow, HWND_TOP, static_cast<int>(dragRegion[0] * scale), ResizeBand(window) + static_cast<int>(dragRegion[1] * scale), width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  SetWindowPos(dragWindow, resizeWindow ? resizeWindow : HWND_TOP, left, top, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void umbratic::windows::SetDragRegion(double x, double y, double width, double height) {
@@ -299,8 +305,6 @@ static void LayoutIsland(HWND window) {
   RECT client{};
   GetClientRect(window, &client);
   auto band = ResizeBand(window);
-  auto inset = band * 96.0 / GetDpiForWindow(window);
-  if (appearanceRoot && appearanceRoot.Margin().Top != inset) appearanceRoot.Margin(Thickness{0, inset, 0, 0});
   SetWindowPos(islandWindow, nullptr, 0, 0, client.right, client.bottom, SWP_NOZORDER);
   if (resizeWindow) {
     auto visibility = band > 0 ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
@@ -534,7 +538,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     ReactRootView root;
     root.ComponentName(L"Umbratic");
-    root.ReactNativeHost(host);
     root.InitialProps([url = engine.url, key = engine.key](IJSValueWriter const& writer) {
       writer.WriteObjectBegin();
       if (!url.empty() && !key.empty()) {
@@ -548,6 +551,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
       }
       writer.WriteObjectEnd();
     });
+    root.ReactNativeHost(host);
 
     appearanceRoot = root;
     umbratic::windows::ApplyAppearance(appearance);
