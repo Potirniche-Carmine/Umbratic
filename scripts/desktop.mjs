@@ -1,6 +1,4 @@
 import {spawnSync} from 'node:child_process';
-import {cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync} from 'node:fs';
-import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -20,29 +18,6 @@ try {
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`${command} failed (${result.status ?? result.signal}).`);
   };
-  // Assemble the complete app before replacing the copy used for local tests.
-  const stageCurrent = (copy) => {
-    const scratch = join(root, 'build', 'local');
-    mkdirSync(scratch, {recursive: true});
-    const work = mkdtempSync(join(scratch, 'stage-current-'));
-    const next = join(work, 'next'), previous = join(work, 'previous');
-    const current = join(root, 'build', 'current');
-    try {
-      mkdirSync(next);
-      copy(next, work);
-      if (existsSync(current)) renameSync(current, previous);
-      try {
-        renameSync(next, current);
-      } catch (error) {
-        if (existsSync(previous)) renameSync(previous, current);
-        throw error;
-      }
-      if (existsSync(previous)) rmSync(previous, {recursive: true});
-      console.log(`Local app ready for testing in ${current}`);
-    } finally {
-      if (!existsSync(previous)) rmSync(work, {recursive: true, force: true});
-    }
-  };
   if (process.platform === 'darwin') {
     const cross = architecture !== process.arch;
     if (operation === 'install') {
@@ -53,7 +28,6 @@ try {
         ...(cross ? {UMBRATIC_MACOS_APP_SOURCE: `${root}build/macos-${architecture}/Umbratic.app`} : {})};
       run('bash', ['scripts/build-macos.sh'], env);
       if (operation === 'package') run('bash', ['scripts/package-macos.sh'], env);
-      else if (!cross) stageCurrent(next => run('/usr/bin/ditto', [join(root, 'build', 'Umbratic.app'), join(next, 'Umbratic.app')]));
     }
   } else if (process.platform === 'win32') {
     // A module path inherited from PowerShell 7 hides Windows PowerShell's own
@@ -69,14 +43,6 @@ try {
       if (operation === 'package') {
         invoke('package');
         invoke('setup');
-      } else if (architecture === hostArchitecture) {
-        stageCurrent((next, work) => {
-          const stage = join(work, 'layout');
-          invoke('package', ['-LocalStage', stage]);
-          const layout = join(stage, 'Package');
-          cpSync(join(layout, 'Umbratic'), next, {recursive: true});
-          cpSync(join(layout, 'Notices'), join(next, 'Notices'), {recursive: true});
-        });
       }
     }
   } else {

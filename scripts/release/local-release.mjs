@@ -105,12 +105,12 @@ function buildTarget(target, first, {root, run, staging, signing, signed}) {
     // The checks run once, with the first build.
     const quick = first ? {} : {UMBRATIC_SKIP_TESTS: '1'};
     // The build signs ad hoc; packaging signs the final bundle with the Developer ID and notarizes it.
-    run('bash', ['scripts/build-macos.sh'], {cwd: root, env: {UMBRATIC_BUILD_ARCH: architecture, ...quick, ...unsignedEnvironment}});
+    run('bash', ['scripts/build-macos.sh'], {cwd: root, env: {UMBRATIC_BUILD_ARCH: architecture, UMBRATIC_RELEASE: '1', ...quick, ...unsignedEnvironment}});
     run('bash', ['scripts/package-macos.sh'], {cwd: root, env: {UMBRATIC_PACKAGE_ARCH: architecture, ...signing}});
     const packages = packageDirectory(root, target);
     run('bash', ['scripts/ci/verify-macos-install.sh', join(packages, `Umbratic-${target}.dmg`), join(packages, `Umbratic-${target}.tar.gz`), join(staging, `verify-${target}`)], {cwd: root});
   } else {
-    const env = windowsEnv(), sign = signed ? ['-Sign'] : [];
+    const env = {...windowsEnv(), UMBRATIC_RELEASE: '1'}, sign = signed ? ['-Sign'] : [];
     const script = (name, extra = []) => run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', `scripts/windows/${name}.ps1`, '-Architecture', architecture, ...extra], {cwd: root, env});
     script('build', first ? [] : ['-SkipNpmInstall', '-SkipTests']);
     script('package', sign);

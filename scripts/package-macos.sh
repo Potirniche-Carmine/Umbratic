@@ -4,7 +4,7 @@
 #   Umbratic-macos-<arch>.dmg     the installer people download
 # each with a .sha256 beside it.
 #
-# UMBRATIC_PACKAGE_ARCH=arm64|x64   the CPU (default: this Mac's); the app is build/Umbratic.app for this Mac's
+# UMBRATIC_PACKAGE_ARCH=arm64|x64   the CPU (default: this Mac's); the app is build/current/Umbratic.app for this Mac's
 #                                   CPU and build/macos-<arch>/Umbratic.app for the other, built first if missing
 # UMBRATIC_MACOS_APP_SOURCE=/abs    package this app instead
 # UMBRATIC_MACOS_SIGN_IDENTITY      a Developer ID Application certificate in the keychain (name or SHA-1);
@@ -25,7 +25,7 @@ if [[ -n "${UMBRATIC_MACOS_APP_SOURCE:-}" ]]; then
   app_source="$UMBRATIC_MACOS_APP_SOURCE"
   [[ "$app_source" = /* && -d "$app_source" ]] || { printf 'UMBRATIC_MACOS_APP_SOURCE must be an existing, absolute app path.\n' >&2; exit 1; }
 else
-  if [[ "$arch" == "$host_arch" ]]; then app_source="$PWD/build/Umbratic.app"; else app_source="$PWD/build/macos-$arch/Umbratic.app"; fi
+  if [[ "$arch" == "$host_arch" ]]; then app_source="$PWD/build/current/Umbratic.app"; else app_source="$PWD/build/macos-$arch/Umbratic.app"; fi
   [[ -d "$app_source" ]] || UMBRATIC_BUILD_ARCH="$arch" bash scripts/build-macos.sh
 fi
 app_source="$(cd "$app_source" && pwd -P)"

@@ -14,7 +14,7 @@ for argument in "$@"; do
 done
 if [[ "$build" == 1 ]]; then bash scripts/build-macos.sh; fi
 if [[ "$launch" == 1 ]]; then
-  bash scripts/macos/install-app.sh "$PWD/build/Umbratic.app"
+  bash scripts/macos/install-app.sh "$PWD/build/current/Umbratic.app"
 else
-  bash scripts/macos/install-app.sh "$PWD/build/Umbratic.app" --no-launch
+  bash scripts/macos/install-app.sh "$PWD/build/current/Umbratic.app" --no-launch
 fi
