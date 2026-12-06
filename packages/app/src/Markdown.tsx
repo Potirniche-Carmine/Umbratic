@@ -1,8 +1,9 @@
-import React, {memo, useEffect, useRef, useState, type ReactNode} from 'react';
+import React, {memo, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono, sans} from './colors';
 import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
+import {detectLanguage, tokenColor, tokenizeCode} from './syntax';
 import {themed, useTheme} from './theme';
 
 /**
@@ -104,6 +105,7 @@ export function inline(
   key = '',
   onMentionPress?: (handle: string) => void,
   personHandle?: string,
+  onFilePress?: (path: string) => void,
 ): ReactNode[] {
   const out: ReactNode[] = [];
   const personLower = personHandle?.toLowerCase();
@@ -122,11 +124,13 @@ export function inline(
     if (match[1]) {
       const code = token.slice(1, -1);
       // A background ends where its letters do, so code gets a narrow space of its own ground at each end.
-      out.push(namesFile(code) ? <Text key={id} style={styles.file}>{code}</Text>
+      out.push(namesFile(code)
+        ? <Text key={id} onPress={onFilePress ? () => onFilePress(code) : undefined}
+          style={[styles.file, onFilePress && cursorStyle('pointer')]}>{code}</Text>
         : <Text key={id} style={styles.code}><Text style={styles.codeEdge}> </Text>{code}<Text style={styles.codeEdge}> </Text></Text>);
     }
-    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress, personHandle)}</Text>);
-    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress, personHandle)}</Text>);
+    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress, personHandle, onFilePress)}</Text>);
+    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress, personHandle, onFilePress)}</Text>);
     else if (match[5]) out.push(token.slice(1, token.indexOf('](')));
     else if (isTeamHandle) {
       out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(mentionName) : undefined}
@@ -152,6 +156,8 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useHoverCursor('pointer', copyHovered);
   useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
+  const detected = useMemo(() => detectLanguage(lang), [lang]);
+  const highlighted = useMemo(() => (detected === 'plain' ? null : tokenizeCode(text, detected)), [text, detected]);
   const onCopy = () => {
     copyText(text);
     setCopied(true);
@@ -170,13 +176,20 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
       </Pressable>
     </View>
     <View style={styles.codeInner}>
-      <Text selectable {...noFocusRing} style={styles.codeText}>{text}</Text>
+      {highlighted
+        ? <Text selectable {...noFocusRing} style={styles.codeText}>
+          {highlighted.map((lineTokens, row) => <React.Fragment key={row}>
+            {row > 0 ? '\n' : null}
+            {lineTokens.map((token, idx) => <Text key={idx} style={{color: tokenColor(token.kind, colors)}}>{token.text}</Text>)}
+          </React.Fragment>)}
+        </Text>
+        : <Text selectable {...noFocusRing} style={styles.codeText}>{text}</Text>}
     </View>
   </View>;
 }
 
-export const Markdown = memo(function Markdown({body, style, userName, onMentionPress}: {
-  body: string; style?: StyleProp<TextStyle>; userName?: string; onMentionPress?: (handle: string) => void;
+export const Markdown = memo(function Markdown({body, style, userName, onMentionPress, onFilePress}: {
+  body: string; style?: StyleProp<TextStyle>; userName?: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
 }) {
   const styles = useStyles();
   const blocks = parseBlocks(body);
@@ -185,13 +198,13 @@ export const Markdown = memo(function Markdown({body, style, userName, onMention
     {blocks.map((block, index) => {
       const gap = index === 0 ? 0 : block.type === 'list' ? 2 : block.type === 'heading' ? 12 : 10;
       switch (block.type) {
-        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, person)}</Text>;
-        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, person)}</Text>;
+        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, person, onFilePress)}</Text>;
+        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, person, onFilePress)}</Text>;
         case 'code': return <CodeBlock key={index} text={block.text} lang={block.lang} marginTop={gap} />;
         case 'list': return <View key={index} style={{marginTop: gap, gap: 2}}>
           {block.items.map((item, row) => <View key={row} style={styles.item}>
             <Text selectable={false} style={[styles.text, styles.listText, style, styles.marker, block.ordered && styles.number]}>{block.ordered ? item.marker : '•'}</Text>
-            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress, person)}</Text>
+            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress, person, onFilePress)}</Text>
           </View>)}
         </View>;
       }

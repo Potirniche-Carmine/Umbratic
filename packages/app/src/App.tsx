@@ -5,6 +5,7 @@ import {Composer, type ComposerHandle} from './Composer';
 import {Connect, NoFolder} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pressEscape, useEscapeActive} from './escape';
+import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {FolderMenu} from './FolderMenu';
 import {keyProps} from './host';
@@ -80,6 +81,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
   const [teamOpen, setTeamOpen] = useState(false);
+  const [fileRef, setFileRef] = useState<string | null>(null);
   const composer = useRef<ComposerHandle>(null);
   const workstreamButton = useRef<View>(null);
   const update = useUpdateNotice();
@@ -92,6 +94,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   useEffect(() => { if (snapshot && !signedIn) setConnecting(true); }, [snapshot, signedIn]);
   const connect = connecting || (!!snapshot && !signedIn);
   useEffect(() => { setPanelView({kind: 'roster'}); }, [workstream?.id]);
+  useEffect(() => { setFileRef(null); }, [folder?.id]);
   useEffect(() => { updates.setAutomatic(settings.checkUpdates); }, [settings.checkUpdates]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
   const runs = useMemo(() => groupRuns(messages), [messages]);
@@ -102,13 +105,14 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const close = () => setDialog(null);
   const browseFolders = () => setDialog({kind: 'browse', start: snapshot?.home, choose: path => actions.addFolder(path)});
   const openSettings = (section: SettingsSection, provider: ProviderId | null = null) => {
-    setMenu(null); setDialog(null); setProviderAt(provider); setSettingsAt(section);
+    setMenu(null); setDialog(null); setFileRef(null); setProviderAt(provider); setSettingsAt(section);
   };
   const openThreads = useCallback((runId: string) => { setPanelView({kind: 'threads', runId}); setPanelOpen(true); }, []);
   const openAgent = useCallback((handle: string, runId?: string) => {
     setPanelView({kind: 'agent', handle, runId});
     setPanelOpen(true);
   }, []);
+  const openFile = useCallback((path: string) => setFileRef(path), []);
 
   const inMain = !!snapshot && !connect && !!folder;
   const folderWorkstreams = snapshot && folder ? snapshot.workstreams.filter(item => item.folderId === folder.id) : [];
@@ -165,7 +169,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
 
   // Which chords the host takes now. While a dialog or a menu is open only Settings does; while recording, every key.
   // Escape is also taken while any overlay can be dismissed, so it works on macOS even when no view holds focus.
-  const held = !!dialog || !!menu || teamOpen;
+  const held = !!dialog || !!menu || teamOpen || !!fileRef;
   const wanted = useMemo(() => {
     const base = held || settingsAt || !inMain
       ? activeChords(overrides, menu?.kind === 'workstream' ? [...ALWAYS, 'workstream.switch'] : ALWAYS)
@@ -198,7 +202,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
       <View style={styles.chatPane}>
         {workstream
           ? <Chat workstream={workstream} messages={messages} activity={activity} userName={settings.userName}
-            onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} />
+            onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} />
           : <Centered>Make a workstream to start.</Centered>}
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {error && <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
@@ -216,7 +220,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
         providers={snapshot.providers} activity={activity} last={last}
         working={workstream.working} userName={settings.userName} steps={stepsSource}
         onView={setPanelView} onResize={setPanelWidth} onResizeEnd={nextWidth => actions.setSettings({panelWidth: nextWidth})}
-        onEditProfile={() => setDialog({kind: 'profile'})}
+        onEditProfile={() => setDialog({kind: 'profile'})} onOpenFile={openFile}
         onClose={() => setPanelOpen(false)} />}
     </View>;
   }
@@ -260,6 +264,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     {dialog?.kind === 'profile' && <PromptDialog title="Your name" initial={settings.userName} placeholder="Your name" confirm="Save" allowEmpty onClose={close}
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
+    {fileRef && folder && <FileViewer folderId={folder.id} reference={fileRef} load={actions.readFile} onClose={() => setFileRef(null)} />}
   </View>;
 }
 

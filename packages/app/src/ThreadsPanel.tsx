@@ -8,7 +8,7 @@ import {useEscape} from './escape';
 import {FadingScroll} from './FadingScroll';
 import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
-import {Markdown} from './Markdown';
+import {Markdown, namesFile} from './Markdown';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
 import {agentLog, caption, outputEnd, review, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
@@ -72,7 +72,7 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
  * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
  * user-resizable width without dimming or covering the conversation.
  */
-export function ThreadsPanel({open, view, width, runs, agents, asNeeded, providers, activity, last, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onClose}: {
+export function ThreadsPanel({open, view, width, runs, agents, asNeeded, providers, activity, last, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onOpenFile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
@@ -92,6 +92,7 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
   onResize: (width: number) => void;
   onResizeEnd?: (width: number) => void;
   onEditProfile?: () => void;
+  onOpenFile?: (path: string) => void;
   onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -162,12 +163,13 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
 
   const inner = view.kind === 'threads' && threadsRun
     ? <ThreadsView run={threadsRun} agents={agents} activity={working && threadsRun === latestRun ? activity : NOBODY}
-      onBack={goBack} onSelectAgent={handle => onView({kind: 'agent', handle, runId: threadsRun.id, backToThreads: true})} onClose={onClose} />
+      onBack={goBack} onSelectAgent={handle => onView({kind: 'agent', handle, runId: threadsRun.id, backToThreads: true})}
+      onOpenFile={onOpenFile} onClose={onClose} />
     : view.kind === 'agent'
       ? <AgentView handle={view.handle} run={agentRun} agents={agents} providers={providers}
         doing={working && (!agentRun || agentRun === latestRun) ? activity[view.handle] : undefined}
         steps={steps} backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
-        onBack={goBack} onClose={onClose} />
+        onBack={goBack} onOpenFile={onOpenFile} onClose={onClose} />
       : <RosterView agents={listed} runs={runs} activity={working ? activity : NOBODY} last={last} working={working} userName={userName}
         onSelectAgent={handle => onView({kind: 'agent', handle})}
         onOpenThreads={runId => onView({kind: 'threads', runId})}
@@ -326,8 +328,8 @@ function RosterView({agents, runs, activity, last, working, userName, onSelectAg
 }
 
 /** One sub-agent's card in the Sub-agent threads view: who it is, which opens everything it did, and its thread. */
-function SubAgentCard({handle, provider, name, messages, working, onSelect}: {
-  handle: string; provider: Provider['id'] | null; name: string; messages: Message[]; working: boolean; onSelect: () => void;
+function SubAgentCard({handle, provider, name, messages, working, onSelect, onOpenFile}: {
+  handle: string; provider: Provider['id'] | null; name: string; messages: Message[]; working: boolean; onSelect: () => void; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
@@ -345,16 +347,16 @@ function SubAgentCard({handle, provider, name, messages, working, onSelect}: {
     </Hoverable>
     <View style={styles.agentCardBody}>
       {messages.map((message, index) => <View key={message.id} style={index > 0 ? styles.entryDivider : undefined}>
-        <Entry message={message} reader={handle} />
+        <Entry message={message} reader={handle} onOpenFile={onOpenFile} />
       </View>)}
     </View>
   </View>;
 }
 
 /** Every sub-agent's thread for one delegated run, each in its own card. */
-function ThreadsView({run, agents, activity, onBack, onSelectAgent, onClose}: {
+function ThreadsView({run, agents, activity, onBack, onSelectAgent, onOpenFile, onClose}: {
   run: Run; agents: Agent[]; activity: Record<string, Activity>;
-  onBack: () => void; onSelectAgent: (handle: string) => void; onClose: () => void;
+  onBack: () => void; onSelectAgent: (handle: string) => void; onOpenFile?: (path: string) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const who = (handle: string) => {
@@ -374,16 +376,17 @@ function ThreadsView({run, agents, activity, onBack, onSelectAgent, onClose}: {
       {subAgents(run).map(handle => {
         const {provider, name} = who(handle);
         return <SubAgentCard key={handle} handle={handle} provider={provider} name={name}
-          messages={thread(run, handle)} working={!!activity[handle]?.working} onSelect={() => onSelectAgent(handle)} />;
+          messages={thread(run, handle)} working={!!activity[handle]?.working}
+          onSelect={() => onSelectAgent(handle)} onOpenFile={onOpenFile} />;
       })}
     </FadingScroll>
   </>;
 }
 
 /** One agent: its name, role, full model/effort summary, and full turn-by-turn log. */
-function AgentView({handle, run, agents, providers, doing, steps, backLabel, onBack, onClose}: {
+function AgentView({handle, run, agents, providers, doing, steps, backLabel, onBack, onOpenFile, onClose}: {
   handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; doing?: Activity; steps: StepsSource;
-  backLabel: string; onBack: () => void; onClose: () => void;
+  backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onClose: () => void;
 }) {
   const styles = useStyles();
   const agent = agents.find(item => item.handle === handle);
@@ -410,7 +413,7 @@ function AgentView({handle, run, agents, providers, doing, steps, backLabel, onB
       </View>
     </View>
     {run
-      ? <AgentLog key={`${run.id}:${handle}`} run={run} handle={handle} doing={doing} steps={steps} />
+      ? <AgentLog key={`${run.id}:${handle}`} run={run} handle={handle} doing={doing} steps={steps} onOpenFile={onOpenFile} />
       : <View style={styles.emptyAgent}>
         {doing?.working
           ? <View style={styles.now}><Pulse /><Text selectable={false} style={styles.nowText}>{doing.note || 'Thinking…'}</Text></View>
@@ -420,7 +423,7 @@ function AgentView({handle, run, agents, providers, doing, steps, backLabel, onB
 }
 
 /** One message of a thread: a line saying what it is, with the reviewer's verdict marked, and under it what was written. */
-function Entry({message, reader}: {message: Message; reader: string}) {
+function Entry({message, reader, onOpenFile}: {message: Message; reader: string; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const said = caption(message, reader);
   const body = threadBody(message);
@@ -432,7 +435,7 @@ function Entry({message, reader}: {message: Message; reader: string}) {
           color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
       <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
     </View>
-    {body ? <Markdown body={body} style={[styles.body, failed && {color: colors.danger}]} /> : null}
+    {body ? <Markdown body={body} style={[styles.body, failed && {color: colors.danger}]} onFilePress={onOpenFile} /> : null}
   </View>;
 }
 
@@ -455,7 +458,9 @@ function useSteps(source: StepsSource, runId: string, handle: string): Step[] {
 
 /** One agent's whole log: its thread, and between the messages every tool it used and what its commands printed.
  * It follows the agent while it works, as long as the person stays at the end. */
-function AgentLog({run, handle, doing, steps: source}: {run: Run; handle: string; doing?: Activity; steps: StepsSource}) {
+function AgentLog({run, handle, doing, steps: source, onOpenFile}: {
+  run: Run; handle: string; doing?: Activity; steps: StepsSource; onOpenFile?: (path: string) => void;
+}) {
   const {colors} = useTheme(); const styles = useStyles();
   const steps = useSteps(source, run.id, handle);
   const items = useMemo(() => (handle === 'lead' ? leadLog(run, steps) : agentLog(run, handle, steps)), [run, handle, steps]);
@@ -467,10 +472,10 @@ function AgentLog({run, handle, doing, steps: source}: {run: Run; handle: string
   return <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" follow={!!doing?.working} contentContainerStyle={[styles.content, styles.log]}>
     {items.map(item => (item.type === 'message'
       ? <View key={item.message.id} style={styles.logEntryCard}>
-        <Entry message={item.message} reader={handle} />
+        <Entry message={item.message} reader={handle} onOpenFile={onOpenFile} />
       </View>
       : <View key={item.key} style={styles.work}>
-        {item.steps.map(step => <Did key={step.id} step={step} />)}
+        {item.steps.map(step => <Did key={step.id} step={step} onOpenFile={onOpenFile} />)}
       </View>))}
     {doing?.working ? <View style={styles.now}>
       <Pulse />
@@ -480,14 +485,30 @@ function AgentLog({run, handle, doing, steps: source}: {run: Run; handle: string
 }
 
 /** One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. */
-function Did({step}: {step: Step}) {
+function Did({step, onOpenFile}: {step: Step; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
-  if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} />;
+  if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} onFilePress={onOpenFile} />;
   if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
+  const detailLines = step.detail ? step.detail.split('\n').map(line => line.trim()).filter(Boolean) : [];
+  const detailFiles = !!onOpenFile && detailLines.length > 0 && detailLines.length <= 20 && detailLines.every(namesFile);
+  const bodyMatch = !detailFiles && !!onOpenFile ? /^(Reading|Editing|Writing)\s+(.+)$/.exec(step.body.trim()) : null;
+  const bodyFile = bodyMatch && namesFile(bodyMatch[2]) ? {verb: bodyMatch[1], path: bodyMatch[2]} : null;
   return <View style={styles.tool}>
     <View style={styles.node}><CircleFill size={8} fill={colors.panel} stroke={colors.faint} strokeWidth={1.5} /></View>
-    <Text selectable {...noFocusRing} style={styles.toolText}>{step.body}</Text>
-    {step.detail ? <Mono text={step.detail} most={GIVEN_LINES} /> : null}
+    {bodyFile
+      ? <Text selectable {...noFocusRing} style={styles.toolText}>
+        {`${bodyFile.verb} `}
+        <Text onPress={() => onOpenFile?.(bodyFile.path)} style={[{color: colors.link}, cursorStyle('pointer')]}>{bodyFile.path}</Text>
+      </Text>
+      : <Text selectable {...noFocusRing} style={styles.toolText}>{step.body}</Text>}
+    {step.detail ? (detailFiles
+      ? <View style={styles.monoWrap}>
+        {detailLines.map((file, index) => (
+          <Text key={index} selectable {...noFocusRing} onPress={() => onOpenFile?.(file)}
+            style={[styles.mono, {color: colors.link}, cursorStyle('pointer')]}>{file}</Text>
+        ))}
+      </View>
+      : <Mono text={step.detail} most={GIVEN_LINES} />) : null}
   </View>;
 }
 

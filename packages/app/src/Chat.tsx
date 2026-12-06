@@ -77,9 +77,9 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
  * `last` say where the thread's line begins and ends. `answer` is what the person wrote back next, or null when they
  * have not yet.
  */
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, answer, onChoose, onOpenAgent}: {
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, answer, onChoose, onOpenAgent, onOpenFile}: {
   message: Message; head: boolean; first: boolean; last: boolean; userName?: string; answer: string | null;
-  onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
+  onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
 }) {
   const styles = useStyles();
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
@@ -97,11 +97,11 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         <Text style={styles.name}>{sender}</Text>
       </Text> : null}
       {asked ? <>
-        {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} /> : null}
+        {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
       </> : <View style={message.kind === 'error' && styles.error}>
-        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} userName={userName} onMentionPress={openAgent} />
+        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />
       </View>}
     </View>
   </View>;
@@ -153,9 +153,10 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export function Chat({workstream, messages, activity, userName, onSend, onOpenThreads, onOpenAgent}: {
+export function Chat({workstream, messages, activity, userName, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
   workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
+  onOpenFile?: (path: string) => void;
 }) {
   const styles = useStyles();
   const viewport = useViewport();
@@ -228,7 +229,8 @@ export function Chat({workstream, messages, activity, userName, onSend, onOpenTh
         {thread.blocks.map((block, index) => (block.type === 'message'
           ? <Arrive key={block.key} fresh={fresh(block.key)}>
             <ChatMessage message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined} onOpenAgent={onOpenAgent} />
+              userName={userName} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />
           </Arrive>
           : <View key={block.key} style={styles.steps}>
             {block.steps.map(step => <Arrive key={step.key} fresh={fresh(step.key)}>

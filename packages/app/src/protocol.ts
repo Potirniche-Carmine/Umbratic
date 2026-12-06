@@ -319,6 +319,18 @@ export type Activity = {
 export type BrowseEntry = {name: string; path: string; folder: boolean};
 export type Browse = {path: string; parent: string | null; entries: BrowseEntry[]};
 
+/** One file read from a workspace folder for the in-app file viewer. */
+export type FileView = {
+  path: string;
+  relativePath: string;
+  name: string;
+  content: string;
+  lines: number;
+  truncated: boolean;
+  binary: boolean;
+  size: number;
+};
+
 /** Every request: its params and its result. A change to what the snapshot holds is also sent as a `snapshot` event. */
 export type Methods = {
   'snapshot': {params: {}; result: Snapshot};
@@ -357,6 +369,8 @@ export type Methods = {
   'settings.set': {params: Partial<Settings>; result: Settings};
   /** Lists a directory, folders first. No path: the home directory. `files` also lists files. */
   'browse': {params: {path?: string; files?: boolean}; result: Browse};
+  /** Reads a file inside one of the workspace folders for the in-app file viewer. */
+  'files.read': {params: {folderId: string; path: string}; result: FileView};
   /** Adds a folder on disk to the list, with a first workstream named "Overview". `name` defaults to the folder's own. */
   'folders.add': {params: {path: string; name?: string}; result: Folder};
   'folders.rename': {params: {id: string; name: string}; result: null};

@@ -1,0 +1,216 @@
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {ScrollView, StyleSheet, Text, View} from 'react-native';
+import {mono} from './colors';
+import {Button, Hoverable, IconButton} from './controls';
+import {useEscape} from './escape';
+import {copyText, noFocusRing} from './host';
+import {Icon} from './Icon';
+import {Backdrop} from './Menu';
+import {Appear} from './motion';
+import {Portal, useViewport} from './Portal';
+import type {FileView} from './protocol';
+import {detectLanguage, LANGUAGE_LABELS, parseFileRef, tokenColor, tokenizeCode} from './syntax';
+import {themed, useTheme} from './theme';
+
+const LINE_HEIGHT = 20;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+type FileViewerProps = {
+  folderId: string;
+  reference: string;
+  load: (folderId: string, path: string) => Promise<FileView>;
+  onClose: () => void;
+};
+
+function FileViewerSheet({folderId, reference, load, onClose}: FileViewerProps) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const viewport = useViewport();
+  const parsed = useMemo(() => parseFileRef(reference), [reference]);
+  const [file, setFile] = useState<FileView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [wrap, setWrap] = useState(true);
+  const [copied, setCopied] = useState<'code' | 'path' | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const verticalScroll = useRef<ScrollView>(null);
+
+  useEscape(onClose);
+  useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
+    setFile(null);
+    load(folderId, parsed.path).then(
+      loaded => { if (active) { setFile(loaded); setLoading(false); } },
+      cause => { if (active) { setError(cause instanceof Error ? cause.message : String(cause)); setLoading(false); } },
+    );
+    return () => { active = false; };
+  }, [folderId, parsed.path, load]);
+
+  const lang = useMemo(() => detectLanguage(file?.name ?? parsed.path), [file?.name, parsed.path]);
+  const tokenized = useMemo(() => (file && !file.binary ? tokenizeCode(file.content, lang) : []), [file, lang]);
+
+  useEffect(() => {
+    if (!file || file.binary || !parsed.line) return;
+    const frame = requestAnimationFrame(() => {
+      verticalScroll.current?.scrollTo({y: Math.max(0, (parsed.line! - 5) * LINE_HEIGHT), animated: false});
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [file, parsed.line]);
+
+  const flashCopied = (which: 'code' | 'path', value: string) => {
+    copyText(value);
+    setCopied(which);
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(null), 1600);
+  };
+
+  const titleName = file?.name ?? (parsed.path.split(/[/\\]/).pop() || parsed.path);
+  const relPath = file?.relativePath ?? parsed.path;
+  const showSubPath = relPath !== titleName;
+  const targetStart = parsed.line;
+  const targetEnd = parsed.endLine ?? parsed.line;
+  const lineBadge = targetStart ? (targetEnd && targetEnd > targetStart ? `L${targetStart}–${targetEnd}` : `L${targetStart}`) : null;
+
+  const digits = Math.max(3, String(tokenized.length || 1).length);
+  const gutterWidth = Math.round(digits * 8.2 + 22);
+
+  const cardWidth = Math.min(1080, Math.max(360, viewport.width - 56));
+  const cardHeight = Math.min(780, Math.max(320, viewport.height - 72));
+
+  const codeRows = <View style={[styles.codeSheet, !wrap && styles.codeSheetNoWrap]}>
+    {tokenized.map((tokens, index) => {
+      const lineNo = index + 1;
+      const highlighted = !!targetStart && lineNo >= targetStart && lineNo <= (targetEnd ?? targetStart);
+      return <View key={lineNo} style={[styles.row, highlighted && styles.rowHighlighted]}>
+        {highlighted ? <View style={styles.highlightBar} /> : null}
+        <View style={[styles.gutter, {width: gutterWidth}]}>
+          <Text selectable={false} style={[styles.lineNumber, highlighted && styles.lineNumberHighlighted]}>{lineNo}</Text>
+        </View>
+        <Text selectable {...noFocusRing} style={[styles.codeLine, wrap && styles.codeLineWrap]}>
+          {tokens.length ? tokens.map((token, idx) => (
+            <Text key={idx} style={{color: tokenColor(token.kind, colors)}}>{token.text}</Text>
+          )) : ' '}
+        </Text>
+      </View>;
+    })}
+  </View>;
+
+  return <>
+    <Appear origin="center" from={1} style={StyleSheet.absoluteFill}>
+      <Backdrop label="Close file viewer" onPress={onClose} style={styles.backdrop} />
+    </Appear>
+    <View style={styles.center} pointerEvents="box-none">
+      <Appear origin="center" from={0.97} accessibilityRole="none" accessibilityLabel={`File viewer: ${titleName}`} accessibilityViewIsModal
+        style={[styles.card, {width: cardWidth, height: cardHeight}]}>
+        <View style={styles.header}>
+          <View style={styles.headerLeft}>
+            <Icon name="file" color={colors.link} size={16} />
+            <View style={styles.titleStack}>
+              <View style={styles.titleLine}>
+                <Text selectable={false} numberOfLines={1} style={styles.fileName}>{titleName}</Text>
+                {lineBadge ? <View style={styles.lineTag}><Text selectable={false} style={styles.lineTagText}>{lineBadge}</Text></View> : null}
+                <View style={styles.langTag}><Text selectable={false} style={styles.langTagText}>{LANGUAGE_LABELS[lang]}</Text></View>
+              </View>
+              {showSubPath ? <Text selectable numberOfLines={1} {...noFocusRing} style={styles.filePath}>{relPath}</Text> : null}
+            </View>
+          </View>
+          <View style={styles.headerRight}>
+            {file && !file.binary ? <Text selectable={false} style={styles.meta}>
+              {`${file.lines} ${file.lines === 1 ? 'line' : 'lines'} · ${formatBytes(file.size)}`}
+            </Text> : null}
+            {file && !file.binary ? <Hoverable accessibilityRole="button" accessibilityLabel={wrap ? 'Disable word wrap' : 'Enable word wrap'}
+              onPress={() => setWrap(current => !current)}
+              style={({hovered, pressed}) => [styles.pillBtn, wrap && styles.pillBtnActive, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+              <Text selectable={false} style={[styles.pillBtnText, wrap && {color: colors.text}]}>Wrap</Text>
+            </Hoverable> : null}
+            <Button label={copied === 'path' ? 'Path copied' : 'Copy path'} icon={copied === 'path' ? 'check' : 'copy'} quiet
+              onPress={() => flashCopied('path', relPath)} style={styles.actionBtn} />
+            {file && !file.binary ? <Button label={copied === 'code' ? 'Copied' : 'Copy'} icon={copied === 'code' ? 'check' : 'copy'} quiet
+              onPress={() => flashCopied('code', file.content)} style={styles.actionBtn} /> : null}
+            <IconButton icon="close" label="Close file viewer" onPress={onClose} />
+          </View>
+        </View>
+
+        {file?.truncated ? <View style={styles.banner}>
+          <Text selectable={false} style={styles.bannerText}>
+            {`Showing the first ${formatBytes(file.content.length)} of ${formatBytes(file.size)}.`}
+          </Text>
+        </View> : null}
+
+        {loading ? <View style={styles.stateBox}>
+          <Text selectable={false} style={styles.stateText}>Loading…</Text>
+        </View> : error ? <View style={styles.stateBox}>
+          <Icon name="circleAlert" color={colors.danger} size={18} />
+          <Text selectable {...noFocusRing} style={[styles.stateText, {color: colors.danger}]}>{error}</Text>
+        </View> : file?.binary ? <View style={styles.stateBox}>
+          <Text selectable={false} style={styles.stateText}>{`Binary file (${formatBytes(file.size)}) cannot be previewed as text.`}</Text>
+        </View> : <ScrollView ref={verticalScroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing}
+          style={styles.body} contentContainerStyle={styles.bodyContent}>
+          {wrap
+            ? codeRows
+            : <ScrollView horizontal showsHorizontalScrollIndicator {...noFocusRing} contentContainerStyle={styles.horizontalContent}>
+              {codeRows}
+            </ScrollView>}
+        </ScrollView>}
+      </Appear>
+    </View>
+  </>;
+}
+
+/**
+ * In-app IDE-style file viewer opened when clicking a file reference in chat or agent logs: line numbers,
+ * syntax color coding, target-line highlighting, wrap toggle, and copy actions.
+ */
+export function FileViewer(props: FileViewerProps) {
+  return <Portal><FileViewerSheet {...props} /></Portal>;
+}
+
+const useStyles = themed(colors => StyleSheet.create({
+  backdrop: {backgroundColor: colors.backdrop},
+  center: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', padding: 20},
+  card: {backgroundColor: colors.bg, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, overflow: 'hidden',
+    shadowColor: colors.shadow, shadowOpacity: 0.24, shadowRadius: 34, shadowOffset: {width: 0, height: 14}},
+  header: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingLeft: 16, paddingRight: 10, paddingVertical: 10,
+    backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  headerLeft: {flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, minWidth: 0},
+  titleStack: {flex: 1, minWidth: 0, gap: 1},
+  titleLine: {flexDirection: 'row', alignItems: 'center', gap: 7, minWidth: 0},
+  fileName: {fontSize: 14, fontWeight: '600', color: colors.text, flexShrink: 1},
+  filePath: {fontFamily: mono, fontSize: 11.5, color: colors.muted},
+  langTag: {backgroundColor: colors.tag, borderRadius: 5, paddingHorizontal: 6, height: 18, justifyContent: 'center', flexShrink: 0},
+  langTagText: {fontSize: 11, fontWeight: '500', color: colors.tagText},
+  lineTag: {backgroundColor: colors.mention, borderRadius: 5, paddingHorizontal: 6, height: 18, justifyContent: 'center', flexShrink: 0},
+  lineTagText: {fontFamily: mono, fontSize: 11, fontWeight: '600', color: colors.link},
+  headerRight: {flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0},
+  meta: {fontSize: 11.5, color: colors.muted, marginRight: 6},
+  pillBtn: {height: 26, paddingHorizontal: 9, borderRadius: 7, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth, borderColor: 'transparent'},
+  pillBtnActive: {backgroundColor: colors.tag, borderColor: colors.hairline},
+  pillBtnText: {fontSize: 12, fontWeight: '500', color: colors.muted},
+  actionBtn: {height: 26, paddingHorizontal: 8},
+  banner: {backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, paddingHorizontal: 16, paddingVertical: 6},
+  bannerText: {fontSize: 12, color: colors.muted},
+  stateBox: {flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, padding: 28},
+  stateText: {fontSize: 13.5, color: colors.muted, textAlign: 'center'},
+  body: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
+  bodyContent: {paddingVertical: 10, minWidth: '100%'},
+  horizontalContent: {minWidth: '100%'},
+  codeSheet: {width: '100%', minWidth: 0},
+  codeSheetNoWrap: {width: undefined, minWidth: '100%'},
+  row: {flexDirection: 'row', alignItems: 'flex-start', minHeight: LINE_HEIGHT, paddingRight: 16},
+  rowHighlighted: {backgroundColor: colors.lineHighlight},
+  highlightBar: {position: 'absolute', left: 0, top: 0, bottom: 0, width: 2.5, backgroundColor: colors.lineHighlightBorder, zIndex: 1},
+  gutter: {paddingRight: 12, paddingLeft: 8, alignItems: 'flex-end', justifyContent: 'flex-start', flexShrink: 0,
+    borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, marginRight: 12},
+  lineNumber: {fontFamily: mono, fontSize: 12, lineHeight: LINE_HEIGHT, color: colors.faint, fontVariant: ['tabular-nums']},
+  lineNumberHighlighted: {color: colors.link, fontWeight: '600'},
+  codeLine: {fontFamily: mono, fontSize: 13, lineHeight: LINE_HEIGHT, color: colors.text},
+  codeLineWrap: {flex: 1, minWidth: 0},
+}));

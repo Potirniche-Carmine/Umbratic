@@ -1,0 +1,64 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {detectLanguage, parseFileRef, tokenizeCode} from '../../packages/app/src/syntax.ts';
+
+test('parseFileRef extracts path, line, and line range while keeping Windows drive letters', () => {
+  assert.deepEqual(parseFileRef('src/engine.rs:120'), {path: 'src/engine.rs', line: 120});
+  assert.deepEqual(parseFileRef('src/engine.rs:120:14'), {path: 'src/engine.rs', line: 120});
+  assert.deepEqual(parseFileRef('packages/app/src/App.tsx#L42'), {path: 'packages/app/src/App.tsx', line: 42, endLine: undefined});
+  assert.deepEqual(parseFileRef('packages/app/src/App.tsx#L42-L58'), {path: 'packages/app/src/App.tsx', line: 42, endLine: 58});
+  assert.deepEqual(parseFileRef('C:\\Users\\dev\\App.tsx:18'), {path: 'C:\\Users\\dev\\App.tsx', line: 18});
+  assert.deepEqual(parseFileRef('CHANGELOG.md'), {path: 'CHANGELOG.md'});
+});
+
+test('detectLanguage recognizes file extensions, bare filenames, and Markdown fence tags', () => {
+  assert.equal(detectLanguage('packages/app/src/App.tsx:42'), 'ts');
+  assert.equal(detectLanguage('crates/umbratic-engine/src/engine.rs'), 'rust');
+  assert.equal(detectLanguage('CHANGELOG.md'), 'markdown');
+  assert.equal(detectLanguage('Cargo.toml'), 'toml');
+  assert.equal(detectLanguage('Main.cpp'), 'c');
+  assert.equal(detectLanguage('Dockerfile'), 'shell');
+  assert.equal(detectLanguage('python'), 'python');
+  assert.equal(detectLanguage('unknown.xyz'), 'plain');
+});
+
+test('tokenizeCode highlights keywords, strings, comments, numbers, types, and functions across lines', () => {
+  const sample = [
+    '/* multi-line',
+    '   comment */',
+    'export function greet(user: User): string {',
+    '  const count = 42; // inline',
+    '  return `Hello ${user.name}`;',
+    '}',
+  ].join('\n');
+  const lines = tokenizeCode(sample, 'ts');
+  assert.equal(lines.length, 6);
+  assert.deepEqual(lines[0], [{text: '/* multi-line', kind: 'comment'}]);
+  assert.deepEqual(lines[1], [{text: '   comment */', kind: 'comment'}]);
+  assert.ok(lines[2].some(t => t.text === 'export' && t.kind === 'keyword'));
+  assert.ok(lines[2].some(t => t.text === 'greet' && t.kind === 'function'));
+  assert.ok(lines[2].some(t => t.text === 'User' && t.kind === 'type'));
+  assert.ok(lines[2].some(t => t.text === 'string' && t.kind === 'type'));
+  assert.ok(lines[3].some(t => t.text === '42' && t.kind === 'number'));
+  assert.ok(lines[3].some(t => t.text === '// inline' && t.kind === 'comment'));
+  assert.ok(lines[4].some(t => t.text === '`Hello ${user.name}`' && t.kind === 'string'));
+  // Exact source text is preserved losslessly across every line.
+  assert.equal(lines.map(row => row.map(t => t.text).join('')).join('\n'), sample);
+});
+
+test('tokenizeCode handles Rust lifetimes, macros, attributes, and JSON keys cleanly', () => {
+  const rust = '#[derive(Debug)]\npub fn read<\'a>(path: &\'a str) -> Result<String, ()> {\n    println!("ok");\n}';
+  const rustLines = tokenizeCode(rust, 'rust');
+  assert.ok(rustLines[0].some(t => t.text === '#[' && t.kind === 'tag'));
+  assert.ok(rustLines[1].some(t => t.text === "'a" && t.kind === 'type'));
+  assert.ok(rustLines[2].some(t => t.text === 'println!' && t.kind === 'function'));
+  assert.equal(rustLines.map(row => row.map(t => t.text).join('')).join('\n'), rust);
+
+  const json = '{\n  "version": "0.1.0",\n  "count": 3,\n  "enabled": true\n}';
+  const jsonLines = tokenizeCode(json, 'json');
+  assert.ok(jsonLines[1].some(t => t.text === '"version"' && t.kind === 'property'));
+  assert.ok(jsonLines[1].some(t => t.text === '"0.1.0"' && t.kind === 'string'));
+  assert.ok(jsonLines[2].some(t => t.text === '3' && t.kind === 'number'));
+  assert.ok(jsonLines[3].some(t => t.text === 'true' && t.kind === 'keyword'));
+  assert.equal(jsonLines.map(row => row.map(t => t.text).join('')).join('\n'), json);
+});
