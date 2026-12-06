@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -63,6 +63,7 @@ fn from_word<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
 impl Store {
     pub fn open(file: &Path) -> Result<Store> {
         let db = Connection::open(file).map_err(failed)?;
+        db.busy_timeout(Duration::from_secs(5)).map_err(failed)?;
         db.execute_batch(
             "pragma journal_mode = wal;
              pragma foreign_keys = on;
@@ -82,6 +83,23 @@ impl Store {
              create table if not exists settings (key text primary key, value text not null);",
         )
         .map_err(failed)?;
+        // An earlier Umbratic kept a `settings (key, payload)` table in the same SQLite file. Move it aside so the
+        // current engine gets its own `settings (key, value)` table without losing the old rows.
+        let has_setting_value: bool =
+            db.query_row("select count(*) from pragma_table_info('settings') where name = 'value'", [], |row| row.get(0)).map_err(failed)?;
+        if !has_setting_value {
+            let has_legacy: bool = db
+                .query_row("select count(*) from sqlite_master where type = 'table' and name = 'legacy_settings'", [], |row| row.get(0))
+                .map_err(failed)?;
+            let sql = if has_legacy {
+                "drop table settings;
+                 create table settings (key text primary key, value text not null);"
+            } else {
+                "alter table settings rename to legacy_settings;
+                 create table settings (key text primary key, value text not null);"
+            };
+            db.execute_batch(sql).map_err(failed)?;
+        }
         // What an agent was last told of its teammates, kept since a session can outlive a change of team.
         let has_roster: bool =
             db.query_row("select count(*) from pragma_table_info('sessions') where name = 'roster'", [], |row| row.get(0)).map_err(failed)?;
@@ -422,5 +440,28 @@ mod tests {
         assert_eq!(store.session("w", LEAD, ProviderId::Claude).unwrap(), None);
         assert_eq!(store.session("w", "worker-1", ProviderId::Claude).unwrap(), None);
         assert_eq!(store.setting("settings").unwrap().as_deref(), Some(r#"{"reviewRounds":2}"#));
+    }
+
+    /// A database left behind by the earlier Umbratic had `settings (key, payload)` instead of `(key, value)`.
+    /// Opening it moves the old table aside instead of failing startup.
+    #[test]
+    fn opens_over_legacy_settings_table() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("umbratic.sqlite");
+        Connection::open(&file)
+            .unwrap()
+            .execute_batch(
+                r#"create table settings (key text primary key not null, payload text not null);
+                   insert into settings values ('app', '{"harnessProfile":"engineering"}');"#,
+            )
+            .unwrap();
+
+        let store = Store::open(&file).unwrap();
+        assert_eq!(store.setting("settings").unwrap(), None);
+        store.set_setting("settings", r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(store.setting("settings").unwrap().as_deref(), Some(r#"{"theme":"dark"}"#));
+        let legacy: String =
+            store.db().query_row("select payload from legacy_settings where key = 'app'", [], |row| row.get(0)).unwrap();
+        assert_eq!(legacy, r#"{"harnessProfile":"engineering"}"#);
     }
 }
