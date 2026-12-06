@@ -240,7 +240,7 @@ impl Engine {
                 let team = self.seated(&stored.team, settings.max_workers);
                 Workstream {
                     working: working.contains(&stored.id),
-                    team: Team { agents: agents(&team, settings.max_workers, providers::agent_name), access: team.access, auto: team.auto },
+                    team: Team { agents: agents(&team, providers::agent_name), access: team.access, auto: team.auto },
                     id: stored.id,
                     folder_id: stored.folder_id,
                     name: stored.name,
@@ -280,11 +280,6 @@ impl Engine {
         let settings: Settings = serde_json::from_value(merged).map_err(|_| "Those settings cannot be kept.".to_owned())?;
         settings.check()?;
         self.store.set_setting(SETTINGS, &serde_json::to_string(&settings).map_err(|error| error.to_string())?)?;
-        // A lower cap shortens the teams that have more workers, so a team is stored as it works and is shown.
-        for mut stored in self.store.workstreams()?.into_iter().filter(|stored| stored.team.workers.len() > settings.max_workers) {
-            stored.team.workers.truncate(settings.max_workers);
-            self.store.set_team(&stored.id, &stored.team)?;
-        }
         self.changed();
         Ok(settings)
     }
@@ -438,9 +433,8 @@ impl Engine {
                 if kept.auto.is_some() || team.auto.is_some() {
                     team = TeamChoice { access: team.access, auto: team.auto, ..kept };
                 }
-                let most = self.settings()?.max_workers;
-                if team.workers.is_empty() || team.workers.len() > most {
-                    return Err(format!("A team has between 1 and {most} workers. Settings has the most a team can have."));
+                if team.workers.is_empty() || team.workers.len() > Settings::MOST_WORKERS {
+                    return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
                 }
                 self.store.set_team(&id, &team)?;
                 self.changed();
@@ -754,7 +748,7 @@ impl Engine {
         let stored = self.store.workstream(workstream_id)?;
         let folder = self.store.folder(&stored.folder_id)?;
         let settings = self.settings()?;
-        let team = agents(&self.seated(&stored.team, settings.max_workers), settings.max_workers, providers::agent_name);
+        let team = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
         let review_rounds = settings.review_rounds;
 
         let mut runs = held(&self.runs);
@@ -794,7 +788,7 @@ impl Engine {
         // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle.
         let _ = run.task.await;
         if let (true, Ok(stored)) = (say, self.store.workstream(workstream_id)) {
-            let lead = agents(&self.seated(&stored.team, 1), 0, providers::agent_name).remove(0);
+            let lead = agents(&self.seated(&stored.team, 1), providers::agent_name).remove(0);
             let draft = Draft {
                 workstream_id,
                 run_id: &run.id,

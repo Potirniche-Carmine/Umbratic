@@ -213,7 +213,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
           <Text accessibilityRole="alert" style={styles.error} onPress={actions.dismissError}>{error}</Text>
         </View></View>}
         {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
-          maxWorkers={settings.maxWorkers} autoFocus={!held && !settingsAt}
+          autoFocus={!held && !settingsAt}
           savedWidth={settings.composerWidth} onSaveWidth={composerWidth => actions.setSettings({composerWidth})}
           tips={{send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`, stop: tip('Stop the team', 'run.stop'), team: tip('Edit team', 'team.edit')}}
           onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)} onTeamEditor={onTeamEditor}

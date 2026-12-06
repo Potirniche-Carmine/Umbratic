@@ -299,7 +299,8 @@ pub struct Settings {
     pub theme: Theme,
     pub send_with_enter: bool,
     pub review_rounds: usize,
-    /// The most workers a team has. Lowering it shortens every team with more workers to its first ones.
+    /// The most workers an automatic team has. A team of the person's own has the ones they chose, up to
+    /// `MOST_WORKERS`.
     pub max_workers: usize,
     pub access: Access,
     pub check_updates: bool,
@@ -488,8 +489,8 @@ pub const USER: &str = "user";
 pub const LEAD: &str = "lead";
 pub const REVIEWER: &str = "reviewer";
 
-/// The agents of a team with their handles: the lead, `worker-1`… up to `most` workers, then `reviewer`.
-pub fn agents(team: &TeamChoice, most: usize, name: impl Fn(ProviderId) -> String) -> Vec<Agent> {
+/// The agents of a team with their handles: the lead, `worker-1`…, then `reviewer`.
+pub fn agents(team: &TeamChoice, name: impl Fn(ProviderId) -> String) -> Vec<Agent> {
     let seat = |handle: String, role, seat: &Seat| Agent {
         handle,
         role,
@@ -499,7 +500,7 @@ pub fn agents(team: &TeamChoice, most: usize, name: impl Fn(ProviderId) -> Strin
         effort: seat.effort.clone(),
     };
     let mut all = vec![seat(LEAD.into(), Role::Lead, &team.lead)];
-    all.extend(team.workers.iter().take(most).enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
+    all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
     all.extend(team.reviewer.iter().map(|reviewer| seat(REVIEWER.into(), Role::Reviewer, reviewer)));
     all
 }

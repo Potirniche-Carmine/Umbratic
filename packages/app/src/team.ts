@@ -8,6 +8,9 @@ export const ACCESS: {id: Access; label: string; means: string}[] = [
 ];
 
 /** How fast an automatic team works, as the team editor names it. */
+/** The most workers a team can have: `Settings::MOST_WORKERS` in the engine. */
+export const MOST_WORKERS = 8;
+
 export const SPEEDS: {id: Speed; label: string}[] = [{id: 'fast', label: 'Fast'}, {id: 'balanced', label: 'Balanced'}, {id: 'thorough', label: 'Thorough'}];
 
 /** "Lead", "Worker 1", "Reviewer": the tag beside an agent's name, from its handle. */

@@ -465,6 +465,10 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     let seated = seats(automatic);
     assert_eq!((seated.len(), seated[0].as_str(), seated[4].as_str()), (5, "lead claude fable medium", "reviewer antigravity stand-in-pro default"));
     assert!(seated[1..4].iter().enumerate().all(|(index, seat)| *seat == format!("worker-{} antigravity stand-in-pro default", index + 1)), "{seated:?}");
+    // Settings has the most workers of an automatic team.
+    ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;
+    assert_eq!(seats(&ask(&engine, "snapshot", json!({})).await["workstreams"][0]["team"]).len(), 3);
+    ask(&engine, "settings.set", json!({"maxWorkers": 3})).await;
     // The person chooses the CLI of the lead and of the workers, and how fast the team works: the models are not
     // theirs to choose, the reviewer stays off the lead's CLI, and the seats sent with that are not read.
     let unread = json!({"provider": "grok", "model": "grok-small", "effort": "low"});
@@ -631,19 +635,23 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     assert_eq!(asked.len(), 2);
     assert_eq!((asked[0]["from"].as_str(), &asked[0]["to"]), (Some("user"), &json!(["lead"])));
 
-    // The most workers a team has is a setting: lowering it shortens a team with more, as it is stored too, and the
-    // The lead, whose session goes on, is told its team changed at its next turn, once.
+    // A team of the person's own has the workers they chose, whatever Settings has as the most of an automatic one,
+    // and at most eight. The lead, whose session goes on, is told its team changed at its next turn, once.
     let handles =
         |snapshot: &Value| snapshot["workstreams"][0]["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["handle"].clone()).collect::<Vec<_>>();
     let retold =
         |roster: &str| std::fs::read_to_string(state.join("prompts")).unwrap().matches(&format!("The team changed. Your team is now: {roster}.")).count();
     assert_eq!(retold("@worker-1, @reviewer"), 0);
     ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;
-    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["lead", "worker-1", "reviewer"]);
-    let refused = engine.call("workstreams.setTeam", &json!({"id": workstream, "team": team})).await.unwrap_err();
-    assert_eq!(refused, "A team has between 1 and 1 workers. Settings has the most a team can have.");
+    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["lead", "worker-1", "worker-2", "reviewer"]);
     assert!(engine.call("settings.set", &json!({"maxWorkers": 9})).await.is_err());
-    ask(&engine, "settings.set", json!({"maxWorkers": 6})).await;
+    let with = |workers: usize| {
+        let mut team = team.clone();
+        team["workers"] = json!(vec![team["workers"][0].clone(); workers]);
+        json!({"id": workstream, "team": team})
+    };
+    assert_eq!(engine.call("workstreams.setTeam", &with(9)).await.unwrap_err(), "A team has between 1 and 8 workers.");
+    ask(&engine, "workstreams.setTeam", with(1)).await;
     assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["lead", "worker-1", "reviewer"]);
     request(&engine, &workstream, "Hello there").await;
     request(&engine, &workstream, "Hello again").await;

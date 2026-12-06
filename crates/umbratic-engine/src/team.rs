@@ -296,7 +296,7 @@ mod tests {
             access: Access::Auto,
             auto: None,
         };
-        agents(&team, 8, agent_name)
+        agents(&team, agent_name)
     }
 
     /// What one agent reads says nothing of who the others are: no CLI, no model, no maker, no effort.

@@ -7,7 +7,7 @@ import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {Popover, measure, type Rect} from './Menu';
 import type {Auto, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
-import {ACCESS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice} from './team';
+import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice} from './team';
 
 type Option = {id: string; label: string; disabled?: boolean; note?: string};
 
@@ -64,11 +64,10 @@ const ROLES = [{id: 'lead', role: 'lead', label: 'Lead'}, {id: 'workers', role: 
  * The team of the open workstream, above the team pill, and what it may do on this computer. On **Auto** the person
  * chooses only which of their connected CLIs leads, works and reviews, and how fast the team works: the engine
  * chooses each model, which is named beside its CLI. On **Custom** they choose the lead, the workers and the
- * reviewer, each a provider, a model and an effort. Every change is saved at once. `most` is how many workers
- * Settings lets a team have.
+ * reviewer, each a provider, a model and an effort. Every change is saved at once.
  */
-export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
-  anchor: Rect; team: Team; providers: Provider[]; most: number; onChange: (team: TeamChoice) => void; onClose: () => void;
+export function TeamEditor({anchor, team, providers, onChange, onClose}: {
+  anchor: Rect; team: Team; providers: Provider[]; onChange: (team: TeamChoice) => void; onClose: () => void;
 }) {
   const styles = useStyles();
   const choice = teamChoice(team);
@@ -136,10 +135,10 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
     {choice.workers.map((seat, index) => row(`worker-${index}`, `Worker ${index + 1}`, seat,
       next => update({workers: choice.workers.map((item, at) => (at === index ? next : item))}),
       choice.workers.length > 1 ? () => update({workers: choice.workers.filter((_, at) => at !== index)}) : undefined))}
-    {/* At the most workers Settings allows the button stays, dimmed, so the rows under it keep their place. */}
+    {/* At the most workers a team can have the button stays, dimmed, so the rows under it keep their place. */}
     <View style={styles.add}>
-      <Button label="Add worker" icon="plus" quiet disabled={choice.workers.length >= most}
-        accessibilityLabel={choice.workers.length >= most ? `Add worker. Settings allows a team ${most}` : 'Add worker'}
+      <Button label="Add worker" icon="plus" quiet disabled={choice.workers.length >= MOST_WORKERS}
+        accessibilityLabel={choice.workers.length >= MOST_WORKERS ? `Add worker. A team has at most ${MOST_WORKERS}` : 'Add worker'}
         onPress={() => update({workers: [...choice.workers, choice.workers[choice.workers.length - 1] ?? firstSeat()]})} />
     </View>
     <View style={styles.rule} />

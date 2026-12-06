@@ -10,7 +10,7 @@ import {appleKeys} from './keys';
 import type {ProviderId, Settings, Snapshot, Theme} from './protocol';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
-import {ACCESS} from './team';
+import {ACCESS, MOST_WORKERS} from './team';
 import {themed, useTheme} from './theme';
 import {UpdateSettings} from './UpdateSettings';
 
@@ -23,7 +23,7 @@ const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
 const ROUNDS = [1, 2, 3, 4, 5].map(id => ({id, label: String(id)}));
-const WORKERS = [1, 2, 3, 4, 5, 6, 7, 8].map(id => ({id, label: String(id)}));
+const WORKERS = Array.from({length: MOST_WORKERS}, (_, index) => ({id: index + 1, label: String(index + 1)}));
 const RELEASES = 'https://github.com/Potirniche-Carmine/umbratic-releases/releases';
 
 /** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
@@ -81,7 +81,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       <Row label="Review rounds" caption="How often the reviewer may send a worker's result back before the lead gets it unchecked.">
         <Segmented label="Review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />
       </Row>
-      <Row label="Most workers" caption="How many workers a team can have. The lead decides how many of them a request needs.">
+      <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
         <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
       </Row>
       <Row label="New teams start with" caption={access.means} lines={2} last>

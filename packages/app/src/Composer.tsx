@@ -35,8 +35,6 @@ export type ComposerHandle = {focus: () => void; toggleTeam: () => void};
  */
 export const Composer = forwardRef<ComposerHandle, {
   workstream: Workstream; providers: Provider[]; sendWithEnter: boolean;
-  /** How many workers Settings lets a team have. */
-  maxWorkers: number;
   /** Focus the message field when this workstream opens. */
   autoFocus?: boolean;
   /** Tooltips, with the shortcuts as they are now. */
@@ -54,7 +52,7 @@ export const Composer = forwardRef<ComposerHandle, {
   onSaveWidth?: (width: number) => void;
   /** The team editor opened or closed: while it is open, shortcuts are held. */
   onTeamEditor?: (open: boolean) => void;
-}>(function Composer({workstream, providers, sendWithEnter, maxWorkers, autoFocus, tips, onSend, onStop, onSetTeam, onPickFile, onAskLimits, onOpenProvider, savedWidth, onSaveWidth, onTeamEditor}, ref) {
+}>(function Composer({workstream, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam, onPickFile, onAskLimits, onOpenProvider, savedWidth, onSaveWidth, onTeamEditor}, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const screen = useWindowDimensions();
   const [trayWidth, setTrayWidth] = useState(0);
@@ -228,7 +226,7 @@ export const Composer = forwardRef<ComposerHandle, {
           </Hoverable></Tip>}
       </View>
     </View>
-    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} most={maxWorkers} onChange={onSetTeam} onClose={() => setTeamAnchor(null)} />}
+    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} onChange={onSetTeam} onClose={() => setTeamAnchor(null)} />}
   </View>;
 });
 
