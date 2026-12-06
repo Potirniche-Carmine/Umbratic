@@ -135,9 +135,11 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The CLIs that are signed in, each with the models it lists: what an automatic team can sit on.
+/// The CLIs that are signed in, each with the models it lists and the limits it reports: what an automatic team
+/// can sit on.
 fn connected(providers: &[Provider]) -> Vec<auto::Connected<'_>> {
-    providers.iter().filter(|provider| provider.signed_in).map(|provider| (provider.id, provider.models.as_slice())).collect()
+    let signed_in = providers.iter().filter(|provider| provider.signed_in);
+    signed_in.map(|provider| auto::Connected { id: provider.id, models: &provider.models, limits: &provider.limits }).collect()
 }
 
 fn given<T: DeserializeOwned>(params: &Value, key: &str) -> Answer<T> {

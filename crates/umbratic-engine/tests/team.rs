@@ -162,7 +162,7 @@ esac
 case "$*" in *--input-format*)
   echo '{"type":"system","subtype":"init","session_id":"asked"}'
   while read -r line; do
-    case "$line" in *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"limits","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":30,"utilization_precise":30.5,"resets_at":"2030-03-17T17:46:40+00:00"},"seven_day":{"utilization":6,"resets_at":"2030-03-22T08:53:20Z"}}}}}' ;; esac
+    case "$line" in *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"limits","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":30,"utilization_precise":30.5,"resets_at":"2030-03-17T17:46:40+00:00"},"seven_day":{"utilization":6,"resets_at":"2030-03-22T08:53:20Z"},"model_scoped":[{"display_name":"Fable","utilization":21,"resets_at":"2030-03-22T08:53:20Z"}]}}}}' ;; esac
   done
   exit 0 ;;
 esac
@@ -412,6 +412,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
             {"id": "gpt-small", "label": "GPT Small", "efforts": ["low"]},
         ])
     );
+    assert_eq!(models(0), ["opus", "fable", "sonnet", "haiku"]);
     assert_eq!(providers[0]["models"][3], json!({"id": "haiku", "label": "Haiku", "efforts": ["low", "medium", "high", "xhigh", "max"]}));
     assert_eq!(providers[2]["models"][0]["efforts"], json!([]));
     assert_eq!((&providers[3]["name"], &providers[3]["version"]), (&json!("Grok Build"), &json!("9.9.9")));
@@ -424,7 +425,11 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     ask(&engine, "providers.limits", json!({"provider": "claude"})).await;
     assert_eq!(
         limits(&engine, 0).await,
-        json!([{"minutes": 300, "used": 30.5, "resetsAt": 1900000000}, {"minutes": 10080, "used": 6.0, "resetsAt": 1900400000}])
+        json!([
+            {"minutes": 300, "used": 30.5, "resetsAt": 1900000000},
+            {"minutes": 10080, "used": 6.0, "resetsAt": 1900400000},
+            {"minutes": 10080, "used": 21.0, "resetsAt": 1900400000, "label": "Fable weekly limit"},
+        ])
     );
 
     // Looking for updates finds the one CLI whose maker has a newer version, and updating it is the CLI's own.
@@ -448,8 +453,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     let snapshot = ask(&engine, "snapshot", json!({})).await;
     let workstream = snapshot["workstreams"][0]["id"].as_str().unwrap().to_owned();
     std::fs::write(state.join("folder"), snapshot["folders"][0]["path"].as_str().unwrap()).unwrap();
-    // That team is automatic: the lead on the best CLI that is signed in, as many workers as Settings allows on the
-    // best one for them, and the reviewer on another CLI than theirs.
+    // That team is automatic: the lead on the best CLI that is signed in, on Fable because the account reports a
+    // limit for it, as many workers as Settings allows on the best CLI for them, and the reviewer on another CLI
+    // than theirs.
     let seats = |team: &Value| {
         let seat = |agent: &Value| ["handle", "provider", "model", "effort"].map(|field| agent[field].as_str().unwrap().to_owned()).join(" ");
         team["agents"].as_array().unwrap().iter().map(seat).collect::<Vec<_>>()
@@ -537,7 +543,11 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     // which joins what it answered before, one is asked after its turn, and one tells no other program.
     assert_eq!(
         limits(&engine, 0).await,
-        json!([{"minutes": 300, "used": 42.0, "resetsAt": 1900000000}, {"minutes": 10080, "used": 6.0, "resetsAt": 1900400000}])
+        json!([
+            {"minutes": 300, "used": 42.0, "resetsAt": 1900000000},
+            {"minutes": 10080, "used": 6.0, "resetsAt": 1900400000},
+            {"minutes": 10080, "used": 21.0, "resetsAt": 1900400000, "label": "Fable weekly limit"},
+        ])
     );
     assert_eq!(
         limits(&engine, 1).await,

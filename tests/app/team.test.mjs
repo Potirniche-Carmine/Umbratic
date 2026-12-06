@@ -52,5 +52,7 @@ test('an automatic team says what each CLI does on it', () => {
   assert.equal(seatsOn(seated, 'antigravity', providers), 'Workers on Gemini 4 Neon');
   assert.equal(seatsOn(seated, 'codex', providers), '');
   const alone = {...seated, agents: seated.agents.map(item => ({...item, provider: 'claude', model: item.role === 'worker' ? 'haiku' : 'fable'}))};
-  assert.equal(seatsOn(alone, 'claude', providers), 'Lead, workers and reviewer');
+  assert.equal(seatsOn(alone, 'claude', providers), 'Lead and reviewer on Fable, workers on Haiku');
+  const same = {...seated, agents: seated.agents.map(item => ({...item, provider: 'claude', model: 'fable'}))};
+  assert.equal(seatsOn(same, 'claude', providers), 'Lead, workers and reviewer on Fable');
 });

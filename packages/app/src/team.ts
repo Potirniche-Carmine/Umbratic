@@ -39,17 +39,21 @@ export function teamChoice(team: Team): TeamChoice {
   };
 }
 
-/** What a CLI does on a team, as the team editor says it of an automatic one: "Lead and reviewer on Fable". Empty
- * when it has no seat. */
+/** What a CLI does on a team, as the team editor says it of an automatic one: "Lead and reviewer on Fable, workers
+ * on Opus". Empty when it has no seat. */
 export function seatsOn(team: Team, provider: ProviderId, providers: Provider[]): string {
-  const seats = team.agents.filter(agent => agent.provider === provider);
-  const roles = (['lead', 'worker', 'reviewer'] as const).filter(role => seats.some(agent => agent.role === role))
-    .map(role => (role === 'worker' ? 'workers' : role));
-  if (!roles.length) return '';
-  const listed = roles.length > 2 ? `${roles.slice(0, -1).join(', ')} and ${roles[roles.length - 1]}` : roles.join(' and ');
-  const models = [...new Set(seats.map(agent => resolvedModel(agent, providers)?.label ?? ''))];
-  const said = listed.charAt(0).toUpperCase() + listed.slice(1);
-  return models.length === 1 && models[0] ? `${said} on ${models[0]}` : said;
+  const on: {model: string; roles: string[]}[] = [];
+  for (const agent of orderedAgents(team)) {
+    if (agent.provider !== provider) continue;
+    const model = resolvedModel(agent, providers)?.label ?? '';
+    const role = agent.role === 'worker' ? 'workers' : agent.role;
+    const same = on.find(item => item.model === model);
+    if (!same) on.push({model, roles: [role]});
+    else if (!same.roles.includes(role)) same.roles.push(role);
+  }
+  const listed = (roles: string[]) => (roles.length > 2 ? `${roles.slice(0, -1).join(', ')} and ${roles[roles.length - 1]}` : roles.join(' and '));
+  const said = on.map(item => (item.model ? `${listed(item.roles)} on ${item.model}` : listed(item.roles))).join(', ');
+  return said.charAt(0).toUpperCase() + said.slice(1);
 }
 
 /** Agents ordered strictly by role: lead first, workers in seat order, the reviewer last. */

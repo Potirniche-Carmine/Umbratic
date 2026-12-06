@@ -379,12 +379,12 @@ pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
 async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Model>> {
     let model = |id: &str, label: &str, efforts: Vec<String>| Model { id: id.to_owned(), label: label.to_owned(), efforts };
     match id {
-        // Claude Code names its newest models by these aliases and has no command that lists them. Each takes the
-        // efforts of `claude --effort`.
+        // Claude Code names its newest models by these aliases and has no command that lists them: the one it uses
+        // by default first, as the other CLIs list theirs. Each takes the efforts of `claude --effort`.
         ProviderId::Claude => {
             let efforts = || ["low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec();
             Some(
-                [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                [("opus", "Opus"), ("fable", "Fable"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
                     .iter()
                     .map(|(id, label)| model(id, label, efforts()))
                     .collect(),
