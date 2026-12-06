@@ -1,14 +1,14 @@
 import React, {memo, useEffect, useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
-import {mono, roleToneOrNull, type Colors} from './colors';
+import {mono} from './colors';
 import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {themed, useTheme} from './theme';
 
 /**
  * The part of Markdown agents write in chat, drawn with plain Text: paragraphs, **bold**, *italic*, `code`, fenced
- * code, lists, headings as bold lines, links as their text, and @handle mentions tinted. Written here rather than
- * taken from a library so it stays small and draws the same on every host.
+ * code, lists, headings as bold lines, links as their text, and a teammate's @handle as a chip that opens what it
+ * did. Written here rather than taken from a library so it stays small and draws the same on every host.
  */
 type Block =
   | {type: 'paragraph'; text: string}
@@ -64,8 +64,11 @@ const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n
 
 type InlineStyles = {code: TextStyle; bold: TextStyle; italic: TextStyle; mention: TextStyle};
 
+/** The handles a team has: only these are a teammate's name in a text, not any word after an @. */
+const HANDLE = /^(orchestrator|qa|worker-\d+)$/;
+
 /** The runs of a line of text, each drawn with its style. */
-export function inline(text: string, styles: InlineStyles, key = '', onMentionPress?: (handle: string) => void, colors?: Colors): ReactNode[] {
+export function inline(text: string, styles: InlineStyles, key = '', onMentionPress?: (handle: string) => void): ReactNode[] {
   const out: ReactNode[] = [];
   let at = 0;
   for (const match of text.matchAll(INLINE)) {
@@ -73,17 +76,17 @@ export function inline(text: string, styles: InlineStyles, key = '', onMentionPr
     const token = match[0];
     // An @ inside a word (an e-mail address) is not a mention; an _ inside a word is not italic.
     if ((match[6] || match[4]) && start > 0 && /\w/.test(text[start - 1])) continue;
+    if (match[6] && !HANDLE.test(token.slice(1).toLowerCase())) continue;
     if (start > at) out.push(text.slice(at, start));
     const id = `${key}${start}`;
     if (match[1]) out.push(<Text key={id} style={styles.code}>{token.slice(1, -1)}</Text>);
-    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress, colors)}</Text>);
-    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress, colors)}</Text>);
+    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress)}</Text>);
+    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress)}</Text>);
     else if (match[5]) out.push(token.slice(1, token.indexOf('](')));
     else {
       const handle = token.slice(1).toLowerCase();
-      const tone = colors ? roleToneOrNull(handle, colors) : null;
       out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(handle) : undefined}
-        style={[styles.mention, tone && {color: tone.text, backgroundColor: tone.tint}]}>
+        style={[styles.mention, onMentionPress && cursorStyle('pointer')]}>
         {`\u00A0${token}\u00A0`}
       </Text>);
     }
@@ -118,8 +121,8 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
         onHoverIn={() => setCopyHovered(true)} onHoverOut={() => setCopyHovered(false)}
         style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), (hovered || copyHovered || copied) && styles.copyBtnVisible,
           copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7, transform: [{scale: 0.95}]}]}>
-        <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.pass : colors.muted} size={12} />
-        <Text selectable={false} style={[styles.copyText, copied && {color: colors.pass}]}>{copied ? 'Copied' : 'Copy'}</Text>
+        <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={12} />
+        <Text selectable={false} style={[styles.copyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
       </Pressable>
     </View>
     <View style={styles.codeInner}>
@@ -129,19 +132,19 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
 }
 
 export const Markdown = memo(function Markdown({body, style, onMentionPress}: {body: string; style?: StyleProp<TextStyle>; onMentionPress?: (handle: string) => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
+  const styles = useStyles();
   const blocks = parseBlocks(body);
   return <View style={styles.root}>
     {blocks.map((block, index) => {
       const gap = index === 0 ? 0 : block.type === 'list' ? 2 : block.type === 'heading' ? 12 : 10;
       switch (block.type) {
-        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, colors)}</Text>;
-        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, colors)}</Text>;
+        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
+        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
         case 'code': return <CodeBlock key={index} text={block.text} lang={block.lang} marginTop={gap} />;
         case 'list': return <View key={index} style={{marginTop: gap, gap: 2}}>
           {block.items.map((item, row) => <View key={row} style={styles.item}>
             <Text selectable={false} style={[styles.text, styles.listText, style, styles.marker, block.ordered && styles.number]}>{block.ordered ? item.marker : '•'}</Text>
-            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress, colors)}</Text>
+            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress)}</Text>
           </View>)}
         </View>;
       }
@@ -151,12 +154,12 @@ export const Markdown = memo(function Markdown({body, style, onMentionPress}: {b
 
 const useStyles = themed(colors => StyleSheet.create({
   root: {minWidth: 0, flexShrink: 1},
-  text: {fontSize: 15.5, lineHeight: 23, color: colors.text, flexShrink: 1},
+  text: {fontSize: 15, lineHeight: 22, color: colors.text, flexShrink: 1},
   paragraph: {maxWidth: 860},
   bold: {fontWeight: '600'},
   italic: {fontStyle: 'italic'},
   code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text},
-  mention: {color: colors.mentionText, backgroundColor: colors.mention, fontWeight: '600', borderRadius: 4},
+  mention: {color: colors.text, backgroundColor: colors.tag, fontWeight: '500', borderRadius: 4},
   codeBlock: {backgroundColor: colors.code, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden'},
   codeBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 12, paddingRight: 6, paddingTop: 5, paddingBottom: 2},
   codeLang: {fontSize: 11, fontWeight: '500', color: colors.muted, textTransform: 'lowercase'},
@@ -166,7 +169,7 @@ const useStyles = themed(colors => StyleSheet.create({
   codeInner: {paddingHorizontal: 12, paddingTop: 2, paddingBottom: 10},
   codeText: {fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.text},
   // A list sits a step smaller than the paragraph that leads into it, as in the design.
-  listText: {fontSize: 14.5, lineHeight: 22},
+  listText: {fontSize: 14.5, lineHeight: 21},
   item: {flexDirection: 'row'},
   marker: {width: 14, paddingLeft: 1},
   number: {width: 22},

@@ -112,7 +112,7 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
           <Hoverable accessibilityRole="link" accessibilityLabel="Open Umbratic on GitHub" onPress={() => openLink(REPOSITORY)}
             style={({hovered}) => [styles.link, hovered && {opacity: 0.7}]}>
             <Text style={styles.linkText}>github.com/Potirniche-Carmine/Umbratic</Text>
-            <Icon name="external" color={colors.mentionText} size={13} />
+            <Icon name="external" color={colors.muted} size={13} />
           </Hoverable>
         </Row>
       </Group>
@@ -289,13 +289,13 @@ const useStyles = themed(colors => StyleSheet.create({
   profileRow: {flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 260},
   profileValue: {fontSize: 13.5, color: colors.secondary, flexShrink: 1},
   link: {flexDirection: 'row', alignItems: 'center', gap: 5},
-  linkText: {fontSize: 14, color: colors.mentionText},
+  linkText: {fontSize: 14, color: colors.text},
   shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},
   reset: {width: 24, height: 24},
   record: {minWidth: 128, height: 30, borderRadius: 8, paddingHorizontal: 6, alignItems: 'flex-end', justifyContent: 'center',
     borderWidth: StyleSheet.hairlineWidth, borderColor: 'transparent'},
-  recording: {borderColor: colors.mentionText, backgroundColor: colors.mention, alignItems: 'center'},
-  press: {fontSize: 13, color: colors.mentionText},
+  recording: {borderColor: colors.text, backgroundColor: colors.fill, alignItems: 'center'},
+  press: {fontSize: 13, color: colors.text},
   off: {fontSize: 13, color: colors.muted, paddingRight: 4},
   fixedCaps: {minWidth: 128, paddingHorizontal: 6, alignItems: 'flex-end'},
   capsRow: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 6},

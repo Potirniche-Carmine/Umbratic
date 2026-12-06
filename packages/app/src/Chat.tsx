@@ -1,14 +1,14 @@
 import React, {memo, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
-import {Avatar, AvatarStack} from './Avatar';
-import {roleTone} from './colors';
+import {Animated, Easing, ScrollView, StyleSheet, Text, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
-import {AnimatedChevron, Hoverable, Tip} from './controls';
-import {cursorStyle, noFocusRing, useHoverCursor} from './host';
+import {Hoverable} from './controls';
+import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
+import {Arrive} from './motion';
 import type {Activity, Agent, Message, Workstream} from './protocol';
-import {groupRuns, pillAnchor, pillText, review, subAgents, type Run} from './runs';
+import {chosen, groupRuns, names, question, timeline, type Moment} from './runs';
 import {authorLabel, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
@@ -16,93 +16,20 @@ import {TITLE_HEIGHT} from './TitleBar';
 export const CHAT_WIDTH = 960;
 /** A message's width, its face included: fills the chat column cleanly. */
 const TEXT_WIDTH = 920;
+const FACE = 28;
+/** From the column's edge to where the words start: the face and the space after it. */
+const GUTTER = FACE + 10;
 
-/** Colorblind-safe role badge pairing a distinct accent dot, tinted pill, and explicit label. */
-export function RoleBadge({handle, label}: {handle: string; label?: string}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const tone = roleTone(handle, colors);
-  return <View style={[styles.roleBadge, {backgroundColor: tone.tint, borderColor: tone.border}]}>
-    <View style={[styles.roleDot, {backgroundColor: tone.accent}]} />
-    <Text selectable={false} numberOfLines={1} style={[styles.roleBadgeText, {color: tone.text}]}>{label ?? roleLabel(handle)}</Text>
-  </View>;
-}
-
-/** Colorblind-safe QA verdict badge pairing an icon, high-contrast tint, and explicit status label. */
-export function VerdictBadge({passed, label}: {passed: boolean; label?: string}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const tone = passed ? colors.verdict.pass : colors.verdict.fail;
-  return <View style={[styles.verdictBadge, {backgroundColor: tone.tint, borderColor: tone.border}]}>
-    <Icon name={passed ? 'circleCheck' : 'circleAlert'} color={tone.accent} size={12} stroke={2.1} />
-    <Text selectable={false} numberOfLines={1} style={[styles.verdictText, {color: tone.text}]}>
-      {label ?? (passed ? 'Passed' : 'Needs rework')}
-    </Text>
-  </View>;
-}
-
-/** A name, with a role-colored tag after it for an agent. */
-export function NameLine({name, tag, handle}: {name: string; tag?: string; handle?: string}) {
-  const styles = useStyles();
-  return <View style={styles.header}>
-    <Text selectable={false} numberOfLines={1} style={styles.name}>{name}</Text>
-    {tag ? (handle
-      ? <RoleBadge handle={handle} label={tag} />
-      : <View style={styles.tag}><Text selectable={false} style={styles.tagText}>{tag}</Text></View>) : null}
-  </View>;
-}
-
-/** One message of the main chat: the face, the name, and under the name the body. */
-export const ChatMessage = memo(function ChatMessage({message, userName, onMentionPress}: {
-  message: Message; userName?: string; onMentionPress?: (handle: string) => void;
-}) {
-  const styles = useStyles();
-  const author = message.author;
-  const sender = author?.name ?? (userName?.trim() || 'You');
-  return <View style={styles.message}>
-    <Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} />
-    <View style={styles.content}>
-      <NameLine name={sender} tag={author ? authorLabel(author, message.from) : undefined} handle={author ? message.from : undefined} />
-      <View style={message.kind === 'error' && styles.error}>
-        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} onMentionPress={onMentionPress} />
-      </View>
-    </View>
-  </View>;
-});
-
-/** The pill under an answer that delegated: who worked on it and what QA said. Opens the run's threads. */
-function ThreadsPill({run, agents, tip, onPress}: {run: Run; agents: Agent[]; tip?: string; onPress: () => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const [hovered, setHovered] = useState(false);
-  useHoverCursor('pointer', hovered);
-  const handles = subAgents(run);
-  const providers = handles.map(handle => {
-    const written = run.messages.find(message => message.from === handle)?.author?.provider;
-    return written ?? agents.find(agent => agent.handle === handle)?.provider ?? null;
-  });
-  const verdict = review(run);
-  const count = handles.length;
-  const summary = `${count} sub-agent thread${count === 1 ? '' : 's'}`;
-  const label = pillText(run);
-  const pill = <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Open ${label}`} onPress={onPress}
-    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    style={({pressed}) => [styles.pill, cursorStyle('pointer'),
-      hovered && {backgroundColor: colors.fill, borderColor: colors.muted, transform: [{scale: 1.01}]},
-      pressed && {opacity: 0.78, transform: [{scale: 0.985}]}]}>
-    <AvatarStack providers={providers} ring={hovered ? colors.fill : colors.pill} />
-    <Text selectable={false} numberOfLines={1} style={styles.pillText}>{summary}</Text>
-    {verdict && <VerdictBadge passed={verdict.passed} label={verdict.passed ? `QA passed · ${verdict.by}` : 'QA flagged'} />}
-    <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={13} stroke={2} />
-  </Pressable>;
-  return tip ? <Tip text={tip}>{pill}</Tip> : pill;
-}
+type Step = Extract<Moment, {type: 'step'}>;
 
 /** A dot that breathes while the team works. */
 export function Pulse() {
   const styles = useStyles();
-  const value = useRef(new Animated.Value(0.3)).current;
+  const value = useRef(new Animated.Value(0.35)).current;
   useEffect(() => {
     const loop = Animated.loop(Animated.sequence([
       Animated.timing(value, {toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: false}),
-      Animated.timing(value, {toValue: 0.3, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: false}),
+      Animated.timing(value, {toValue: 0.35, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: false}),
     ]));
     loop.start();
     return () => loop.stop();
@@ -111,58 +38,137 @@ export function Pulse() {
 }
 
 /**
- * Under the newest message while the team works: a row for every seat of the team from the first moment, with what
- * the ones at work are doing and the others dimmed. The rows are there for the whole run and the dot of an agent at
- * work is on its face, so the rows and the chat above them hold still while agents start, change what they do and
- * finish.
+ * The choices under a question of the orchestrator's. Pressing one sends it as the person's answer. Once the person
+ * has answered, by a choice or in their own words, the choices stay as they were asked, with the one taken marked.
  */
-function LiveRows({activity, agents, onSelectAgent}: {
-  activity: Record<string, Activity>; agents: Agent[]; onSelectAgent?: (handle: string) => void;
-}) {
+function Choices({choices, answer, onChoose}: {choices: string[]; answer: string | null; onChoose?: (choice: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [hoveredHandle, setHoveredHandle] = useState<string | null>(null);
-  // Before the engine has said who is at work, the orchestrator is reading the message.
-  const started = agents.some(agent => activity[agent.handle]?.working);
-  return <View accessibilityRole="summary" accessibilityLabel="The team is working" style={styles.live}>
-    {agents.map(agent => {
-      const working = started ? !!activity[agent.handle]?.working : agent.handle === 'orchestrator';
-      const note = (started && activity[agent.handle]?.note) || (started ? 'Working' : 'Thinking');
-      const tone = roleTone(agent.handle, colors);
-      const isHovered = hoveredHandle === agent.handle;
-      return <Hoverable key={agent.handle} accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}`}
-        onHoverIn={() => setHoveredHandle(agent.handle)}
-        onHoverOut={() => setHoveredHandle(cur => (cur === agent.handle ? null : cur))}
-        onPress={() => onSelectAgent?.(agent.handle)}
-        style={({hovered, pressed}) => [styles.liveRow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-        <View style={working ? undefined : styles.liveFaceIdle}>
-          <Avatar provider={agent.provider} size={20} />
-          {working ? <View style={styles.badge}><Pulse /></View> : null}
-        </View>
-        <View style={[styles.roleDot, {backgroundColor: tone.accent, opacity: working ? 1 : 0.45}]} />
-        <Text selectable={false} numberOfLines={1} style={[styles.liveText, !working && styles.liveIdle]}>
-          <Text style={working ? [styles.liveWho, {color: tone.text}] : undefined}>{roleLabel(agent.handle)}</Text>{working ? ` · ${note}` : ''}
-        </Text>
-        {isHovered ? <AnimatedChevron hovered={isHovered} color={colors.muted} activeColor={colors.text} size={12} /> : null}
+  const open = answer === null && !!onChoose;
+  return <View accessibilityRole="radiogroup" style={styles.choices}>
+    {choices.map((choice, index) => {
+      const taken = answer !== null && chosen(choice) === answer.trim();
+      return <Hoverable key={index} accessibilityRole="radio" accessibilityLabel={choice} accessibilityState={{checked: taken, disabled: !open}} disabled={!open}
+        onPress={() => onChoose?.(chosen(choice))}
+        style={({hovered, pressed}) => [styles.choice, index > 0 && styles.choiceRule, open && hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+        <Text selectable={false} style={[styles.choiceText, !open && !taken && {color: colors.muted}]}>{choice}</Text>
+        {taken ? <Icon name="check" color={colors.text} size={14} stroke={2} /> : null}
       </Hoverable>;
     })}
   </View>;
 }
 
 /**
- * The main chat of the open workstream, newest at the bottom. It follows new messages while the person is at the
- * bottom, and leaves them where they are when they have scrolled up to read.
+ * One message of the main chat. `head` draws the face and the name over it: the first of several from the same
+ * sender has it, the ones after sit under it. `answer` is what the person wrote back next, or null when they have
+ * not yet.
  */
-export function Chat({workstream, messages, activity, userName, threadsTip, onOpenThreads, onMentionPress}: {
+const ChatMessage = memo(function ChatMessage({message, head, userName, answer, onChoose, onOpenAgent}: {
+  message: Message; head: boolean; userName?: string; answer: string | null; onChoose?: (choice: string) => void; onOpenAgent?: (handle: string) => void;
+}) {
+  const styles = useStyles();
+  const author = message.author;
+  const sender = author?.name ?? (userName?.trim() || 'You');
+  const asked = author && message.kind === 'message' ? question(message.body) : null;
+  return <View style={[styles.message, head ? styles.messageFirst : styles.messageNext]}>
+    {head ? <View style={styles.face}><Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} size={FACE} /></View> : null}
+    <View style={styles.content}>
+      {head ? <View style={styles.header}>
+        <Text selectable={false} numberOfLines={1} style={styles.name}>{sender}</Text>
+        {author ? <Text selectable={false} numberOfLines={1} style={styles.role}>{authorLabel(author, message.from)}</Text> : null}
+      </View> : null}
+      {asked ? <>
+        {asked.before ? <Markdown body={asked.before} onMentionPress={onOpenAgent} /> : null}
+        <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
+        <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
+      </> : <View style={message.kind === 'error' && styles.error}>
+        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} onMentionPress={onOpenAgent} />
+      </View>}
+    </View>
+  </View>;
+});
+
+/** One quiet line under the message that set the team to work, with its node on the line down from the face. It
+ * opens what it is about. */
+function Line({text, live, onPress}: {text: string; live?: boolean; onPress: () => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`${text}. Open the details`} onPress={onPress}
+    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+    style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
+    {live ? <View style={[styles.node, styles.nodeLive]}><Pulse /></View> : <View style={styles.node} />}
+    <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && {color: colors.text}]}>{text}</Text>
+    <View style={{opacity: hovered ? 1 : 0}}><Icon name="chevronRight" color={colors.muted} size={13} /></View>
+  </Hoverable>;
+}
+
+/** Who is at work now and on what, as the last line of the newest run. It keeps its place and its height while the
+ * agents start, change what they do and finish. */
+function LiveLine({activity, agents, onOpenAgent, onOpenThreads}: {
+  activity: Record<string, Activity>; agents: Agent[]; onOpenAgent: (handle: string) => void; onOpenThreads: () => void;
+}) {
+  const busy = agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle);
+  // Before the engine has said who is at work, the orchestrator is reading the message.
+  const text = busy.length > 1 ? `${names(busy)} are working`
+    : busy.length ? `${roleLabel(busy[0])} · ${activity[busy[0]]?.note || 'Working'}`
+      : 'Orchestrator · Thinking';
+  return <Line live text={text} onPress={() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'orchestrator'))} />;
+}
+
+/** What the chat draws, top to bottom: a message, or the steps between two of them. */
+type Block =
+  | {type: 'message'; key: string; message: Message; head: boolean; runId: string; answer: string | null}
+  | {type: 'steps'; key: string; steps: Step[]; runId: string; live: boolean};
+
+/**
+ * The main chat of the open workstream, newest at the bottom: what the person and the orchestrator wrote to each
+ * other, and under a message that set the team to work a line for each step it took. It follows new messages while
+ * the person is at the bottom, and leaves them where they are when they have scrolled up to read.
+ */
+export function Chat({workstream, messages, activity, userName, onSend, onOpenThreads, onOpenAgent}: {
   workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string;
-  threadsTip?: string; onOpenThreads: (runId: string) => void; onMentionPress?: (handle: string, runId?: string) => void;
+  onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
 }) {
   const styles = useStyles();
   const screen = useWindowDimensions();
   const scroll = useRef<ScrollView>(null);
   const atBottom = useRef(true);
-  const runs = useMemo(() => groupRuns(messages), [messages]);
   const agents = workstream?.team.agents ?? [];
   const working = !!workstream?.working;
+
+  const blocks = useMemo(() => {
+    const runs = groupRuns(messages);
+    const out: Block[] = [];
+    let before: Message | null = null;
+    runs.forEach((run, index) => {
+      for (const moment of timeline(run)) {
+        const last = out[out.length - 1];
+        if (moment.type === 'message') {
+          // What the person wrote next answers the question before it.
+          if (before && last?.type === 'message' && last.message === before && moment.message.from === 'user') last.answer = moment.message.body;
+          out.push({type: 'message', key: moment.message.id, message: moment.message, runId: run.id, answer: null,
+            head: !(last?.type === 'message' && last.message.from === moment.message.from)});
+          before = moment.message;
+        } else if (last?.type === 'steps' && last.runId === run.id) last.steps.push(moment);
+        else out.push({type: 'steps', key: `steps-${moment.key}`, steps: [moment], runId: run.id, live: false});
+      }
+      if (working && index === runs.length - 1) {
+        const last = out[out.length - 1];
+        if (last?.type === 'steps' && last.runId === run.id) last.live = true;
+        else out.push({type: 'steps', key: `steps-live-${run.id}-${out.length}`, steps: [], runId: run.id, live: true});
+      }
+    });
+    return out;
+  }, [messages, working]);
+
+  // What was here when the workstream opened is drawn in place; what comes after arrives.
+  const seen = useRef<{id: string | undefined; keys: Set<string> | null}>({id: undefined, keys: null});
+  if (seen.current.id !== workstream?.id) seen.current = {id: workstream?.id, keys: null};
+  const fresh = (key: string) => !!seen.current.keys && !seen.current.keys.has(key);
+  useEffect(() => {
+    if (!blocks.length && !seen.current.keys) return;
+    const keys = seen.current.keys ?? (seen.current.keys = new Set());
+    for (const block of blocks) { keys.add(block.key); if (block.type === 'steps') for (const step of block.steps) keys.add(step.key); }
+  }, [blocks]);
 
   useEffect(() => { atBottom.current = true; }, [workstream?.id]);
   const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -170,60 +176,64 @@ export function Chat({workstream, messages, activity, userName, threadsTip, onOp
     atBottom.current = contentOffset.y + layoutMeasurement.height >= contentSize.height - 40;
   };
 
-  if (!messages.length && !working) {
+  if (!blocks.length) {
     // Placed from the window's height, not centred in what the composer leaves: it stays put as the composer grows.
     return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((screen.height - TITLE_HEIGHT) / 2) - 80)}]}>
       <Text style={styles.emptyText}>Tell the team what to do.</Text>
     </View>;
   }
+  const newest = blocks[blocks.length - 1];
   return <ScrollView ref={scroll} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
     onScroll={onScroll} scrollEventThrottle={32}
     onContentSizeChange={() => { if (atBottom.current) scroll.current?.scrollToEnd({animated: false}); }}>
     <View style={styles.column}>
-      {runs.map((run, index) => {
-        const anchor = pillAnchor(run);
-        const newest = index === runs.length - 1;
-        return run.messages.filter(message => message.main).map(message => <View key={message.id}>
-          <ChatMessage message={message} userName={userName} onMentionPress={onMentionPress ? handle => onMentionPress(handle, run.id) : undefined} />
-          {message.id === anchor && !(working && newest) && <View style={styles.pillRow}>
-            <ThreadsPill run={run} agents={agents} tip={threadsTip} onPress={() => onOpenThreads(run.id)} />
-          </View>}
-        </View>);
-      })}
-      {working && <LiveRows activity={activity} agents={agents} onSelectAgent={handle => onMentionPress?.(handle, runs[runs.length - 1]?.id)} />}
+      {blocks.map(block => (block.type === 'message'
+        ? <Arrive key={block.key} fresh={fresh(block.key)}>
+          <ChatMessage message={block.message} head={block.head} userName={userName} answer={block.answer}
+            onChoose={block === newest && !working ? onSend : undefined} onOpenAgent={handle => onOpenAgent(handle, block.runId)} />
+        </Arrive>
+        : <View key={block.key} style={styles.steps}>
+          {block.steps.map(step => <Arrive key={step.key} fresh={fresh(step.key)}>
+            <Line text={step.text}
+              onPress={() => (step.handles.length > 1 ? onOpenThreads(block.runId) : onOpenAgent(step.handles[0], block.runId))} />
+          </Arrive>)}
+          {block.live ? <LiveLine activity={activity} agents={agents}
+            onOpenAgent={handle => onOpenAgent(handle, block.runId)} onOpenThreads={() => onOpenThreads(block.runId)} /> : null}
+        </View>))}
     </View>
   </ScrollView>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
   scroll: {flex: 1},
-  scrollContent: {flexGrow: 1, justifyContent: 'flex-end', paddingTop: 20, paddingBottom: 24},
+  scrollContent: {flexGrow: 1, justifyContent: 'flex-end', paddingTop: 20, paddingBottom: 26},
   column: {width: '100%', maxWidth: CHAT_WIDTH, paddingHorizontal: 28, alignSelf: 'center'},
-  message: {flexDirection: 'row', gap: 10, width: '100%', maxWidth: TEXT_WIDTH, marginTop: 15},
+  message: {flexDirection: 'row', width: '100%', maxWidth: TEXT_WIDTH},
+  messageFirst: {marginTop: 20},
+  messageNext: {marginTop: 8, paddingLeft: GUTTER},
+  face: {width: GUTTER, paddingTop: 1},
   content: {flex: 1, minWidth: 0},
-  header: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 26},
-  name: {fontSize: 16, fontWeight: '600', color: colors.text, flexShrink: 1},
-  tag: {backgroundColor: colors.tag, borderRadius: 5, paddingHorizontal: 5, height: 19, justifyContent: 'center'},
-  tagText: {fontSize: 11.5, color: colors.tagText},
-  roleBadge: {flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 6, height: 19, borderRadius: 6, borderWidth: StyleSheet.hairlineWidth},
-  roleDot: {width: 6, height: 6, borderRadius: 3},
-  roleBadgeText: {fontSize: 11, fontWeight: '600'},
-  verdictBadge: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 21, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth},
-  verdictText: {fontSize: 11.5, fontWeight: '600'},
+  header: {flexDirection: 'row', alignItems: 'baseline', gap: 7, height: 22, marginBottom: 1},
+  name: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text, flexShrink: 1},
+  role: {fontSize: 13, lineHeight: 22, color: colors.muted},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
-  pillRow: {flexDirection: 'row', paddingLeft: 35, marginTop: 12},
-  pill: {flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 34, borderRadius: 17, paddingLeft: 4, paddingRight: 11, paddingVertical: 3,
-    backgroundColor: colors.pill, borderWidth: 1, borderColor: colors.pillBorder},
-  pillText: {fontSize: 13, fontWeight: '500', color: colors.text},
-  live: {paddingLeft: 35, marginTop: 14, gap: 6},
-  liveRow: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 26, borderRadius: 7, paddingHorizontal: 6, marginLeft: -6, alignSelf: 'flex-start'},
-  liveText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
-  liveWho: {fontWeight: '600'},
-  liveIdle: {color: colors.faint},
-  liveFaceIdle: {opacity: 0.4},
-  badge: {position: 'absolute', right: -2, bottom: -2, width: 10, height: 10, borderRadius: 5, backgroundColor: colors.bg, alignItems: 'center', justifyContent: 'center'},
-  pulse: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.working},
+  ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
+  askAfter: {marginTop: 12},
+  choices: {alignSelf: 'flex-start', minWidth: 280, maxWidth: 520, marginTop: 8, borderRadius: 10, overflow: 'hidden',
+    backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  choice: {flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 38, paddingHorizontal: 12, paddingVertical: 8},
+  choiceRule: {borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  choiceText: {flex: 1, fontSize: 14, lineHeight: 20, color: colors.text},
+  // A line down from the face of the message that set the team to work, with a node on it for each step.
+  steps: {marginLeft: FACE / 2 - 0.5, marginTop: 8, paddingLeft: GUTTER - FACE / 2 - 0.5, borderLeftWidth: 1, borderColor: colors.hairline},
+  step: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, alignSelf: 'flex-start', maxWidth: '100%'},
+  node: {position: 'absolute', left: -(GUTTER - FACE / 2) - 3.5, top: 9.5, width: 7, height: 7, borderRadius: 3.5,
+    backgroundColor: colors.bg, borderWidth: 1.5, borderColor: colors.faint},
+  nodeLive: {left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, borderRadius: 5.5, borderWidth: 0, alignItems: 'center', justifyContent: 'center'},
+  stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
+  liveText: {color: colors.secondary},
+  pulse: {width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.working},
   empty: {flex: 1, alignItems: 'center'},
   emptyText: {fontSize: 15, color: colors.muted},
 }));

@@ -42,20 +42,81 @@ export function review(run: Run): {passed: boolean; by: string} | null {
   return {passed, by: reviews[reviews.length - 1].author?.name ?? 'QA'};
 }
 
-/** "3 sub-agent threads · QA passed by Codex". */
-export function pillText(run: Run): string {
-  const count = subAgents(run).length;
-  const verdict = review(run);
-  const threads = `${count} sub-agent thread${count === 1 ? '' : 's'}`;
-  if (!verdict) return threads;
-  return verdict.passed ? `${threads} · QA passed by ${verdict.by}` : `${threads} · QA found problems`;
+/** "Worker 1", "Worker 1 and Worker 2", "Worker 1, Worker 2 and Worker 3". */
+export function names(handles: string[]): string {
+  const labels = handles.map(roleLabel);
+  return labels.length < 2 ? labels.join('') : `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`;
 }
 
-/** The main message the run's pill sits under: its last answer, when the run delegated anything. */
-export function pillAnchor(run: Run): string | null {
-  if (!run.messages.some(message => !message.main)) return null;
-  const answers = run.messages.filter(message => message.main && message.from !== 'user');
-  return answers.length ? answers[answers.length - 1].id : null;
+/** What the main chat shows of a run: what was written to the person and by them, and between those a line for
+ * each step the team took. A line opens the log of the agent it is about, or the run's threads for several. */
+export type Moment =
+  | {type: 'message'; message: Message}
+  | {type: 'step'; key: string; text: string; handles: string[]};
+
+/** A run as the main chat shows it. A step is only ever added at the end, so what is above it holds still. */
+export function timeline(run: Run): Moment[] {
+  const out: Moment[] = [];
+  let starting: Extract<Moment, {type: 'step'}> | null = null;
+  const step = (message: Message, text: string, handle: string) => out.push({type: 'step', key: message.id, text, handles: [handle]});
+  for (const message of run.messages) {
+    if (message.kind !== 'task') starting = null;
+    if (message.main) { out.push({type: 'message', message}); continue; }
+    const [to = ''] = message.to;
+    switch (message.kind) {
+      case 'task':
+        // The tasks of one round, handed out together, are one line.
+        if (!starting) { starting = {type: 'step', key: message.id, text: '', handles: []}; out.push(starting); }
+        if (!starting.handles.includes(to)) starting.handles.push(to);
+        starting.text = `${names(starting.handles)} started`;
+        break;
+      case 'report':
+        if (to === 'qa') step(message, `${roleLabel(message.from)} sent its work to QA`, message.from);
+        else if (/^\s*BLOCKED:/.test(message.body)) step(message, `${roleLabel(message.from)} says the task has to change`, message.from);
+        else step(message, `${roleLabel(message.from)} finished`, message.from);
+        break;
+      case 'review':
+        step(message, message.verdict === 'pass' ? `QA passed ${roleLabel(to)}'s work` : `QA sent ${roleLabel(to)}'s work back`, to);
+        break;
+      case 'error':
+        if (message.from === 'qa' && lead(to)) step(message, `QA could not check ${roleLabel(to)}'s work`, 'qa');
+        else step(message, `${roleLabel(message.from)} could not finish`, message.from);
+        break;
+      default:
+        break;
+    }
+  }
+  return out;
+}
+
+const QUESTION = /^[*_\s]*QUESTION:[*_\s]*(.*?)[*_\s]*$/i;
+const CHOICE = /^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$/;
+
+/**
+ * A question the orchestrator ends its answer with, as it is told to: a line that starts with `QUESTION:` and the
+ * choices under it as a list. `before` is what the answer says above the question. Null for an answer that ends
+ * any other way, which is drawn as it was written.
+ */
+export function question(body: string): {before: string; ask: string; choices: string[]} | null {
+  const lines = body.replace(/\r\n?/g, '\n').split('\n');
+  let at = lines.length - 1;
+  while (at >= 0 && !QUESTION.test(lines[at])) at--;
+  if (at < 0) return null;
+  const ask = QUESTION.exec(lines[at])![1];
+  const choices: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    if (!line.trim()) continue;
+    const choice = CHOICE.exec(line);
+    if (!choice) return null;
+    choices.push(choice[1].replace(/^\*\*(.*)\*\*$/, '$1'));
+  }
+  if (!ask || choices.length < 2) return null;
+  return {before: lines.slice(0, at).join('\n').trim(), ask, choices};
+}
+
+/** A choice as the person sends it: without the note that it is the recommended one. */
+export function chosen(choice: string): string {
+  return choice.replace(/\s*\((?:recommended|default)\)\s*$/i, '').trim();
 }
 
 const who = (handle: string) => (handle === 'user' ? 'You' : roleLabel(handle));

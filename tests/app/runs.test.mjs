@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, groupRuns, outputEnd, pillAnchor, pillText, review, reviewBody, subAgents, thread, threadBody} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, groupRuns, names, outputEnd, question, review, reviewBody, subAgents, thread, threadBody, timeline} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -20,7 +20,7 @@ test('groups messages into runs in the order the runs started, each in sequence'
   assert.deepEqual(groupRuns([]), []);
 });
 
-test('a delegated run lists its sub-agents, threads, verdict and pill', () => {
+test('a delegated run lists its sub-agents, threads, verdict and the steps the chat shows', () => {
   const list = [
     message('r', 'user', ['orchestrator'], 'message', true),
     message('r', 'orchestrator', ['worker-1'], 'task', false),
@@ -37,22 +37,56 @@ test('a delegated run lists its sub-agents, threads, verdict and pill', () => {
   assert.deepEqual(subAgents(run), ['worker-1', 'worker-2', 'qa']);
   assert.equal(thread(run, 'worker-1').length, 5);
   assert.deepEqual(review(run), {passed: true, by: 'Codex'});
-  assert.equal(pillText(run), '3 sub-agent threads · QA passed by Codex');
-  assert.equal(pillAnchor(run), list[list.length - 1].id);
+  const shown = timeline(run);
+  assert.deepEqual(shown.map(moment => (moment.type === 'message' ? moment.message.from : moment.text)), [
+    'user',
+    'Worker 1 and Worker 2 started',
+    'Worker 1 sent its work to QA',
+    "QA sent Worker 1's work back",
+    'Worker 1 sent its work to QA',
+    "QA passed Worker 1's work",
+    'Worker 2 sent its work to QA',
+    "QA passed Worker 2's work",
+    'orchestrator',
+  ]);
+  // The tasks of a round are one line, about every worker that was handed one; any other line is about one agent.
+  assert.deepEqual(shown[1].handles, ['worker-1', 'worker-2']);
+  assert.deepEqual(shown[3].handles, ['worker-1']);
+  assert.equal(shown[1].key, list[1].id);
 });
 
-test('the pill says when QA found problems, counts one thread in the singular, and is absent without delegation', () => {
-  const failed = groupRuns([
-    message('f', 'orchestrator', ['worker-1'], 'task', false),
-    message('f', 'qa', ['worker-1'], 'review', false, {verdict: 'fail'}),
-    message('f', 'orchestrator', ['user'], 'message', true),
-  ])[0];
-  assert.equal(pillText(failed), '2 sub-agent threads · QA found problems');
-  const single = groupRuns([message('s', 'orchestrator', ['worker-1'], 'task', false), message('s', 'orchestrator', ['user'], 'message', true)])[0];
-  assert.equal(pillText(single), '1 sub-agent thread');
+test('the steps say when there is no QA, when a worker is blocked or fails, and nothing without delegation', () => {
+  const text = list => timeline(groupRuns(list)[0]).filter(moment => moment.type === 'step').map(moment => moment.text);
+  assert.deepEqual(text([
+    message('n', 'orchestrator', ['worker-1'], 'task', false),
+    message('n', 'worker-1', ['orchestrator'], 'report', false),
+    message('n', 'orchestrator', ['worker-1'], 'task', false),
+    message('n', 'worker-1', ['orchestrator'], 'report', false, {body: 'BLOCKED: the task has to change.'}),
+    message('n', 'orchestrator', ['worker-2'], 'task', false),
+    message('n', 'worker-2', ['orchestrator'], 'error', false),
+    message('n', 'orchestrator', ['worker-3'], 'task', false),
+    message('n', 'worker-3', ['qa'], 'report', false),
+    message('n', 'qa', ['worker-3'], 'error', false),
+  ]), ['Worker 1 started', 'Worker 1 finished', 'Worker 1 started', 'Worker 1 says the task has to change', 'Worker 2 started', 'Worker 2 could not finish',
+    'Worker 3 started', 'Worker 3 sent its work to QA', "QA could not check Worker 3's work"]);
   const direct = groupRuns([message('d', 'user', ['orchestrator'], 'message', true), message('d', 'orchestrator', ['user'], 'message', true)])[0];
-  assert.equal(pillAnchor(direct), null);
+  assert.deepEqual(timeline(direct).map(moment => moment.type), ['message', 'message']);
   assert.deepEqual(subAgents(direct), []);
+  assert.equal(names(['worker-1']), 'Worker 1');
+  assert.equal(names(['worker-1', 'worker-2', 'qa']), 'Worker 1, Worker 2 and QA');
+});
+
+test('an answer that ends with a question and its choices is read as one', () => {
+  assert.deepEqual(question('Both would work.\n\nQUESTION: Which database should the export use?\n- SQLite (recommended)\n- Postgres\n'),
+    {before: 'Both would work.', ask: 'Which database should the export use?', choices: ['SQLite (recommended)', 'Postgres']});
+  assert.deepEqual(question('**QUESTION:** Ship it now?\n\n1. **Yes**\n2. No, wait for the tests'), {before: '', ask: 'Ship it now?', choices: ['Yes', 'No, wait for the tests']});
+  // Anything else is an answer like any other: no choices, one choice, or more written after them.
+  assert.equal(question('QUESTION: Which database?'), null);
+  assert.equal(question('QUESTION: Which database?\n- SQLite'), null);
+  assert.equal(question('QUESTION: Which database?\n- SQLite\n- Postgres\n\nTell me when you know.'), null);
+  assert.equal(question('The question: which database?\n- SQLite\n- Postgres'), null);
+  assert.equal(chosen('SQLite (recommended)'), 'SQLite');
+  assert.equal(chosen('Postgres'), 'Postgres');
 });
 
 test('captions say what a thread message is', () => {

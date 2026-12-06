@@ -200,7 +200,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
       <View style={styles.chatPane}>
         {workstream
           ? <Chat workstream={workstream} messages={messages} activity={activity} userName={settings.userName}
-            onOpenThreads={openThreads} onMentionPress={openAgent} threadsTip={tip('Open the threads', 'threads.toggle')} />
+            onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} />
           : <Centered>Make a workstream to start.</Centered>}
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {error && <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
