@@ -454,33 +454,40 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     let workstream = snapshot["workstreams"][0]["id"].as_str().unwrap().to_owned();
     std::fs::write(state.join("folder"), snapshot["folders"][0]["path"].as_str().unwrap()).unwrap();
     // That team is automatic: the lead on the best CLI that is signed in, on Fable because the account reports a
-    // limit for it, as many workers as Settings allows on the best CLI for them, and the reviewer on another CLI
-    // than theirs.
+    // limit for it, as many workers as Settings allows, which is three, on the best CLI for them, and the reviewer
+    // on another CLI than the lead's.
     let seats = |team: &Value| {
         let seat = |agent: &Value| ["handle", "provider", "model", "effort"].map(|field| agent[field].as_str().unwrap().to_owned()).join(" ");
         team["agents"].as_array().unwrap().iter().map(seat).collect::<Vec<_>>()
     };
     let automatic = &snapshot["workstreams"][0]["team"];
-    assert_eq!(automatic["auto"], json!({"off": [], "speed": "balanced"}));
+    assert_eq!(automatic["auto"], json!({"lead": null, "workers": null, "reviewer": null, "speed": "balanced"}));
     let seated = seats(automatic);
-    assert_eq!((seated.len(), seated[0].as_str(), seated[7].as_str()), (8, "lead claude fable medium", "reviewer claude fable medium"));
-    assert!(seated[1..7].iter().enumerate().all(|(index, seat)| *seat == format!("worker-{} antigravity stand-in-pro default", index + 1)), "{seated:?}");
-    // The person switches CLIs off and sets how fast it works; the seats sent with that are not read.
+    assert_eq!((seated.len(), seated[0].as_str(), seated[4].as_str()), (5, "lead claude fable medium", "reviewer antigravity stand-in-pro default"));
+    assert!(seated[1..4].iter().enumerate().all(|(index, seat)| *seat == format!("worker-{} antigravity stand-in-pro default", index + 1)), "{seated:?}");
+    // The person chooses the CLI of the lead and of the workers, and how fast the team works: the models are not
+    // theirs to choose, the reviewer stays off the lead's CLI, and the seats sent with that are not read.
     let unread = json!({"provider": "grok", "model": "grok-small", "effort": "low"});
     let choice = |auto: Value| json!({"id": workstream, "team": {"lead": unread, "workers": [unread], "reviewer": null, "access": "read", "auto": auto}});
-    let set = ask(&engine, "workstreams.setTeam", choice(json!({"off": ["claude", "antigravity"], "speed": "thorough"}))).await;
+    let chosen = json!({"lead": "codex", "workers": "grok", "reviewer": null, "speed": "thorough"});
+    let set = ask(&engine, "workstreams.setTeam", choice(chosen.clone())).await;
     let seated = seats(&set["team"]);
-    assert_eq!((&set["team"]["access"], &set["team"]["auto"]["off"]), (&json!("read"), &json!(["claude", "antigravity"])));
+    assert_eq!((&set["team"]["access"], &set["team"]["auto"]), (&json!("read"), &chosen));
     assert_eq!(
-        (seated[0].as_str(), seated[6].as_str(), seated[7].as_str()),
-        ("lead codex gpt-stand-in high", "worker-6 codex gpt-stand-in high", "reviewer grok grok-stand-in high")
+        (seated[0].as_str(), seated[3].as_str(), seated[4].as_str()),
+        ("lead codex gpt-stand-in high", "worker-3 grok grok-stand-in high", "reviewer antigravity stand-in-pro default")
     );
     // Made the person's own again, the team has the seats it kept, and from then on the seats they send.
     let own = ask(&engine, "workstreams.setTeam", choice(Value::Null)).await;
     assert_eq!(own["team"]["auto"], Value::Null);
     assert_eq!(
         seats(&own["team"]),
-        ["lead claude fable medium", "worker-1 antigravity stand-in-pro default", "worker-2 antigravity stand-in-pro default", "reviewer claude fable medium"]
+        [
+            "lead claude fable medium",
+            "worker-1 antigravity stand-in-pro default",
+            "worker-2 antigravity stand-in-pro default",
+            "reviewer antigravity stand-in-pro default"
+        ]
     );
     // Each seat has an effort; worker-2's is one its model does not take, and a team kept before efforts has none.
     let team = json!({

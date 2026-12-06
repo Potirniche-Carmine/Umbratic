@@ -225,10 +225,14 @@ pub enum Speed {
     Thorough,
 }
 
-/// A team Umbratic seats itself, from the CLIs that are signed in and not switched `off`.
+/// A team Umbratic seats itself. A role is on the CLI the person chose for it here while that one is signed in, and
+/// else on the one `auto.rs` finds best for it; the model is `auto.rs`'s choice either way.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Auto {
-    pub off: Vec<ProviderId>,
+    pub lead: Option<ProviderId>,
+    pub workers: Option<ProviderId>,
+    pub reviewer: Option<ProviderId>,
     pub speed: Speed,
 }
 
@@ -354,7 +358,7 @@ impl Default for Settings {
             theme: Theme::System,
             send_with_enter: true,
             review_rounds: 3,
-            max_workers: 6,
+            max_workers: 3,
             access: Access::Auto,
             check_updates: true,
             shortcuts: BTreeMap::new(),

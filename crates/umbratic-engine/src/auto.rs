@@ -1,9 +1,10 @@
 //! Who sits where on an automatic team.
 //!
 //! This is the one place that says which CLI, and which of its models, is the best for a seat now: change it here
-//! when that changes. The lead and the reviewer sit on a CLI's strongest model, and the workers on the one its maker
-//! has it use when none is chosen. A model is named by its id as its CLI lists it, or by words of its name for the
-//! ones that come after it, and a CLI that lists none of them gives the first model it lists.
+//! when that changes. The person may choose the CLI of the lead, of the workers and of the reviewer; the model is
+//! never theirs to choose here. The lead and the reviewer sit on a CLI's strongest model, and the workers on its
+//! everyday one. A model is named by its id as its CLI lists it, or by words of its name for the ones that come
+//! after it, and a CLI that lists none of them gives the first model it lists.
 
 use crate::model::ProviderId::{Antigravity, Claude, Codex, Grok};
 use crate::model::{Access, Auto, Limit, Model, ProviderId, Seat, Speed, TeamChoice, DEFAULT};
@@ -12,28 +13,27 @@ use crate::model::{Access, Auto, Limit, Model, ProviderId, Seat, Speed, TeamChoi
 const LEAD: [ProviderId; 4] = [Claude, Codex, Antigravity, Grok];
 /// The workers do the tasks, several at a time.
 const WORKERS: [ProviderId; 4] = [Antigravity, Claude, Codex, Grok];
-/// The reviewer verifies what a worker did, on another CLI than the workers' when there is one: a second opinion.
+/// The reviewer verifies what a worker did, on another CLI than the lead's when there is one: a second opinion.
 const REVIEWER: [ProviderId; 4] = [Antigravity, Claude, Codex, Grok];
 
-/// A CLI's strongest models, the strongest first, where that is another one than its `usual`: for the lead and the
-/// reviewer.
+/// A CLI's strongest models, the strongest first: for the lead and the reviewer.
 fn strongest(id: ProviderId) -> &'static [&'static str] {
     match id {
         Claude => &["fable"],
         Codex => &["gpt-6.2-astra", "astra"],
-        Antigravity | Grok => &[],
+        // Its orchestrator, which is named after Neon too, is a team of its own and not a seat on this one.
+        Antigravity => &["gemini-4-neon", "gemini 4 neon"],
+        Grok => &[],
     }
 }
 
-/// The model a CLI's maker has it use when none is chosen: for the workers, who do most of the work, and for a seat
-/// whose CLI has none of its strongest.
-fn usual(id: ProviderId) -> &'static [&'static str] {
+/// A CLI's model for everyday work: for the workers, who do most of it. It is the one its maker has it use when
+/// none is chosen, or on the plans without its strongest.
+fn everyday(id: ProviderId) -> &'static [&'static str] {
     match id {
         Claude => &["opus"],
         Codex => &["gpt-6.2-sol", "sol"],
-        // Neon on the plans that have it, which are the ones it is listed for, and Hydrogen on the others. Its
-        // orchestrator, which is named after Neon too, is a team of its own and not a seat on this one.
-        Antigravity => &["gemini-4-neon", "gemini 4 neon", "hydrogen"],
+        Antigravity => &["gemini-4-hydrogen", "hydrogen"],
         // The first model it lists is its default.
         Grok => &[],
     }
@@ -66,40 +66,36 @@ fn effort(efforts: &[String], speed: Speed) -> String {
 }
 
 /// A seat on a CLI, at the effort the speed means: on its strongest model the account has when the seat is a
-/// `strong` one, and else on its usual one.
+/// `strong` one, and on its everyday one when it is not. A CLI that lists neither kind gives the other.
 fn seat(connected: Connected, strong: bool, speed: Speed) -> Seat {
     let named = |name: &&str| {
         let has = |model: &&Model| [&model.id, &model.label].iter().any(|said| said.to_lowercase().contains(*name));
         let models = || connected.models.iter().filter(|model| included(connected, model));
         models().find(|model| model.id == *name).or_else(|| models().find(has))
     };
-    let wanted = if strong { strongest(connected.id) } else { &[] };
-    match wanted.iter().chain(usual(connected.id)).find_map(named).or(connected.models.first()) {
+    let (wanted, then) = if strong { (strongest(connected.id), everyday(connected.id)) } else { (everyday(connected.id), strongest(connected.id)) };
+    match wanted.iter().chain(then).find_map(named).or(connected.models.first()) {
         Some(model) => Seat { provider: connected.id, model: model.id.clone(), effort: effort(&model.efforts, speed) },
         None => Seat { provider: connected.id, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
     }
 }
 
-/// A team as it works now. One of the person's own is as they chose it. An automatic one sits on the CLIs that are
-/// signed in and not switched off, with `most` workers, of whom the lead starts as many as a request needs; while
-/// no CLI is signed in it has the seats it keeps.
+/// A team as it works now. One of the person's own is as they chose it. An automatic one has each role on the CLI
+/// the person chose for it, or on the best one for it when they chose none or theirs is not signed in, with `most`
+/// workers, of whom the lead starts as many as a request needs; while no CLI is signed in it has the seats it keeps.
 pub fn seated(team: &TeamChoice, connected: &[Connected], most: usize) -> TeamChoice {
     let Some(auto) = &team.auto else { return team.clone() };
-    let on: Vec<Connected> = connected.iter().copied().filter(|connected| !auto.off.contains(&connected.id)).collect();
-    // When none of the CLIs left on is signed in, the switches do not count: a team on a CLI the person switched
-    // off still works, and a team on none does not.
-    let (usable, off) = if on.is_empty() { (connected.to_vec(), Vec::new()) } else { (on, auto.off.clone()) };
-    let first = |order: &[ProviderId], but: Option<ProviderId>| {
-        order.iter().filter(|id| Some(**id) != but).find_map(|id| usable.iter().find(|connected| connected.id == *id).copied())
-    };
-    let (Some(lead), Some(workers)) = (first(&LEAD, None), first(&WORKERS, None)) else { return team.clone() };
-    let reviewer = first(&REVIEWER, Some(workers.id)).unwrap_or(workers);
+    let signed_in = |id: &ProviderId| connected.iter().find(|connected| connected.id == *id).copied();
+    let best = |order: &[ProviderId], but: Option<ProviderId>| order.iter().filter(|id| Some(**id) != but).find_map(signed_in);
+    let on = |chosen: Option<ProviderId>, order: &[ProviderId]| chosen.as_ref().and_then(signed_in).or_else(|| best(order, None));
+    let (Some(lead), Some(workers)) = (on(auto.lead, &LEAD), on(auto.workers, &WORKERS)) else { return team.clone() };
+    let reviewer = auto.reviewer.as_ref().and_then(signed_in).or_else(|| best(&REVIEWER, Some(lead.id))).unwrap_or(lead);
     TeamChoice {
         lead: seat(lead, true, auto.speed),
         workers: vec![seat(workers, false, auto.speed); most.max(1)],
         reviewer: Some(seat(reviewer, true, auto.speed)),
         access: team.access,
-        auto: Some(Auto { off, speed: auto.speed }),
+        auto: team.auto.clone(),
     }
 }
 
@@ -153,40 +149,50 @@ mod tests {
         // Claude Code on a plan with Fable and on one without, and the others, whose limits say nothing of a model.
         let (claude, plain) = (connected(Claude, &claude, &fable), connected(Claude, &claude, &weekly));
         let (codex, antigravity, grok) = (connected(Codex, &codex, &[]), connected(Antigravity, &listed, &[]), connected(Grok, &grok, &[]));
-        let auto = |off: &[ProviderId], speed| Some(Auto { off: off.to_vec(), speed });
-        let team =
-            |connected: &[Connected], off: &[ProviderId], speed| seated(&TeamChoice { auto: auto(off, speed), ..first(&[], Access::Read) }, connected, 3);
+        let unchosen = |speed| Auto { speed, ..Auto::default() };
+        let team = |connected: &[Connected], auto: Auto| seated(&TeamChoice { auto: Some(auto), ..first(&[], Access::Read) }, connected, 3);
         let seats = |team: &TeamChoice| (on(&team.lead), team.workers.iter().map(on).collect::<Vec<_>>().join(", "), on(team.reviewer.as_ref().unwrap()));
         let said = |lead: &str, workers: &str, reviewer: &str| (lead.to_owned(), [workers; 3].join(", "), reviewer.to_owned());
 
-        // Everything signed in: the lead on Claude's strongest, the workers on Antigravity's usual, and the reviewer
-        // on the next CLI after the workers'. Antigravity's Neon has no medium effort, so balanced is its high.
-        let everything = team(&[claude, codex, antigravity, grok], &[], Speed::Balanced);
-        assert_eq!(seats(&everything), said("claude fable medium", "antigravity gemini-4-neon high", "claude fable medium"));
+        // Everything signed in: the lead on Claude's strongest, the workers on Antigravity's everyday model, and
+        // the reviewer on the strongest of the best CLI that is not the lead's. Antigravity's Neon has no medium
+        // effort, so balanced is its high.
+        let everything = team(&[claude, codex, antigravity, grok], unchosen(Speed::Balanced));
+        assert_eq!(seats(&everything), said("claude fable medium", "antigravity gemini-4-hydrogen medium", "antigravity gemini-4-neon high"));
         assert_eq!((everything.access, &everything.auto), (Access::Read, &Some(Auto::default())));
-        // Without Antigravity the workers are on Claude's usual model and the reviewer on Codex's strongest.
-        assert_eq!(seats(&team(&[codex, claude], &[], Speed::Thorough)), said("claude fable high", "claude opus high", "codex gpt-6.2-astra high"));
-        // On a plan without Fable, Claude's strongest is its usual one. Codex's workers are on its usual one too.
-        assert_eq!(seats(&team(&[plain], &[], Speed::Balanced)), said("claude opus medium", "claude opus medium", "claude opus medium"));
-        assert_eq!(seats(&team(&[codex], &[], Speed::Balanced)), said("codex gpt-6.2-astra medium", "codex gpt-6.2-sol medium", "codex gpt-6.2-astra medium"));
+        // Without Antigravity the workers are on Claude's everyday model and the reviewer on Codex's strongest.
+        assert_eq!(seats(&team(&[codex, claude], unchosen(Speed::Thorough))), said("claude fable high", "claude opus high", "codex gpt-6.2-astra high"));
+        // On a plan without Fable, Claude's strongest is its everyday one.
+        assert_eq!(seats(&team(&[plain], unchosen(Speed::Balanced))), said("claude opus medium", "claude opus medium", "claude opus medium"));
         // One CLI takes every seat. Grok's is the first model it lists, and Antigravity's without Neon is Hydrogen.
-        assert_eq!(seats(&team(&[grok], &[], Speed::Fast)), said("grok grok-4.7 low", "grok grok-4.7 low", "grok grok-4.7 low"));
-        assert_eq!(seats(&team(&[grok, antigravity], &[], Speed::Fast)).0, "antigravity gemini-4-neon low");
+        let alone = seats(&team(&[codex], unchosen(Speed::Balanced)));
+        assert_eq!(alone, said("codex gpt-6.2-astra medium", "codex gpt-6.2-sol medium", "codex gpt-6.2-astra medium"));
+        assert_eq!(seats(&team(&[grok], unchosen(Speed::Fast))), said("grok grok-4.7 low", "grok grok-4.7 low", "grok grok-4.7 low"));
         let free = connected(Antigravity, &listed[..2], &[]);
-        assert_eq!(seats(&team(&[free], &[], Speed::Balanced)).1, ["antigravity gemini-4-hydrogen medium"; 3].join(", "));
-        // A CLI that has not listed its models yet sits on its default.
-        assert_eq!(seats(&team(&[connected(Codex, &[], &[])], &[], Speed::Balanced)).0, "codex default default");
+        assert_eq!(seats(&team(&[free], unchosen(Speed::Balanced))).0, "antigravity gemini-4-hydrogen medium");
+        // A CLI that lists none of its everyday models has its workers on its strongest, and one that has not
+        // listed its models yet sits on its default.
+        let paid = connected(Antigravity, &listed[2..], &[]);
+        assert_eq!(seats(&team(&[paid], unchosen(Speed::Fast))).1, ["antigravity gemini-4-neon low"; 3].join(", "));
+        assert_eq!(seats(&team(&[connected(Codex, &[], &[])], unchosen(Speed::Balanced))).0, "codex default default");
 
-        // A CLI switched off takes no seat, until it is the only one signed in: then the switches do not count.
-        let without = team(&[claude, codex, antigravity], &[Claude, Antigravity], Speed::Balanced);
-        assert_eq!(seats(&without), said("codex gpt-6.2-astra medium", "codex gpt-6.2-sol medium", "codex gpt-6.2-astra medium"));
-        assert_eq!(without.auto.unwrap().off, [Claude, Antigravity]);
-        let only = team(&[claude], &[Claude], Speed::Balanced);
-        assert_eq!((seats(&only).0.as_str(), only.auto.unwrap().off.len()), ("claude fable medium", 0));
+        // The person chooses a role's CLI and never its model: Codex leads on its strongest and works on its
+        // everyday one, and the reviewer nobody chose moves off the lead's CLI.
+        let chosen = Auto { lead: Some(Codex), workers: Some(Codex), ..Auto::default() };
+        let theirs = team(&[claude, codex, antigravity, grok], chosen.clone());
+        assert_eq!(seats(&theirs), said("codex gpt-6.2-astra medium", "codex gpt-6.2-sol medium", "antigravity gemini-4-neon high"));
+        assert_eq!(theirs.auto, Some(chosen.clone()));
+        // A reviewer they chose stays where they put it, on the lead's CLI too.
+        let same = Auto { reviewer: Some(Codex), ..chosen.clone() };
+        assert_eq!(seats(&team(&[claude, codex, antigravity], same)).2, "codex gpt-6.2-astra medium");
+        // A CLI they chose that is not signed in gives its role to the best one that is, and keeps the choice.
+        let away = team(&[claude, grok], chosen.clone());
+        assert_eq!(seats(&away), said("claude fable medium", "claude opus medium", "grok grok-4.7 medium"));
+        assert_eq!(away.auto, Some(chosen));
 
         // With no CLI signed in an automatic team has the seats it keeps, and a team of the person's own is never
         // seated again.
-        let kept = TeamChoice { auto: auto(&[Codex], Speed::Fast), ..first(&[claude, codex], Access::Auto) };
+        let kept = TeamChoice { auto: Some(Auto { lead: Some(Grok), ..unchosen(Speed::Fast) }), ..first(&[claude, codex], Access::Auto) };
         assert_eq!(seated(&kept, &[], 6), kept);
         assert_eq!(
             (on(&kept.lead), kept.workers.iter().map(on).collect::<Vec<_>>(), on(kept.reviewer.as_ref().unwrap())),

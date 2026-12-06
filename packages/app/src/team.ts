@@ -39,23 +39,6 @@ export function teamChoice(team: Team): TeamChoice {
   };
 }
 
-/** What a CLI does on a team, as the team editor says it of an automatic one: "Lead and reviewer on Fable, workers
- * on Opus". Empty when it has no seat. */
-export function seatsOn(team: Team, provider: ProviderId, providers: Provider[]): string {
-  const on: {model: string; roles: string[]}[] = [];
-  for (const agent of orderedAgents(team)) {
-    if (agent.provider !== provider) continue;
-    const model = resolvedModel(agent, providers)?.label ?? '';
-    const role = agent.role === 'worker' ? 'workers' : agent.role;
-    const same = on.find(item => item.model === model);
-    if (!same) on.push({model, roles: [role]});
-    else if (!same.roles.includes(role)) same.roles.push(role);
-  }
-  const listed = (roles: string[]) => (roles.length > 2 ? `${roles.slice(0, -1).join(', ')} and ${roles[roles.length - 1]}` : roles.join(' and '));
-  const said = on.map(item => (item.model ? `${listed(item.roles)} on ${item.model}` : listed(item.roles))).join(', ');
-  return said.charAt(0).toUpperCase() + said.slice(1);
-}
-
 /** Agents ordered strictly by role: lead first, workers in seat order, the reviewer last. */
 export function orderedAgents(team: Team): Agent[] {
   const lead = team.agents.filter(agent => agent.role === 'lead');

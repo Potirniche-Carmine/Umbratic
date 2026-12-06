@@ -167,8 +167,11 @@ export type Seat = {provider: ProviderId; model: string; effort: string};
 /** How fast an automatic team works: the reasoning effort of every seat. */
 export type Speed = 'fast' | 'balanced' | 'thorough';
 
-/** A team the engine seats itself, from the CLIs that are signed in and not switched `off`. */
-export type Auto = {off: ProviderId[]; speed: Speed};
+/**
+ * A team the engine seats itself. A role is on the CLI chosen for it here while that one is signed in, and else on
+ * the one the engine finds best for it; the model is the engine's choice either way.
+ */
+export type Auto = {lead: ProviderId | null; workers: ProviderId | null; reviewer: ProviderId | null; speed: Speed};
 
 /**
  * What "workstreams.setTeam" takes. The seats are read only when the team is the person's own before and after: an
