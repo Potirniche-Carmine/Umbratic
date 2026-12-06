@@ -1,5 +1,5 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions} from 'react-native';
+import {PanResponder, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {Pulse} from './Chat';
 import {mono} from './colors';
@@ -9,18 +9,15 @@ import {FadingScroll} from './FadingScroll';
 import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
-import {Appear} from './motion';
+import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
 import {agentLog, caption, outputEnd, review, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
 import {agentSummary, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 
 export const MIN_PANEL_WIDTH = 260;
-export const DEFAULT_PANEL_WIDTH = 320;
+export const DEFAULT_PANEL_WIDTH = 300;
 export const MAX_PANEL_WIDTH = 540;
-export const DOCK_MIN_WINDOW = 860;
-const INSET = 10;
-const RADIUS = 16;
 /** The lines of a command, and of what it printed, that show before the rest is asked for. */
 const GIVEN_LINES = 4;
 const OUTPUT_LINES = 8;
@@ -71,10 +68,9 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
 }
 
 /**
- * The docked right-hand panel: shows everyone in the chat ("In this chat") with live status, drills into any agent
- * clicked from the roster or named in the chat, and opens a run's sub-agent threads. Keeps a constant user-resizable
- * width across all views so clicking an agent causes zero layout shift. On narrow windows it opens as a dismissible
- * drawer over a subtle backdrop.
+ * The docked right-hand sidebar: shows everyone in the chat with live status, drills into any agent clicked from the
+ * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
+ * user-resizable width without dimming or covering the conversation.
  */
 export function ThreadsPanel({open, view, width, runs, agents, asNeeded, providers, activity, last, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onClose}: {
   open: boolean;
@@ -98,17 +94,19 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
   onEditProfile?: () => void;
   onClose: () => void;
 }) {
-  const {colors, dark} = useTheme(); const styles = useStyles();
-  const screen = useWindowDimensions();
-  const docked = screen.width >= DOCK_MIN_WINDOW;
-  const maxWidth = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(screen.width * 0.5)));
-  const clampedWidth = Math.max(MIN_PANEL_WIDTH, Math.min(maxWidth, width));
+  const {colors} = useTheme(); const styles = useStyles();
+  const viewport = useViewport();
+  const maxWidth = Math.max(220, Math.min(MAX_PANEL_WIDTH, Math.round(viewport.width * 0.48)));
+  const minWidth = Math.min(MIN_PANEL_WIDTH, maxWidth);
+  const clampedWidth = Math.max(minWidth, Math.min(maxWidth, width));
 
   const [sashHovered, setSashHovered] = useState(false);
   const [resizing, setResizing] = useState(false);
   const startWidth = useRef(clampedWidth);
   const currentWidth = useRef(clampedWidth);
   currentWidth.current = clampedWidth;
+  const minWidthRef = useRef(minWidth);
+  minWidthRef.current = minWidth;
   const maxWidthRef = useRef(maxWidth);
   maxWidthRef.current = maxWidth;
   const onResizeRef = useRef(onResize);
@@ -130,7 +128,7 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
       lockDragCursor('col-resize');
     },
     onPanResponderMove: (_, g) => {
-      const next = Math.round(Math.max(MIN_PANEL_WIDTH, Math.min(maxWidthRef.current, startWidth.current - g.dx)));
+      const next = Math.round(Math.max(minWidthRef.current, Math.min(maxWidthRef.current, startWidth.current - g.dx)));
       lastDraggedWidth.current = next;
       onResizeRef.current(next);
     },
@@ -151,10 +149,7 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
     if (view.kind === 'agent' && view.backToThreads && view.runId) onView({kind: 'threads', runId: view.runId});
     else onView({kind: 'roster'});
   };
-  useEscape(() => {
-    if (canGoBack) goBack();
-    else if (!docked) onClose();
-  }, open && (canGoBack || !docked));
+  useEscape(goBack, open && canGoBack);
 
   if (!open) return null;
 
@@ -178,21 +173,12 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
         onOpenThreads={runId => onView({kind: 'threads', runId})}
         onEditProfile={onEditProfile} onClose={onClose} />;
 
-  if (docked) {
-    return <View accessibilityLabel="Team panel" style={[styles.docked, {width: clampedWidth}]}>
-      <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={[styles.sash, cursorStyle('col-resize')]}>
-        <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
-      </View>
-      {inner}
-    </View>;
-  }
-  const drawerWidth = Math.min(340, screen.width - 2 * INSET);
-  return <>
-    <Pressable accessibilityLabel="Close team panel" focusable={false} onPress={onClose} style={[StyleSheet.absoluteFill, styles.backdrop]} />
-    <Appear origin="right" from={0.98} accessibilityLabel="Team panel" style={[styles.floating, {width: drawerWidth, shadowOpacity: dark ? 0.5 : 0.18}]}>
-      <View style={[styles.floatingCard, {borderColor: colors.inputBorder}]}>{inner}</View>
-    </Appear>
-  </>;
+  return <View accessibilityLabel="Team panel" style={[styles.docked, {width: clampedWidth}]}>
+    <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={[styles.sash, cursorStyle('col-resize')]}>
+      <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
+    </View>
+    {inner}
+  </View>;
 }
 
 /** A face, with the dot of an agent at work on its corner. */
@@ -469,7 +455,7 @@ function Mono({text, most, end, boxed}: {text: string; most: number; end?: boole
     style={({hovered, pressed}) => [styles.more, hovered && {opacity: 0.8}, pressed && {opacity: 0.6}]}>
     <Text selectable={false} style={styles.moreText}>{whole ? 'Show less' : `Show all ${lines.length} lines`}</Text>
   </Hoverable> : null;
-  return <View style={boxed ? styles.box : undefined}>
+  return <View style={boxed ? styles.box : styles.monoWrap}>
     {end ? more : null}
     <Text selectable {...noFocusRing} style={[styles.mono, boxed && styles.printed]}>{shown}</Text>
     {end ? null : more}
@@ -477,13 +463,9 @@ function Mono({text, most, end, boxed}: {text: string; most: number; end?: boole
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  docked: {backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, flexShrink: 0},
+  docked: {backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, flexShrink: 0, overflow: 'hidden'},
   sash: {position: 'absolute', left: -4, top: 0, bottom: 0, width: 9, alignItems: 'center', zIndex: 10},
   sashLine: {width: 2, flex: 1, backgroundColor: 'transparent'},
-  backdrop: {backgroundColor: colors.backdrop, zIndex: 3},
-  floating: {position: 'absolute', top: 6, right: INSET, bottom: INSET, borderRadius: RADIUS, backgroundColor: colors.panel,
-    shadowColor: colors.shadow, shadowRadius: 28, shadowOffset: {width: 0, height: 10}, zIndex: 4},
-  floatingCard: {flex: 1, borderRadius: RADIUS, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden'},
   top: {height: 50, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 14, paddingRight: 10,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, gap: 6},
   titleRow: {flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1, minWidth: 0},
@@ -516,13 +498,13 @@ const useStyles = themed(colors => StyleSheet.create({
   emptyAgent: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
   emptyAgentText: {fontSize: 13.5, color: colors.muted, textAlign: 'center'},
   threadsContent: {paddingHorizontal: 12, paddingTop: 12, paddingBottom: 30, gap: 14},
-  agentCard: {backgroundColor: colors.raised, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, overflow: 'hidden'},
+  agentCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, overflow: 'hidden'},
   agentCardHead: {flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 11, paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   agentCardIdentity: {flex: 1, minWidth: 0, gap: 2},
   agentCardRole: {fontSize: 13.5, fontWeight: '600', color: colors.text, flexShrink: 1},
   agentCardProvider: {fontSize: 11.5, color: colors.muted},
-  agentCardBody: {paddingHorizontal: 12, paddingVertical: 10, gap: 12},
+  agentCardBody: {paddingHorizontal: 12, paddingVertical: 10, gap: 12, minWidth: 0},
   entryDivider: {paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   entry: {gap: 5, minWidth: 0, flexShrink: 1},
   entryHead: {flexDirection: 'row', alignItems: 'center', gap: 5},
@@ -530,15 +512,16 @@ const useStyles = themed(colors => StyleSheet.create({
   body: {fontSize: 13.5, lineHeight: 20},
   content: {paddingHorizontal: 12, paddingTop: 12, paddingBottom: 30, gap: 12},
   log: {gap: 12},
-  logEntryCard: {backgroundColor: colors.raised, borderRadius: 11, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline,
-    paddingHorizontal: 12, paddingVertical: 10},
-  work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0},
-  tool: {gap: 3, minWidth: 0},
+  logEntryCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 11, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline,
+    paddingHorizontal: 12, paddingVertical: 10, overflow: 'hidden'},
+  work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
+  tool: {gap: 3, minWidth: 0, maxWidth: '100%'},
   node: {position: 'absolute', left: -20, top: 6.5, width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.panel, borderWidth: 1.5, borderColor: colors.faint},
-  toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary},
+  toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary, flexShrink: 1},
   said: {fontSize: 13, lineHeight: 19, color: colors.secondary},
-  mono: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.muted},
-  box: {backgroundColor: colors.code, borderRadius: 9, paddingHorizontal: 11, paddingVertical: 8, gap: 4},
+  monoWrap: {minWidth: 0, maxWidth: '100%'},
+  mono: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.muted, flexShrink: 1},
+  box: {width: '100%', minWidth: 0, backgroundColor: colors.code, borderRadius: 9, paddingHorizontal: 11, paddingVertical: 8, gap: 4, overflow: 'hidden'},
   printed: {color: colors.secondary},
   more: {alignSelf: 'flex-start'},
   moreText: {fontSize: 12, lineHeight: 17, color: colors.muted, fontWeight: '500'},

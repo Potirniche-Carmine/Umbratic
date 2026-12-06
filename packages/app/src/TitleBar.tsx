@@ -1,5 +1,5 @@
 import React, {useEffect, useRef, useState, type RefObject} from 'react';
-import {Pressable, StyleSheet, Text, View, useWindowDimensions} from 'react-native';
+import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
 import {noFocusRing, setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
@@ -7,6 +7,7 @@ import {Logo} from './Connect';
 import {Hoverable, IconButton, Tip} from './controls';
 import {Icon} from './Icon';
 import {measure, type Rect} from './Menu';
+import {useViewport} from './Portal';
 import type {UpdateNotice} from './updateHost';
 
 const UPDATE = {available: 'Update available', ready: 'Update ready'};
@@ -17,7 +18,7 @@ export const TITLE_HEIGHT = 58;
 export function WindowDragSpace({layoutKey}: {layoutKey?: unknown}) {
   const styles = useStyles();
   const space = useRef<View>(null);
-  const {width, height} = useWindowDimensions();
+  const {width, height} = useViewport();
   const report = () => space.current?.measureInWindow((x, y, measuredWidth, measuredHeight) => setDragRegion(x, y, measuredWidth, measuredHeight));
   useEffect(() => { const frame = requestAnimationFrame(report); return () => cancelAnimationFrame(frame); }, [width, height, layoutKey]);
   useEffect(() => () => setDragRegion(0, 0, 0, 0), []);

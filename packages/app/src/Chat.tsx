@@ -1,5 +1,5 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, ScrollView, StyleSheet, Text, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {Animated, Easing, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
@@ -7,6 +7,7 @@ import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {Markdown, mentioned} from './Markdown';
 import {Arrive} from './motion';
+import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Workstream} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment} from './runs';
 import {authorLabel, roleLabel} from './team';
@@ -154,7 +155,7 @@ export function Chat({workstream, messages, activity, userName, onSend, onOpenTh
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
 }) {
   const styles = useStyles();
-  const screen = useWindowDimensions();
+  const viewport = useViewport();
   const scroll = useRef<ScrollView>(null);
   const atBottom = useRef(true);
   const agents = workstream?.team.agents ?? [];
@@ -210,13 +211,13 @@ export function Chat({workstream, messages, activity, userName, onSend, onOpenTh
 
   if (!threads.length) {
     // Placed from the window's height, not centred in what the composer leaves: it stays put as the composer grows.
-    return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((screen.height - TITLE_HEIGHT) / 2) - 80)}]}>
+    return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((viewport.height - TITLE_HEIGHT) / 2) - 80)}]}>
       <Text style={styles.emptyText}>Tell the team what to do.</Text>
     </View>;
   }
   const ending = threads[threads.length - 1].blocks;
   const newest = ending[ending.length - 1];
-  return <ScrollView ref={scroll} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
+  return <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
     onScroll={onScroll} scrollEventThrottle={32}
     onContentSizeChange={() => { if (atBottom.current) scroll.current?.scrollToEnd({animated: false}); }}>
     <View style={styles.column}>

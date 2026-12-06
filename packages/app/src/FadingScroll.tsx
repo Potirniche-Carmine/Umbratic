@@ -9,17 +9,18 @@ const ABOVE = 22;
 const BELOW = 72;
 
 /** The surface's colour thinning out to nothing over `height`, from the edge the content runs under. */
-function Fade({colour, height, up}: {colour: string; height: number; up?: boolean}) {
+function Fade({colour, width, height, up}: {colour: string; width: number; height: number; up?: boolean}) {
   const id = `fade${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
+  if (width <= 0) return null;
   // Eased, so the content dissolves rather than meeting a visible band.
   const stops = [[0, 0], [0.3, 0.42], [0.6, 0.8], [1, 1]];
-  return <Svg width="100%" height={height}>
+  return <Svg width={width} height={height}>
     <Defs>
       <LinearGradient id={id} x1="0" y1={up ? '1' : '0'} x2="0" y2={up ? '0' : '1'}>
         {stops.map(([at, solid]) => <Stop key={at} offset={at} stopColor={colour} stopOpacity={solid} />)}
       </LinearGradient>
     </Defs>
-    <Rect x="0" y="0" width="100%" height={height} fill={`url(#${id})`} />
+    <Rect x="0" y="0" width={width} height={height} fill={`url(#${id})`} />
   </Svg>;
 }
 
@@ -35,6 +36,7 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
   const {colors} = useTheme(); const styles = useStyles();
   const scroll = useRef<ScrollView>(null);
   const at = useRef({y: 0, height: 0, content: 0});
+  const [frameWidth, setFrameWidth] = useState(0);
   const [more, setMore] = useState({above: false, below: false});
   const above = useRef(new Animated.Value(0)).current;
   const below = useRef(new Animated.Value(0)).current;
@@ -49,8 +51,9 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     if (onward === 'end') scroll.current?.scrollToEnd({animated: true});
     else scroll.current?.scrollTo({y: at.current.y + Math.max(120, at.current.height - BELOW - 24), animated: true});
   };
-  return <View style={styles.frame}>
-    <ScrollView ref={scroll} {...noFocusRing} style={styles.scroll} contentContainerStyle={contentContainerStyle} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
+  return <View style={styles.frame} onLayout={event => setFrameWidth(Math.ceil(event.nativeEvent.layout.width))}>
+    <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll}
+      contentContainerStyle={[styles.inner, contentContainerStyle]} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
       onScroll={event => { at.current.y = event.nativeEvent.contentOffset.y; look(); }}
       onLayout={event => { at.current.height = event.nativeEvent.layout.height; look(); }}
       onContentSizeChange={(_, content) => {
@@ -61,8 +64,8 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
       }}>
       {children}
     </ScrollView>
-    <Animated.View pointerEvents="none" style={[styles.above, {opacity: above}]}><Fade colour={surface} height={ABOVE} up /></Animated.View>
-    <Animated.View pointerEvents="none" style={[styles.below, {opacity: below}]}><Fade colour={surface} height={BELOW} /></Animated.View>
+    <Animated.View pointerEvents="none" style={[styles.above, {opacity: above}]}><Fade colour={surface} width={frameWidth} height={ABOVE} up /></Animated.View>
+    <Animated.View pointerEvents="none" style={[styles.below, {opacity: below}]}><Fade colour={surface} width={frameWidth} height={BELOW} /></Animated.View>
     <Animated.View pointerEvents={more.below ? 'box-none' : 'none'}
       style={[styles.onward, {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
       <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
@@ -74,8 +77,9 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  frame: {flex: 1},
-  scroll: {flex: 1},
+  frame: {flex: 1, minWidth: 0, overflow: 'hidden'},
+  scroll: {flex: 1, minWidth: 0},
+  inner: {width: '100%', minWidth: 0},
   above: {position: 'absolute', top: 0, left: 0, right: 0, height: ABOVE},
   below: {position: 'absolute', bottom: 0, left: 0, right: 0, height: BELOW},
   onward: {position: 'absolute', bottom: 14, left: 0, right: 0, alignItems: 'center'},

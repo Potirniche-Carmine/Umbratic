@@ -1,13 +1,14 @@
 import React, {forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState} from 'react';
-import {PanResponder, StyleSheet, Text, TextInput, View, useWindowDimensions, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
+import {PanResponder, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {AvatarStack} from './Avatar';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
-import {cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, useHoverCursor, type KeyInfo, type WantedKey} from './host';
+import {cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, useHoverCursor, windows, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {LimitRings, ringMetrics} from './LimitRings';
 import {measure, type Rect} from './Menu';
+import {useViewport} from './Portal';
 import type {Provider, ProviderId, TeamChoice, Workstream} from './protocol';
 import {teamPillProviders, teamProviders} from './team';
 import {TeamEditor} from './TeamEditor';
@@ -54,7 +55,7 @@ export const Composer = forwardRef<ComposerHandle, {
   onTeamEditor?: (open: boolean) => void;
 }>(function Composer({workstream, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam, onPickFile, onAskLimits, onOpenProvider, savedWidth, onSaveWidth, onTeamEditor}, ref) {
   const {colors} = useTheme(); const styles = useStyles();
-  const screen = useWindowDimensions();
+  const viewport = useViewport();
   const [trayWidth, setTrayWidth] = useState(0);
   const [draft, setDraft] = useState(() => drafts.get(workstream.id) ?? '');
   const [height, setHeight] = useState(MIN_HEIGHT);
@@ -74,14 +75,15 @@ export const Composer = forwardRef<ComposerHandle, {
   }, [savedWidth, resizingX]);
   const maxHeight = LINE * MAX_LINES;
   const shownHeight = Math.min(maxHeight, Math.max(MIN_HEIGHT, height));
-  const trayAvailable = trayWidth || screen.width;
+  const trayAvailable = trayWidth || viewport.width;
+  const minBoxWidth = Math.min(MIN_COMPOSER_WIDTH, Math.max(240, trayAvailable - 32));
   const activeCount = teamProviders(workstream.team).filter(id => providers.some(provider => provider.id === id)).length;
-  const rawMaxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(MIN_COMPOSER_WIDTH, trayAvailable - 36));
-  const wantedBoxWidth = Math.min(rawMaxBoxWidth, Math.max(MIN_COMPOSER_WIDTH, userWidth ?? COMPOSER_WIDTH));
+  const rawMaxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(minBoxWidth, trayAvailable - 36));
+  const wantedBoxWidth = Math.min(rawMaxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
   const metrics = onAskLimits ? ringMetrics(trayAvailable, activeCount, wantedBoxWidth) : null;
   const inlineRings = !!metrics && !metrics.floating;
-  const maxBoxWidth = inlineRings ? Math.max(MIN_COMPOSER_WIDTH, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - metrics!.total - 52)) : rawMaxBoxWidth;
-  const shownWidth = Math.min(maxBoxWidth, Math.max(MIN_COMPOSER_WIDTH, userWidth ?? COMPOSER_WIDTH));
+  const maxBoxWidth = inlineRings ? Math.max(minBoxWidth, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - metrics!.total - 52)) : rawMaxBoxWidth;
+  const shownWidth = Math.min(maxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
 
   const dragStartWidth = useRef(COMPOSER_WIDTH);
   const shownWidthRef = useRef(shownWidth);
@@ -194,7 +196,8 @@ export const Composer = forwardRef<ComposerHandle, {
         </Text>
       </View>
       <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder="Message the lead…"
-        placeholderTextColor={colors.placeholder} accessibilityLabel="Message to the lead"
+        placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
+        accessibilityLabel="Message to the lead"
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         onKeyPress={onKeyPress} {...desktopKeys}
         onLayout={event => setWidth(event.nativeEvent.layout.width)}
@@ -205,15 +208,17 @@ export const Composer = forwardRef<ComposerHandle, {
           style={({hovered, pressed}) => [styles.plus, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.65}]}>
           <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
         </Hoverable>
-        <Tip text={tips.team} style={styles.teamTip}>
-          <Hoverable ref={pill} press={0.97} accessibilityRole="button" accessibilityLabel={`${workstream.team.auto ? 'Auto' : 'Models'}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
-            onPress={() => measure(pill).then(setTeamAnchor)}
-            style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
-            <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
-            <Text selectable={false} numberOfLines={1} style={styles.teamText}>{workstream.team.auto ? 'Auto' : 'Models'}</Text>
-            <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
-          </Hoverable>
-        </Tip>
+        <View ref={pill} collapsable={false} style={styles.teamTip}>
+          <Tip text={tips.team} style={styles.teamTip}>
+            <Hoverable press={0.97} accessibilityRole="button" accessibilityLabel={`${workstream.team.auto ? 'Auto' : 'Models'}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
+              onPress={() => measure(pill).then(setTeamAnchor)}
+              style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
+              <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
+              <Text selectable={false} numberOfLines={1} style={styles.teamText}>{workstream.team.auto ? 'Auto' : 'Models'}</Text>
+              <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
+            </Hoverable>
+          </Tip>
+        </View>
         <View style={styles.spacer} />
         {working
           ? <Tip text={tips.stop}><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}

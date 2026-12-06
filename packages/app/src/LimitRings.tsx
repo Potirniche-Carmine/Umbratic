@@ -1,11 +1,12 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {StyleSheet, Text, View, useWindowDimensions} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {themed, useTheme} from './theme';
 import {COMPOSER_WIDTH} from './Composer';
 import {Hoverable} from './controls';
 import {limitTitle, percent, resetLabel, shownLimit, usedAt} from './limits';
 import {Popover, measure, type Rect} from './Menu';
+import {useViewport} from './Portal';
 import type {Provider, ProviderId, Team} from './protocol';
 import {ProviderMark} from './ProviderMark';
 import {teamProviders} from './team';
@@ -108,7 +109,7 @@ export function LimitRings({team, providers, availableWidth, composerWidth, onAs
   /** Width of the composer footer tray; falls back to the window width. */
   availableWidth?: number; composerWidth?: number; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
 }) {
-  const screen = useWindowDimensions();
+  const viewport = useViewport();
   const styles = useStyles();
   const row = useRef<View>(null);
   const over = useRef<ProviderId | null>(null);
@@ -119,7 +120,7 @@ export function LimitRings({team, providers, availableWidth, composerWidth, onAs
     return () => clearInterval(tick);
   }, []);
   const active = teamProviders(team).map(id => providers.find(provider => provider.id === id)).filter((provider): provider is Provider => !!provider);
-  const metrics = ringMetrics(availableWidth ?? screen.width, active.length, composerWidth);
+  const metrics = ringMetrics(availableWidth ?? viewport.width, active.length, composerWidth);
   if (!metrics) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
   const show = (id: ProviderId) => {

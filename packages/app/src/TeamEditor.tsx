@@ -1,11 +1,12 @@
 import React, {useRef, useState} from 'react';
-import {ScrollView, StyleSheet, Text, View, useWindowDimensions, type StyleProp, type ViewStyle} from 'react-native';
+import {ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable, IconButton, Segmented, Toggle} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {Popover, measure, type Rect} from './Menu';
+import {useViewport} from './Portal';
 import type {Auto, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
 import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice} from './team';
 
@@ -26,7 +27,7 @@ function Select({label, value, options, onChange, style, menu = 176}: {
   menu?: number;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const screen = useWindowDimensions();
+  const viewport = useViewport();
   const box = useRef<View>(null);
   /** Where the dropdown is in the window, while its menu is open. */
   const [anchor, setAnchor] = useState<Rect | null>(null);
@@ -39,7 +40,7 @@ function Select({label, value, options, onChange, style, menu = 176}: {
       <Text selectable={false} numberOfLines={1} style={styles.selectText}>{current?.label ?? value}</Text>
       <Icon name="chevronDown" color={colors.secondary} size={12} stroke={2} />
     </Hoverable>
-    {anchor && <Popover anchor={anchor} above={anchor.y + anchor.height + 4 + height > screen.height - 8} width={Math.max(anchor.width, menu)} offset={4}
+    {anchor && <Popover anchor={anchor} above={(anchor.y - viewport.offsetY) + anchor.height + 4 + height > viewport.height - 8} width={Math.max(anchor.width, menu)} offset={4}
       label={label} onClose={() => setAnchor(null)} style={styles.options}>
       <ScrollView {...noFocusRing} style={styles.optionsScroll} keyboardShouldPersistTaps="handled">
         {options.map(option => <Hoverable key={option.id} accessibilityRole="menuitem" accessibilityLabel={option.note ? `${option.label}, ${option.note}` : option.label}

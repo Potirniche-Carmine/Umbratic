@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {StyleSheet, Text, View, useWindowDimensions} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
 import {Connect, NoFolder} from './Connect';
@@ -16,7 +16,7 @@ import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {activeChords, binding, bindingError, rebind, shortcutAction, withShortcut, type ShortcutEvent} from './shortcuts';
 import {ThemeProvider, themed} from './theme';
-import {DEFAULT_PANEL_WIDTH, DOCK_MIN_WINDOW, ThreadsPanel, type PanelView} from './ThreadsPanel';
+import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type EngineProps} from './useEngine';
@@ -65,11 +65,11 @@ function Main({engine}: {engine: EngineProps}) {
 function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const styles = useStyles();
   const {status, snapshot, workstream, folder, messages, activity, last, error, settings, settingsError, reloads, actions} = api;
-  const screen = useWindowDimensions();
   const [connecting, setConnecting] = useState(false);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
-  const [panelOpen, setPanelOpen] = useState(() => screen.width >= DOCK_MIN_WINDOW);
+  // The team sidebar stays open as a normal docked pane unless the person closes it themselves.
+  const [panelOpen, setPanelOpen] = useState(true);
   const [panelWidth, setPanelWidth] = useState(() => settings.panelWidth ?? DEFAULT_PANEL_WIDTH);
   useEffect(() => {
     if (settings.panelWidth != null) setPanelWidth(settings.panelWidth);
@@ -82,18 +82,10 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const [teamOpen, setTeamOpen] = useState(false);
   const composer = useRef<ComposerHandle>(null);
   const workstreamButton = useRef<View>(null);
-  const wasWide = useRef(screen.width >= DOCK_MIN_WINDOW);
   const update = useUpdateNotice();
   const mac = appleKeys();
   const overrides = settings.shortcuts;
   const escapeActive = useEscapeActive();
-
-  // Automatically tuck the right sidebar away when shrinking the window so narrow screens stay clean and uncrushed.
-  useEffect(() => {
-    const wide = screen.width >= DOCK_MIN_WINDOW;
-    if (wasWide.current && !wide) setPanelOpen(false);
-    wasWide.current = wide;
-  }, [screen.width]);
 
   const signedIn = !!snapshot?.providers.some(provider => provider.signedIn);
   // With no CLI signed in the Connect screen shows at once; having shown, it stays until Continue.
