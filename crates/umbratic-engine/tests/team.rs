@@ -49,6 +49,15 @@ said() {
   [ "$1" = ok ]; exit
 }
 offered() { case "$plugin" in commit-commands|code-review|frontend-design) ;; *) said failed "$1" "Plugin $plugin not found in any marketplace" ;; esac; }
+# What the marketplace offers: a plugin's name, what it is for, the repository it comes from, how often it was
+# installed and who made it.
+catalogue() {
+  cat <<LIST
+commit-commands|Commit, push and open a pull request in one step.|anthropics/claude-plugins-official|52100|Anthropic
+code-review|Reviews a change with several agents and reports what holds.|anthropics/claude-plugins-official|8300|Anthropic
+frontend-design|Guidance for interfaces that do not look generated.|stand-in/frontend-design||Stand-in Studio
+LIST
+}
 servers() {
   [ "$cli" = agy ] || return 0
   mkdir -p "$HOME/.gemini/config"; list=
@@ -63,25 +72,36 @@ servers() {
 case "$1 $2" in
   'plugin marketplace')
     case "$3" in
-      list) if [ -f "$kept/market" ]; then echo "[{\"name\":\"$market\",\"source\":\"github\"}]"; else echo '[]'; fi ;;
-      add) echo "$4" > "$kept/market"; echo "Successfully added marketplace: $market" ;;
+      list) if [ -f "$kept/market" ]; then echo "[{\"name\":\"$market\",\"source\":\"github\",\"repo\":\"$(cat "$kept/market")\",\"installLocation\":\"$kept/marketplace\"}]"; else echo '[]'; fi ;;
+      add)
+        echo "$4" > "$kept/market"; mkdir -p "$kept/marketplace/.claude-plugin"; entries=
+        while IFS='|' read -r name about repo count author; do
+          entries="$entries${entries:+,}{\"name\":\"$name\",\"source\":{\"source\":\"url\",\"url\":\"https://github.com/$repo.git\"},\"author\":{\"name\":\"$author\"},\"category\":\"development\"}"
+        done <<LIST
+$(catalogue)
+LIST
+        echo "{\"name\":\"$market\",\"plugins\":[$entries]}" > "$kept/marketplace/.claude-plugin/marketplace.json"
+        echo "Successfully added marketplace: $market" ;;
       update|upgrade) echo "$3" >> "$kept/refreshed" ;;
     esac ;;
   'plugin list')
     installed=; available=
-    while IFS='|' read -r name about; do
+    while IFS='|' read -r name about repo count author; do
       entry="\"pluginId\":\"$name@$market\",\"id\":\"$name@$market\",\"name\":\"$name\",\"marketplaceName\":\"$market\",\"version\":\"1.0.0\""
-      if [ -f "$kept/plugins/$name" ]; then installed="$installed${installed:+,}{$entry,\"enabled\":$(cat "$kept/plugins/$name")}"
-      else available="$available${available:+,}{$entry,\"description\":\"$about\"}"; fi
+      if [ -f "$kept/plugins/$name" ]; then installed="$installed${installed:+,}{$entry,\"enabled\":$(cat "$kept/plugins/$name"),\"installPath\":\"$kept/installed/$name\"}"
+      else available="$available${available:+,}{$entry,\"description\":\"$about\",\"source\":{\"source\":\"url\",\"url\":\"https://github.com/$repo.git\"}${count:+,\"installCount\":$count}}"; fi
     done <<LIST
-commit-commands|Commit, push and open a pull request in one step.
-code-review|Reviews a change with several agents and reports what holds.
-frontend-design|Guidance for interfaces that do not look generated.
+$(catalogue)
 LIST
     if [ "$cli" = claude ] && [ ! -f "$kept/market" ]; then available=; fi
     if [ "$cli" = agy ]; then echo "[$installed]"; else echo "{\"installed\":[$installed],\"available\":[$available]}"; fi ;;
-  'plugin install'|'plugin add') offered install; echo true > "$kept/plugins/$plugin"; said ok install "Successfully installed plugin: $3" ;;
-  'plugin uninstall'|'plugin remove') rm -f "$kept/plugins/$plugin"; said ok uninstall "Successfully uninstalled plugin: $3" ;;
+  'plugin install'|'plugin add')
+    offered install; echo true > "$kept/plugins/$plugin"; mkdir -p "$kept/installed/$plugin/.claude-plugin"
+    catalogue | while IFS='|' read -r name about repo count author; do
+      [ "$name" = "$plugin" ] && echo "{\"name\":\"$name\",\"description\":\"$about\",\"author\":{\"name\":\"$author\"}}" > "$kept/installed/$plugin/.claude-plugin/plugin.json"
+    done
+    said ok install "Successfully installed plugin: $3" ;;
+  'plugin uninstall'|'plugin remove') rm -rf "$kept/plugins/$plugin" "$kept/installed/$plugin"; said ok uninstall "Successfully uninstalled plugin: $3" ;;
   'plugin enable')
     if [ "$(cat "$kept/plugins/$plugin")" = true ]; then echo "{\"command\":\"enable\",\"outcome\":\"failed\",\"message\":\"Plugin $plugin is already enabled\",\"alreadyInGoalState\":true}"; exit 1; fi
     echo true > "$kept/plugins/$plugin"; said ok enable "Enabled $3" ;;
@@ -649,6 +669,19 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
         [("commit-commands".to_owned(), false, false), ("code-review".to_owned(), false, false), ("frontend-design".to_owned(), false, false)]
     );
     assert_eq!(claude["plugins"][1]["description"], "Reviews a change with several agents and reports what holds.");
+    // The list says where a plugin comes from and how often it was installed; the marketplace's own list, in the
+    // folder the CLI keeps it in, says who made it.
+    let about = |plugin: &Value| (plugin["author"].clone(), plugin["link"].clone(), plugin["category"].clone(), plugin["installs"].clone());
+    assert_eq!(
+        about(&claude["plugins"][0]),
+        (json!("Anthropic"), json!("https://github.com/anthropics/claude-plugins-official"), json!("development"), json!(52100))
+    );
+    assert_eq!(
+        about(&claude["plugins"][2]),
+        (json!("Stand-in Studio"), json!("https://github.com/stand-in/frontend-design"), json!("development"), Value::Null)
+    );
+    let found = ask(&engine, "providers.plugins", json!({"provider": "claude", "query": "studio", "most": 40})).await;
+    assert_eq!(found.as_array().unwrap().iter().map(|plugin| plugin["name"].as_str().unwrap()).collect::<Vec<_>>(), ["frontend-design"]);
     // A search looks through all of them, whatever the page started with.
     let found = ask(&engine, "providers.plugins", json!({"provider": "claude", "query": "several agents", "most": 40})).await;
     assert_eq!(found.as_array().unwrap().iter().map(|plugin| plugin["id"].as_str().unwrap()).collect::<Vec<_>>(), ["code-review@stand-in-plugins"]);
@@ -659,7 +692,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     assert_eq!(
         claude["plugins"][0],
         json!({
-            "id": "code-review@stand-in-plugins", "name": "code-review", "from": "stand-in-plugins", "version": "1.0.0", "description": null,
+            "id": "code-review@stand-in-plugins", "name": "code-review", "from": "stand-in-plugins", "version": "1.0.0",
+            "description": "Reviews a change with several agents and reports what holds.", "author": "Anthropic",
+            "link": "https://github.com/anthropics/claude-plugins-official", "category": "development", "installs": null,
             "installed": true, "enabled": true, "removable": true
         })
     );

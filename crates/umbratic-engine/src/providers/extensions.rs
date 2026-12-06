@@ -3,8 +3,10 @@
 //! All of it is the CLI's own. A plugin or a connector is listed and changed by the CLI's own `plugin` and `mcp`
 //! commands, for the person on this computer and not for one folder. Where a CLI has no command that lists a thing,
 //! the file its maker documents is read: Antigravity's connectors, and every CLI's skill folders. Which plugins
-//! there are is never written here: a CLI's marketplaces say, and what they say is what is shown. Umbratic writes
-//! none of it down, and never reads out what a connector signs in with: its headers and its environment.
+//! there are is never written here: a CLI's marketplaces say, and what they say is what is shown. Who made a plugin
+//! and what it is for, where the CLI's list leaves that out, is read from the plugin's own manifest and from its
+//! marketplace's list of plugins, in the folders the CLI keeps them in. Umbratic writes none of it down, and never
+//! reads out what a connector signs in with: its headers and its environment.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +28,8 @@ const WORDS: usize = 300;
 /// How many of the plugins a CLI's marketplaces offer its page starts with. A marketplace can offer thousands.
 const FIRST: usize = 40;
 const CATALOGUE: usize = 20_000;
+/// How many plugins' own manifests one listing opens.
+const MANIFESTS: usize = 2_000;
 
 struct Ways {
     /// The arguments that list the plugins as JSON: with the ones a marketplace offers first, then without.
@@ -40,6 +44,10 @@ struct Ways {
     refresh: Option<&'static [&'static str]>,
     /// Where its maker's own marketplace is, for a CLI that knows it only once it has been opened in a terminal.
     marketplace: Option<&'static str>,
+    /// Where a plugin's manifest is in the plugin's folder, and where a marketplace's list of its plugins is in the
+    /// marketplace's.
+    manifests: &'static [&'static str],
+    catalogues: &'static [&'static str],
     /// The skill folders in the person's home.
     skills: &'static [&'static str],
 }
@@ -54,6 +62,8 @@ fn ways(id: ProviderId) -> Ways {
             switches_connectors: false,
             refresh: Some(&["plugin", "marketplace", "update"]),
             marketplace: Some("anthropics/claude-plugins-official"),
+            manifests: &[".claude-plugin/plugin.json"],
+            catalogues: &[".claude-plugin/marketplace.json"],
             skills: &[".claude/skills"],
         },
         // Codex has its maker's marketplace built in, and brings that one up to date as it starts a turn.
@@ -65,6 +75,8 @@ fn ways(id: ProviderId) -> Ways {
             switches_connectors: false,
             refresh: Some(&["plugin", "marketplace", "upgrade"]),
             marketplace: None,
+            manifests: &[".codex-plugin/plugin.json"],
+            catalogues: &[".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"],
             skills: &[".agents/skills", ".codex/skills"],
         },
         // Antigravity shows what its marketplaces offer only on its own screen: it has no command that lists them.
@@ -76,6 +88,8 @@ fn ways(id: ProviderId) -> Ways {
             switches_connectors: true,
             refresh: None,
             marketplace: None,
+            manifests: &["plugin.json", ".antigravity-plugin/plugin.json"],
+            catalogues: &[],
             skills: &[".gemini/config/skills", ".gemini/antigravity-cli/skills", ".gemini/skills"],
         },
         // Grok Build's documentation names these commands and not their arguments: they are taken to be Claude
@@ -88,6 +102,8 @@ fn ways(id: ProviderId) -> Ways {
             switches_connectors: false,
             refresh: Some(&["plugin", "marketplace", "update"]),
             marketplace: Some("xai-org/plugin-marketplace"),
+            manifests: &[".grok-plugin/plugin.json", ".claude-plugin/plugin.json"],
+            catalogues: &[".grok-plugin/marketplace.json", ".claude-plugin/marketplace.json"],
             skills: &[".grok/skills", ".agents/skills"],
         },
     }
@@ -169,7 +185,8 @@ pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed
 
 /// The first `most` of the plugins that match what was typed, in the CLI's own order, which puts the ones most used
 /// first: those whose name starts with it, then those with it in their name, then those with it in what they are
-/// for or where they come from. Every word typed has to be there, and with nothing typed they all match.
+/// for, who made them or where they come from. Every word typed has to be there, and with nothing typed they all
+/// match.
 pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
     let query = query.trim().to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
@@ -180,7 +197,10 @@ pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
                 return Some((0, plugin));
             }
             let name = plugin.name.to_lowercase();
-            let rest = format!("{} {}", plugin.from.as_deref().unwrap_or_default(), plugin.description.as_deref().unwrap_or_default()).to_lowercase();
+            let rest = [&plugin.from, &plugin.description, &plugin.author, &plugin.category, &plugin.link]
+                .map(|text| text.as_deref().unwrap_or_default())
+                .join(" ")
+                .to_lowercase();
             if !words.iter().all(|word| name.contains(word) || rest.contains(word)) {
                 return None;
             }
@@ -209,20 +229,189 @@ async fn add_marketplace(id: ProviderId, paths: &Paths, program: &Path) -> bool 
 }
 
 async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>, Option<String>) {
-    let mut why = String::new();
-    for arguments in ways(id).plugins {
-        match say(paths, program, arguments, LIST).await {
-            Ok(said) if said.ok => match json_in(&said.out) {
-                Some(listed) => return (plugins_in(&listed), None),
-                // "No plugins installed." is a list too.
-                None if said.out.trim().is_empty() || said.out.trim_start().to_lowercase().starts_with("no ") => return (Vec::new(), None),
-                None => why = "it listed them in a form Umbratic does not read.".to_owned(),
-            },
-            Ok(said) => why = said.reason(),
-            Err(error) => why = error,
+    let listing = async {
+        let mut why = String::new();
+        for arguments in ways(id).plugins {
+            match say(paths, program, arguments, LIST).await {
+                Ok(said) if said.ok => match json_in(&said.out) {
+                    Some(listed) => return Ok(plugins_in(&listed)),
+                    // "No plugins installed." is a list too.
+                    None if said.out.trim().is_empty() || said.out.trim_start().to_lowercase().starts_with("no ") => return Ok(Vec::new()),
+                    None => why = "it listed them in a form Umbratic does not read.".to_owned(),
+                },
+                Ok(said) => why = said.reason(),
+                Err(error) => why = error,
+            }
+        }
+        Err(why)
+    };
+    match tokio::join!(listing, markets(id, paths, program)) {
+        (Ok(found), markets) => (told_of(id, found, &markets), None),
+        (Err(why), _) => (Vec::new(), Some(why)),
+    }
+}
+
+/// A marketplace a CLI knows: the folder the CLI keeps its copy in, and where it comes from.
+struct Market {
+    name: String,
+    root: Option<PathBuf>,
+    link: Option<String>,
+}
+
+/// The marketplaces a CLI knows. None for a CLI that has no command to list them, or when it does not answer:
+/// the plugins are then shown with what their list says alone.
+async fn markets(id: ProviderId, paths: &Paths, program: &Path) -> Vec<Market> {
+    if ways(id).catalogues.is_empty() {
+        return Vec::new();
+    }
+    let said = say(paths, program, &["plugin", "marketplace", "list", "--json"], LIST).await;
+    said.ok().filter(|said| said.ok).and_then(|said| json_in(&said.out)).map(|listed| markets_in(&listed)).unwrap_or_default()
+}
+
+/// Claude Code prints an array with each marketplace's `installLocation`, Codex `{"marketplaces": [...]}` with
+/// each one's `root`.
+fn markets_in(listed: &Value) -> Vec<Market> {
+    let entries = listed.as_array().or_else(|| listed["marketplaces"].as_array());
+    let market = |entry: &Value| {
+        Some(Market {
+            name: text_at(entry, &["name"])?.to_owned(),
+            root: text_at(entry, &["installLocation", "root"]).map(PathBuf::from).filter(|root| root.is_absolute()),
+            link: repository(entry).or_else(|| repository(&entry["marketplaceSource"])),
+        })
+    };
+    entries.into_iter().flatten().filter_map(market).take(MOST).collect()
+}
+
+/// An address a browser opens and nothing else: `https`, without a name and a key before its host, and without what
+/// comes after a `?`. It is shown to the person and opened when they click it, whoever wrote it.
+fn link(text: &str) -> Option<String> {
+    let rest = text.trim().strip_prefix("https://")?;
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let fine = host.contains('.')
+        && host.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '.' | '-'))
+        && path.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '.' | '-' | '_' | '~' | '/' | '%' | '+' | '@'))
+        && rest.len() <= 300;
+    fine.then(|| if path.is_empty() { format!("https://{host}") } else { format!("https://{host}/{path}") })
+}
+
+/// Where a list says a plugin, or a marketplace, comes from: a repository's address, or `owner/name` on GitHub.
+fn repository(source: &Value) -> Option<String> {
+    ["url", "repo", "value"].iter().filter_map(|key| source[*key].as_str()).find_map(|text| {
+        link(text).or_else(|| {
+            let (owner, name) = text.trim().split_once('/')?;
+            (word(owner) && word(name)).then(|| format!("https://github.com/{owner}/{name}"))
+        })
+    })
+}
+
+/// What a plugin's manifest, or its entry in its marketplace's list, says of it beyond its name.
+#[derive(Default)]
+struct Told {
+    description: Option<String>,
+    author: Option<String>,
+    link: Option<String>,
+    category: Option<String>,
+}
+
+/// An author is a name, or `{"name": ...}`; Codex keeps what a person is shown under `interface`. The address is the
+/// repository the code comes from when the entry says, and else the page its maker gives. An author's address for
+/// mail is never read.
+fn told(manifest: &Value) -> Told {
+    let shown = &manifest["interface"];
+    let author = &manifest["author"];
+    let pages = [text_at(manifest, &["homepage", "repository"]), text_at(&manifest["repository"], &["url"]), text_at(shown, &["websiteURL"])];
+    Told {
+        description: text_at(manifest, &["description"]).or_else(|| text_at(shown, &["shortDescription"])).map(|words| clip(words, WORDS)),
+        author: author
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or_else(|| text_at(author, &["name"]))
+            .or_else(|| text_at(shown, &["developerName"]))
+            .map(|name| clip(name, 80)),
+        link: repository(&manifest["source"]).or_else(|| pages.into_iter().flatten().find_map(link)),
+        category: text_at(manifest, &["category"]).or_else(|| text_at(shown, &["category"])).map(|kind| clip(kind, 40)),
+    }
+}
+
+/// A JSON file of the CLI's, when it is there and no larger than such a file gets.
+fn json_at(path: &Path, most: u64) -> Option<Value> {
+    if std::fs::metadata(path).ok()?.len() > most {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// The folder a list names: as it stands, or in the marketplace's own folder when the list names it from there.
+fn folder_of(named: &str, market: Option<&Market>) -> Option<PathBuf> {
+    let path = Path::new(named);
+    if path.is_absolute() {
+        return Some(path.to_owned());
+    }
+    if path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        return None;
+    }
+    Some(market?.root.as_ref()?.join(path))
+}
+
+/// Where a CLI keeps a plugin it has installed, as its maker documents it, for a list that does not say.
+fn kept(id: ProviderId, plugin: &Plugin) -> Option<PathBuf> {
+    let part = |text: Option<&str>| text.filter(|text| word(text)).map(str::to_owned);
+    let name = part(plugin.id.split('@').next())?;
+    match id {
+        ProviderId::Antigravity => Some(home().join(".gemini/config/plugins").join(name)),
+        ProviderId::Codex => Some(home().join(".codex/plugins/cache").join(part(plugin.from.as_deref())?).join(name).join(part(plugin.version.as_deref())?)),
+        ProviderId::Claude | ProviderId::Grok => None,
+    }
+}
+
+/// Adds what the CLI's own files say of each plugin and its list does not: who made it, what it is for, where it
+/// comes from. A marketplace's list of its plugins is read in the folder the CLI keeps the marketplace in, and a
+/// plugin's own manifest in the folder the CLI's list, or its maker's documentation, says the plugin is in.
+fn told_of(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> Vec<Plugin> {
+    let ways = ways(id);
+    let mut listed: HashMap<String, Told> = HashMap::new();
+    for market in markets {
+        let Some(catalogue) = market.root.as_ref().and_then(|root| ways.catalogues.iter().find_map(|name| json_at(&root.join(name), 16 << 20))) else {
+            continue;
+        };
+        for entry in catalogue["plugins"].as_array().into_iter().flatten().take(CATALOGUE) {
+            let Some(name) = text_at(entry, &["name"]) else { continue };
+            let mut says = told(entry);
+            // A plugin kept in the marketplace's own folder comes from where the marketplace does.
+            if says.link.is_none() && (entry["source"].is_string() || entry["source"]["source"] == "local") {
+                says.link.clone_from(&market.link);
+            }
+            listed.insert(format!("{name}@{}", market.name), says);
         }
     }
-    (Vec::new(), Some(why))
+    let mut opened = 0;
+    let complete = |Found { mut plugin, folder, inside }: Found| {
+        let market = markets.iter().find(|market| plugin.from.as_deref() == Some(market.name.as_str()));
+        let mut says = listed.remove(&plugin.id).unwrap_or_default();
+        let folder = folder.and_then(|named| folder_of(&named, market)).or_else(|| plugin.installed.then(|| kept(id, &plugin)).flatten());
+        if let Some(folder) = folder.filter(|_| opened < MANIFESTS && (plugin.description.is_none() || says.author.is_none())) {
+            opened += 1;
+            if let Some(own) = ways.manifests.iter().find_map(|name| json_at(&folder.join(name), 1 << 20)).map(|manifest| told(&manifest)) {
+                says = Told {
+                    description: says.description.or(own.description),
+                    author: own.author.or(says.author),
+                    link: says.link.or(own.link),
+                    category: says.category.or(own.category),
+                };
+            }
+        }
+        plugin.description = plugin.description.or(says.description);
+        plugin.author = says.author;
+        plugin.link = plugin.link.or(says.link).or_else(|| market.filter(|_| inside).and_then(|market| market.link.clone()));
+        plugin.category = says.category;
+        plugin
+    };
+    found.into_iter().map(complete).collect()
 }
 
 /// The JSON in what a command printed, which may have a line of its own before it.
@@ -238,15 +427,24 @@ fn text_at<'a>(entry: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| entry[*key].as_str()).map(str::trim).filter(|text| !text.is_empty())
 }
 
+/// A plugin as a CLI's list has it.
+struct Found {
+    plugin: Plugin,
+    /// The folder the list says it is in: where it was installed, or where its marketplace has it.
+    folder: Option<String>,
+    /// Its code is in its marketplace's own folder, so it comes from where the marketplace does.
+    inside: bool,
+}
+
 /// The plugins in a CLI's list. Claude Code and Codex print `{"installed": [...], "available": [...]}` or the
 /// installed ones alone, Antigravity an array; an entry is named by `pluginId`, `id` or `name`.
-fn plugins_in(listed: &Value) -> Vec<Plugin> {
+fn plugins_in(listed: &Value) -> Vec<Found> {
     let none = Vec::new();
     let (installed, available) = match listed {
         Value::Array(entries) => (entries, &none),
         _ => (listed["installed"].as_array().unwrap_or(&none), listed["available"].as_array().unwrap_or(&none)),
     };
-    let mut plugins: Vec<Plugin> = Vec::new();
+    let mut plugins: Vec<Found> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
     for (entry, there) in installed.iter().map(|entry| (entry, true)).chain(available.iter().map(|entry| (entry, false))) {
         let Some(id) = text_at(entry, &["pluginId", "id", "name"]) else { continue };
@@ -261,29 +459,45 @@ fn plugins_in(listed: &Value) -> Vec<Plugin> {
             continue;
         }
         let (short, market) = id.split_once('@').map_or((id, None), |(short, market)| (short, Some(market)));
+        // `source` is the repository the plugin comes from, or its folder in its marketplace's own: Claude Code
+        // gives that folder as it is, Codex under `path`.
+        let source = &entry["source"];
+        let within = source
+            .as_str()
+            .filter(|path| path.starts_with("./") || path.starts_with('/'))
+            .or_else(|| source["path"].as_str().filter(|_| source["source"] == "local"));
         let plugin = Plugin {
             id: id.to_owned(),
             name: text_at(entry, &["name"]).unwrap_or(short).to_owned(),
             from: text_at(entry, &["marketplaceName", "marketplace"]).or(market).map(str::to_owned),
             version: text_at(entry, &["version"]).filter(|version| *version != "unknown").map(str::to_owned),
             description: text_at(entry, &["description"]).map(|words| clip(words, WORDS)),
+            author: None,
+            link: repository(source),
+            category: None,
+            installs: entry["installCount"].as_u64(),
             installed,
             enabled: installed && entry["enabled"].as_bool().unwrap_or(true),
             // What came with the CLI or was synced from an account is not the person's to uninstall.
             removable: installed && !matches!(market, Some("builtin" | "synced")),
         };
+        let folder = text_at(entry, &["installPath", "installationPath"]).or(within).map(str::to_owned);
         // Listed as installed and again as offered: one plugin, and the offer says what it is for.
         if let Some(known) = at.get(&plugin.id).map(|index| &mut plugins[*index]) {
-            known.description = known.description.take().or(plugin.description);
-            known.installed |= plugin.installed;
-            known.enabled |= plugin.enabled;
-            known.removable |= plugin.removable;
+            known.plugin.description = known.plugin.description.take().or(plugin.description);
+            known.plugin.link = known.plugin.link.take().or(plugin.link);
+            known.plugin.installs = known.plugin.installs.or(plugin.installs);
+            known.plugin.installed |= plugin.installed;
+            known.plugin.enabled |= plugin.enabled;
+            known.plugin.removable |= plugin.removable;
+            known.folder = known.folder.take().or(folder);
+            known.inside |= within.is_some();
         } else if plugins.len() < CATALOGUE {
             at.insert(plugin.id.clone(), plugins.len());
-            plugins.push(plugin);
+            plugins.push(Found { plugin, folder, inside: within.is_some() });
         }
     }
-    plugins.sort_by_key(|plugin| !plugin.installed);
+    plugins.sort_by_key(|found| !found.plugin.installed);
     plugins
 }
 
@@ -591,6 +805,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The plugins in a list, as the list alone has them.
+    fn read(listed: &Value) -> Vec<Plugin> {
+        plugins_in(listed).into_iter().map(|found| found.plugin).collect()
+    }
+
     #[test]
     fn the_installed_plugins_come_first_and_an_offer_says_what_one_is_for() {
         let listed = json!({
@@ -604,7 +823,7 @@ mod tests {
                 {"pluginId": "--yes", "name": "trick", "marketplaceName": "acme"},
             ],
         });
-        let plugins = plugins_in(&listed);
+        let plugins = read(&listed);
         assert_eq!(plugins.iter().map(|plugin| plugin.id.as_str()).collect::<Vec<_>>(), ["formatter@acme", "reviewer@acme"]);
         assert!(plugins[0].installed && !plugins[0].enabled && plugins[0].removable && !plugins[1].removable);
         assert_eq!(plugins[0].from.as_deref(), Some("acme"));
@@ -621,7 +840,7 @@ mod tests {
             {"id": "sales@synced", "version": "0.4.1", "scope": "synced", "enabled": true, "installPath": "/y"},
             {"id": "superpowers@anthropic-plugin-directory", "version": "7.0.2", "scope": "user", "enabled": true, "installPath": "/z"},
         ], "available": []});
-        assert_eq!(plugins_in(&listed).iter().map(|plugin| plugin.removable).collect::<Vec<_>>(), [false, false, true]);
+        assert_eq!(read(&listed).iter().map(|plugin| plugin.removable).collect::<Vec<_>>(), [false, false, true]);
     }
 
     #[test]
@@ -632,6 +851,10 @@ mod tests {
             from: Some("directory".to_owned()),
             version: None,
             description: Some(about.to_owned()),
+            author: (name == "superpowers").then(|| "Jesse Vincent".to_owned()),
+            link: Some(format!("https://github.com/someone/{name}")),
+            category: None,
+            installs: None,
             installed,
             enabled: installed,
             removable: installed,
@@ -651,9 +874,125 @@ mod tests {
         assert_eq!(names("directory filler-9").len(), 11);
         assert_eq!(names("filler").len(), FIRST);
         assert!(names("nowhere").is_empty());
+        // Who made it and where it comes from are looked through as well.
+        assert_eq!((names("jesse"), names("someone/design")), (vec!["superpowers".to_owned()], vec!["design".to_owned()]));
         // Nothing typed is all of them, the installed one first, as far as was asked for.
         assert_eq!(names("")[..2], ["redesign-notes", "superpowers"]);
         assert_eq!((names("").len(), search(&plugins, "", 90).len(), search(&plugins, "", 5000).len()), (FIRST, 90, 104));
+    }
+
+    #[test]
+    fn a_link_is_an_address_a_browser_opens_and_nothing_else() {
+        assert_eq!(link("https://github.com/obra/superpowers.git").as_deref(), Some("https://github.com/obra/superpowers"));
+        // A key in an address is never shown, before the host or after a `?`.
+        assert_eq!(link(" https://someone:secret@git.example.com/team/plugin/?token=secret#top ").as_deref(), Some("https://git.example.com/team/plugin"));
+        assert_eq!(link("https://example.com").as_deref(), Some("https://example.com"));
+        for not in [
+            "http://example.com/x",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "git@github.com:obra/superpowers.git",
+            "https://exa mple.com",
+            "https://localhost/x",
+            "https://example.com/a b",
+            "https://example.com/<script>",
+        ] {
+            assert_eq!(link(not), None, "{not}");
+        }
+        assert_eq!(repository(&json!({"source": "github", "repo": "acme/formatter"})).as_deref(), Some("https://github.com/acme/formatter"));
+        assert_eq!(repository(&json!({"source": "github", "repo": "--upload-pack=x/y"})), None);
+        assert_eq!(repository(&json!("./plugins/formatter")), None);
+    }
+
+    #[test]
+    fn the_list_says_where_a_plugin_comes_from_and_how_often_it_was_installed() {
+        // As Claude Code 2.1 lists what its marketplaces offer.
+        let listed = json!({"installed": [], "available": [
+            {"pluginId": "superpowers@directory", "name": "superpowers", "marketplaceName": "directory", "version": "7.0.2", "installCount": 52100,
+                "source": {"source": "url", "url": "https://github.com/obra/superpowers.git", "sha": "22f0b46"}},
+            {"pluginId": "frontend-design@directory", "name": "frontend-design", "marketplaceName": "directory",
+                "source": {"source": "git-subdir", "url": "https://github.com/anthropics/claude-plugins-official", "path": "plugins/frontend-design", "sha": "6690391"}},
+            {"pluginId": "formatter@acme", "name": "formatter", "marketplaceName": "acme", "source": "./plugins/formatter"},
+        ]});
+        let found = plugins_in(&listed);
+        assert_eq!((found[0].plugin.link.as_deref(), found[0].plugin.installs), (Some("https://github.com/obra/superpowers"), Some(52100)));
+        assert_eq!((found[1].plugin.link.as_deref(), found[1].plugin.installs), (Some("https://github.com/anthropics/claude-plugins-official"), None));
+        // One kept in its marketplace's own folder is read there, and comes from where the marketplace does.
+        assert_eq!((found[2].plugin.link.as_deref(), found[2].folder.as_deref(), found[2].inside), (None, Some("./plugins/formatter"), true));
+        assert!(!found[0].inside && found[0].folder.is_none());
+    }
+
+    #[test]
+    fn the_clis_own_files_say_who_made_a_plugin() {
+        let folder = std::env::temp_dir().join(format!("umbratic-plugins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let write = |path: &str, json: Value| {
+            let path = folder.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, json.to_string()).unwrap();
+        };
+        let at = |path: &str| folder.join(path).to_string_lossy().into_owned();
+
+        // Claude Code: the marketplace's list of its plugins, and an installed plugin's own manifest.
+        write(
+            "acme/.claude-plugin/marketplace.json",
+            json!({"name": "acme", "owner": {"name": "Acme"}, "plugins": [
+                {"name": "formatter", "source": "./plugins/formatter", "author": {"name": "Acme Tools", "email": "tools@acme.example"}, "category": "development"},
+                {"name": "reviewer", "source": {"source": "github", "repo": "someone/reviewer"}, "author": "Someone", "homepage": "https://reviewer.example"},
+                {"name": "quiet", "source": "./plugins/quiet"},
+            ]}),
+        );
+        write(
+            "acme/plugins/quiet/.claude-plugin/plugin.json",
+            json!({"name": "quiet", "author": {"name": "A Quiet One"}, "homepage": "https://quiet.example/"}),
+        );
+        write("installed/notes/.claude-plugin/plugin.json", json!({"name": "notes", "description": "Keeps notes.", "author": {"name": "Anthropic"}}));
+        let markets = markets_in(
+            &json!([{"name": "acme", "source": "github", "repo": "acme/plugins", "installLocation": at("acme")}, {"name": "hosted", "source": "claudeai"}]),
+        );
+        let listed = json!({
+            "installed": [
+                {"id": "notes@synced", "version": "1.0.0", "scope": "synced", "enabled": true, "installPath": at("installed/notes")},
+                {"id": "reviewer@acme", "version": "2.0.0", "scope": "user", "enabled": true, "installPath": at("installed/gone")},
+            ],
+            "available": [
+                {"pluginId": "formatter@acme", "name": "formatter", "marketplaceName": "acme", "description": "Formats on save.", "source": "./plugins/formatter"},
+                {"pluginId": "quiet@acme", "name": "quiet", "marketplaceName": "acme", "description": "Says little.", "source": "./plugins/quiet"},
+                {"pluginId": "stray@acme", "name": "stray", "marketplaceName": "acme", "source": "./../../outside"},
+            ],
+        });
+        let plugins = told_of(ProviderId::Claude, plugins_in(&listed), &markets);
+        let said = |name: &str| {
+            let plugin = plugins.iter().find(|plugin| plugin.name == name).unwrap();
+            (plugin.author.clone().unwrap_or_default(), plugin.link.clone().unwrap_or_default(), plugin.description.clone().unwrap_or_default())
+        };
+        assert_eq!(said("notes"), ("Anthropic".to_owned(), String::new(), "Keeps notes.".to_owned()));
+        assert_eq!(said("reviewer"), ("Someone".to_owned(), "https://github.com/someone/reviewer".to_owned(), String::new()));
+        assert_eq!(said("formatter"), ("Acme Tools".to_owned(), "https://github.com/acme/plugins".to_owned(), "Formats on save.".to_owned()));
+        assert_eq!(said("quiet"), ("A Quiet One".to_owned(), "https://github.com/acme/plugins".to_owned(), "Says little.".to_owned()));
+        assert_eq!(said("stray"), (String::new(), "https://github.com/acme/plugins".to_owned(), String::new()));
+        assert_eq!(plugins.iter().find(|plugin| plugin.name == "formatter").unwrap().category.as_deref(), Some("development"));
+
+        // Codex: its list has no word of what a plugin is for, and the plugin's manifest in its marketplace has.
+        write(
+            "curated/plugins/linear/.codex-plugin/plugin.json",
+            json!({"name": "linear", "version": "0.3.0", "description": "Linear in Codex.", "repository": "https://github.com/openai/plugins",
+                "interface": {"displayName": "Linear", "shortDescription": "Issues and projects.", "developerName": "OpenAI", "category": "Productivity", "websiteURL": "https://linear.app"}}),
+        );
+        let markets = markets_in(&json!({"marketplaces": [{"name": "openai-curated", "root": at("curated")}]}));
+        let listed = json!({"installed": [], "available": [
+            {"pluginId": "linear@openai-curated", "name": "linear", "marketplaceName": "openai-curated", "version": "0.3.0", "installed": false, "enabled": false,
+                "source": {"source": "local", "path": "./plugins/linear"}, "installPolicy": "AVAILABLE", "authPolicy": "ON_INSTALL"},
+            {"pluginId": "gmail@openai-curated-remote", "name": "gmail", "marketplaceName": "openai-curated-remote", "installed": false, "enabled": false,
+                "source": {"source": "remote", "id": "plugin_1"}, "installPolicy": "AVAILABLE", "authPolicy": "ON_INSTALL"},
+        ]});
+        let plugins = told_of(ProviderId::Codex, plugins_in(&listed), &markets);
+        assert_eq!(
+            (plugins[0].description.as_deref(), plugins[0].author.as_deref(), plugins[0].category.as_deref(), plugins[0].link.as_deref()),
+            (Some("Linear in Codex."), Some("OpenAI"), Some("Productivity"), Some("https://github.com/openai/plugins"))
+        );
+        assert_eq!((&plugins[1].description, &plugins[1].author, &plugins[1].link), (&None, &None, &None));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -664,12 +1003,12 @@ mod tests {
             {"pluginId": "figma@openai", "name": "figma", "marketplaceName": "openai", "installed": false, "enabled": false, "installPolicy": "AVAILABLE"},
             {"pluginId": "held@openai", "name": "held", "marketplaceName": "openai", "installed": false, "enabled": false, "installPolicy": "NOT_AVAILABLE"},
         ]});
-        let plugins = plugins_in(&codex);
+        let plugins = read(&codex);
         assert!(plugins[0].installed && plugins[0].enabled && !plugins[1].installed);
         // What nobody may install is not offered.
         assert_eq!(plugins.len(), 2);
         let antigravity = json!([{"name": "firebase", "enabled": true, "version": "2.0.0", "source": "antigravity-plugins-official", "skills": ["deploy"]}]);
-        let plugins = plugins_in(&antigravity);
+        let plugins = read(&antigravity);
         assert_eq!((plugins[0].id.as_str(), plugins[0].installed, plugins[0].from.as_deref()), ("firebase", true, None));
         assert_eq!(json_in("Loading…\n[{\"name\": \"firebase\"}]").map(|listed| plugins_in(&listed).len()), Some(1));
     }

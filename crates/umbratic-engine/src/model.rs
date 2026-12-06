@@ -103,6 +103,14 @@ pub struct Plugin {
     pub from: Option<String>,
     pub version: Option<String>,
     pub description: Option<String>,
+    /// Who its own manifest, or its marketplace's list, says made it.
+    pub author: Option<String>,
+    /// Where to read more of it, as an address a browser opens: the repository it comes from, or its maker's page.
+    pub link: Option<String>,
+    /// What its marketplace files it under: "Productivity".
+    pub category: Option<String>,
+    /// How many times it has been installed, where the CLI counts that.
+    pub installs: Option<u64>,
     pub installed: bool,
     /// Switched on. An installed plugin can be off.
     pub enabled: bool,

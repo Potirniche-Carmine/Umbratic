@@ -2,9 +2,9 @@ import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {mono} from './colors';
 import {ProviderList, type ProviderActions} from './Connect';
-import {Button, IconButton, Segmented, Switch} from './controls';
+import {Button, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {ConfirmDialog, Dialog, SingleLineInput} from './Dialog';
-import {onReturn} from './host';
+import {onReturn, openLink} from './host';
 import {LimitBars} from './LimitRings';
 import type {Connector, Extend, Extensions, Plugin, Provider, ProviderId} from './protocol';
 import {themed, useTheme} from './theme';
@@ -178,19 +178,45 @@ function Note({children, danger}: {children: string; danger?: boolean}) {
   </View>;
 }
 
-/** A plugin: its name, where it comes from, what it is for. Offered, it has Install; installed, its switch and Remove. */
+/**
+ * Whose a plugin is: who its manifest says made it, or else the repository it comes from. Where the CLI gives an
+ * address, a click opens it in the browser.
+ */
+function Whose({plugin}: {plugin: Plugin}) {
+  const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const {author, link} = plugin;
+  const whose = author ?? link?.replace(/^https:\/\/(www\.)?/, '').replace(/^github\.com\//, '');
+  if (!whose) return null;
+  if (!link?.startsWith('https://')) return <Text numberOfLines={1} style={styles.meta}>{whose}</Text>;
+  return <Hoverable accessibilityRole="link" accessibilityLabel={`${whose}: open where the ${plugin.name} plugin comes from`} onPress={() => openLink(link)}
+    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)} style={() => styles.whose}>
+    <Text numberOfLines={1} style={[styles.meta, hovered && styles.linked]}>{whose}</Text>
+  </Hoverable>;
+}
+
+/**
+ * A plugin: its name, whose it is, its marketplace and what it is for. Offered, it has Install; installed, its switch
+ * and Remove.
+ */
 function PluginRow({plugin, switches, changing, onInstall, onRemove, onSwitch}: {
   plugin: Plugin; switches: boolean; changing: string | null;
   onInstall: () => void; onRemove: () => void; onSwitch: (on: boolean) => void;
 }) {
   const styles = useStyles();
   const switching = changing === `switch:${plugin.id}`;
-  const meta = [plugin.from, plugin.installed ? plugin.version : null].filter(Boolean).join(' · ');
+  const whose = !!(plugin.author ?? plugin.link);
+  // What is cut off when the row is narrow comes last.
+  const facts = [plugin.installed ? plugin.version : null, plugin.installs === null ? null : `${counted(plugin.installs)} installs`, plugin.category, plugin.from]
+    .filter(Boolean).join(' · ');
   return <View style={[styles.row, changing === `remove:${plugin.id}` && styles.leaving]}>
     <View style={styles.copy}>
       <View style={styles.nameRow}>
         <Text numberOfLines={1} style={styles.name}>{plugin.name}</Text>
-        {meta ? <Text numberOfLines={1} style={styles.meta}>{meta}</Text> : null}
+        <View style={styles.facts}>
+          <Whose plugin={plugin} />
+          {facts ? <Text numberOfLines={1} style={styles.meta}>{whose ? `· ${facts}` : facts}</Text> : null}
+        </View>
       </View>
       {plugin.description ? <Text numberOfLines={2} style={styles.about}>{plugin.description}</Text> : null}
     </View>
@@ -273,6 +299,9 @@ const useStyles = themed(colors => StyleSheet.create({
   nameRow: {flexDirection: 'row', alignItems: 'baseline', gap: 8},
   name: {flexShrink: 0, maxWidth: '100%', fontSize: 14, lineHeight: 19, fontWeight: '500', color: colors.text},
   meta: {flexShrink: 1, fontSize: 12.5, lineHeight: 19, color: colors.muted},
+  facts: {flexShrink: 1, minWidth: 0, flexDirection: 'row', alignItems: 'baseline', gap: 4},
+  whose: {flexShrink: 0, maxWidth: '60%'},
+  linked: {color: colors.text, textDecorationLine: 'underline'},
   about: {fontSize: 12.5, lineHeight: 17, color: colors.secondary},
   target: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.muted},
   note: {flex: 1, fontSize: 13.5, lineHeight: 19, color: colors.muted},
