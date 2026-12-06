@@ -1,6 +1,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions} from 'react-native';
-import {Avatar} from './Avatar';
+import {PanResponder, StyleSheet, Text, View} from 'react-native';
+import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {Pulse} from './Chat';
 import {mono} from './colors';
 import {AnimatedChevron, Hoverable, IconButton} from './controls';
@@ -8,19 +8,16 @@ import {useEscape} from './escape';
 import {FadingScroll} from './FadingScroll';
 import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
-import {Markdown} from './Markdown';
-import {Appear} from './motion';
+import {Markdown, namesFile} from './Markdown';
+import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
 import {agentLog, caption, outputEnd, review, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
 import {agentSummary, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 
 export const MIN_PANEL_WIDTH = 260;
-export const DEFAULT_PANEL_WIDTH = 320;
+export const DEFAULT_PANEL_WIDTH = 300;
 export const MAX_PANEL_WIDTH = 540;
-export const DOCK_MIN_WINDOW = 860;
-const INSET = 10;
-const RADIUS = 16;
 /** The lines of a command, and of what it printed, that show before the rest is asked for. */
 const GIVEN_LINES = 4;
 const OUTPUT_LINES = 8;
@@ -71,12 +68,11 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
 }
 
 /**
- * The docked right-hand panel: shows everyone in the chat ("In this chat") with live status, drills into any agent
- * clicked from the roster or named in the chat, and opens a run's sub-agent threads. Keeps a constant user-resizable
- * width across all views so clicking an agent causes zero layout shift. On narrow windows it opens as a dismissible
- * drawer over a subtle backdrop.
+ * The docked right-hand sidebar: shows everyone in the chat with live status, drills into any agent clicked from the
+ * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
+ * user-resizable width without dimming or covering the conversation.
  */
-export function ThreadsPanel({open, view, width, runs, agents, asNeeded, providers, activity, last, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onClose}: {
+export function ThreadsPanel({open, view, width, runs, agents, asNeeded, providers, activity, last, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onOpenFile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
@@ -96,19 +92,22 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
   onResize: (width: number) => void;
   onResizeEnd?: (width: number) => void;
   onEditProfile?: () => void;
+  onOpenFile?: (path: string) => void;
   onClose: () => void;
 }) {
-  const {colors, dark} = useTheme(); const styles = useStyles();
-  const screen = useWindowDimensions();
-  const docked = screen.width >= DOCK_MIN_WINDOW;
-  const maxWidth = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(screen.width * 0.5)));
-  const clampedWidth = Math.max(MIN_PANEL_WIDTH, Math.min(maxWidth, width));
+  const {colors} = useTheme(); const styles = useStyles();
+  const viewport = useViewport();
+  const maxWidth = Math.max(220, Math.min(MAX_PANEL_WIDTH, Math.round(viewport.width * 0.48)));
+  const minWidth = Math.min(MIN_PANEL_WIDTH, maxWidth);
+  const clampedWidth = Math.max(minWidth, Math.min(maxWidth, width));
 
   const [sashHovered, setSashHovered] = useState(false);
   const [resizing, setResizing] = useState(false);
   const startWidth = useRef(clampedWidth);
   const currentWidth = useRef(clampedWidth);
   currentWidth.current = clampedWidth;
+  const minWidthRef = useRef(minWidth);
+  minWidthRef.current = minWidth;
   const maxWidthRef = useRef(maxWidth);
   maxWidthRef.current = maxWidth;
   const onResizeRef = useRef(onResize);
@@ -130,7 +129,7 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
       lockDragCursor('col-resize');
     },
     onPanResponderMove: (_, g) => {
-      const next = Math.round(Math.max(MIN_PANEL_WIDTH, Math.min(maxWidthRef.current, startWidth.current - g.dx)));
+      const next = Math.round(Math.max(minWidthRef.current, Math.min(maxWidthRef.current, startWidth.current - g.dx)));
       lastDraggedWidth.current = next;
       onResizeRef.current(next);
     },
@@ -151,10 +150,7 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
     if (view.kind === 'agent' && view.backToThreads && view.runId) onView({kind: 'threads', runId: view.runId});
     else onView({kind: 'roster'});
   };
-  useEscape(() => {
-    if (canGoBack) goBack();
-    else if (!docked) onClose();
-  }, open && (canGoBack || !docked));
+  useEscape(goBack, open && canGoBack);
 
   if (!open) return null;
 
@@ -167,40 +163,40 @@ export function ThreadsPanel({open, view, width, runs, agents, asNeeded, provide
 
   const inner = view.kind === 'threads' && threadsRun
     ? <ThreadsView run={threadsRun} agents={agents} activity={working && threadsRun === latestRun ? activity : NOBODY}
-      onBack={goBack} onSelectAgent={handle => onView({kind: 'agent', handle, runId: threadsRun.id, backToThreads: true})} onClose={onClose} />
+      onBack={goBack} onSelectAgent={handle => onView({kind: 'agent', handle, runId: threadsRun.id, backToThreads: true})}
+      onOpenFile={onOpenFile} onClose={onClose} />
     : view.kind === 'agent'
       ? <AgentView handle={view.handle} run={agentRun} agents={agents} providers={providers}
         doing={working && (!agentRun || agentRun === latestRun) ? activity[view.handle] : undefined}
         steps={steps} backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
-        onBack={goBack} onClose={onClose} />
-      : <RosterView agents={listed} providers={providers} runs={runs} activity={working ? activity : NOBODY} last={last} working={working} userName={userName}
+        onBack={goBack} onOpenFile={onOpenFile} onClose={onClose} />
+      : <RosterView agents={listed} runs={runs} activity={working ? activity : NOBODY} last={last} working={working} userName={userName}
         onSelectAgent={handle => onView({kind: 'agent', handle})}
         onOpenThreads={runId => onView({kind: 'threads', runId})}
         onEditProfile={onEditProfile} onClose={onClose} />;
 
-  if (docked) {
-    return <View accessibilityLabel="Team panel" style={[styles.docked, {width: clampedWidth}]}>
-      <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={[styles.sash, cursorStyle('col-resize')]}>
-        <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
-      </View>
-      {inner}
-    </View>;
-  }
-  const drawerWidth = Math.min(340, screen.width - 2 * INSET);
-  return <>
-    <Pressable accessibilityLabel="Close team panel" focusable={false} onPress={onClose} style={[StyleSheet.absoluteFill, styles.backdrop]} />
-    <Appear origin="right" from={0.98} accessibilityLabel="Team panel" style={[styles.floating, {width: drawerWidth, shadowOpacity: dark ? 0.5 : 0.18}]}>
-      <View style={[styles.floatingCard, {borderColor: colors.inputBorder}]}>{inner}</View>
-    </Appear>
-  </>;
+  return <View accessibilityLabel="Team panel" style={[styles.docked, {width: clampedWidth}]}>
+    <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={[styles.sash, cursorStyle('col-resize')]}>
+      <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
+    </View>
+    {inner}
+  </View>;
 }
 
-/** A face, with the dot of an agent at work on its corner. */
-function Face({provider, userName, size, working}: {provider?: Provider['id'] | null; userName?: string; size: number; working?: boolean}) {
-  const styles = useStyles();
-  return <View>
+/** A face, with a Discord-style status dot cutout at its bottom-right corner. */
+function Face({provider, userName, size, status, ring}: {
+  provider?: Provider['id'] | null; userName?: string; size: number; status?: 'online' | 'working'; ring?: string;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const badge = size >= 30 ? 14 : 12;
+  const inner = size >= 30 ? 8 : 7;
+  return <View style={{width: size, height: size}}>
     <Avatar provider={provider} userName={userName} size={size} />
-    {working ? <View style={styles.atWork}><Pulse /></View> : null}
+    {status === 'working' ? <View style={[styles.statusCorner, {width: badge, height: badge}]}>
+      <CircleFill size={badge} fill={ring ?? colors.panel}><Pulse size={inner} /></CircleFill>
+    </View> : status === 'online' ? <View style={[styles.statusCorner, {width: badge, height: badge}]}>
+      <CircleDot size={badge} color={colors.pass} ring={ring ?? colors.panel} ringWidth={size >= 30 ? 2.5 : 2} />
+    </View> : null}
   </View>;
 }
 
@@ -213,41 +209,80 @@ function Verdict({passed, label}: {passed: boolean; label: string}) {
   </View>;
 }
 
-/** One agent's seat in the "In this chat" roster: its role, with what it is doing now or the last thing it did at
- * the right of it, over what it runs on. It opens its log. */
-function RosterMember({agent, summary, active, step, onSelect}: {
-  agent: Agent; summary: string; active: boolean; step: string | null; onSelect: () => void;
+/** A Discord-style role group heading: role title and member count, e.g. "Lead — 1". */
+function RoleHeading({label, count, first}: {label: string; count: number; first?: boolean}) {
+  const styles = useStyles();
+  return <Text selectable={false} numberOfLines={1} style={[styles.roleHeading, first && styles.roleHeadingFirst]}>
+    {`${label} — ${count}`}
+  </Text>;
+}
+
+/** One agent's row in the sidebar: avatar with status badge, provider name, and current or last activity underneath. */
+function RosterMember({agent, indexTag, active, step, onSelect}: {
+  agent: Agent; indexTag?: string; active: boolean; step: string | null; onSelect: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
-  return <Hoverable accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}`}
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}, ${agent.name}`}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     onPress={onSelect}
     style={({pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-    <Face provider={agent.provider} size={28} working={active} />
+    <Face provider={agent.provider} size={32} status={active ? 'working' : 'online'} ring={hovered ? colors.fill : colors.panel} />
     <View style={styles.memberBody}>
-      <View style={styles.memberLine}>
-        <Text selectable={false} numberOfLines={1} style={[styles.memberName, styles.memberRole]}>{roleLabel(agent.handle)}</Text>
-        {step ? <Text selectable={false} numberOfLines={1} style={[styles.memberStep, active && styles.memberSubWorking]}>{step}</Text> : null}
+      <View style={styles.memberHead}>
+        <Text selectable={false} numberOfLines={1} style={styles.memberName}>{agent.name}</Text>
+        {indexTag ? <Text selectable={false} style={styles.memberIndex}>{indexTag}</Text> : null}
       </View>
-      <Text selectable={false} numberOfLines={1} style={styles.memberSub}>{summary}</Text>
+      {step ? (active
+        ? <View style={styles.memberActivityRow}>
+          <Pulse size={6} />
+          <Text selectable={false} numberOfLines={1} style={styles.memberActivityActive}>{step}</Text>
+        </View>
+        : <Text selectable={false} numberOfLines={1} style={styles.memberActivity}>{step}</Text>) : null}
     </View>
-    <AnimatedChevron hovered={hovered} color={colors.faint} activeColor={colors.text} size={14} />
+    <View style={{opacity: hovered ? 1 : 0}}>
+      <AnimatedChevron hovered={hovered} color={colors.faint} activeColor={colors.text} size={14} />
+    </View>
   </Hoverable>;
 }
 
-/** Everyone in this workstream: the person and each agent on the team, with live working state. */
-function RosterView({agents, providers, runs, activity, last, working, userName, onSelectAgent, onOpenThreads, onEditProfile, onClose}: {
-  agents: Agent[]; providers: Provider[]; runs: Run[]; activity: Record<string, Activity>; last: Record<string, Step>; working: boolean; userName?: string;
+/** Everyone in this workstream, grouped cleanly by role like Discord's member list. */
+function RosterView({agents, runs, activity, last, working, userName, onSelectAgent, onOpenThreads, onEditProfile, onClose}: {
+  agents: Agent[]; runs: Run[]; activity: Record<string, Activity>; last: Record<string, Step>; working: boolean; userName?: string;
   onSelectAgent: (handle: string) => void; onOpenThreads: (runId: string) => void;
   onEditProfile?: () => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const [userHovered, setUserHovered] = useState(false);
   const [delegationHovered, setDelegationHovered] = useState(false);
   const started = agents.some(agent => activity[agent.handle]?.working);
   const latestDelegated = useMemo(() => [...runs].reverse().find(run => subAgents(run).length > 0) ?? null, [runs]);
   const latestVerdict = useMemo(() => (latestDelegated ? review(latestDelegated) : null), [latestDelegated]);
   const displayName = userName?.trim() || 'You';
+
+  const leads = agents.filter(agent => agent.role === 'lead');
+  const workers = agents.filter(agent => agent.role === 'worker');
+  const reviewers = agents.filter(agent => agent.role === 'reviewer');
+  const workerCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const worker of workers) counts.set(worker.name, (counts.get(worker.name) ?? 0) + 1);
+    return counts;
+  }, [workers]);
+
+  const groups: {key: string; label: string; list: Agent[]}[] = [
+    ...(leads.length ? [{key: 'lead', label: 'Lead', list: leads}] : []),
+    ...(workers.length ? [{key: 'workers', label: workers.length === 1 ? 'Worker' : 'Workers', list: workers}] : []),
+    ...(reviewers.length ? [{key: 'reviewer', label: 'Reviewer', list: reviewers}] : []),
+  ];
+
+  const renderAgent = (agent: Agent) => {
+    const active = working && (started ? !!activity[agent.handle]?.working : agent.handle === 'lead');
+    const step = active ? (activity[agent.handle]?.note || (started ? 'Working…' : 'Thinking…')) : last[agent.handle]?.body ?? null;
+    const dupWorker = agent.role === 'worker' && (workerCounts.get(agent.name) ?? 0) > 1;
+    const workerNum = dupWorker ? /^worker-(\d+)$/.exec(agent.handle)?.[1] : undefined;
+    return <RosterMember key={agent.handle} agent={agent} indexTag={workerNum ? `#${workerNum}` : undefined}
+      active={active} step={step} onSelect={() => onSelectAgent(agent.handle)} />;
+  };
 
   return <>
     <View style={styles.top}>
@@ -260,26 +295,21 @@ function RosterView({agents, providers, runs, activity, last, working, userName,
       </View>
     </View>
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.rosterContent}>
+      <RoleHeading label="You" count={1} first />
       <Hoverable accessibilityRole="button" accessibilityLabel={userName?.trim() ? `${displayName}, edit your name` : 'Set your name'}
+        onHoverIn={() => setUserHovered(true)} onHoverOut={() => setUserHovered(false)}
         onPress={onEditProfile}
-        style={({hovered, pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-        <Face userName={userName} size={28} />
+        style={({pressed}) => [styles.member, userHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+        <Face userName={userName} size={32} status="online" ring={userHovered ? colors.fill : colors.panel} />
         <View style={styles.memberBody}>
-          <View style={styles.memberHead}>
-            <Text selectable={false} numberOfLines={1} style={styles.memberName}>{displayName}</Text>
-            {userName?.trim() ? <View style={styles.handleTag}><Text selectable={false} style={styles.handleText}>you</Text></View> : null}
-          </View>
+          <Text selectable={false} numberOfLines={1} style={styles.memberName}>{displayName}</Text>
         </View>
       </Hoverable>
 
-      <View style={styles.divider} />
-
-      {agents.map(agent => {
-        const active = working && (started ? !!activity[agent.handle]?.working : agent.handle === 'lead');
-        const step = active ? (activity[agent.handle]?.note || (started ? 'Working' : 'Thinking')) : last[agent.handle]?.body ?? null;
-        return <RosterMember key={agent.handle} agent={agent} summary={agentSummary(agent, providers)}
-          active={active} step={step} onSelect={() => onSelectAgent(agent.handle)} />;
-      })}
+      {groups.map(group => <View key={group.key}>
+        <RoleHeading label={group.label} count={group.list.length} />
+        {group.list.map(renderAgent)}
+      </View>)}
 
       {latestDelegated && <>
         <View style={styles.divider} />
@@ -297,8 +327,8 @@ function RosterView({agents, providers, runs, activity, last, working, userName,
 }
 
 /** One sub-agent's card in the Sub-agent threads view: who it is, which opens everything it did, and its thread. */
-function SubAgentCard({handle, provider, name, messages, working, onSelect}: {
-  handle: string; provider: Provider['id'] | null; name: string; messages: Message[]; working: boolean; onSelect: () => void;
+function SubAgentCard({handle, provider, name, messages, working, onSelect, onOpenFile}: {
+  handle: string; provider: Provider['id'] | null; name: string; messages: Message[]; working: boolean; onSelect: () => void; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
@@ -307,25 +337,25 @@ function SubAgentCard({handle, provider, name, messages, working, onSelect}: {
       onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
       onPress={onSelect}
       style={({pressed}) => [styles.agentCardHead, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-      <Face provider={provider} size={24} working={working} />
+      <Face provider={provider} size={26} status={working ? 'working' : undefined} ring={hovered ? colors.fill : colors.raised} />
       <View style={styles.agentCardIdentity}>
-        <Text selectable={false} numberOfLines={1} style={styles.agentCardRole}>{roleLabel(handle)}</Text>
-        <Text selectable={false} numberOfLines={1} style={styles.agentCardProvider}>{name}</Text>
+        <Text selectable={false} numberOfLines={1} style={styles.agentCardRole}>{name}</Text>
+        <Text selectable={false} numberOfLines={1} style={styles.agentCardProvider}>{roleLabel(handle)}</Text>
       </View>
       <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={14} />
     </Hoverable>
     <View style={styles.agentCardBody}>
       {messages.map((message, index) => <View key={message.id} style={index > 0 ? styles.entryDivider : undefined}>
-        <Entry message={message} reader={handle} />
+        <Entry message={message} reader={handle} onOpenFile={onOpenFile} />
       </View>)}
     </View>
   </View>;
 }
 
 /** Every sub-agent's thread for one delegated run, each in its own card. */
-function ThreadsView({run, agents, activity, onBack, onSelectAgent, onClose}: {
+function ThreadsView({run, agents, activity, onBack, onSelectAgent, onOpenFile, onClose}: {
   run: Run; agents: Agent[]; activity: Record<string, Activity>;
-  onBack: () => void; onSelectAgent: (handle: string) => void; onClose: () => void;
+  onBack: () => void; onSelectAgent: (handle: string) => void; onOpenFile?: (path: string) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const who = (handle: string) => {
@@ -345,33 +375,36 @@ function ThreadsView({run, agents, activity, onBack, onSelectAgent, onClose}: {
       {subAgents(run).map(handle => {
         const {provider, name} = who(handle);
         return <SubAgentCard key={handle} handle={handle} provider={provider} name={name}
-          messages={thread(run, handle)} working={!!activity[handle]?.working} onSelect={() => onSelectAgent(handle)} />;
+          messages={thread(run, handle)} working={!!activity[handle]?.working}
+          onSelect={() => onSelectAgent(handle)} onOpenFile={onOpenFile} />;
       })}
     </FadingScroll>
   </>;
 }
 
-/** One agent: what it runs on or is doing now, and its full turn-by-turn log. */
-function AgentView({handle, run, agents, providers, doing, steps, backLabel, onBack, onClose}: {
+/** One agent: its name, role, full model/effort summary, and full turn-by-turn log. */
+function AgentView({handle, run, agents, providers, doing, steps, backLabel, onBack, onOpenFile, onClose}: {
   handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; doing?: Activity; steps: StepsSource;
-  backLabel: string; onBack: () => void; onClose: () => void;
+  backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onClose: () => void;
 }) {
   const styles = useStyles();
   const agent = agents.find(item => item.handle === handle);
   const written = run?.messages.find(message => message.from === handle)?.author;
   const provider = written?.provider ?? agent?.provider ?? null;
+  const displayName = agent?.name ?? written?.name ?? roleLabel(handle);
   const summary = agent ? agentSummary(agent, providers) : (written?.name ?? roleLabel(handle));
 
   return <>
     <View style={styles.top}>
       <View style={styles.backTitle}>
         <IconButton icon="chevronLeft" label={backLabel} size={17} onPress={onBack} />
-        <Face provider={provider} size={22} working={!!doing?.working} />
+        <Face provider={provider} size={26} status={doing?.working ? 'working' : 'online'} />
         <View style={styles.agentTitleCopy}>
-          <Text selectable={false} numberOfLines={1} style={styles.title}>{roleLabel(handle)}</Text>
-          <Text selectable={false} numberOfLines={1} style={[styles.agentHeaderSub, doing?.working && styles.memberSubWorking]}>
-            {doing?.working ? doing.note || 'Working' : summary}
-          </Text>
+          <View style={styles.agentTitleLine}>
+            <Text selectable={false} numberOfLines={1} style={styles.title}>{displayName}</Text>
+            <View style={styles.roleTag}><Text selectable={false} style={styles.roleTagText}>{roleLabel(handle)}</Text></View>
+          </View>
+          <Text selectable={false} numberOfLines={1} style={styles.agentHeaderSub}>{summary}</Text>
         </View>
       </View>
       <View style={styles.topActions}>
@@ -379,15 +412,17 @@ function AgentView({handle, run, agents, providers, doing, steps, backLabel, onB
       </View>
     </View>
     {run
-      ? <AgentLog key={`${run.id}:${handle}`} run={run} handle={handle} doing={doing} steps={steps} />
+      ? <AgentLog key={`${run.id}:${handle}`} run={run} handle={handle} doing={doing} steps={steps} onOpenFile={onOpenFile} />
       : <View style={styles.emptyAgent}>
-        <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this workstream.</Text>
+        {doing?.working
+          ? <View style={styles.now}><Pulse /><Text selectable={false} style={styles.nowText}>{doing.note || 'Thinking…'}</Text></View>
+          : <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this workstream.</Text>}
       </View>}
   </>;
 }
 
 /** One message of a thread: a line saying what it is, with the reviewer's verdict marked, and under it what was written. */
-function Entry({message, reader}: {message: Message; reader: string}) {
+function Entry({message, reader, onOpenFile}: {message: Message; reader: string; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const said = caption(message, reader);
   const body = threadBody(message);
@@ -399,7 +434,7 @@ function Entry({message, reader}: {message: Message; reader: string}) {
           color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
       <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
     </View>
-    {body ? <Markdown body={body} style={[styles.body, failed && {color: colors.danger}]} /> : null}
+    {body ? <Markdown body={body} style={[styles.body, failed && {color: colors.danger}]} onFilePress={onOpenFile} /> : null}
   </View>;
 }
 
@@ -422,7 +457,9 @@ function useSteps(source: StepsSource, runId: string, handle: string): Step[] {
 
 /** One agent's whole log: its thread, and between the messages every tool it used and what its commands printed.
  * It follows the agent while it works, as long as the person stays at the end. */
-function AgentLog({run, handle, doing, steps: source}: {run: Run; handle: string; doing?: Activity; steps: StepsSource}) {
+function AgentLog({run, handle, doing, steps: source, onOpenFile}: {
+  run: Run; handle: string; doing?: Activity; steps: StepsSource; onOpenFile?: (path: string) => void;
+}) {
   const {colors} = useTheme(); const styles = useStyles();
   const steps = useSteps(source, run.id, handle);
   const items = useMemo(() => (handle === 'lead' ? leadLog(run, steps) : agentLog(run, handle, steps)), [run, handle, steps]);
@@ -434,10 +471,10 @@ function AgentLog({run, handle, doing, steps: source}: {run: Run; handle: string
   return <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" follow={!!doing?.working} contentContainerStyle={[styles.content, styles.log]}>
     {items.map(item => (item.type === 'message'
       ? <View key={item.message.id} style={styles.logEntryCard}>
-        <Entry message={item.message} reader={handle} />
+        <Entry message={item.message} reader={handle} onOpenFile={onOpenFile} />
       </View>
       : <View key={item.key} style={styles.work}>
-        {item.steps.map(step => <Did key={step.id} step={step} />)}
+        {item.steps.map(step => <Did key={step.id} step={step} onOpenFile={onOpenFile} />)}
       </View>))}
     {doing?.working ? <View style={styles.now}>
       <Pulse />
@@ -447,14 +484,30 @@ function AgentLog({run, handle, doing, steps: source}: {run: Run; handle: string
 }
 
 /** One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. */
-function Did({step}: {step: Step}) {
-  const styles = useStyles();
-  if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} />;
+function Did({step, onOpenFile}: {step: Step; onOpenFile?: (path: string) => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} onFilePress={onOpenFile} />;
   if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
+  const detailLines = step.detail ? step.detail.split('\n').map(line => line.trim()).filter(Boolean) : [];
+  const detailFiles = !!onOpenFile && detailLines.length > 0 && detailLines.length <= 20 && detailLines.every(namesFile);
+  const bodyMatch = !detailFiles && !!onOpenFile ? /^(Reading|Editing|Writing)\s+(.+)$/.exec(step.body.trim()) : null;
+  const bodyFile = bodyMatch && namesFile(bodyMatch[2]) ? {verb: bodyMatch[1], path: bodyMatch[2]} : null;
   return <View style={styles.tool}>
-    <View style={styles.node} />
-    <Text selectable {...noFocusRing} style={styles.toolText}>{step.body}</Text>
-    {step.detail ? <Mono text={step.detail} most={GIVEN_LINES} /> : null}
+    <View style={styles.node}><CircleFill size={8} fill={colors.panel} stroke={colors.faint} strokeWidth={1.5} /></View>
+    {bodyFile
+      ? <Text selectable {...noFocusRing} style={styles.toolText}>
+        {`${bodyFile.verb} `}
+        <Text onPress={() => onOpenFile?.(bodyFile.path)} style={[{color: colors.link}, cursorStyle('pointer')]}>{bodyFile.path}</Text>
+      </Text>
+      : <Text selectable {...noFocusRing} style={styles.toolText}>{step.body}</Text>}
+    {step.detail ? (detailFiles
+      ? <View style={styles.monoWrap}>
+        {detailLines.map((file, index) => (
+          <Text key={index} selectable {...noFocusRing} onPress={() => onOpenFile?.(file)}
+            style={[styles.mono, {color: colors.link}, cursorStyle('pointer')]}>{file}</Text>
+        ))}
+      </View>
+      : <Mono text={step.detail} most={GIVEN_LINES} />) : null}
   </View>;
 }
 
@@ -469,7 +522,7 @@ function Mono({text, most, end, boxed}: {text: string; most: number; end?: boole
     style={({hovered, pressed}) => [styles.more, hovered && {opacity: 0.8}, pressed && {opacity: 0.6}]}>
     <Text selectable={false} style={styles.moreText}>{whole ? 'Show less' : `Show all ${lines.length} lines`}</Text>
   </Hoverable> : null;
-  return <View style={boxed ? styles.box : undefined}>
+  return <View style={boxed ? styles.box : styles.monoWrap}>
     {end ? more : null}
     <Text selectable {...noFocusRing} style={[styles.mono, boxed && styles.printed]}>{shown}</Text>
     {end ? null : more}
@@ -477,52 +530,49 @@ function Mono({text, most, end, boxed}: {text: string; most: number; end?: boole
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  docked: {backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, flexShrink: 0},
+  docked: {backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, flexShrink: 0, overflow: 'hidden'},
   sash: {position: 'absolute', left: -4, top: 0, bottom: 0, width: 9, alignItems: 'center', zIndex: 10},
   sashLine: {width: 2, flex: 1, backgroundColor: 'transparent'},
-  backdrop: {backgroundColor: colors.backdrop, zIndex: 3},
-  floating: {position: 'absolute', top: 6, right: INSET, bottom: INSET, borderRadius: RADIUS, backgroundColor: colors.panel,
-    shadowColor: colors.shadow, shadowRadius: 28, shadowOffset: {width: 0, height: 10}, zIndex: 4},
-  floatingCard: {flex: 1, borderRadius: RADIUS, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden'},
-  top: {height: 50, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 14, paddingRight: 10,
+  top: {height: 52, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 14, paddingRight: 10,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, gap: 6},
   titleRow: {flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1, minWidth: 0},
-  backTitle: {flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1, minWidth: 0, marginLeft: -6},
+  backTitle: {flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0, marginLeft: -6},
   agentTitleCopy: {flex: 1, minWidth: 0, gap: 1},
+  agentTitleLine: {flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0},
+  roleTag: {backgroundColor: colors.tag, borderRadius: 4, paddingHorizontal: 5, height: 17, justifyContent: 'center', flexShrink: 0},
+  roleTagText: {fontSize: 11, fontWeight: '500', color: colors.tagText},
   agentHeaderSub: {fontSize: 11.5, color: colors.muted},
   title: {fontSize: 14, fontWeight: '600', color: colors.text, flexShrink: 1},
   countBadge: {minWidth: 20, height: 18, borderRadius: 9, paddingHorizontal: 6, backgroundColor: colors.tag, alignItems: 'center', justifyContent: 'center'},
   countText: {fontSize: 11.5, fontWeight: '500', color: colors.tagText},
   topActions: {flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0},
-  rosterContent: {paddingHorizontal: 10, paddingTop: 10, paddingBottom: 24, gap: 4},
-  member: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 9, paddingVertical: 8, borderRadius: 10},
-  memberBody: {flex: 1, minWidth: 0, gap: 2},
-  memberHead: {flexDirection: 'row', alignItems: 'center', gap: 6},
-  memberName: {fontSize: 13.5, fontWeight: '600', color: colors.text, flexShrink: 1},
-  handleTag: {backgroundColor: colors.tag, borderRadius: 4, paddingHorizontal: 5, height: 17, justifyContent: 'center'},
-  handleText: {fontSize: 11, color: colors.tagText},
-  memberSub: {fontSize: 12, color: colors.muted},
-  memberSubWorking: {color: colors.secondary},
-  memberLine: {flexDirection: 'row', alignItems: 'baseline', gap: 10},
-  memberRole: {flexShrink: 0},
-  // What it did, in the room the role leaves on its line.
-  memberStep: {flex: 1, minWidth: 0, fontSize: 12, color: colors.muted, textAlign: 'right'},
-  atWork: {position: 'absolute', right: -3, bottom: -3, width: 13, height: 13, borderRadius: 6.5, backgroundColor: colors.panel, alignItems: 'center', justifyContent: 'center'},
+  rosterContent: {paddingHorizontal: 10, paddingTop: 12, paddingBottom: 24, gap: 2},
+  roleHeading: {fontSize: 12, fontWeight: '600', color: colors.muted, paddingHorizontal: 8, marginTop: 14, marginBottom: 4},
+  roleHeadingFirst: {marginTop: 2},
+  member: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 6, borderRadius: 8},
+  memberBody: {flex: 1, minWidth: 0, justifyContent: 'center', gap: 1},
+  memberHead: {flexDirection: 'row', alignItems: 'center', gap: 5, minWidth: 0},
+  memberName: {fontSize: 14, lineHeight: 19, fontWeight: '600', color: colors.text, flexShrink: 1},
+  memberIndex: {fontSize: 11.5, fontWeight: '500', color: colors.muted, flexShrink: 0},
+  memberActivityRow: {flexDirection: 'row', alignItems: 'center', gap: 5, minWidth: 0},
+  memberActivityActive: {fontSize: 12, lineHeight: 16, color: colors.secondary, flexShrink: 1},
+  memberActivity: {fontSize: 12, lineHeight: 16, color: colors.muted, flexShrink: 1},
+  statusCorner: {position: 'absolute', right: -2, bottom: -2, alignItems: 'center', justifyContent: 'center'},
   verdict: {flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0},
   verdictText: {fontSize: 12, color: colors.secondary},
-  divider: {height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 6, marginHorizontal: 6},
+  divider: {height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 10, marginHorizontal: 6},
   threadsShortcut: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 38, paddingHorizontal: 9, borderRadius: 10},
   shortcutLabel: {flex: 1, fontSize: 13.5, fontWeight: '500', color: colors.text},
   emptyAgent: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
   emptyAgentText: {fontSize: 13.5, color: colors.muted, textAlign: 'center'},
   threadsContent: {paddingHorizontal: 12, paddingTop: 12, paddingBottom: 30, gap: 14},
-  agentCard: {backgroundColor: colors.raised, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, overflow: 'hidden'},
+  agentCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, overflow: 'hidden'},
   agentCardHead: {flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 11, paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   agentCardIdentity: {flex: 1, minWidth: 0, gap: 2},
   agentCardRole: {fontSize: 13.5, fontWeight: '600', color: colors.text, flexShrink: 1},
   agentCardProvider: {fontSize: 11.5, color: colors.muted},
-  agentCardBody: {paddingHorizontal: 12, paddingVertical: 10, gap: 12},
+  agentCardBody: {paddingHorizontal: 12, paddingVertical: 10, gap: 12, minWidth: 0},
   entryDivider: {paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   entry: {gap: 5, minWidth: 0, flexShrink: 1},
   entryHead: {flexDirection: 'row', alignItems: 'center', gap: 5},
@@ -530,15 +580,16 @@ const useStyles = themed(colors => StyleSheet.create({
   body: {fontSize: 13.5, lineHeight: 20},
   content: {paddingHorizontal: 12, paddingTop: 12, paddingBottom: 30, gap: 12},
   log: {gap: 12},
-  logEntryCard: {backgroundColor: colors.raised, borderRadius: 11, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline,
-    paddingHorizontal: 12, paddingVertical: 10},
-  work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0},
-  tool: {gap: 3, minWidth: 0},
-  node: {position: 'absolute', left: -20, top: 6.5, width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.panel, borderWidth: 1.5, borderColor: colors.faint},
-  toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary},
+  logEntryCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 11, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline,
+    paddingHorizontal: 12, paddingVertical: 10, overflow: 'hidden'},
+  work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
+  tool: {gap: 3, minWidth: 0, maxWidth: '100%'},
+  node: {position: 'absolute', left: -20.5, top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
+  toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary, flexShrink: 1},
   said: {fontSize: 13, lineHeight: 19, color: colors.secondary},
-  mono: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.muted},
-  box: {backgroundColor: colors.code, borderRadius: 9, paddingHorizontal: 11, paddingVertical: 8, gap: 4},
+  monoWrap: {minWidth: 0, maxWidth: '100%'},
+  mono: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.muted, flexShrink: 1},
+  box: {width: '100%', minWidth: 0, backgroundColor: colors.code, borderRadius: 9, paddingHorizontal: 11, paddingVertical: 8, gap: 4, overflow: 'hidden'},
   printed: {color: colors.secondary},
   more: {alignSelf: 'flex-start'},
   moreText: {fontSize: 12, lineHeight: 17, color: colors.muted, fontWeight: '500'},

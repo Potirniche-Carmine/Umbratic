@@ -3,7 +3,7 @@ import {Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type TextI
 import {themed, useTheme} from './theme';
 import {Button} from './controls';
 import {pressEscape, useEscape} from './escape';
-import {desktop, keyProps, macos, noFocusRing, pressedKey, useHoverCursor} from './host';
+import {desktop, keyProps, macos, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
 import {Backdrop} from './Menu';
 import {Appear} from './motion';
 import {Portal} from './Portal';
@@ -51,7 +51,7 @@ export function SingleLineInput({style, inputStyle, spellCheck = false, onFocus,
   // The box only hands a click to its field: Tab goes from field to field, past it.
   return <Pressable focusable={false} tabIndex={-1} onPress={() => ref.current?.focus()} onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
     style={[styles.inputBox, focused && {borderColor: colors.muted}, style]}>
-    <TextInput ref={ref} {...noFocusRing} spellCheck={spellCheck} placeholderTextColor={colors.faint}
+    <TextInput ref={ref} {...noFocusRing} spellCheck={spellCheck} placeholderTextColor={colors.faint} selectionColor={windows ? undefined : colors.selection}
       {...props} {...desktopKeys}
       onFocus={event => { setFocused(true); onFocus?.(event); }}
       onBlur={event => { setFocused(false); onBlur?.(event); }}

@@ -5,7 +5,8 @@
 //! first of them is shown to the person at once; a worker's report goes to the reviewer until the reviewer passes
 //! it; all results of a round go back to the lead together; a reply with no task in it is the answer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,8 +22,8 @@ use tokio::task::JoinHandle;
 
 use crate::auto;
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Extensions, Limit, Message, MessageKind, Provider, ProviderId, Role, Settings,
-    Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, LEAD, USER,
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Extensions, FileView, Limit, Message, MessageKind, Provider, ProviderId, Role,
+    Settings, Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn};
 use crate::store::{random_id, Draft, Store};
@@ -121,6 +122,8 @@ struct Context {
     access: Access,
     /// How often the reviewer may send a worker's result back before the lead gets it as it is.
     review_rounds: usize,
+    /// The person's `@`-mention handle so the lead can address them directly.
+    person: String,
 }
 
 impl Context {
@@ -373,6 +376,11 @@ impl Engine {
             }
             "settings.set" => answer(self.set_settings(params)?),
             "browse" => answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
+            "files.read" => {
+                let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
+                let path: String = given(params, "path")?;
+                answer(read_file(Path::new(&folder.path), &path)?)
+            }
             "folders.add" => {
                 let path: String = given(params, "path")?;
                 let place = Path::new(&path);
@@ -750,6 +758,7 @@ impl Engine {
         let settings = self.settings()?;
         let team = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
         let review_rounds = settings.review_rounds;
+        let person = team::user_handle(&settings.user_name);
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(workstream_id) {
@@ -769,6 +778,7 @@ impl Engine {
                     team,
                     access: stored.team.access,
                     review_rounds,
+                    person,
                 };
                 let task = tokio::spawn(self.clone().run(context, body.to_owned()));
                 runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new() });
@@ -846,7 +856,7 @@ impl Engine {
             }
             rounds += 1;
             let outcomes = join_all(tasks.into_iter().map(|task| self.task(&context, task))).await;
-            prompt = team::results_prompt(&outcomes, rounds >= team::DELEGATION_ROUNDS);
+            prompt = team::results_prompt(&outcomes, rounds >= team::DELEGATION_ROUNDS, &context.person);
             let waiting = held(&self.runs).get_mut(&context.workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
             if !waiting.is_empty() {
                 prompt = format!("{prompt}\n\n{}", team::followup_prompt(&waiting));
@@ -932,7 +942,7 @@ impl Engine {
             let prompt = match session {
                 Some(_) => retold.unwrap_or(prompt),
                 None => {
-                    briefed = format!("{}\n\n{prompt}", team::brief(agent, &context.team, &context.folder.display().to_string()));
+                    briefed = format!("{}\n\n{prompt}", team::brief(agent, &context.team, &context.folder.display().to_string(), &context.person));
                     &briefed
                 }
             };
@@ -1167,9 +1177,161 @@ fn browse(path: Option<&str>, files: bool) -> Answer<Browse> {
     Ok(Browse { path: place.display().to_string(), parent: place.parent().map(|parent| parent.display().to_string()), entries })
 }
 
+const MAX_FILE_BYTES: usize = 512 * 1024;
+const MAX_SEARCH_ENTRIES: usize = 5000;
+const MAX_SEARCH_DEPTH: usize = 10;
+const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__", "vendor"];
+
+/// Strips trailing `:line`, `:line:col`, or `#L12-L20` references from a file mention while keeping Windows drive letters.
+fn strip_line_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(hash) = trimmed.rfind('#') {
+        let frag = &trimmed[hash + 1..];
+        if let Some(rest) = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l')) {
+            let valid = rest.split_once('-').map_or_else(
+                || !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+                |(a, b)| {
+                    let b = b.strip_prefix('L').or_else(|| b.strip_prefix('l')).unwrap_or(b);
+                    !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+                },
+            );
+            if valid && hash > 0 {
+                return &trimmed[..hash];
+            }
+        }
+    }
+    let mut base = trimmed;
+    for _ in 0..2 {
+        let Some((head, tail)) = base.rsplit_once(':') else { break };
+        if head.len() > 1 && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            base = head;
+        } else {
+            break;
+        }
+    }
+    base
+}
+
+/// Joins a relative forward/backslash path onto `root` using OS path components.
+fn join_normalized(root: &Path, rel: &str) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for segment in rel.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        out.push(segment);
+    }
+    out
+}
+
+/// Bounded breadth-first search inside `root` for a file matching a bare filename or relative path suffix (e.g. `App.tsx`).
+fn find_in_workspace(root: &Path, normalized: &str) -> Option<PathBuf> {
+    let suffix = format!("/{normalized}");
+    let suffix_lower = suffix.to_ascii_lowercase();
+    let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
+    let mut visited = 0usize;
+    let mut fallback: Option<PathBuf> = None;
+
+    while let Some((dir, rel_dir, depth)) = queue.pop_front() {
+        let Ok(listing) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = listing.filter_map(Result::ok).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_SEARCH_ENTRIES {
+                return fallback;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else { continue };
+            let rel = if rel_dir.is_empty() { name.clone() } else { format!("{rel_dir}/{name}") };
+            if file_type.is_dir() {
+                if depth < MAX_SEARCH_DEPTH && !SKIP_DIRS.contains(&name.as_str()) {
+                    queue.push_back((path, rel, depth + 1));
+                }
+            } else if file_type.is_file() {
+                let candidate = format!("/{rel}");
+                if candidate.ends_with(&suffix) {
+                    return Some(path);
+                }
+                if fallback.is_none() && candidate.to_ascii_lowercase().ends_with(&suffix_lower) {
+                    fallback = Some(path);
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// Reads a workspace file for the in-app file viewer, rejecting paths outside `root` and capping size cleanly.
+fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
+    let cleaned = strip_line_suffix(reference).trim();
+    if cleaned.is_empty() || cleaned.contains('\0') {
+        return Err("No file path was given.".to_owned());
+    }
+    let canonical_root = std::fs::canonicalize(root).map_err(|_| "That folder cannot be opened.".to_owned())?;
+    let normalized = cleaned.replace('\\', "/");
+    let stripped = normalized.trim_start_matches("./");
+
+    let candidate = if Path::new(cleaned).is_absolute() {
+        PathBuf::from(cleaned)
+    } else {
+        let direct = join_normalized(&canonical_root, stripped);
+        if direct.exists() {
+            direct
+        } else {
+            // Also try stripping a leading folder-name prefix (e.g. `Umbratic/README.md`) or locating by basename/suffix.
+            let root_name = canonical_root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let without_root = stripped.strip_prefix(&format!("{root_name}/")).map(|rest| join_normalized(&canonical_root, rest));
+            if let Some(found) = without_root.filter(|path| path.exists()) {
+                found
+            } else if !stripped.split('/').any(|part| part == "..") {
+                find_in_workspace(&canonical_root, stripped).unwrap_or(direct)
+            } else {
+                direct
+            }
+        }
+    };
+
+    let canonical_file = std::fs::canonicalize(&candidate).map_err(|_| format!("{cleaned} could not be found in this folder."))?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err("That file is outside this folder.".to_owned());
+    }
+    let metadata = std::fs::metadata(&canonical_file).map_err(|_| format!("{cleaned} could not be read."))?;
+    if metadata.is_dir() {
+        return Err(format!("{cleaned} is a folder, not a file."));
+    }
+
+    let size = metadata.len();
+    let mut handle = std::fs::File::open(&canonical_file).map_err(|_| format!("{cleaned} could not be opened."))?;
+    let mut bytes = Vec::with_capacity((size as usize).min(MAX_FILE_BYTES + 1));
+    handle.by_ref().take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| format!("{cleaned} could not be read."))?;
+
+    let relative_path = canonical_file
+        .strip_prefix(&canonical_root)
+        .map(|rel| rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
+        .unwrap_or_else(|_| cleaned.to_owned());
+    let name = canonical_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| relative_path.clone());
+    let full_path = canonical_file.display().to_string();
+
+    let binary = bytes[..bytes.len().min(8192)].contains(&0);
+    if binary {
+        return Ok(FileView { path: full_path, relative_path, name, content: String::new(), lines: 0, truncated: false, binary: true, size });
+    }
+
+    let truncated = bytes.len() > MAX_FILE_BYTES;
+    if truncated {
+        bytes.truncate(MAX_FILE_BYTES);
+    }
+    let content = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
+    let lines = if content.is_empty() { 0 } else { content.split('\n').count() };
+    Ok(FileView { path: full_path, relative_path, name, content, lines, truncated, binary: false, size })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{sign_in_signals, SignInSignal};
+    use super::{read_file, sign_in_signals, strip_line_suffix, SignInSignal, MAX_FILE_BYTES};
+    use crate::store::random_id;
 
     #[test]
     fn sign_in_detects_link_and_prompt_without_newline() {
@@ -1178,5 +1340,51 @@ mod tests {
         );
         let signals = sign_in_signals(&mut buffer, false);
         assert_eq!(signals, vec![SignInSignal::Link("https://claude.ai/oauth/authorize?code=1".to_owned()), SignInSignal::NeedsCode]);
+    }
+
+    #[test]
+    fn strip_line_suffix_handles_colon_hash_and_windows_drive() {
+        assert_eq!(strip_line_suffix("src/engine.rs:120"), "src/engine.rs");
+        assert_eq!(strip_line_suffix("src/engine.rs:120:8"), "src/engine.rs");
+        assert_eq!(strip_line_suffix("App.tsx#L42-L55"), "App.tsx");
+        assert_eq!(strip_line_suffix("C:\\repo\\App.tsx:10"), "C:\\repo\\App.tsx");
+    }
+
+    #[test]
+    fn read_file_resolves_workspace_files_and_blocks_escapes() {
+        let root = std::env::temp_dir().join(format!("umbratic-file-view-{}", random_id(6)));
+        let nested = root.join("packages/app/src");
+        let outside = root.parent().unwrap().join(format!("umbratic-outside-{}.txt", random_id(6)));
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("App.tsx"), "line 1\r\nline 2\r\nline 3").unwrap();
+        std::fs::write(root.join("icon.bin"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(root.join("big.txt"), vec![b'a'; MAX_FILE_BYTES + 128]).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+
+        let direct = read_file(&root, "packages/app/src/App.tsx:2").unwrap();
+        assert_eq!(direct.relative_path, "packages/app/src/App.tsx");
+        assert_eq!(direct.name, "App.tsx");
+        assert_eq!(direct.content, "line 1\nline 2\nline 3");
+        assert_eq!(direct.lines, 3);
+        assert!(!direct.binary && !direct.truncated);
+
+        let by_name = read_file(&root, "App.tsx#L1-L2").unwrap();
+        assert_eq!(by_name.relative_path, "packages/app/src/App.tsx");
+
+        let binary = read_file(&root, "icon.bin").unwrap();
+        assert!(binary.binary);
+        assert!(binary.content.is_empty());
+
+        let big = read_file(&root, "big.txt").unwrap();
+        assert!(big.truncated);
+        assert_eq!(big.content.len(), MAX_FILE_BYTES);
+
+        let escape_rel = format!("../{}", outside.file_name().unwrap().to_string_lossy());
+        assert!(read_file(&root, &escape_rel).is_err());
+        assert!(read_file(&root, &outside.display().to_string()).is_err());
+        assert!(read_file(&root, "packages/app").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_file(&outside);
     }
 }

@@ -53,6 +53,21 @@ export const lightColors = {
   knob: '#ffffff',
   /** The edge of a white face (Antigravity's, Grok's) on the window. */
   faceBorder: '#d4d4d0',
+  /** Text selection highlight in fields and selectable text: a soft faded light blue. */
+  selection: '#5b9fe344',
+  /** IDE syntax highlighting palette for the in-app file viewer and code blocks. */
+  synKeyword: '#8b3fb0',
+  synString: '#267844',
+  synComment: '#8a8a85',
+  synNumber: '#b55c17',
+  synType: '#1c6b8c',
+  synFunction: '#215eb0',
+  synProperty: '#7a4b24',
+  synOperator: '#5c5c57',
+  synTag: '#b8322a',
+  /** Highlighted target line in the in-app file viewer. */
+  lineHighlight: '#5b9fe31f',
+  lineHighlightBorder: '#3b82d6',
   /** The logo is drawn in this colour. */
   logo: '#1d1d1b',
 };
@@ -97,6 +112,18 @@ export const darkColors: Colors = {
   track: '#ffffff29',
   knob: '#ffffff',
   faceBorder: '#ffffff24',
+  selection: '#62a8ee59',
+  synKeyword: '#c892f0',
+  synString: '#7ec993',
+  synComment: '#7b7b76',
+  synNumber: '#e5a96c',
+  synType: '#6ec8d4',
+  synFunction: '#7cb5f2',
+  synProperty: '#d9b589',
+  synOperator: '#a8a8a3',
+  synTag: '#eb7d75',
+  lineHighlight: '#62a8ee24',
+  lineHighlightBorder: '#62a8ee',
   logo: '#ffffff',
 };
 

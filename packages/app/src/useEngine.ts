@@ -202,6 +202,8 @@ export function useEngine(props: EngineProps | undefined) {
     /** One change to a CLI's plugins or connectors, made by its own command; the lists as they are after it. */
     extend(change: Extend) { return call('providers.extend', change); },
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
+    /** Reads a file inside one of the workspace folders for the in-app file viewer. */
+    readFile(folderId: string, path: string) { return call('files.read', {folderId, path}); },
     dismissError() { setError(null); },
     /**
      * Shows the change at once and saves it. When the engine refuses, the change is taken back and the reason shown

@@ -32,6 +32,7 @@ static HCURSOR customCursor{};
 static HWND resizeWindow{};
 static Controls::Grid islandSurface{nullptr};
 static FrameworkElement appearanceRoot{nullptr};
+static Media::SolidColorBrush selectionBrush{nullptr};
 static hstring appearance{L"system"};
 static COLORREF surfaceColor = RGB(28, 28, 30);
 
@@ -179,6 +180,10 @@ static bool SystemDark() {
 
 static void ApplySurface(bool dark) {
   surfaceColor = dark ? RGB(28, 28, 30) : RGB(255, 255, 255);
+  if (selectionBrush) {
+    // Faded light blue highlight (opaque enough in light mode so UWP's white selected glyphs remain crisp).
+    selectionBrush.Color(dark ? Windows::UI::Color{0x70, 0x62, 0xA8, 0xEE} : Windows::UI::Color{0xD0, 0x5B, 0x9F, 0xE3});
+  }
   if (islandSurface) {
     islandSurface.Background(Media::SolidColorBrush{Windows::UI::Color{255, GetRValue(surfaceColor), GetGValue(surfaceColor), GetBValue(surfaceColor)}});
   }
@@ -417,6 +422,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     Style edges{xaml_typename<Controls::Grid>()};
     edges.Setters().Append(Setter{Controls::Grid::BackgroundSizingProperty(), box_value(Controls::BackgroundSizing::OuterBorderEdge)});
     Application::Current().Resources().Insert(box_value(xaml_typename<Controls::Grid>()), edges);
+    // Replace Windows' system accent highlight (which can be yellow/olive) with Umbratic's faded light blue.
+    selectionBrush = Media::SolidColorBrush{Windows::UI::Color{0x70, 0x62, 0xA8, 0xEE}};
+    Application::Current().Resources().Insert(box_value(L"UmbraticSelectionBrush"), selectionBrush);
+    Application::Current().Resources().Insert(box_value(L"TextControlSelectionHighlightColor"), selectionBrush);
+    Application::Current().Resources().Insert(box_value(L"TextSelectionHighlightColorThemeBrush"), selectionBrush);
+    Style textBlockStyle{xaml_typename<Controls::TextBlock>()};
+    textBlockStyle.Setters().Append(Setter{Controls::TextBlock::SelectionHighlightColorProperty(), selectionBrush});
+    Application::Current().Resources().Insert(box_value(xaml_typename<Controls::TextBlock>()), textBlockStyle);
+    Style richTextBlockStyle{xaml_typename<Controls::RichTextBlock>()};
+    richTextBlockStyle.Setters().Append(Setter{Controls::RichTextBlock::SelectionHighlightColorProperty(), selectionBrush});
+    Application::Current().Resources().Insert(box_value(xaml_typename<Controls::RichTextBlock>()), richTextBlockStyle);
     // Strip WinUI's default TextBox border, hover fill, focus underline, min-height and clear button so React Native
     // controls input framing, padding and vertical alignment uniformly across macOS and Windows.
     auto textBoxStyle = Markup::XamlReader::Load(LR"(
@@ -430,7 +446,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="Padding" Value="0" />
         <Setter Property="Foreground" Value="{ThemeResource TextControlForeground}" />
-        <Setter Property="SelectionHighlightColor" Value="{ThemeResource TextControlSelectionHighlightColor}" />
+        <Setter Property="SelectionHighlightColor" Value="{StaticResource UmbraticSelectionBrush}" />
         <Setter Property="FontFamily" Value="{ThemeResource ContentControlThemeFontFamily}" />
         <Setter Property="ScrollViewer.HorizontalScrollMode" Value="Auto" />
         <Setter Property="ScrollViewer.VerticalScrollMode" Value="Auto" />
@@ -557,6 +573,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     umbratic::windows::ApplyAppearance(appearance);
     islandSurface.Children().Append(root);
     island.Content(islandSurface);
+    // Size the XAML Island window before LoadInstance so React Native's DeviceInfo reads real non-zero dimensions.
+    LayoutIsland(window);
     XamlUIService::SetXamlRoot(host.InstanceSettings().Properties(), islandSurface.XamlRoot());
     XamlUIService::SetIslandWindowHandle(host.InstanceSettings().Properties(), reinterpret_cast<uint64_t>(islandWindow));
     XamlUIService::SetAccessibleRoot(host.InstanceSettings().Properties(), root);
@@ -598,6 +616,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
 
     appearanceRoot = nullptr;
+    selectionBrush = nullptr;
     island.Content(nullptr);
     islandSurface = nullptr;
     host.UnloadInstance();

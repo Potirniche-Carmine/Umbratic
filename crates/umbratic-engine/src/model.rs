@@ -484,6 +484,20 @@ pub struct Browse {
     pub entries: Vec<BrowseEntry>,
 }
 
+/// One file read from a workspace folder for the in-app file viewer.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileView {
+    pub path: String,
+    pub relative_path: String,
+    pub name: String,
+    pub content: String,
+    pub lines: usize,
+    pub truncated: bool,
+    pub binary: bool,
+    pub size: u64,
+}
+
 /// The person, as a message's `from` or `to`.
 pub const USER: &str = "user";
 pub const LEAD: &str = "lead";

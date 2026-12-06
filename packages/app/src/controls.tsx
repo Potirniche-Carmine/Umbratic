@@ -1,5 +1,6 @@
 import React, {forwardRef, useEffect, useRef, useState, type ReactNode} from 'react';
 import {Animated, Pressable, StyleSheet, Text, View, type LayoutChangeEvent, type PressableProps, type StyleProp, type ViewStyle} from 'react-native';
+import {CircleFill} from './Avatar';
 import {mono} from './colors';
 import {themed, useTheme} from './theme';
 import {cursorStyle, desktop, hoverProps, noFocusRing, useHoverCursor, web} from './host';
@@ -73,9 +74,11 @@ export function IconButton({icon, label, onPress, size = 16, color, active, styl
  * left until it was pressed.
  */
 function Knob({on}: {on: boolean}) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   const slide = useSpring(on ? 15 : 0, 0.25);
-  return <Animated.View style={[styles.knob, on && styles.knobOn, {marginLeft: slide}]} />;
+  return <Animated.View style={[styles.knob, {marginLeft: slide}]}>
+    <CircleFill size={16} fill={on ? colors.onInk : colors.knob} />
+  </Animated.View>;
 }
 
 /** An on/off switch with its label at the left. */
@@ -129,9 +132,8 @@ const useStyles = themed(colors => StyleSheet.create({
   track: {width: 36, height: 21, borderRadius: 11, backgroundColor: colors.track, padding: 2, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',
     borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   trackOn: {backgroundColor: colors.ink, borderColor: colors.ink},
-  knob: {width: 16, height: 16, borderRadius: 8, backgroundColor: colors.knob,
+  knob: {width: 16, height: 16,
     shadowColor: colors.shadow, shadowOpacity: 0.22, shadowRadius: 2, shadowOffset: {width: 0, height: 1}},
-  knobOn: {backgroundColor: colors.onInk},
   command: {flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.code, borderRadius: 8, paddingLeft: 10, paddingVertical: 3, paddingRight: 3},
   commandText: {flex: 1, fontFamily: mono, fontSize: 12.5, color: colors.text},
   copy: {height: 26, paddingHorizontal: 8},

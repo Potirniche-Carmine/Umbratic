@@ -1,7 +1,7 @@
 import React from 'react';
-import {StyleSheet, Text, View} from 'react-native';
+import {StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Circle, Path} from 'react-native-svg';
-import {themed, useTheme} from './theme';
+import {useTheme} from './theme';
 import type {ProviderId} from './protocol';
 import {ProviderMark} from './ProviderMark';
 
@@ -11,6 +11,52 @@ export function initialsForName(name: string): string {
   const initial = (part: string) => part.toUpperCase().match(/[\p{L}\p{N}]\p{M}*/u)?.[0] ?? '';
   if (!parts.length) return '';
   return initial(parts[0]) + (parts.length > 1 ? initial(parts[parts.length - 1]) : '');
+}
+
+/**
+ * A crisp antialiased vector circle drawn via Direct2D/CoreGraphics SVG instead of rounded View borders, which alias
+ * and stair-step at small diameters on Windows XAML Islands.
+ */
+export function CircleFill({size, fill, stroke, strokeWidth = 1, style, contentStyle, children}: {
+  size: number; fill: string; stroke?: string; strokeWidth?: number;
+  style?: StyleProp<ViewStyle>; contentStyle?: StyleProp<ViewStyle>; children?: React.ReactNode;
+}) {
+  const half = size / 2;
+  const inset = stroke ? strokeWidth / 2 + 0.25 : 0.35;
+  const r = Math.max(0.5, half - inset);
+  const draw = fill !== 'transparent' || !!stroke;
+  return <View pointerEvents="none" style={[styles.circle, {width: size, height: size}, style]}>
+    {draw ? <View style={[StyleSheet.absoluteFill, styles.circleBg]}>
+      <Svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+        <Circle cx={half} cy={half} r={r} fill={fill} stroke={stroke} strokeWidth={stroke ? strokeWidth : 0} />
+      </Svg>
+    </View> : null}
+    {children ? <View style={[styles.circleFg, contentStyle]}>{children}</View> : null}
+  </View>;
+}
+
+/** A crisp antialiased vector status dot, optionally set inside a cutout ring of the underlying surface colour. */
+export function CircleDot({size, color, ring, ringWidth = 2, stroke, strokeWidth = 1.5, style}: {
+  size: number; color: string; ring?: string; ringWidth?: number; stroke?: string; strokeWidth?: number; style?: StyleProp<ViewStyle>;
+}) {
+  const half = size / 2;
+  const outerR = Math.max(0.5, half - 0.35);
+  const innerR = Math.max(0.5, half - (ring ? ringWidth : stroke ? strokeWidth / 2 : 0) - 0.35);
+  return <View pointerEvents="none" style={[{width: size, height: size}, style]}>
+    <Svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+      {ring ? <Circle cx={half} cy={half} r={outerR} fill={ring} /> : null}
+      <Circle cx={half} cy={half} r={innerR} fill={color} stroke={stroke} strokeWidth={stroke ? strokeWidth : 0} />
+    </Svg>
+  </View>;
+}
+
+/** Snaps an inner icon diameter to the same integer parity as its circular frame so margins are exact whole DIPs. */
+function snapMarkSize(frame: number, scale: number): number {
+  const target = frame * scale;
+  const rounded = Math.round(target);
+  const parity = Math.round(frame) % 2;
+  if (rounded % 2 === parity) return rounded;
+  return rounded < target ? rounded + 1 : Math.max(2, rounded - 1);
 }
 
 /** Each provider's circle using its official brand badge colors and mark. */
@@ -23,41 +69,50 @@ const faces: Record<ProviderId, {background: string; mark?: string; border: bool
 
 /** Who wrote something: the person (`provider` absent, showing initials when named) or an agent of a provider. */
 export function Avatar({provider, userName, size = 26}: {provider?: ProviderId | null; userName?: string; size?: number}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const box = {width: size, height: size, borderRadius: size / 2};
+  const {colors} = useTheme();
   if (!provider) {
     const initials = userName ? initialsForName(userName) : '';
-    return <View style={[styles.circle, box, {backgroundColor: colors.user}]}>
-      {initials
-        ? <Text selectable={false} numberOfLines={1} style={[styles.initials, {fontSize: Math.max(9, Math.round(size * 0.42))}]}>{initials}</Text>
-        : <Svg width={size * 0.62} height={size * 0.62} viewBox="0 0 24 24">
-          <Circle cx={12} cy={7.8} r={4.0} fill="#ffffff" />
-          <Path d="M4.2 19.6c0.8-4.2 3.9-6.3 7.8-6.3s7 2.1 7.8 6.3z" fill="#ffffff" />
-        </Svg>}
-    </View>;
+    if (!initials) {
+      // Drawn as one unified SVG so the circle and optically centred silhouette share exact vector coordinates.
+      return <View style={[styles.circle, {width: size, height: size}]}>
+        <Svg width={size} height={size} viewBox="0 0 24 24">
+          <Circle cx={12} cy={12} r={11.55} fill={colors.user} />
+          <Circle cx={12} cy={8.65} r={2.95} fill="#ffffff" />
+          <Path d="M6.4 17.35C7.05 14.55 9.2 13 12 13C14.8 13 16.95 14.55 17.6 17.35C17.68 17.7 17.42 18 17.06 18H6.94C6.58 18 6.32 17.7 6.4 17.35Z" fill="#ffffff" />
+        </Svg>
+      </View>;
+    }
+    const fontSize = Math.max(9, Math.round(size * 0.42));
+    return <CircleFill size={size} fill={colors.user}>
+      <Text selectable={false} numberOfLines={1} style={[styles.initials, {fontSize, lineHeight: Math.round(fontSize * 1.15)}]}>{initials}</Text>
+    </CircleFill>;
   }
   const face = faces[provider];
-  return <View style={[styles.circle, box, {backgroundColor: face.background}, face.border && styles.border]}>
-    <ProviderMark provider={provider} size={size * face.scale} color={face.mark} />
-  </View>;
+  const markSize = snapMarkSize(size, face.scale);
+  return <CircleFill size={size} fill={face.background} stroke={face.border ? colors.faceBorder : undefined} strokeWidth={1}>
+    <ProviderMark provider={provider} size={markSize} color={face.mark} />
+  </CircleFill>;
 }
 
-/** Faces side by side, each a little over the one before it, as on the pills. A ring of the surface's colour keeps
- * them apart. */
+/** Faces side by side, each a little over the one before it, as on the pills. A crisp vector ring of the surface's
+ * colour keeps them apart. */
 export function AvatarStack({providers, size = 20, ring}: {providers: (ProviderId | null)[]; size?: number; ring?: string}) {
-  const {colors} = useTheme(); const styles = useStyles();
+  const {colors} = useTheme();
+  const ringSize = size + 4;
+  const overlap = Math.round(size * 0.34);
   return <View style={styles.stack}>
-    {providers.map((provider, index) => <View key={index}
-      style={[styles.ring, {borderRadius: size / 2 + 1.5, backgroundColor: ring ?? colors.bg}, index > 0 && {marginLeft: -size * 0.32}]}>
+    {providers.map((provider, index) => <CircleFill key={index} size={ringSize} fill={ring ?? colors.bg}
+      style={index > 0 ? {marginLeft: -overlap} : undefined}>
       <Avatar provider={provider} size={size} />
-    </View>)}
+    </CircleFill>)}
   </View>;
 }
 
-const useStyles = themed(colors => StyleSheet.create({
-  circle: {alignItems: 'center', justifyContent: 'center', overflow: 'hidden'},
-  initials: {color: '#ffffff', fontWeight: '600', letterSpacing: 0.3, textAlign: 'center'},
-  border: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.faceBorder},
-  ring: {padding: 1.5},
+const styles = StyleSheet.create({
+  // `zIndex: 0` gives each circle its own local stacking context on web so overlapping circles (AvatarStack) paint in sibling order.
+  circle: {alignItems: 'center', justifyContent: 'center', zIndex: 0},
+  circleBg: {zIndex: 0},
+  circleFg: {position: 'relative', zIndex: 1, alignItems: 'center', justifyContent: 'center'},
+  initials: {color: '#ffffff', fontWeight: '600', letterSpacing: 0.3, textAlign: 'center', includeFontPadding: false},
   stack: {flexDirection: 'row', alignItems: 'center'},
-}));
+});
