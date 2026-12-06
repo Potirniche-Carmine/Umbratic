@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {memo, useCallback, useEffect, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
@@ -20,20 +20,31 @@ type FolderBrowserProps = {
   onChoose: (path: string) => void; onClose: () => void;
 };
 
-function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrowserProps) {
+const EntryRow = memo(function EntryRow({entry, onChoose}: {entry: BrowseEntry; onChoose: (entry: BrowseEntry) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
+  return <Hoverable accessibilityRole="button"
+    accessibilityLabel={entry.folder ? `Open folder ${entry.name}` : `Choose file ${entry.name}`} onPress={() => onChoose(entry)}
+    style={({hovered, pressed}) => [styles.entry, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+    <Icon name={entry.folder ? 'folder' : 'file'} color={entry.folder ? colors.secondary : colors.muted} size={15} />
+    <Text selectable={false} numberOfLines={1} style={[styles.entryText, !entry.folder && {color: colors.secondary}]}>{entry.name}</Text>
+    {entry.folder && <Icon name="chevronRight" color={colors.faint} size={14} />}
+  </Hoverable>;
+});
+
+function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrowserProps) {
+  const styles = useStyles();
   const [listing, setListing] = useState<Browse | null>(null);
   const [field, setField] = useState(start ?? '');
   const [error, setError] = useState<string | null>(null);
-  const go = (path?: string) => {
+  const go = useCallback((path?: string) => {
     browse(path, files).then(result => { setListing(result); setField(result.path); setError(null); },
       cause => setError(cause instanceof Error ? cause.message : String(cause)));
-  };
+  }, [browse, files]);
   useEffect(() => { go(start); }, []);
-  const choose = (entry: BrowseEntry) => {
+  const choose = useCallback((entry: BrowseEntry) => {
     if (entry.folder) go(entry.path);
     else { onClose(); onChoose(entry.path); }
-  };
+  }, [go, onClose, onChoose]);
   return <DialogSheet title={files ? 'Choose a file' : 'Choose a folder'} onClose={onClose} style={styles.card} actions={<>
     <Text accessibilityRole={error ? 'alert' : undefined} numberOfLines={2} style={styles.error}>{error ?? ''}</Text>
     <Button label="Cancel" onPress={onClose} />
@@ -45,13 +56,7 @@ function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrow
         autoCorrect={false} autoCapitalize="none" spellCheck={false} style={styles.path} />
     </View>
     <ScrollView {...noFocusRing} style={styles.list} contentContainerStyle={styles.listContent} keyboardShouldPersistTaps="handled">
-      {listing?.entries.map(entry => <Hoverable key={entry.path} accessibilityRole="button"
-        accessibilityLabel={entry.folder ? `Open folder ${entry.name}` : `Choose file ${entry.name}`} onPress={() => choose(entry)}
-        style={({hovered, pressed}) => [styles.entry, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-        <Icon name={entry.folder ? 'folder' : 'file'} color={entry.folder ? colors.secondary : colors.muted} size={15} />
-        <Text selectable={false} numberOfLines={1} style={[styles.entryText, !entry.folder && {color: colors.secondary}]}>{entry.name}</Text>
-        {entry.folder && <Icon name="chevronRight" color={colors.faint} size={14} />}
-      </Hoverable>)}
+      {listing?.entries.map(entry => <EntryRow key={entry.path} entry={entry} onChoose={choose} />)}
       {listing && !listing.entries.length && <Text style={styles.nothing}>{files ? 'Nothing here.' : 'No folders here.'}</Text>}
     </ScrollView>
   </DialogSheet>;

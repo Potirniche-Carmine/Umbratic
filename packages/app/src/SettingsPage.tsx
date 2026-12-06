@@ -1,13 +1,13 @@
-import React, {useEffect, useState, type ReactNode} from 'react';
+import React, {memo, useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
-import {Logo, ProviderList, type ProviderActions} from './Connect';
+import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {useEscape} from './escape';
 import {copyText, noFocusRing, openLink} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
-import type {ProviderId, Settings, Snapshot, Theme} from './protocol';
+import type {Extensions, FileView, ProviderId, Settings, Snapshot, Theme} from './protocol';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {ACCESS, MOST_WORKERS} from './team';
@@ -34,7 +34,7 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export function SettingsPage({section, onSection, provider, onProvider, settings, error, snapshot, working, recording, onRecord, onSet, providers, extensions, onAskLimits, onEditProfile, onClose}: {
+export function SettingsPage({section, onSection, provider, onProvider, settings, error, snapshot, working, recording, onRecord, onSet, providers, extensions, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -45,14 +45,22 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
   onSet: (change: Partial<Settings>) => void;
   /** What Connections does with the CLIs. Its refresh ends when the engine has looked. */
   providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
-  extensions: ExtensionActions; onAskLimits: (id: ProviderId) => void;
+  extensions: ExtensionActions;
+  extensionsByProvider?: Partial<Record<ProviderId, Extensions>>;
+  onAskLimits: (id: ProviderId) => void;
+  onOpenSkillFile?: (file: FileView) => void;
   onEditProfile?: () => void;
+  /** False while Settings is animating closed so Escape stops intercepting immediately. */
+  active?: boolean;
   onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  useEscape(onClose);
+  const scrollRef = useRef<ScrollView>(null);
+  useEscape(onClose, active);
   const opened = section === 'connections' ? snapshot.providers.find(item => item.id === provider) ?? null : null;
-  useEscape(() => onProvider(null), !!opened);
+  useEscape(() => onProvider(null), active && !!opened);
+  const pageKey = opened ? opened.id : section;
+  useEffect(() => { scrollRef.current?.scrollTo({y: 0, animated: false}); }, [pageKey]);
   /** Why a change on a CLI's page did not take. */
   const [refused, setRefused] = useState<string | null>(null);
   useEffect(() => {
@@ -89,12 +97,15 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       </Row>
     </Group>;
   } else if (opened) {
-    body = <ProviderPage key={opened.id} provider={opened} actions={providers} extensions={extensions} onAskLimits={onAskLimits} onError={setRefused} />;
+    body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
+      onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />;
   } else if (section === 'connections') {
     body = <>
       <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
       <ProviderList providers={snapshot.providers} {...providers} onOpen={onProvider} />
-      <View style={[styles.footer, styles.afterList]}><LookAgain look={() => providers.onRefresh(true)} /></View>
+      <View style={[styles.footer, styles.afterList]}>
+        <RefreshButton onRefresh={() => providers.onRefresh(true)} accessibilityLabel="Refresh coding agents and their updates" style={styles.look} />
+      </View>
     </>;
   } else if (section === 'appearance') {
     body = <Group>
@@ -108,7 +119,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
     body = <>
       <Group><View style={styles.padded}><UpdateSettings version={snapshot.version} working={working} /></View></Group>
       <Group>
-        <Row label="Check for updates automatically" caption="Umbratic looks for a new version of itself and of the coding agents when it opens, then every ten hours." last>
+        <Row label="Check for updates automatically" caption="Umbratic looks for a new version of itself and of the coding agents when it opens, then every five hours." last>
           <Switch label="Check for updates automatically" value={settings.checkUpdates} onChange={checkUpdates => onSet({checkUpdates})} />
         </Row>
       </Group>
@@ -148,7 +159,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
         <Text selectable={false} style={[styles.navText, item.id === section && styles.navTextOn]}>{item.label}</Text>
       </Hoverable>)}
     </View>
-    <ScrollView key={opened ? opened.id : section} {...noFocusRing} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
+    <ScrollView ref={scrollRef} {...noFocusRing} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
       <View style={styles.column}>
         <View style={styles.head}>
           {opened ? <View style={styles.crumbs}>
@@ -165,14 +176,6 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       </View>
     </ScrollView>
   </View>;
-}
-
-/** Looks for the CLIs and their newest versions, and says so until the engine has. */
-function LookAgain({look}: {look: () => Promise<void>}) {
-  const styles = useStyles();
-  const [looking, setLooking] = useState(false);
-  return <Button label={looking ? 'Looking…' : 'Look again'} disabled={looking} accessibilityLabel="Look again for the coding agents and their updates"
-    style={styles.look} onPress={() => { setLooking(true); look().finally(() => setLooking(false)); }} />;
 }
 
 /** Rows in a rounded frame. */
@@ -212,17 +215,14 @@ export function Keycaps({chord, faint}: {chord: string; faint?: boolean}) {
 }
 
 /** One shortcut: its keycaps, pressed to record a new chord; a reset button once it differs from what shipped. */
-function ShortcutRow({item, settings, recording, onRecord, onSet, last}: {
-  item: Shortcut; settings: Settings; recording: Recording | null; onRecord: (id: string | null) => void;
-  onSet: (change: Partial<Settings>) => void; last: boolean;
+const ShortcutRow = memo(function ShortcutRow({item, chord, isChanged, active, refusal, onRecord, onReset, last}: {
+  item: Shortcut; chord: string | null; isChanged: boolean; active: boolean; refusal: string | null;
+  onRecord: (id: string | null) => void; onReset: (id: string) => void; last: boolean;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const overrides = settings.shortcuts;
-  const chord = binding(item.id, overrides);
-  const active = recording?.id === item.id;
-  const refusal = active ? recording!.refusal : null;
-  const caps = item.fixed
-    ? <View style={styles.capsRow}><Keycaps chord={chordsOf(item.id, overrides)[0]} /><Text style={styles.through}>to</Text><Keycaps chord={chordsOf(item.id, overrides)[8]} /></View>
+  const fixedChords = item.fixed ? chordsOf(item.id, {}) : null;
+  const caps = fixedChords
+    ? <View style={styles.capsRow}><Keycaps chord={fixedChords[0]} /><Text style={styles.through}>to</Text><Keycaps chord={fixedChords[8]} /></View>
     : <Hoverable accessibilityRole="button" accessibilityLabel={active ? `Press a chord for ${item.label}` : `Change the shortcut for ${item.label}`}
       accessibilityState={{selected: active}} onPress={() => onRecord(active ? null : item.id)}
       style={({hovered}) => [styles.record, hovered && {backgroundColor: colors.fill}, active && styles.recording]}>
@@ -233,19 +233,27 @@ function ShortcutRow({item, settings, recording, onRecord, onSet, last}: {
     <View style={styles.shortcutRight}>
       {/* Why a chord was refused, in the row itself: the rows under it stay where they are. */}
       {refusal ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.refusal}>{refusal}</Text> : null}
-      {changed(item.id, overrides) && !active
+      {isChanged && !active
         ? <IconButton icon="reset" label={`Reset ${item.label} to its shipped shortcut`} size={13} style={styles.reset}
-          onPress={() => { const next = {...overrides}; delete next[item.id]; onSet({shortcuts: next}); }} />
+          onPress={() => onReset(item.id)} />
         : <View style={styles.reset} />}
       {caps}
     </View>
   </Row>;
-}
+});
 
 function Keyboard({settings, recording, onRecord, onSet}: {
   settings: Settings; recording: Recording | null; onRecord: (id: string | null) => void; onSet: (change: Partial<Settings>) => void;
 }) {
   const styles = useStyles();
+  const overrides = settings.shortcuts;
+  const overridesRef = useRef(overrides);
+  overridesRef.current = overrides;
+  const onReset = useCallback((id: string) => {
+    const next = {...overridesRef.current};
+    delete next[id];
+    onSet({shortcuts: next});
+  }, [onSet]);
   const reference = referenceRows(settings.sendWithEnter);
   return <>
     <Text style={styles.lead}>Click a shortcut, then press the chord you want. Escape stops.</Text>
@@ -254,7 +262,12 @@ function Keyboard({settings, recording, onRecord, onSet}: {
       return <View key={name}>
         <Text selectable={false} style={styles.groupTitle}>{name}</Text>
         <Group>
-          {items.map((item, index) => <ShortcutRow key={item.id} item={item} settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} last={index === items.length - 1} />)}
+          {items.map((item, index) => {
+            const active = recording?.id === item.id;
+            return <ShortcutRow key={item.id} item={item} chord={binding(item.id, overrides)} isChanged={changed(item.id, overrides)}
+              active={active} refusal={active ? recording!.refusal : null}
+              onRecord={onRecord} onReset={onReset} last={index === items.length - 1} />;
+          })}
         </Group>
       </View>;
     })}

@@ -1,7 +1,7 @@
-import React, {memo, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono, sans} from './colors';
-import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
+import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
 import {detectLanguage, tokenColor, tokenizeCode} from './syntax';
 import {themed, useTheme} from './theme';
@@ -64,23 +64,35 @@ export function parseBlocks(source: string): Block[] {
 
 const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n]*?_)|(\[[^\]\n]+\]\([^)\s]+\))|(@[\p{L}][\p{L}\p{N}_-]*)/gu;
 
-type InlineStyles = {code: TextStyle; codeEdge: TextStyle; file: TextStyle; bold: TextStyle; italic: TextStyle; mention: TextStyle};
+type InlineStyles = {
+  code: TextStyle; codeEdge: TextStyle; file: TextStyle; fileHovered: TextStyle; filePressed: TextStyle;
+  bold: TextStyle; italic: TextStyle; mention: TextStyle; mentionHovered: TextStyle;
+};
 
 /** The endings of the files agents name. A bare `name.ext` is a file only with one of them: `event.type` has the
  * same shape. */
-const ENDING = /\.(?:[cm]?[jt]sx?|jsonc?|rs|py|rb|go|java|kts?|swift|mm?|[ch](?:pp)?|cc|cs|s?css|html?|xml|svg|mdx?|txt|toml|ya?ml|lock|sh|ps1|sql|sqlite|db|ini|conf|plist|proto|vue|svelte|php|lua|dart|zig|csv|log|png|jpe?g|gif|webp|pdf|zip|gz|dmg|wasm|xcodeproj)$/i;
-/** Files that have no such ending: the ones a folder is known by, and the ones that start with a dot. */
-const KNOWN = /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|Gemfile|Podfile|\.(?:git\w+|env(?:\.[\w.-]+)?|\w+rc(?:\.\w+)?|\w+ignore|editorconfig))$/;
+const ENDING = /\.(?:[cm]?[jt]sx?|json[c5]?|rs|pyi?|ipynb|rb|go|java|kts?|gradle|swift|storyboard|xib|mm?|[ch](?:pp|xx)?|cc|hh|inl|def|asm|s|cs|s?css|sass|less|html?|xaml|xml|svg|mdx?|txt|tex|rst|toml|ya?ml|lock|sh|bash|zsh|fish|ps1|psm1|bat|cmd|sql|sqlite|db|ini|conf|cfg|env|plist|proto|vue|svelte|php|lua|dart|zig|ex|exs|erl|hs|ml|r|jl|graphql|gql|prisma|tf|hcl|nix|cmake|dockerfile|csv|log|png|jpe?g|gif|webp|ico|icns|pdf|zip|gz|dmg|wasm|map|csproj|vcxproj|sln|props|targets|appxmanifest|wapproj|rc|entitlements|pbxproj|xcconfig|xcodeproj)$/i;
+/** Files that have no such ending, and dot-directories excluded when matching dotfiles. */
+const KNOWN = /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|Gemfile|Podfile|Justfile|Rakefile|Procfile|Vagrantfile|Brewfile|CODEOWNERS|NOTICE|AUTHORS)$/;
+const DOTFILE = /^\.[A-Za-z][\w.-]*$/;
+const DOT_DIR = /^\.(?:git|github|gitlab|vscode|idea|cargo|venv|next|nuxt|expo|cache|turbo|gradle|mvn)$/i;
 
 /**
- * Whether a piece of inline code names a file or a folder, which is drawn as a name and not as code: a path
- * (`packages/app`, `src/engine.rs:120`), or a file's name (`App.tsx`, `.gitignore`). A command, an option, an
- * address and an expression are not.
+ * Whether a piece of inline code names a file (not a folder), which is drawn in link colour and opens in the file
+ * viewer when clicked: a path (`src/engine.rs:120`, `packages/app/src/App.tsx`), or a file's name (`App.tsx`,
+ * `.gitignore`, `Makefile`). Bare folder paths, globs, commands, options, addresses and expressions are not.
  */
 export function namesFile(code: string): boolean {
-  const name = code.replace(/(?::\d+){1,2}$|#L\d+(?:-L?\d+)?$/, '');
-  if (!/^(?:[A-Za-z]:)?[\w.~/\\*+-]+$/.test(name) || name.startsWith('-')) return false;
-  return /[/\\]/.test(name) ? /[A-Za-z]\w/.test(name) : ENDING.test(name) || KNOWN.test(name);
+  const suffix = /(?::\d+){1,2}$|#L\d+(?:-L?\d+)?$/i.exec(code);
+  const name = suffix ? code.slice(0, suffix.index) : code;
+  if (!name || /[/\\]$/.test(name) || /\*/.test(name)) return false;
+  if (!/^(?:[A-Za-z]:)?[\w.~/\\+-]+$/.test(name) || name.startsWith('-')) return false;
+  const slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+  const base = slash >= 0 ? name.slice(slash + 1) : name;
+  if (!base || base === '.' || base === '..') return false;
+  if (ENDING.test(base) || KNOWN.test(base)) return true;
+  if (DOTFILE.test(base) && !DOT_DIR.test(base)) return true;
+  return !!suffix && slash >= 0 && /[A-Za-z]/.test(base);
 }
 
 /** The handles a team has: only these are a teammate's name in a text, not any word after an @. */
@@ -97,6 +109,48 @@ export function userHandle(userName?: string): string {
 
 /** A handle as it stands on its ground: with a space at each end that does not break from it. */
 export const mentioned = (handle: string) => `\u00a0${handle}\u00a0`;
+
+/** Inline clickable file reference with pointer cursor, hover underline/tint, and instant press feedback. */
+export function FileLink({code, onPress, style}: {code: string; onPress: (path: string) => void; style?: StyleProp<TextStyle>}) {
+  const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [pressed, setPressed] = useState(false);
+  useHoverCursor('pointer', hovered);
+  const onHover = useCallback((next: boolean) => {
+    setHovered(next);
+    if (!next) setPressed(false);
+  }, []);
+  const webPress: object = web
+    ? {onPointerDown: () => setPressed(true), onPointerUp: () => setPressed(false), onPointerCancel: () => setPressed(false)}
+    : {};
+  return <Text {...hoverProps(onHover)} {...webPress} onPress={() => onPress(code)}
+    onPressIn={() => setPressed(true)} onPressOut={() => setPressed(false)}
+    accessibilityRole="link" accessibilityLabel={`Open ${code}`}
+    style={[styles.file, style, cursorStyle('pointer'), hovered && styles.fileHovered, pressed && styles.filePressed]}>
+    {code}
+  </Text>;
+}
+
+/** Inline clickable teammate @handle mention with pointer cursor and subtle hover/press feedback. */
+function MentionLink({label, handle, onPress}: {label: string; handle: string; onPress: (handle: string) => void}) {
+  const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [pressed, setPressed] = useState(false);
+  useHoverCursor('pointer', hovered);
+  const onHover = useCallback((next: boolean) => {
+    setHovered(next);
+    if (!next) setPressed(false);
+  }, []);
+  const webPress: object = web
+    ? {onPointerDown: () => setPressed(true), onPointerUp: () => setPressed(false), onPointerCancel: () => setPressed(false)}
+    : {};
+  return <Text {...hoverProps(onHover)} {...webPress} onPress={() => onPress(handle)}
+    onPressIn={() => setPressed(true)} onPressOut={() => setPressed(false)}
+    accessibilityRole="button" accessibilityLabel={`Inspect ${handle}`}
+    style={[styles.mention, cursorStyle('pointer'), hovered && styles.mentionHovered, pressed && styles.filePressed]}>
+    {label}
+  </Text>;
+}
 
 /** The runs of a line of text, each drawn with its style. */
 export function inline(
@@ -125,16 +179,18 @@ export function inline(
       const code = token.slice(1, -1);
       // A background ends where its letters do, so code gets a narrow space of its own ground at each end.
       out.push(namesFile(code)
-        ? <Text key={id} onPress={onFilePress ? () => onFilePress(code) : undefined}
-          style={[styles.file, onFilePress && cursorStyle('pointer')]}>{code}</Text>
+        ? (onFilePress
+          ? <FileLink key={id} code={code} onPress={onFilePress} />
+          : <Text key={id} style={styles.file}>{code}</Text>)
         : <Text key={id} style={styles.code}><Text style={styles.codeEdge}> </Text>{code}<Text style={styles.codeEdge}> </Text></Text>);
     }
     else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress, personHandle, onFilePress)}</Text>);
     else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress, personHandle, onFilePress)}</Text>);
     else if (match[5]) out.push(token.slice(1, token.indexOf('](')));
     else if (isTeamHandle) {
-      out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(mentionName) : undefined}
-        style={[styles.mention, onMentionPress && cursorStyle('pointer')]}>{mentioned(token)}</Text>);
+      out.push(onMentionPress
+        ? <MentionLink key={id} label={mentioned(token)} handle={mentionName} onPress={onMentionPress} />
+        : <Text key={id} style={styles.mention}>{mentioned(token)}</Text>);
     } else {
       out.push(<Text key={id} style={styles.mention}>{mentioned(token)}</Text>);
     }
@@ -192,8 +248,8 @@ export const Markdown = memo(function Markdown({body, style, userName, onMention
   body: string; style?: StyleProp<TextStyle>; userName?: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
 }) {
   const styles = useStyles();
-  const blocks = parseBlocks(body);
-  const person = userHandle(userName);
+  const blocks = useMemo(() => parseBlocks(body), [body]);
+  const person = useMemo(() => userHandle(userName), [userName]);
   return <View style={styles.root}>
     {blocks.map((block, index) => {
       const gap = index === 0 ? 0 : block.type === 'list' ? 2 : block.type === 'heading' ? 12 : 10;
@@ -222,7 +278,10 @@ const useStyles = themed(colors => StyleSheet.create({
   // A space in the font of the words around the code, which is narrower than one of the code's own.
   codeEdge: {fontFamily: sans},
   file: {fontFamily: mono, fontSize: 13, color: colors.link},
+  fileHovered: {textDecorationLine: 'underline', backgroundColor: colors.mention, borderRadius: 4},
+  filePressed: {opacity: 0.72},
   mention: {color: colors.link, backgroundColor: colors.mention, fontWeight: '600', borderRadius: 4},
+  mentionHovered: {textDecorationLine: 'underline'},
   codeBlock: {backgroundColor: colors.code, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden'},
   codeBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 12, paddingRight: 6, paddingTop: 5, paddingBottom: 2},
   codeLang: {fontSize: 11, fontWeight: '500', color: colors.muted, textTransform: 'lowercase'},

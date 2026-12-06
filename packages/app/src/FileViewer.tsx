@@ -1,12 +1,12 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {ScrollView, StyleSheet, Text, View} from 'react-native';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Animated, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type ViewStyle} from 'react-native';
 import {mono} from './colors';
 import {Button, Hoverable, IconButton} from './controls';
 import {useEscape} from './escape';
-import {copyText, noFocusRing} from './host';
+import {copyText, noFocusRing, web} from './host';
 import {Icon} from './Icon';
 import {Backdrop} from './Menu';
-import {Appear} from './motion';
+import {Appear, EASE_OUT, FadeBackdrop, NATIVE_DRIVER, SPRING} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {FileView} from './protocol';
 import {detectLanguage, LANGUAGE_LABELS, parseFileRef, tokenizeCode, type TokenKind} from './syntax';
@@ -24,25 +24,35 @@ type FileViewerProps = {
   folderId: string;
   reference: string;
   load: (folderId: string, path: string) => Promise<FileView>;
+  directFile?: FileView;
   onClose: () => void;
 };
 
-function FileViewerSheet({folderId, reference, load, onClose}: FileViewerProps) {
+function FileViewerSheet({folderId, reference, load, directFile, onClose}: FileViewerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
   const parsed = useMemo(() => parseFileRef(reference), [reference]);
-  const [file, setFile] = useState<FileView | null>(null);
+  const [file, setFile] = useState<FileView | null>(directFile ?? null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!directFile);
   const [wrap, setWrap] = useState(true);
   const [copied, setCopied] = useState<'code' | 'path' | null>(null);
+  const [bodySize, setBodySize] = useState<{width: number; height: number}>({width: 0, height: 0});
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const verticalScroll = useRef<ScrollView>(null);
+  const contentOpacity = useRef(new Animated.Value(directFile ? 1 : 0)).current;
+  const wasLoading = useRef(!directFile);
 
   useEscape(onClose);
   useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
 
   useEffect(() => {
+    if (directFile) {
+      setFile(directFile);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     let active = true;
     setLoading(true);
     setError(null);
@@ -52,7 +62,33 @@ function FileViewerSheet({folderId, reference, load, onClose}: FileViewerProps) 
       cause => { if (active) { setError(cause instanceof Error ? cause.message : String(cause)); setLoading(false); } },
     );
     return () => { active = false; };
-  }, [folderId, parsed.path, load]);
+  }, [folderId, parsed.path, load, directFile]);
+
+  useEffect(() => {
+    if (loading || !file || file.binary) {
+      wasLoading.current = true;
+      contentOpacity.setValue(0);
+      return;
+    }
+    if (!wasLoading.current) {
+      contentOpacity.setValue(1);
+      return;
+    }
+    wasLoading.current = false;
+    const fade = Animated.timing(contentOpacity, {
+      toValue: 1,
+      duration: 140,
+      easing: EASE_OUT,
+      useNativeDriver: NATIVE_DRIVER,
+    });
+    fade.start();
+    return () => fade.stop();
+  }, [loading, file, contentOpacity]);
+
+  const onBodyLayout = useCallback((event: LayoutChangeEvent) => {
+    const {width, height} = event.nativeEvent.layout;
+    setBodySize(prev => (prev.width === width && prev.height === height ? prev : {width, height}));
+  }, []);
 
   const lang = useMemo(() => detectLanguage(file?.name ?? parsed.path), [file?.name, parsed.path]);
   const tokenized = useMemo(() => (file && !file.binary ? tokenizeCode(file.content, lang) : []), [file, lang]);
@@ -122,11 +158,11 @@ function FileViewerSheet({folderId, reference, load, onClose}: FileViewerProps) 
   }, [tokenized, targetStart, targetEnd, gutterWidth, wrap, styles]);
 
   return <>
-    <Appear origin="center" from={1} style={StyleSheet.absoluteFill}>
+    <FadeBackdrop style={StyleSheet.absoluteFill}>
       <Backdrop label="Close file viewer" onPress={onClose} style={styles.backdrop} />
-    </Appear>
+    </FadeBackdrop>
     <View style={styles.center} pointerEvents="box-none">
-      <Appear origin="center" from={0.97} accessibilityRole="none" accessibilityLabel={`File viewer: ${titleName}`} accessibilityViewIsModal
+      <Appear origin="center" from={0.96} response={SPRING.modal} accessibilityRole="none" accessibilityLabel={`File viewer: ${titleName}`} accessibilityViewIsModal
         style={[styles.card, {width: cardWidth, height: cardHeight}]}>
         <View style={styles.header}>
           <View style={styles.headerLeft}>
@@ -144,7 +180,7 @@ function FileViewerSheet({folderId, reference, load, onClose}: FileViewerProps) 
             {file && !file.binary ? <Text selectable={false} style={styles.meta}>
               {`${file.lines} ${file.lines === 1 ? 'line' : 'lines'} · ${formatBytes(file.size)}`}
             </Text> : null}
-            {file && !file.binary ? <Hoverable accessibilityRole="button" accessibilityLabel={wrap ? 'Disable word wrap' : 'Enable word wrap'}
+            {file && !file.binary ? <Hoverable press={0.96} accessibilityRole="button" accessibilityLabel={wrap ? 'Disable word wrap' : 'Enable word wrap'}
               onPress={() => setWrap(current => !current)}
               style={({hovered, pressed}) => [styles.pillBtn, wrap && styles.pillBtnActive, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
               <Text selectable={false} style={[styles.pillBtnText, wrap && {color: colors.text}]}>Wrap</Text>
@@ -170,14 +206,30 @@ function FileViewerSheet({folderId, reference, load, onClose}: FileViewerProps) 
           <Text selectable {...noFocusRing} style={[styles.stateText, {color: colors.danger}]}>{error}</Text>
         </View> : file?.binary ? <View style={styles.stateBox}>
           <Text selectable={false} style={styles.stateText}>{`Binary file (${formatBytes(file.size)}) cannot be previewed as text.`}</Text>
-        </View> : <ScrollView ref={verticalScroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing}
-          style={styles.body} contentContainerStyle={styles.bodyContent}>
-          {wrap
-            ? codeRows
-            : <ScrollView horizontal showsHorizontalScrollIndicator {...noFocusRing} contentContainerStyle={styles.horizontalContent}>
-              {codeRows}
-            </ScrollView>}
-        </ScrollView>}
+        </View> : <View style={styles.body} onLayout={onBodyLayout}>
+          <Animated.View style={[styles.fill, {opacity: contentOpacity}]}>
+            {wrap ? (
+              <ScrollView ref={verticalScroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing}
+                style={styles.fill} contentContainerStyle={styles.bodyContent}>
+                {codeRows}
+              </ScrollView>
+            ) : web ? (
+              <ScrollView ref={verticalScroll} {...noFocusRing}
+                style={[styles.fill, {overflowX: 'auto', overflowY: 'auto'} as unknown as ViewStyle]} contentContainerStyle={styles.bodyContentNoWrap}>
+                {codeRows}
+              </ScrollView>
+            ) : (
+              <ScrollView horizontal showsHorizontalScrollIndicator showsVerticalScrollIndicator={false} {...noFocusRing}
+                style={styles.fill} contentContainerStyle={styles.horizontalOuter}>
+                <ScrollView ref={verticalScroll} horizontal={false} showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator {...noFocusRing}
+                  style={{height: bodySize.height || Math.max(240, cardHeight - 54), minWidth: bodySize.width || cardWidth, flexGrow: 0, flexShrink: 0}}
+                  contentContainerStyle={styles.bodyContentNoWrap}>
+                  {codeRows}
+                </ScrollView>
+              </ScrollView>
+            )}
+          </Animated.View>
+        </View>}
       </Appear>
     </View>
   </>;
@@ -218,8 +270,10 @@ const useStyles = themed(colors => StyleSheet.create({
   stateBox: {flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, padding: 28},
   stateText: {fontSize: 13.5, color: colors.muted, textAlign: 'center'},
   body: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
+  fill: {flex: 1, minWidth: 0},
   bodyContent: {paddingVertical: 10, minWidth: '100%'},
-  horizontalContent: {minWidth: '100%'},
+  bodyContentNoWrap: {paddingVertical: 10, minWidth: '100%', alignSelf: 'flex-start'},
+  horizontalOuter: {minWidth: '100%'},
   codeSheet: {width: '100%', minWidth: 0},
   codeSheetNoWrap: {width: undefined, minWidth: '100%'},
   row: {flexDirection: 'row', alignItems: 'flex-start', minHeight: LINE_HEIGHT, paddingRight: 16},

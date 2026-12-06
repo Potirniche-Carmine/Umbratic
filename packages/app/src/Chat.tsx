@@ -6,7 +6,7 @@ import {Hoverable} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
-import {Arrive} from './motion';
+import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Workstream} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment} from './runs';
@@ -27,18 +27,22 @@ const THREAD = 40;
 type Step = Extract<Moment, {type: 'step'}>;
 
 /** A dot that breathes while the team works. */
-export function Pulse({size = 7, color}: {size?: number; color?: string}) {
+export function Pulse({size = 7, color, paused = false}: {size?: number; color?: string; paused?: boolean}) {
   const {colors} = useTheme();
+  const reduced = useReducedMotion();
   const value = useRef(new Animated.Value(0.35)).current;
+  const still = reduced || paused;
   useEffect(() => {
+    if (still) return;
+    value.setValue(0.35);
     const loop = Animated.loop(Animated.sequence([
-      Animated.timing(value, {toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: false}),
-      Animated.timing(value, {toValue: 0.35, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: false}),
+      Animated.timing(value, {toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
+      Animated.timing(value, {toValue: 0.35, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
     ]));
     loop.start();
     return () => loop.stop();
-  }, [value]);
-  return <Animated.View style={{opacity: value}}>
+  }, [value, still]);
+  return <Animated.View style={{opacity: still ? 0.9 : value}}>
     <CircleDot size={size} color={color ?? colors.working} />
   </Animated.View>;
 }
@@ -109,33 +113,33 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
 
 /** One quiet line under the message that set the team to work, with its node on the line down from the face. It
  * opens what it is about. */
-function Line({text, live, onPress}: {text: string; live?: boolean; onPress: () => void}) {
+function Line({text, live, paused, onPress}: {text: string; live?: boolean; paused?: boolean; onPress: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [hovered, setHovered] = useState(false);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${text}. Open the details`} onPress={onPress}
-    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
-    {live
-      ? <View style={styles.nodeLive}>
-        <CircleFill size={11} fill={colors.bg}><Pulse /></CircleFill>
-      </View>
-      : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>}
-    <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && {color: colors.text}]}>{text}</Text>
-    <View style={{opacity: hovered ? 1 : 0}}><Icon name="chevronRight" color={colors.muted} size={13} /></View>
+    {({hovered}) => <>
+      {live
+        ? <View style={styles.nodeLive}>
+          <CircleFill size={11} fill={colors.bg}><Pulse paused={paused} /></CircleFill>
+        </View>
+        : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>}
+      <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && {color: colors.text}]}>{text}</Text>
+      <View style={{opacity: hovered ? 1 : 0}}><Icon name="chevronRight" color={colors.muted} size={13} /></View>
+    </>}
   </Hoverable>;
 }
 
 /** Who is at work now and on what, as the last line of the newest run. It keeps its place and its height while the
  * agents start, change what they do and finish. */
-function LiveLine({activity, agents, onOpenAgent, onOpenThreads}: {
-  activity: Record<string, Activity>; agents: Agent[]; onOpenAgent: (handle: string) => void; onOpenThreads: () => void;
+function LiveLine({activity, agents, paused, onOpenAgent, onOpenThreads}: {
+  activity: Record<string, Activity>; agents: Agent[]; paused?: boolean; onOpenAgent: (handle: string) => void; onOpenThreads: () => void;
 }) {
   const busy = agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle);
   // Before the engine has said who is at work, the lead is reading the message.
   const text = busy.length > 1 ? `${names(busy)} are working`
     : busy.length ? `${roleLabel(busy[0])} · ${activity[busy[0]]?.note || 'Working'}`
       : 'Lead · Thinking';
-  return <Line live text={text} onPress={() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'lead'))} />;
+  return <Line live paused={paused} text={text} onPress={() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'lead'))} />;
 }
 
 /** What the chat draws, top to bottom: a message, or the steps between two of them. */
@@ -152,8 +156,8 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export function Chat({workstream, messages, activity, userName, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
-  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string;
+export const Chat = memo(function Chat({workstream, messages, activity, userName, paused, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
+  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string; paused?: boolean;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -236,13 +240,13 @@ export function Chat({workstream, messages, activity, userName, onSend, onOpenTh
               <Line text={step.text}
                 onPress={() => (step.handles.length > 1 ? onOpenThreads(block.runId) : onOpenAgent(step.handles[0], block.runId))} />
             </Arrive>)}
-            {block.live ? <LiveLine activity={activity} agents={agents}
+            {block.live ? <LiveLine activity={activity} agents={agents} paused={paused}
               onOpenAgent={handle => onOpenAgent(handle, block.runId)} onOpenThreads={() => onOpenThreads(block.runId)} /> : null}
           </View>))}
       </View>)}
     </View>
   </ScrollView>;
-}
+});
 
 const useStyles = themed(colors => StyleSheet.create({
   scroll: {flex: 1},

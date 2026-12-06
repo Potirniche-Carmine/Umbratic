@@ -21,11 +21,12 @@ function Status({workstream, current}: {workstream: Workstream; current: boolean
 
 type WorkstreamMenuProps = {
   anchor: Rect; workstreams: Workstream[]; currentId: string | null;
+  instant?: boolean;
   onSelect: (id: string) => void; onCreate: () => void; onRename: (workstream: Workstream) => void; onRemove: (workstream: Workstream) => void;
   onClose: () => void;
 };
 
-function WorkstreamMenuBody({anchor, workstreams, currentId, onSelect, onCreate, onRename, onRemove, onClose}: WorkstreamMenuProps) {
+function WorkstreamMenuBody({anchor, workstreams, currentId, instant, onSelect, onCreate, onRename, onRemove, onClose}: WorkstreamMenuProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [query, setQuery] = useState('');
   const [options, setOptions] = useState<string | null>(null);
@@ -47,7 +48,7 @@ function WorkstreamMenuBody({anchor, workstreams, currentId, onSelect, onCreate,
   const desktopKeys = desktop ? keyProps(['ArrowDown', 'ArrowUp', 'Enter', 'Escape'], onKey) : {};
   const field = useCursorOver('field');
 
-  return <PopoverSheet anchor={anchor} width={255} offset={11} notch label="Workstreams" onClose={onClose} style={styles.panel}>
+  return <PopoverSheet anchor={anchor} width={255} offset={11} notch instant={instant} label="Workstreams" onClose={onClose} style={styles.panel}>
     <View {...field} style={styles.search}>
       <TextInput autoFocus {...noFocusRing} spellCheck={false} value={query} onChangeText={setQuery} placeholder="Search workstreams…" placeholderTextColor={colors.placeholder}
         selectionColor={windows ? undefined : colors.selection}
