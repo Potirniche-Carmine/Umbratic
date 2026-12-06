@@ -288,11 +288,10 @@ async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
     engine.call(method, &params).await.unwrap_or_else(|error| panic!("{method}: {error}"))
 }
 
-/// Asks for what a CLI has beyond its own tools, as its page does. Returns the answer, and what the CLI lists once
-/// it was asked again behind that answer.
-async fn extensions(engine: &Arc<Engine>, provider: &str) -> (Value, Value) {
+/// Manually refreshes a CLI's extensions and waits for the emitted `extensions` event.
+async fn refresh_extensions(engine: &Arc<Engine>, provider: &str) -> (Value, Value) {
     let mut events = engine.events();
-    let answered = ask(engine, "providers.extensions", json!({"provider": provider})).await;
+    let answered = ask(engine, "providers.extensions", json!({"provider": provider, "refresh": true})).await;
     let listed = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let event: Value = serde_json::from_str(&events.recv().await.unwrap()).unwrap();
@@ -301,7 +300,7 @@ async fn extensions(engine: &Arc<Engine>, provider: &str) -> (Value, Value) {
             }
         }
     });
-    (answered, listed.await.unwrap_or_else(|_| panic!("{provider} was never asked again behind its page")))
+    (answered, listed.await.unwrap_or_else(|_| panic!("{provider} did not emit an extensions event on refresh")))
 }
 
 /// Sends a message and waits for the team to be done with it. Returns the workstream's whole chat.
@@ -748,27 +747,40 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     assert!(!alive(process), "the stopped turn's CLI is still running");
 
     // A CLI's plugins, connectors and skills are its own: its own commands list and change them, for the person
-    // and not for a folder. Which plugins there are is what its marketplaces say. Its page gets what it has at
-    // once, and what it lists once it was asked again behind the page. Claude Code, never opened in a terminal,
-    // knows no marketplace: behind the page it is given its maker's own, as it gives itself there.
+    // and not for a folder. Which plugins there are is what its marketplaces say. An initial non-refresh ask lists
+    // once and caches; an explicit refresh updates marketplaces (giving Claude Code its maker's own if none was
+    // known yet), emits an `extensions` event, and subsequent asks or refreshes within the cooldown reuse the cache.
     let extend = |provider: &'static str, kind: &'static str, action: &'static str, name: &'static str, target: Option<&'static str>| {
         let engine = engine.clone();
         async move { engine.call("providers.extend", &json!({"provider": provider, "kind": kind, "action": action, "name": name, "target": target})).await }
     };
-    std::fs::create_dir_all(home.join(".claude/skills/release-notes")).unwrap();
-    std::fs::write(home.join(".claude/skills/release-notes/SKILL.md"), "---\nname: release-notes\ndescription: Writes the notes for a release.\n---\n")
-        .unwrap();
-    let (first, claude) = extensions(&engine, "claude").await;
+    let skill_path = home.join(".claude/skills/release-notes/SKILL.md");
+    std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+    std::fs::write(&skill_path, "---\nname: release-notes\ndescription: Writes the notes for a release.\n---\n").unwrap();
+    let first = ask(&engine, "providers.extensions", json!({"provider": "claude"})).await;
     assert_eq!((&first["offered"], &first["skills"][0]["name"]), (&json!(0), &json!("release-notes")));
+    let (claude, emitted) = refresh_extensions(&engine, "claude").await;
+    assert_eq!(claude, emitted);
     assert_eq!(std::fs::read_to_string(state.join("kept-claude/market")).unwrap().trim(), "anthropics/claude-plugins-official");
     assert_eq!((&claude["offered"], &claude["connectors"]), (&json!(3), &json!([])));
     assert_eq!((&claude["pluginsError"], &claude["connectorsError"]), (&Value::Null, &Value::Null));
-    assert_eq!(claude["skills"], json!([{"name": "release-notes", "description": "Writes the notes for a release."}]));
+    assert_eq!(
+        claude["skills"],
+        json!([{
+            "name": "release-notes",
+            "description": "Writes the notes for a release.",
+            "path": skill_path.display().to_string(),
+            "kind": "skill",
+        }])
+    );
     assert_eq!((&claude["switchesPlugins"], &claude["switchesConnectors"]), (&json!(true), &json!(false)));
-    // The CLI brought its marketplaces up to date for that, and does not again for the next asking, which is
-    // answered with what it listed and with the same again from behind.
-    let again = extensions(&engine, "claude").await;
-    assert_eq!(again, (claude.clone(), claude.clone()));
+    // Subsequent non-refresh asks and rapid manual refreshes within the 8-second cooldown return cached data without
+    // re-running marketplace updates.
+    let mut no_events = engine.events();
+    let again = ask(&engine, "providers.extensions", json!({"provider": "claude"})).await;
+    let throttled = ask(&engine, "providers.extensions", json!({"provider": "claude", "refresh": true})).await;
+    assert_eq!((again, throttled), (claude.clone(), claude.clone()));
+    assert!(no_events.try_recv().is_err());
     assert_eq!(std::fs::read_to_string(state.join("kept-claude/refreshed")).unwrap(), "update\n");
     let offered = |listed: &Value| {
         listed["plugins"]

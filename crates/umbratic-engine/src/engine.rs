@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::auto;
@@ -34,6 +34,10 @@ const SETTINGS: &str = "settings";
 const STILL_BUSY: &str = "Umbratic is still busy with that one.";
 /// How often the engine looks for newer versions of the CLIs while it runs, after the look as it starts.
 const LOOK_FOR_UPDATES: Duration = Duration::from_secs(10 * 60 * 60);
+/// How often the engine refreshes each CLI's plugins, connectors and skills in the background.
+const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60 * 60);
+/// Minimum interval between manual extensions refreshes for one CLI.
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(8);
 /// The least time between two askings of one CLI for its limits.
 const ASK_LIMITS: Duration = Duration::from_secs(60);
 
@@ -67,12 +71,48 @@ pub struct Engine {
 struct Kept {
     /// What its page shows, and every plugin its marketplaces offer, for a search to look through.
     listed: Option<extensions::Listed>,
+    /// When `listed` was last populated.
+    listed_at: Option<Instant>,
     /// When the CLI last brought its marketplaces up to date.
     refreshed: Option<Instant>,
+    /// When a manual refresh was last triggered.
+    manual_at: Option<Instant>,
     /// It is being asked again behind its page.
     asking: bool,
+    /// Notified when an in-flight `asking` finishes so callers coalesce instead of spawning duplicate CLI scans.
+    done: Arc<Notify>,
     /// How many changes were made to it. What was asked before the last of them is out of date.
     changes: u64,
+}
+
+/// Clears `asking` and wakes coalesced waiters even if an async extensions scan is cancelled or errors.
+struct AskingGuard<'a> {
+    extensions: &'a Mutex<HashMap<ProviderId, Kept>>,
+    id: ProviderId,
+    active: bool,
+}
+
+impl AskingGuard<'_> {
+    fn finish<R>(mut self, update: impl FnOnce(&mut Kept) -> R) -> R {
+        self.active = false;
+        let mut map = held(self.extensions);
+        let kept = map.entry(self.id).or_default();
+        let out = update(kept);
+        kept.asking = false;
+        kept.done.notify_waiters();
+        out
+    }
+}
+
+impl Drop for AskingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut map = held(self.extensions);
+            let kept = map.entry(self.id).or_default();
+            kept.asking = false;
+            kept.done.notify_waiters();
+        }
+    }
 }
 
 /// What the engine is doing with each CLI: installing it, updating it, or waiting for its sign-in. One at a time.
@@ -185,14 +225,15 @@ impl Engine {
         }))
     }
 
-    /// Looks for newer versions of the CLIs as the engine starts and every ten hours after, for as long as the
-    /// person has not turned that off.
+    /// Preloads each CLI's extensions and looks for newer versions as the engine starts, then refreshes extensions
+    /// every five hours and checks CLI versions every ten hours when enabled.
     pub async fn keep_looking_for_updates(self: Arc<Self>) {
         let paths = self.ready().await;
         // Each CLI is asked for its limits once as the engine starts, then as it takes turns.
         for id in ProviderId::ALL {
             self.ask_limits(id);
         }
+        let mut last_updates: Option<Instant> = None;
         loop {
             let look = self.settings().is_ok_and(|settings| settings.check_updates);
             // What each CLI has beyond its own tools is asked for now, behind the windows: a CLI takes a while to
@@ -201,10 +242,11 @@ impl Engine {
             for id in ProviderId::ALL {
                 self.renew(id, look);
             }
-            if look {
+            if look && last_updates.is_none_or(|when| when.elapsed() >= LOOK_FOR_UPDATES) {
                 self.look_for_updates(paths).await;
+                last_updates = Some(Instant::now());
             }
-            tokio::time::sleep(LOOK_FOR_UPDATES).await;
+            tokio::time::sleep(REFRESH_EVERY).await;
         }
     }
 
@@ -299,10 +341,6 @@ impl Engine {
         auto::seated(team, &connected(&held(&self.providers)), most)
     }
 
-    fn workstream(&self, id: &str) -> Answer<Workstream> {
-        self.snapshot()?.workstreams.into_iter().find(|workstream| workstream.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())
-    }
-
     /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.
     pub async fn call(self: &Arc<Self>, method: &str, params: &Value) -> Answer {
         let paths = self.ready().await;
@@ -317,8 +355,9 @@ impl Engine {
                 if params["updates"].as_bool() == Some(true) {
                     self.look_for_updates(paths).await;
                 }
-                self.changed();
-                answer(self.snapshot()?)
+                let snap = self.snapshot()?;
+                self.emit("snapshot", &snap);
+                answer(snap)
             }
             "providers.install" => self.tend(given(params, "provider")?, Busy::Installing).map(|()| Value::Null),
             "providers.update" => self.tend(given(params, "provider")?, Busy::Updating).map(|()| Value::Null),
@@ -331,14 +370,8 @@ impl Engine {
             }
             "providers.extensions" => {
                 let provider: ProviderId = given(params, "provider")?;
-                // What the CLI last listed is the answer at once. It is asked again behind that, and what it lists
-                // then follows as an `extensions` event.
-                let known = held(&self.extensions).get(&provider).and_then(|kept| kept.listed.as_ref().map(|listed| listed.shown.clone()));
-                let shown = match known {
-                    Some(shown) => shown,
-                    None => self.list(provider, paths, false).await?,
-                };
-                self.renew(provider, true);
+                let refresh = params["refresh"].as_bool() == Some(true);
+                let shown = if refresh { self.extensions_refresh(provider, paths).await? } else { self.extensions_cached(provider, paths).await? };
                 answer(shown)
             }
             "providers.extend" => {
@@ -354,7 +387,7 @@ impl Engine {
                 let query: String = given(params, "query")?;
                 let most: usize = given(params, "most")?;
                 if held(&self.extensions).get(&provider).is_none_or(|kept| kept.listed.is_none()) {
-                    self.list(provider, paths, false).await?;
+                    self.extensions_cached(provider, paths).await?;
                 }
                 let kept = held(&self.extensions);
                 answer(extensions::search(
@@ -417,8 +450,11 @@ impl Engine {
                     None => self.first_team()?,
                 };
                 let id = self.store.add_workstream(&folder.id, &named(params, "workstream")?, &team)?;
-                self.changed();
-                answer(self.workstream(&id)?)
+                let snap = self.snapshot()?;
+                self.emit("snapshot", &snap);
+                let workstream =
+                    snap.workstreams.into_iter().find(|workstream| workstream.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())?;
+                answer(workstream)
             }
             "workstreams.rename" => {
                 self.store.rename_workstream(&given::<String>(params, "id")?, &named(params, "workstream")?)?;
@@ -445,8 +481,11 @@ impl Engine {
                     return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
                 }
                 self.store.set_team(&id, &team)?;
-                self.changed();
-                answer(self.workstream(&id)?)
+                let snap = self.snapshot()?;
+                self.emit("snapshot", &snap);
+                let workstream =
+                    snap.workstreams.into_iter().find(|workstream| workstream.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())?;
+                answer(workstream)
             }
             "workstreams.open" => {
                 let id: String = given(params, "id")?;
@@ -476,22 +515,144 @@ impl Engine {
 
     // ---- The CLIs
 
+    /// Returns cached extensions immediately when fresh, coalesces onto an in-flight startup preload,
+    /// or lists once while holding `asking = true` so concurrent callers never spawn duplicate CLI scans.
+    async fn extensions_cached(self: &Arc<Self>, id: ProviderId, paths: &Paths) -> Answer<Extensions> {
+        enum Action {
+            Cached(Extensions, bool),
+            Wait(Arc<Notify>),
+            Fetch(u64),
+        }
+
+        loop {
+            let action = {
+                let mut map = held(&self.extensions);
+                let kept = map.entry(id).or_default();
+                if let Some(listed) = &kept.listed {
+                    let stale = kept.listed_at.is_none_or(|when| when.elapsed() >= REFRESH_EVERY);
+                    Action::Cached(listed.shown.clone(), stale)
+                } else if kept.asking {
+                    Action::Wait(kept.done.clone())
+                } else {
+                    kept.asking = true;
+                    Action::Fetch(kept.changes)
+                }
+            };
+            match action {
+                Action::Cached(shown, stale) => {
+                    if stale {
+                        self.renew(id, false);
+                    }
+                    return Ok(shown);
+                }
+                Action::Wait(done) => {
+                    let notified = done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_waiting = held(&self.extensions).get(&id).is_some_and(|kept| kept.listed.is_none() && kept.asking);
+                    if still_waiting {
+                        notified.await;
+                    }
+                }
+                Action::Fetch(changes) => {
+                    let guard = AskingGuard { extensions: &self.extensions, id, active: true };
+                    let result = extensions::list(id, paths, false).await;
+                    let now = Instant::now();
+                    return match result {
+                        Ok(listed) => guard.finish(|kept| {
+                            let shown = listed.shown.clone();
+                            if kept.changes == changes {
+                                kept.listed = Some(listed);
+                                kept.listed_at = Some(now);
+                                Ok(shown)
+                            } else if let Some(newer) = &kept.listed {
+                                Ok(newer.shown.clone())
+                            } else {
+                                Ok(shown)
+                            }
+                        }),
+                        Err(error) => {
+                            guard.finish(|_| {});
+                            Err(error)
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// Refreshes a CLI's extensions (updating marketplaces), throttled by `REFRESH_COOLDOWN` when cached data exists.
+    async fn extensions_refresh(&self, id: ProviderId, paths: &Paths) -> Answer<Extensions> {
+        let (changes, claim_asking) = {
+            let mut map = held(&self.extensions);
+            let kept = map.entry(id).or_default();
+            if kept.manual_at.is_some_and(|when| when.elapsed() < REFRESH_COOLDOWN) {
+                if let Some(listed) = &kept.listed {
+                    return Ok(listed.shown.clone());
+                }
+            }
+            kept.manual_at = Some(Instant::now());
+            kept.changes += 1;
+            let claim = !std::mem::replace(&mut kept.asking, true);
+            (kept.changes, claim)
+        };
+        let guard = claim_asking.then(|| AskingGuard { extensions: &self.extensions, id, active: true });
+        let result = extensions::list(id, paths, true).await;
+        let now = Instant::now();
+        match result {
+            Ok(listed) => {
+                let shown = listed.shown.clone();
+                let mut emitted = false;
+                let update = |kept: &mut Kept| {
+                    kept.refreshed = Some(now);
+                    if kept.changes == changes {
+                        kept.listed = Some(listed);
+                        kept.listed_at = Some(now);
+                        emitted = true;
+                    }
+                };
+                if let Some(guard) = guard {
+                    guard.finish(update);
+                } else {
+                    let mut map = held(&self.extensions);
+                    let kept = map.entry(id).or_default();
+                    update(kept);
+                    if emitted {
+                        kept.done.notify_waiters();
+                    }
+                }
+                if emitted {
+                    self.emit("extensions", &shown);
+                }
+                Ok(shown)
+            }
+            Err(error) => {
+                if let Some(guard) = guard {
+                    guard.finish(|_| {});
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Asks a CLI now for its plugins, connectors and skills as it has them, and answers with what is kept of it
     /// then: what it lists after a change, and otherwise, for a page that nothing was listed for yet, what was
     /// listed behind it meanwhile, if anything was.
     async fn list(&self, id: ProviderId, paths: &Paths, changed: bool) -> Answer<Extensions> {
         let listed = extensions::list(id, paths, false).await?;
+        let now = Instant::now();
         let mut kept = held(&self.extensions);
         let kept = kept.entry(id).or_default();
-        if changed {
-            kept.listed = None;
+        if changed || kept.listed.is_none() {
+            kept.listed = Some(listed);
+            kept.listed_at = Some(now);
         }
-        Ok(kept.listed.get_or_insert(listed).shown.clone())
+        Ok(kept.listed.as_ref().expect("just inserted").shown.clone())
     }
 
     /// Asks a CLI again behind the windows, one asking at a time, and says what it lists as an `extensions` event.
-    /// With `refresh`, the CLI first brings its marketplaces up to date when it last did as long ago as a look for
-    /// updates. What it lists is dropped when a change was made meanwhile: that change was listed after it.
+    /// With `refresh`, the CLI first brings its marketplaces up to date when it last did at least `REFRESH_EVERY`
+    /// ago. What it lists is dropped when a change was made meanwhile: that change was listed after it.
     fn renew(self: &Arc<Self>, id: ProviderId, refresh: bool) {
         if !held(&self.providers).iter().any(|known| known.id == id && known.installed) {
             return;
@@ -502,22 +663,24 @@ impl Engine {
             if std::mem::replace(&mut kept.asking, true) {
                 return;
             }
-            (refresh && kept.refreshed.is_none_or(|when| when.elapsed() >= LOOK_FOR_UPDATES), kept.changes)
+            (refresh && kept.refreshed.is_none_or(|when| when.elapsed() >= REFRESH_EVERY), kept.changes)
         };
         let engine = self.clone();
         tokio::spawn(async move {
+            let guard = AskingGuard { extensions: &engine.extensions, id, active: true };
             let listed = extensions::list(id, engine.paths(), refresh).await;
-            let mut kept = held(&engine.extensions);
-            let kept = kept.entry(id).or_default();
-            kept.asking = false;
-            let Ok(listed) = listed else { return };
-            if refresh {
-                kept.refreshed = Some(Instant::now());
-            }
-            if kept.changes == changes {
-                engine.emit("extensions", &listed.shown);
-                kept.listed = Some(listed);
-            }
+            let now = Instant::now();
+            guard.finish(|kept| {
+                let Ok(listed) = listed else { return };
+                if refresh {
+                    kept.refreshed = Some(now);
+                }
+                if kept.changes == changes {
+                    engine.emit("extensions", &listed.shown);
+                    kept.listed = Some(listed);
+                    kept.listed_at = Some(now);
+                }
+            });
         });
     }
 
@@ -1330,7 +1493,13 @@ fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_file, sign_in_signals, strip_line_suffix, SignInSignal, MAX_FILE_BYTES};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{json, Value};
+
+    use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, SignInSignal, MAX_FILE_BYTES};
+    use crate::model::{Extensions, ProviderId, Skill};
+    use crate::providers::extensions;
     use crate::store::random_id;
 
     #[test]
@@ -1386,5 +1555,121 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(&outside);
+    }
+
+    fn sample_listed(skill_name: &str) -> extensions::Listed {
+        extensions::Listed {
+            shown: Extensions {
+                provider: ProviderId::Claude,
+                plugins: Vec::new(),
+                offered: 0,
+                plugins_error: None,
+                connectors: Vec::new(),
+                connectors_error: None,
+                skills: vec![Skill {
+                    name: skill_name.to_owned(),
+                    description: Some("Cached skill".to_owned()),
+                    author: None,
+                    link: None,
+                    path: None,
+                    content: None,
+                    from: None,
+                    kind: Some("skill".to_owned()),
+                }],
+                switches_plugins: true,
+                switches_connectors: false,
+            },
+            plugins: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn extensions_uses_cache_cooldown_and_coalesces_in_flight_asking() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        engine.ready().await;
+        let mut events = engine.events();
+
+        // Fresh cache hit: returns immediately, spawns no background refresh, emits no event.
+        {
+            let mut map = held(&engine.extensions);
+            map.insert(
+                ProviderId::Claude,
+                Kept { listed: Some(sample_listed("cached-skill")), listed_at: Some(Instant::now()), manual_at: Some(Instant::now()), ..Kept::default() },
+            );
+        }
+        let cached = engine.call("providers.extensions", &json!({"provider": "claude"})).await.unwrap();
+        assert_eq!(cached["skills"][0]["name"], "cached-skill");
+        assert!(events.try_recv().is_err());
+        assert!(!held(&engine.extensions).get(&ProviderId::Claude).unwrap().asking);
+
+        // Manual refresh within 8-second cooldown returns cached result without calling CLI.
+        let throttled = engine.call("providers.extensions", &json!({"provider": "claude", "refresh": true})).await.unwrap();
+        assert_eq!(throttled["skills"][0]["name"], "cached-skill");
+        assert!(events.try_recv().is_err());
+
+        // In-flight startup preload (`asking == true`, `listed == None`) coalesces concurrent callers via `Notify`.
+        let done = {
+            let mut map = held(&engine.extensions);
+            let kept = map.entry(ProviderId::Codex).or_default();
+            kept.listed = None;
+            kept.listed_at = None;
+            kept.asking = true;
+            kept.done.clone()
+        };
+        let caller = {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.call("providers.extensions", &json!({"provider": "codex"})).await })
+        };
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!caller.is_finished(), "caller should wait for in-flight asking rather than spawning a duplicate CLI scan");
+
+        {
+            let mut map = held(&engine.extensions);
+            let kept = map.entry(ProviderId::Codex).or_default();
+            let mut listed = sample_listed("preloaded-skill");
+            listed.shown.provider = ProviderId::Codex;
+            kept.listed = Some(listed);
+            kept.listed_at = Some(Instant::now());
+            kept.asking = false;
+            done.notify_waiters();
+        }
+        let res = tokio::time::timeout(Duration::from_secs(1), caller).await.unwrap().unwrap().unwrap();
+        assert_eq!(res["skills"][0]["name"], "preloaded-skill");
+    }
+
+    #[tokio::test]
+    async fn workstreams_create_and_set_team_emit_single_snapshot() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let folder_id = snap["folders"][0]["id"].as_str().unwrap().to_owned();
+        let mut events = engine.events();
+
+        let created = engine.call("workstreams.create", &json!({"folderId": folder_id, "name": "Second"})).await.unwrap();
+        let ev1: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(ev1["event"], "snapshot");
+        assert!(events.try_recv().is_err(), "workstreams.create should emit only one snapshot event");
+        assert!(ev1["data"]["workstreams"].as_array().unwrap().contains(&created));
+
+        let id = created["id"].as_str().unwrap();
+        let team = json!({
+            "lead": {"provider": "claude", "model": "default", "effort": "default"},
+            "workers": [{"provider": "claude", "model": "default", "effort": "default"}],
+            "reviewer": null,
+            "access": "read",
+            "auto": null,
+        });
+        let updated = engine.call("workstreams.setTeam", &json!({"id": id, "team": team})).await.unwrap();
+        let ev2: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(ev2["event"], "snapshot");
+        assert!(events.try_recv().is_err(), "workstreams.setTeam should emit only one snapshot event");
+        assert!(ev2["data"]["workstreams"].as_array().unwrap().contains(&updated));
     }
 }

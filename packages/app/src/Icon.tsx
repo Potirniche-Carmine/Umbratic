@@ -1,6 +1,7 @@
 import React from 'react';
 import ArrowRightIcon from 'lucide-react-native/icons/arrow-right';
 import ArrowUpIcon from 'lucide-react-native/icons/arrow-up';
+import BookOpenIcon from 'lucide-react-native/icons/book-open';
 import CheckIcon from 'lucide-react-native/icons/check';
 import ChevronDownIcon from 'lucide-react-native/icons/chevron-down';
 import ChevronLeftIcon from 'lucide-react-native/icons/chevron-left';
@@ -13,12 +14,17 @@ import MoreIcon from 'lucide-react-native/icons/ellipsis';
 import ExternalIcon from 'lucide-react-native/icons/external-link';
 import FileIcon from 'lucide-react-native/icons/file';
 import FolderIcon from 'lucide-react-native/icons/folder';
+import MicIcon from 'lucide-react-native/icons/mic';
+import MicOffIcon from 'lucide-react-native/icons/mic-off';
 import PanelRightIcon from 'lucide-react-native/icons/panel-right';
+import PaperclipIcon from 'lucide-react-native/icons/paperclip';
 import PencilIcon from 'lucide-react-native/icons/pencil';
 import PlugIcon from 'lucide-react-native/icons/plug';
+import RefreshIcon from 'lucide-react-native/icons/refresh-cw';
 import ResetIcon from 'lucide-react-native/icons/rotate-ccw';
 import SettingsIcon from 'lucide-react-native/icons/settings';
 import ShieldCheckIcon from 'lucide-react-native/icons/shield-check';
+import SlashIcon from 'lucide-react-native/icons/square-slash';
 import PlusIcon from 'lucide-react-native/icons/plus';
 import SearchIcon from 'lucide-react-native/icons/search';
 import TrashIcon from 'lucide-react-native/icons/trash-2';
@@ -27,10 +33,12 @@ import CloseIcon from 'lucide-react-native/icons/x';
 
 // One import per icon keeps the rest of Lucide out of the bundle.
 const icons = {
-  arrowRight: ArrowRightIcon, arrowUp: ArrowUpIcon, check: CheckIcon, chevronDown: ChevronDownIcon, chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon,
-  circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, copy: CopyIcon,
-  up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, panelRight: PanelRightIcon, pencil: PencilIcon,
-  plug: PlugIcon, plus: PlusIcon, reset: ResetIcon, settings: SettingsIcon, shieldCheck: ShieldCheckIcon, search: SearchIcon, trash: TrashIcon, users: UsersIcon, close: CloseIcon,
+  arrowRight: ArrowRightIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon, chevronDown: ChevronDownIcon,
+  chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon,
+  copy: CopyIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
+  mic: MicIcon, micOff: MicOffIcon, panelRight: PanelRightIcon, paperclip: PaperclipIcon, pencil: PencilIcon,
+  plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
+  shieldCheck: ShieldCheckIcon, search: SearchIcon, slash: SlashIcon, trash: TrashIcon, users: UsersIcon, close: CloseIcon,
 };
 
 export type IconName = keyof typeof icons;

@@ -121,12 +121,21 @@ export type Connector = {
   removable: boolean;
 };
 
-/** A skill in one of the CLI's own skill folders: its name and the line that says what it is for. */
-export type Skill = {name: string; description: string | null};
+/** A skill or slash command in one of the CLI's own folders or plugins: its name, summary, origin, and body. */
+export type Skill = {
+  name: string;
+  description: string | null;
+  author?: string | null;
+  link?: string | null;
+  path?: string | null;
+  content?: string | null;
+  from?: string | null;
+  kind?: 'skill' | 'command';
+};
 
 /**
- * What a CLI has beyond its own tools, as the CLI itself lists it. Asked for when its page opens and never written
- * down: all of it lives in the CLI's own files.
+ * What a CLI has beyond its own tools, as the CLI itself lists it. Asked for at startup, every five hours, and on
+ * manual refresh, and never written down: all of it lives in the CLI's own files.
  */
 export type Extensions = {
   provider: ProviderId;
@@ -228,7 +237,7 @@ export type Settings = {
   maxWorkers: number;
   /** The access the team of a new folder starts with. */
   access: Access;
-  /** Look for a new version of Umbratic and of the CLIs without being asked: as it opens, then every ten hours. */
+  /** Look for a new version of Umbratic and of the CLIs without being asked: as it opens, then every five hours. */
   checkUpdates: boolean;
   /** The chords that differ from the shipped ones, by shortcut id. Null: the shortcut is off. */
   shortcuts: Record<string, string | null>;
@@ -353,11 +362,12 @@ export type Methods = {
   'providers.cancel': {params: {provider: ProviderId}; result: null};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
-   * and every ten hours. The CLI is then asked again behind the answer, and what it lists arrives as an `extensions`
-   * event. For that it brings its marketplaces up to date at most every ten hours, and a CLI whose marketplaces offer
-   * nothing because it knows none yet is given its maker's own. Only a CLI that has listed nothing yet is waited for.
+   * and every five hours. With `refresh` (a manual refresh), or if the CLI has listed nothing yet, the CLI is asked
+   * again; otherwise the cached lists are returned immediately without starting a scan on every page open. For a
+   * refresh it brings its marketplaces up to date, and a CLI whose marketplaces offer nothing because it knows none
+   * yet is given its maker's own.
    */
-  'providers.extensions': {params: {provider: ProviderId}; result: Extensions};
+  'providers.extensions': {params: {provider: ProviderId; refresh?: boolean}; result: Extensions};
   /**
    * The first `most` plugins that match what was typed, among all the CLI last listed: the installed ones, then the
    * best matches in the CLI's own order. With nothing typed they all match, which is how the page shows more of them.

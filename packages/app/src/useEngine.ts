@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Engine, type EngineStatus} from './engine';
-import type {Activity, Extend, Extensions, Message, Methods, ProviderId, Settings, Snapshot, Step, TeamChoice, Workstream} from './protocol';
+import type {Activity, Agent, Extend, Extensions, Message, Methods, Provider, ProviderId, Role, Seat, Settings, Snapshot, Step, Team, TeamChoice, Workstream} from './protocol';
 
 /** Where the engine listens and the key of this launch, as the host got them from the engine's first line. */
 export type EngineProps = {url: string; key: string};
@@ -19,6 +19,80 @@ function fallback(snapshot: Snapshot, folderId: string | null): string | null {
   if (inFolder) return inFolder.id;
   if (folderId && snapshot.folders.some(item => item.id === folderId)) return null;
   return snapshot.workstreams[0]?.id ?? null;
+}
+
+/** Builds an immediate optimistic team preview before the engine confirms `workstreams.setTeam`. */
+function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: Provider[]): Team {
+  const providerOf = (id: ProviderId) => providers.find(item => item.id === id);
+  const nameOf = (id: ProviderId) => providerOf(id)?.agent ?? id;
+  if (!choice.auto) {
+    const seatAgent = (handle: string, role: Role, seat: Seat): Agent => ({
+      handle,
+      role,
+      name: nameOf(seat.provider),
+      provider: seat.provider,
+      model: seat.model,
+      effort: seat.effort,
+    });
+    return {
+      agents: [
+        seatAgent('lead', 'lead', choice.lead),
+        ...choice.workers.map((worker, index) => seatAgent(`worker-${index + 1}`, 'worker', worker)),
+        ...(choice.reviewer ? [seatAgent('reviewer', 'reviewer', choice.reviewer)] : []),
+      ],
+      access: choice.access,
+      auto: null,
+    };
+  }
+  const auto = choice.auto;
+  let agents = workstream.team.agents.map(agent => {
+    const chosen = agent.role === 'lead' ? auto.lead
+      : agent.role === 'worker' ? auto.workers
+      : auto.reviewer;
+    if (!chosen || chosen === agent.provider) return agent;
+    const provider = providerOf(chosen);
+    return {
+      ...agent,
+      provider: chosen,
+      name: provider?.agent ?? agent.name,
+      model: provider?.models[0]?.id ?? 'default',
+    };
+  });
+  if (!agents.some(agent => agent.role === 'reviewer')) {
+    const leadProvider = agents.find(agent => agent.role === 'lead')?.provider;
+    const reviewerId = auto.reviewer
+      ?? providers.find(item => item.signedIn && item.id !== leadProvider)?.id
+      ?? providers.find(item => item.signedIn)?.id
+      ?? leadProvider
+      ?? 'claude';
+    const provider = providerOf(reviewerId);
+    agents = [...agents, {
+      handle: 'reviewer',
+      role: 'reviewer',
+      name: provider?.agent ?? reviewerId,
+      provider: reviewerId,
+      model: provider?.models[0]?.id ?? 'default',
+      effort: 'default',
+    }];
+  }
+  return {agents, access: choice.access, auto};
+}
+
+function sameTeam(a: Team, b: Team): boolean {
+  if (a.access !== b.access || !!a.auto !== !!b.auto) return false;
+  if (a.auto && b.auto && (a.auto.lead !== b.auto.lead || a.auto.workers !== b.auto.workers || a.auto.reviewer !== b.auto.reviewer || a.auto.speed !== b.auto.speed)) {
+    return false;
+  }
+  if (a.agents.length !== b.agents.length) return false;
+  return a.agents.every((agent, index) => {
+    const other = b.agents[index];
+    return agent.handle === other.handle
+      && agent.role === other.role
+      && agent.name === other.name
+      && agent.provider === other.provider
+      && agent.model === other.model
+      && agent.effort === other.effort;
+  });
 }
 
 /**
@@ -41,8 +115,16 @@ export function useEngine(props: EngineProps | undefined) {
   const [error, setError] = useState<string | null>(null);
   /** Settings changed on screen that the engine has not confirmed yet, each with the change that set it. */
   const [pending, setPending] = useState<{values: Partial<Settings>; tickets: Partial<Record<keyof Settings, number>>}>({values: {}, tickets: {}});
+  /** Workstream teams changed on screen that the engine has not confirmed yet, keyed by workstream id. */
+  const [pendingTeams, setPendingTeams] = useState<Record<string, {choice: TeamChoice; ticket: number}>>({});
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  /** Cached plugins, connectors, and skills per provider, kept warm from engine events and pre-fetched once per session. */
+  const [extensionsByProvider, setExtensionsByProvider] = useState<Partial<Record<ProviderId, Extensions>>>({});
+  const extensionsRef = useRef<Partial<Record<ProviderId, Extensions>>>({});
+  const prewarmedProviders = useRef(new Set<ProviderId>());
   const settingTicket = useRef(0);
+  const teamTicket = useRef(0);
+  const latestTeamTickets = useRef<Record<string, number>>({});
   const openRef = useRef<string | null>(null);
   const folderRef = useRef<string | null>(null);
   const snapshotRef = useRef<Snapshot | null>(null);
@@ -59,6 +141,20 @@ export function useEngine(props: EngineProps | undefined) {
     if (!engine) return Promise.reject(new Error('The Umbratic engine did not start.'));
     return engine.call(method, params);
   }, [engine]);
+
+  const keepExtensions = useCallback((listed: Extensions) => {
+    extensionsRef.current = {...extensionsRef.current, [listed.provider]: listed};
+    setExtensionsByProvider(current => (current[listed.provider] === listed ? current : {...current, [listed.provider]: listed}));
+  }, []);
+
+  const warmExtensions = useCallback((providers: Provider[]) => {
+    for (const provider of providers) {
+      if (!provider.installed) continue;
+      if (extensionsRef.current[provider.id] || prewarmedProviders.current.has(provider.id)) continue;
+      prewarmedProviders.current.add(provider.id);
+      call('providers.extensions', {provider: provider.id}).then(keepExtensions, () => undefined);
+    }
+  }, [call, keepExtensions]);
 
   const open = useCallback((id: string | null) => {
     const ticket = ++opening.current;
@@ -79,6 +175,7 @@ export function useEngine(props: EngineProps | undefined) {
   const accept = useCallback((next: Snapshot) => {
     snapshotRef.current = next;
     setSnapshot(next);
+    warmExtensions(next.providers);
     const current = openRef.current;
     if (current && next.workstreams.some(item => item.id === current)) return;
     const folder = folderRef.current && next.folders.some(item => item.id === folderRef.current) ? folderRef.current : null;
@@ -88,7 +185,7 @@ export function useEngine(props: EngineProps | undefined) {
       folderRef.current = keep; setFolderId(keep);
     }
     if (target !== current) open(target);
-  }, [open]);
+  }, [open, warmExtensions]);
 
   useEffect(() => {
     if (!settingsError) return;
@@ -98,6 +195,11 @@ export function useEngine(props: EngineProps | undefined) {
 
   useEffect(() => {
     if (!engine) return;
+    extensionsRef.current = {};
+    prewarmedProviders.current.clear();
+    latestTeamTickets.current = {};
+    setExtensionsByProvider({});
+    setPendingTeams({});
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
       const shown = openRef.current;
@@ -114,6 +216,7 @@ export function useEngine(props: EngineProps | undefined) {
       }),
       engine.onBehind(reload),
       engine.on('snapshot', accept),
+      engine.on('extensions', keepExtensions),
       engine.on('message', message => {
         if (message.workstreamId !== openRef.current) return;
         setMessages(list => (list.some(item => item.id === message.id) ? list : [...list, message]));
@@ -128,14 +231,25 @@ export function useEngine(props: EngineProps | undefined) {
       }),
     ];
     return () => { offs.forEach(off => off()); engine.close(); };
-  }, [engine, accept, open, fail]);
+  }, [engine, accept, open, fail, keepExtensions]);
 
   /** Asks for the snapshot after a change, in case the engine's own push is still on its way. */
   const refresh = useCallback(() => call('snapshot', {}).then(accept, fail), [call, accept, fail]);
 
-  const workstreams = snapshot?.workstreams ?? [];
+  const effectiveSnapshot = useMemo<Snapshot | null>(() => {
+    if (!snapshot || !Object.keys(pendingTeams).length) return snapshot;
+    return {
+      ...snapshot,
+      workstreams: snapshot.workstreams.map(item => {
+        const pendingTeam = pendingTeams[item.id];
+        return pendingTeam ? {...item, team: optimisticTeam(item, pendingTeam.choice, snapshot.providers)} : item;
+      }),
+    };
+  }, [snapshot, pendingTeams]);
+
+  const workstreams = effectiveSnapshot?.workstreams ?? [];
   const workstream: Workstream | null = workstreams.find(item => item.id === openId) ?? null;
-  const folder = snapshot?.folders.find(item => item.id === (workstream?.folderId ?? folderId)) ?? null;
+  const folder = effectiveSnapshot?.folders.find(item => item.id === (workstream?.folderId ?? folderId)) ?? null;
 
   const actions = useMemo(() => ({
     open,
@@ -166,10 +280,32 @@ export function useEngine(props: EngineProps | undefined) {
     renameWorkstream(id: string, name: string) { call('workstreams.rename', {id, name}).then(refresh, fail); },
     removeWorkstream(id: string) { call('workstreams.remove', {id}).then(refresh, fail); },
     setTeam(id: string, team: TeamChoice) {
+      const ticket = ++teamTicket.current;
+      latestTeamTickets.current[id] = ticket;
+      setPendingTeams(state => ({...state, [id]: {choice: team, ticket}}));
+      const clearPending = () => setPendingTeams(state => {
+        if (state[id]?.ticket !== ticket) return state;
+        const next = {...state};
+        delete next[id];
+        return next;
+      });
       call('workstreams.setTeam', {id, team}).then(updated => {
-        const current = snapshotRef.current;
-        if (current) accept({...current, workstreams: current.workstreams.map(item => (item.id === updated.id ? updated : item))});
-      }, fail);
+        if (latestTeamTickets.current[id] === ticket) {
+          const current = snapshotRef.current;
+          if (current) {
+            const existing = current.workstreams.find(item => item.id === updated.id);
+            if (!existing || !sameTeam(existing.team, updated.team)) {
+              const next = {...current, workstreams: current.workstreams.map(item => (item.id === updated.id ? updated : item))};
+              snapshotRef.current = next;
+              setSnapshot(next);
+            }
+          }
+        }
+        clearPending();
+      }, cause => {
+        clearPending();
+        fail(cause);
+      });
     },
     async addFolder(path: string) {
       try {
@@ -196,11 +332,21 @@ export function useEngine(props: EngineProps | undefined) {
     /** Stops an install, an update or a sign-in. */
     cancel(provider: ProviderId) { call('providers.cancel', {provider}).catch(fail); },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
-    extensions(provider: ProviderId) { return call('providers.extensions', {provider}); },
+    extensions(provider: ProviderId, refresh?: boolean) {
+      return call('providers.extensions', refresh === undefined ? {provider} : {provider, refresh}).then(listed => {
+        keepExtensions(listed);
+        return listed;
+      });
+    },
     /** The first `most` plugins that match what was typed, among everything the CLI's marketplaces offer. */
     plugins(provider: ProviderId, query: string, most: number) { return call('providers.plugins', {provider, query, most}); },
     /** One change to a CLI's plugins or connectors, made by its own command; the lists as they are after it. */
-    extend(change: Extend) { return call('providers.extend', change); },
+    extend(change: Extend) {
+      return call('providers.extend', change).then(listed => {
+        keepExtensions(listed);
+        return listed;
+      });
+    },
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
     /** Reads a file inside one of the workspace folders for the in-app file viewer. */
     readFile(folderId: string, path: string) { return call('files.read', {folderId, path}); },
@@ -232,11 +378,11 @@ export function useEngine(props: EngineProps | undefined) {
         setSettingsError(cause instanceof Error ? cause.message : String(cause));
       });
     },
-  }), [engine, open, call, fail, accept, refresh]);
+  }), [engine, open, call, fail, accept, refresh, keepExtensions]);
 
   const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot, workstream, folder, messages, activity, last, error, settings, settingsError, reloads, actions};
+  return {engine: !!engine, status, snapshot: effectiveSnapshot, workstream, folder, messages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions};
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;
