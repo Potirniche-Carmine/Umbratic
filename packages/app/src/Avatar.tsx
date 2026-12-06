@@ -13,13 +13,12 @@ export function initialsForName(name: string): string {
   return initial(parts[0]) + (parts.length > 1 ? initial(parts[parts.length - 1]) : '');
 }
 
-/** Each provider's circle, as in the design: Claude's peach with its dark spark, Codex's black with its white knot,
- * Antigravity's arch and Grok's ring on white. */
-const faces: Record<ProviderId, {background: string; mark: string; border: boolean; scale: number}> = {
-  claude: {background: '#E2AE96', mark: '#3A1C0E', border: false, scale: 0.66},
-  codex: {background: '#000000', mark: '#ffffff', border: false, scale: 0.64},
-  antigravity: {background: '#ffffff', mark: '#4285F4', border: true, scale: 0.62},
-  grok: {background: '#ffffff', mark: '#000000', border: true, scale: 0.7},
+/** Each provider's circle using its official brand badge colors and mark. */
+const faces: Record<ProviderId, {background: string; mark?: string; border: boolean; scale: number}> = {
+  claude: {background: '#D97757', mark: '#ffffff', border: false, scale: 0.64},
+  codex: {background: '#ffffff', border: true, scale: 0.66},
+  antigravity: {background: '#ffffff', border: true, scale: 0.62},
+  grok: {background: '#000000', mark: '#ffffff', border: true, scale: 0.66},
 };
 
 /** Who wrote something: the person (`provider` absent, showing initials when named) or an agent of a provider. */
@@ -32,8 +31,8 @@ export function Avatar({provider, userName, size = 26}: {provider?: ProviderId |
       {initials
         ? <Text selectable={false} numberOfLines={1} style={[styles.initials, {fontSize: Math.max(9, Math.round(size * 0.42))}]}>{initials}</Text>
         : <Svg width={size * 0.62} height={size * 0.62} viewBox="0 0 24 24">
-          <Circle cx={12} cy={8.5} r={4.5} fill="#ffffff" />
-          <Path d="M3.5 22c0.8-5 4.4-7.5 8.5-7.5s7.7 2.5 8.5 7.5z" fill="#ffffff" />
+          <Circle cx={12} cy={7.8} r={4.0} fill="#ffffff" />
+          <Path d="M4.2 19.6c0.8-4.2 3.9-6.3 7.8-6.3s7 2.1 7.8 6.3z" fill="#ffffff" />
         </Svg>}
     </View>;
   }

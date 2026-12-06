@@ -93,7 +93,7 @@ export const darkColors: Colors = {
   backdrop: '#00000080',
   track: '#ffffff29',
   knob: '#ffffff',
-  faceBorder: '#ffffff00',
+  faceBorder: '#ffffff24',
   logo: '#ffffff',
 };
 

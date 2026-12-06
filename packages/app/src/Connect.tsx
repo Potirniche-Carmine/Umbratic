@@ -50,7 +50,7 @@ function ProviderRow({provider, last, onDetails, onInstall, onUpdate, onSignIn, 
     actions = <>{details}{next}</>;
   }
   return <View style={[styles.provider, last && {borderBottomWidth: 0}]}>
-    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' || provider.id === 'grok' ? colors.text : undefined} /></View>
+    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'grok' ? colors.text : undefined} /></View>
     <View style={styles.copy}>
       <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
       <View style={styles.lineRow}>
