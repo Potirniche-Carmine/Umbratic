@@ -107,7 +107,6 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
       <Group>
         <Row label="Data" caption="Everything Umbratic keeps (folders, workstreams, chats and settings) is in this one folder."
           below={<View style={styles.data}><CommandBox command={snapshot.data} onCopy={() => copyText(snapshot.data)} label="the data folder's path" /></View>} />
-        <Row label="Licence"><Text style={styles.value}>MIT</Text></Row>
         <Row label="Source" last>
           <Hoverable accessibilityRole="link" accessibilityLabel="Open Umbratic on GitHub" onPress={() => openLink(REPOSITORY)}
             style={({hovered}) => [styles.link, hovered && {opacity: 0.7}]}>
@@ -285,7 +284,6 @@ const useStyles = themed(colors => StyleSheet.create({
   appName: {fontSize: 20, fontWeight: '600', color: colors.text, marginTop: 12},
   version: {fontSize: 13, color: colors.muted, marginTop: 3},
   data: {marginTop: 10},
-  value: {fontSize: 14, color: colors.secondary},
   profileRow: {flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 260},
   profileValue: {fontSize: 13.5, color: colors.secondary, flexShrink: 1},
   link: {flexDirection: 'row', alignItems: 'center', gap: 5},

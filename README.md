@@ -63,4 +63,4 @@ Local models through llama.cpp, and syncing your chats between your devices with
 
 ## License
 
-MIT
+[Proprietary software license](LICENSE). Official Umbratic application binaries are free for personal and commercial use. Third-party components keep their own licenses.
