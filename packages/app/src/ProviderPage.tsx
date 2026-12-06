@@ -31,7 +31,8 @@ const counted = (count: number) => String(count).replace(/\B(?=(\d{3})+$)/g, ','
 const said = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
 /**
- * One CLI's page in Settings: how it stands and its usage limits, then what it has beyond its own tools. Plugins are
+ * One CLI's page in Settings: how it stands, the account it is signed in with and its usage limits, then what it
+ * has beyond its own tools. The account is what the CLI says of it, and signing out is the CLI's own. Plugins are
  * installed, switched and removed; connectors (its MCP servers) added, switched and removed; its skills are listed.
  * Every list is the CLI's own and every change its own command, one at a time: each rewrites the CLI's settings.
  * The plugins on offer are whatever the CLI's marketplaces say: the page starts with the first of them, shows more
@@ -57,6 +58,7 @@ export function ProviderPage({provider, actions, extensions, onAskLimits, onErro
   const [named, setNamed] = useState('');
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<Connector | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   /** The last thing asked of the CLI: an answer to anything asked before it is out of date. */
   const asked = useRef(0);
@@ -156,9 +158,21 @@ export function ProviderPage({provider, actions, extensions, onAskLimits, onErro
     if (!rows.length) rows.push(<Note key="none">No skills yet.</Note>);
   }
 
+  // The row of the account: who is signed in, and what can be done about it here.
+  const row = !!provider.account || !!provider.planLink || provider.canSignOut;
   return <>
     <ProviderList providers={[provider]} {...actions} />
-    {provider.limits.length ? <View style={[styles.list, styles.usage]}><LimitBars provider={provider} now={now} /></View> : null}
+    {provider.signedIn && (row || provider.limits.length) ? <View style={[styles.list, styles.account]}>
+      {row ? <View style={[styles.row, styles.who]}>
+        <Text selectable numberOfLines={1} style={styles.signedIn}>{provider.account?.name ?? 'Signed in'}</Text>
+        {provider.account?.plan ? <View style={styles.plan}><Text selectable={false} numberOfLines={1} style={styles.planText}>{provider.account.plan}</Text></View> : null}
+        <View style={styles.spring} />
+        {provider.planLink ? <Button label="Manage plan" icon="external" quiet onPress={() => openLink(provider.planLink!)}
+          accessibilityLabel={`Manage your ${provider.name} plan in the browser`} /> : null}
+        {provider.canSignOut ? <Button label="Sign out" disabled={!!provider.busy} onPress={() => setSigningOut(true)} accessibilityLabel={`Sign out of ${provider.name}`} /> : null}
+      </View> : null}
+      {provider.limits.length ? <View style={styles.usage}><LimitBars provider={provider} now={now} /></View> : null}
+    </View> : null}
     {installed ? <>
       <View style={styles.bar}>
         <Segmented label={`What ${provider.name} has`} value={tab} options={TABS} onChange={setTab} style={styles.tabs} />
@@ -168,6 +182,8 @@ export function ProviderPage({provider, actions, extensions, onAskLimits, onErro
     </> : null}
     {adding && <AddConnector provider={provider.name} onClose={() => setAdding(false)}
       onAdd={(name, target) => change('add', {kind: 'connector', action: 'install', name, target})} />}
+    {signingOut && <ConfirmDialog title={`Sign out of ${provider.name}?`} confirm="Sign out" onClose={() => setSigningOut(false)}
+      body={`Agents on ${provider.agent} cannot work until you sign in again.`} onConfirm={() => actions.onSignOut(id)} />}
     {removing && <ConfirmDialog title={`Remove ${removing.name}?`} confirm="Remove" onClose={() => setRemoving(null)}
       body={`${provider.name} forgets where it is and what it signed in with.`}
       onConfirm={() => act(`remove:${removing.name}`, {kind: 'connector', action: 'remove', name: removing.name})} />}
@@ -290,7 +306,13 @@ function AddConnector({provider, onAdd, onClose}: {
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  usage: {marginTop: 12, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 8},
+  account: {marginTop: 12},
+  who: {gap: 8},
+  signedIn: {flexShrink: 1, fontSize: 14, lineHeight: 19, color: colors.text},
+  plan: {flexShrink: 0, height: 20, borderRadius: 5, paddingHorizontal: 7, justifyContent: 'center', backgroundColor: colors.tag},
+  planText: {fontSize: 12, fontWeight: '500', color: colors.tagText},
+  spring: {flex: 1},
+  usage: {paddingHorizontal: 16, paddingTop: 12, paddingBottom: 8},
   bar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, height: 30, marginTop: 22, marginBottom: 10},
   tabs: {width: 300},
   search: {width: 220, height: 30},

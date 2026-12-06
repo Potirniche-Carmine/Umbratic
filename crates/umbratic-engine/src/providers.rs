@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::model::{Access, Limit, Model, Provider, ProviderId, StepKind, DEFAULT};
+use crate::model::{Access, Account, Limit, Model, Provider, ProviderId, StepKind, DEFAULT};
 
 pub mod extensions;
 
@@ -29,6 +29,10 @@ struct Facts {
     sign_in: &'static str,
     /// The arguments that start the CLI's sign-in without a terminal, when it has such a command.
     sign_in_arguments: Option<&'static [&'static str]>,
+    /// The arguments that sign the CLI out, when it has such a command.
+    sign_out_arguments: Option<&'static [&'static str]>,
+    /// The maker's page for the account's plan.
+    plan: Option<&'static str>,
     /// Where the maker says which version is the newest: the same address its installer asks. It answers with JSON
     /// that has a `version`, or with the version alone.
     newest: String,
@@ -44,6 +48,8 @@ fn facts(id: ProviderId) -> Facts {
             install: if windows { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" },
             sign_in: "claude auth login",
             sign_in_arguments: Some(&["auth", "login"]),
+            sign_out_arguments: Some(&["auth", "logout"]),
+            plan: Some("https://claude.ai/settings/billing"),
             newest: "https://downloads.claude.ai/claude-code-releases/latest".to_owned(),
         },
         ProviderId::Codex => Facts {
@@ -53,9 +59,11 @@ fn facts(id: ProviderId) -> Facts {
             install: if windows { "irm https://chatgpt.com/codex/install.ps1 | iex" } else { "curl -fsSL https://chatgpt.com/codex/install.sh | sh" },
             sign_in: "codex login",
             sign_in_arguments: Some(&["login"]),
+            sign_out_arguments: Some(&["logout"]),
+            plan: Some("https://chatgpt.com/codex/settings/usage"),
             newest: "https://registry.npmjs.org/@openai/codex/latest".to_owned(),
         },
-        // Antigravity signs in only inside its own terminal interface.
+        // Antigravity signs in and out only inside its own terminal interface, and does not say who is signed in.
         ProviderId::Antigravity => Facts {
             name: "Antigravity",
             agent: "Antigravity",
@@ -67,6 +75,8 @@ fn facts(id: ProviderId) -> Facts {
             },
             sign_in: "agy",
             sign_in_arguments: None,
+            sign_out_arguments: None,
+            plan: None,
             newest: {
                 let system = match std::env::consts::OS {
                     "macos" => "darwin",
@@ -87,6 +97,8 @@ fn facts(id: ProviderId) -> Facts {
             install: if windows { "irm https://x.ai/cli/install.ps1 | iex" } else { "curl -fsSL https://x.ai/cli/install.sh | bash" },
             sign_in: "grok login",
             sign_in_arguments: Some(&["login"]),
+            sign_out_arguments: Some(&["logout"]),
+            plan: Some("https://grok.com/?_s=billing"),
             newest: "https://x.ai/cli/stable".to_owned(),
         },
     }
@@ -237,6 +249,9 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         install: facts.install.to_owned(),
         sign_in: facts.sign_in.to_owned(),
         can_sign_in: facts.sign_in_arguments.is_some(),
+        can_sign_out: facts.sign_out_arguments.is_some(),
+        account: None,
+        plan_link: facts.plan.map(str::to_owned),
         busy: None,
         link: None,
         needs_code: false,
@@ -334,6 +349,17 @@ pub async fn update(id: ProviderId, paths: &Paths) -> Result<(), String> {
     let mut command = paths.command(&program);
     command.arg("update");
     tend(command).await.map_err(|why| format!("{} could not be updated: {why}", facts.name))
+}
+
+/// Signs a CLI out with its own command, which forgets the sign-in the CLI keeps.
+pub async fn sign_out(id: ProviderId, paths: &Paths) -> Result<(), String> {
+    let facts = facts(id);
+    let (Some(arguments), Some(program)) = (facts.sign_out_arguments, paths.find(facts.cli)) else {
+        return Err(format!("{} signs out only in its own interface: run `{}` in a terminal and sign out there.", facts.name, facts.cli));
+    };
+    let mut command = paths.command(&program);
+    command.args(arguments);
+    tend(command).await.map_err(|why| format!("{} could not be signed out: {why}", facts.name))
 }
 
 /// Asks a CLI whether it is signed in.
@@ -449,58 +475,67 @@ pub fn tells_limits(_id: ProviderId) -> bool {
     true
 }
 
-/// Asks a CLI how much of the account's usage limits is used, over the protocol it has for programs that embed it.
-/// The CLI asks its maker with its own sign-in. None when it cannot say.
-pub async fn limits(id: ProviderId, paths: &Paths) -> Option<Vec<Limit>> {
-    let program = paths.find(facts(id).cli)?;
+/// Asks a CLI about the account it is signed in with: who that is and on which plan, and how much of its usage
+/// limits is used. The CLI says it with its own commands and over the protocol it has for programs that embed it,
+/// asking its maker with its own sign-in. Each is None when the CLI cannot say.
+pub async fn account(id: ProviderId, paths: &Paths) -> (Option<Account>, Option<Vec<Limit>>) {
+    let Some(program) = paths.find(facts(id).cli) else { return (None, None) };
     let client = json!({"name": "umbratic", "title": "Umbratic", "version": env!("CARGO_PKG_VERSION")});
     match id {
         // A session that is sent no message: only the question a usage meter asks, which starts no turn.
         ProviderId::Claude => {
             let arguments =
                 ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config"];
-            let request = json!({"type": "control_request", "request_id": "limits", "request": {"subtype": "get_usage", "skip_behaviors": true}});
-            claude_usage(&converse(paths, &program, &arguments, &[request]).await?)
+            let request = [json!({"type": "control_request", "request_id": "limits", "request": {"subtype": "get_usage", "skip_behaviors": true}})];
+            let (status, replies) = tokio::join!(paths.output(&program, &["auth", "status"], QUICK), converse(paths, &program, &arguments, &request));
+            let status = status.and_then(|(_, text)| serde_json::from_str::<Value>(&text).ok());
+            let usage = replied(&replies, 0);
+            (claude_account(status.as_ref(), usage), usage.and_then(claude_usage))
         }
+        // The limits first: a Codex from before it said who is signed in still says those.
         ProviderId::Codex => {
             let requests = [
                 json!({"method": "initialize", "id": 0, "params": {"clientInfo": client}}),
                 json!({"method": "initialized", "params":{}}),
                 json!({"method": "account/rateLimits/read", "id": 1}),
+                json!({"method": "account/read", "id": 2, "params": {"refreshToken": false}}),
             ];
-            codex_limits(&converse(paths, &program, &["app-server"], &requests).await?)
+            let replies = converse(paths, &program, &["app-server"], &requests).await;
+            (replied(&replies, 2).and_then(codex_account), replied(&replies, 1).and_then(codex_limits))
         }
         ProviderId::Grok => {
             let requests = [
                 json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": client}}),
                 json!({"jsonrpc": "2.0", "id": 1, "method": "_x.ai/billing", "params": {}}),
             ];
-            grok_limits(&converse(paths, &program, &["agent", "--no-leader", "stdio"], &requests).await?)
+            let (listed, replies) =
+                tokio::join!(paths.output(&program, &["models"], QUICK), converse(paths, &program, &["agent", "--no-leader", "stdio"], &requests));
+            let billing = replied(&replies, 1);
+            (grok_account(listed.as_ref().map(|(_, text)| text.as_str()), billing), billing.and_then(grok_limits))
         }
+        // It says how much is used, and nothing of whose account it is.
         ProviderId::Antigravity => {
             let mut command = paths.command(&program);
             command.args(["usage", "--json"]).current_dir(std::env::temp_dir()).stderr(Stdio::null());
-            let output = tokio::time::timeout(QUICK, command.output()).await.ok()?.ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let said: Value = serde_json::from_slice(&output.stdout).ok()?;
-            antigravity_limits(&said)
+            let output = tokio::time::timeout(QUICK, command.output()).await.ok().and_then(Result::ok).filter(|output| output.status.success());
+            let said = output.and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok());
+            (None, said.as_ref().and_then(antigravity_limits))
         }
     }
 }
 
 /// Talks to a CLI over its own protocol of one JSON message a line: sends each request and, for one that names
-/// itself, waits for the reply that carries its name. Returns what the last reply held, and ends the CLI. It runs
-/// in the system's temporary folder, so that no project's settings come into it.
-async fn converse(paths: &Paths, program: &Path, arguments: &[&str], requests: &[Value]) -> Option<Value> {
+/// itself, waits for the reply that carries its name. Returns what those replies held, in the order they were asked
+/// for, as far as the CLI answered in time, and ends the CLI. It runs in the system's temporary folder, so that no
+/// project's settings come into it.
+async fn converse(paths: &Paths, program: &Path, arguments: &[&str], requests: &[Value]) -> Vec<Option<Value>> {
     let mut command = paths.command(program);
     command.args(arguments).current_dir(std::env::temp_dir()).stdin(Stdio::piped()).stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let mut replies = Vec::new();
+    let Ok(mut child) = command.spawn() else { return replies };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return replies };
+    let mut lines = BufReader::new(stdout).lines();
     let talk = async {
-        let mut result = None;
         for request in requests {
             stdin.write_all(format!("{request}\n").as_bytes()).await.ok()?;
             // Claude Code names a request with `request_id`, the others with `id` as JSON-RPC does.
@@ -508,7 +543,7 @@ async fn converse(paths: &Paths, program: &Path, arguments: &[&str], requests: &
             if name.is_null() {
                 continue;
             }
-            result = loop {
+            loop {
                 let Ok(reply) = serde_json::from_str::<Value>(&lines.next_line().await.ok()??) else { continue };
                 let (answers, held) = if reply["type"] == "control_response" {
                     (&reply["response"]["request_id"], reply["response"].get("response"))
@@ -517,15 +552,65 @@ async fn converse(paths: &Paths, program: &Path, arguments: &[&str], requests: &
                 } else {
                     continue;
                 };
-                // A reply that holds nothing is the CLI saying it cannot answer.
+                // A reply that holds nothing is the CLI saying it cannot answer that.
                 if answers == name {
-                    break Some(held?.clone());
+                    replies.push(held.cloned());
+                    break;
                 }
-            };
+            }
         }
-        result
+        Some(())
     };
-    tokio::time::timeout(QUICK, talk).await.ok()?
+    let _ = tokio::time::timeout(QUICK, talk).await;
+    replies
+}
+
+/// What the reply to the named request `at` held, counting from the first.
+fn replied(replies: &[Option<Value>], at: usize) -> Option<&Value> {
+    replies.get(at)?.as_ref()
+}
+
+/// A plan as a CLI spells it, as a name: "max" is "Max", "self_serve_business" is "Self serve business".
+fn plan_name(plan: &str) -> Option<String> {
+    let words = plan.trim().replace('_', " ");
+    let mut letters = words.chars();
+    let first = letters.next()?;
+    Some(first.to_uppercase().chain(letters).collect())
+}
+
+/// What Claude Code says of its account: `claude auth status` has the e-mail and, not always, the plan, which its
+/// answer about usage has too.
+fn claude_account(status: Option<&Value>, usage: Option<&Value>) -> Option<Account> {
+    let said = |from: Option<&Value>, field: &str| from.and_then(|from| from[field].as_str()).filter(|word| !word.is_empty()).map(str::to_owned);
+    let key = status.and_then(|status| status["authMethod"].as_str()).is_some_and(|method| method.starts_with("api_key"));
+    let name = said(status, "email").or(key.then(|| "API key".to_owned()));
+    let plan = said(status, "subscriptionType").or(said(usage, "subscription_type")).and_then(|plan| plan_name(&plan));
+    (name.is_some() || plan.is_some()).then_some(Account { name, plan })
+}
+
+/// The reply of Codex's `account/read`: a ChatGPT account with its e-mail and plan, or an API key.
+fn codex_account(said: &Value) -> Option<Account> {
+    let account = &said["account"];
+    match account["type"].as_str()? {
+        "chatgpt" => {
+            let name = account["email"].as_str().map(str::to_owned);
+            let plan = account["planType"].as_str().filter(|plan| *plan != "unknown").and_then(plan_name);
+            (name.is_some() || plan.is_some()).then_some(Account { name, plan })
+        }
+        "apiKey" => Some(Account { name: Some("API key".to_owned()), plan: None }),
+        _ => None,
+    }
+}
+
+/// What Grok Build says of its account: the first line of `grok models` names what it is signed in with, and its
+/// billing reply the plan.
+fn grok_account(listed: Option<&str>, billing: Option<&Value>) -> Option<Account> {
+    let line = listed.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()));
+    let name =
+        line.and_then(|line| line.strip_prefix("You are logged in with ")).map(|with| with.trim_end_matches('.').to_owned()).filter(|with| !with.is_empty());
+    let tier = |said: &Value| ["subscription_tier", "subscriptionTier"].iter().find_map(|field| said[*field].as_str().map(str::to_owned));
+    let plan = billing.and_then(|said| tier(said).or(tier(&said["result"]))).filter(|plan| !plan.is_empty());
+    (name.is_some() || plan.is_some()).then_some(Account { name, plan })
 }
 
 /// What Claude Code says of the account's limits as a turn goes: each window with the fraction of it that is used
@@ -1862,6 +1947,36 @@ mod tests {
         assert_eq!(grok_limits(&unused), Some(vec![limit(10_080, 0.0, Some(1_000_000_000))]));
         assert_eq!(grok_limits(&json!({"config": null})), None);
         assert_eq!(grok_limits(&json!({"config": {}})), None);
+    }
+
+    /// Who is signed in, as each CLI says it: the fields are those of Claude Code's `auth status` and of its answer
+    /// about usage, of Codex's published protocol, and of Grok Build's published source.
+    #[test]
+    fn accounts_said() {
+        let account = |name: Option<&str>, plan: Option<&str>| Some(Account { name: name.map(str::to_owned), plan: plan.map(str::to_owned) });
+        let status = json!({"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "ada@example.com", "subscriptionType": "max"});
+        assert_eq!(claude_account(Some(&status), None), account(Some("ada@example.com"), Some("Max")));
+        // The plan its status leaves out is in its answer about usage.
+        let bare = json!({"loggedIn": true, "authMethod": "claude.ai", "email": "ada@example.com", "subscriptionType": null});
+        assert_eq!(claude_account(Some(&bare), Some(&json!({"subscription_type": "pro"}))), account(Some("ada@example.com"), Some("Pro")));
+        assert_eq!(claude_account(Some(&json!({"loggedIn": true, "authMethod": "api_key"})), None), account(Some("API key"), None));
+        assert_eq!(claude_account(Some(&json!({"loggedIn": true})), None), None);
+        assert_eq!(claude_account(None, None), None);
+
+        let chatgpt = json!({"account": {"type": "chatgpt", "email": "ada@example.com", "planType": "plus"}, "requiresOpenaiAuth": true});
+        assert_eq!(codex_account(&chatgpt), account(Some("ada@example.com"), Some("Plus")));
+        assert_eq!(codex_account(&json!({"account": {"type": "chatgpt", "email": null, "planType": "unknown"}})), None);
+        assert_eq!(codex_account(&json!({"account": {"type": "apiKey"}})), account(Some("API key"), None));
+        assert_eq!(codex_account(&json!({"account": null, "requiresOpenaiAuth": true})), None);
+        assert_eq!(plan_name("self_serve_business_usage_based").as_deref(), Some("Self serve business usage based"));
+
+        let listed = "You are logged in with grok.com.\n\nDefault model: grok-4.6\n";
+        let billing = json!({"config": {"creditUsagePercent": 12.5}, "subscription_tier": "SuperGrok"});
+        assert_eq!(grok_account(Some(listed), Some(&billing)), account(Some("grok.com"), Some("SuperGrok")));
+        let wrapped = json!({"result": {"subscriptionTier": "SuperGrok Heavy"}});
+        assert_eq!(grok_account(Some(listed), Some(&wrapped)), account(Some("grok.com"), Some("SuperGrok Heavy")));
+        assert_eq!(grok_account(Some(listed), None), account(Some("grok.com"), None));
+        assert_eq!(grok_account(Some("You are not authenticated.\n"), Some(&json!({"config": {}}))), None);
     }
 
     #[test]

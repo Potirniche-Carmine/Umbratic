@@ -150,7 +150,13 @@ const CLAUDE: &str = r#"#!/bin/sh
 case "$1" in
   plugin|mcp) cli=claude; . "$UMBRATIC_STAND_IN/extensions" ;;
   --version) echo "$(cat "$UMBRATIC_STAND_IN/claude-version" 2>/dev/null || echo 9.9.9) (stand-in)"; exit 0 ;;
-  auth) echo '{"loggedIn": true}'; exit 0 ;;
+  auth)
+    case "$2" in
+      logout) : > "$UMBRATIC_STAND_IN/claude-out"; exit 0 ;;
+      login) rm -f "$UMBRATIC_STAND_IN/claude-out"; exit 0 ;;
+    esac
+    [ -e "$UMBRATIC_STAND_IN/claude-out" ] && { echo '{"loggedIn": false, "authMethod": "none"}'; exit 1; }
+    echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "ada@example.com", "subscriptionType": null}'; exit 0 ;;
   update) echo 9.9.10 > "$UMBRATIC_STAND_IN/claude-version"; echo "Updated to 9.9.10"; exit 0 ;;
 esac
 case "$*" in *--input-format*)
@@ -180,7 +186,11 @@ const CODEX: &str = r#"#!/bin/sh
 case "$1" in
   plugin|mcp) cli=codex; . "$UMBRATIC_STAND_IN/extensions" ;;
   --version) echo "codex-cli 9.9.9"; exit 0 ;;
-  login) echo "Logged in using ChatGPT"; exit 0 ;;
+  login)
+    [ "$2" = status ] || { rm -f "$UMBRATIC_STAND_IN/codex-out"; exit 0; }
+    [ -e "$UMBRATIC_STAND_IN/codex-out" ] && { echo "Not logged in" >&2; exit 1; }
+    echo "Logged in using ChatGPT" >&2; exit 0 ;;
+  logout) : > "$UMBRATIC_STAND_IN/codex-out"; echo "Successfully logged out" >&2; exit 0 ;;
   debug) echo '{"models":[{"slug":"gpt-stand-in","display_name":"GPT Stand-in","visibility":"list","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-small","display_name":"GPT Small","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]},{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"}]}'; exit 0 ;;
   update) echo "codex update failed: the stand-in has no network" >&2; exit 1 ;;
   app-server)
@@ -188,6 +198,7 @@ case "$1" in
       case "$line" in
         *'"initialize"'*) echo '{"id":0,"result":{"userAgent":"stand-in"}}' ;;
         *account/rateLimits/read*) echo '{"method":"account/rateLimits/updated","params":{}}'; echo '{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":63,"windowDurationMins":300,"resetsAt":1900000000},"secondary":{"usedPercent":12,"windowDurationMins":10080,"resetsAt":1900400000}}}}' ;;
+        *account/read*) echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"ada@example.com","planType":"plus"},"requiresOpenaiAuth":true}}' ;;
       esac
     done
     exit 0 ;;
@@ -228,12 +239,16 @@ const GROK: &str = r#"#!/bin/sh
 case "$1" in
   plugin|mcp) cli=grok; . "$UMBRATIC_STAND_IN/extensions" ;;
   --version) echo "grok 9.9.9 (0123abcd4567) [stable]"; exit 0 ;;
-  models) printf 'You are logged in with grok.com.\n\nDefault model: grok-stand-in\n\nAvailable models:\n  * grok-stand-in (default)\n  - grok-small\n'; exit 0 ;;
+  logout) : > "$UMBRATIC_STAND_IN/grok-out"; exit 0 ;;
+  login) rm -f "$UMBRATIC_STAND_IN/grok-out"; exit 0 ;;
+  models)
+    [ -e "$UMBRATIC_STAND_IN/grok-out" ] && { echo "You are not authenticated."; exit 0; }
+    printf 'You are logged in with grok.com.\n\nDefault model: grok-stand-in\n\nAvailable models:\n  * grok-stand-in (default)\n  - grok-small\n'; exit 0 ;;
   agent)
     while read -r line; do
       case "$line" in
         *'"initialize"'*) echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}' ;;
-        *_x.ai/billing*) echo '{"jsonrpc":"2.0","id":1,"result":{"config":{"creditUsagePercent":88.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2030-03-17T17:46:40Z"}}}}' ;;
+        *_x.ai/billing*) echo '{"jsonrpc":"2.0","id":1,"result":{"config":{"creditUsagePercent":88.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2030-03-17T17:46:40Z"}},"subscription_tier":"SuperGrok"}}' ;;
       esac
     done
     exit 0 ;;
@@ -313,7 +328,20 @@ async fn limits(engine: &Arc<Engine>, index: usize) -> Value {
     panic!("CLI {index} never said its limits");
 }
 
-/// Waits until the engine is done installing, updating or signing in to a CLI. Returns the CLI as it is then.
+/// Waits until a CLI has said who is signed in. Returns what it said.
+async fn account(engine: &Arc<Engine>, index: usize) -> Value {
+    for _ in 0..200 {
+        let account = ask(engine, "snapshot", json!({})).await["providers"][index]["account"].clone();
+        if !account.is_null() {
+            return account;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("CLI {index} never said who is signed in");
+}
+
+/// Waits until the engine is done installing, updating, signing in to or signing out of a CLI. Returns the CLI as it
+/// is then.
 async fn settled(engine: &Arc<Engine>, index: usize) -> Value {
     for _ in 0..400 {
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -629,6 +657,15 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
     }
     assert_eq!(limits(&engine, 3).await, json!([{"minutes": 10080, "used": 88.5, "resetsAt": 1900000000}]));
+    // With its limits, each CLI says who is signed in and on which plan, where it has a way to say it: Claude Code
+    // in two places, Codex over its protocol, Grok Build above its models and in its billing. Antigravity has none.
+    assert_eq!(account(&engine, 0).await, json!({"name": "ada@example.com", "plan": "Max"}));
+    assert_eq!(account(&engine, 1).await, json!({"name": "ada@example.com", "plan": "Plus"}));
+    assert_eq!(account(&engine, 3).await, json!({"name": "grok.com", "plan": "SuperGrok"}));
+    let providers = ask(&engine, "snapshot", json!({})).await["providers"].clone();
+    assert_eq!((&providers[2]["account"], &providers[2]["planLink"]), (&Value::Null, &Value::Null));
+    assert_eq!(providers.as_array().unwrap().iter().map(|provider| provider["canSignOut"] == true).collect::<Vec<_>>(), [true, true, false, true]);
+    assert_eq!(providers[3]["planLink"], "https://grok.com/?_s=billing");
     ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
 
     // Stopping a team ends its CLI and says so in the chat.
@@ -763,6 +800,18 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         (&antigravity["connectors"][0]["name"], &antigravity["connectors"][0]["enabled"], &antigravity["switchesConnectors"]),
         (&json!("files"), &json!(false), &json!(true))
     );
+    // Signing out is the CLI's own command. What it said of the account goes with the sign-in, and the next one
+    // to sign in is asked about at once.
+    ask(&engine, "providers.signOut", json!({"provider": "grok"})).await;
+    let out = settled(&engine, 3).await;
+    assert_eq!((&out["signedIn"], &out["account"], &out["limits"], &out["error"]), (&json!(false), &Value::Null, &json!([]), &Value::Null));
+    ask(&engine, "providers.signIn", json!({"provider": "grok"})).await;
+    assert_eq!(settled(&engine, 3).await["signedIn"], true);
+    assert_eq!(account(&engine, 3).await["plan"], "SuperGrok");
+    assert!(ask(&engine, "providers.signOut", json!({"provider": "antigravity"})).await.is_null());
+    let refused = settled(&engine, 2).await;
+    assert_eq!((&refused["signedIn"], refused["error"].as_str().unwrap().contains("only in its own interface")), (&json!(true), true));
+
     // These are the CLIs' own folders in the person's home, written here by the stand-ins and by this test.
     std::fs::remove_dir_all(home.join(".claude")).unwrap();
     std::fs::remove_dir_all(home.join(".gemini")).unwrap();

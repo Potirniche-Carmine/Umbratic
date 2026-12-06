@@ -48,6 +48,17 @@ pub enum Busy {
     Installing,
     Updating,
     SigningIn,
+    SigningOut,
+}
+
+/// The account a CLI is signed in with, in the CLI's own words.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    /// The e-mail it is signed in with, or what the CLI says in place of one: "grok.com", "API key".
+    pub name: Option<String>,
+    /// The plan the account is on: "Max", "Plus", "SuperGrok".
+    pub plan: Option<String>,
 }
 
 /// One window of a CLI's usage limit, as the CLI itself reports it.
@@ -81,6 +92,12 @@ pub struct Provider {
     pub install: String,
     pub sign_in: String,
     pub can_sign_in: bool,
+    /// True when "providers.signOut" can sign it out; false for a CLI that signs out only inside its own interface.
+    pub can_sign_out: bool,
+    /// Who it is signed in as, once the CLI has said. Asked for with the limits, and not kept.
+    pub account: Option<Account>,
+    /// Where its maker lets the person see and change their plan, as an address a browser opens.
+    pub plan_link: Option<String>,
     pub busy: Option<Busy>,
     pub link: Option<String>,
     /// True while `signingIn` when the CLI asks for an authentication code pasted from the browser.

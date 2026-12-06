@@ -309,6 +309,7 @@ impl Engine {
             "providers.install" => self.tend(given(params, "provider")?, Busy::Installing).map(|()| Value::Null),
             "providers.update" => self.tend(given(params, "provider")?, Busy::Updating).map(|()| Value::Null),
             "providers.signIn" => self.sign_in(given(params, "provider")?).map(|()| Value::Null),
+            "providers.signOut" => self.tend(given(params, "provider")?, Busy::SigningOut).map(|()| Value::Null),
             "providers.submitCode" => self.submit_code(given(params, "provider")?, &given::<String>(params, "code")?).map(|()| Value::Null),
             "providers.limits" => {
                 self.ask_limits(given(params, "provider")?);
@@ -520,6 +521,7 @@ impl Engine {
                 }
                 if found.signed_in {
                     found.limits = before.limits.clone();
+                    found.account = before.account.clone();
                 }
             }
             found.newer = newer(&found, &newest);
@@ -548,6 +550,7 @@ impl Engine {
         self.provider(provider.id, |known| {
             if provider.signed_in {
                 provider.limits = std::mem::take(&mut known.limits);
+                provider.account = known.account.take();
             }
             *known = provider;
         });
@@ -572,8 +575,8 @@ impl Engine {
         }
     }
 
-    /// Asks a CLI for its limits, at most once a minute: an asking that comes sooner waits for the minute to pass,
-    /// so what shows is never older than that after a turn.
+    /// Asks a CLI for its account and its limits, at most once a minute: an asking that comes sooner waits for the
+    /// minute to pass, so what shows is never older than that after a turn.
     fn ask_limits(self: &Arc<Self>, id: ProviderId) {
         if !providers::tells_limits(id) || !held(&self.providers).iter().any(|known| known.id == id && known.signed_in) {
             return;
@@ -590,8 +593,14 @@ impl Engine {
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             held(&engine.asked).insert(id, (Some(Instant::now()), false));
-            if let Some(limits) = providers::limits(id, engine.paths()).await {
+            let (account, limits) = providers::account(id, engine.paths()).await;
+            if let Some(limits) = limits {
                 engine.limits(id, limits, true);
+            }
+            // A CLI that could not say this time is still signed in as it last said.
+            let news = account.is_some() && held(&engine.providers).iter().any(|known| known.id == id && known.signed_in && known.account != account);
+            if news {
+                engine.provider(id, |known| known.account = account);
             }
         });
     }
@@ -603,7 +612,8 @@ impl Engine {
         self.changed();
     }
 
-    /// Installs a CLI or brings it up to date, then looks at it again. How it went shows on the CLI itself.
+    /// Installs a CLI, brings it up to date or signs it out, then looks at it again. How it went shows on the CLI
+    /// itself.
     fn tend(self: &Arc<Self>, id: ProviderId, busy: Busy) -> Answer<()> {
         let mut jobs = held(&self.jobs);
         if jobs.busy(id) {
@@ -613,15 +623,24 @@ impl Engine {
         let engine = self.clone();
         let job = tokio::spawn(async move {
             let paths = engine.paths();
-            let done = if busy == Busy::Installing { providers::install(id, paths).await } else { providers::update(id, paths).await };
+            let done = match busy {
+                Busy::Installing => providers::install(id, paths).await,
+                Busy::SigningOut => providers::sign_out(id, paths).await,
+                _ => providers::update(id, paths).await,
+            };
             // An installer may have put the CLI in a place it has just added to the person's PATH.
             paths.look_again().await;
             let mut found = providers::detect(id, paths).await;
             found.error = match done {
                 Err(why) => Some(why),
                 Ok(()) if !found.installed => Some(format!("The installer ended, but `{}` is still not on this computer.", found.cli)),
+                Ok(()) if busy == Busy::SigningOut && found.signed_in => Some(format!("{} says it is still signed in.", found.name)),
                 Ok(()) => None,
             };
+            // Whoever signs in next is asked for at once, not when a minute has passed.
+            if busy == Busy::SigningOut {
+                held(&engine.asked).remove(&id);
+            }
             held(&engine.jobs).end(id);
             engine.found(found);
         });

@@ -38,6 +38,14 @@ export type Limit = {
   label?: string | null;
 };
 
+/** The account a CLI is signed in with, in the CLI's own words. */
+export type Account = {
+  /** The e-mail it is signed in with, or what the CLI says in place of one: "grok.com", "API key". */
+  name: string | null;
+  /** The plan the account is on: "Max", "Plus", "SuperGrok". */
+  plan: string | null;
+};
+
 /** One of the CLIs, as found on this computer. */
 export type Provider = {
   id: ProviderId;
@@ -61,8 +69,14 @@ export type Provider = {
   signIn: string;
   /** True when "providers.signIn" can start the sign-in; false when the person has to run `signIn` in a terminal. */
   canSignIn: boolean;
+  /** True when "providers.signOut" can sign it out; false for a CLI that signs out only inside its own interface. */
+  canSignOut: boolean;
+  /** Who it is signed in as, once the CLI has said. Asked for with the limits, and not kept. */
+  account: Account | null;
+  /** Where its maker lets the person see and change their plan, as an address a browser opens. */
+  planLink: string | null;
   /** What the engine is doing with it now. While `signingIn` it waits for the person to finish in the browser. */
-  busy: 'installing' | 'updating' | 'signingIn' | null;
+  busy: 'installing' | 'updating' | 'signingIn' | 'signingOut' | null;
   /** The page the CLI asked the person to open while `signingIn`, when it printed one. */
   link: string | null;
   /** True while `signingIn` when the CLI asks for an authentication code pasted from the browser. */
@@ -299,9 +313,12 @@ export type Methods = {
   'providers.signIn': {params: {provider: ProviderId}; result: null};
   /** Sends an authentication code from the browser to a CLI waiting for it during sign-in. */
   'providers.submitCode': {params: {provider: ProviderId; code: string}; result: null};
-  /** Asks the CLI for its usage limits again, at most once a minute. What it says arrives in snapshots (`limits`). */
+  /** Signs out with the CLI's own command. How it went arrives in snapshots (`busy`, then `signedIn` or `error`). */
+  'providers.signOut': {params: {provider: ProviderId}; result: null};
+  /** Asks the CLI for its account and its usage limits again, at most once a minute. What it says arrives in
+   * snapshots (`account`, `limits`). */
   'providers.limits': {params: {provider: ProviderId}; result: null};
-  /** Stops what the engine is doing with a CLI: an install, an update or a sign-in. */
+  /** Stops what the engine is doing with a CLI: an install, an update, a sign-in or a sign-out. */
   'providers.cancel': {params: {provider: ProviderId}; result: null};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
