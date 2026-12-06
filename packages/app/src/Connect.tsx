@@ -1,6 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Path} from 'react-native-svg';
+import {CircleDot} from './Avatar';
 import {themed, useTheme} from './theme';
 import {AnimatedChevron, Button, CommandBox, Hoverable} from './controls';
 import {Dialog, SingleLineInput} from './Dialog';
@@ -72,7 +73,7 @@ function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, on
       <View style={styles.copy}>
         <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
         <View style={styles.lineRow}>
-          <View style={[styles.dot, {backgroundColor: busy ? colors.working : error ? colors.danger : provider.signedIn ? colors.pass : colors.faint}]} />
+          <CircleDot size={7} color={busy ? colors.working : error ? colors.danger : provider.signedIn ? colors.pass : colors.faint} />
           <Text numberOfLines={1} accessibilityRole={error ? 'alert' : undefined} accessibilityLiveRegion="polite"
             style={[styles.line, connected && {color: colors.secondary}, error ? {color: colors.danger} : null]}>{line}</Text>
         </View>
@@ -197,8 +198,6 @@ const useStyles = themed(colors => StyleSheet.create({
   copy: {flex: 1, minWidth: 0, gap: 1},
   name: {fontSize: 15, lineHeight: 20, fontWeight: '500', color: colors.text},
   lineRow: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 18},
-  // Always there, so the words beside it start in the same place in every state.
-  dot: {width: 7, height: 7, borderRadius: 3.5},
   line: {flexShrink: 1, fontSize: 13, lineHeight: 18, color: colors.muted},
   actions: {flexDirection: 'row', alignItems: 'center', gap: 6},
   // Install, Sign in and Cancel take each other's place: one width, so the swap moves nothing.

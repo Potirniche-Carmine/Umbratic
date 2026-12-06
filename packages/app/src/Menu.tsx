@@ -1,12 +1,12 @@
 import React, {useEffect, useRef, useState, type ReactNode, type RefObject} from 'react';
-import {Pressable, StyleSheet, Text, View, useWindowDimensions, type GestureResponderEvent, type StyleProp, type ViewStyle} from 'react-native';
+import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type StyleProp, type ViewStyle} from 'react-native';
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps, useCursorOver, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
 import {appleKeys} from './keys';
-import {Portal} from './Portal';
+import {Portal, useViewport} from './Portal';
 import {shortcutLabel} from './shortcuts';
 
 export type Rect = {x: number; y: number; width: number; height: number};
@@ -14,8 +14,14 @@ export type Rect = {x: number; y: number; width: number; height: number};
 /** Where a view is in the window, for a popover to open beside it. */
 export function measure(ref: RefObject<View | null>): Promise<Rect> {
   return new Promise(resolve => {
-    if (!ref.current) { resolve({x: 0, y: 0, width: 0, height: 0}); return; }
-    ref.current.measureInWindow((x, y, width, height) => resolve({x, y, width, height}));
+    const node = ref.current as (View & {measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void}) | null;
+    if (!node || typeof node.measureInWindow !== 'function') { resolve({x: 0, y: 0, width: 0, height: 0}); return; }
+    node.measureInWindow((x, y, width, height) => resolve({
+      x: Number.isFinite(x) ? x : 0,
+      y: Number.isFinite(y) ? y : 0,
+      width: Number.isFinite(width) ? width : 0,
+      height: Number.isFinite(height) ? height : 0,
+    }));
   });
 }
 
@@ -40,14 +46,19 @@ type PopoverProps = {
 /** Popover chrome rendered inside an already-open Portal layer. */
 export function PopoverSheet({anchor, width, above, offset = 8, label, passive, notch, onClose, style, children}: PopoverProps) {
   const styles = useStyles();
-  const screen = useWindowDimensions();
+  const viewport = useViewport();
   useEscape(onClose, !passive);
-  const left = Math.max(8, Math.min(anchor.x, screen.width - width - 8));
-  const place: ViewStyle = above ? {bottom: screen.height - anchor.y + offset, left} : {top: anchor.y + anchor.height + offset, left};
+  const ax = anchor.x - viewport.offsetX;
+  const ay = anchor.y - viewport.offsetY;
+  const clampedWidth = Math.min(width, Math.max(180, viewport.width - 16));
+  const left = Math.max(8, Math.min(ax, Math.max(8, viewport.width - clampedWidth - 8)));
+  const place: ViewStyle = above
+    ? {bottom: Math.max(8, Math.min(viewport.height - ay + offset, Math.max(8, viewport.height - 64))), left}
+    : {top: Math.max(8, Math.min(ay + anchor.height + offset, Math.max(8, viewport.height - 64))), left};
   return <>
     {!passive && <Backdrop label="Close menu" onPress={onClose} />}
-    <Appear origin={above ? 'bottom left' : 'top left'} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width}, style]}>
-      {notch && !above && <View style={[styles.notch, {left: Math.max(12, Math.min(width - 24, anchor.x + anchor.width / 2 - left - 6))}]} />}
+    <Appear origin={above ? 'bottom left' : 'top left'} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width: clampedWidth}, style]}>
+      {notch && !above && <View style={[styles.notch, {left: Math.max(12, Math.min(clampedWidth - 24, ax + anchor.width / 2 - left - 6))}]} />}
       {children}
     </Appear>
   </>;

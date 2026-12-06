@@ -54,6 +54,7 @@ html, body, #root { height: 100%; margin: 0; background: #ffffff; }
 body { font-family: ${FONTS}; -webkit-font-smoothing: antialiased; overflow: hidden; }
 #root { display: flex; }
 input, textarea { outline: none; }
+::selection { background: rgba(98, 168, 238, 0.30); }
 </style>
 </head>
 <body>

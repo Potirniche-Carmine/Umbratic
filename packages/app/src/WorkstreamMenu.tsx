@@ -1,8 +1,9 @@
 import React, {useEffect, useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {CircleDot} from './Avatar';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
-import {desktop, keyProps, macos, noFocusRing, pressedKey, useCursorOver, type KeyInfo} from './host';
+import {desktop, keyProps, macos, noFocusRing, pressedKey, useCursorOver, windows, type KeyInfo} from './host';
 import {Icon} from './Icon';
 import {MenuHeading, MenuRow, MenuRule, PopoverSheet, RowOptions, type Rect} from './Menu';
 import {Portal} from './Portal';
@@ -11,10 +12,10 @@ import type {Workstream} from './protocol';
 /** What a workstream's row says at its right: a check on the open one, a yellow dot while its team works, a blue
  * one when it has an answer not yet read. */
 function Status({workstream, current}: {workstream: Workstream; current: boolean}) {
-  const {colors} = useTheme(); const styles = useStyles();
+  const {colors} = useTheme();
   if (current) return <Icon name="check" color={colors.text} size={16} stroke={2} />;
-  if (workstream.working) return <View style={[styles.dot, {backgroundColor: colors.working}]} />;
-  if (workstream.unread > 0) return <View style={[styles.dot, {backgroundColor: colors.unread}]} />;
+  if (workstream.working) return <CircleDot size={8} color={colors.working} />;
+  if (workstream.unread > 0) return <CircleDot size={8} color={colors.unread} />;
   return null;
 }
 
@@ -49,6 +50,7 @@ function WorkstreamMenuBody({anchor, workstreams, currentId, onSelect, onCreate,
   return <PopoverSheet anchor={anchor} width={255} offset={11} notch label="Workstreams" onClose={onClose} style={styles.panel}>
     <View {...field} style={styles.search}>
       <TextInput autoFocus {...noFocusRing} spellCheck={false} value={query} onChangeText={setQuery} placeholder="Search workstreams…" placeholderTextColor={colors.placeholder}
+        selectionColor={windows ? undefined : colors.selection}
         accessibilityLabel="Search workstreams" style={styles.searchInput}
         onSubmitEditing={() => { const target = shown[Math.min(highlight ?? 0, shown.length - 1)]; if (target) pick(target.id); }}
         onKeyPress={event => { if (!desktop && onKey(pressedKey(event))) event.preventDefault(); }} {...desktopKeys} />
@@ -82,5 +84,4 @@ const useStyles = themed(colors => StyleSheet.create({
   search: {flexDirection: 'row', alignItems: 'center', height: 34, marginHorizontal: 11, borderRadius: 8, backgroundColor: colors.menuField, paddingLeft: 10, paddingRight: 10},
   // A Mac draws a field's text from its top: no taller than its line, the text is in the middle of the box.
   searchInput: {flex: 1, minWidth: 0, fontSize: 14.5, color: colors.text, height: macos ? 18 : 22, paddingVertical: 0, paddingHorizontal: 0, backgroundColor: 'transparent', borderWidth: 0},
-  dot: {width: 8, height: 8, borderRadius: 4},
 }));

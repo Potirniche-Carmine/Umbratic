@@ -1,15 +1,16 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, ScrollView, StyleSheet, Text, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
-import {Avatar} from './Avatar';
+import {Animated, Easing, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
-import {Markdown, mentioned} from './Markdown';
+import {Markdown} from './Markdown';
 import {Arrive} from './motion';
+import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Workstream} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment} from './runs';
-import {authorLabel, roleLabel} from './team';
+import {roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
@@ -26,8 +27,8 @@ const THREAD = 40;
 type Step = Extract<Moment, {type: 'step'}>;
 
 /** A dot that breathes while the team works. */
-export function Pulse() {
-  const styles = useStyles();
+export function Pulse({size = 7, color}: {size?: number; color?: string}) {
+  const {colors} = useTheme();
   const value = useRef(new Animated.Value(0.35)).current;
   useEffect(() => {
     const loop = Animated.loop(Animated.sequence([
@@ -37,7 +38,9 @@ export function Pulse() {
     loop.start();
     return () => loop.stop();
   }, [value]);
-  return <Animated.View style={[styles.pulse, {opacity: value}]} />;
+  return <Animated.View style={{opacity: value}}>
+    <CircleDot size={size} color={color ?? colors.working} />
+  </Animated.View>;
 }
 
 /**
@@ -74,9 +77,9 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
  * `last` say where the thread's line begins and ends. `answer` is what the person wrote back next, or null when they
  * have not yet.
  */
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, answer, onChoose, onOpenAgent}: {
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, answer, onChoose, onOpenAgent, onOpenFile}: {
   message: Message; head: boolean; first: boolean; last: boolean; userName?: string; answer: string | null;
-  onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
+  onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
 }) {
   const styles = useStyles();
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
@@ -90,19 +93,15 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}
     {head ? <View style={styles.face}><Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} size={FACE} /></View> : null}
     <View style={styles.content}>
-      {/* One line of text, so that the name, the role after it and who it is to stand on one baseline. */}
       {head ? <Text selectable={false} numberOfLines={1} style={styles.header}>
         <Text style={styles.name}>{sender}</Text>
-        {author ? `  ${authorLabel(author, message.from)}` : null}
-        {/* Whose request this answers: the person it is written back to. */}
-        {author && message.to.includes('user') ? <>{'  to '}<Text style={styles.to}>{mentioned(`@${person.split(/\s+/)[0]}`)}</Text></> : null}
       </Text> : null}
       {asked ? <>
-        {asked.before ? <Markdown body={asked.before} onMentionPress={openAgent} /> : null}
+        {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
       </> : <View style={message.kind === 'error' && styles.error}>
-        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} onMentionPress={openAgent} />
+        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />
       </View>}
     </View>
   </View>;
@@ -116,7 +115,11 @@ function Line({text, live, onPress}: {text: string; live?: boolean; onPress: () 
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${text}. Open the details`} onPress={onPress}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
-    {live ? <View style={[styles.node, styles.nodeLive]}><Pulse /></View> : <View style={styles.node} />}
+    {live
+      ? <View style={styles.nodeLive}>
+        <CircleFill size={11} fill={colors.bg}><Pulse /></CircleFill>
+      </View>
+      : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>}
     <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && {color: colors.text}]}>{text}</Text>
     <View style={{opacity: hovered ? 1 : 0}}><Icon name="chevronRight" color={colors.muted} size={13} /></View>
   </Hoverable>;
@@ -149,12 +152,13 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export function Chat({workstream, messages, activity, userName, onSend, onOpenThreads, onOpenAgent}: {
+export function Chat({workstream, messages, activity, userName, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
   workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
+  onOpenFile?: (path: string) => void;
 }) {
   const styles = useStyles();
-  const screen = useWindowDimensions();
+  const viewport = useViewport();
   const scroll = useRef<ScrollView>(null);
   const atBottom = useRef(true);
   const agents = workstream?.team.agents ?? [];
@@ -210,13 +214,13 @@ export function Chat({workstream, messages, activity, userName, onSend, onOpenTh
 
   if (!threads.length) {
     // Placed from the window's height, not centred in what the composer leaves: it stays put as the composer grows.
-    return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((screen.height - TITLE_HEIGHT) / 2) - 80)}]}>
+    return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((viewport.height - TITLE_HEIGHT) / 2) - 80)}]}>
       <Text style={styles.emptyText}>Tell the team what to do.</Text>
     </View>;
   }
   const ending = threads[threads.length - 1].blocks;
   const newest = ending[ending.length - 1];
-  return <ScrollView ref={scroll} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
+  return <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
     onScroll={onScroll} scrollEventThrottle={32}
     onContentSizeChange={() => { if (atBottom.current) scroll.current?.scrollToEnd({animated: false}); }}>
     <View style={styles.column}>
@@ -224,7 +228,8 @@ export function Chat({workstream, messages, activity, userName, onSend, onOpenTh
         {thread.blocks.map((block, index) => (block.type === 'message'
           ? <Arrive key={block.key} fresh={fresh(block.key)}>
             <ChatMessage message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined} onOpenAgent={onOpenAgent} />
+              userName={userName} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />
           </Arrive>
           : <View key={block.key} style={styles.steps}>
             {block.steps.map(step => <Arrive key={step.key} fresh={fresh(step.key)}>
@@ -251,7 +256,6 @@ const useStyles = themed(colors => StyleSheet.create({
   content: {flex: 1, minWidth: 0},
   header: {height: 22, marginBottom: 1, fontSize: 13, lineHeight: 22, color: colors.muted},
   name: {fontSize: 15, fontWeight: '600', color: colors.text},
-  to: {fontWeight: '600', color: colors.link, backgroundColor: colors.mention, borderRadius: 4},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
@@ -267,12 +271,10 @@ const useStyles = themed(colors => StyleSheet.create({
   // A line down from the face of the message that set the team to work, with a node on it for each step.
   steps: {marginLeft: FACE / 2 - 0.5, paddingTop: 8, paddingLeft: GUTTER - FACE / 2 - 0.5, borderLeftWidth: 1, borderColor: colors.hairline},
   step: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, alignSelf: 'flex-start', maxWidth: '100%'},
-  node: {position: 'absolute', left: -(GUTTER - FACE / 2) - 3.5, top: 9.5, width: 7, height: 7, borderRadius: 3.5,
-    backgroundColor: colors.bg, borderWidth: 1.5, borderColor: colors.faint},
-  nodeLive: {left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, borderRadius: 5.5, borderWidth: 0, alignItems: 'center', justifyContent: 'center'},
+  node: {position: 'absolute', left: -(GUTTER - FACE / 2) - 4, top: 9, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
+  nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},
   stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveText: {color: colors.secondary},
-  pulse: {width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.working},
   empty: {flex: 1, alignItems: 'center'},
   emptyText: {fontSize: 15, color: colors.muted},
 }));
