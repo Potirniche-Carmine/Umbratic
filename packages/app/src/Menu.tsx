@@ -1,8 +1,9 @@
-import React, {useState, type ReactNode, type RefObject} from 'react';
+import React, {useEffect, useRef, useState, type ReactNode, type RefObject} from 'react';
 import {Pressable, StyleSheet, Text, View, useWindowDimensions, type GestureResponderEvent, type StyleProp, type ViewStyle} from 'react-native';
+import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
-import {hoverProps, secondaryProps} from './host';
+import {cursorStyle, hoverProps, noFocusRing, secondaryProps, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
 import {appleKeys} from './keys';
 import {Portal} from './Portal';
@@ -34,16 +35,16 @@ export function PopoverSheet({anchor, width, above, offset = 8, label, passive, 
   const place: ViewStyle = above ? {bottom: screen.height - anchor.y + offset, left} : {top: anchor.y + anchor.height + offset, left};
   return <>
     {!passive && <Pressable accessibilityLabel="Close menu" style={StyleSheet.absoluteFill} onPress={onClose} focusable={false} />}
-    <View accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width}, style]}>
+    <Appear origin={above ? 'bottom left' : 'top left'} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width}, style]}>
       {notch && !above && <View style={[styles.notch, {left: Math.max(12, Math.min(width - 24, anchor.x + anchor.width / 2 - left - 6))}]} />}
       {children}
-    </View>
+    </Appear>
   </>;
 }
 
 /**
  * A panel over the window beside `anchor`, closed by a click outside it or by Escape. `above` opens it upward, as
- * from the composer. A `passive` one (the mention list) leaves clicks and keys to the field that opened it.
+ * from the composer. A `passive` one (the card of a usage limit) leaves clicks and keys to what is under it.
  */
 export function Popover(props: PopoverProps) {
   return <Portal><PopoverSheet {...props} /></Portal>;
@@ -65,13 +66,46 @@ export function MenuRow({label, icon, selected, danger, right, onPress, onSecond
     <Pressable accessibilityRole="menuitem" accessibilityLabel={accessibilityLabel ?? label} accessibilityState={{selected}}
       onPress={event => (onSecondary && isControlClick(event) ? onSecondary() : onPress())}
       onLongPress={onSecondary} {...secondaryProps(onSecondary)}
-      style={[styles.row, typeof right === 'function' && {paddingRight: 46}, (selected || hovered) && {backgroundColor: selected ? colors.menuSelected : colors.menuField}]}>
+      style={[styles.row, typeof right === 'function' && {paddingRight: 58}, (selected || hovered) && {backgroundColor: selected ? colors.menuSelected : colors.menuField}]}>
       <View style={styles.rowIcon}>{icon ? <Icon name={icon} color={danger ? colors.danger : colors.secondary} size={15} /> : null}</View>
       <Text numberOfLines={1} selectable={false} style={[styles.rowText, danger && {color: colors.danger}]}>{label}</Text>
       {typeof right === 'function' ? null : right}
     </Pressable>
     {/* Beside the row rather than in it, so a press on it is not also a press on the row. */}
     {typeof right === 'function' && <View style={styles.accessory} pointerEvents="box-none">{right(hovered)}</View>}
+  </View>;
+}
+
+/**
+ * What sits at the right of a row that has options of its own: the three dots, there while the row is pointed at,
+ * and after them the row's `status` (a check, a dot) in a place of its own, so nothing moves when the dots come and
+ * go. The dots open a small menu beside them with `children`, as does `open` set by a secondary click on the row.
+ */
+export function RowOptions({name, hovered, open, onOpen, onClose, status, children}: {
+  name: string; hovered: boolean; open: boolean; onOpen: () => void; onClose: () => void; status?: ReactNode; children: ReactNode;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const more = useRef<View>(null);
+  const [over, setOver] = useState(false);
+  const [anchor, setAnchor] = useState<Rect | null>(null);
+  const shown = hovered || open;
+  useHoverCursor('pointer', over && shown);
+  useEffect(() => {
+    if (!open) { setAnchor(null); return; }
+    let wanted = true;
+    measure(more).then(rect => { if (wanted) setAnchor(rect); });
+    return () => { wanted = false; };
+  }, [open]);
+  return <View style={styles.options} pointerEvents="box-none">
+    <View ref={more} collapsable={false} pointerEvents={shown ? 'auto' : 'none'} style={{opacity: shown ? 1 : 0}}>
+      <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${name}`} accessibilityState={{expanded: open}} hitSlop={4}
+        onPress={onOpen} onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
+        style={({pressed}) => [styles.more, cursorStyle('pointer'), (over || open) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.7}]}>
+        <Icon name="more" color={colors.secondary} size={15} />
+      </Pressable>
+    </View>
+    <View style={styles.status} pointerEvents="none">{status}</View>
+    {open && anchor && <Popover anchor={anchor} width={172} offset={4} label={`Options for ${name}`} onClose={onClose} style={styles.sub}>{children}</Popover>}
   </View>;
 }
 
@@ -97,10 +131,14 @@ const useStyles = themed(colors => StyleSheet.create({
   notch: {position: 'absolute', top: -6.5, width: 12, height: 12, backgroundColor: colors.menu, transform: [{rotate: '45deg'}],
     borderTopWidth: StyleSheet.hairlineWidth, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder, borderTopLeftRadius: 2},
   row: {height: 29, marginHorizontal: 8, borderRadius: 6, flexDirection: 'row', alignItems: 'center', paddingRight: 11},
-  accessory: {position: 'absolute', right: 19, top: 0, bottom: 0, justifyContent: 'center'},
+  accessory: {position: 'absolute', right: 14, top: 0, bottom: 0, justifyContent: 'center'},
+  options: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  more: {width: 22, height: 20, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
+  status: {width: 18, height: 20, alignItems: 'center', justifyContent: 'center'},
+  sub: {paddingVertical: 5, borderRadius: 10},
   rowIcon: {width: 30, alignItems: 'center', justifyContent: 'center', paddingLeft: 2},
   rowText: {flex: 1, fontSize: 15, color: colors.text},
   accelerator: {fontSize: 13, color: colors.muted, marginLeft: 8},
   rule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.menuBorder, marginHorizontal: 8, marginVertical: 7},
-  heading: {fontSize: 12, fontWeight: '500', letterSpacing: 0.6, color: colors.muted, marginLeft: 16, marginTop: 17, marginBottom: 7},
+  heading: {fontSize: 12.5, fontWeight: '500', color: colors.muted, marginLeft: 18, marginTop: 14, marginBottom: 6},
 }));

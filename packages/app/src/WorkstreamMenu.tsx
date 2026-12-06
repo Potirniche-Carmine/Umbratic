@@ -1,27 +1,21 @@
 import React, {useEffect, useState} from 'react';
-import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {themed, useTheme} from './theme';
-import {Hoverable} from './controls';
 import {pressEscape} from './escape';
 import {desktop, keyProps, noFocusRing, pressedKey, type KeyInfo} from './host';
 import {Icon} from './Icon';
-import {MenuHeading, MenuRow, MenuRule, PopoverSheet, type Rect} from './Menu';
+import {MenuHeading, MenuRow, MenuRule, PopoverSheet, RowOptions, type Rect} from './Menu';
 import {Portal} from './Portal';
 import type {Workstream} from './protocol';
 
-/** What sits at the right of a workstream's row: a check on the open one, its unread count, an orange dot while
- * its team works, and, on hover, the three dots that offer Rename and Remove. */
-function Trailing({workstream, current, hovered, onOptions}: {workstream: Workstream; current: boolean; hovered: boolean; onOptions: () => void}) {
+/** What a workstream's row says at its right: a check on the open one, a yellow dot while its team works, a blue
+ * one when it has an answer not yet read. */
+function Status({workstream, current}: {workstream: Workstream; current: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
-  return <View style={styles.trailing}>
-    {hovered && <Hoverable accessibilityRole="button" accessibilityLabel={`Options for ${workstream.name}`} hitSlop={6} onPress={onOptions}
-      style={({hovered: over, pressed}) => [styles.more, over && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.7}]}>
-      <Icon name="more" color={colors.secondary} size={15} />
-    </Hoverable>}
-    {workstream.working && !current && <View style={styles.dot} />}
-    {workstream.unread > 0 && !current && <View style={styles.badge}><Text selectable={false} style={styles.badgeText}>{workstream.unread}</Text></View>}
-    {current && <Icon name="check" color={colors.text} size={16} stroke={2} />}
-  </View>;
+  if (current) return <Icon name="check" color={colors.text} size={16} stroke={2} />;
+  if (workstream.working) return <View style={[styles.dot, {backgroundColor: colors.working}]} />;
+  if (workstream.unread > 0) return <View style={[styles.dot, {backgroundColor: colors.unread}]} />;
+  return null;
 }
 
 type WorkstreamMenuProps = {
@@ -33,7 +27,7 @@ type WorkstreamMenuProps = {
 function WorkstreamMenuBody({anchor, workstreams, currentId, onSelect, onCreate, onRename, onRemove, onClose}: WorkstreamMenuProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [query, setQuery] = useState('');
-  const [options, setOptions] = useState<Workstream | null>(null);
+  const [options, setOptions] = useState<string | null>(null);
   const shown = workstreams.filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()));
   const [highlight, setHighlight] = useState<number | null>(null);
   useEffect(() => { setHighlight(query.trim() && shown.length ? 0 : null); }, [query, shown.length]);
@@ -51,14 +45,6 @@ function WorkstreamMenuBody({anchor, workstreams, currentId, onSelect, onCreate,
   };
   const desktopKeys = desktop ? keyProps(['ArrowDown', 'ArrowUp', 'Enter', 'Escape'], onKey) : {};
 
-  if (options) {
-    return <PopoverSheet anchor={anchor} width={255} offset={11} notch label={`Options for ${options.name}`} onClose={onClose}>
-      <MenuRow label={options.name} icon="chevronLeft" onPress={() => setOptions(null)} accessibilityLabel={`Back to workstreams from ${options.name}`} />
-      <MenuRule />
-      <MenuRow label="Rename…" icon="pencil" onPress={() => { onClose(); onRename(options); }} />
-      <MenuRow label="Remove…" icon="trash" danger onPress={() => { onClose(); onRemove(options); }} />
-    </PopoverSheet>;
-  }
   return <PopoverSheet anchor={anchor} width={255} offset={11} notch label="Workstreams" onClose={onClose} style={styles.panel}>
     <View style={styles.search}>
       <TextInput autoFocus {...noFocusRing} spellCheck={false} value={query} onChangeText={setQuery} placeholder="Search workstreams…" placeholderTextColor={colors.placeholder}
@@ -67,12 +53,16 @@ function WorkstreamMenuBody({anchor, workstreams, currentId, onSelect, onCreate,
         onKeyPress={event => { if (!desktop && onKey(pressedKey(event))) event.preventDefault(); }} {...desktopKeys} />
       <Icon name="search" color={colors.secondary} size={17} />
     </View>
-    <MenuHeading>WORKSTREAMS</MenuHeading>
+    <MenuHeading>Workstreams</MenuHeading>
     <ScrollView {...noFocusRing} style={styles.list} keyboardShouldPersistTaps="handled">
       {shown.map((item, index) => <MenuRow key={item.id} label={item.name} selected={highlight === index || (highlight === null && item.id === currentId)}
-        onPress={() => pick(item.id)} onSecondary={() => setOptions(item)}
+        onPress={() => pick(item.id)} onSecondary={() => setOptions(item.id)}
         accessibilityLabel={`${item.name}${item.working ? ', working' : ''}${item.unread ? `, ${item.unread} unread` : ''}`}
-        right={hovered => <Trailing workstream={item} current={item.id === currentId} hovered={hovered} onOptions={() => setOptions(item)} />} />)}
+        right={hovered => <RowOptions name={item.name} hovered={hovered} open={options === item.id} onOpen={() => setOptions(item.id)} onClose={() => setOptions(null)}
+          status={<Status workstream={item} current={item.id === currentId} />}>
+          <MenuRow label="Rename…" icon="pencil" onPress={() => { onClose(); onRename(item); }} />
+          <MenuRow label="Remove…" icon="trash" danger onPress={() => { onClose(); onRemove(item); }} />
+        </RowOptions>} />)}
     </ScrollView>
     <MenuRule />
     <MenuRow label="New workstream" icon="plus" onPress={() => { onClose(); onCreate(); }} />
@@ -80,7 +70,7 @@ function WorkstreamMenuBody({anchor, workstreams, currentId, onSelect, onCreate,
 }
 
 /** The menu under the workstream's name: a search field, the folder's workstreams, and New workstream. A secondary
- * click on a row, or its three dots, turns the menu into that row's options. */
+ * click on a row, or its three dots, opens that row's options: Rename and Remove. */
 export function WorkstreamMenu(props: WorkstreamMenuProps) {
   return <Portal><WorkstreamMenuBody {...props} /></Portal>;
 }
@@ -90,9 +80,5 @@ const useStyles = themed(colors => StyleSheet.create({
   list: {maxHeight: 280},
   search: {flexDirection: 'row', alignItems: 'center', height: 34, marginHorizontal: 11, borderRadius: 8, backgroundColor: colors.menuField, paddingLeft: 10, paddingRight: 10},
   searchInput: {flex: 1, minWidth: 0, fontSize: 14.5, color: colors.text, height: 22, paddingVertical: 0, paddingHorizontal: 0, backgroundColor: 'transparent', borderWidth: 0},
-  trailing: {flexDirection: 'row', alignItems: 'center', gap: 6},
-  more: {width: 22, height: 20, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
-  dot: {width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.working, marginRight: 3},
-  badge: {minWidth: 19, height: 19, borderRadius: 9.5, paddingHorizontal: 5, backgroundColor: colors.menuSelected, alignItems: 'center', justifyContent: 'center', marginRight: -2},
-  badgeText: {fontSize: 11.5, color: colors.tagText},
+  dot: {width: 8, height: 8, borderRadius: 4},
 }));

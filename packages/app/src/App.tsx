@@ -11,7 +11,7 @@ import {keyProps} from './host';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {measure, type Rect} from './Menu';
 import {PortalHost} from './Portal';
-import type {Workstream} from './protocol';
+import type {Folder, Workstream} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {activeChords, binding, bindingError, rebind, shortcutAction, withShortcut, type ShortcutEvent} from './shortcuts';
@@ -26,7 +26,7 @@ type Menu = {kind: 'folder' | 'workstream'; anchor: Rect};
 type DialogState =
   | {kind: 'newWorkstream'}
   | {kind: 'renameWorkstream' | 'removeWorkstream'; workstream: Workstream}
-  | {kind: 'renameFolder' | 'removeFolder'}
+  | {kind: 'renameFolder' | 'removeFolder'; folder: Folder}
   | {kind: 'profile'}
   | {kind: 'browse'; files?: boolean; start?: string; choose: (path: string) => void};
 
@@ -246,7 +246,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     {menu?.kind === 'folder' && snapshot && <FolderMenu anchor={menu.anchor} folders={snapshot.folders} currentId={folder?.id ?? null}
       chords={{add: binding('folder.add', overrides), settings: binding('settings.open', overrides)}}
       onClose={() => setMenu(null)} onSelect={id => { setSettingsAt(null); actions.openFolder(id); }} onAdd={browseFolders}
-      onRename={() => setDialog({kind: 'renameFolder'})} onRemove={() => setDialog({kind: 'removeFolder'})}
+      onRename={item => setDialog({kind: 'renameFolder', folder: item})} onRemove={item => setDialog({kind: 'removeFolder', folder: item})}
       onConnections={() => openSettings('connections')} onSettings={() => openSettings('general')} />}
 
     {dialog?.kind === 'newWorkstream' && folder && <PromptDialog title="New workstream" placeholder="Name" confirm="Create" onClose={close}
@@ -255,10 +255,10 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
       onSubmit={name => actions.renameWorkstream(dialog.workstream.id, name)} />}
     {dialog?.kind === 'removeWorkstream' && <ConfirmDialog title={`Remove ${dialog.workstream.name}?`} confirm="Remove" onClose={close}
       body="Its chat goes with it." onConfirm={() => actions.removeWorkstream(dialog.workstream.id)} />}
-    {dialog?.kind === 'renameFolder' && folder && <PromptDialog title="Rename folder" initial={folder.name} confirm="Rename" onClose={close}
-      onSubmit={name => actions.renameFolder(folder.id, name)} />}
-    {dialog?.kind === 'removeFolder' && folder && <ConfirmDialog title={`Remove ${folder.name}?`} confirm="Remove" onClose={close}
-      body="It comes off the list with its workstreams. Nothing on disk is touched." onConfirm={() => actions.removeFolder(folder.id)} />}
+    {dialog?.kind === 'renameFolder' && <PromptDialog title="Rename folder" initial={dialog.folder.name} confirm="Rename" onClose={close}
+      onSubmit={name => actions.renameFolder(dialog.folder.id, name)} />}
+    {dialog?.kind === 'removeFolder' && <ConfirmDialog title={`Remove ${dialog.folder.name}?`} confirm="Remove" onClose={close}
+      body="It comes off the list with its workstreams. Nothing on disk is touched." onConfirm={() => actions.removeFolder(dialog.folder.id)} />}
     {dialog?.kind === 'profile' && <PromptDialog title="Your name" initial={settings.userName} placeholder="Your name" confirm="Save" allowEmpty onClose={close}
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
