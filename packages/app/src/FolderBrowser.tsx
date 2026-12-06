@@ -1,11 +1,11 @@
 import React, {useEffect, useState} from 'react';
-import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
-import {Dialog, dialogInput} from './Dialog';
-import {pressEscape} from './escape';
-import {noFocusRing, pressedKey} from './host';
+import {DialogSheet, SingleLineInput} from './Dialog';
+import {noFocusRing} from './host';
 import {Icon} from './Icon';
+import {Portal} from './Portal';
 import type {Browse, BrowseEntry} from './protocol';
 
 /** A path inside `root`, written from `root`. */
@@ -15,14 +15,12 @@ export function relativePath(root: string, path: string): string {
   return path.startsWith(`${base}/`) || path.startsWith(`${base}\\`) ? path.slice(base.length + 1) : path;
 }
 
-/**
- * Moves through the folders on this computer with the engine's `browse`, the same on every host. In folder mode it
- * ends with Use this folder; with `files` it lists files too and a file is chosen by pressing it.
- */
-export function FolderBrowser({start, files, browse, onChoose, onClose}: {
+type FolderBrowserProps = {
   start?: string; files?: boolean; browse: (path?: string, files?: boolean) => Promise<Browse>;
   onChoose: (path: string) => void; onClose: () => void;
-}) {
+};
+
+function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrowserProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [listing, setListing] = useState<Browse | null>(null);
   const [field, setField] = useState(start ?? '');
@@ -36,17 +34,15 @@ export function FolderBrowser({start, files, browse, onChoose, onClose}: {
     if (entry.folder) go(entry.path);
     else { onClose(); onChoose(entry.path); }
   };
-  return <Dialog title={files ? 'Choose a file' : 'Choose a folder'} onClose={onClose} style={styles.card} actions={<>
+  return <DialogSheet title={files ? 'Choose a file' : 'Choose a folder'} onClose={onClose} style={styles.card} actions={<>
     <Text accessibilityRole={error ? 'alert' : undefined} numberOfLines={2} style={styles.error}>{error ?? ''}</Text>
     <Button label="Cancel" onPress={onClose} />
     {!files && <Button label="Use this folder" primary disabled={!listing} onPress={() => { if (listing) { onClose(); onChoose(listing.path); } }} />}
   </>}>
     <View style={styles.pathRow}>
       <Button label="Up" icon="up" disabled={!listing?.parent} onPress={() => go(listing?.parent ?? undefined)} accessibilityLabel="Up to the parent folder" />
-      <TextInput {...noFocusRing} value={field} onChangeText={setField} onSubmitEditing={() => go(field)} accessibilityLabel="Path"
-        autoCorrect={false} autoCapitalize="none" spellCheck={false}
-        onKeyPress={event => { if (pressedKey(event).key === 'Escape') pressEscape(); }}
-        style={[styles.input, styles.path]} />
+      <SingleLineInput value={field} onChangeText={setField} onSubmitEditing={() => go(field)} accessibilityLabel="Path"
+        autoCorrect={false} autoCapitalize="none" spellCheck={false} style={styles.path} />
     </View>
     <ScrollView {...noFocusRing} style={styles.list} contentContainerStyle={styles.listContent} keyboardShouldPersistTaps="handled">
       {listing?.entries.map(entry => <Hoverable key={entry.path} accessibilityRole="button"
@@ -58,11 +54,18 @@ export function FolderBrowser({start, files, browse, onChoose, onClose}: {
       </Hoverable>)}
       {listing && !listing.entries.length && <Text style={styles.nothing}>{files ? 'Nothing here.' : 'No folders here.'}</Text>}
     </ScrollView>
-  </Dialog>;
+  </DialogSheet>;
+}
+
+/**
+ * Moves through the folders on this computer with the engine's `browse`, the same on every host. In folder mode it
+ * ends with Use this folder; with `files` it lists files too and a file is chosen by pressing it.
+ */
+export function FolderBrowser(props: FolderBrowserProps) {
+  return <Portal><FolderBrowserBody {...props} /></Portal>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  input: dialogInput(colors),
   card: {width: 520, height: 460, maxHeight: '90%'},
   pathRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
   path: {flex: 1},

@@ -181,6 +181,8 @@ export function useEngine(props: EngineProps | undefined) {
     install(provider: ProviderId) { call('providers.install', {provider}).catch(fail); },
     update(provider: ProviderId) { call('providers.update', {provider}).catch(fail); },
     signIn(provider: ProviderId) { call('providers.signIn', {provider}).catch(fail); },
+    /** Sends an authentication code from the browser to a CLI waiting for one during sign-in. */
+    submitCode(provider: ProviderId, code: string) { return call('providers.submitCode', {provider, code}).then(() => undefined, cause => { fail(cause); throw cause; }); },
     /** Has the engine ask a CLI for its usage limits again. */
     askLimits(provider: ProviderId) { call('providers.limits', {provider}).catch(fail); },
     /** Stops an install, an update or a sign-in. */

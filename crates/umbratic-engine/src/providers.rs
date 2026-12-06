@@ -174,9 +174,9 @@ impl Paths {
         Some((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
     }
 
-    /// A long-running command with its output piped, such as a CLI's sign-in.
+    /// A long-running command with piped stdin and output, such as a CLI's sign-in.
     pub fn spawn(&self, program: &Path, arguments: &[&str]) -> std::io::Result<tokio::process::Child> {
-        self.command(program).args(arguments).spawn()
+        self.command(program).args(arguments).stdin(Stdio::piped()).spawn()
     }
 }
 
@@ -237,6 +237,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         can_sign_in: facts.sign_in_arguments.is_some(),
         busy: None,
         link: None,
+        needs_code: false,
         error: None,
         limits: Vec::new(),
         tells_limits: tells_limits(id),

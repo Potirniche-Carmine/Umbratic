@@ -10,6 +10,7 @@
   },
   "scripts": {
     "start": "react-native start",
+    "postinstall": "node scripts/patch-rnsvg.mjs",
     "engine": "cargo run -p umbratic-engine --",
     "macos": "bash scripts/run-macos.sh",
     "preview": "node apps/web/build.mjs && cargo run --release -p umbratic-engine -- --web build/web --port 4317",

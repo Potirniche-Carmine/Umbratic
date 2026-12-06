@@ -18,28 +18,35 @@ export function measure(ref: RefObject<View | null>): Promise<Rect> {
   });
 }
 
-/**
- * A panel over the window beside `anchor`, closed by a click outside it or by Escape. `above` opens it upward, as
- * from the composer. A `passive` one (the mention list) leaves clicks and keys to the field that opened it.
- */
-export function Popover({anchor, width, above, offset = 8, label, passive, notch, onClose, style, children}: {
+type PopoverProps = {
   anchor: Rect; width: number; above?: boolean; offset?: number; label: string; passive?: boolean;
   /** A small arrow on the panel's top edge, pointing up at the middle of the anchor, as a title bar menu has. */
   notch?: boolean; onClose: () => void;
   style?: StyleProp<ViewStyle>; children: ReactNode;
-}) {
+};
+
+/** Popover chrome rendered inside an already-open Portal layer. */
+export function PopoverSheet({anchor, width, above, offset = 8, label, passive, notch, onClose, style, children}: PopoverProps) {
   const styles = useStyles();
   const screen = useWindowDimensions();
   useEscape(onClose, !passive);
   const left = Math.max(8, Math.min(anchor.x, screen.width - width - 8));
   const place: ViewStyle = above ? {bottom: screen.height - anchor.y + offset, left} : {top: anchor.y + anchor.height + offset, left};
-  return <Portal>
+  return <>
     {!passive && <Pressable accessibilityLabel="Close menu" style={StyleSheet.absoluteFill} onPress={onClose} focusable={false} />}
     <View accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width}, style]}>
       {notch && !above && <View style={[styles.notch, {left: Math.max(12, Math.min(width - 24, anchor.x + anchor.width / 2 - left - 6))}]} />}
       {children}
     </View>
-  </Portal>;
+  </>;
+}
+
+/**
+ * A panel over the window beside `anchor`, closed by a click outside it or by Escape. `above` opens it upward, as
+ * from the composer. A `passive` one (the mention list) leaves clicks and keys to the field that opened it.
+ */
+export function Popover(props: PopoverProps) {
+  return <Portal><PopoverSheet {...props} /></Portal>;
 }
 
 /** A Control-click, which a Mac takes as the secondary click. */

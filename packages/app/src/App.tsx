@@ -179,7 +179,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   }, [wanted, recording]);
 
   const tip = (label: string, id: string) => withShortcut(label, id, overrides, mac);
-  const providerActions = {onRefresh: actions.refreshProviders, onInstall: actions.install, onUpdate: actions.update, onSignIn: actions.signIn, onCancel: actions.cancel};
+  const providerActions = {onRefresh: actions.refreshProviders, onInstall: actions.install, onUpdate: actions.update, onSignIn: actions.signIn, onSubmitCode: actions.submitCode, onCancel: actions.cancel};
   const onTeamEditor = useCallback((open: boolean) => setTeamOpen(open), []);
 
   let body: React.ReactNode;

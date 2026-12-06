@@ -376,6 +376,76 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     Style edges{xaml_typename<Controls::Grid>()};
     edges.Setters().Append(Setter{Controls::Grid::BackgroundSizingProperty(), box_value(Controls::BackgroundSizing::OuterBorderEdge)});
     Application::Current().Resources().Insert(box_value(xaml_typename<Controls::Grid>()), edges);
+    // Strip WinUI's default TextBox border, hover fill, focus underline, min-height and clear button so React Native
+    // controls input framing, padding and vertical alignment uniformly across macOS and Windows.
+    auto textBoxStyle = Markup::XamlReader::Load(LR"(
+      <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             TargetType="TextBox">
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Foreground" Value="{ThemeResource TextControlForeground}" />
+        <Setter Property="SelectionHighlightColor" Value="{ThemeResource TextControlSelectionHighlightColor}" />
+        <Setter Property="FontFamily" Value="{ThemeResource ContentControlThemeFontFamily}" />
+        <Setter Property="ScrollViewer.HorizontalScrollMode" Value="Auto" />
+        <Setter Property="ScrollViewer.VerticalScrollMode" Value="Auto" />
+        <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Hidden" />
+        <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto" />
+        <Setter Property="ScrollViewer.IsDeferredScrollingEnabled" Value="False" />
+        <Setter Property="UseSystemFocusVisuals" Value="False" />
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="TextBox">
+              <Border x:Name="BorderElement"
+                      Background="{TemplateBinding Background}"
+                      BorderBrush="{TemplateBinding BorderBrush}"
+                      BorderThickness="{TemplateBinding BorderThickness}"
+                      CornerRadius="{TemplateBinding CornerRadius}">
+                <Grid>
+                  <VisualStateManager.VisualStateGroups>
+                    <VisualStateGroup x:Name="CommonStates">
+                      <VisualState x:Name="Normal" />
+                      <VisualState x:Name="PointerOver" />
+                      <VisualState x:Name="Focused" />
+                      <VisualState x:Name="Disabled">
+                        <Storyboard>
+                          <DoubleAnimation Storyboard.TargetName="ContentElement" Storyboard.TargetProperty="Opacity" To="0.5" Duration="0" />
+                        </Storyboard>
+                      </VisualState>
+                    </VisualStateGroup>
+                  </VisualStateManager.VisualStateGroups>
+                  <ScrollViewer x:Name="ContentElement"
+                                HorizontalScrollMode="{TemplateBinding ScrollViewer.HorizontalScrollMode}"
+                                HorizontalScrollBarVisibility="{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}"
+                                VerticalScrollMode="{TemplateBinding ScrollViewer.VerticalScrollMode}"
+                                VerticalScrollBarVisibility="{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}"
+                                IsHorizontalRailEnabled="{TemplateBinding ScrollViewer.IsHorizontalRailEnabled}"
+                                IsVerticalRailEnabled="{TemplateBinding ScrollViewer.IsVerticalRailEnabled}"
+                                IsDeferredScrollingEnabled="{TemplateBinding ScrollViewer.IsDeferredScrollingEnabled}"
+                                Padding="{TemplateBinding Padding}"
+                                Foreground="{TemplateBinding Foreground}"
+                                IsTabStop="False"
+                                AutomationProperties.AccessibilityView="Raw"
+                                ZoomMode="Disabled" />
+                  <TextBlock x:Name="PlaceholderTextContentPresenter"
+                             Foreground="{TemplateBinding PlaceholderForeground}"
+                             Padding="{TemplateBinding Padding}"
+                             Text="{TemplateBinding PlaceholderText}"
+                             TextAlignment="{TemplateBinding TextAlignment}"
+                             TextWrapping="{TemplateBinding TextWrapping}"
+                             IsHitTestVisible="False" />
+                </Grid>
+              </Border>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+    )").as<Style>();
+    Application::Current().Resources().Insert(box_value(xaml_typename<Controls::TextBox>()), textBoxStyle);
 
     WNDCLASSEXW cls{sizeof(WNDCLASSEXW)};
     cls.lpfnWndProc = WindowProcedure;
@@ -389,7 +459,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (!window) check_win32(GetLastError());
     umbratic::windows::mainWindow = window;
     auto dpi = GetDpiForWindow(window);
-    SetWindowPos(window, nullptr, 0, 0, MulDiv(1028, dpi, 96), MulDiv(636, dpi, 96), SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    int initialWidth = MulDiv(1028, dpi, 96);
+    int initialHeight = MulDiv(636, dpi, 96);
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+      int workW = monitor.rcWork.right - monitor.rcWork.left;
+      int workH = monitor.rcWork.bottom - monitor.rcWork.top;
+      initialWidth = (std::min)(initialWidth, workW);
+      initialHeight = (std::min)(initialHeight, workH);
+      int x = monitor.rcWork.left + (workW - initialWidth) / 2;
+      int y = monitor.rcWork.top + (workH - initialHeight) / 2;
+      SetWindowPos(window, nullptr, x, y, initialWidth, initialHeight, SWP_NOZORDER | SWP_FRAMECHANGED);
+    } else {
+      SetWindowPos(window, nullptr, 0, 0, initialWidth, initialHeight, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
 
     islandSurface = Controls::Grid{};
     island = DesktopWindowXamlSource{};
