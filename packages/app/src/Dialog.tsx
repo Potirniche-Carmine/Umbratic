@@ -44,7 +44,8 @@ export function SingleLineInput({style, inputStyle, spellCheck = false, onFocus,
   const [focused, setFocused] = useState(false);
   const ref = useRef<TextInput>(null);
   const desktopKeys = desktop ? keyProps(['Escape'], () => pressEscape()) : {};
-  return <Pressable focusable={false} onPress={() => ref.current?.focus()}
+  // The box only hands a click to its field: Tab goes from field to field, past it.
+  return <Pressable focusable={false} tabIndex={-1} onPress={() => ref.current?.focus()}
     style={[styles.inputBox, focused && {borderColor: colors.muted}, style]}>
     <TextInput ref={ref} {...noFocusRing} spellCheck={spellCheck} placeholderTextColor={colors.faint}
       {...props} {...desktopKeys}

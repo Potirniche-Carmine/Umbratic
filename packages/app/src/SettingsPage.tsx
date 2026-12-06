@@ -1,4 +1,4 @@
-import React, {useState, type ReactNode} from 'react';
+import React, {useEffect, useState, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {Logo, ProviderList, type ProviderActions} from './Connect';
@@ -7,7 +7,8 @@ import {useEscape} from './escape';
 import {copyText, noFocusRing, openLink} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
-import type {Settings, Snapshot, Theme} from './protocol';
+import type {ProviderId, Settings, Snapshot, Theme} from './protocol';
+import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {ACCESS} from './team';
 import {themed, useTheme} from './theme';
@@ -30,10 +31,13 @@ export type Recording = {id: string; refusal: string | null};
 
 /**
  * Settings, over the whole window under the title bar: the sections at the left, their rows at the right. Every
- * control saves at once; a change the engine refuses is taken back and the reason shown above the rows.
+ * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
+ * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export function SettingsPage({section, onSection, settings, error, snapshot, working, recording, onRecord, onSet, providers, onEditProfile, onClose}: {
+export function SettingsPage({section, onSection, provider, onProvider, settings, error, snapshot, working, recording, onRecord, onSet, providers, extensions, onAskLimits, onEditProfile, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
+  /** The CLI whose page is open in Connections. */
+  provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
   settings: Settings; error: string | null; snapshot: Snapshot;
   /** A team is at work somewhere: a restart to update asks first. */
   working: boolean;
@@ -41,13 +45,23 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
   onSet: (change: Partial<Settings>) => void;
   /** What Connections does with the CLIs. Its refresh ends when the engine has looked. */
   providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
+  extensions: ExtensionActions; onAskLimits: (id: ProviderId) => void;
   onEditProfile?: () => void;
   onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   useEscape(onClose);
+  const opened = section === 'connections' ? snapshot.providers.find(item => item.id === provider) ?? null : null;
+  useEscape(() => onProvider(null), !!opened);
+  /** Why a change on a CLI's page did not take. */
+  const [refused, setRefused] = useState<string | null>(null);
+  useEffect(() => {
+    if (!refused) return;
+    const timer = setTimeout(() => setRefused(null), 8000);
+    return () => clearTimeout(timer);
+  }, [refused]);
   const title = SECTION_LABELS.find(item => item.id === section)!.label;
-  const choose = (next: SettingsSection) => { onRecord(null); onSection(next); };
+  const choose = (next: SettingsSection) => { onRecord(null); onProvider(null); onSection(next); };
 
   let body: ReactNode = null;
   if (section === 'general') {
@@ -74,10 +88,12 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
         <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
       </Row>
     </Group>;
+  } else if (opened) {
+    body = <ProviderPage key={opened.id} provider={opened} actions={providers} extensions={extensions} onAskLimits={onAskLimits} onError={setRefused} />;
   } else if (section === 'connections') {
     body = <>
       <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
-      <ProviderList providers={snapshot.providers} {...providers} />
+      <ProviderList providers={snapshot.providers} {...providers} onOpen={onProvider} />
       <View style={[styles.footer, styles.afterList]}><LookAgain look={() => providers.onRefresh(true)} /></View>
     </>;
   } else if (section === 'appearance') {
@@ -132,11 +148,18 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
         <Text selectable={false} style={[styles.navText, item.id === section && styles.navTextOn]}>{item.label}</Text>
       </Hoverable>)}
     </View>
-    <ScrollView key={section} {...noFocusRing} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
+    <ScrollView key={opened ? opened.id : section} {...noFocusRing} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
       <View style={styles.column}>
         <View style={styles.head}>
-          <Text accessibilityRole="header" style={styles.title}>{title}</Text>
-          {!!error && <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text>}
+          {opened ? <View style={styles.crumbs}>
+            <Hoverable accessibilityRole="button" accessibilityLabel="Back to Connections" onPress={() => onProvider(null)}
+              style={({hovered}) => (hovered ? {opacity: 0.6} : null)}>
+              <Text selectable={false} style={[styles.title, styles.crumb]}>{title}</Text>
+            </Hoverable>
+            <Icon name="chevronRight" color={colors.faint} size={18} stroke={2} />
+            <Text accessibilityRole="header" numberOfLines={1} style={[styles.title, styles.here]}>{opened.name}</Text>
+          </View> : <Text accessibilityRole="header" style={styles.title}>{title}</Text>}
+          {!!(error ?? (opened && refused)) && <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error ?? refused}</Text>}
         </View>
         {body}
       </View>
@@ -261,6 +284,9 @@ const useStyles = themed(colors => StyleSheet.create({
   column: {width: '100%', maxWidth: 640},
   head: {flexDirection: 'row', alignItems: 'center', gap: 16, height: 30, marginBottom: 18},
   title: {fontSize: 22, fontWeight: '600', color: colors.text},
+  crumbs: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},
+  crumb: {color: colors.muted},
+  here: {flexShrink: 1},
   error: {flex: 1, fontSize: 12.5, lineHeight: 15, color: colors.danger, textAlign: 'right'},
   lead: {fontSize: 13.5, lineHeight: 19, color: colors.secondary, marginBottom: 14},
   group: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, marginBottom: 18, backgroundColor: colors.raised},

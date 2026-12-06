@@ -11,7 +11,7 @@ import {keyProps} from './host';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {measure, type Rect} from './Menu';
 import {PortalHost} from './Portal';
-import type {Folder, Workstream} from './protocol';
+import type {Folder, ProviderId, Workstream} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {activeChords, binding, bindingError, rebind, shortcutAction, withShortcut, type ShortcutEvent} from './shortcuts';
@@ -76,6 +76,8 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   }, [settings.panelWidth]);
   const [panelView, setPanelView] = useState<PanelView>({kind: 'roster'});
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
+  /** The CLI whose page is open in Settings › Connections. */
+  const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
   const [teamOpen, setTeamOpen] = useState(false);
   const composer = useRef<ComposerHandle>(null);
@@ -107,7 +109,9 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const notice = status === 'reconnecting' ? 'Reconnecting…' : null;
   const close = () => setDialog(null);
   const browseFolders = () => setDialog({kind: 'browse', start: snapshot?.home, choose: path => actions.addFolder(path)});
-  const openSettings = (section: SettingsSection) => { setMenu(null); setDialog(null); setSettingsAt(section); };
+  const openSettings = (section: SettingsSection, provider: ProviderId | null = null) => {
+    setMenu(null); setDialog(null); setProviderAt(provider); setSettingsAt(section);
+  };
   const openThreads = useCallback((runId: string) => { setPanelView({kind: 'threads', runId}); setPanelOpen(true); }, []);
   const openAgent = useCallback((handle: string, runId?: string) => {
     setPanelView({kind: 'agent', handle, runId});
@@ -123,7 +127,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     if (event.chord === 'Escape') { pressEscape(); return; }
     const action = shortcutAction(event, overrides);
     if (!action) return;
-    if (action.id === 'settings.open') { openSettings(settingsAt ?? 'general'); return; }
+    if (action.id === 'settings.open') { openSettings(settingsAt ?? 'general', settingsAt ? providerAt : null); return; }
     if (action.id === 'shortcuts.open') { openSettings('keyboard'); return; }
     if (!inMain || settingsAt) return;
     switch (action.id) {
@@ -183,12 +187,14 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
 
   const tip = (label: string, id: string) => withShortcut(label, id, overrides, mac);
   const providerActions = {onRefresh: actions.refreshProviders, onInstall: actions.install, onUpdate: actions.update, onSignIn: actions.signIn, onSubmitCode: actions.submitCode, onCancel: actions.cancel};
+  const extensions = useMemo(() => ({load: actions.extensions, change: actions.extend}), [actions]);
   const onTeamEditor = useCallback((open: boolean) => setTeamOpen(open), []);
 
   let body: React.ReactNode;
   if (!snapshot) body = <Centered>{status === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</Centered>;
   else if (settingsAt) {
-    body = <SettingsPage section={settingsAt} onSection={setSettingsAt} settings={settings} error={settingsError} snapshot={snapshot}
+    body = <SettingsPage section={settingsAt} onSection={setSettingsAt} provider={providerAt} onProvider={setProviderAt}
+      extensions={extensions} onAskLimits={actions.askLimits} settings={settings} error={settingsError} snapshot={snapshot}
       working={snapshot.workstreams.some(item => item.working)} recording={recording} onRecord={id => setRecording(id ? {id, refusal: null} : null)}
       onSet={actions.setSettings} providers={providerActions} onEditProfile={() => setDialog({kind: 'profile'})}
       onClose={() => { setRecording(null); setSettingsAt(null); }} />;
@@ -211,7 +217,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
           savedWidth={settings.composerWidth} onSaveWidth={composerWidth => actions.setSettings({composerWidth})}
           tips={{send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`, stop: tip('Stop the team', 'run.stop'), team: tip('Edit team', 'team.edit')}}
           onSend={actions.send} onStop={actions.stop} onSetTeam={team => actions.setTeam(workstream.id, team)} onTeamEditor={onTeamEditor}
-          onAskLimits={actions.askLimits}
+          onAskLimits={actions.askLimits} onOpenProvider={id => openSettings('connections', id)}
           onPickFile={insert => setDialog({kind: 'browse', files: true, start: folder.path, choose: path => insert(relativePath(folder.path, path))})} />}
       </View>
       {workstream && <ThreadsPanel open={panelOpen} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents}

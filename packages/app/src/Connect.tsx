@@ -2,7 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Path} from 'react-native-svg';
 import {themed, useTheme} from './theme';
-import {Button, CommandBox} from './controls';
+import {AnimatedChevron, Button, CommandBox, Hoverable} from './controls';
 import {Dialog, SingleLineInput} from './Dialog';
 import {copyText, noFocusRing, onReturn, openLink} from './host';
 import type {Provider, ProviderId} from './protocol';
@@ -22,12 +22,13 @@ function terminalCommand(provider: Provider): string {
 /**
  * One CLI: its mark, its name over a dot and a line that say how it stands, and at the right what it needs next. The
  * row is the same height and its name and line are in the same place whatever it says, so nothing moves when a CLI
- * changes.
+ * changes. With `onOpen`, the row of an installed CLI is pressed to open its page.
  */
-function ProviderRow({provider, last, onDetails, onInstall, onUpdate, onSignIn, onSubmitCode, onCancel}: {
-  provider: Provider; last: boolean; onDetails: () => void;
+function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, onSignIn, onSubmitCode, onCancel}: {
+  provider: Provider; last: boolean; onDetails: () => void; onOpen?: () => void;
 } & Omit<ProviderActions, 'onRefresh'>) {
   const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
   const [code, setCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const busy = provider.busy;
@@ -65,8 +66,8 @@ function ProviderRow({provider, last, onDetails, onInstall, onUpdate, onSignIn, 
       : <Button label="Sign in…" primary style={styles.next} onPress={onDetails} accessibilityLabel={`How to sign in to ${provider.name}`} />;
     actions = <>{details}{next}</>;
   }
-  return <View style={[styles.providerWrap, last && {borderBottomWidth: 0}]}>
-    <View style={styles.provider}>
+  const opens = onOpen && provider.installed ? onOpen : undefined;
+  const row = <>
       <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' || provider.id === 'grok' ? colors.text : undefined} /></View>
       <View style={styles.copy}>
         <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
@@ -77,7 +78,13 @@ function ProviderRow({provider, last, onDetails, onInstall, onUpdate, onSignIn, 
         </View>
       </View>
       <View style={styles.actions}>{actions}</View>
-    </View>
+      {opens ? <AnimatedChevron hovered={hovered} color={colors.faint} activeColor={colors.text} size={14} /> : null}
+  </>;
+  return <View style={[styles.providerWrap, last && {borderBottomWidth: 0}]}>
+    {opens ? <Hoverable accessibilityRole="button" accessibilityLabel={`${provider.name}: its plugins, connectors and skills`} onPress={opens}
+      onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+      style={state => [styles.provider, state.hovered && {backgroundColor: colors.fill}]}>{row}</Hoverable>
+      : <View style={styles.provider}>{row}</View>}
     {waitingForCode ? <View style={styles.codeRow}>
       <SingleLineInput autoFocus value={code} onChangeText={setCode} placeholder="Paste authentication code…"
         accessibilityLabel={`Authentication code for ${provider.name}`}
@@ -113,9 +120,9 @@ export type ProviderActions = {
 /**
  * The CLIs in a framed list, each with what it needs next. The Connect screen and Settings both show it. While it is
  * on screen it looks again as it appears and each time the person comes back to Umbratic, so what they did in a
- * terminal or a browser shows without a button.
+ * terminal or a browser shows without a button. With `onOpen`, a row opens its CLI's page.
  */
-export function ProviderList({providers, onRefresh, ...actions}: {providers: Provider[]} & ProviderActions) {
+export function ProviderList({providers, onRefresh, onOpen, ...actions}: {providers: Provider[]; onOpen?: (id: ProviderId) => void} & ProviderActions) {
   const styles = useStyles();
   const [details, setDetails] = useState<ProviderId | null>(null);
   const refresh = useRef(onRefresh);
@@ -128,7 +135,7 @@ export function ProviderList({providers, onRefresh, ...actions}: {providers: Pro
   const explained = providers.find(provider => provider.id === details && !provider.busy && (provider.error || !provider.signedIn));
   return <View style={styles.list}>
     {providers.map((provider, index) => <ProviderRow key={provider.id} provider={provider} last={index === providers.length - 1}
-      onDetails={() => setDetails(provider.id)} {...actions} />)}
+      onDetails={() => setDetails(provider.id)} onOpen={onOpen && (() => onOpen(provider.id))} {...actions} />)}
     {explained ? <ProviderDetails provider={explained} onClose={() => setDetails(null)} /> : null}
   </View>;
 }

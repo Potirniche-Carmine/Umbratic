@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Engine, type EngineStatus} from './engine';
-import type {Activity, Message, Methods, ProviderId, Settings, Snapshot, Step, TeamChoice, Workstream} from './protocol';
+import type {Activity, Extend, Message, Methods, ProviderId, Settings, Snapshot, Step, TeamChoice, Workstream} from './protocol';
 
 /** Where the engine listens and the key of this launch, as the host got them from the engine's first line. */
 export type EngineProps = {url: string; key: string};
@@ -187,6 +187,10 @@ export function useEngine(props: EngineProps | undefined) {
     askLimits(provider: ProviderId) { call('providers.limits', {provider}).catch(fail); },
     /** Stops an install, an update or a sign-in. */
     cancel(provider: ProviderId) { call('providers.cancel', {provider}).catch(fail); },
+    /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
+    extensions(provider: ProviderId) { return call('providers.extensions', {provider}); },
+    /** One change to a CLI's plugins or connectors, made by its own command; the lists as they are after it. */
+    extend(change: Extend) { return call('providers.extend', change); },
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
     dismissError() { setError(null); },
     /**

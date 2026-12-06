@@ -46,13 +46,15 @@ export const Composer = forwardRef<ComposerHandle, {
   onPickFile: (insert: (relative: string) => void) => void;
   /** Usage-limit rings rendered at the bottom left of the composer tray. */
   onAskLimits?: (id: ProviderId) => void;
+  /** Opens a CLI's page in Settings: a click on its usage ring. */
+  onOpenProvider?: (id: ProviderId) => void;
   /** Persisted horizontal width from Settings, if the person dragged the sides. */
   savedWidth?: number | null;
   /** Called on drag release to persist the chosen horizontal width in SQLite Settings. */
   onSaveWidth?: (width: number) => void;
   /** The team editor opened or closed: while it is open, shortcuts are held. */
   onTeamEditor?: (open: boolean) => void;
-}>(function Composer({workstream, providers, sendWithEnter, maxWorkers, autoFocus, tips, onSend, onStop, onSetTeam, onPickFile, onAskLimits, savedWidth, onSaveWidth, onTeamEditor}, ref) {
+}>(function Composer({workstream, providers, sendWithEnter, maxWorkers, autoFocus, tips, onSend, onStop, onSetTeam, onPickFile, onAskLimits, onOpenProvider, savedWidth, onSaveWidth, onTeamEditor}, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const screen = useWindowDimensions();
   const [trayWidth, setTrayWidth] = useState(0);
@@ -176,7 +178,8 @@ export const Composer = forwardRef<ComposerHandle, {
   const empty = !draft.trim();
   const wideEnoughToResizeX = maxBoxWidth > MIN_COMPOSER_WIDTH + 20;
   return <View style={[styles.wrap, inlineRings && styles.wrapRow]} onLayout={event => setTrayWidth(event.nativeEvent.layout.width)}>
-    {onAskLimits && metrics && <LimitRings team={workstream.team} providers={providers} availableWidth={trayAvailable} composerWidth={shownWidth} onAsk={onAskLimits} />}
+    {onAskLimits && metrics && <LimitRings team={workstream.team} providers={providers} availableWidth={trayAvailable} composerWidth={shownWidth} onAsk={onAskLimits}
+      onOpen={id => onOpenProvider?.(id)} />}
     <View ref={box} style={[styles.box, inlineRings && styles.boxInline, {maxWidth: shownWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
       {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>

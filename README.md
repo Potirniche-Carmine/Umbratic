@@ -14,6 +14,7 @@ You write to an orchestrator. It splits the work between workers, a QA agent ver
 - **One voice.** You talk to the orchestrator and only it talks to you, the way you would with a senior colleague: it says what it is starting, asks when only you can decide, with choices to click, and answers when the work is in. Whoever you name in a message, it decides who does what.
 - **Access.** Per team: **Read only**, **Auto** (each CLI's own safe mode for unattended work) or **Full access**.
 - **Usage limits.** A ring for each CLI on the team shows how much of its five-hour or weekly limit is used, as the CLI itself reports it.
+- **Plugins, connectors and skills.** Each CLI has a page in Settings with its plugins, its connectors (MCP servers) and its skills. Installing, switching and removing them there runs the CLI's own commands, so Umbratic keeps none of it.
 - **Yours and local.** Umbratic signs in nowhere and has no account. Each CLI keeps its own sign-in and its own conversation, which Umbratic continues turn after turn. Everything Umbratic stores is in one folder on your computer (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows), and what its two halves say to each other is encrypted with AES-256.
 
 ## Install
