@@ -416,6 +416,11 @@ function tokenizeCss(line: string, state: LexState): Token[] {
     }
     if (line[i] === '/' && line[i + 1] === '*') {
       state.blockComment = true;
+      const end = line.indexOf('*/', i + 2);
+      if (end < 0) { pushToken(out, line.slice(i), 'comment'); break; }
+      pushToken(out, line.slice(i, end + 2), 'comment');
+      state.blockComment = false;
+      i = end + 2;
       continue;
     }
     if (line[i] === '/' && line[i + 1] === '/') {
@@ -656,7 +661,7 @@ function tokenizeCodeLine(line: string, lang: Language, state: LexState): Token[
         pushToken(out, word, 'keyword');
       } else if (builtins?.has(word)) {
         pushToken(out, word, 'type');
-      } else if ((lang === 'ts' || lang === 'js') && prevCh === '<' || (prevCh === '/' && i >= 2 && line[i - 2] === '<')) {
+      } else if ((lang === 'ts' || lang === 'js') && (prevCh === '<' || (prevCh === '/' && i >= 2 && line[i - 2] === '<'))) {
         pushToken(out, word, /^[A-Z]/.test(word) ? 'type' : 'tag');
       } else if (nextCh === '(' || (lang === 'rust' && nextCh === '!')) {
         pushToken(out, lang === 'rust' && nextCh === '!' ? `${word}!` : word, 'function');
@@ -685,13 +690,18 @@ function tokenizeCodeLine(line: string, lang: Language, state: LexState): Token[
   return out;
 }
 
+const MAX_HIGHLIGHT_LINES = 2500;
+const MAX_TOKENIZE_LINE = 2000;
+
 /** Tokenizes a full text buffer into per-line syntax token arrays, preserving multi-line comments and blocks. */
 export function tokenizeCode(source: string, lang: Language): Token[][] {
   const lines = source.replace(/\r\n?/g, '\n').split('\n');
   if (lang === 'plain') return lines.map(line => (line ? [{text: line, kind: 'plain'}] : []));
   const state: LexState = {blockComment: false, htmlComment: false, tripleQuote: null, mdFence: false};
-  return lines.map(line => {
+  return lines.map((line, index) => {
     if (!line) return [];
+    // Skip tokenizing minified ultra-long lines or lines deep into massive files so rendering never stalls.
+    if (index >= MAX_HIGHLIGHT_LINES || line.length > MAX_TOKENIZE_LINE) return [{text: line, kind: 'plain'}];
     switch (lang) {
       case 'json': return tokenizeJson(line);
       case 'markdown': return tokenizeMarkdown(line, state);

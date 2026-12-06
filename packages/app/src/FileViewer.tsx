@@ -9,7 +9,7 @@ import {Backdrop} from './Menu';
 import {Appear} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {FileView} from './protocol';
-import {detectLanguage, LANGUAGE_LABELS, parseFileRef, tokenColor, tokenizeCode} from './syntax';
+import {detectLanguage, LANGUAGE_LABELS, parseFileRef, tokenizeCode, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
 
 const LINE_HEIGHT = 20;
@@ -85,23 +85,41 @@ function FileViewerSheet({folderId, reference, load, onClose}: FileViewerProps) 
   const cardWidth = Math.min(1080, Math.max(360, viewport.width - 56));
   const cardHeight = Math.min(780, Math.max(320, viewport.height - 72));
 
-  const codeRows = <View style={[styles.codeSheet, !wrap && styles.codeSheetNoWrap]}>
-    {tokenized.map((tokens, index) => {
-      const lineNo = index + 1;
-      const highlighted = !!targetStart && lineNo >= targetStart && lineNo <= (targetEnd ?? targetStart);
-      return <View key={lineNo} style={[styles.row, highlighted && styles.rowHighlighted]}>
-        {highlighted ? <View style={styles.highlightBar} /> : null}
-        <View style={[styles.gutter, {width: gutterWidth}]}>
-          <Text selectable={false} style={[styles.lineNumber, highlighted && styles.lineNumberHighlighted]}>{lineNo}</Text>
-        </View>
-        <Text selectable {...noFocusRing} style={[styles.codeLine, wrap && styles.codeLineWrap]}>
-          {tokens.length ? tokens.map((token, idx) => (
-            <Text key={idx} style={{color: tokenColor(token.kind, colors)}}>{token.text}</Text>
-          )) : ' '}
-        </Text>
-      </View>;
-    })}
-  </View>;
+  const codeRows = useMemo(() => {
+    const styleFor = (kind: TokenKind) => {
+      switch (kind) {
+        case 'keyword': return styles.tokKeyword;
+        case 'string': return styles.tokString;
+        case 'comment': return styles.tokComment;
+        case 'number': return styles.tokNumber;
+        case 'type': return styles.tokType;
+        case 'function': return styles.tokFunction;
+        case 'property': return styles.tokProperty;
+        case 'operator': return styles.tokOperator;
+        case 'tag': return styles.tokTag;
+        default: return undefined;
+      }
+    };
+    return <View style={[styles.codeSheet, !wrap && styles.codeSheetNoWrap]}>
+      {tokenized.map((tokens, index) => {
+        const lineNo = index + 1;
+        const highlighted = !!targetStart && lineNo >= targetStart && lineNo <= (targetEnd ?? targetStart);
+        return <View key={lineNo} style={[styles.row, highlighted && styles.rowHighlighted]}>
+          {highlighted ? <View style={styles.highlightBar} /> : null}
+          <View style={[styles.gutter, {width: gutterWidth}]}>
+            <Text selectable={false} style={[styles.lineNumber, highlighted && styles.lineNumberHighlighted]}>{lineNo}</Text>
+          </View>
+          <Text selectable {...noFocusRing} style={[styles.codeLine, wrap && styles.codeLineWrap]}>
+            {tokens.length ? tokens.map((token, idx) => (
+              token.kind === 'plain'
+                ? token.text
+                : <Text key={idx} style={styleFor(token.kind)}>{token.text}</Text>
+            )) : ' '}
+          </Text>
+        </View>;
+      })}
+    </View>;
+  }, [tokenized, targetStart, targetEnd, gutterWidth, wrap, styles]);
 
   return <>
     <Appear origin="center" from={1} style={StyleSheet.absoluteFill}>
@@ -213,4 +231,13 @@ const useStyles = themed(colors => StyleSheet.create({
   lineNumberHighlighted: {color: colors.link, fontWeight: '600'},
   codeLine: {fontFamily: mono, fontSize: 13, lineHeight: LINE_HEIGHT, color: colors.text},
   codeLineWrap: {flex: 1, minWidth: 0},
+  tokKeyword: {color: colors.synKeyword},
+  tokString: {color: colors.synString},
+  tokComment: {color: colors.synComment},
+  tokNumber: {color: colors.synNumber},
+  tokType: {color: colors.synType},
+  tokFunction: {color: colors.synFunction},
+  tokProperty: {color: colors.synProperty},
+  tokOperator: {color: colors.synOperator},
+  tokTag: {color: colors.synTag},
 }));

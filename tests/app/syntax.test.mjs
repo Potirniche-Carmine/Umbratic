@@ -62,3 +62,16 @@ test('tokenizeCode handles Rust lifetimes, macros, attributes, and JSON keys cle
   assert.ok(jsonLines[3].some(t => t.text === 'true' && t.kind === 'keyword'));
   assert.equal(jsonLines.map(row => row.map(t => t.text).join('')).join('\n'), json);
 });
+
+test('tokenizeCode handles CSS /*/ comments cleanly and guards ultra-long minified lines', () => {
+  const css = '/*/ still a comment\n   until here */\n.btn { color: #fff; }';
+  const cssLines = tokenizeCode(css, 'css');
+  assert.deepEqual(cssLines[0], [{text: '/*/ still a comment', kind: 'comment'}]);
+  assert.deepEqual(cssLines[1], [{text: '   until here */', kind: 'comment'}]);
+  assert.ok(cssLines[2].some(t => t.text === '#fff' && t.kind === 'number'));
+  assert.equal(cssLines.map(row => row.map(t => t.text).join('')).join('\n'), css);
+
+  const minified = 'const x=1;'.repeat(300);
+  const minLines = tokenizeCode(minified, 'js');
+  assert.deepEqual(minLines, [[{text: minified, kind: 'plain'}]]);
+});

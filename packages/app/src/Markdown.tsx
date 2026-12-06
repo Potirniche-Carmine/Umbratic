@@ -180,7 +180,7 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
         ? <Text selectable {...noFocusRing} style={styles.codeText}>
           {highlighted.map((lineTokens, row) => <React.Fragment key={row}>
             {row > 0 ? '\n' : null}
-            {lineTokens.map((token, idx) => <Text key={idx} style={{color: tokenColor(token.kind, colors)}}>{token.text}</Text>)}
+            {lineTokens.map((token, idx) => (token.kind === 'plain' ? token.text : <Text key={idx} style={{color: tokenColor(token.kind, colors)}}>{token.text}</Text>))}
           </React.Fragment>)}
         </Text>
         : <Text selectable {...noFocusRing} style={styles.codeText}>{text}</Text>}
