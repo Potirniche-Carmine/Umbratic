@@ -5,10 +5,10 @@ $ProgressPreference = 'SilentlyContinue'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 function Get-Setting([string]$Name, [string]$Default = '') { $value = [Environment]::GetEnvironmentVariable($Name); if ($value) { $value } else { $Default } }
 $endpoint = Get-Setting 'UMBRATIC_WINDOWS_SIGN_ENDPOINT' 'https://eus.codesigning.azure.net/'
-$account = Get-Setting 'UMBRATIC_WINDOWS_SIGN_ACCOUNT'
-$certificateProfile = Get-Setting 'UMBRATIC_WINDOWS_SIGN_PROFILE'
-$subscription = Get-Setting 'UMBRATIC_WINDOWS_SIGN_SUBSCRIPTION'
-$resourceGroup = Get-Setting 'UMBRATIC_WINDOWS_SIGN_RESOURCE_GROUP'
+$account = Get-Setting 'UMBRATIC_WINDOWS_SIGN_ACCOUNT' 'Relua'
+$certificateProfile = Get-Setting 'UMBRATIC_WINDOWS_SIGN_PROFILE' 'ReluaPublicTrust'
+$subscription = Get-Setting 'UMBRATIC_WINDOWS_SIGN_SUBSCRIPTION' '36aaaf05-877f-4d84-8bbc-8639e76711d4'
+$resourceGroup = Get-Setting 'UMBRATIC_WINDOWS_SIGN_RESOURCE_GROUP' 'Relua'
 # The signing client is pinned; change the version and the package checksum together.
 $clientName = 'Microsoft.ArtifactSigning.Client'
 $clientVersion = '1.0.151'
