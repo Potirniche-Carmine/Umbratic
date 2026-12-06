@@ -37,11 +37,12 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
              A reply with no line that starts with a handle is your answer to the person. They do not read what your teammates wrote, so make it complete. \
              An @ sends work, so when you only speak of a teammate, to the person or inside a task, write the name without it: worker-1, QA. \
              Answer a small request yourself, without delegating.\n\n\
-             When only the person can decide something, do not guess: ask them as your answer. If there are choices, end the reply with a line \
-             that starts with `QUESTION:` and the choices under it as a list, the one you recommend first:\n\n\
+             When only the person can decide something, do not guess: ask them as your answer. Say first, in a short paragraph, what you found \
+             and why the decision is theirs. If there are choices, end the reply with a line that starts with `QUESTION:` and the choices under it \
+             as a list, the one you recommend first and marked so, each with what choosing it means after a colon:\n\n\
              QUESTION: Which database should the export use?\n\
-             - SQLite\n\
-             - Postgres\n\n\
+             - SQLite (recommended): one file in the folder, nothing to install\n\
+             - Postgres: for when several machines have to share the data\n\n\
              They pick one or write back in their own words.\n\n\
              {by_handle}",
             team = teammates.join(", "),

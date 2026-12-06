@@ -92,31 +92,51 @@ export function timeline(run: Run): Moment[] {
 const QUESTION = /^[*_\s]*QUESTION:[*_\s]*(.*?)[*_\s]*$/i;
 const CHOICE = /^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$/;
 
+/** One choice under a question: what the person picks, and what picking it means, when the orchestrator said. */
+export type Choice = {label: string; detail: string};
+
+/** `SQLite (recommended): one file, nothing to install`, with the label in bold or not and a dash for the colon. */
+function choiceOf(text: string): Choice {
+  // What follows a colon is written small; under its label it stands alone, so it starts as a sentence does.
+  const detail = (words: string) => words.trim().replace(/^\p{Ll}/u, letter => letter.toUpperCase());
+  const bold = /^\*\*(.+?)\*\*\s*(?:[:\u2014\u2013-]\s*)?(.*)$/.exec(text);
+  if (bold) return {label: bold[1].replace(/:$/, '').trim(), detail: detail(bold[2])};
+  const split = /^(.+?)(?::\s+|\s+[\u2014\u2013-]\s+)(.+)$/.exec(text);
+  return split ? {label: split[1].trim(), detail: detail(split[2])} : {label: text, detail: ''};
+}
+
 /**
  * A question the orchestrator ends its answer with, as it is told to: a line that starts with `QUESTION:` and the
- * choices under it as a list. `before` is what the answer says above the question. Null for an answer that ends
- * any other way, which is drawn as it was written.
+ * choices under it as a list. `before` is what the answer says above the question: why it is asked. Null for an
+ * answer that ends any other way, which is drawn as it was written.
  */
-export function question(body: string): {before: string; ask: string; choices: string[]} | null {
+export function question(body: string): {before: string; ask: string; choices: Choice[]} | null {
   const lines = body.replace(/\r\n?/g, '\n').split('\n');
   let at = lines.length - 1;
   while (at >= 0 && !QUESTION.test(lines[at])) at--;
   if (at < 0) return null;
   const ask = QUESTION.exec(lines[at])![1];
-  const choices: string[] = [];
+  const choices: Choice[] = [];
   for (const line of lines.slice(at + 1)) {
     if (!line.trim()) continue;
     const choice = CHOICE.exec(line);
     if (!choice) return null;
-    choices.push(choice[1].replace(/^\*\*(.*)\*\*$/, '$1'));
+    choices.push(choiceOf(choice[1]));
   }
   if (!ask || choices.length < 2) return null;
   return {before: lines.slice(0, at).join('\n').trim(), ask, choices};
 }
 
+const RECOMMENDED = /\s*\((?:recommended|default)\)\s*$/i;
+
 /** A choice as the person sends it: without the note that it is the recommended one. */
-export function chosen(choice: string): string {
-  return choice.replace(/\s*\((?:recommended|default)\)\s*$/i, '').trim();
+export function chosen(label: string): string {
+  return label.replace(RECOMMENDED, '').trim();
+}
+
+/** Whether the orchestrator marked a choice as the one it recommends. */
+export function recommended(label: string): boolean {
+  return RECOMMENDED.test(label);
 }
 
 const who = (handle: string) => (handle === 'user' ? 'You' : roleLabel(handle));

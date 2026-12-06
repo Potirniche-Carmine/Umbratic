@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, groupRuns, names, outputEnd, question, review, reviewBody, subAgents, thread, threadBody, timeline} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, groupRuns, names, outputEnd, question, recommended, review, reviewBody, subAgents, thread, threadBody, timeline} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -77,9 +77,10 @@ test('the steps say when there is no QA, when a worker is blocked or fails, and 
 });
 
 test('an answer that ends with a question and its choices is read as one', () => {
+  const plain = (...labels) => labels.map(label => ({label, detail: ''}));
   assert.deepEqual(question('Both would work.\n\nQUESTION: Which database should the export use?\n- SQLite (recommended)\n- Postgres\n'),
-    {before: 'Both would work.', ask: 'Which database should the export use?', choices: ['SQLite (recommended)', 'Postgres']});
-  assert.deepEqual(question('**QUESTION:** Ship it now?\n\n1. **Yes**\n2. No, wait for the tests'), {before: '', ask: 'Ship it now?', choices: ['Yes', 'No, wait for the tests']});
+    {before: 'Both would work.', ask: 'Which database should the export use?', choices: plain('SQLite (recommended)', 'Postgres')});
+  assert.deepEqual(question('**QUESTION:** Ship it now?\n\n1. **Yes**\n2. No, wait for the tests'), {before: '', ask: 'Ship it now?', choices: plain('Yes', 'No, wait for the tests')});
   // Anything else is an answer like any other: no choices, one choice, or more written after them.
   assert.equal(question('QUESTION: Which database?'), null);
   assert.equal(question('QUESTION: Which database?\n- SQLite'), null);
@@ -87,6 +88,20 @@ test('an answer that ends with a question and its choices is read as one', () =>
   assert.equal(question('The question: which database?\n- SQLite\n- Postgres'), null);
   assert.equal(chosen('SQLite (recommended)'), 'SQLite');
   assert.equal(chosen('Postgres'), 'Postgres');
+  assert.equal(recommended('SQLite (recommended)'), true);
+  assert.equal(recommended('Postgres'), false);
+});
+
+test('a choice carries what choosing it means, however the orchestrator set it off', () => {
+  const asked = question('QUESTION: Which database?\n- SQLite (recommended): one file, nothing to install\n- **Postgres** \u2014 when several machines share it\n- **Neither:** keep it in memory\n- Ask me later');
+  assert.deepEqual(asked.choices, [
+    {label: 'SQLite (recommended)', detail: 'One file, nothing to install'},
+    {label: 'Postgres', detail: 'When several machines share it'},
+    {label: 'Neither', detail: 'Keep it in memory'},
+    {label: 'Ask me later', detail: ''},
+  ]);
+  // A colon inside an address or a time is not where the label ends.
+  assert.deepEqual(question('QUESTION: Where?\n- http://localhost:3000\n- At 10:30 tomorrow').choices, [{label: 'http://localhost:3000', detail: ''}, {label: 'At 10:30 tomorrow', detail: ''}]);
 });
 
 test('captions say what a thread message is', () => {
