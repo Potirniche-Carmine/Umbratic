@@ -29,4 +29,4 @@ npm ci
 bundle config set --local path vendor/bundle
 bundle install
 umbratic_pod_install
-printf '\nDependencies ready. Run bash scripts/build-macos.sh to build build/Umbratic.app, or bash scripts/run-macos.sh to develop.\n'
+printf '\nDependencies ready. Run bash scripts/build-macos.sh to build build/current/Umbratic.app, or bash scripts/run-macos.sh to develop.\n'

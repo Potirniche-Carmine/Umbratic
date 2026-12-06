@@ -3,8 +3,8 @@
 # helper in Contents/Helpers and the dependency notices in Contents/Resources/Notices, then signs it
 # (ad hoc unless UMBRATIC_MACOS_SIGN_IDENTITY names a Developer ID Application certificate).
 #
-# This Mac's CPU: build/Umbratic.app. UMBRATIC_BUILD_ARCH=arm64|x64 builds for the other Mac CPU; that app is
-# kept apart, in build/macos-<arch>/Umbratic.app.
+# This Mac's CPU: build/current/Umbratic.app. UMBRATIC_BUILD_ARCH=arm64|x64 builds for the other Mac CPU;
+# that app is kept apart, in build/macos-<arch>/Umbratic.app.
 # UMBRATIC_SKIP_TESTS=1 skips the type check and the native tests (the release script runs them once).
 set -euo pipefail
 [[ "$(uname -s)" == Darwin ]] || { echo 'The Umbratic Mac app can only be built on macOS.' >&2; exit 1; }
@@ -23,7 +23,7 @@ esac
 # The engine is always built for an explicit target, so its path is the same for either CPU.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 if [[ "$arch" == "$host_arch" ]]; then
-  derived=build/xcode-$arch app=build/Umbratic.app
+  derived=build/xcode-$arch app=build/current/Umbratic.app
 else
   derived=build/xcode-$arch app="build/macos-${arch/x86_64/x64}/Umbratic.app"
   rustup target add "$rust_target"
@@ -48,18 +48,32 @@ echo "Building the app for $arch with Xcode (log: $log)…"
 xcodebuild -workspace macos/Umbratic.xcworkspace -scheme Umbratic-macOS -configuration Release \
   -derivedDataPath "$derived" -jobs "${UMBRATIC_BUILD_JOBS:-8}" CODE_SIGNING_ALLOWED=NO "ARCHS=$arch" ONLY_ACTIVE_ARCH=NO build \
   > "$log" 2>&1 || { tail -80 "$log"; echo "xcodebuild failed; the full log is $log." >&2; exit 1; }
-rm -rf "$app"
-mkdir -p "$(dirname "$app")"
-/usr/bin/ditto "$derived/Build/Products/Release/Umbratic.app" "$app"
-install -m 755 "$engine" "$app/Contents/MacOS/umbratic-engine"
-mkdir -p "$app/Contents/Helpers"
+stage_dir="build/.staging-$arch"
+stage_app="$stage_dir/Umbratic.app"
+rm -rf "$stage_dir"
+mkdir -p "$stage_dir" "$(dirname "$app")"
+/usr/bin/ditto "$derived/Build/Products/Release/Umbratic.app" "$stage_app"
+install -m 755 "$engine" "$stage_app/Contents/MacOS/umbratic-engine"
+mkdir -p "$stage_app/Contents/Helpers"
 xcrun clang++ -arch "$arch" -std=c++17 -fobjc-arc -mmacosx-version-min=14.0 \
   native/macos/UMUpdateSupport.mm native/macos/UMUpdateHelper.mm \
   -framework Foundation -framework AppKit -framework Security -framework CoreServices -lz \
-  -o "$app/Contents/Helpers/UmbraticUpdateHelper"
+  -o "$stage_app/Contents/Helpers/UmbraticUpdateHelper"
 for executable in Umbratic umbratic-engine; do
-  [[ "$(lipo -archs "$app/Contents/MacOS/$executable")" == "$arch" ]] || { printf '%s was not built for %s.\n' "$executable" "$arch" >&2; exit 1; }
+  [[ "$(lipo -archs "$stage_app/Contents/MacOS/$executable")" == "$arch" ]] || { printf '%s was not built for %s.\n' "$executable" "$arch" >&2; exit 1; }
 done
-node scripts/collect-notices.mjs "$app/Contents/Resources/Notices" --target "$rust_target"
-node scripts/macos/sign-app.mjs "$app"
+node scripts/collect-notices.mjs "$stage_app/Contents/Resources/Notices" --target "$rust_target"
+node scripts/macos/sign-app.mjs "$stage_app"
+if [[ "$arch" == "$host_arch" ]]; then
+  rm -rf build/current build/Umbratic.app
+  if [[ "${UMBRATIC_RELEASE:-0}" != 1 ]]; then
+    rm -rf build/macos-* build/package-macos-* build/release-*
+  fi
+  mkdir -p build/current
+  mv "$stage_app" "$app"
+else
+  rm -rf "$app"
+  mv "$stage_app" "$app"
+fi
+rm -rf "$stage_dir"
 printf '\nBuilt %s/%s\n' "$PWD" "$app"

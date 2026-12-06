@@ -6,10 +6,9 @@ param(
     [ValidateSet('x64', 'arm64')][string]$Architecture
 )
 $ErrorActionPreference = 'Stop'
-if (-not $Architecture) {
-    $osArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
-    $Architecture = if ($osArch -eq 'arm64') { 'arm64' } else { 'x64' }
-}
+$osArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+$hostArchitecture = if ($osArch -eq 'arm64') { 'arm64' } else { 'x64' }
+if (-not $Architecture) { $Architecture = $hostArchitecture }
 $nativePlatform = if ($Architecture -eq 'arm64') { 'ARM64' } else { 'x64' }
 $rustTarget = if ($Architecture -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
@@ -68,5 +67,48 @@ try {
     $msbuild = Join-Path $vs 'MSBuild\Current\Bin\MSBuild.exe'
     $packages = Join-Path $root "build\windows\packages\$Architecture\"
     Run $msbuild @('apps\windows\Umbratic.sln', '/restore', '/m', "/p:Configuration=$Configuration", "/p:Platform=$nativePlatform", '/p:AppxBundle=Never', "/p:AppxBundlePlatforms=$nativePlatform", '/p:AppxPackageSigningEnabled=false', '/p:GenerateAppxPackageOnBuild=true', '/p:UapAppxPackageBuildMode=SideloadOnly', "/p:AppxPackageDir=$packages", '/verbosity:minimal', "/bl:build\windows\build-$Architecture-$Configuration.binlog")
-    Write-Host "Windows build complete: $packages"
+    if ($Architecture -eq $hostArchitecture) {
+        # Stage the single runnable desktop app cleanly into build\current\Umbratic.exe.
+        $localRoot = Join-Path $root 'build\local'
+        New-Item -ItemType Directory -Path $localRoot -Force | Out-Null
+        $work = Join-Path $localRoot ('stage-current-' + [guid]::NewGuid().ToString('N'))
+        $stage = Join-Path $work 'layout'
+        $next = Join-Path $work 'next'
+        $previous = Join-Path $work 'previous'
+        $current = Join-Path $root 'build\current'
+        try {
+            & (Join-Path $PSScriptRoot 'package.ps1') -Configuration $Configuration -Architecture $Architecture -LocalStage $stage
+            New-Item -ItemType Directory -Path $next -Force | Out-Null
+            Copy-Item (Join-Path $stage 'Package\Umbratic\*') -Destination $next -Recurse -Force
+            Copy-Item (Join-Path $stage 'Package\Notices') -Destination (Join-Path $next 'Notices') -Recurse -Force
+            # Stop any instance running from build\current so atomic replacement succeeds.
+            Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+                $_.ExecutablePath -and $_.ExecutablePath.StartsWith($current, [StringComparison]::OrdinalIgnoreCase)
+            } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Milliseconds 200
+            if (Test-Path -LiteralPath $current) { Move-Item -LiteralPath $current -Destination $previous }
+            try {
+                Move-Item -LiteralPath $next -Destination $current
+            } catch {
+                if (Test-Path -LiteralPath $previous) { Move-Item -LiteralPath $previous -Destination $current }
+                throw
+            }
+            if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
+            if ($env:UMBRATIC_RELEASE -ne '1') {
+                Get-ChildItem (Join-Path $root 'build\windows') -Directory -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -like 'release-stage-*' } |
+                    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                Get-ChildItem (Join-Path $root 'build\windows\packages') -Directory -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -ne $Architecture } |
+                    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "Local app ready for testing in $current\Umbratic.exe"
+        } finally {
+            if (-not (Test-Path -LiteralPath $previous) -and (Test-Path -LiteralPath $work)) {
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } else {
+        Write-Host "Windows $Architecture build complete: $packages"
+    }
 } finally { Pop-Location }
