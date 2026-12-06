@@ -45,6 +45,7 @@ Push-Location $root
 try {
     Run $node @('scripts/ci/check-version.mjs')
     if (-not $SkipNpmInstall) { Run $npm @('ci', '--no-audit', '--no-fund') }
+    Run $node @('scripts/patch-rnsvg.mjs')
     Run $rustup @('target', 'add', $rustTarget)
     # The offline notice collector needs all target dependency metadata.
     Run $cargo @('fetch', '--locked', '--target', $rustTarget)

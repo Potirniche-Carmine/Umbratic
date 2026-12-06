@@ -12,10 +12,10 @@ export function PortalHost({children}: {children: ReactNode}) {
   const [layers, setLayers] = useState<[string, ReactNode][]>([]);
   const [api] = useState<Layers>(() => ({
     set: (key, node) => setLayers(list => {
-      const rest = list.filter(([item]) => item !== key);
-      if (node === null) return rest;
       const at = list.findIndex(([item]) => item === key);
-      if (at < 0) return [...rest, [key, node]];
+      if (node === null) return at < 0 ? list : list.filter(([item]) => item !== key);
+      if (at >= 0 && Object.is(list[at][1], node)) return list;
+      if (at < 0) return [...list, [key, node]];
       const next = [...list];
       next[at] = [key, node];
       return next;
@@ -34,7 +34,7 @@ export function PortalHost({children}: {children: ReactNode}) {
 export function Portal({children}: {children: ReactNode}) {
   const key = useId();
   const {set} = useContext(PortalContext);
-  useLayoutEffect(() => { set(key, children); });
+  useLayoutEffect(() => { set(key, children); }, [key, children, set]);
   useLayoutEffect(() => () => set(key, null), [key, set]);
   return null;
 }

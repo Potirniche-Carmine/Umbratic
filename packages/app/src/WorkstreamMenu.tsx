@@ -5,7 +5,8 @@ import {Hoverable} from './controls';
 import {pressEscape} from './escape';
 import {desktop, keyProps, noFocusRing, pressedKey, type KeyInfo} from './host';
 import {Icon} from './Icon';
-import {MenuHeading, MenuRow, MenuRule, Popover, type Rect} from './Menu';
+import {MenuHeading, MenuRow, MenuRule, PopoverSheet, type Rect} from './Menu';
+import {Portal} from './Portal';
 import type {Workstream} from './protocol';
 
 /** What sits at the right of a workstream's row: a check on the open one, its unread count, an orange dot while
@@ -23,13 +24,13 @@ function Trailing({workstream, current, hovered, onOptions}: {workstream: Workst
   </View>;
 }
 
-/** The menu under the workstream's name: a search field, the folder's workstreams, and New workstream. A secondary
- * click on a row, or its three dots, turns the menu into that row's options. */
-export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCreate, onRename, onRemove, onClose}: {
+type WorkstreamMenuProps = {
   anchor: Rect; workstreams: Workstream[]; currentId: string | null;
   onSelect: (id: string) => void; onCreate: () => void; onRename: (workstream: Workstream) => void; onRemove: (workstream: Workstream) => void;
   onClose: () => void;
-}) {
+};
+
+function WorkstreamMenuBody({anchor, workstreams, currentId, onSelect, onCreate, onRename, onRemove, onClose}: WorkstreamMenuProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [query, setQuery] = useState('');
   const [options, setOptions] = useState<Workstream | null>(null);
@@ -51,16 +52,16 @@ export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCrea
   const desktopKeys = desktop ? keyProps(['ArrowDown', 'ArrowUp', 'Enter', 'Escape'], onKey) : {};
 
   if (options) {
-    return <Popover anchor={anchor} width={255} offset={11} notch label={`Options for ${options.name}`} onClose={onClose}>
+    return <PopoverSheet anchor={anchor} width={255} offset={11} notch label={`Options for ${options.name}`} onClose={onClose}>
       <MenuRow label={options.name} icon="chevronLeft" onPress={() => setOptions(null)} accessibilityLabel={`Back to workstreams from ${options.name}`} />
       <MenuRule />
       <MenuRow label="Rename…" icon="pencil" onPress={() => { onClose(); onRename(options); }} />
       <MenuRow label="Remove…" icon="trash" danger onPress={() => { onClose(); onRemove(options); }} />
-    </Popover>;
+    </PopoverSheet>;
   }
-  return <Popover anchor={anchor} width={255} offset={11} notch label="Workstreams" onClose={onClose} style={styles.panel}>
+  return <PopoverSheet anchor={anchor} width={255} offset={11} notch label="Workstreams" onClose={onClose} style={styles.panel}>
     <View style={styles.search}>
-      <TextInput autoFocus {...noFocusRing} value={query} onChangeText={setQuery} placeholder="Search workstreams…" placeholderTextColor={colors.placeholder}
+      <TextInput autoFocus {...noFocusRing} spellCheck={false} value={query} onChangeText={setQuery} placeholder="Search workstreams…" placeholderTextColor={colors.placeholder}
         accessibilityLabel="Search workstreams" style={styles.searchInput}
         onSubmitEditing={() => { const target = shown[Math.min(highlight ?? 0, shown.length - 1)]; if (target) pick(target.id); }}
         onKeyPress={event => { if (!desktop && onKey(pressedKey(event))) event.preventDefault(); }} {...desktopKeys} />
@@ -75,14 +76,20 @@ export function WorkstreamMenu({anchor, workstreams, currentId, onSelect, onCrea
     </ScrollView>
     <MenuRule />
     <MenuRow label="New workstream" icon="plus" onPress={() => { onClose(); onCreate(); }} />
-  </Popover>;
+  </PopoverSheet>;
+}
+
+/** The menu under the workstream's name: a search field, the folder's workstreams, and New workstream. A secondary
+ * click on a row, or its three dots, turns the menu into that row's options. */
+export function WorkstreamMenu(props: WorkstreamMenuProps) {
+  return <Portal><WorkstreamMenuBody {...props} /></Portal>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingTop: 10, paddingBottom: 6},
   list: {maxHeight: 280},
   search: {flexDirection: 'row', alignItems: 'center', height: 34, marginHorizontal: 11, borderRadius: 8, backgroundColor: colors.menuField, paddingLeft: 10, paddingRight: 10},
-  searchInput: {flex: 1, minWidth: 0, fontSize: 14.5, color: colors.text, height: 28, paddingVertical: 0},
+  searchInput: {flex: 1, minWidth: 0, fontSize: 14.5, color: colors.text, height: 22, paddingVertical: 0, paddingHorizontal: 0, backgroundColor: 'transparent', borderWidth: 0},
   trailing: {flexDirection: 'row', alignItems: 'center', gap: 6},
   more: {width: 22, height: 20, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
   dot: {width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.working, marginRight: 3},
