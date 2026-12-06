@@ -64,7 +64,7 @@ function Main({engine}: {engine: EngineProps}) {
 
 function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const styles = useStyles();
-  const {status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, reloads, actions} = api;
+  const {status, snapshot, workstream, folder, messages, activity, last, error, settings, settingsError, reloads, actions} = api;
   const screen = useWindowDimensions();
   const [connecting, setConnecting] = useState(false);
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -221,7 +221,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
           onPickFile={insert => setDialog({kind: 'browse', files: true, start: folder.path, choose: path => insert(relativePath(folder.path, path))})} />}
       </View>
       {workstream && <ThreadsPanel open={panelOpen} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents}
-        providers={snapshot.providers} activity={activity}
+        providers={snapshot.providers} activity={activity} last={last}
         working={workstream.working} userName={settings.userName} steps={stepsSource}
         onView={setPanelView} onResize={setPanelWidth} onResizeEnd={nextWidth => actions.setSettings({panelWidth: nextWidth})}
         onEditProfile={() => setDialog({kind: 'profile'})}

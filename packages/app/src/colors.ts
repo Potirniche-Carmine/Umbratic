@@ -40,6 +40,8 @@ export const lightColors = {
   code: '#f4f4f1',
   /** A name in a text that stands for something: a file, a teammate, the person an answer is for. */
   link: '#1f6dc4',
+  /** The ground under a teammate's handle and under `@You`, which stand out from a file's name. */
+  mention: '#1f6dc41f',
   danger: '#c2372c',
   dangerTint: '#fdf0ee',
   pass: '#2f8a4a',
@@ -85,6 +87,7 @@ export const darkColors: Colors = {
   unread: '#74b9f5',
   code: '#ffffff0f',
   link: '#7db9f2',
+  mention: '#7db9f233',
   danger: '#ff6f61',
   dangerTint: '#ff6f611f',
   pass: '#5cc27a',

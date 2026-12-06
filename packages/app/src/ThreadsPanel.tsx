@@ -76,7 +76,7 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
  * width across all views so clicking an agent causes zero layout shift. On narrow windows it opens as a dismissible
  * drawer over a subtle backdrop.
  */
-export function ThreadsPanel({open, view, width, runs, agents, providers, activity, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onClose}: {
+export function ThreadsPanel({open, view, width, runs, agents, providers, activity, last, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
@@ -84,6 +84,8 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
   agents: Agent[];
   providers: Provider[];
   activity: Record<string, Activity>;
+  /** The last tool each agent used, by handle. */
+  last: Record<string, Step>;
   working: boolean;
   userName?: string;
   steps: StepsSource;
@@ -165,7 +167,7 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
         doing={working && (!agentRun || agentRun === latestRun) ? activity[view.handle] : undefined}
         steps={steps} backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
         onBack={goBack} onClose={onClose} />
-      : <RosterView agents={agents} providers={providers} runs={runs} activity={working ? activity : NOBODY} working={working} userName={userName}
+      : <RosterView agents={agents} providers={providers} runs={runs} activity={working ? activity : NOBODY} last={last} working={working} userName={userName}
         onSelectAgent={handle => onView({kind: 'agent', handle})}
         onOpenThreads={runId => onView({kind: 'threads', runId})}
         onEditProfile={onEditProfile} onClose={onClose} />;
@@ -205,9 +207,10 @@ function Verdict({passed, label}: {passed: boolean; label: string}) {
   </View>;
 }
 
-/** One agent's seat in the "In this chat" roster: its role, and what it runs on or is doing now. It opens its log. */
-function RosterMember({agent, summary, active, note, onSelect}: {
-  agent: Agent; summary: string; active: boolean; note: string | null; onSelect: () => void;
+/** One agent's seat in the "In this chat" roster: its role, with what it is doing now or the last thing it did at
+ * the right of it, over what it runs on. It opens its log. */
+function RosterMember({agent, summary, active, step, onSelect}: {
+  agent: Agent; summary: string; active: boolean; step: string | null; onSelect: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
@@ -217,16 +220,19 @@ function RosterMember({agent, summary, active, note, onSelect}: {
     style={({pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
     <Face provider={agent.provider} size={28} working={active} />
     <View style={styles.memberBody}>
-      <Text selectable={false} numberOfLines={1} style={styles.memberName}>{roleLabel(agent.handle)}</Text>
-      <Text selectable={false} numberOfLines={1} style={[styles.memberSub, active && styles.memberSubWorking]}>{note ?? summary}</Text>
+      <View style={styles.memberLine}>
+        <Text selectable={false} numberOfLines={1} style={[styles.memberName, styles.memberRole]}>{roleLabel(agent.handle)}</Text>
+        {step ? <Text selectable={false} numberOfLines={1} style={[styles.memberStep, active && styles.memberSubWorking]}>{step}</Text> : null}
+      </View>
+      <Text selectable={false} numberOfLines={1} style={styles.memberSub}>{summary}</Text>
     </View>
     <AnimatedChevron hovered={hovered} color={colors.faint} activeColor={colors.text} size={14} />
   </Hoverable>;
 }
 
 /** Everyone in this workstream: the person and each agent on the team, with live working state. */
-function RosterView({agents, providers, runs, activity, working, userName, onSelectAgent, onOpenThreads, onEditProfile, onClose}: {
-  agents: Agent[]; providers: Provider[]; runs: Run[]; activity: Record<string, Activity>; working: boolean; userName?: string;
+function RosterView({agents, providers, runs, activity, last, working, userName, onSelectAgent, onOpenThreads, onEditProfile, onClose}: {
+  agents: Agent[]; providers: Provider[]; runs: Run[]; activity: Record<string, Activity>; last: Record<string, Step>; working: boolean; userName?: string;
   onSelectAgent: (handle: string) => void; onOpenThreads: (runId: string) => void;
   onEditProfile?: () => void; onClose: () => void;
 }) {
@@ -264,9 +270,9 @@ function RosterView({agents, providers, runs, activity, working, userName, onSel
 
       {agents.map(agent => {
         const active = working && (started ? !!activity[agent.handle]?.working : agent.handle === 'lead');
-        const note = active ? (activity[agent.handle]?.note || (started ? 'Working' : 'Thinking')) : null;
+        const step = active ? (activity[agent.handle]?.note || (started ? 'Working' : 'Thinking')) : last[agent.handle]?.body ?? null;
         return <RosterMember key={agent.handle} agent={agent} summary={agentSummary(agent, providers)}
-          active={active} note={note} onSelect={() => onSelectAgent(agent.handle)} />;
+          active={active} step={step} onSelect={() => onSelectAgent(agent.handle)} />;
       })}
 
       {latestDelegated && <>
@@ -491,6 +497,10 @@ const useStyles = themed(colors => StyleSheet.create({
   handleText: {fontSize: 11, color: colors.tagText},
   memberSub: {fontSize: 12, color: colors.muted},
   memberSubWorking: {color: colors.secondary},
+  memberLine: {flexDirection: 'row', alignItems: 'baseline', gap: 10},
+  memberRole: {flexShrink: 0},
+  // What it did, in the room the role leaves on its line.
+  memberStep: {flex: 1, minWidth: 0, fontSize: 12, color: colors.muted, textAlign: 'right'},
   atWork: {position: 'absolute', right: -3, bottom: -3, width: 13, height: 13, borderRadius: 6.5, backgroundColor: colors.panel, alignItems: 'center', justifyContent: 'center'},
   verdict: {flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0},
   verdictText: {fontSize: 12, color: colors.secondary},

@@ -8,7 +8,7 @@ import {themed, useTheme} from './theme';
 /**
  * The part of Markdown agents write in chat, drawn with plain Text: paragraphs, **bold**, *italic*, `code` on a gray
  * ground, a file's name or path in blue without one, fenced code, lists, headings as bold lines, links as their
- * text, and a teammate's @handle in blue, which opens what it did. Written here rather than taken from a library so
+ * text, and a teammate's @handle in blue on a blue ground, which opens what it did. Written here rather than taken from a library so
  * it stays small and draws the same on every host.
  */
 type Block =
@@ -85,6 +85,9 @@ export function namesFile(code: string): boolean {
 /** The handles a team has: only these are a teammate's name in a text, not any word after an @. */
 const HANDLE = /^(lead|reviewer|worker-\d+)$/;
 
+/** A handle as it stands on its ground: with a space at each end that does not break from it. */
+export const mentioned = (handle: string) => `\u00a0${handle}\u00a0`;
+
 /** The runs of a line of text, each drawn with its style. */
 export function inline(text: string, styles: InlineStyles, key = '', onMentionPress?: (handle: string) => void): ReactNode[] {
   const out: ReactNode[] = [];
@@ -109,7 +112,7 @@ export function inline(text: string, styles: InlineStyles, key = '', onMentionPr
     else {
       const handle = token.slice(1).toLowerCase();
       out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(handle) : undefined}
-        style={[styles.mention, onMentionPress && cursorStyle('pointer')]}>{token}</Text>);
+        style={[styles.mention, onMentionPress && cursorStyle('pointer')]}>{mentioned(token)}</Text>);
     }
     at = start + token.length;
   }
@@ -183,7 +186,7 @@ const useStyles = themed(colors => StyleSheet.create({
   // A space in the font of the words around the code, which is narrower than one of the code's own.
   codeEdge: {fontFamily: sans},
   file: {fontFamily: mono, fontSize: 13, color: colors.link},
-  mention: {color: colors.link, fontWeight: '500'},
+  mention: {color: colors.link, backgroundColor: colors.mention, fontWeight: '600', borderRadius: 4},
   codeBlock: {backgroundColor: colors.code, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden'},
   codeBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 12, paddingRight: 6, paddingTop: 5, paddingBottom: 2},
   codeLang: {fontSize: 11, fontWeight: '500', color: colors.muted, textTransform: 'lowercase'},

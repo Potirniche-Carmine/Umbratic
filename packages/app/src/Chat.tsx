@@ -5,7 +5,7 @@ import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
-import {Markdown} from './Markdown';
+import {Markdown, mentioned} from './Markdown';
 import {Arrive} from './motion';
 import type {Activity, Agent, Message, Workstream} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment} from './runs';
@@ -95,7 +95,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         <Text style={styles.name}>{sender}</Text>
         {author ? `  ${authorLabel(author, message.from)}` : null}
         {/* Whose request this answers: the person it is written back to. */}
-        {author && message.to.includes('user') ? <>{'  to  '}<Text style={styles.to}>@{person.split(/\s+/)[0]}</Text></> : null}
+        {author && message.to.includes('user') ? <>{'  to '}<Text style={styles.to}>{mentioned(`@${person.split(/\s+/)[0]}`)}</Text></> : null}
       </Text> : null}
       {asked ? <>
         {asked.before ? <Markdown body={asked.before} onMentionPress={openAgent} /> : null}
@@ -251,7 +251,7 @@ const useStyles = themed(colors => StyleSheet.create({
   content: {flex: 1, minWidth: 0},
   header: {height: 22, marginBottom: 1, fontSize: 13, lineHeight: 22, color: colors.muted},
   name: {fontSize: 15, fontWeight: '600', color: colors.text},
-  to: {fontWeight: '500', color: colors.link},
+  to: {fontWeight: '600', color: colors.link, backgroundColor: colors.mention, borderRadius: 4},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},

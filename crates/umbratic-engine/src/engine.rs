@@ -431,7 +431,7 @@ impl Engine {
                 self.store.mark_read(&id)?;
                 self.changed();
                 let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.workstream_id == id).cloned().collect();
-                Ok(json!({"messages": messages, "activity": activity}))
+                Ok(json!({"messages": messages, "activity": activity, "last": self.store.last_steps(&id)?}))
             }
             "workstreams.read" => {
                 self.store.mark_read(&given::<String>(params, "id")?)?;

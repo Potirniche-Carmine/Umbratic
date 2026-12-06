@@ -36,6 +36,8 @@ export function useEngine(props: EngineProps | undefined) {
   const [folderId, setFolderId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [activity, setActivity] = useState<Record<string, Activity>>({});
+  /** The last tool each agent of the open workstream used, by handle. */
+  const [last, setLast] = useState<Record<string, Step>>({});
   const [error, setError] = useState<string | null>(null);
   /** Settings changed on screen that the engine has not confirmed yet, each with the change that set it. */
   const [pending, setPending] = useState<{values: Partial<Settings>; tickets: Partial<Record<keyof Settings, number>>}>({values: {}, tickets: {}});
@@ -60,7 +62,7 @@ export function useEngine(props: EngineProps | undefined) {
 
   const open = useCallback((id: string | null) => {
     const ticket = ++opening.current;
-    if (id !== openRef.current) { setMessages([]); setActivity({}); }
+    if (id !== openRef.current) { setMessages([]); setActivity({}); setLast({}); }
     openRef.current = id;
     setOpenId(id);
     if (!id) return;
@@ -70,6 +72,7 @@ export function useEngine(props: EngineProps | undefined) {
       if (ticket !== opening.current) return;
       setMessages(result.messages);
       setActivity(Object.fromEntries(result.activity.map(item => [item.handle, item])));
+      setLast(Object.fromEntries(result.last.map(step => [step.handle, step])));
     }, fail);
   }, [call, fail]);
 
@@ -119,6 +122,9 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('activity', item => {
         if (item.workstreamId !== openRef.current) return;
         setActivity(map => ({...map, [item.handle]: item}));
+      }),
+      engine.on('step', step => {
+        if (step.workstreamId === openRef.current && step.kind === 'tool') setLast(map => ({...map, [step.handle]: step}));
       }),
     ];
     return () => { offs.forEach(off => off()); engine.close(); };
@@ -227,7 +233,7 @@ export function useEngine(props: EngineProps | undefined) {
 
   const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot, workstream, folder, messages, activity, error, settings, settingsError, reloads, actions};
+  return {engine: !!engine, status, snapshot, workstream, folder, messages, activity, last, error, settings, settingsError, reloads, actions};
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;

@@ -541,6 +541,14 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     );
     assert!(log("lead").await.is_empty());
     assert_eq!(shown, worker.len() + reviewer.len() + log("worker-2").await.len());
+    // A workstream opens with the last tool each of its agents used, for the list of who is in the chat.
+    let opened = ask(&engine, "workstreams.open", json!({"id": workstream})).await;
+    let last: Vec<String> =
+        opened["last"].as_array().unwrap().iter().map(|step| format!("{} {}", step["handle"].as_str().unwrap(), step["body"].as_str().unwrap())).collect();
+    assert!(!last.iter().any(|step| step.starts_with("lead ")), "{last:?}");
+    for expected in ["worker-1 Running npm test", "reviewer Running cargo test"] {
+        assert_eq!(last.iter().filter(|step| step.starts_with(&expected[..expected.find(' ').unwrap() + 1])).collect::<Vec<_>>(), [expected], "{last:?}");
+    }
 
     // Whoever the person names, it is the lead they write to: it reads the message as it is and decides.
     let messages = request(&engine, &workstream, "@worker-2 Say hello.").await;

@@ -280,29 +280,38 @@ impl Store {
         })
     }
 
-    /// Everything one agent did in a run, oldest first.
-    pub fn steps(&self, workstream_id: &str, run_id: &str, handle: &str) -> Result<Vec<Step>> {
+    /// The steps of a workstream that `which` picks, with what it is given after the workstream, oldest first.
+    fn steps_where(&self, workstream_id: &str, which: &str, given: &[&str]) -> Result<Vec<Step>> {
         let db = self.db();
-        let mut query = db
-            .prepare("select id, after_seq, kind, body, detail, at from steps where workstream_id = ?1 and run_id = ?2 and handle = ?3 order by id")
-            .map_err(failed)?;
+        let asked = format!("select id, run_id, handle, after_seq, kind, body, detail, at from steps where workstream_id = ?1 and {which} order by id");
+        let mut query = db.prepare(&asked).map_err(failed)?;
         let rows = query
-            .query_map([workstream_id, run_id, handle], |row| {
-                let kind: String = row.get(2)?;
+            .query_map(rusqlite::params_from_iter(std::iter::once(&workstream_id).chain(given)), |row| {
+                let kind: String = row.get(4)?;
                 Ok(Step {
                     id: row.get(0)?,
                     workstream_id: workstream_id.to_owned(),
-                    run_id: run_id.to_owned(),
-                    handle: handle.to_owned(),
-                    after: row.get(1)?,
+                    run_id: row.get(1)?,
+                    handle: row.get(2)?,
+                    after: row.get(3)?,
                     kind: from_word(&kind).unwrap_or(StepKind::Text),
-                    body: row.get(3)?,
-                    detail: row.get(4)?,
-                    at: row.get(5)?,
+                    body: row.get(5)?,
+                    detail: row.get(6)?,
+                    at: row.get(7)?,
                 })
             })
             .map_err(failed)?;
         rows.collect::<rusqlite::Result<_>>().map_err(failed)
+    }
+
+    /// Everything one agent did in a run, oldest first.
+    pub fn steps(&self, workstream_id: &str, run_id: &str, handle: &str) -> Result<Vec<Step>> {
+        self.steps_where(workstream_id, "run_id = ?2 and handle = ?3", &[run_id, handle])
+    }
+
+    /// The last tool each agent of a workstream used, in any run.
+    pub fn last_steps(&self, workstream_id: &str) -> Result<Vec<Step>> {
+        self.steps_where(workstream_id, "id in (select max(id) from steps where workstream_id = ?1 and kind = ?2 group by handle)", &[&word(&StepKind::Tool)])
     }
 
     pub fn messages(&self, workstream_id: &str) -> Result<Vec<Message>> {

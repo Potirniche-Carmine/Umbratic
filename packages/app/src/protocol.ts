@@ -331,8 +331,9 @@ export type Methods = {
   'workstreams.rename': {params: {id: string; name: string}; result: null};
   'workstreams.remove': {params: {id: string}; result: null};
   'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
-  /** Its whole chat, oldest first. Makes it `current` and marks it read. */
-  'workstreams.open': {params: {id: string}; result: {messages: Message[]; activity: Activity[]}};
+  /** Its whole chat, oldest first, what its agents are doing, and the `last` tool each of them used. Makes it
+   * `current` and marks it read. */
+  'workstreams.open': {params: {id: string}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
   /** Everything one agent did in a run, oldest first. */
   'steps': {params: {workstreamId: string; runId: string; handle: string}; result: Step[]};
   /** Marks it read, for replies that arrive while it is on screen. */
@@ -347,7 +348,7 @@ export type Events = {
   snapshot: Snapshot;
   message: Message;
   activity: Activity;
-  /** In any workstream; the interface keeps those of the agent whose log is open. */
+  /** In any workstream; the interface keeps each agent's last tool, and those of the agent whose log is open. */
   step: Step;
   /** What a CLI lists now, asked behind its page. Not sent for a listing that a change has overtaken. */
   extensions: Extensions;
