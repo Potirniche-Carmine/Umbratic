@@ -1,8 +1,9 @@
 //! The engine itself: it answers the interface's requests and runs the teams.
 //!
-//! A run is what one request from the person sets off. The orchestrator gets the request; each line of its reply
-//! that starts with a teammate's handle is a task for that teammate; a worker's report goes to QA until QA passes
-//! it; all results of a round go back to the orchestrator together; a reply with no task in it is the answer.
+//! A run is what one request from the person sets off. The orchestrator gets the request, whoever it names; each
+//! line of its reply that starts with a teammate's handle is a task for that teammate, and what it wrote before the
+//! first of them is shown to the person at once; a worker's report goes to QA until QA passes it; all results of a
+//! round go back to the orchestrator together; a reply with no task in it is the answer.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -611,20 +612,18 @@ impl Engine {
         let settings = self.settings()?;
         let team = agents(&stored.team, settings.max_workers, providers::agent_name);
         let qa_rounds = settings.qa_rounds;
-        let direct = team::addressed(body, &team);
-        let to: Vec<String> = if direct.is_empty() { vec![ORCHESTRATOR.to_owned()] } else { direct.iter().map(|task| task.to.clone()).collect() };
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(workstream_id) {
-            // The team is at work: the orchestrator reads this at its next turn, whoever it names.
+            // The team is at work: the orchestrator reads this at its next turn.
             Some(run) => {
-                let message = self.store.post(written(workstream_id, &run.id, vec![ORCHESTRATOR.to_owned()], body))?;
+                let message = self.store.post(written(workstream_id, &run.id, body))?;
                 run.waiting.push(body.to_owned());
                 message
             }
             None => {
                 let run_id = random_id(8);
-                let message = self.store.post(written(workstream_id, &run_id, to, body))?;
+                let message = self.store.post(written(workstream_id, &run_id, body))?;
                 let context = Context {
                     workstream_id: workstream_id.to_owned(),
                     run_id: run_id.clone(),
@@ -633,7 +632,7 @@ impl Engine {
                     access: stored.team.access,
                     qa_rounds,
                 };
-                let task = tokio::spawn(self.clone().run(context, body.to_owned(), direct));
+                let task = tokio::spawn(self.clone().run(context, body.to_owned()));
                 runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new() });
                 message
             }
@@ -680,32 +679,17 @@ impl Engine {
         waiting
     }
 
-    async fn run(self: Arc<Self>, context: Context, request: String, direct: Vec<Task>) {
+    async fn run(self: Arc<Self>, context: Context, request: String) {
         let mut prompt = request;
-        if !direct.is_empty() {
-            // The person named teammates: they answer, and the orchestrator is not asked.
-            for outcome in join_all(direct.into_iter().map(|task| self.task(&context, task, USER))).await {
-                let (kind, body) = match (&outcome.report, &outcome.checked) {
-                    (Err(error), _) => (MessageKind::Error, error.clone()),
-                    (Ok(report), Checked::Reviewed(Verdict::Pass, ..) | Checked::NotAsked) => (MessageKind::Message, report.clone()),
-                    (Ok(_), _) => (MessageKind::Message, outcome.told()),
-                };
-                self.say(&context, &outcome.handle, &[USER], kind, true, &body, None);
-            }
-            let waiting = self.finish(&context.workstream_id);
-            if waiting.is_empty() {
-                return self.changed();
-            }
-            prompt = team::followup_prompt(&waiting);
-        }
-
         let mut rounds = 0;
         loop {
             let tasks = match self.turn(&context, &context.team[0], &prompt).await {
                 Ok(reply) => {
                     let tasks = if rounds < team::DELEGATION_ROUNDS { team::delegation(&reply, &context.team, ORCHESTRATOR) } else { Vec::new() };
-                    if tasks.is_empty() {
-                        self.say(&context, ORCHESTRATOR, &[USER], MessageKind::Message, true, &reply, None);
+                    // With no task in it the reply is the answer; with tasks, what comes before them is for the person.
+                    let said = if tasks.is_empty() { reply } else { team::opening(&reply, &context.team, ORCHESTRATOR) };
+                    if !said.is_empty() {
+                        self.say(&context, ORCHESTRATOR, &[USER], MessageKind::Message, true, &said, None);
                     }
                     tasks
                 }
@@ -723,7 +707,7 @@ impl Engine {
                 continue;
             }
             rounds += 1;
-            let outcomes = join_all(tasks.into_iter().map(|task| self.task(&context, task, ORCHESTRATOR))).await;
+            let outcomes = join_all(tasks.into_iter().map(|task| self.task(&context, task))).await;
             prompt = team::results_prompt(&outcomes, rounds >= team::DELEGATION_ROUNDS);
             let waiting = held(&self.runs).get_mut(&context.workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
             if !waiting.is_empty() {
@@ -732,15 +716,17 @@ impl Engine {
         }
     }
 
-    /// One task from start to end: the agent does it, and a worker's result goes to QA until QA passes it.
-    async fn task(self: &Arc<Self>, context: &Context, task: Task, from: &str) -> Outcome {
+    /// One task of the orchestrator's from start to end: the agent does it, and a worker's result goes to QA until
+    /// QA passes it.
+    async fn task(self: &Arc<Self>, context: &Context, task: Task) -> Outcome {
+        let from = ORCHESTRATOR;
         let handle = task.to.clone();
         let Some(agent) = context.agent(&handle) else {
             return Outcome { handle, report: Err("That teammate is not on the team.".to_owned()), checked: Checked::NotAsked };
         };
         self.say(context, from, &[handle.as_str()], MessageKind::Task, false, &task.body, None);
         let qa = context.team.iter().find(|other| other.role == Role::Qa).filter(|_| agent.role == Role::Worker);
-        let mut prompt = team::task_prompt(from, &task.body);
+        let mut prompt = team::task_prompt(&task.body);
         let mut round = 1;
         let mut sent_back: Option<String> = None;
         loop {
@@ -899,9 +885,9 @@ fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<St
     providers::later(newest, installed).then(|| newest.clone())
 }
 
-/// What the person wrote, ready to be kept.
-fn written<'a>(workstream_id: &'a str, run_id: &'a str, to: Vec<String>, body: &'a str) -> Draft<'a> {
-    Draft { workstream_id, run_id, from: USER, to, kind: MessageKind::Message, main: true, body, verdict: None, author: None }
+/// What the person wrote, ready to be kept. It is the orchestrator they write to.
+fn written<'a>(workstream_id: &'a str, run_id: &'a str, body: &'a str) -> Draft<'a> {
+    Draft { workstream_id, run_id, from: USER, to: vec![ORCHESTRATOR.to_owned()], kind: MessageKind::Message, main: true, body, verdict: None, author: None }
 }
 
 /// An agent shown as working for as long as its turn lasts, however the turn ends.

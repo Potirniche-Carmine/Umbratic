@@ -3,7 +3,7 @@ import {PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions} fr
 import {Avatar} from './Avatar';
 import {Pulse, RoleBadge, VerdictBadge} from './Chat';
 import {mono, roleTone} from './colors';
-import {AnimatedChevron, Button, Hoverable, IconButton} from './controls';
+import {AnimatedChevron, Hoverable, IconButton} from './controls';
 import {useEscape} from './escape';
 import {FadingScroll} from './FadingScroll';
 import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
@@ -71,11 +71,11 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
 
 /**
  * The docked right-hand panel: shows everyone in the chat ("In this chat") with live status, drills into any agent
- * clicked from the roster or an @mention in chat, and opens a run's sub-agent threads. Keeps a constant user-resizable
+ * clicked from the roster or named in the chat, and opens a run's sub-agent threads. Keeps a constant user-resizable
  * width across all views so clicking an agent causes zero layout shift. On narrow windows it opens as a dismissible
  * drawer over a subtle backdrop.
  */
-export function ThreadsPanel({open, view, width, runs, agents, providers, activity, working, userName, steps, onView, onResize, onResizeEnd, onMention, onEditProfile, onClose}: {
+export function ThreadsPanel({open, view, width, runs, agents, providers, activity, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
@@ -89,7 +89,6 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
   onView: (next: PanelView) => void;
   onResize: (width: number) => void;
   onResizeEnd?: (width: number) => void;
-  onMention?: (handle: string) => void;
   onEditProfile?: () => void;
   onClose: () => void;
 }) {
@@ -164,7 +163,7 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
       ? <AgentView handle={view.handle} run={agentRun} agents={agents} providers={providers}
         doing={working && (!agentRun || agentRun === latestRun) ? activity[view.handle] : undefined}
         steps={steps} backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
-        onBack={goBack} onMention={onMention ? () => onMention(view.handle) : undefined} onClose={onClose} />
+        onBack={goBack} onClose={onClose} />
       : <RosterView agents={agents} providers={providers} runs={runs} activity={working ? activity : NOBODY} working={working} userName={userName}
         onSelectAgent={handle => onView({kind: 'agent', handle})}
         onOpenThreads={runId => onView({kind: 'threads', runId})}
@@ -358,9 +357,9 @@ function ThreadsView({run, agents, activity, onBack, onSelectAgent, onClose}: {
 }
 
 /** One agent's live status, mention button, and full turn-by-turn log. */
-function AgentView({handle, run, agents, providers, doing, steps, backLabel, onBack, onMention, onClose}: {
+function AgentView({handle, run, agents, providers, doing, steps, backLabel, onBack, onClose}: {
   handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; doing?: Activity; steps: StepsSource;
-  backLabel: string; onBack: () => void; onMention?: () => void; onClose: () => void;
+  backLabel: string; onBack: () => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const agent = agents.find(item => item.handle === handle);
@@ -385,7 +384,6 @@ function AgentView({handle, run, agents, providers, doing, steps, backLabel, onB
         </View>
       </View>
       <View style={styles.topActions}>
-        {onMention ? <Button label={`@${handle}`} quiet onPress={onMention} accessibilityLabel={`Mention @${handle} in chat`} style={styles.mentionButton} /> : null}
         <IconButton icon="close" label="Close panel" onPress={onClose} />
       </View>
     </View>
@@ -549,7 +547,6 @@ const useStyles = themed(colors => StyleSheet.create({
   countBadge: {minWidth: 20, height: 18, borderRadius: 9, paddingHorizontal: 6, backgroundColor: colors.tag, alignItems: 'center', justifyContent: 'center'},
   countText: {fontSize: 11.5, fontWeight: '500', color: colors.tagText},
   topActions: {flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0},
-  mentionButton: {height: 24, paddingHorizontal: 7},
   rosterContent: {paddingHorizontal: 10, paddingTop: 10, paddingBottom: 24, gap: 4},
   member: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 9, paddingVertical: 8, borderRadius: 10,
     borderWidth: StyleSheet.hairlineWidth, borderColor: 'transparent'},

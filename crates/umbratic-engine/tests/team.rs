@@ -300,7 +300,8 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     let efforts: Vec<&str> = set["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["effort"].as_str().unwrap()).collect();
     assert_eq!(efforts, ["default", "high", "ultra", "max"]);
 
-    // One request: the orchestrator hands out two tasks, QA sends the first back once, and the answer comes last.
+    // One request: the orchestrator says what it is starting and hands out two tasks, QA sends the first back once,
+    // and the answer comes last.
     let messages = request(&engine, &workstream, "Ship the feature").await;
     let run = &messages[0]["runId"];
     let said = |from: &str, kind: &str| messages.iter().filter(|message| message["from"] == from && message["kind"] == kind).collect::<Vec<_>>();
@@ -321,7 +322,14 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     let answer = messages.last().unwrap();
     assert_eq!((answer["from"].as_str(), answer["to"][0].as_str(), answer["main"].as_bool()), (Some("orchestrator"), Some("user"), Some(true)));
     assert_eq!(answer["body"], "All done: both parts are verified.");
-    assert_eq!(messages.iter().filter(|message| message["main"] == true).count(), 2);
+    // What the orchestrator wrote before its tasks reached the person before the team started.
+    let shown: Vec<&Value> = messages.iter().filter(|message| message["main"] == true).collect();
+    assert_eq!(shown.len(), 3);
+    assert_eq!(
+        (shown[1]["from"].as_str(), shown[1]["to"][0].as_str(), shown[1]["body"].as_str()),
+        (Some("orchestrator"), Some("user"), Some("Two parts, one each."))
+    );
+    assert!(shown[1]["seq"].as_i64() < tasks[0]["seq"].as_i64());
     assert!(messages.iter().all(|message| message["runId"] == *run));
     assert_eq!(answer["author"], json!({"name": "Antigravity", "role": "orchestrator", "provider": "antigravity", "model": "default"}));
     assert_eq!(said("worker-1", "report")[0]["author"]["provider"], "codex");
@@ -406,11 +414,13 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     assert!(log("orchestrator").await.is_empty());
     assert_eq!(shown, worker.len() + qa.len() + log("worker-2").await.len());
 
-    // A teammate the person names answers them directly, still through QA.
-    let messages = request(&engine, &workstream, "@worker-2 Do part two.").await;
+    // Whoever the person names, it is the orchestrator they write to: it reads the message as it is and decides.
+    let messages = request(&engine, &workstream, "@worker-2 Say hello.").await;
     let answer = messages.last().unwrap();
-    assert_eq!((answer["from"].as_str(), answer["main"].as_bool(), answer["body"].as_str()), (Some("worker-2"), Some(true), Some("Did part two.")));
-    assert_eq!(verdicts(&messages, &answer["runId"], "worker-2"), ["pass"]);
+    assert_eq!((answer["from"].as_str(), answer["main"].as_bool(), answer["body"].as_str()), (Some("orchestrator"), Some(true), Some("Hello.")));
+    let asked: Vec<&Value> = messages.iter().filter(|message| message["runId"] == answer["runId"]).collect();
+    assert_eq!(asked.len(), 2);
+    assert_eq!((asked[0]["from"].as_str(), &asked[0]["to"]), (Some("user"), &json!(["orchestrator"])));
 
     // The most workers a team has is a setting: lowering it shortens a team with more, as it is stored too, and the
     // orchestrator, whose session goes on, is told its team changed at its next turn, once.

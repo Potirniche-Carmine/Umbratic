@@ -155,7 +155,8 @@ export type Snapshot = {
 };
 
 /**
- * - `message`: the main chat. From the person, or a reply to the person.
+ * - `message`: the main chat. From the person, or the orchestrator's to the person: what it says as it hands work
+ *   out, and its answer.
  * - `task`: work handed to an agent (`to` is that agent).
  * - `report`: what a worker did (`to` is QA when the team has one, otherwise whoever asked).
  * - `review`: QA's verdict on a report (`to` is the worker, `verdict` is set).
@@ -254,7 +255,7 @@ export type Methods = {
   'steps': {params: {workstreamId: string; runId: string; handle: string}; result: Step[]};
   /** Marks it read, for replies that arrive while it is on screen. */
   'workstreams.read': {params: {id: string}; result: null};
-  /** The person writes in a workstream. With no @handle at the start of a line it goes to the orchestrator. */
+  /** The person writes in a workstream: to its orchestrator, whoever the message names. */
   'send': {params: {workstreamId: string; body: string}; result: Message};
   /** Stops the team's work in a workstream. */
   'stop': {params: {workstreamId: string}; result: null};

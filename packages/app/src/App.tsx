@@ -218,7 +218,6 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
         providers={snapshot.providers} activity={activity}
         working={workstream.working} userName={settings.userName} steps={stepsSource}
         onView={setPanelView} onResize={setPanelWidth} onResizeEnd={nextWidth => actions.setSettings({panelWidth: nextWidth})}
-        onMention={handle => composer.current?.mention(handle)}
         onEditProfile={() => setDialog({kind: 'profile'})}
         onClose={() => setPanelOpen(false)} />}
     </View>;

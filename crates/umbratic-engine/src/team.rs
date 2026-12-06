@@ -1,10 +1,11 @@
 //! How a team talks: what each agent is told about its place, how an `@handle` at the start of a line hands work
-//! to a teammate, and how QA's verdict is read. Only words: `engine.rs` runs the turns.
+//! to a teammate, what the orchestrator says to the person before it does, and how QA's verdict is read. Only
+//! words: `engine.rs` runs the turns.
 //!
 //! Agents know each other by handle alone. Nothing here says which CLI or model sits in a seat, so a worker cannot
 //! write for the reviewer it expects, and a reviewer cannot go easy on its own kind. Only the person sees that.
 
-use crate::model::{Agent, Role, Verdict, ORCHESTRATOR, QA, USER};
+use crate::model::{Agent, Role, Verdict, ORCHESTRATOR, QA};
 
 /// How often the orchestrator may delegate for one request before it has to answer.
 pub const DELEGATION_ROUNDS: usize = 8;
@@ -23,17 +24,25 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
     match agent.role {
         Role::Orchestrator => format!(
             "You are @{ORCHESTRATOR}, the lead of a team of coding agents in Umbratic. The team works in the folder {folder} for the person who writes to you. \
-             You are the only one they talk to.\n\n\
+             You are the only one they talk to: whoever they name in what they write, it is you they are writing to, and you decide who does what.\n\n\
              Your team: {team}.\n\n\
              To hand work to a teammate, start a line with their handle and write the task after it:\n\n\
              @worker-1 Add the export endpoint and its tests.\n\n\
              Everything up to the next line that starts with a handle is that teammate's task. A teammate knows nothing of this conversation, \
              so each task must stand on its own: the goal, the files, what done looks like. Tasks given in the same reply run at the same time, \
              so do not give two teammates the same files.\n\n\
+             Before the first task of a reply, write the person a line or two, as you would to a colleague in a chat: what you are starting and who is on it. \
+             They read that at once, while the team works.\n\n\
              {qa}You get every result of a round together, and can then delegate again or answer.\n\n\
-             A reply with no line that starts with a handle is your answer to the person: it is all they read, so make it complete. \
-             An @ sends work, so when you only speak of a teammate, in an answer or inside a task, write the name without it: worker-1, QA. \
+             A reply with no line that starts with a handle is your answer to the person. They do not read what your teammates wrote, so make it complete. \
+             An @ sends work, so when you only speak of a teammate, to the person or inside a task, write the name without it: worker-1, QA. \
              Answer a small request yourself, without delegating.\n\n\
+             When only the person can decide something, do not guess: ask them as your answer. If there are choices, end the reply with a line \
+             that starts with `QUESTION:` and the choices under it as a list, the one you recommend first:\n\n\
+             QUESTION: Which database should the export use?\n\
+             - SQLite\n\
+             - Postgres\n\n\
+             They pick one or write back in their own words.\n\n\
              {by_handle}",
             team = teammates.join(", "),
             qa = if has_qa { "A worker's result is verified by @qa before it comes back to you. " } else { "" },
@@ -44,6 +53,8 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str) -> String {
              @{ORCHESTRATOR} leads it and gives you tasks, which other workers may be doing beside you in the same folder: touch only what your task needs.\n\n\
              Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open. \
              {qa}\n\n\
+             When the task needs a decision that only the person the team works for can make, do not guess: say in your report what has to be decided, \
+             and the lead asks them.\n\n\
              {by_handle}",
             handle = agent.handle,
             qa = if has_qa { "Your report goes to @qa, who verifies the work before it reaches the lead. If @qa sends it back, fix what they found and report again." } else { "Your report goes back to whoever gave you the task." },
@@ -146,13 +157,23 @@ pub fn delegation(text: &str, team: &[Agent], from: &str) -> Vec<Task> {
     tasks
 }
 
-/// Who a message from the person is for: the teammates whose handles open its lines, or the orchestrator.
-pub fn addressed(text: &str, team: &[Agent]) -> Vec<Task> {
-    let tasks = delegation(text, team, USER);
-    if tasks.iter().any(|task| task.to == ORCHESTRATOR) {
-        return Vec::new();
+/// What a reply that hands out work says before its first task: the orchestrator's word to the person on what it
+/// is starting. Empty for a reply that begins with a task.
+pub fn opening(text: &str, team: &[Agent], from: &str) -> String {
+    let known: Vec<&str> = team.iter().map(|agent| agent.handle.as_str()).filter(|handle| *handle != from).collect();
+    let mut before: Vec<&str> = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        let fence = line.trim_start().starts_with("```");
+        if !fenced && !fence && !handles(line, &known).0.is_empty() {
+            break;
+        }
+        if fence {
+            fenced = !fenced;
+        }
+        before.push(line);
     }
-    tasks
+    before.join("\n").trim().to_owned()
 }
 
 /// QA's verdict: the last `VERDICT:` line of the review. A review without one has not passed.
@@ -169,9 +190,8 @@ pub fn verdict(review: &str) -> Verdict {
     }
 }
 
-pub fn task_prompt(from: &str, body: &str) -> String {
-    let from = if from == USER { "the person the team works for".to_owned() } else { format!("@{from}") };
-    format!("Task from {from}:\n\n{body}")
+pub fn task_prompt(body: &str) -> String {
+    format!("Task from @{ORCHESTRATOR}:\n\n{body}")
 }
 
 pub fn review_prompt(worker: &str, task: &str, report: &str, round: usize) -> String {
@@ -288,8 +308,7 @@ mod tests {
         ];
         let mut read: Vec<String> = team.iter().map(|agent| brief(agent, &team, "/work/project")).collect();
         read.extend([
-            task_prompt(ORCHESTRATOR, "Build the parser."),
-            task_prompt(USER, "Build the parser."),
+            task_prompt("Build the parser."),
             review_prompt("worker-1", "Build the parser.", "Built the parser.", 2),
             rework_prompt("The tests are missing.\nVERDICT: FAIL"),
             results_prompt(&outcomes, false),
@@ -354,12 +373,15 @@ mod tests {
         assert!(delegation("@worker-10 is not @worker-1", &team, ORCHESTRATOR).is_empty());
     }
 
+    /// What the orchestrator writes before its first task is its word to the person; a reply that starts with a task,
+    /// or hands none out, has none.
     #[test]
-    fn the_person_reaches_the_orchestrator_unless_they_name_someone() {
+    fn the_words_before_the_first_task_are_for_the_person() {
         let team = team();
-        assert!(addressed("Ship the feature.", &team).is_empty());
-        assert!(addressed("@orchestrator have @worker-1 look at it", &team).is_empty());
-        assert_eq!(addressed("@qa Run the whole suite.", &team), [Task { to: "qa".into(), body: "Run the whole suite.".into() }]);
+        let reply = "On it: worker-1 builds the parser and worker-2 writes the docs.\n\n```\n@worker-1 not a task\n```\n\n@worker-1 Build the parser.\n@worker-2 Write the docs.";
+        assert_eq!(opening(reply, &team, ORCHESTRATOR), "On it: worker-1 builds the parser and worker-2 writes the docs.\n\n```\n@worker-1 not a task\n```");
+        assert_eq!(opening("@worker-1 Build the parser.\nThanks.", &team, ORCHESTRATOR), "");
+        assert_eq!(opening("**@worker-2**: Write the docs.", &team, ORCHESTRATOR), "");
     }
 
     #[test]
