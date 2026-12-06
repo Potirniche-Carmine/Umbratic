@@ -18,7 +18,7 @@ try {
     if ($Build) {
         & (Join-Path $PSScriptRoot 'build.ps1') -Configuration $Configuration -Architecture $Architecture
         if (-not $Register) {
-            $localRoot = Join-Path $root 'build\local'
+            $localRoot = Join-Path $root '.build\local'
             New-Item -ItemType Directory -Path $localRoot -Force | Out-Null
             $tempStage = Join-Path $localRoot ('install-' + [guid]::NewGuid().ToString('N'))
             & (Join-Path $PSScriptRoot 'package.ps1') -Configuration $Configuration -Architecture $Architecture -LocalStage $tempStage
@@ -29,7 +29,7 @@ try {
         $PackageDirectory = Join-Path $PSScriptRoot 'Package'
     }
     if (-not $PackageDirectory) {
-        $staged = Join-Path $root "build\windows\release-stage-$Architecture\Package"
+        $staged = Join-Path $root ".build\windows\release-stage-$Architecture\Package"
         if (-not $Register -and (Test-Path (Join-Path $staged 'umbratic-desktop.txt'))) {
             $PackageDirectory = $staged
         }
@@ -47,7 +47,7 @@ try {
                 return $layoutManifest.Package.Identity.ProcessorArchitecture -eq $Architecture -and $executable -and (Test-Path (Join-Path $_.DirectoryName $executable))
             } catch { return $false }
         } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        $dependencyRoot = Join-Path $root 'build\windows\packages'
+        $dependencyRoot = Join-Path $root '.build\windows\packages'
     }
     if (-not $manifest) { throw 'No compiled package layout found. Run scripts/windows/build.ps1 (or install.ps1 -Build) first.' }
     [xml]$layout = Get-Content -Raw $manifest.FullName

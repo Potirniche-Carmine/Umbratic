@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {existsSync, mkdirSync, readFileSync, statSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {packageNames, releaseAssetNames} from './release.mjs';
@@ -172,54 +172,58 @@ export function release(options, dependencies = {}) {
     : unsignedEnvironment;
   if (!signed && options.publish) log(mac ? 'These Mac packages are not signed; macOS will refuse to open them on other Macs.'
     : 'These Windows packages are not signed; Windows will warn people who download them.');
-  const staging = join(root, 'build', `release-${options.version}-${Date.now()}`);
+  const staging = join(root, '.build', `release-${options.version}-${Date.now()}`);
   mkdirSync(staging, {recursive: true});
-  const stamp = target => join(root, 'build/release-stamps', `${target}.json`);
-  const identity = JSON.stringify({version: options.version, commit, signed});
-  targets.forEach((target, index) => {
-    if (options.skipBuild) {
-      assert.ok(existsSync(stamp(target)) && readFileSync(stamp(target), 'utf8') === identity, `No ${signed ? 'signed ' : ''}${target} package was built for ${tag} at this commit. Run again without --skip-build.`);
-    } else {
-      log(`Building ${target}…`);
-      buildTarget(target, index === 0, {root, run, staging, signing, signed});
-      mkdirSync(join(root, 'build/release-stamps'), {recursive: true});
-      writeFileSync(stamp(target), identity);
+  try {
+    const stamp = target => join(root, '.build/release-stamps', `${target}.json`);
+    const identity = JSON.stringify({version: options.version, commit, signed});
+    targets.forEach((target, index) => {
+      if (options.skipBuild) {
+        assert.ok(existsSync(stamp(target)) && readFileSync(stamp(target), 'utf8') === identity, `No ${signed ? 'signed ' : ''}${target} package was built for ${tag} at this commit. Run again without --skip-build.`);
+      } else {
+        log(`Building ${target}…`);
+        buildTarget(target, index === 0, {root, run, staging, signing, signed});
+        mkdirSync(join(root, '.build/release-stamps'), {recursive: true});
+        writeFileSync(stamp(target), identity);
+      }
+    });
+    const packages = targets.flatMap(target => checkedPackages(root, target));
+    if (options.noUpload) {
+      for (const item of packages) log(item.file);
+      return {tag, commit, packages, uploaded: false};
     }
-  });
-  const packages = targets.flatMap(target => checkedPackages(root, target));
-  if (options.noUpload) {
-    for (const item of packages) log(item.file);
-    return {tag, commit, packages, uploaded: false};
-  }
 
-  if (!existing) {
-    // The draft names the commit it was built from, which the other computer checks out: GitHub must already have it.
-    assert.ok(git(['branch', '--remotes', '--contains', commit]), `Push ${branch} first: ${tag} is built from commit ${commit.slice(0, 7)}, which GitHub does not have yet.`);
-    const body = join(staging, 'notes.md');
-    writeFileSync(body, `${readFileSync(notesFile, 'utf8').trimEnd()}\n\n<!-- umbratic-source: ${commit} -->\n`);
-    gh(['release', 'create', tag, '--draft', '--title', `Umbratic ${tag}`, '--notes-file', body]);
+    if (!existing) {
+      // The draft names the commit it was built from, which the other computer checks out: GitHub must already have it.
+      assert.ok(git(['branch', '--remotes', '--contains', commit]), `Push ${branch} first: ${tag} is built from commit ${commit.slice(0, 7)}, which GitHub does not have yet.`);
+      const body = join(staging, 'notes.md');
+      writeFileSync(body, `${readFileSync(notesFile, 'utf8').trimEnd()}\n\n<!-- umbratic-source: ${commit} -->\n`);
+      gh(['release', 'create', tag, '--draft', '--title', `Umbratic ${tag}`, '--notes-file', body]);
+    }
+    log(`Uploading ${packages.length} files to the ${tag} draft…`);
+    gh(['release', 'upload', tag, ...packages.map(item => item.file), '--clobber']);
+    existing = draft();
+    assert.ok(existing, 'The draft release disappeared during the upload.');
+    for (const item of packages) {
+      const asset = existing.assets.find(value => value.name === item.name);
+      assert.ok(asset && asset.size === item.size && (!asset.digest || asset.digest === `sha256:${item.sha256}`), `The uploaded ${item.name} does not match the local package.`);
+    }
+    const present = new Set(existing.assets.map(asset => asset.name));
+    const missing = releaseAssetNames.filter(name => !present.has(name));
+    if (options.publish) {
+      assert.deepEqual(missing, [], `Not published: the draft still needs ${missing.join(', ')}. Run this command on the other computer first.`);
+      assert.deepEqual([...present].sort(), [...releaseAssetNames].sort(), 'Not published: the draft contains unexpected files. Review it on GitHub.');
+      gh(['release', 'edit', tag, '--draft=false', '--latest']);
+      const url = `https://github.com/${distributionRepository}/releases/tag/${tag}`;
+      log(`Published ${tag}: ${url}`);
+      return {tag, commit, packages, uploaded: true, published: true, missing, url};
+    }
+    log(`Draft ${tag}: ${existing.url}`);
+    log(missing.length ? `Still needed: ${missing.join(', ')}` : `All ${releaseAssetNames.length} files are present. Review the draft, then publish with: npm run release -- ${options.version} --skip-build --publish`);
+    return {tag, commit, packages, uploaded: true, published: false, missing, url: existing.url};
+  } finally {
+    rmSync(staging, {recursive: true, force: true});
   }
-  log(`Uploading ${packages.length} files to the ${tag} draft…`);
-  gh(['release', 'upload', tag, ...packages.map(item => item.file), '--clobber']);
-  existing = draft();
-  assert.ok(existing, 'The draft release disappeared during the upload.');
-  for (const item of packages) {
-    const asset = existing.assets.find(value => value.name === item.name);
-    assert.ok(asset && asset.size === item.size && (!asset.digest || asset.digest === `sha256:${item.sha256}`), `The uploaded ${item.name} does not match the local package.`);
-  }
-  const present = new Set(existing.assets.map(asset => asset.name));
-  const missing = releaseAssetNames.filter(name => !present.has(name));
-  if (options.publish) {
-    assert.deepEqual(missing, [], `Not published: the draft still needs ${missing.join(', ')}. Run this command on the other computer first.`);
-    assert.deepEqual([...present].sort(), [...releaseAssetNames].sort(), 'Not published: the draft contains unexpected files. Review it on GitHub.');
-    gh(['release', 'edit', tag, '--draft=false', '--latest']);
-    const url = `https://github.com/${distributionRepository}/releases/tag/${tag}`;
-    log(`Published ${tag}: ${url}`);
-    return {tag, commit, packages, uploaded: true, published: true, missing, url};
-  }
-  log(`Draft ${tag}: ${existing.url}`);
-  log(missing.length ? `Still needed: ${missing.join(', ')}` : `All ${releaseAssetNames.length} files are present. Review the draft, then publish with: npm run release -- ${options.version} --skip-build --publish`);
-  return {tag, commit, packages, uploaded: true, published: false, missing, url: existing.url};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

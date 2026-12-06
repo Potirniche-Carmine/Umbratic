@@ -25,7 +25,7 @@ try {
       run('bash', ['scripts/install-macos.sh']);
     } else {
       const env = {...process.env, UMBRATIC_BUILD_ARCH: architecture, UMBRATIC_PACKAGE_ARCH: architecture,
-        ...(cross ? {UMBRATIC_MACOS_APP_SOURCE: `${root}build/macos-${architecture}/Umbratic.app`} : {})};
+        ...(cross ? {UMBRATIC_MACOS_APP_SOURCE: `${root}.build/macos-${architecture}/Umbratic.app`} : {})};
       run('bash', ['scripts/build-macos.sh'], env);
       if (operation === 'package') run('bash', ['scripts/package-macos.sh'], env);
     }

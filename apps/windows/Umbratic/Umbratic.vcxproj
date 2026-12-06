@@ -22,7 +22,7 @@
   <!-- This desktop host consumes WinMD from its modules but defines no IDL.
        Avoid parallel WAP metadata inference cycles (microsoft/cppwinrt#950). -->
   <PropertyGroup><CppWinRTGenerateWindowsMetadata>false</CppWinRTGenerateWindowsMetadata></PropertyGroup>
-  <PropertyGroup><OutDir>$(UmbraticRoot)build\windows\$(Platform)\$(Configuration)\</OutDir><IntDir>$(UmbraticRoot)build\windows\obj\$(Platform)\$(Configuration)\</IntDir><UseBundle>false</UseBundle><GenerateManifest>true</GenerateManifest></PropertyGroup>
+  <PropertyGroup><OutDir>$(UmbraticRoot).build\windows\$(Platform)\$(Configuration)\</OutDir><IntDir>$(UmbraticRoot).build\windows\obj\$(Platform)\$(Configuration)\</IntDir><UseBundle>false</UseBundle><GenerateManifest>true</GenerateManifest></PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard>stdcpp20</LanguageStandard><PrecompiledHeader>NotUsing</PrecompiledHeader><MultiProcessorCompilation>true</MultiProcessorCompilation><WarningLevel>Level4</WarningLevel><AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions><AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions><RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary></ClCompile>
     <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>windowsapp.lib;CoreMessaging.lib;shlwapi.lib;ole32.lib;shell32.lib;advapi32.lib;dwmapi.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>

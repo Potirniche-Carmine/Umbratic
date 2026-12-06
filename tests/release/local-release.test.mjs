@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {basename, dirname, join} from 'node:path';
 import test from 'node:test';
@@ -165,6 +165,9 @@ test('Mac and Windows upload to the same draft; publishing waits until all 8 fil
 
   assert.equal(state.go({skipBuild: true, publish: true}, 'win32').published, true);
   assert.throws(() => state.go({skipBuild: true}, 'darwin'), /already published/);
+  // Temporary release staging is cleaned up and never leaves release folders inside build/.
+  assert.equal(existsSync(join(state.root, 'build')), false);
+  assert.deepEqual(readdirSync(join(state.root, '.build')).filter(name => name.startsWith('release-') && name !== 'release-stamps'), []);
 });
 
 test('stops before building on a wrong version, missing notes, uncommitted changes, another branch or another commit', t => {

@@ -40,7 +40,7 @@ function Run([string]$Exe, [string[]]$Arguments) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed with exit code $LASTEXITCODE." }
 }
-New-Item -ItemType Directory -Path (Join-Path $root 'build\windows') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $root '.build\windows') -Force | Out-Null
 Push-Location $root
 try {
     Run $node @('scripts/ci/check-version.mjs')
@@ -66,17 +66,18 @@ try {
     Run $npx @('--no-install', 'react-native', 'bundle', '--entry-file', 'index.js', '--platform', 'windows', '--dev', 'false', '--minify', 'true', '--bundle-output', (Join-Path $bundle 'index.windows.bundle'), '--assets-dest', $bundle)
     Run $npx @('--no-install', '@react-native-community/cli', 'autolink-windows', '--sln', 'apps\windows\Umbratic.sln', '--proj', 'apps\windows\Umbratic\Umbratic.vcxproj')
     $msbuild = Join-Path $vs 'MSBuild\Current\Bin\MSBuild.exe'
-    $packages = Join-Path $root "build\windows\packages\$Architecture\"
-    Run $msbuild @('apps\windows\Umbratic.sln', '/restore', '/m', "/p:Configuration=$Configuration", "/p:Platform=$nativePlatform", '/p:AppxBundle=Never', "/p:AppxBundlePlatforms=$nativePlatform", '/p:AppxPackageSigningEnabled=false', '/p:GenerateAppxPackageOnBuild=true', '/p:UapAppxPackageBuildMode=SideloadOnly', "/p:AppxPackageDir=$packages", '/verbosity:minimal', "/bl:build\windows\build-$Architecture-$Configuration.binlog")
+    $packages = Join-Path $root ".build\windows\packages\$Architecture\"
+    Run $msbuild @('apps\windows\Umbratic.sln', '/restore', '/m', "/p:Configuration=$Configuration", "/p:Platform=$nativePlatform", '/p:AppxBundle=Never', "/p:AppxBundlePlatforms=$nativePlatform", '/p:AppxPackageSigningEnabled=false', '/p:GenerateAppxPackageOnBuild=true', '/p:UapAppxPackageBuildMode=SideloadOnly', "/p:AppxPackageDir=$packages", '/verbosity:minimal', "/bl:.build\windows\build-$Architecture-$Configuration.binlog")
     if ($Architecture -eq $hostArchitecture) {
         # Stage the single runnable desktop app cleanly into build\current\Umbratic.exe.
-        $localRoot = Join-Path $root 'build\local'
+        $localRoot = Join-Path $root '.build\local'
         New-Item -ItemType Directory -Path $localRoot -Force | Out-Null
         $work = Join-Path $localRoot ('stage-current-' + [guid]::NewGuid().ToString('N'))
         $stage = Join-Path $work 'layout'
         $next = Join-Path $work 'next'
         $previous = Join-Path $work 'previous'
         $current = Join-Path $root 'build\current'
+        New-Item -ItemType Directory -Path (Split-Path $current -Parent) -Force | Out-Null
         try {
             & (Join-Path $PSScriptRoot 'package.ps1') -Configuration $Configuration -Architecture $Architecture -LocalStage $stage
             New-Item -ItemType Directory -Path $next -Force | Out-Null
@@ -96,13 +97,13 @@ try {
             }
             if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
             if ($env:UMBRATIC_RELEASE -ne '1') {
-                Get-ChildItem (Join-Path $root 'build') -Directory -ErrorAction SilentlyContinue |
+                Get-ChildItem (Join-Path $root '.build') -Directory -ErrorAction SilentlyContinue |
                     Where-Object { $_.Name -like 'release-*' } |
                     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-                Get-ChildItem (Join-Path $root 'build\windows') -Directory -ErrorAction SilentlyContinue |
+                Get-ChildItem (Join-Path $root '.build\windows') -Directory -ErrorAction SilentlyContinue |
                     Where-Object { $_.Name -like 'release-stage-*' } |
                     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-                Get-ChildItem (Join-Path $root 'build\windows\packages') -Directory -ErrorAction SilentlyContinue |
+                Get-ChildItem (Join-Path $root '.build\windows\packages') -Directory -ErrorAction SilentlyContinue |
                     Where-Object { $_.Name -ne $Architecture } |
                     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
             }

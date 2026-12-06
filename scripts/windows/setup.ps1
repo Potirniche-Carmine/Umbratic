@@ -11,7 +11,7 @@ if (-not $Architecture) {
     $Architecture = if ($osArch -eq 'arm64') { 'arm64' } else { 'x64' }
 }
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
-if (-not $Stage) { $Stage = Join-Path $root "build\windows\release-stage-$Architecture" }
+if (-not $Stage) { $Stage = Join-Path $root ".build\windows\release-stage-$Architecture" }
 if (-not $Compiler) { $Compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }
 if (-not (Test-Path -LiteralPath $Compiler)) { $Compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe' }
 if (-not (Test-Path -LiteralPath $Compiler)) { throw 'Inno Setup 6 (ISCC.exe) was not found. Install JRSoftware.InnoSetup or run scripts/windows/bootstrap.ps1.' }
@@ -21,7 +21,7 @@ $layout = Test-UpdateLayout $Stage $Architecture (Get-StableVersion $version)
 Assert-DesktopLayout $layout
 $output = Join-Path $root 'dist\packages'
 New-Item -ItemType Directory -Path $output -Force | Out-Null
-$images = Join-Path $root 'build\windows\setup-images'
+$images = Join-Path $root '.build\windows\setup-images'
 & (Join-Path $PSScriptRoot 'setup-images.ps1') -Output $images
 $arguments = @("/DAppVersion=$version", "/DArchitecture=$Architecture", "/DPackageDirectory=$($layout.Package)", "/DOutputDirectory=$output", "/DImageDirectory=$images")
 if ($Sign) {

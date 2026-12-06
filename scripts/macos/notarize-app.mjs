@@ -9,7 +9,7 @@ import {execute, requireDistributionSignature, signingPlan} from './sign-app.mjs
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export function notarizeApp(appPath, {profile = process.env.UMBRATIC_NOTARY_PROFILE, run = execute,
   submit = (args) => spawnSync('/usr/bin/xcrun', args, {encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, shell: false}),
-  outputDirectory = path.join(repository, 'build/notarization', randomUUID()),
+  outputDirectory = path.join(repository, '.build/notarization', randomUUID()),
   stapleAttempts = 5, stapleDelay = 15000,
   wait = milliseconds => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds)} = {}) {
   if (typeof profile !== 'string' || !profile.trim()) throw new Error('Set UMBRATIC_NOTARY_PROFILE to an existing notarytool keychain profile. Credentials are not read from files or command-line passwords.');

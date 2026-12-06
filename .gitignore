@@ -2,6 +2,7 @@
 node_modules/
 target/
 build/
+.build/
 dist/
 .bundle/
 vendor/bundle/

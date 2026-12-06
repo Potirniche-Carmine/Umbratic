@@ -68,20 +68,20 @@ Assert-PeArchitecture $nativeExecutable $Architecture
 Assert-PeArchitecture $engineBinary $Architecture
 foreach ($runtime in $nativeRuntime) { Assert-PeArchitecture $runtime.FullName $Architecture }
 
-$stage = Join-Path $root "build\windows\release-stage-$Architecture"
+$stage = Join-Path $root ".build\windows\release-stage-$Architecture"
 $output = Join-Path $root 'dist\packages'
 if ($LocalStage) {
     $stage = [IO.Path]::GetFullPath($LocalStage)
-    $scratch = [IO.Path]::GetFullPath((Join-Path $root 'build\local')) + '\'
+    $scratch = [IO.Path]::GetFullPath((Join-Path $root '.build\local')) + '\'
     if (-not $stage.StartsWith($scratch, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $stage)) {
-        throw 'The local layout needs a new folder in build/local.'
+        throw 'The local layout needs a new folder in .build/local.'
     }
 } elseif (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Path (Join-Path $stage 'Package') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $stage "Dependencies\$Architecture") -Force | Out-Null
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 Copy-Item (Join-Path $manifest.DirectoryName '*') -Destination (Join-Path $stage 'Package') -Recurse -Force
-$dependencies = Get-ChildItem (Join-Path $root 'build\windows\packages') -Recurse -Include '*.appx', '*.msix' | Where-Object { $_.FullName -match "[\\/]Dependencies[\\/]($Architecture|neutral)[\\/]" }
+$dependencies = Get-ChildItem (Join-Path $root '.build\windows\packages') -Recurse -Include '*.appx', '*.msix' | Where-Object { $_.FullName -match "[\\/]Dependencies[\\/]($Architecture|neutral)[\\/]" }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $identities = @($dependencies | ForEach-Object { Read-PackageIdentity $_.FullName })
 foreach ($required in @($layout.Package.Dependencies.PackageDependency)) {
