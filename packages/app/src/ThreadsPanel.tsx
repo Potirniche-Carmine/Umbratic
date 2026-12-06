@@ -6,7 +6,7 @@ import {mono, type Colors} from './colors';
 import {Button, Hoverable, IconButton} from './controls';
 import {useEscape} from './escape';
 import {FadingScroll} from './FadingScroll';
-import {hoverProps, noFocusRing} from './host';
+import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
@@ -113,6 +113,9 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
   onResizeEndRef.current = onResizeEnd;
   const lastDraggedWidth = useRef<number | null>(null);
 
+  useHoverCursor('col-resize', sashHovered);
+  useEffect(() => () => { lockDragCursor(null); }, []);
+
   const sashPan = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
@@ -120,6 +123,7 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
       startWidth.current = currentWidth.current;
       lastDraggedWidth.current = currentWidth.current;
       setResizing(true);
+      lockDragCursor('col-resize');
     },
     onPanResponderMove: (_, g) => {
       const next = Math.round(Math.max(MIN_PANEL_WIDTH, Math.min(maxWidthRef.current, startWidth.current - g.dx)));
@@ -128,10 +132,12 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
     },
     onPanResponderRelease: () => {
       setResizing(false);
+      lockDragCursor(null);
       if (lastDraggedWidth.current !== null) onResizeEndRef.current?.(lastDraggedWidth.current);
     },
     onPanResponderTerminate: () => {
       setResizing(false);
+      lockDragCursor(null);
       if (lastDraggedWidth.current !== null) onResizeEndRef.current?.(lastDraggedWidth.current);
     },
   }), []);
@@ -167,7 +173,7 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
 
   if (docked) {
     return <View accessibilityLabel="Team panel" style={[styles.docked, {width: clampedWidth}]}>
-      <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={styles.sash}>
+      <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={[styles.sash, cursorStyle('col-resize')]}>
         <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
       </View>
       {inner}

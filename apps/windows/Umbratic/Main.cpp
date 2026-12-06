@@ -26,6 +26,8 @@ struct DesktopApplication : ApplicationT<DesktopApplication, Markup::IXamlMetada
 
 static DesktopWindowXamlSource island{nullptr};
 static HWND islandWindow{};
+static WNDPROC islandPrevProc{};
+static HCURSOR customCursor{};
 static HWND resizeWindow{};
 static Controls::Grid islandSurface{nullptr};
 static FrameworkElement appearanceRoot{nullptr};
@@ -263,6 +265,35 @@ void umbratic::windows::SetDragRegion(double x, double y, double width, double h
   if (mainWindow) LayoutDragRegion(mainWindow);
 }
 
+static LRESULT CALLBACK IslandProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+  if (message == WM_SETCURSOR && customCursor && LOWORD(lParam) == HTCLIENT) {
+    ::SetCursor(customCursor);
+    return TRUE;
+  }
+  return islandPrevProc ? CallWindowProcW(islandPrevProc, window, message, wParam, lParam) : DefWindowProcW(window, message, wParam, lParam);
+}
+
+void umbratic::windows::SetCursorKind(std::string const& kind) {
+  using Windows::UI::Core::CoreCursor;
+  using Windows::UI::Core::CoreCursorType;
+  CoreCursorType coreType = CoreCursorType::Arrow;
+  if (kind == "col-resize" || kind == "ew-resize") {
+    customCursor = LoadCursor(nullptr, IDC_SIZEWE);
+    coreType = CoreCursorType::SizeWestEast;
+  } else if (kind == "pointer") {
+    customCursor = LoadCursor(nullptr, IDC_HAND);
+    coreType = CoreCursorType::Hand;
+  } else {
+    customCursor = nullptr;
+  }
+  try {
+    if (auto coreWindow = Windows::UI::Core::CoreWindow::GetForCurrentThread()) {
+      coreWindow.PointerCursor(CoreCursor{coreType, 0});
+    }
+  } catch (...) {}
+  ::SetCursor(customCursor ? customCursor : LoadCursor(nullptr, IDC_ARROW));
+}
+
 static void LayoutIsland(HWND window) {
   if (!islandWindow) return;
   RECT client{};
@@ -322,6 +353,12 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam
       break;
     case WM_ACTIVATE:
       if (LOWORD(wParam) != WA_INACTIVE) umbratic::windows::NotifyWindowActive();
+      break;
+    case WM_SETCURSOR:
+      if (customCursor && LOWORD(lParam) == HTCLIENT) {
+        ::SetCursor(customCursor);
+        return TRUE;
+      }
       break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: PaintSurface(window); return 0;
@@ -479,6 +516,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     auto native = island.as<IDesktopWindowXamlSourceNative>();
     check_hresult(native->AttachToWindow(window));
     check_hresult(native->get_WindowHandle(&islandWindow));
+    if (islandWindow) {
+      islandPrevProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(islandWindow, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(IslandProcedure)));
+    }
 
     ReactNativeHost host;
     host.InstanceSettings().UseDeveloperSupport(false);
@@ -548,6 +588,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
       BOOL handled{};
       native2->PreTranslateMessage(&message, &handled);
       if (!handled) { TranslateMessage(&message); DispatchMessageW(&message); }
+      if (message.message == WM_MOUSEMOVE && customCursor && message.hwnd != resizeWindow && GetAncestor(message.hwnd, GA_ROOT) == window) {
+        ::SetCursor(customCursor);
+      }
     }
 
     appearanceRoot = nullptr;

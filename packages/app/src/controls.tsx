@@ -1,11 +1,30 @@
 import React, {forwardRef, useEffect, useRef, useState, type ReactNode} from 'react';
-import {Pressable, StyleSheet, Text, View, type PressableProps, type StyleProp, type ViewStyle} from 'react-native';
+import {Animated, Easing, Pressable, StyleSheet, Text, View, type PressableProps, type StyleProp, type ViewStyle} from 'react-native';
 import {mono} from './colors';
 import {themed, useTheme} from './theme';
-import {desktop, hoverProps, noFocusRing, web} from './host';
+import {cursorStyle, desktop, hoverProps, noFocusRing, useHoverCursor, web} from './host';
 import {Icon, type IconName} from './Icon';
 import {measure, type Rect} from './Menu';
 import {Portal} from './Portal';
+
+/** Smoothly animates a numeric value on state changes (hover, press, toggle) across all hosts. */
+function useSpringValue(target: number, duration = 110): Animated.Value {
+  const value = useRef(new Animated.Value(target)).current;
+  useEffect(() => {
+    Animated.timing(value, {toValue: target, duration, easing: Easing.out(Easing.cubic), useNativeDriver: false}).start();
+  }, [value, target, duration]);
+  return value;
+}
+
+/** A chevron that nudges slightly right on hover to show a row or card is clickable. */
+export function AnimatedChevron({hovered, color, activeColor, size = 13, stroke = 1.8}: {
+  hovered: boolean; color: string; activeColor?: string; size?: number; stroke?: number;
+}) {
+  const shift = useSpringValue(hovered ? 3 : 0, 120);
+  return <Animated.View style={{transform: [{translateX: shift}]}}>
+    <Icon name="chevronRight" color={hovered && activeColor ? activeColor : color} size={size} stroke={stroke} />
+  </Animated.View>;
+}
 
 /** A button with a word on it. `primary` is black with white text, as the send button; `quiet` has no fill. */
 export function Button({label, onPress, primary, quiet, danger, disabled, icon, style, accessibilityLabel}: {
@@ -14,15 +33,22 @@ export function Button({label, onPress, primary, quiet, danger, disabled, icon, 
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
+  const [pressed, setPressed] = useState(false);
+  useHoverCursor('pointer', hovered && !disabled);
+  const scale = useSpringValue(disabled ? 1 : pressed ? 0.97 : hovered ? 1.015 : 1, pressed ? 70 : 115);
   const text = primary ? colors.onInk : danger ? colors.danger : colors.text;
-  return <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} accessibilityState={{disabled}} disabled={disabled}
-    onPress={onPress} onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    style={({pressed}) => [styles.button, primary ? styles.primary : quiet ? styles.quiet : styles.secondary,
-      hovered && !disabled && (primary ? {opacity: 0.88} : {backgroundColor: colors.fill}),
-      pressed && !disabled && {opacity: 0.78, transform: [{scale: 0.985}]}, disabled && styles.disabled, style]}>
-    {icon && <Icon name={icon} color={text} size={14} />}
-    <Text selectable={false} numberOfLines={1} style={[styles.label, {color: text}]}>{label}</Text>
-  </Pressable>;
+  return <Animated.View style={{transform: [{scale}]}}>
+    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} accessibilityState={{disabled}} disabled={disabled}
+      onPress={onPress} onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+      onPressIn={() => setPressed(true)} onPressOut={() => setPressed(false)}
+      style={[styles.button, cursorStyle(disabled ? 'default' : 'pointer'),
+        primary ? styles.primary : quiet ? styles.quiet : styles.secondary,
+        hovered && !disabled && (primary ? {opacity: 0.9} : quiet ? {backgroundColor: colors.fill} : {backgroundColor: colors.fill, borderColor: colors.muted}),
+        pressed && !disabled && {opacity: 0.8}, disabled && styles.disabled, style]}>
+      {icon && <Icon name={icon} color={text} size={14} />}
+      <Text selectable={false} numberOfLines={1} style={[styles.label, {color: text}]}>{label}</Text>
+    </Pressable>
+  </Animated.View>;
 }
 
 /** A small square button with only an icon. */
@@ -31,22 +57,32 @@ export function IconButton({icon, label, onPress, size = 16, color, active, styl
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
-  return <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} accessibilityState={active === undefined ? undefined : {selected: active}} onPress={onPress} hitSlop={6}
-    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    style={({pressed}) => [styles.iconButton, (hovered || active) && {backgroundColor: colors.fill}, pressed && {opacity: 0.7, transform: [{scale: 0.94}]}, style]}>
-    <Icon name={icon} color={color ?? (active ? colors.text : colors.muted)} size={size} />
-  </Pressable>;
+  const [pressed, setPressed] = useState(false);
+  useHoverCursor('pointer', hovered);
+  const scale = useSpringValue(pressed ? 0.92 : hovered ? 1.06 : 1, pressed ? 70 : 110);
+  return <Animated.View style={{transform: [{scale}]}}>
+    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} accessibilityState={active === undefined ? undefined : {selected: active}} onPress={onPress} hitSlop={6}
+      onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+      onPressIn={() => setPressed(true)} onPressOut={() => setPressed(false)}
+      style={[styles.iconButton, cursorStyle('pointer'), (hovered || active) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}, style]}>
+      <Icon name={icon} color={color ?? (active || hovered ? colors.text : colors.muted)} size={size} />
+    </Pressable>
+  </Animated.View>;
 }
 
 /** An on/off switch with its label at the left. */
 export function Toggle({label, value, onChange}: {label: string; value: boolean; onChange: (value: boolean) => void}) {
   const styles = useStyles();
   const [hovered, setHovered] = useState(false);
+  useHoverCursor('pointer', hovered);
+  const slide = useSpringValue(value ? 15 : 0, 130);
   return <Pressable {...noFocusRing} accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{checked: value}} onPress={() => onChange(!value)}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    style={({pressed}) => [styles.toggleRow, pressed && {opacity: 0.78}]}>
+    style={({pressed}) => [styles.toggleRow, cursorStyle('pointer'), pressed && {opacity: 0.78}]}>
     <Text selectable={false} style={styles.toggleLabel}>{label}</Text>
-    <View style={[styles.track, value && styles.trackOn, hovered && {opacity: 0.88}]}><View style={styles.knob} /></View>
+    <View style={[styles.track, value && styles.trackOn, hovered && {opacity: 0.9}]}>
+      <Animated.View style={[styles.knob, {transform: [{translateX: slide}]}]} />
+    </View>
   </Pressable>;
 }
 
@@ -54,10 +90,12 @@ export function Toggle({label, value, onChange}: {label: string; value: boolean;
 export function Switch({label, value, onChange}: {label: string; value: boolean; onChange: (value: boolean) => void}) {
   const styles = useStyles();
   const [hovered, setHovered] = useState(false);
+  useHoverCursor('pointer', hovered);
+  const slide = useSpringValue(value ? 15 : 0, 130);
   return <Pressable {...noFocusRing} accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{checked: value}} onPress={() => onChange(!value)} hitSlop={4}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    style={({pressed}) => [styles.track, value && styles.trackOn, hovered && {opacity: 0.88}, pressed && {opacity: 0.75}]}>
-    <View style={styles.knob} />
+    style={({pressed}) => [styles.track, cursorStyle('pointer'), value && styles.trackOn, hovered && {opacity: 0.9}, pressed && {opacity: 0.75}]}>
+    <Animated.View style={[styles.knob, {transform: [{translateX: slide}]}]} />
   </Pressable>;
 }
 
@@ -91,7 +129,7 @@ const useStyles = themed(colors => StyleSheet.create({
   toggleLabel: {flex: 1, fontSize: 13, color: colors.text},
   track: {width: 36, height: 21, borderRadius: 11, backgroundColor: colors.track, padding: 2, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',
     borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
-  trackOn: {backgroundColor: colors.pass, borderColor: colors.pass, justifyContent: 'flex-end'},
+  trackOn: {backgroundColor: colors.pass, borderColor: colors.pass},
   knob: {width: 16, height: 16, borderRadius: 8, backgroundColor: colors.knob,
     shadowColor: colors.shadow, shadowOpacity: 0.22, shadowRadius: 2, shadowOffset: {width: 0, height: 1}},
   command: {flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.code, borderRadius: 8, paddingLeft: 10, paddingVertical: 3, paddingRight: 3},
@@ -113,14 +151,15 @@ const useStyles = themed(colors => StyleSheet.create({
 export function Segmented<T extends string | number>({label, value, options, onChange, style}: {
   label: string; value: T; options: {id: T; label: string}[]; onChange: (value: T) => void; style?: StyleProp<ViewStyle>;
 }) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState<T | null>(null);
+  useHoverCursor('pointer', hovered !== null);
   return <View accessibilityRole="radiogroup" accessibilityLabel={label} style={[styles.segments, style]}>
     {options.map(item => <Pressable key={String(item.id)} {...noFocusRing} accessibilityRole="radio" accessibilityLabel={item.label} accessibilityState={{checked: item.id === value}}
       onHoverIn={() => setHovered(item.id)} onHoverOut={() => setHovered(now => (now === item.id ? null : now))}
       onPress={() => onChange(item.id)}
-      style={({pressed}) => [styles.segment, item.id === value && styles.segmentOn,
-        item.id !== value && hovered === item.id && {opacity: 0.78}, pressed && {opacity: 0.7}]}>
+      style={({pressed}) => [styles.segment, cursorStyle('pointer'), item.id === value && styles.segmentOn,
+        item.id !== value && hovered === item.id && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.72}]}>
       <Text selectable={false} numberOfLines={1} style={[styles.segmentText, item.id === value && styles.segmentTextOn]}>{item.label}</Text>
     </Pressable>)}
   </View>;
@@ -151,11 +190,12 @@ export function Tip({text, children, style}: {text: string; children: ReactNode;
   </View>;
 }
 
-/** A Pressable whose style also knows whether the pointer is over it. */
+/** A Pressable whose style also knows whether the pointer is over it, with a pointer cursor on desktop and web. */
 export const Hoverable = forwardRef<View, Omit<PressableProps, 'style'> & {style: (state: {hovered: boolean; pressed: boolean}) => StyleProp<ViewStyle>}>(
   function Hoverable({style, ...props}, ref) {
     const [hovered, setHovered] = useState(false);
+    useHoverCursor('pointer', hovered && !props.disabled);
     return <Pressable ref={ref} {...noFocusRing} {...props} onHoverIn={event => { setHovered(true); props.onHoverIn?.(event); }} onHoverOut={event => { setHovered(false); props.onHoverOut?.(event); }}
-      style={({pressed}) => style({hovered, pressed})} />;
+      style={({pressed}) => [cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed})]} />;
   },
 );

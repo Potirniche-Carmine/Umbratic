@@ -3,7 +3,7 @@ import {Pressable, StyleSheet, Text, View, useWindowDimensions} from 'react-nati
 import Svg, {Circle} from 'react-native-svg';
 import {themed, useTheme} from './theme';
 import {COMPOSER_WIDTH} from './Composer';
-import {hoverProps, noFocusRing} from './host';
+import {cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
 import {limitTitle, percent, resetLabel, shownLimit, usedAt} from './limits';
 import {Popover, measure, type Rect} from './Menu';
 import type {Provider, ProviderId, Team} from './protocol';
@@ -49,15 +49,20 @@ function Ring({provider, now, open, size, stroke, icon, onHover, onPress}: {
   onHover: (hovered: boolean) => void; onPress: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  useHoverCursor('pointer', hovered);
   const limit = shownLimit(provider.limits);
   const used = limit ? usedAt(limit, now) : 0;
   const colour = ink(provider.id, colors.text);
   const radius = (size - stroke) / 2;
   const around = 2 * Math.PI * radius;
   const label = limit ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used` : `${provider.name}: usage limit not reported`;
-  return <View {...hoverProps(onHover)}>
+  return <View {...hoverProps(over => { setHovered(over); onHover(over); })}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{expanded: open}} hitSlop={4} onPress={onPress}
-      style={({pressed}) => [styles.ring, {width: size, height: size, borderRadius: size / 2}, open && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+      style={({pressed}) => [styles.ring, cursorStyle('pointer'), {width: size, height: size, borderRadius: size / 2},
+        (open || hovered) && {backgroundColor: colors.fill},
+        hovered && !pressed && {transform: [{scale: 1.07}]},
+        pressed && {opacity: 0.72, transform: [{scale: 0.94}]}]}>
       <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
         <Circle cx={size / 2} cy={size / 2} r={radius} stroke={colors.hairline} strokeWidth={stroke} fill="none" />
         {used > 0 && <Circle cx={size / 2} cy={size / 2} r={radius} stroke={used >= NEARLY ? colors.danger : colour} strokeWidth={stroke} fill="none"

@@ -1,7 +1,8 @@
-import React, {memo, type ReactNode} from 'react';
-import {ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import React, {memo, useEffect, useRef, useState, type ReactNode} from 'react';
+import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono} from './colors';
-import {noFocusRing} from './host';
+import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
+import {Icon} from './Icon';
 import {themed, useTheme} from './theme';
 
 /**
@@ -12,7 +13,7 @@ import {themed, useTheme} from './theme';
 type Block =
   | {type: 'paragraph'; text: string}
   | {type: 'heading'; text: string}
-  | {type: 'code'; text: string}
+  | {type: 'code'; text: string; lang?: string}
   | {type: 'list'; ordered: boolean; items: {marker: string; text: string}[]};
 
 /** Blocks fill their parent container cleanly instead of pinching wide screens into a narrow strip. */
@@ -25,11 +26,13 @@ export function parseBlocks(source: string): Block[] {
   const flush = () => { if (paragraph.length) { blocks.push({type: 'paragraph', text: paragraph.join('\n')}); paragraph = []; } };
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
-    if (/^\s*```/.test(line)) {
+    const fence = /^\s*```([\w.+-]*)/.exec(line);
+    if (fence) {
       flush();
+      const lang = fence[1]?.trim() || undefined;
       const code: string[] = [];
       while (++index < lines.length && !/^\s*```/.test(lines[index])) code.push(lines[index]);
-      blocks.push({type: 'code', text: code.join('\n')});
+      blocks.push({type: 'code', text: code.join('\n'), lang});
       continue;
     }
     const heading = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/.exec(line);
@@ -83,6 +86,41 @@ export function inline(text: string, styles: InlineStyles, key = '', onMentionPr
   return out;
 }
 
+/**
+ * Fenced code block rendered without a nested ScrollView so vertical wheel scrolling over code always scrolls the
+ * enclosing chat or sidebar cleanly on macOS, Windows, and web. Long lines wrap and can be copied with one click.
+ */
+function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; marginTop: number}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [copyHovered, setCopyHovered] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useHoverCursor('pointer', copyHovered);
+  useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
+  const onCopy = () => {
+    copyText(text);
+    setCopied(true);
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1600);
+  };
+  return <View {...hoverProps(setHovered)} style={[styles.codeBlock, {marginTop}]}>
+    <View style={styles.codeBar}>
+      <Text selectable={false} style={styles.codeLang}>{lang ?? ''}</Text>
+      <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy code" onPress={onCopy} hitSlop={4}
+        onHoverIn={() => setCopyHovered(true)} onHoverOut={() => setCopyHovered(false)}
+        style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), (hovered || copyHovered || copied) && styles.copyBtnVisible,
+          copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7, transform: [{scale: 0.95}]}]}>
+        <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.pass : colors.muted} size={12} />
+        <Text selectable={false} style={[styles.copyText, copied && {color: colors.pass}]}>{copied ? 'Copied' : 'Copy'}</Text>
+      </Pressable>
+    </View>
+    <View style={styles.codeInner}>
+      <Text selectable {...noFocusRing} style={styles.codeText}>{text}</Text>
+    </View>
+  </View>;
+}
+
 export const Markdown = memo(function Markdown({body, style, onMentionPress}: {body: string; style?: StyleProp<TextStyle>; onMentionPress?: (handle: string) => void}) {
   const styles = useStyles();
   const blocks = parseBlocks(body);
@@ -92,9 +130,7 @@ export const Markdown = memo(function Markdown({body, style, onMentionPress}: {b
       switch (block.type) {
         case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
         case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
-        case 'code': return <ScrollView key={index} horizontal {...noFocusRing} style={[styles.codeBlock, {marginTop: gap}]} contentContainerStyle={styles.codeInner}>
-          <Text selectable {...noFocusRing} style={styles.codeText}>{block.text}</Text>
-        </ScrollView>;
+        case 'code': return <CodeBlock key={index} text={block.text} lang={block.lang} marginTop={gap} />;
         case 'list': return <View key={index} style={{marginTop: gap, gap: 2}}>
           {block.items.map((item, row) => <View key={row} style={styles.item}>
             <Text selectable={false} style={[styles.text, styles.listText, style, styles.marker, block.ordered && styles.number]}>{block.ordered ? item.marker : '•'}</Text>
@@ -114,8 +150,13 @@ const useStyles = themed(colors => StyleSheet.create({
   italic: {fontStyle: 'italic'},
   code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text},
   mention: {color: colors.mentionText, backgroundColor: colors.mention, borderRadius: 4},
-  codeBlock: {backgroundColor: colors.code, borderRadius: 8, flexGrow: 0},
-  codeInner: {paddingHorizontal: 12, paddingVertical: 10},
+  codeBlock: {backgroundColor: colors.code, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden'},
+  codeBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 12, paddingRight: 6, paddingTop: 5, paddingBottom: 2},
+  codeLang: {fontSize: 11, fontWeight: '500', color: colors.muted, textTransform: 'lowercase'},
+  copyBtn: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 22, borderRadius: 6, opacity: 0.65},
+  copyBtnVisible: {opacity: 1},
+  copyText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
+  codeInner: {paddingHorizontal: 12, paddingTop: 2, paddingBottom: 10},
   codeText: {fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.text},
   // A list sits a step smaller than the paragraph that leads into it, as in the design.
   listText: {fontSize: 14.5, lineHeight: 22},

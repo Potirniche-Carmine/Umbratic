@@ -98,6 +98,12 @@ void UmbraticWindowModule::WindowCommand(std::string name) noexcept {
   });
 }
 
+void UmbraticWindowModule::SetCursor(std::string kind) noexcept {
+  context.UIDispatcher().Post([kind = std::move(kind)]() {
+    SetCursorKind(kind);
+  });
+}
+
 void NotifyWindowState(bool maximized) {
   if (windowContext.Handle()) {
     windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticWindowState", JSValueObject{{"maximized", maximized}});

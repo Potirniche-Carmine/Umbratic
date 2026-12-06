@@ -3,7 +3,7 @@ import {PanResponder, Pressable, StyleSheet, Text, TextInput, View, useWindowDim
 import {Avatar, AvatarStack} from './Avatar';
 import {themed, useTheme} from './theme';
 import {pressEscape, useEscape} from './escape';
-import {desktop, hoverProps, keyProps, macos, noFocusRing, pressedKey, type KeyInfo, type WantedKey} from './host';
+import {cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, useHoverCursor, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {LimitRings, ringMetrics} from './LimitRings';
@@ -110,6 +110,9 @@ export const Composer = forwardRef<ComposerHandle, {
   const onSaveWidthRef = useRef(onSaveWidth);
   onSaveWidthRef.current = onSaveWidth;
 
+  useHoverCursor('col-resize', sideHovered !== null);
+  useEffect(() => () => { lockDragCursor(null); }, []);
+
   const makeSidePan = (side: 'left' | 'right') => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
@@ -117,6 +120,7 @@ export const Composer = forwardRef<ComposerHandle, {
       dragStartWidth.current = shownWidthRef.current;
       lastDraggedWidth.current = shownWidthRef.current;
       setResizingX(side);
+      lockDragCursor('col-resize');
     },
     onPanResponderMove: (_, g) => {
       const factor = inlineRingsRef.current ? 1 : 2;
@@ -127,10 +131,12 @@ export const Composer = forwardRef<ComposerHandle, {
     },
     onPanResponderRelease: () => {
       setResizingX(null);
+      lockDragCursor(null);
       if (lastDraggedWidth.current !== null) onSaveWidthRef.current?.(lastDraggedWidth.current);
     },
     onPanResponderTerminate: () => {
       setResizingX(null);
+      lockDragCursor(null);
       if (lastDraggedWidth.current !== null) onSaveWidthRef.current?.(lastDraggedWidth.current);
     },
   });
@@ -219,11 +225,11 @@ export const Composer = forwardRef<ComposerHandle, {
     {onAskLimits && metrics && <LimitRings team={workstream.team} providers={providers} availableWidth={trayAvailable} composerWidth={shownWidth} onAsk={onAskLimits} />}
     <View ref={box} style={[styles.box, inlineRings && styles.boxInline, {maxWidth: shownWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
       {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
-        accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft]}>
+        accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>
         <View style={[styles.sideGrip, (sideHovered === 'left' || resizingX === 'left') && styles.resizeGripActive]} />
       </View>}
       {wideEnoughToResizeX && <View {...panRight.panHandlers} {...hoverProps(over => setSideHovered(over ? 'right' : current => (current === 'right' ? null : current)))}
-        accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight]}>
+        accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight, cursorStyle('col-resize')]}>
         <View style={[styles.sideGrip, (sideHovered === 'right' || resizingX === 'right') && styles.resizeGripActive]} />
       </View>}
       {/* The draft again, unseen, at the field's width: its height is the field's, up to eight lines. */}
@@ -242,13 +248,13 @@ export const Composer = forwardRef<ComposerHandle, {
         style={[styles.text, styles.input, !macos && {lineHeight: LINE}, {height: shownHeight}]} />
       <View style={styles.row}>
         <Hoverable accessibilityRole="button" accessibilityLabel="Add a file's path" hitSlop={6} onPress={() => onPickFile(insertPath)}
-          style={({hovered, pressed}) => [styles.plus, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.65, transform: [{scale: 0.94}]}]}>
+          style={({hovered, pressed}) => [styles.plus, hovered && {backgroundColor: colors.fill, transform: [{scale: 1.06}]}, pressed && {opacity: 0.65, transform: [{scale: 0.92}]}]}>
           <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
         </Hoverable>
         <Tip text={tips.team} style={styles.teamTip}>
           <Hoverable ref={pill} accessibilityRole="button" accessibilityLabel={`Team: ${teamLabel(workstream.team)}. Edit team`}
             onPress={() => measure(pill).then(setTeamAnchor)}
-            style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
+            style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, hovered && !pressed && {transform: [{scale: 1.015}]}, pressed && {opacity: 0.8, transform: [{scale: 0.98}]}]}>
             <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
             <Text selectable={false} numberOfLines={1} style={styles.teamText}>{teamLabel(workstream.team)}</Text>
             <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
@@ -257,11 +263,11 @@ export const Composer = forwardRef<ComposerHandle, {
         <View style={styles.spacer} />
         {working
           ? <Tip text={tips.stop}><Hoverable accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
-            style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.86}, pressed && {opacity: 0.7, transform: [{scale: 0.94}]}]}>
+            style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.9, transform: [{scale: 1.06}]}, pressed && {opacity: 0.72, transform: [{scale: 0.92}]}]}>
             <View style={styles.stopSquare} />
           </Hoverable></Tip>
           : <Tip text={tips.send}><Hoverable accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
-            style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.86}, pressed && !empty && {opacity: 0.7, transform: [{scale: 0.94}]}]}>
+            style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.9, transform: [{scale: 1.06}]}, pressed && !empty && {opacity: 0.72, transform: [{scale: 0.92}]}]}>
             <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
           </Hoverable></Tip>}
       </View>
@@ -270,7 +276,7 @@ export const Composer = forwardRef<ComposerHandle, {
       onClose={() => setDismissed(mention!.start)} style={styles.mentions}>
       {options.map((agent, index) => <Pressable key={agent.handle} accessibilityRole="menuitem" accessibilityLabel={`Mention ${agent.handle}`}
         onHoverIn={() => setHighlight(index)} onPress={() => insertMention(agent)}
-        style={[styles.option, index === highlight && {backgroundColor: colors.menuSelected}]}>
+        style={[styles.option, cursorStyle('pointer'), index === highlight && {backgroundColor: colors.menuSelected}]}>
         <Avatar provider={agent.provider} size={20} />
         <Text selectable={false} style={styles.handle}>@{agent.handle}</Text>
         <Text selectable={false} numberOfLines={1} style={styles.who}>{agent.name} · {roleLabel(agent.handle)}</Text>
