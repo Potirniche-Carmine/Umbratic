@@ -23,7 +23,7 @@ const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
 const ROUNDS = [1, 2, 3, 4, 5].map(id => ({id, label: String(id)}));
 const WORKERS = [1, 2, 3, 4, 5, 6, 7, 8].map(id => ({id, label: String(id)}));
-const REPOSITORY = 'https://github.com/Potirniche-Carmine/Umbratic';
+const RELEASES = 'https://github.com/Potirniche-Carmine/umbratic-releases/releases';
 
 /** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
 export type Recording = {id: string; refusal: string | null};
@@ -107,10 +107,10 @@ export function SettingsPage({section, onSection, settings, error, snapshot, wor
       <Group>
         <Row label="Data" caption="Everything Umbratic keeps (folders, workstreams, chats and settings) is in this one folder."
           below={<View style={styles.data}><CommandBox command={snapshot.data} onCopy={() => copyText(snapshot.data)} label="the data folder's path" /></View>} />
-        <Row label="Source" last>
-          <Hoverable accessibilityRole="link" accessibilityLabel="Open Umbratic on GitHub" onPress={() => openLink(REPOSITORY)}
+        <Row label="Releases" last>
+          <Hoverable accessibilityRole="link" accessibilityLabel="Open Umbratic's releases on GitHub" onPress={() => openLink(RELEASES)}
             style={({hovered}) => [styles.link, hovered && {opacity: 0.7}]}>
-            <Text style={styles.linkText}>github.com/Potirniche-Carmine/Umbratic</Text>
+            <Text style={styles.linkText}>github.com/Potirniche-Carmine/umbratic-releases</Text>
             <Icon name="external" color={colors.muted} size={13} />
           </Hoverable>
         </Row>

@@ -129,7 +129,7 @@ test('arguments and platform targets', () => {
 });
 
 test('the release holds both macOS and Windows builds with their checksums', () => {
-  assert.equal(distributionRepository, 'Potirniche-Carmine/Umbratic');
+  assert.equal(distributionRepository, 'Potirniche-Carmine/umbratic-releases');
   assert.deepEqual(releaseAssetNames, [
     'Umbratic-macos-arm64.tar.gz', 'Umbratic-macos-arm64.tar.gz.sha256', 'Umbratic-macos-arm64.dmg', 'Umbratic-macos-arm64.dmg.sha256',
     'Umbratic-macos-x64.tar.gz', 'Umbratic-macos-x64.tar.gz.sha256', 'Umbratic-macos-x64.dmg', 'Umbratic-macos-x64.dmg.sha256',
@@ -146,7 +146,8 @@ test('Mac and Windows upload to the same draft; publishing waits until all 16 fi
   assert.ok(macResult.missing.every(name => name.includes('windows-')));
   assert.equal(state.release.isDraft, true);
   assert.match(state.release.body, new RegExp(`<!-- umbratic-source: ${commit} -->`));
-  assert.equal(state.created[state.created.indexOf('--target') + 1], commit);
+  // The tag is the release repository's own: the source commit is named in the notes, not tagged there.
+  assert.ok(!state.created.includes('--target'));
   assert.equal(state.created[state.created.indexOf('--title') + 1], `Umbratic ${state.tag}`);
   assert.throws(() => state.go({skipBuild: true, publish: true}, 'darwin'), /still needs .*windows-arm64/);
   assert.equal(state.release.isDraft, true);

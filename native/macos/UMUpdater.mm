@@ -134,7 +134,7 @@ static NSString *DownloadURL(NSString *tag) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ @autoreleasepool {
     try {
       NSString *encoded=[tag stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
-      NSString *metadata=Path(directory,@"release.json"); Download([@"https://api.github.com/repos/Potirniche-Carmine/Umbratic/releases/tags/" stringByAppendingString:encoded],metadata,1024*1024,YES,nil);
+      NSString *metadata=Path(directory,@"release.json"); Download([@"https://api.github.com/repos/Potirniche-Carmine/umbratic-releases/releases/tags/" stringByAppendingString:encoded],metadata,1024*1024,YES,nil);
       id release=[NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:metadata] options:0 error:nil];
       Check([release isKindOfClass:NSDictionary.class] && [release[@"tag_name"] isEqual:tag] && [release[@"draft"] isEqual:@NO] && [release[@"prerelease"] isEqual:@NO] && [release[@"published_at"] isKindOfClass:NSString.class] && [release[@"published_at"] length]>0,"This update is not a published stable release. Check for updates again.");
       NSString *name=[NSString stringWithFormat:@"Umbratic-macos-%@.tar.gz",UMUpdateArchitecture()]; NSDictionary *asset=Asset(release,name);

@@ -18,7 +18,7 @@ You write to an orchestrator. It splits the work between workers, a QA agent ver
 
 ## Install
 
-Download the latest release for macOS or Windows from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic updates itself from there.
+Download the latest release for macOS or Windows from [Releases](https://github.com/Potirniche-Carmine/umbratic-releases/releases). Umbratic updates itself from there.
 
 You need at least one of the four CLIs, installed and signed in. Umbratic shows which it found, installs one with its maker's own installer, starts the sign-in, and offers an update when the maker has a newer version. In a terminal they are:
 

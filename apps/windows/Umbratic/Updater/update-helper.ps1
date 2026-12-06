@@ -47,7 +47,7 @@ try {
         Set-UpdateState 'downloading' 0
         Write-UpdateJson (Join-Path $transaction 'prepare-accepted.json') @{workerPid=$PID}
         $metadata = Join-Path $transaction 'release.json'
-        Receive-UpdateFile ('https://api.github.com/repos/Potirniche-Carmine/Umbratic/releases/tags/' + [Uri]::EscapeDataString($request.tag)) $metadata 1048576
+        Receive-UpdateFile ('https://api.github.com/repos/Potirniche-Carmine/umbratic-releases/releases/tags/' + [Uri]::EscapeDataString($request.tag)) $metadata 1048576
         $release = Read-UpdateJson $metadata
         $selection = Get-ReleaseSelection $release $request.tag $request.architecture
         $digest = $selection.Digest

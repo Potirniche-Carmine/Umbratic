@@ -1,4 +1,4 @@
-#define Website "https://github.com/Potirniche-Carmine/Umbratic"
+#define Website "https://github.com/Potirniche-Carmine/umbratic-releases"
 
 [Setup]
 AppId=Umbratic.Desktop

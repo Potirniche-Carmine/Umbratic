@@ -11,7 +11,7 @@ inline std::string releaseUrl(std::string const& tag, std::string const& platfor
   if (tag.size() > 256 || !std::regex_match(tag, stableTag) ||
       (platform != "macos" && platform != "windows") ||
       (architecture != "arm64" && architecture != "x64")) return {};
-  std::string url = "https://github.com/Potirniche-Carmine/Umbratic/releases/";
+  std::string url = "https://github.com/Potirniche-Carmine/umbratic-releases/releases/";
   // '+' is encoded so build metadata stays an unambiguous URL path component.
   std::string encodedTag = tag;
   auto plus = encodedTag.find('+');

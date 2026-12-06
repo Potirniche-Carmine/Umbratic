@@ -1,5 +1,6 @@
 /**
- * Which version of Umbratic is out, read from the GitHub releases of its repository and nothing else. The desktop host
+ * Which version of Umbratic is out, read from the GitHub releases of its public release repository and nothing else:
+ * the source is private, and the downloads live apart from it. The desktop host
  * downloads and checks the archive itself (`UmbraticUpdate`): it is handed a release's tag, never a URL from GitHub.
  */
 export type AppBuild = {version: string; platform: 'macos' | 'windows'; architecture: 'arm64' | 'x64'};
@@ -9,11 +10,11 @@ export type UpdateResult =
   | {kind: 'available'; version: string; tag: string; asset: string | null};
 
 type Version = {core: string[]; prerelease: string[]};
-const repository = 'Potirniche-Carmine/Umbratic';
+const repository = 'Potirniche-Carmine/umbratic-releases';
 /**
  * Every release, a hundred to a page. The app reads the list and picks the highest version itself. GitHub's own
- * "latest" is the release whose tagged commit is the most recent, which need not be the highest version; a list cannot
- * be wrong about which version is highest.
+ * "latest" is the release whose tagged commit is the most recent, and every release of that repository is tagged on the
+ * same commit, so that answer rests on a tie; a list cannot be wrong about which version is highest.
  */
 export const releasesEndpoint = `https://api.github.com/repos/${repository}/releases?per_page=100`;
 const RELEASES_PER_PAGE = 100;
