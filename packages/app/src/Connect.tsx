@@ -152,7 +152,7 @@ const useStyles = themed(colors => StyleSheet.create({
   list: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, overflow: 'hidden'},
   // One height for every state: a button coming or going, or a longer line, moves nothing.
   provider: {flexDirection: 'row', alignItems: 'center', gap: 10, height: 58, paddingHorizontal: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline},
+    borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   mark: {width: 30, height: 30, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, alignItems: 'center', justifyContent: 'center'},
   copy: {flex: 1, minWidth: 0, gap: 1},
   name: {fontSize: 15, lineHeight: 20, fontWeight: '500', color: colors.text},

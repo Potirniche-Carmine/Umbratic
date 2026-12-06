@@ -410,7 +410,7 @@ function Mono({text, most, end, boxed}: {text: string; most: number; end?: boole
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  docked: {backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.hairline, flexShrink: 0},
+  docked: {backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, flexShrink: 0},
   sash: {position: 'absolute', left: -4, top: 0, bottom: 0, width: 9, alignItems: 'center', zIndex: 10},
   sashLine: {width: 2, flex: 1, backgroundColor: 'transparent'},
   backdrop: {backgroundColor: colors.backdrop, zIndex: 3},
@@ -418,7 +418,7 @@ const useStyles = themed(colors => StyleSheet.create({
     shadowColor: colors.shadow, shadowRadius: 28, shadowOffset: {width: 0, height: 10}, zIndex: 4},
   floatingCard: {flex: 1, borderRadius: RADIUS, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden'},
   top: {height: 50, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 14, paddingRight: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline, gap: 6},
+    borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, gap: 6},
   titleRow: {flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1, minWidth: 0},
   backTitle: {flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1, minWidth: 0, marginLeft: -6},
   agentTitleCopy: {flex: 1, minWidth: 0, gap: 1},
@@ -451,12 +451,12 @@ const useStyles = themed(colors => StyleSheet.create({
   section: {minWidth: 0},
   who: {flexDirection: 'row', alignItems: 'center', gap: 9, height: 40, marginHorizontal: -8, paddingHorizontal: 8, borderRadius: 10},
   space: {flex: 1},
-  thread: {marginLeft: 12.5, marginTop: 2, paddingLeft: 18, paddingVertical: 3, gap: 13, borderLeftWidth: 1, borderLeftColor: colors.hairline, minWidth: 0},
+  thread: {marginLeft: 12.5, marginTop: 2, paddingLeft: 18, paddingVertical: 3, gap: 13, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0},
   entry: {gap: 2, minWidth: 0, flexShrink: 1},
   caption: {fontSize: 12, fontWeight: '500'},
   body: {fontSize: 13.5, lineHeight: 20},
   log: {gap: 16},
-  work: {marginLeft: 3, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderLeftColor: colors.hairline, minWidth: 0},
+  work: {marginLeft: 3, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0},
   tool: {gap: 3, minWidth: 0},
   node: {position: 'absolute', left: -20, top: 6.5, width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.panel, borderWidth: 1.5, borderColor: colors.faint},
   toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary},

@@ -285,7 +285,7 @@ export const Composer = forwardRef<ComposerHandle, {
 
 const useStyles = themed(colors => StyleSheet.create({
   wrap: {paddingHorizontal: 16, paddingTop: 10, paddingBottom: 14, backgroundColor: colors.panel,
-    borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
+    borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   wrapRow: {flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'center', gap: 12},
   box: {width: '100%', maxWidth: COMPOSER_WIDTH, alignSelf: 'center', backgroundColor: colors.raised, borderRadius: 14,
     borderWidth: 1, borderColor: colors.inputBorder,
