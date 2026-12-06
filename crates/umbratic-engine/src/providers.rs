@@ -418,15 +418,18 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
     }
 }
 
-/// What `grok models` prints: a line on how it is signed in, then its models, each after a `*` or a `-`. None when
-/// it is not signed in. It does not say which efforts a model takes; these are the ones every Grok model has.
+/// What `grok models` prints: a line on how it is signed in, then its models, each after a `-`, or after a `*` for
+/// its default, which comes first here. None when it is not signed in. It does not say which efforts a model takes;
+/// these are the ones every Grok model has.
 fn grok_models(text: &str) -> Option<Vec<Model>> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     if lines.next()? == "You are not authenticated." {
         return None;
     }
-    let listed = lines.filter_map(|line| line.strip_prefix("* ").or(line.strip_prefix("- "))?.split_whitespace().next());
-    Some(listed.map(|id| Model { id: id.to_owned(), label: id.to_owned(), efforts: ["low", "medium", "high"].map(str::to_owned).to_vec() }).collect())
+    let named = |line: &'_ str, mark: &str| line.strip_prefix(mark)?.split_whitespace().next().map(str::to_owned);
+    let mut listed: Vec<(bool, String)> = lines.filter_map(|line| named(line, "* ").map(|id| (false, id)).or(named(line, "- ").map(|id| (true, id)))).collect();
+    listed.sort_by_key(|(after, _)| *after);
+    Some(listed.into_iter().map(|(_, id)| Model { label: id.clone(), id, efforts: ["low", "medium", "high"].map(str::to_owned).to_vec() }).collect())
 }
 
 /// Parses `agy models` into base models with separate reasoning efforts. Slugs like `gemini-4-neon-high`
@@ -1996,6 +1999,9 @@ mod tests {
             grok_models("You are logged in with grok.com.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n").unwrap();
         assert_eq!(listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["grok-4.6", "grok-4.5"]);
         assert_eq!(listed[0].efforts, ["low", "medium", "high"]);
+        // Its default comes first, wherever it lists it.
+        let listed = grok_models("You are logged in with grok.com.\n\nAvailable models:\n  - grok-4.7-fast\n  * grok-4.7 (default)\n  - grok-4.6\n").unwrap();
+        assert_eq!(listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["grok-4.7", "grok-4.7-fast", "grok-4.6"]);
         // Signed in with a key, and its models could not be asked for: still signed in.
         assert_eq!(grok_models("You are using XAI_API_KEY.\n\n"), Some(Vec::new()));
         assert_eq!(grok_models("You are not authenticated.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n"), None);

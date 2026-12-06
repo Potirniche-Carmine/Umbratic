@@ -1,8 +1,8 @@
 //! Who sits where on an automatic team.
 //!
 //! This is the one place that says which CLI, and which of its models, is the best for a seat now: change it here
-//! when that changes. A model is named by a word of its name as its CLI lists it, and a CLI that lists none of
-//! those words gives the first model it lists, which is its own default.
+//! when that changes. A model is named by its id as its CLI lists it, or by a word of its name for the ones that
+//! come after it, and a CLI that lists none of them gives the first model it lists, which is its own default.
 
 use crate::model::ProviderId::{Antigravity, Claude, Codex, Grok};
 use crate::model::{Access, Auto, Model, ProviderId, Seat, Speed, TeamChoice, DEFAULT};
@@ -18,8 +18,8 @@ const REVIEWER: [ProviderId; 4] = [Antigravity, Claude, Codex, Grok];
 fn best(id: ProviderId) -> &'static [&'static str] {
     match id {
         Claude => &["fable", "opus"],
-        Codex => &["astra"],
-        Antigravity => &["neon"],
+        Codex => &["gpt-6.2-astra", "astra"],
+        Antigravity => &["gemini-4-neon", "neon"],
         Grok => &[],
     }
 }
@@ -100,8 +100,14 @@ mod tests {
     fn an_automatic_team_sits_on_the_best_that_is_signed_in() {
         let all = ["low", "medium", "high", "xhigh", "max"];
         let claude = models(&[("fable", "Fable", &all), ("opus", "Opus", &all), ("sonnet", "Sonnet", &all)]);
-        let codex = models(&[("gpt-6.2", "GPT-6.2", &["low", "medium", "high"]), ("gpt-6.2-astra", "GPT-6.2 Astra", &["medium", "high"])]);
-        let antigravity = models(&[("gemini-pro-flash", "Flash", &[]), ("gemini-4-neon", "Gemini 4 Neon", &["low", "high", "xhigh"])]);
+        // Each lists an older or a lesser model of the same name before its best one.
+        let codex = models(&[
+            ("gpt-6-astra", "GPT-6 Astra", &["low", "high"]),
+            ("gpt-6.2-sol", "GPT-6.2 Sol", &["low", "medium", "high"]),
+            ("gpt-6.2-astra", "GPT-6.2 Astra", &["medium", "high"]),
+        ]);
+        let antigravity =
+            models(&[("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", &[]), ("gemini-4-neon", "Gemini 4 Neon", &["low", "high", "xhigh"])]);
         let grok = models(&[("grok-4.6", "grok-4.6", &["low", "medium", "high"]), ("grok-4.5", "grok-4.5", &["low", "medium", "high"])]);
         let (claude, codex, antigravity, grok): (Connected, Connected, Connected, Connected) =
             ((Claude, &claude), (Codex, &codex), (Antigravity, &antigravity), (Grok, &grok));
