@@ -48,15 +48,16 @@ test('offers only newer published releases and never downgrades a newer install'
   assert.deepEqual(evaluateRelease(release('v2.0.0', {prerelease: true}), build), {kind: 'unpublished'});
 });
 
-test('selects the exact archive for each Mac', () => {
-  for (const architecture of ['arm64', 'x64']) {
-    const target = {...build, architecture};
-    const expected = `Umbratic-macos-${architecture}.tar.gz`;
-    const payload = release('v1.2.0', {assets: [asset('Umbratic-macos-universal.tar.gz'), asset('Umbratic-windows-x64.zip'), asset(expected), asset(`${expected}.sha256`)]});
-    assert.equal(updateAssetName(target), expected);
-    assert.deepEqual(evaluateRelease(payload, target), {kind: 'available', version: '1.2.0', tag: 'v1.2.0', asset: expected});
+test('selects the exact archive for each Mac and Windows build', () => {
+  for (const [platform, extension] of [['macos', 'tar.gz'], ['windows', 'zip']]) {
+    for (const architecture of ['arm64', 'x64']) {
+      const target = {...build, platform, architecture};
+      const expected = `Umbratic-${platform}-${architecture}.${extension}`;
+      const payload = release('v1.2.0', {assets: [asset('Umbratic-macos-universal.tar.gz'), asset('Umbratic-windows-x64-setup.exe'), asset(expected), asset(`${expected}.sha256`)]});
+      assert.equal(updateAssetName(target), expected);
+      assert.deepEqual(evaluateRelease(payload, target), {kind: 'available', version: '1.2.0', tag: 'v1.2.0', asset: expected});
+    }
   }
-  assert.throws(() => updateAssetName({...build, platform: 'windows'}), /not available for this computer/);
   assert.throws(() => updateAssetName({...build, platform: 'linux'}), /not available for this computer/);
   assert.throws(() => updateAssetName({...build, architecture: 'x86'}), /not available for this computer/);
 });

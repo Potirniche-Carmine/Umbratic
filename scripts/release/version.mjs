@@ -4,12 +4,14 @@ import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 export const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
-// package.json is the one source of the version; these follow it. The Mac app's build number is the version too.
+// package.json is the one source of the version; these follow it.
 const textVersions = [
   ['crates/umbratic-engine/Cargo.toml', /^version = "([^"]+)"/m, version => version],
   ['Cargo.lock', /name = "umbratic-engine"\r?\nversion = "([^"]+)"/, version => version],
   ['macos/Umbratic-macOS/Info.plist', /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/, version => version],
   ['macos/Umbratic-macOS/Info.plist', /<key>CFBundleVersion<\/key>\s*<string>([^<]+)<\/string>/, version => version],
+  ['apps/windows/Umbratic/UmbraticVersion.h', /^#define UMBRATIC_VERSION "([^"]+)"/m, version => version],
+  ['apps/windows/Umbratic.Package/Package.appxmanifest', /<Identity[^>]*\bVersion="([^"]+)"/, version => `${version}.0`],
 ];
 
 export function validateVersion(version) {

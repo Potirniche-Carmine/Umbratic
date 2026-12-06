@@ -14,11 +14,11 @@ You write to an orchestrator. It splits the work between workers, a QA agent ver
 - **Talk to anyone.** Start a line with `@worker-2` or `@qa` to address a teammate directly.
 - **Access.** Per team: **Read only**, **Auto** (each CLI's own safe mode for unattended work) or **Full access**.
 - **Usage limits.** A ring for each CLI on the team shows how much of its five-hour or weekly limit is used, as the CLI itself reports it.
-- **Yours and local.** Umbratic signs in nowhere and has no account. Each CLI keeps its own sign-in and its own conversation, which Umbratic continues turn after turn. Everything Umbratic stores is in one folder on your computer (`~/Library/Application Support/Umbratic` on a Mac), and what its two halves say to each other is encrypted with AES-256.
+- **Yours and local.** Umbratic signs in nowhere and has no account. Each CLI keeps its own sign-in and its own conversation, which Umbratic continues turn after turn. Everything Umbratic stores is in one folder on your computer (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows), and what its two halves say to each other is encrypted with AES-256.
 
 ## Install
 
-Download the latest release for your Mac from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic updates itself from there.
+Download the latest release for macOS or Windows from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic updates itself from there.
 
 You need at least one of the four CLIs, installed and signed in. Umbratic shows which it found, installs one with its maker's own installer, starts the sign-in, and offers an update when the maker has a newer version. In a terminal they are:
 
@@ -47,11 +47,19 @@ npm run macos                     # build and run
 npm run install:macos             # build and put Umbratic in /Applications
 ```
 
-`crates/umbratic-engine` is the engine (Rust), `packages/app` the interface (React Native), `macos` and `native` the Mac app, `apps/web` the browser preview. `AGENTS.md` says how they fit together.
+On Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/windows/bootstrap.ps1   # once (elevated)
+npm run build:windows                                                    # build the app
+npm run install:windows                                                  # build, install and launch
+```
+
+`crates/umbratic-engine` is the engine (Rust), `packages/app` the interface (React Native), `macos` and `native` the Mac app, `apps/windows` the Windows app, `apps/web` the browser preview. `AGENTS.md` says how they fit together.
 
 ## Later
 
-Local models through llama.cpp, Windows, and syncing your chats between your devices with remote control of a team from another one.
+Local models through llama.cpp, and syncing your chats between your devices with remote control of a team from another one.
 
 ## License
 

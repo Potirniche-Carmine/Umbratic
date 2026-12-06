@@ -1,0 +1,54 @@
+#pragma once
+#include "pch.h"
+
+namespace umbratic::windows {
+extern HWND mainWindow;
+void ApplyAppearance(winrt::hstring const& theme);
+void NotifyWindowState(bool maximized);
+void NotifyWindowActive();
+void SetDragRegion(double x, double y, double width, double height);
+void StopEngine();
+std::string DataDirectory();
+std::filesystem::path LocalAppData();
+bool HandleShortcut(MSG const& message);
+
+struct PackageProvider : winrt::implements<PackageProvider, winrt::Microsoft::ReactNative::IReactPackageProvider> {
+  void CreatePackage(winrt::Microsoft::ReactNative::IReactPackageBuilder const& builder) noexcept;
+};
+
+REACT_MODULE(UmbraticWindowModule, L"UmbraticWindow")
+struct UmbraticWindowModule {
+  winrt::Microsoft::ReactNative::ReactContext context;
+  REACT_INIT(Initialize)
+  void Initialize(winrt::Microsoft::ReactNative::ReactContext const& value) noexcept;
+  REACT_METHOD(SetDragRegionMethod, L"setDragRegion")
+  void SetDragRegionMethod(double x, double y, double width, double height) noexcept;
+  REACT_METHOD(SetAppearance, L"setAppearance")
+  void SetAppearance(std::string theme) noexcept;
+  REACT_METHOD(ConfigureShortcuts, L"configureShortcuts")
+  void ConfigureShortcuts(std::vector<std::string> chords, bool recording, std::vector<std::string> typingShortcuts) noexcept;
+  REACT_METHOD(WindowCommand, L"windowCommand")
+  void WindowCommand(std::string name) noexcept;
+  REACT_METHOD(AddListener, L"addListener")
+  void AddListener(std::string) noexcept {}
+  REACT_METHOD(RemoveListeners, L"removeListeners")
+  void RemoveListeners(double) noexcept {}
+};
+
+REACT_MODULE(UmbraticUpdateModule, L"UmbraticUpdate")
+struct UmbraticUpdateModule {
+  winrt::Microsoft::ReactNative::ReactContext context;
+  REACT_INIT(Initialize)
+  void Initialize(winrt::Microsoft::ReactNative::ReactContext const& value) noexcept;
+  REACT_METHOD(AppBuild, L"appBuild")
+  void AppBuild(winrt::Microsoft::ReactNative::ReactPromise<winrt::Microsoft::ReactNative::JSValue> promise) noexcept;
+  REACT_METHOD(OpenUpdateRelease, L"openUpdateRelease")
+  void OpenUpdateRelease(std::string tag, bool download, winrt::Microsoft::ReactNative::ReactPromise<void> promise) noexcept;
+  REACT_METHOD(PrepareUpdate, L"prepareUpdate")
+  void PrepareUpdate(std::string tag, winrt::Microsoft::ReactNative::ReactPromise<void> promise) noexcept;
+  REACT_METHOD(UpdateState, L"updateState")
+  void UpdateState(winrt::Microsoft::ReactNative::ReactPromise<winrt::Microsoft::ReactNative::JSValue> promise) noexcept;
+  REACT_METHOD(InstallUpdate, L"installUpdate")
+  void InstallUpdate(winrt::Microsoft::ReactNative::ReactPromise<void> promise) noexcept;
+};
+}

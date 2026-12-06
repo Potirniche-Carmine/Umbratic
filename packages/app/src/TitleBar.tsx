@@ -2,7 +2,7 @@ import React, {useEffect, useRef, useState, type RefObject} from 'react';
 import {Pressable, StyleSheet, Text, View, useWindowDimensions} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
-import {noFocusRing, setDragRegion, TITLE_INSET} from './host';
+import {noFocusRing, setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
 import {Logo} from './Connect';
 import {Hoverable, IconButton, Tip} from './controls';
 import {Icon} from './Icon';
@@ -39,6 +39,30 @@ function NameButton({label, accessibilityLabel, open, onOpen, buttonRef}: {
     <Text selectable={false} numberOfLines={1} style={styles.nameText}>{label}</Text>
     <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
   </Pressable>;
+}
+
+function WindowControls() {
+  const {colors} = useTheme(); const styles = useStyles();
+  const maximized = useWindowMaximized();
+  const [closeHovered, setCloseHovered] = useState(false);
+  return <View style={styles.captionGroup}>
+    <Hoverable accessibilityRole="button" accessibilityLabel="Minimize" onPress={() => windowCommand('minimize')}
+      style={({hovered, pressed}) => [styles.captionButton, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+      <View style={[styles.minGlyph, {backgroundColor: colors.text}]} />
+    </Hoverable>
+    <Hoverable accessibilityRole="button" accessibilityLabel={maximized ? 'Restore' : 'Maximize'} onPress={() => windowCommand('maximize')}
+      style={({hovered, pressed}) => [styles.captionButton, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+      {maximized ? <View style={styles.restoreGlyph}>
+        <View style={[styles.restoreBack, {borderColor: colors.text}]} />
+        <View style={[styles.restoreFront, {borderColor: colors.text, backgroundColor: colors.bg}]} />
+      </View> : <View style={[styles.maxGlyph, {borderColor: colors.text}]} />}
+    </Hoverable>
+    <Hoverable accessibilityRole="button" accessibilityLabel="Close" onPress={() => windowCommand('close')}
+      onHoverIn={() => setCloseHovered(true)} onHoverOut={() => setCloseHovered(false)}
+      style={({hovered, pressed}) => [styles.captionButton, hovered && styles.closeHover, pressed && {opacity: 0.8}]}>
+      <Icon name="close" color={closeHovered ? '#ffffff' : colors.text} size={13} stroke={1.8} />
+    </Hoverable>
+  </View>;
 }
 
 /**
@@ -88,12 +112,13 @@ export function TitleBar({folderName, workstreamName, open, notice, switchTip, s
         </Hoverable>
       </Tip> : null}
     </View>
+    {windows ? <WindowControls /> : null}
   </View>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline, backgroundColor: colors.bg},
+  bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: windows ? 0 : 14,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, backgroundColor: colors.bg},
   logo: {width: 16, height: 20, marginLeft: TITLE_INSET > 20 ? 39 : 6, marginRight: 14},
   slash: {fontSize: 17, color: colors.faint, marginHorizontal: 3},
   name: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 30, paddingHorizontal: 9, borderRadius: 8, maxWidth: 260, flexShrink: 1},
@@ -105,6 +130,14 @@ const useStyles = themed(colors => StyleSheet.create({
     backgroundColor: colors.fill},
   updateDot: {width: 7, height: 7, borderRadius: 3.5},
   updateText: {fontSize: 12.5, fontWeight: '500', color: colors.text},
-  rightControls: {flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 10},
+  rightControls: {flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 10, marginRight: windows ? 6 : 0},
   profileButton: {width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center'},
+  captionGroup: {flexDirection: 'row', alignItems: 'stretch', height: TITLE_HEIGHT},
+  captionButton: {width: 44, height: TITLE_HEIGHT, alignItems: 'center', justifyContent: 'center'},
+  closeHover: {backgroundColor: '#c42b1c'},
+  minGlyph: {width: 10, height: 1},
+  maxGlyph: {width: 9, height: 9, borderWidth: 1},
+  restoreGlyph: {width: 10, height: 10},
+  restoreBack: {position: 'absolute', top: 0, right: 0, width: 8, height: 8, borderWidth: 1},
+  restoreFront: {position: 'absolute', bottom: 0, left: 0, width: 8, height: 8, borderWidth: 1},
 }));

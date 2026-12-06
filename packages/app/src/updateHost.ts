@@ -17,10 +17,10 @@ type UpdateModule = {
 };
 const host = NativeModules.UmbraticUpdate as UpdateModule | undefined;
 
-/** True where Umbratic can update itself: the Mac app. */
+/** True where Umbratic can update itself: the desktop apps (macOS and Windows). */
 export const selfUpdating = !!host?.appBuild;
 
-const missing = () => Promise.reject(new Error('Updates come with the Mac app.'));
+const missing = () => Promise.reject(new Error('Updates come with the desktop app.'));
 
 /** The one update controller: the title bar's pill and Settings read the same. */
 export const updates = createUpdateController({

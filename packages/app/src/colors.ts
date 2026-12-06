@@ -98,4 +98,4 @@ export const darkColors: Colors = {
 };
 
 /** Code and commands. A browser takes the first it has; React Native wants one name. */
-export const mono = Platform.select({web: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', default: 'Menlo'});
+export const mono = Platform.select({web: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', windows: 'Consolas', default: 'Menlo'});

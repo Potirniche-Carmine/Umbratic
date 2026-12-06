@@ -250,7 +250,7 @@ function Keyboard({settings, recording, onRecord, onSet}: {
 
 const useStyles = themed(colors => StyleSheet.create({
   page: {flex: 1, flexDirection: 'row'},
-  nav: {width: 210, paddingHorizontal: 10, paddingTop: 14, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: colors.hairline},
+  nav: {width: 210, paddingHorizontal: 10, paddingTop: 14, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   back: {flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start', height: 28, paddingLeft: 4, paddingRight: 10, borderRadius: 7},
   backText: {fontSize: 13, color: colors.secondary},
   navTitle: {fontSize: 12, fontWeight: '500', letterSpacing: 0.6, color: colors.muted, marginLeft: 10, marginTop: 18, marginBottom: 6},
@@ -267,7 +267,7 @@ const useStyles = themed(colors => StyleSheet.create({
   group: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, marginBottom: 18, backgroundColor: colors.raised},
   groupTitle: {fontSize: 12, fontWeight: '500', letterSpacing: 0.4, color: colors.muted, marginLeft: 4, marginBottom: 7, marginTop: 4},
   padded: {paddingHorizontal: 16, paddingVertical: 12},
-  row: {paddingHorizontal: 16, paddingVertical: 11, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline},
+  row: {paddingHorizontal: 16, paddingVertical: 11, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   rowLast: {borderBottomWidth: 0},
   rowTop: {flexDirection: 'row', alignItems: 'center', gap: 16, minHeight: 30},
   rowCopy: {flex: 1, gap: 2},
@@ -302,7 +302,7 @@ const useStyles = themed(colors => StyleSheet.create({
   through: {fontSize: 12.5, color: colors.muted},
   caps: {flexDirection: 'row', gap: 4},
   cap: {minWidth: 24, height: 24, paddingHorizontal: 6, borderRadius: 6, backgroundColor: colors.fill, alignItems: 'center', justifyContent: 'center',
-    borderBottomWidth: 1, borderBottomColor: colors.inputBorder},
+    borderBottomWidth: 1, borderColor: colors.inputBorder},
   capText: {fontSize: 12.5, color: colors.text},
   capFaint: {color: colors.secondary},
   refusal: {flexShrink: 1, fontSize: 12, lineHeight: 15, color: colors.danger, textAlign: 'right', marginRight: 4},

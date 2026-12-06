@@ -1,6 +1,5 @@
-// What a release holds. Only the Mac is built today; the Windows names are kept so its packages can be added
-// later without renaming anything (Umbratic-windows-<arch>.zip and -setup.exe).
-export const targets = ['macos-arm64', 'macos-x64'];
+// What a release holds: macOS (Apple silicon + Intel) and Windows (ARM64 + x64).
+export const targets = ['macos-arm64', 'macos-x64', 'windows-arm64', 'windows-x64'];
 export const archiveName = target => `Umbratic-${target}.${target.startsWith('macos-') ? 'tar.gz' : 'zip'}`;
 // The update archive and the installer for one target.
 export const packageNames = target => target.startsWith('macos-')

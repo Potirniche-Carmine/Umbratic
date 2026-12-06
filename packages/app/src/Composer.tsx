@@ -3,7 +3,7 @@ import {PanResponder, Pressable, StyleSheet, Text, TextInput, View, useWindowDim
 import {Avatar, AvatarStack} from './Avatar';
 import {themed, useTheme} from './theme';
 import {pressEscape, useEscape} from './escape';
-import {hoverProps, keyProps, macos, noFocusRing, pressedKey, type KeyInfo, type WantedKey} from './host';
+import {desktop, hoverProps, keyProps, macos, noFocusRing, pressedKey, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {LimitRings, ringMetrics} from './LimitRings';
@@ -204,12 +204,12 @@ export const Composer = forwardRef<ComposerHandle, {
     return false;
   };
   const onKeyPress = (event: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
-    if (macos) return;
+    if (desktop) return;
     if (onKey(pressedKey(event as unknown as {nativeEvent: {key: string; shiftKey?: boolean}}))) event.preventDefault();
   };
   // Arrows and Tab are taken from the field only while the mention list is up, so they still move the caret.
   const enter: WantedKey = sendWithEnter ? 'Enter' : {key: 'Enter', mod: true};
-  const macKeys = macos ? keyProps(listing ? ['ArrowDown', 'ArrowUp', 'Tab', 'Escape', 'Enter'] : ['Escape', enter], onKey) : {};
+  const desktopKeys = desktop ? keyProps(listing ? ['ArrowDown', 'ArrowUp', 'Tab', 'Escape', 'Enter'] : ['Escape', enter], onKey) : {};
 
   const working = workstream.working;
   const empty = !draft.trim();
@@ -239,7 +239,7 @@ export const Composer = forwardRef<ComposerHandle, {
         placeholderTextColor={colors.placeholder} accessibilityLabel="Message to the team"
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         onSelectionChange={event => { setCaret(event.nativeEvent.selection.end); setSelection(undefined); }} selection={selection}
-        onKeyPress={onKeyPress} {...macKeys}
+        onKeyPress={onKeyPress} {...desktopKeys}
         onLayout={event => setWidth(event.nativeEvent.layout.width)}
         scrollEnabled={macos || shownHeight >= LINE * MAX_LINES || (userHeight !== null && height > userHeight)}
         style={[styles.text, styles.input, !macos && {lineHeight: LINE}, {height: shownHeight}]} />
@@ -285,7 +285,7 @@ export const Composer = forwardRef<ComposerHandle, {
 
 const useStyles = themed(colors => StyleSheet.create({
   wrap: {paddingHorizontal: 16, paddingTop: 10, paddingBottom: 14, backgroundColor: colors.panel,
-    borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
+    borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   wrapRow: {flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'center', gap: 12},
   box: {width: '100%', maxWidth: COMPOSER_WIDTH, alignSelf: 'center', backgroundColor: colors.raised, borderRadius: 14,
     borderWidth: 1, borderColor: colors.inputBorder,

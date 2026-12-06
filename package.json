@@ -13,10 +13,16 @@
     "engine": "cargo run -p umbratic-engine --",
     "macos": "bash scripts/run-macos.sh",
     "preview": "node apps/web/build.mjs && cargo run --release -p umbratic-engine -- --web build/web --port 4317",
+    "build": "node scripts/desktop.mjs build",
+    "app:install": "node scripts/desktop.mjs install",
+    "package": "node scripts/desktop.mjs package",
     "build:web": "node apps/web/build.mjs",
     "build:macos": "bash scripts/build-macos.sh",
     "install:macos": "bash scripts/install-macos.sh",
     "package:macos": "bash scripts/package-macos.sh",
+    "build:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/build.ps1",
+    "install:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/install.ps1 -Build -Launch",
+    "package:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package.ps1",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && npm run test:rust && npm run test:ui && npm run test:native && npm run test:release",
     "test:rust": "cargo test --workspace",
@@ -34,7 +40,8 @@
     "react": "19.1.4",
     "react-native": "0.81.6",
     "react-native-macos": "0.81.9",
-    "react-native-svg": "^15.15.5"
+    "react-native-svg": "^15.15.5",
+    "react-native-windows": "0.81.42"
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",

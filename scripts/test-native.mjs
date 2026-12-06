@@ -19,7 +19,7 @@ try {
     // Avoid names containing "update"/"install" on Windows, which trip UAC installer detection without a manifest.
     const program = join(stage, `case-${index}${windows ? '.exe' : ''}`);
     // The tests rely on assert, so they are built without NDEBUG.
-    const compiled = windows ? run('cl', ['/nologo', '/std:c++17', '/EHsc', '/W3', `/Fe:${program}`, source])
+    const compiled = windows ? run('cl', ['/nologo', '/std:c++17', '/EHsc', '/W3', `/Fo:${stage}\\`, `/Fe:${program}`, source])
       : process.platform === 'darwin' ? run('xcrun', ['clang++', '-std=c++17', '-Wall', '-Wextra', source, '-o', program])
         : run(process.env.CXX || 'c++', ['-std=c++17', '-Wall', '-Wextra', source, '-o', program]);
     if (compiled.error?.code === 'ENOENT') {
@@ -33,7 +33,7 @@ try {
   console.error(error.message);
   failed++;
 } finally {
-  rmSync(stage, {recursive: true, force: true});
+  try { rmSync(stage, {recursive: true, force: true, maxRetries: 5, retryDelay: 100}); } catch {}
 }
 if (failed) console.error(`${failed} native test ${failed === 1 ? 'file' : 'files'} failed.`);
 process.exit(failed ? 1 : 0);
