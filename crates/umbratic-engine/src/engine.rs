@@ -20,7 +20,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Extensions, Limit, Message, MessageKind, Plugin, Provider, ProviderId, Role, Settings,
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Extensions, Limit, Message, MessageKind, Provider, ProviderId, Role, Settings,
     Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, ORCHESTRATOR, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn};
@@ -55,10 +55,22 @@ pub struct Engine {
     jobs: Mutex<Jobs>,
     /// When each CLI was last asked for its limits, and whether an asking is waiting for its minute to pass.
     asked: Mutex<HashMap<ProviderId, (Option<Instant>, bool)>>,
-    /// Every plugin each CLI last listed, installed or offered by its marketplaces, for a search to look through,
-    /// with when the CLI last brought its marketplaces up to date. In memory only, as the limits are: it is the
-    /// CLI's to say again.
-    plugins: Mutex<HashMap<ProviderId, (Instant, Vec<Plugin>)>>,
+    /// What each CLI last listed of its plugins, connectors and skills. In memory only, as the limits are: it is
+    /// the CLI's to say again.
+    extensions: Mutex<HashMap<ProviderId, Kept>>,
+}
+
+/// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
+#[derive(Default)]
+struct Kept {
+    /// What its page shows, and every plugin its marketplaces offer, for a search to look through.
+    listed: Option<extensions::Listed>,
+    /// When the CLI last brought its marketplaces up to date.
+    refreshed: Option<Instant>,
+    /// It is being asked again behind its page.
+    asking: bool,
+    /// How many changes were made to it. What was asked before the last of them is out of date.
+    changes: u64,
 }
 
 /// What the engine is doing with each CLI: installing it, updating it, or waiting for its sign-in. One at a time.
@@ -158,7 +170,7 @@ impl Engine {
             turns: Mutex::default(),
             jobs: Mutex::default(),
             asked: Mutex::default(),
-            plugins: Mutex::default(),
+            extensions: Mutex::default(),
         }))
     }
 
@@ -171,7 +183,14 @@ impl Engine {
             self.ask_limits(id);
         }
         loop {
-            if self.settings().is_ok_and(|settings| settings.check_updates) {
+            let look = self.settings().is_ok_and(|settings| settings.check_updates);
+            // What each CLI has beyond its own tools is asked for now, behind the windows: a CLI takes a while to
+            // list it, and its page is not to wait for that. A CLI brings its marketplaces up to date for it, which
+            // is looking for what is new as well.
+            for id in ProviderId::ALL {
+                self.renew(id, look);
+            }
+            if look {
                 self.look_for_updates(paths).await;
             }
             tokio::time::sleep(LOOK_FOR_UPDATES).await;
@@ -295,21 +314,39 @@ impl Engine {
                 self.ask_limits(given(params, "provider")?);
                 Ok(Value::Null)
             }
-            "providers.extensions" => answer(self.extensions(given(params, "provider")?, paths).await?),
+            "providers.extensions" => {
+                let provider: ProviderId = given(params, "provider")?;
+                // What the CLI last listed is the answer at once. It is asked again behind that, and what it lists
+                // then follows as an `extensions` event.
+                let known = held(&self.extensions).get(&provider).and_then(|kept| kept.listed.as_ref().map(|listed| listed.shown.clone()));
+                let shown = match known {
+                    Some(shown) => shown,
+                    None => self.list(provider, paths, false).await?,
+                };
+                self.renew(provider, true);
+                answer(shown)
+            }
             "providers.extend" => {
                 let provider = given(params, "provider")?;
                 let name: String = given(params, "name")?;
-                extensions::change(provider, paths, given(params, "kind")?, given(params, "action")?, &name, params["target"].as_str()).await?;
-                answer(self.extensions(provider, paths).await?)
+                let changed = extensions::change(provider, paths, given(params, "kind")?, given(params, "action")?, &name, params["target"].as_str()).await;
+                held(&self.extensions).entry(provider).or_default().changes += 1;
+                changed?;
+                answer(self.list(provider, paths, true).await?)
             }
             "providers.plugins" => {
                 let provider: ProviderId = given(params, "provider")?;
                 let query: String = given(params, "query")?;
-                if !held(&self.plugins).contains_key(&provider) {
-                    self.extensions(provider, paths).await?;
-                }
                 let most: usize = given(params, "most")?;
-                answer(extensions::search(held(&self.plugins).get(&provider).map(|(_, plugins)| plugins.as_slice()).unwrap_or_default(), &query, most))
+                if held(&self.extensions).get(&provider).is_none_or(|kept| kept.listed.is_none()) {
+                    self.list(provider, paths, false).await?;
+                }
+                let kept = held(&self.extensions);
+                answer(extensions::search(
+                    kept.get(&provider).and_then(|kept| kept.listed.as_ref()).map(|listed| listed.plugins.as_slice()).unwrap_or_default(),
+                    &query,
+                    most,
+                ))
             }
             "providers.cancel" => {
                 let provider = given(params, "provider")?;
@@ -415,13 +452,49 @@ impl Engine {
 
     // ---- The CLIs
 
-    /// Asks a CLI for its plugins, connectors and skills, and holds on to all its plugins for a search. The CLI
-    /// brings its marketplaces up to date the first time, and again when that was as long ago as a look for updates.
-    async fn extensions(&self, id: ProviderId, paths: &Paths) -> Answer<Extensions> {
-        let refreshed = held(&self.plugins).get(&id).map(|(when, _)| *when).filter(|when| when.elapsed() < LOOK_FOR_UPDATES);
-        let listed = extensions::list(id, paths, refreshed.is_none()).await?;
-        held(&self.plugins).insert(id, (refreshed.unwrap_or_else(Instant::now), listed.plugins));
-        Ok(listed.shown)
+    /// Asks a CLI now for its plugins, connectors and skills as it has them, and answers with what is kept of it
+    /// then: what it lists after a change, and otherwise, for a page that nothing was listed for yet, what was
+    /// listed behind it meanwhile, if anything was.
+    async fn list(&self, id: ProviderId, paths: &Paths, changed: bool) -> Answer<Extensions> {
+        let listed = extensions::list(id, paths, false).await?;
+        let mut kept = held(&self.extensions);
+        let kept = kept.entry(id).or_default();
+        if changed {
+            kept.listed = None;
+        }
+        Ok(kept.listed.get_or_insert(listed).shown.clone())
+    }
+
+    /// Asks a CLI again behind the windows, one asking at a time, and says what it lists as an `extensions` event.
+    /// With `refresh`, the CLI first brings its marketplaces up to date when it last did as long ago as a look for
+    /// updates. What it lists is dropped when a change was made meanwhile: that change was listed after it.
+    fn renew(self: &Arc<Self>, id: ProviderId, refresh: bool) {
+        if !held(&self.providers).iter().any(|known| known.id == id && known.installed) {
+            return;
+        }
+        let (refresh, changes) = {
+            let mut kept = held(&self.extensions);
+            let kept = kept.entry(id).or_default();
+            if std::mem::replace(&mut kept.asking, true) {
+                return;
+            }
+            (refresh && kept.refreshed.is_none_or(|when| when.elapsed() >= LOOK_FOR_UPDATES), kept.changes)
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let listed = extensions::list(id, engine.paths(), refresh).await;
+            let mut kept = held(&engine.extensions);
+            let kept = kept.entry(id).or_default();
+            kept.asking = false;
+            let Ok(listed) = listed else { return };
+            if refresh {
+                kept.refreshed = Some(Instant::now());
+            }
+            if kept.changes == changes {
+                engine.emit("extensions", &listed.shown);
+                kept.listed = Some(listed);
+            }
+        });
     }
 
     fn default_team(&self) -> Answer<TeamChoice> {

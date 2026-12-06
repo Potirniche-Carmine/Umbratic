@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Engine, type EngineStatus} from './engine';
-import type {Activity, Extend, Message, Methods, ProviderId, Settings, Snapshot, Step, TeamChoice, Workstream} from './protocol';
+import type {Activity, Extend, Extensions, Message, Methods, ProviderId, Settings, Snapshot, Step, TeamChoice, Workstream} from './protocol';
 
 /** Where the engine listens and the key of this launch, as the host got them from the engine's first line. */
 export type EngineProps = {url: string; key: string};
@@ -153,6 +153,7 @@ export function useEngine(props: EngineProps | undefined) {
     },
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
+    onExtensions(heard: (listed: Extensions) => void): () => void { return engine ? engine.on('extensions', heard) : () => undefined; },
     async createWorkstream(folder: string, name: string) {
       try { const created = await call('workstreams.create', {folderId: folder, name}); await refresh(); open(created.id); } catch (cause) { fail(cause); }
     },

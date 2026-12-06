@@ -304,8 +304,10 @@ export type Methods = {
   /** Stops what the engine is doing with a CLI: an install, an update or a sign-in. */
   'providers.cancel': {params: {provider: ProviderId}; result: null};
   /**
-   * Asks the CLI for its plugins, connectors and skills. It may take a few seconds: the CLI tries each connector. A
-   * CLI whose marketplaces offer nothing because it knows none yet is first given its maker's own.
+   * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
+   * and every ten hours. The CLI is then asked again behind the answer, and what it lists arrives as an `extensions`
+   * event. For that it brings its marketplaces up to date at most every ten hours, and a CLI whose marketplaces offer
+   * nothing because it knows none yet is given its maker's own. Only a CLI that has listed nothing yet is waited for.
    */
   'providers.extensions': {params: {provider: ProviderId}; result: Extensions};
   /**
@@ -347,6 +349,8 @@ export type Events = {
   activity: Activity;
   /** In any workstream; the interface keeps those of the agent whose log is open. */
   step: Step;
+  /** What a CLI lists now, asked behind its page. Not sent for a listing that a change has overtaken. */
+  extensions: Extensions;
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

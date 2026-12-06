@@ -273,6 +273,22 @@ async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
     engine.call(method, &params).await.unwrap_or_else(|error| panic!("{method}: {error}"))
 }
 
+/// Asks for what a CLI has beyond its own tools, as its page does. Returns the answer, and what the CLI lists once
+/// it was asked again behind that answer.
+async fn extensions(engine: &Arc<Engine>, provider: &str) -> (Value, Value) {
+    let mut events = engine.events();
+    let answered = ask(engine, "providers.extensions", json!({"provider": provider})).await;
+    let listed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let event: Value = serde_json::from_str(&events.recv().await.unwrap()).unwrap();
+            if event["event"] == "extensions" && event["data"]["provider"] == provider {
+                return event["data"].clone();
+            }
+        }
+    });
+    (answered, listed.await.unwrap_or_else(|_| panic!("{provider} was never asked again behind its page")))
+}
+
 /// Sends a message and waits for the team to be done with it. Returns the workstream's whole chat.
 async fn request(engine: &Arc<Engine>, workstream: &str, body: &str) -> Vec<Value> {
     ask(engine, "send", json!({"workstreamId": workstream, "body": body})).await;
@@ -637,8 +653,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     assert!(!alive(process), "the stopped turn's CLI is still running");
 
     // A CLI's plugins, connectors and skills are its own: its own commands list and change them, for the person
-    // and not for a folder. Which plugins there are is what its marketplaces say. Claude Code, never opened in a
-    // terminal, knows no marketplace: it is given its maker's own, as it gives itself there.
+    // and not for a folder. Which plugins there are is what its marketplaces say. Its page gets what it has at
+    // once, and what it lists once it was asked again behind the page. Claude Code, never opened in a terminal,
+    // knows no marketplace: behind the page it is given its maker's own, as it gives itself there.
     let extend = |provider: &'static str, kind: &'static str, action: &'static str, name: &'static str, target: Option<&'static str>| {
         let engine = engine.clone();
         async move { engine.call("providers.extend", &json!({"provider": provider, "kind": kind, "action": action, "name": name, "target": target})).await }
@@ -646,14 +663,17 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     std::fs::create_dir_all(home.join(".claude/skills/release-notes")).unwrap();
     std::fs::write(home.join(".claude/skills/release-notes/SKILL.md"), "---\nname: release-notes\ndescription: Writes the notes for a release.\n---\n")
         .unwrap();
-    let claude = ask(&engine, "providers.extensions", json!({"provider": "claude"})).await;
+    let (first, claude) = extensions(&engine, "claude").await;
+    assert_eq!((&first["offered"], &first["skills"][0]["name"]), (&json!(0), &json!("release-notes")));
     assert_eq!(std::fs::read_to_string(state.join("kept-claude/market")).unwrap().trim(), "anthropics/claude-plugins-official");
     assert_eq!((&claude["offered"], &claude["connectors"]), (&json!(3), &json!([])));
     assert_eq!((&claude["pluginsError"], &claude["connectorsError"]), (&Value::Null, &Value::Null));
     assert_eq!(claude["skills"], json!([{"name": "release-notes", "description": "Writes the notes for a release."}]));
     assert_eq!((&claude["switchesPlugins"], &claude["switchesConnectors"]), (&json!(true), &json!(false)));
-    // The CLI brought its marketplaces up to date for that, and does not again for the next asking.
-    ask(&engine, "providers.extensions", json!({"provider": "claude"})).await;
+    // The CLI brought its marketplaces up to date for that, and does not again for the next asking, which is
+    // answered with what it listed and with the same again from behind.
+    let again = extensions(&engine, "claude").await;
+    assert_eq!(again, (claude.clone(), claude.clone()));
     assert_eq!(std::fs::read_to_string(state.join("kept-claude/refreshed")).unwrap(), "update\n");
     let offered = |listed: &Value| {
         listed["plugins"]
@@ -678,6 +698,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     // A search looks through all of them, whatever the page started with.
     let found = ask(&engine, "providers.plugins", json!({"provider": "claude", "query": "several agents", "most": 40})).await;
     assert_eq!(found.as_array().unwrap().iter().map(|plugin| plugin["id"].as_str().unwrap()).collect::<Vec<_>>(), ["code-review@stand-in-plugins"]);
+    // A search is answered from what the CLI last listed, and asks a CLI that has listed nothing yet.
     assert_eq!(ask(&engine, "providers.plugins", json!({"provider": "grok", "query": "front", "most": 40})).await[0]["name"], "frontend-design");
 
     // Installed, a plugin leads the list; it is switched off and on, and to ask for what already is goes well.

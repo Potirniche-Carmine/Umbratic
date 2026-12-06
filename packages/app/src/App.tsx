@@ -187,7 +187,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
 
   const tip = (label: string, id: string) => withShortcut(label, id, overrides, mac);
   const providerActions = {onRefresh: actions.refreshProviders, onInstall: actions.install, onUpdate: actions.update, onSignIn: actions.signIn, onSubmitCode: actions.submitCode, onCancel: actions.cancel};
-  const extensions = useMemo(() => ({load: actions.extensions, search: actions.plugins, change: actions.extend}), [actions]);
+  const extensions = useMemo(() => ({load: actions.extensions, listen: actions.onExtensions, search: actions.plugins, change: actions.extend}), [actions]);
   const onTeamEditor = useCallback((open: boolean) => setTeamOpen(open), []);
 
   let body: React.ReactNode;

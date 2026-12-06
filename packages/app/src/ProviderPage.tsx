@@ -13,7 +13,10 @@ type Tab = 'plugins' | 'connectors' | 'skills';
 const TABS: {id: Tab; label: string}[] = [{id: 'plugins', label: 'Plugins'}, {id: 'connectors', label: 'Connectors'}, {id: 'skills', label: 'Skills'}];
 /** How the page asks a CLI for what it has, and changes it. Both go to the CLI's own commands. */
 export type ExtensionActions = {
+  /** What the CLI last listed, at once when the engine has it. */
   load: (provider: ProviderId) => Promise<Extensions>;
+  /** What a CLI lists now: the engine asks again behind every `load`. */
+  listen: (heard: (listed: Extensions) => void) => () => void;
   /** The first `most` matches among everything the CLI's marketplaces offer, which can be thousands. */
   search: (provider: ProviderId, query: string, most: number) => Promise<Plugin[]>;
   change: (change: Extend) => Promise<Extensions>;
@@ -70,6 +73,7 @@ export function ProviderPage({provider, actions, extensions, onAskLimits, onErro
   }, [extensions, id, installed, version]);
   // What was changed in a terminal shows when the person comes back.
   useEffect(() => { load(); return onReturn(load); }, [load]);
+  useEffect(() => extensions.listen(next => { if (next.provider === id) { setListed(next); setFailed(null); } }), [extensions, id]);
   useEffect(() => {
     onAskLimits(id);
     const tick = setInterval(() => setNow(Date.now()), 30000);
