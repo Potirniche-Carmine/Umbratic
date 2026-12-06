@@ -63,7 +63,7 @@ test('invalid versions never mutate files', t => {
 test('a missing version leaves every file unchanged', t => {
   const root = fixture(t);
   const cargo = join(root, 'crates/umbratic-engine/Cargo.toml');
-  writeFileSync(cargo, readFileSync(cargo, 'utf8').replace(/^version = "[^"]+"\n/m, ''));
+  writeFileSync(cargo, readFileSync(cargo, 'utf8').replace(/^version = "[^"]+"\r?\n/m, ''));
   const before = snapshot(root);
   assert.throws(() => prepareVersion('2.0.0', root), /Cannot find the version/);
   assert.deepEqual(snapshot(root), before);

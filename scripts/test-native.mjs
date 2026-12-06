@@ -14,9 +14,10 @@ const stage = mkdtempSync(join(tmpdir(), 'umbratic-native-tests-'));
 const run = (command, args) => spawnSync(command, args, {cwd: stage, stdio: 'inherit'});
 let failed = 0;
 try {
-  for (const name of tests) {
+  for (const [index, name] of tests.entries()) {
     const source = join(directory, name);
-    const program = join(stage, name.replace(/\.test\.cpp$/, windows ? '.exe' : ''));
+    // Avoid names containing "update"/"install" on Windows, which trip UAC installer detection without a manifest.
+    const program = join(stage, `case-${index}${windows ? '.exe' : ''}`);
     // The tests rely on assert, so they are built without NDEBUG.
     const compiled = windows ? run('cl', ['/nologo', '/std:c++17', '/EHsc', '/W3', `/Fe:${program}`, source])
       : process.platform === 'darwin' ? run('xcrun', ['clang++', '-std=c++17', '-Wall', '-Wextra', source, '-o', program])
