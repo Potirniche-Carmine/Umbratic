@@ -3,7 +3,7 @@ import {ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from
 import Svg, {Path} from 'react-native-svg';
 import {themed, useTheme} from './theme';
 import {Button, CommandBox} from './controls';
-import {Dialog} from './Dialog';
+import {Dialog, SingleLineInput} from './Dialog';
 import {copyText, noFocusRing, onReturn, openLink} from './host';
 import type {Provider, ProviderId} from './protocol';
 import {ProviderMark} from './ProviderMark';
@@ -24,14 +24,30 @@ function terminalCommand(provider: Provider): string {
  * row is the same height and its name and line are in the same place whatever it says, so nothing moves when a CLI
  * changes.
  */
-function ProviderRow({provider, last, onDetails, onInstall, onUpdate, onSignIn, onCancel}: {
+function ProviderRow({provider, last, onDetails, onInstall, onUpdate, onSignIn, onSubmitCode, onCancel}: {
   provider: Provider; last: boolean; onDetails: () => void;
 } & Omit<ProviderActions, 'onRefresh'>) {
   const {colors} = useTheme(); const styles = useStyles();
+  const [code, setCode] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const busy = provider.busy;
+  const waitingForCode = busy === 'signingIn' && provider.needsCode;
+  useEffect(() => {
+    if (!waitingForCode) { setCode(''); setSubmitting(false); }
+  }, [waitingForCode]);
+  const submitCode = () => {
+    const trimmed = code.trim();
+    if (!trimmed || submitting) return;
+    setSubmitting(true);
+    onSubmitCode(provider.id, trimmed).then(
+      () => { setCode(''); setSubmitting(false); },
+      () => { setSubmitting(false); },
+    );
+  };
   const error = !busy && provider.error ? provider.error.replace(/\s+/g, ' ').trim() : null;
   const connected = !busy && !error && provider.signedIn;
-  const line = busy ? BUSY[busy] : error ?? (provider.signedIn ? `Connected${provider.version ? ` · ${provider.version}` : ''}` : provider.installed ? 'Not signed in' : 'Not installed');
+  const line = waitingForCode ? 'Finish in your browser, or paste the code below…'
+    : busy ? BUSY[busy] : error ?? (provider.signedIn ? `Connected${provider.version ? ` · ${provider.version}` : ''}` : provider.installed ? 'Not signed in' : 'Not installed');
   let actions: React.ReactNode;
   if (busy) {
     const doing = {installing: 'installing', updating: 'updating', signingIn: 'signing in to'}[busy];
@@ -49,17 +65,27 @@ function ProviderRow({provider, last, onDetails, onInstall, onUpdate, onSignIn, 
       : <Button label="Sign in…" primary style={styles.next} onPress={onDetails} accessibilityLabel={`How to sign in to ${provider.name}`} />;
     actions = <>{details}{next}</>;
   }
-  return <View style={[styles.provider, last && {borderBottomWidth: 0}]}>
-    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'grok' ? colors.text : undefined} /></View>
-    <View style={styles.copy}>
-      <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
-      <View style={styles.lineRow}>
-        <View style={[styles.dot, {backgroundColor: busy ? colors.working : error ? colors.danger : provider.signedIn ? colors.pass : colors.faint}]} />
-        <Text numberOfLines={1} accessibilityRole={error ? 'alert' : undefined} accessibilityLiveRegion="polite"
-          style={[styles.line, connected && {color: colors.secondary}, error ? {color: colors.danger} : null]}>{line}</Text>
+  return <View style={[styles.providerWrap, last && {borderBottomWidth: 0}]}>
+    <View style={styles.provider}>
+      <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'grok' ? colors.text : undefined} /></View>
+      <View style={styles.copy}>
+        <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
+        <View style={styles.lineRow}>
+          <View style={[styles.dot, {backgroundColor: busy ? colors.working : error ? colors.danger : provider.signedIn ? colors.pass : colors.faint}]} />
+          <Text numberOfLines={1} accessibilityRole={error ? 'alert' : undefined} accessibilityLiveRegion="polite"
+            style={[styles.line, connected && {color: colors.secondary}, error ? {color: colors.danger} : null]}>{line}</Text>
+        </View>
       </View>
+      <View style={styles.actions}>{actions}</View>
     </View>
-    <View style={styles.actions}>{actions}</View>
+    {waitingForCode ? <View style={styles.codeRow}>
+      <SingleLineInput autoFocus value={code} onChangeText={setCode} placeholder="Paste authentication code…"
+        accessibilityLabel={`Authentication code for ${provider.name}`}
+        autoCorrect={false} autoCapitalize="none" spellCheck={false}
+        onSubmitEditing={submitCode} style={styles.codeInput} />
+      <Button label={submitting ? 'Submitting…' : 'Submit'} primary disabled={!code.trim() || submitting} onPress={submitCode}
+        accessibilityLabel={`Submit authentication code for ${provider.name}`} style={styles.codeSubmit} />
+    </View> : null}
   </View>;
 }
 
@@ -78,6 +104,8 @@ export type ProviderActions = {
   /** Looks for the CLIs again; with `updates`, for their newest versions too. */
   onRefresh: (updates?: boolean) => void;
   onInstall: (id: ProviderId) => void; onUpdate: (id: ProviderId) => void; onSignIn: (id: ProviderId) => void;
+  /** Sends a browser authentication code to a CLI waiting for one during sign-in. */
+  onSubmitCode: (id: ProviderId, code: string) => Promise<void>;
   /** Stops an install, an update or a sign-in. */
   onCancel: (id: ProviderId) => void;
 };
@@ -151,8 +179,11 @@ const useStyles = themed(colors => StyleSheet.create({
   titleOnly: {marginBottom: 0},
   list: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, overflow: 'hidden'},
   // One height for every state: a button coming or going, or a longer line, moves nothing.
-  provider: {flexDirection: 'row', alignItems: 'center', gap: 10, height: 58, paddingHorizontal: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  providerWrap: {borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  provider: {flexDirection: 'row', alignItems: 'center', gap: 10, height: 58, paddingHorizontal: 14},
+  codeRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 54, paddingRight: 14, paddingBottom: 12},
+  codeInput: {flex: 1, height: 32},
+  codeSubmit: {height: 32, minWidth: 76},
   mark: {width: 30, height: 30, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, alignItems: 'center', justifyContent: 'center'},
   copy: {flex: 1, minWidth: 0, gap: 1},
   name: {fontSize: 15, lineHeight: 20, fontWeight: '500', color: colors.text},

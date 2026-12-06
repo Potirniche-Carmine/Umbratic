@@ -14,7 +14,7 @@ use futures_util::future::join_all;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -60,6 +60,8 @@ pub struct Engine {
 #[derive(Default)]
 struct Jobs {
     running: HashMap<ProviderId, JoinHandle<()>>,
+    /// Stdin channels for active sign-in commands that ask for an authentication code.
+    sign_in_inputs: HashMap<ProviderId, mpsc::UnboundedSender<String>>,
     /// How many jobs have started or ended for each CLI. A look at the CLIs that one started or ended during leaves
     /// that CLI as the job shows it.
     changes: HashMap<ProviderId, u64>,
@@ -77,6 +79,7 @@ impl Jobs {
 
     fn end(&mut self, id: ProviderId) -> Option<JoinHandle<()>> {
         *self.changes.entry(id).or_default() += 1;
+        self.sign_in_inputs.remove(&id);
         self.running.remove(&id)
     }
 }
@@ -281,6 +284,7 @@ impl Engine {
             "providers.install" => self.tend(given(params, "provider")?, Busy::Installing).map(|()| Value::Null),
             "providers.update" => self.tend(given(params, "provider")?, Busy::Updating).map(|()| Value::Null),
             "providers.signIn" => self.sign_in(given(params, "provider")?).map(|()| Value::Null),
+            "providers.submitCode" => self.submit_code(given(params, "provider")?, &given::<String>(params, "code")?).map(|()| Value::Null),
             "providers.limits" => {
                 self.ask_limits(given(params, "provider")?);
                 Ok(Value::Null)
@@ -495,7 +499,7 @@ impl Engine {
         if jobs.busy(id) {
             return Err(STILL_BUSY.to_owned());
         }
-        self.provider(id, |known| (known.busy, known.link, known.error) = (Some(busy), None, None));
+        self.provider(id, |known| (known.busy, known.link, known.needs_code, known.error) = (Some(busy), None, false, None));
         let engine = self.clone();
         let job = tokio::spawn(async move {
             let paths = engine.paths();
@@ -527,18 +531,35 @@ impl Engine {
             return Err(format!("Run `{}` in a terminal to sign in to {}.", known.sign_in, known.name));
         };
         let mut child = self.paths().spawn(&program, arguments).map_err(|error| format!("{} could not be started: {error}.", known.name))?;
-        self.provider(id, |known| (known.busy, known.link, known.error) = (Some(Busy::SigningIn), None, None));
+        let mut stdin = child.stdin.take();
+        let (code_tx, mut code_rx) = mpsc::unbounded_channel::<String>();
+        self.provider(id, |known| (known.busy, known.link, known.needs_code, known.error) = (Some(Busy::SigningIn), None, false, None));
         let engine = self.clone();
         let sign_in = tokio::spawn(async move {
-            let (found, mut links) = mpsc::unbounded_channel();
-            watch_for_links(child.stdout.take(), found.clone());
-            watch_for_links(child.stderr.take(), found);
+            let (found, mut signals) = mpsc::unbounded_channel();
+            watch_sign_in(child.stdout.take(), found.clone());
+            watch_sign_in(child.stderr.take(), found);
             let started = Instant::now();
+            let mut signals_open = true;
+            let mut codes_open = true;
             // The CLI ends when the browser hands it the sign-in; some keep running, so it is also asked.
             loop {
                 tokio::select! {
                     _ = child.wait() => break,
-                    Some(link) = links.recv() => engine.provider(id, |known| known.link = Some(link)),
+                    signal = signals.recv(), if signals_open => match signal {
+                        Some(SignInSignal::Link(link)) => engine.provider(id, |known| known.link = Some(link)),
+                        Some(SignInSignal::NeedsCode) => engine.provider(id, |known| known.needs_code = true),
+                        None => signals_open = false,
+                    },
+                    code = code_rx.recv(), if codes_open => match code {
+                        Some(code) => {
+                            if let Some(input) = stdin.as_mut() {
+                                let _ = input.write_all(format!("{code}\n").as_bytes()).await;
+                                let _ = input.flush().await;
+                            }
+                        }
+                        None => codes_open = false,
+                    },
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {
                         if providers::signed_in(id, engine.paths()).await || started.elapsed() > Duration::from_secs(600) {
                             break;
@@ -546,6 +567,7 @@ impl Engine {
                     }
                 }
             }
+            drop(stdin);
             drop(child);
             let mut found = providers::detect(id, engine.paths()).await;
             if !found.signed_in {
@@ -555,8 +577,19 @@ impl Engine {
             engine.found(found);
             engine.ask_limits(id);
         });
+        jobs.sign_in_inputs.insert(id, code_tx);
         jobs.start(id, sign_in);
         Ok(())
+    }
+
+    /// Forwards an authentication code copied from the browser to a sign-in command's stdin without logging or storing it.
+    fn submit_code(&self, id: ProviderId, code: &str) -> Answer<()> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err("Paste the code from your browser.".to_owned());
+        }
+        let sender = held(&self.jobs).sign_in_inputs.get(&id).cloned().ok_or_else(|| "That sign-in is no longer waiting for a code.".to_owned())?;
+        sender.send(code.to_owned()).map_err(|_| "That sign-in is no longer waiting for a code.".to_owned())
     }
 
     // ---- A run
@@ -896,14 +929,101 @@ fn only_mine(folder: &Path) {
     let _ = folder;
 }
 
-/// Reads what a sign-in prints and passes on the page it asks the person to open.
-fn watch_for_links(output: Option<impl AsyncRead + Unpin + Send + 'static>, found: mpsc::UnboundedSender<String>) {
-    let Some(output) = output else { return };
+#[derive(Debug, PartialEq, Eq)]
+enum SignInSignal {
+    Link(String),
+    NeedsCode,
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && matches!(chars.peek(), Some('[')) {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn asks_for_code(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("paste code")
+        || lower.contains("paste the code")
+        || lower.contains("enter code")
+        || lower.contains("enter the code")
+        || lower.contains("authentication code")
+        || lower.contains("verification code")
+}
+
+fn sign_in_signals(buffer: &mut String, eof: bool) -> Vec<SignInSignal> {
+    let mut out = Vec::new();
+    while let Some(pos) = buffer.find(['\n', '\r']) {
+        let line = buffer[..pos].to_owned();
+        buffer.drain(..=pos);
+        let clean = strip_ansi(&line);
+        if let Some(link) = clean.split_whitespace().find(|word| word.starts_with("https://")) {
+            out.push(SignInSignal::Link(link.trim_end_matches(['.', ',', ')']).to_owned()));
+        }
+        if asks_for_code(&clean) {
+            out.push(SignInSignal::NeedsCode);
+        }
+    }
+    if !buffer.is_empty() {
+        let clean = strip_ansi(buffer);
+        if asks_for_code(&clean) {
+            out.push(SignInSignal::NeedsCode);
+        }
+        if eof {
+            if let Some(link) = clean.split_whitespace().find(|word| word.starts_with("https://")) {
+                out.push(SignInSignal::Link(link.trim_end_matches(['.', ',', ')']).to_owned()));
+            }
+            buffer.clear();
+        }
+    }
+    out
+}
+
+/// Reads chunks of sign-in output so both sign-in URLs and interactive code prompts without a trailing newline are seen.
+fn watch_sign_in(output: Option<impl AsyncRead + Unpin + Send + 'static>, found: mpsc::UnboundedSender<SignInSignal>) {
+    let Some(mut output) = output else { return };
     tokio::spawn(async move {
-        let mut lines = BufReader::new(output).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(link) = line.split_whitespace().find(|word| word.starts_with("https://")) {
-                let _ = found.send(link.trim_end_matches(['.', ',', ')']).to_owned());
+        let mut chunk = [0u8; 1024];
+        let mut buffer = String::new();
+        let mut last_link: Option<String> = None;
+        let mut sent_code = false;
+        let mut emit = |signals: Vec<SignInSignal>| {
+            for signal in signals {
+                match signal {
+                    SignInSignal::Link(link) if last_link.as_deref() != Some(link.as_str()) => {
+                        last_link = Some(link.clone());
+                        let _ = found.send(SignInSignal::Link(link));
+                    }
+                    SignInSignal::NeedsCode if !sent_code => {
+                        sent_code = true;
+                        let _ = found.send(SignInSignal::NeedsCode);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        loop {
+            match output.read(&mut chunk).await {
+                Ok(0) | Err(_) => {
+                    emit(sign_in_signals(&mut buffer, true));
+                    break;
+                }
+                Ok(count) => {
+                    buffer.push_str(&String::from_utf8_lossy(&chunk[..count]));
+                    emit(sign_in_signals(&mut buffer, false));
+                }
             }
         }
     });
@@ -932,4 +1052,18 @@ fn browse(path: Option<&str>, files: bool) -> Answer<Browse> {
         .collect();
     entries.sort_by_key(|entry| (!entry.folder, entry.name.to_lowercase()));
     Ok(Browse { path: place.display().to_string(), parent: place.parent().map(|parent| parent.display().to_string()), entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sign_in_signals, SignInSignal};
+
+    #[test]
+    fn sign_in_detects_link_and_prompt_without_newline() {
+        let mut buffer = String::from(
+            "Opening browser to sign in...\nIf the browser didn't open, visit:\n\x1b[4mhttps://claude.ai/oauth/authorize?code=1\x1b[0m\nPaste code here if prompted > ",
+        );
+        let signals = sign_in_signals(&mut buffer, false);
+        assert_eq!(signals, vec![SignInSignal::Link("https://claude.ai/oauth/authorize?code=1".to_owned()), SignInSignal::NeedsCode]);
+    }
 }

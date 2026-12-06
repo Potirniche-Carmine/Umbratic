@@ -63,6 +63,8 @@ export type Provider = {
   busy: 'installing' | 'updating' | 'signingIn' | null;
   /** The page the CLI asked the person to open while `signingIn`, when it printed one. */
   link: string | null;
+  /** True while `signingIn` when the CLI asks for an authentication code pasted from the browser. */
+  needsCode: boolean;
   error: string | null;
   /** The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has. */
   limits: Limit[];
@@ -218,8 +220,10 @@ export type Methods = {
   'providers.install': {params: {provider: ProviderId}; result: null};
   /** Runs the CLI's own update. Progress arrives in snapshots (`busy`, then `version` or `error`). */
   'providers.update': {params: {provider: ProviderId}; result: null};
-  /** Starts the CLI's own sign-in. Progress arrives in snapshots (`busy`, `link`, `signedIn`, `error`). */
+  /** Starts the CLI's own sign-in. Progress arrives in snapshots (`busy`, `link`, `needsCode`, `signedIn`, `error`). */
   'providers.signIn': {params: {provider: ProviderId}; result: null};
+  /** Sends an authentication code from the browser to a CLI waiting for it during sign-in. */
+  'providers.submitCode': {params: {provider: ProviderId; code: string}; result: null};
   /** Asks the CLI for its usage limits again, at most once a minute. What it says arrives in snapshots (`limits`). */
   'providers.limits': {params: {provider: ProviderId}; result: null};
   /** Stops what the engine is doing with a CLI: an install, an update or a sign-in. */

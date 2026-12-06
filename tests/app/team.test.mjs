@@ -3,7 +3,7 @@ import test from 'node:test';
 import {agentSummary, effortLabel, effortsOf, seatOn, teamChoice, teamLabel} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
-  install: '', signIn: '', canSignIn: true, busy: null, link: null, error: null});
+  install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, error: null});
 const providers = [
   provider('claude', [{id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
   provider('antigravity', [{id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-plain', label: 'Gemini 4 Plain', efforts: []}]),

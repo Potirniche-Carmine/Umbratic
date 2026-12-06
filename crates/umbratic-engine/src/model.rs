@@ -80,6 +80,8 @@ pub struct Provider {
     pub can_sign_in: bool,
     pub busy: Option<Busy>,
     pub link: Option<String>,
+    /// True while `signingIn` when the CLI asks for an authentication code pasted from the browser.
+    pub needs_code: bool,
     pub error: Option<String>,
     /// The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has.
     pub limits: Vec<Limit>,
