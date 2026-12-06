@@ -173,8 +173,8 @@ void SvgView::XamlRoot_Changed(xaml::XamlRoot const &sender, xaml::XamlRootChang
   m_lastHeight = size.Height;
   m_lastScale = scale;
 
-  int32_t const pixelWidth = (std::max)<int32_t>(1, static_cast<int32_t>(std::lround(size.Width * scale)));
-  int32_t const pixelHeight = (std::max)<int32_t>(1, static_cast<int32_t>(std::lround(size.Height * scale)));
+  int32_t const pixelWidth = (std::max)(static_cast<int32_t>(1), static_cast<int32_t>(std::lround(size.Width * scale)));
+  int32_t const pixelHeight = (std::max)(static_cast<int32_t>(1), static_cast<int32_t>(std::lround(size.Height * scale)));
   float const scaleX = static_cast<float>(pixelWidth) / size.Width;
   float const scaleY = static_cast<float>(pixelHeight) / size.Height;
 
