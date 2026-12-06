@@ -1,4 +1,4 @@
-import React, {memo, useEffect, useMemo, useRef, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, ScrollView, StyleSheet, Text, View, useWindowDimensions, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
@@ -63,9 +63,11 @@ function Choices({choices, answer, onChoose}: {choices: string[]; answer: string
  * not yet.
  */
 const ChatMessage = memo(function ChatMessage({message, head, userName, answer, onChoose, onOpenAgent}: {
-  message: Message; head: boolean; userName?: string; answer: string | null; onChoose?: (choice: string) => void; onOpenAgent?: (handle: string) => void;
+  message: Message; head: boolean; userName?: string; answer: string | null; onChoose?: (choice: string) => void;
+  onOpenAgent: (handle: string, runId?: string) => void;
 }) {
   const styles = useStyles();
+  const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
   const sender = author?.name ?? (userName?.trim() || 'You');
   const asked = author && message.kind === 'message' ? question(message.body) : null;
@@ -77,11 +79,11 @@ const ChatMessage = memo(function ChatMessage({message, head, userName, answer, 
         {author ? <Text selectable={false} numberOfLines={1} style={styles.role}>{authorLabel(author, message.from)}</Text> : null}
       </View> : null}
       {asked ? <>
-        {asked.before ? <Markdown body={asked.before} onMentionPress={onOpenAgent} /> : null}
+        {asked.before ? <Markdown body={asked.before} onMentionPress={openAgent} /> : null}
         <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
       </> : <View style={message.kind === 'error' && styles.error}>
-        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} onMentionPress={onOpenAgent} />
+        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} onMentionPress={openAgent} />
       </View>}
     </View>
   </View>;
@@ -190,7 +192,7 @@ export function Chat({workstream, messages, activity, userName, onSend, onOpenTh
       {blocks.map(block => (block.type === 'message'
         ? <Arrive key={block.key} fresh={fresh(block.key)}>
           <ChatMessage message={block.message} head={block.head} userName={userName} answer={block.answer}
-            onChoose={block === newest && !working ? onSend : undefined} onOpenAgent={handle => onOpenAgent(handle, block.runId)} />
+            onChoose={block === newest && !working ? onSend : undefined} onOpenAgent={onOpenAgent} />
         </Arrive>
         : <View key={block.key} style={styles.steps}>
           {block.steps.map(step => <Arrive key={step.key} fresh={fresh(step.key)}>
