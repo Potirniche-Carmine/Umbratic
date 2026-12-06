@@ -67,11 +67,15 @@ export function IconButton({icon, label, onPress, size = 16, color, active, styl
   </Hoverable>;
 }
 
-/** The knob of a switch, sliding to the side it is on. */
+/**
+ * The knob of a switch, sliding to the side it is on. It is put there by the room at its left and not by a transform:
+ * a switch that is on when it is first drawn is then on that side in every host, where the Mac app drew it at the
+ * left until it was pressed.
+ */
 function Knob({on}: {on: boolean}) {
   const styles = useStyles();
   const slide = useSpring(on ? 15 : 0, 0.25);
-  return <Animated.View style={[styles.knob, on && styles.knobOn, {transform: [{translateX: slide}]}]} />;
+  return <Animated.View style={[styles.knob, on && styles.knobOn, {marginLeft: slide}]} />;
 }
 
 /** An on/off switch with its label at the left. */
