@@ -120,7 +120,7 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
       <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy code" onPress={onCopy} hitSlop={4}
         onHoverIn={() => setCopyHovered(true)} onHoverOut={() => setCopyHovered(false)}
         style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), (hovered || copyHovered || copied) && styles.copyBtnVisible,
-          copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7, transform: [{scale: 0.95}]}]}>
+          copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
         <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={12} />
         <Text selectable={false} style={[styles.copyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
       </Pressable>

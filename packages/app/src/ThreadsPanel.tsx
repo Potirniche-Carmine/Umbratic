@@ -9,6 +9,7 @@ import {FadingScroll} from './FadingScroll';
 import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
+import {Appear} from './motion';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
 import {agentLog, caption, outputEnd, review, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
 import {agentSummary, roleLabel} from './team';
@@ -180,9 +181,9 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
   const drawerWidth = Math.min(340, screen.width - 2 * INSET);
   return <>
     <Pressable accessibilityLabel="Close team panel" focusable={false} onPress={onClose} style={[StyleSheet.absoluteFill, styles.backdrop]} />
-    <View accessibilityLabel="Team panel" style={[styles.floating, {width: drawerWidth, shadowOpacity: dark ? 0.5 : 0.18}]}>
+    <Appear origin="right" from={0.98} accessibilityLabel="Team panel" style={[styles.floating, {width: drawerWidth, shadowOpacity: dark ? 0.5 : 0.18}]}>
       <View style={[styles.floatingCard, {borderColor: colors.inputBorder}]}>{inner}</View>
-    </View>
+    </Appear>
   </>;
 }
 

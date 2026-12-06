@@ -66,7 +66,7 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     <Animated.View pointerEvents={more.below ? 'box-none' : 'none'}
       style={[styles.onward, {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
       <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
-        style={({pressed}) => [styles.button, {backgroundColor: surface}, pressed && {transform: [{scale: 0.94}]}]}>
+        style={({pressed}) => [styles.button, {backgroundColor: surface}, pressed && {opacity: 0.7}]}>
         <Icon name="chevronDown" color={colors.secondary} size={16} />
       </Pressable>
     </Animated.View>

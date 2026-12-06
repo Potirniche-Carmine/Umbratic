@@ -2,7 +2,7 @@ import React, {useEffect, useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
-import {desktop, keyProps, noFocusRing, pressedKey, type KeyInfo} from './host';
+import {desktop, keyProps, macos, noFocusRing, pressedKey, type KeyInfo} from './host';
 import {Icon} from './Icon';
 import {MenuHeading, MenuRow, MenuRule, PopoverSheet, RowOptions, type Rect} from './Menu';
 import {Portal} from './Portal';
@@ -79,6 +79,7 @@ const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingTop: 10, paddingBottom: 6},
   list: {maxHeight: 280},
   search: {flexDirection: 'row', alignItems: 'center', height: 34, marginHorizontal: 11, borderRadius: 8, backgroundColor: colors.menuField, paddingLeft: 10, paddingRight: 10},
-  searchInput: {flex: 1, minWidth: 0, fontSize: 14.5, color: colors.text, height: 22, paddingVertical: 0, paddingHorizontal: 0, backgroundColor: 'transparent', borderWidth: 0},
+  // A Mac draws a field's text from its top: no taller than its line, the text is in the middle of the box.
+  searchInput: {flex: 1, minWidth: 0, fontSize: 14.5, color: colors.text, height: macos ? 18 : 22, paddingVertical: 0, paddingHorizontal: 0, backgroundColor: 'transparent', borderWidth: 0},
   dot: {width: 8, height: 8, borderRadius: 4},
 }));

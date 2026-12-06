@@ -95,7 +95,7 @@ export function TitleBar({folderName, workstreamName, open, notice, switchTip, s
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
     {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
       style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
-      <View style={[styles.updateDot, {backgroundColor: colors.pass}]} />
+      <View style={[styles.updateDot, {backgroundColor: colors.unread}]} />
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Hoverable> : null}
     <View style={styles.rightControls}>
@@ -106,8 +106,8 @@ export function TitleBar({folderName, workstreamName, open, notice, switchTip, s
         <IconButton icon="settings" label="Settings" active={settingsOpen} onPress={onSettings} />
       </Tip> : null}
       {onProfile ? <Tip text={userName?.trim() ? `Profile: ${userName.trim()}` : 'Set your name'}>
-        <Hoverable accessibilityRole="button" accessibilityLabel={userName?.trim() ? `Profile: ${userName.trim()}` : 'Set your name'} hitSlop={4} onPress={onProfile}
-          style={({hovered, pressed}) => [styles.profileButton, hovered && {opacity: 0.85}, pressed && {opacity: 0.7, transform: [{scale: 0.94}]}]}>
+        <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel={userName?.trim() ? `Profile: ${userName.trim()}` : 'Set your name'} hitSlop={4} onPress={onProfile}
+          style={({hovered, pressed}) => [styles.profileButton, hovered && {opacity: 0.85}, pressed && {opacity: 0.7}]}>
           <Avatar userName={userName} size={28} />
         </Hoverable>
       </Tip> : null}

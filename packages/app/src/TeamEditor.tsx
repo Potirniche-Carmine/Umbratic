@@ -7,6 +7,7 @@ import {useEscape} from './escape';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {Popover, type Rect} from './Menu';
+import {Appear} from './motion';
 import type {Provider, Seat, Team, TeamChoice} from './protocol';
 import {ACCESS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice} from './team';
 
@@ -30,7 +31,7 @@ function Select({label, value, options, open, up, onOpen, onChange, style, menu}
       <Text selectable={false} numberOfLines={1} style={styles.selectText}>{current?.label ?? value}</Text>
       <Icon name="chevronDown" color={colors.secondary} size={12} stroke={2} />
     </Hoverable>
-    {open && <View accessibilityRole="menu" accessibilityLabel={label} style={[styles.options, up ? styles.optionsUp : styles.optionsDown, menu ? {width: menu} : null]}>
+    {open && <Appear origin={up ? 'bottom left' : 'top left'} accessibilityRole="menu" accessibilityLabel={label} style={[styles.options, up ? styles.optionsUp : styles.optionsDown, menu ? {width: menu} : null]}>
       <ScrollView {...noFocusRing} style={styles.optionsScroll} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
         {options.map(option => <Hoverable key={option.id} accessibilityRole="menuitem" accessibilityLabel={option.note ? `${option.label}, ${option.note}` : option.label}
           accessibilityState={{disabled: option.disabled, selected: option.id === value}} disabled={option.disabled}
@@ -41,7 +42,7 @@ function Select({label, value, options, open, up, onOpen, onChange, style, menu}
           {option.id === value && <Icon name="check" color={colors.text} size={13} stroke={2} />}
         </Hoverable>)}
       </ScrollView>
-    </View>}
+    </Appear>}
   </View>;
 }
 

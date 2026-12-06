@@ -1,10 +1,10 @@
 import React, {useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type TextInputProps, type TextStyle, type ViewStyle} from 'react-native';
-import type {Colors} from './colors';
 import {themed, useTheme} from './theme';
 import {Button} from './controls';
 import {pressEscape, useEscape} from './escape';
-import {desktop, keyProps, noFocusRing, pressedKey} from './host';
+import {desktop, keyProps, macos, noFocusRing, pressedKey} from './host';
+import {Appear} from './motion';
 import {Portal} from './Portal';
 
 /** Dialog chrome rendered inside an already-open Portal layer. */
@@ -14,13 +14,15 @@ export function DialogSheet({title, onClose, children, actions, style}: {
   const styles = useStyles();
   useEscape(onClose);
   return <>
-    <Pressable accessibilityLabel="Close dialog" focusable={false} style={[StyleSheet.absoluteFill, styles.backdrop]} onPress={onClose} />
+    <Appear origin="center" from={1} style={StyleSheet.absoluteFill}>
+      <Pressable accessibilityLabel="Close dialog" focusable={false} style={[StyleSheet.absoluteFill, styles.backdrop]} onPress={onClose} />
+    </Appear>
     <View style={styles.center} pointerEvents="box-none">
-      <View accessibilityRole="none" accessibilityLabel={title} accessibilityViewIsModal style={[styles.card, style]}>
+      <Appear origin="center" from={0.97} accessibilityRole="none" accessibilityLabel={title} accessibilityViewIsModal style={[styles.card, style]}>
         <Text style={styles.title}>{title}</Text>
         {children}
         {actions && <View style={styles.actions}>{actions}</View>}
-      </View>
+      </Appear>
     </View>
   </>;
 }
@@ -32,7 +34,8 @@ export function Dialog({title, onClose, children, actions, style}: {
   return <Portal><DialogSheet title={title} onClose={onClose} actions={actions} style={style}>{children}</DialogSheet></Portal>;
 }
 
-/** A single-line input framed in a rounded box so placeholder, caret and text stay dead-center vertically on every OS. */
+/** A single-line input framed in a rounded box, which is what puts placeholder, caret and text in the middle of it on
+ * every OS: the box centres a field that is no taller than it has to be. */
 export function SingleLineInput({style, inputStyle, spellCheck = false, onFocus, onBlur, onKeyPress, ...props}: Omit<TextInputProps, 'style'> & {
   style?: StyleProp<ViewStyle>;
   inputStyle?: StyleProp<TextStyle>;
@@ -93,9 +96,9 @@ export function ConfirmDialog({title, body, confirm, onConfirm, onClose}: {
   </Dialog>;
 }
 
-/** A one-line field, as dialogs draw it. */
-export const dialogInput = (colors: Colors): TextStyle => ({height: 36, borderRadius: 8, borderWidth: 1, borderColor: colors.inputBorder,
-  paddingHorizontal: 10, paddingVertical: 0, fontSize: 14, color: colors.text, backgroundColor: colors.raised});
+/** How tall a field of one line of 14-point text is. A Mac draws the text from the top of its field, so there the
+ * field is exactly its line (17 points): any taller and the text sits above the middle of the box. */
+const FIELD = macos ? 17 : 22;
 
 const useStyles = themed(colors => StyleSheet.create({
   backdrop: {backgroundColor: colors.backdrop},
@@ -107,6 +110,6 @@ const useStyles = themed(colors => StyleSheet.create({
   actions: {flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 4},
   inputBox: {height: 36, borderRadius: 8, borderWidth: 1, borderColor: colors.inputBorder, paddingHorizontal: 10,
     backgroundColor: colors.raised, justifyContent: 'center'},
-  inputField: {height: 22, paddingVertical: 0, paddingHorizontal: 0, fontSize: 14, color: colors.text,
+  inputField: {height: FIELD, paddingVertical: 0, paddingHorizontal: 0, fontSize: 14, color: colors.text,
     backgroundColor: 'transparent', borderWidth: 0},
 }));
