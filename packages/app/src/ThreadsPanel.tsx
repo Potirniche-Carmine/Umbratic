@@ -193,8 +193,7 @@ function Face({provider, userName, size, status, ring}: {
   return <View style={{width: size, height: size}}>
     <Avatar provider={provider} userName={userName} size={size} />
     {status === 'working' ? <View style={[styles.statusCorner, {width: badge, height: badge}]}>
-      <CircleFill size={badge} fill={ring ?? colors.panel} style={StyleSheet.absoluteFill} />
-      <Pulse size={inner} />
+      <CircleFill size={badge} fill={ring ?? colors.panel}><Pulse size={inner} /></CircleFill>
     </View> : status === 'online' ? <View style={[styles.statusCorner, {width: badge, height: badge}]}>
       <CircleDot size={badge} color={colors.pass} ring={ring ?? colors.panel} ringWidth={size >= 30 ? 2.5 : 2} />
     </View> : null}

@@ -71,8 +71,9 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
       style={[styles.onward, {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
       <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
         style={({pressed}) => [styles.button, pressed && {opacity: 0.7}]}>
-        <CircleFill size={30} fill={surface} stroke={colors.inputBorder} strokeWidth={1} style={StyleSheet.absoluteFill} />
-        <Icon name="chevronDown" color={colors.secondary} size={16} />
+        <CircleFill size={30} fill={surface} stroke={colors.inputBorder} strokeWidth={1} contentStyle={{paddingTop: 1}}>
+          <Icon name="chevronDown" color={colors.secondary} size={16} />
+        </CircleFill>
       </Pressable>
     </Animated.View>
   </View>;
@@ -85,6 +86,6 @@ const useStyles = themed(colors => StyleSheet.create({
   above: {position: 'absolute', top: 0, left: 0, right: 0, height: ABOVE},
   below: {position: 'absolute', bottom: 0, left: 0, right: 0, height: BELOW},
   onward: {position: 'absolute', bottom: 14, left: 0, right: 0, alignItems: 'center'},
-  button: {width: 30, height: 30, alignItems: 'center', justifyContent: 'center', paddingTop: 1,
+  button: {width: 30, height: 30, alignItems: 'center', justifyContent: 'center',
     shadowColor: colors.shadow, shadowOpacity: 0.12, shadowRadius: 8, shadowOffset: {width: 0, height: 2}},
 }));

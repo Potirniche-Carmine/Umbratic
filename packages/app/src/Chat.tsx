@@ -117,8 +117,7 @@ function Line({text, live, onPress}: {text: string; live?: boolean; onPress: () 
     style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
     {live
       ? <View style={styles.nodeLive}>
-        <CircleFill size={11} fill={colors.bg} style={StyleSheet.absoluteFill} />
-        <Pulse />
+        <CircleFill size={11} fill={colors.bg}><Pulse /></CircleFill>
       </View>
       : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>}
     <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && {color: colors.text}]}>{text}</Text>

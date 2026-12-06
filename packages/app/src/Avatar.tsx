@@ -17,16 +17,21 @@ export function initialsForName(name: string): string {
  * A crisp antialiased vector circle drawn via Direct2D/CoreGraphics SVG instead of rounded View borders, which alias
  * and stair-step at small diameters on Windows XAML Islands.
  */
-export function CircleFill({size, fill, stroke, strokeWidth = 1, style}: {
-  size: number; fill: string; stroke?: string; strokeWidth?: number; style?: StyleProp<ViewStyle>;
+export function CircleFill({size, fill, stroke, strokeWidth = 1, style, contentStyle, children}: {
+  size: number; fill: string; stroke?: string; strokeWidth?: number;
+  style?: StyleProp<ViewStyle>; contentStyle?: StyleProp<ViewStyle>; children?: React.ReactNode;
 }) {
   const half = size / 2;
   const inset = stroke ? strokeWidth / 2 + 0.25 : 0.35;
   const r = Math.max(0.5, half - inset);
-  return <View pointerEvents="none" style={[{width: size, height: size}, style]}>
-    <Svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-      <Circle cx={half} cy={half} r={r} fill={fill} stroke={stroke} strokeWidth={stroke ? strokeWidth : 0} />
-    </Svg>
+  const draw = fill !== 'transparent' || !!stroke;
+  return <View pointerEvents="none" style={[styles.circle, {width: size, height: size}, style]}>
+    {draw ? <View style={[StyleSheet.absoluteFill, styles.circleBg]}>
+      <Svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+        <Circle cx={half} cy={half} r={r} fill={fill} stroke={stroke} strokeWidth={stroke ? strokeWidth : 0} />
+      </Svg>
+    </View> : null}
+    {children ? <View style={[styles.circleFg, contentStyle]}>{children}</View> : null}
   </View>;
 }
 
@@ -78,17 +83,15 @@ export function Avatar({provider, userName, size = 26}: {provider?: ProviderId |
       </View>;
     }
     const fontSize = Math.max(9, Math.round(size * 0.42));
-    return <View style={[styles.circle, {width: size, height: size}]}>
-      <CircleFill size={size} fill={colors.user} style={StyleSheet.absoluteFill} />
+    return <CircleFill size={size} fill={colors.user}>
       <Text selectable={false} numberOfLines={1} style={[styles.initials, {fontSize, lineHeight: Math.round(fontSize * 1.15)}]}>{initials}</Text>
-    </View>;
+    </CircleFill>;
   }
   const face = faces[provider];
   const markSize = snapMarkSize(size, face.scale);
-  return <View style={[styles.circle, {width: size, height: size}]}>
-    <CircleFill size={size} fill={face.background} stroke={face.border ? colors.faceBorder : undefined} strokeWidth={1} style={StyleSheet.absoluteFill} />
+  return <CircleFill size={size} fill={face.background} stroke={face.border ? colors.faceBorder : undefined} strokeWidth={1}>
     <ProviderMark provider={provider} size={markSize} color={face.mark} />
-  </View>;
+  </CircleFill>;
 }
 
 /** Faces side by side, each a little over the one before it, as on the pills. A crisp vector ring of the surface's
@@ -98,17 +101,18 @@ export function AvatarStack({providers, size = 20, ring}: {providers: (ProviderI
   const ringSize = size + 4;
   const overlap = Math.round(size * 0.34);
   return <View style={styles.stack}>
-    {providers.map((provider, index) => <View key={index}
-      style={[styles.ringSlot, {width: ringSize, height: ringSize}, index > 0 && {marginLeft: -overlap}]}>
-      <CircleFill size={ringSize} fill={ring ?? colors.bg} style={StyleSheet.absoluteFill} />
+    {providers.map((provider, index) => <CircleFill key={index} size={ringSize} fill={ring ?? colors.bg}
+      style={index > 0 ? {marginLeft: -overlap} : undefined}>
       <Avatar provider={provider} size={size} />
-    </View>)}
+    </CircleFill>)}
   </View>;
 }
 
 const styles = StyleSheet.create({
-  circle: {alignItems: 'center', justifyContent: 'center'},
+  // `zIndex: 0` gives each circle its own local stacking context on web so overlapping circles (AvatarStack) paint in sibling order.
+  circle: {alignItems: 'center', justifyContent: 'center', zIndex: 0},
+  circleBg: {zIndex: 0},
+  circleFg: {position: 'relative', zIndex: 1, alignItems: 'center', justifyContent: 'center'},
   initials: {color: '#ffffff', fontWeight: '600', letterSpacing: 0.3, textAlign: 'center', includeFontPadding: false},
-  ringSlot: {alignItems: 'center', justifyContent: 'center'},
   stack: {flexDirection: 'row', alignItems: 'center'},
 });

@@ -208,8 +208,9 @@ export const Composer = forwardRef<ComposerHandle, {
         <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel="Add a file's path" hitSlop={6} onPress={() => onPickFile(insertPath)}
           onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
           style={({pressed}) => [styles.plus, pressed && {opacity: 0.65}]}>
-          {plusHovered ? <CircleFill size={28} fill={colors.fill} style={StyleSheet.absoluteFill} /> : null}
-          <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
+          <CircleFill size={28} fill={plusHovered ? colors.fill : 'transparent'}>
+            <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
+          </CircleFill>
         </Hoverable>
         <View ref={pill} collapsable={false} style={styles.teamTip}>
           <Tip text={tips.team} style={styles.teamTip}>
@@ -226,13 +227,15 @@ export const Composer = forwardRef<ComposerHandle, {
         {working
           ? <Tip text={tips.stop}><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
             style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
-            <CircleFill size={28} fill={colors.ink} style={StyleSheet.absoluteFill} />
-            <View style={styles.stopSquare} />
+            <CircleFill size={28} fill={colors.ink}>
+              <View style={styles.stopSquare} />
+            </CircleFill>
           </Hoverable></Tip>
           : <Tip text={tips.send}><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
             style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.88}, pressed && !empty && {opacity: 0.72}]}>
-            <CircleFill size={28} fill={colors.ink} style={StyleSheet.absoluteFill} />
-            <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
+            <CircleFill size={28} fill={colors.ink}>
+              <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
+            </CircleFill>
           </Hoverable></Tip>}
       </View>
     </View>
