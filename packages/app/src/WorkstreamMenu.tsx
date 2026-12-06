@@ -2,7 +2,7 @@ import React, {useEffect, useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
-import {desktop, keyProps, macos, noFocusRing, pressedKey, type KeyInfo} from './host';
+import {desktop, keyProps, macos, noFocusRing, pressedKey, useCursorOver, type KeyInfo} from './host';
 import {Icon} from './Icon';
 import {MenuHeading, MenuRow, MenuRule, PopoverSheet, RowOptions, type Rect} from './Menu';
 import {Portal} from './Portal';
@@ -44,9 +44,10 @@ function WorkstreamMenuBody({anchor, workstreams, currentId, onSelect, onCreate,
     return false;
   };
   const desktopKeys = desktop ? keyProps(['ArrowDown', 'ArrowUp', 'Enter', 'Escape'], onKey) : {};
+  const field = useCursorOver('field');
 
   return <PopoverSheet anchor={anchor} width={255} offset={11} notch label="Workstreams" onClose={onClose} style={styles.panel}>
-    <View style={styles.search}>
+    <View {...field} style={styles.search}>
       <TextInput autoFocus {...noFocusRing} spellCheck={false} value={query} onChangeText={setQuery} placeholder="Search workstreams…" placeholderTextColor={colors.placeholder}
         accessibilityLabel="Search workstreams" style={styles.searchInput}
         onSubmitEditing={() => { const target = shown[Math.min(highlight ?? 0, shown.length - 1)]; if (target) pick(target.id); }}

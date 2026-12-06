@@ -1,48 +1,57 @@
-import React, {useState} from 'react';
-import {Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
+import React, {useRef, useState} from 'react';
+import {ScrollView, StyleSheet, Text, View, useWindowDimensions, type StyleProp, type ViewStyle} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable, IconButton, Segmented, Toggle} from './controls';
-import {useEscape} from './escape';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
-import {Popover, type Rect} from './Menu';
-import {Appear} from './motion';
+import {Popover, measure, type Rect} from './Menu';
 import type {Provider, Seat, Team, TeamChoice} from './protocol';
 import {ACCESS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice} from './team';
 
 type Option = {id: string; label: string; disabled?: boolean; note?: string};
 
-/** A compact dropdown: its value with a chevron, and the options under (or above) it when pressed. */
-function Select({label, value, options, open, up, onOpen, onChange, style, menu}: {
-  label: string; value: string; options: Option[]; open: boolean; up?: boolean; onOpen: (open: boolean) => void; onChange: (id: string) => void;
+/** How tall a row of a dropdown's list is, and how tall the list gets before it scrolls. */
+const OPTION = 28;
+const LIST = 224;
+
+/**
+ * A compact dropdown: its value with a chevron, and its options as a menu of its own under it, or over it when the
+ * window has no room under. A click outside the menu or Escape closes the menu and leaves what it is in open.
+ */
+function Select({label, value, options, onChange, style, menu = 176}: {
+  label: string; value: string; options: Option[]; onChange: (id: string) => void;
   style?: StyleProp<ViewStyle>;
-  /** How wide the list under it is, when not the usual. */
+  /** How wide the menu is, when it is wider than the dropdown. */
   menu?: number;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const screen = useWindowDimensions();
+  const box = useRef<View>(null);
+  /** Where the dropdown is in the window, while its menu is open. */
+  const [anchor, setAnchor] = useState<Rect | null>(null);
   const current = options.find(option => option.id === value);
-  // Escape closes the open list before it closes what the list is in.
-  useEscape(() => onOpen(false), open);
-  return <View style={[styles.select, style]}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${label}: ${current?.label ?? value}`} accessibilityState={{expanded: open}}
-      onPress={() => onOpen(!open)}
-      style={({hovered, pressed}) => [styles.selectButton, (open || hovered) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
+  const height = Math.min(options.length * OPTION, LIST) + 10;
+  return <View ref={box} collapsable={false} style={[styles.select, style]}>
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${label}: ${current?.label ?? value}`} accessibilityState={{expanded: !!anchor}}
+      onPress={() => { measure(box).then(setAnchor); }}
+      style={({hovered, pressed}) => [styles.selectButton, (anchor || hovered) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
       <Text selectable={false} numberOfLines={1} style={styles.selectText}>{current?.label ?? value}</Text>
       <Icon name="chevronDown" color={colors.secondary} size={12} stroke={2} />
     </Hoverable>
-    {open && <Appear origin={up ? 'bottom left' : 'top left'} accessibilityRole="menu" accessibilityLabel={label} style={[styles.options, up ? styles.optionsUp : styles.optionsDown, menu ? {width: menu} : null]}>
-      <ScrollView {...noFocusRing} style={styles.optionsScroll} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
+    {anchor && <Popover anchor={anchor} above={anchor.y + anchor.height + 4 + height > screen.height - 8} width={Math.max(anchor.width, menu)} offset={4}
+      label={label} onClose={() => setAnchor(null)} style={styles.options}>
+      <ScrollView {...noFocusRing} style={styles.optionsScroll} keyboardShouldPersistTaps="handled">
         {options.map(option => <Hoverable key={option.id} accessibilityRole="menuitem" accessibilityLabel={option.note ? `${option.label}, ${option.note}` : option.label}
           accessibilityState={{disabled: option.disabled, selected: option.id === value}} disabled={option.disabled}
-          onPress={() => { onOpen(false); onChange(option.id); }}
+          onPress={() => { setAnchor(null); onChange(option.id); }}
           style={({hovered, pressed}) => [styles.option, hovered && !option.disabled && {backgroundColor: colors.menuField}, pressed && !option.disabled && {opacity: 0.75}]}>
           <Text selectable={false} numberOfLines={1} style={[styles.optionText, option.disabled && {color: colors.faint}]}>{option.label}</Text>
-          {option.note ? <Text selectable={false} style={styles.note}>{option.note}</Text> : null}
-          {option.id === value && <Icon name="check" color={colors.text} size={13} stroke={2} />}
+          {option.note ? <Text selectable={false} numberOfLines={1} style={styles.note}>{option.note}</Text> : null}
+          <View style={styles.chosen}>{option.id === value ? <Icon name="check" color={colors.text} size={13} stroke={2} /> : null}</View>
         </Hoverable>)}
       </ScrollView>
-    </Appear>}
+    </Popover>}
   </View>;
 }
 
@@ -56,7 +65,6 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
   anchor: Rect; team: Team; providers: Provider[]; most: number; onChange: (team: TeamChoice) => void; onClose: () => void;
 }) {
   const styles = useStyles();
-  const [openSelect, setOpenSelect] = useState<string | null>(null);
   const choice = teamChoice(team);
   const connected = providers.filter(provider => provider.signedIn);
   const update = (next: Partial<TeamChoice>) => onChange({...choice, ...next});
@@ -80,33 +88,28 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
     return other ? seatOn(other) : firstSeat();
   };
 
-  const row = (key: string, label: string, seat: Seat, set: (seat: Seat) => void, up: boolean, remove?: () => void) => {
-    const open = openSelect?.startsWith(`${key}:`) ?? false;
-    const toggle = (part: string) => (value: boolean) => setOpenSelect(value ? `${key}:${part}` : null);
+  const row = (key: string, label: string, seat: Seat, set: (seat: Seat) => void, remove?: () => void) => {
     const activeModel = resolvedModel(seat, providers)?.id ?? seat.model;
     const efforts = effortsOf(seat, providers);
     const activeEffort = efforts.includes(seat.effort) ? seat.effort : preferredEffort(efforts);
-    return <View key={key} style={[styles.row, open && styles.rowOpen]}>
+    return <View key={key} style={styles.row}>
       <Avatar provider={seat.provider} size={20} />
       <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
-      <Select label={`${label} provider`} value={seat.provider} options={providerOptions} open={openSelect === `${key}:provider`} up={up} onOpen={toggle('provider')}
+      <Select label={`${label} provider`} value={seat.provider} options={providerOptions}
         onChange={id => { const provider = providers.find(item => item.id === id); if (provider) set(seatOn(provider)); }} style={styles.provider} />
-      <Select label={`${label} model`} value={activeModel} options={modelOptions(seat)} open={openSelect === `${key}:model`} up={up} onOpen={toggle('model')}
-        onChange={model => set(onModel(seat, model))} menu={220} />
+      <Select label={`${label} model`} value={activeModel} options={modelOptions(seat)} onChange={model => set(onModel(seat, model))} menu={220} />
       {efforts.length
         ? <Select label={`${label} effort`} value={activeEffort} options={effortOptions(seat)}
-          open={openSelect === `${key}:effort`} up={up} onOpen={toggle('effort')} onChange={effort => set({...seat, model: activeModel, effort})} style={styles.effort} menu={136} />
+          onChange={effort => set({...seat, model: activeModel, effort})} style={styles.effort} />
         : <View style={styles.effort} />}
       <View style={styles.remove}>{remove && <IconButton icon="close" label={`Remove ${label}`} size={14} onPress={remove} style={styles.removeButton} />}</View>
     </View>;
   };
 
   return <Popover anchor={anchor} above width={560} offset={10} label="Team" onClose={onClose} style={styles.panel}>
-    {openSelect && <Pressable accessibilityLabel="Close options" focusable={false} style={styles.dismissSelect} onPress={() => setOpenSelect(null)} />}
-    {row('orchestrator', 'Orchestrator', choice.orchestrator, seat => update({orchestrator: seat}), false)}
+    {row('orchestrator', 'Orchestrator', choice.orchestrator, seat => update({orchestrator: seat}))}
     {choice.workers.map((seat, index) => row(`worker-${index}`, `Worker ${index + 1}`, seat,
       next => update({workers: choice.workers.map((item, at) => (at === index ? next : item))}),
-      index >= 1,
       choice.workers.length > 1 ? () => update({workers: choice.workers.filter((_, at) => at !== index)}) : undefined))}
     {/* At the most workers Settings allows the button stays, dimmed, so the rows under it keep their place. */}
     <View style={styles.add}>
@@ -118,7 +121,7 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
     <View style={styles.qa}>
       <Toggle label="QA checks workers' results" value={!!choice.qa} onChange={on => update({qa: on ? qaSeat() : null})} />
     </View>
-    {choice.qa && row('qa', 'QA', choice.qa, seat => update({qa: seat}), true)}
+    {choice.qa && row('qa', 'QA', choice.qa, seat => update({qa: seat}))}
     <View style={styles.rule} />
     <Text selectable={false} style={styles.heading}>Access</Text>
     <Segmented label="Access" value={choice.access} options={ACCESS} onChange={access => update({access})} />
@@ -127,8 +130,7 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
 
 const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingHorizontal: 12, paddingVertical: 12, backgroundColor: colors.raised, borderColor: colors.inputBorder},
-  row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 34, zIndex: 0},
-  rowOpen: {zIndex: 10},
+  row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 34},
   role: {width: 86, fontSize: 13, fontWeight: '500', color: colors.text},
   remove: {width: 24, alignItems: 'center'},
   removeButton: {width: 22, height: 22},
@@ -141,14 +143,12 @@ const useStyles = themed(colors => StyleSheet.create({
   effort: {flex: 0, width: 104},
   selectButton: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, paddingHorizontal: 8, borderRadius: 6, backgroundColor: colors.fill},
   selectText: {flex: 1, fontSize: 12.5, color: colors.text},
-  dismissSelect: {...StyleSheet.absoluteFillObject, zIndex: 5},
-  options: {position: 'absolute', left: 0, minWidth: '100%', width: 190, backgroundColor: colors.menu, borderRadius: 8, paddingVertical: 4,
-    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
-    shadowColor: colors.shadow, shadowOpacity: 0.14, shadowRadius: 14, shadowOffset: {width: 0, height: 6}},
-  optionsDown: {top: 29},
-  optionsUp: {bottom: 29},
-  optionsScroll: {maxHeight: 220},
-  option: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 26, paddingHorizontal: 8, marginHorizontal: 4, borderRadius: 5},
-  optionText: {flexShrink: 1, fontSize: 12.5, color: colors.text},
-  note: {flex: 1, fontSize: 11, color: colors.faint},
+  options: {paddingVertical: 5, borderRadius: 10},
+  optionsScroll: {maxHeight: LIST},
+  option: {flexDirection: 'row', alignItems: 'center', gap: 8, height: OPTION, paddingLeft: 9, paddingRight: 7, marginHorizontal: 5, borderRadius: 6},
+  optionText: {flexShrink: 1, fontSize: 13, color: colors.text},
+  note: {flexShrink: 1, fontSize: 11.5, color: colors.faint},
+  // The check's place is kept in every row and pushed to the right edge, so the names line up and the check does
+  // not sit against its name.
+  chosen: {flexGrow: 1, minWidth: 14, alignItems: 'flex-end'},
 }));

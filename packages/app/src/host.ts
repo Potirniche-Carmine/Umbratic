@@ -33,14 +33,18 @@ export function windowCommand(name: 'minimize' | 'maximize' | 'close') {
 }
 
 export type CursorKind = 'default' | 'pointer' | 'col-resize';
+/** What the pointer is over that says which cursor it is: a control, a resize handle, a panel that floats over the
+ * window, or a text field in such a panel. */
+type Hovered = 'pointer' | 'col-resize' | 'panel' | 'field';
 
 let dragCursor: CursorKind | null = null;
-let hoverPointers = 0;
-let hoverResizes = 0;
+const hovering: Record<Hovered, number> = {pointer: 0, 'col-resize': 0, panel: 0, field: 0};
 
 function syncCursor() {
-  const next: CursorKind = dragCursor ?? (hoverResizes > 0 ? 'col-resize' : hoverPointers > 0 ? 'pointer' : 'default');
-  window_?.setCursor?.(next);
+  // Over a floating panel the host holds the arrow: a text under the panel, the chat's or the composer's, sets the
+  // text cursor wherever the pointer is inside it, covered or not. A field in the panel keeps its own.
+  const held = hovering['col-resize'] > 0 ? 'col-resize' : hovering.pointer > 0 ? 'pointer' : hovering.panel > 0 && hovering.field === 0 ? 'arrow' : 'default';
+  window_?.setCursor?.(dragCursor ?? held);
 }
 
 /** Locks the cursor during an active resize drag on desktop hosts, and releases it when called with null. */
@@ -49,23 +53,33 @@ export function lockDragCursor(kind: CursorKind | null) {
   if (desktop) syncCursor();
 }
 
-/** Style prop for hover cursors on macOS and web (Windows updates the cursor natively via useHoverCursor). */
+/** Style prop for hover cursors on macOS and web. The desktop hosts also hold the cursor themselves, by useHoverCursor. */
 export function cursorStyle(kind: CursorKind): ViewStyle {
   return macos || web ? ({cursor: kind} as ViewStyle) : {};
 }
 
-/** Tracks hover cursors on Windows with reference counting so unmounting a hovered control never leaves a stale cursor. */
-export function useHoverCursor(kind: 'pointer' | 'col-resize', active: boolean) {
+/**
+ * Has the desktop host hold the cursor while the pointer is over something: the style alone loses to a text under
+ * a menu on a Mac. Counted, so that a hovered control that goes away never leaves its cursor behind. A panel and
+ * its fields are told to the Mac alone.
+ */
+export function useHoverCursor(kind: Hovered, active: boolean) {
   useEffect(() => {
-    if (!windows || !active) return;
-    if (kind === 'col-resize') hoverResizes++; else hoverPointers++;
+    if (!active || !(kind === 'panel' || kind === 'field' ? macos : desktop)) return;
+    hovering[kind]++;
     syncCursor();
     return () => {
-      if (kind === 'col-resize') hoverResizes = Math.max(0, hoverResizes - 1);
-      else hoverPointers = Math.max(0, hoverPointers - 1);
+      hovering[kind] = Math.max(0, hovering[kind] - 1);
       syncCursor();
     };
   }, [kind, active]);
+}
+
+/** For a panel that floats over the window, or a text field in one: tells the host while the pointer is over it. */
+export function useCursorOver(kind: 'panel' | 'field'): object {
+  const [over, setOver] = useState(false);
+  useHoverCursor(kind, over);
+  return hoverProps(setOver);
 }
 
 /** Tracks whether the native Windows window is maximized so the title bar draws the right restore/maximize glyph. */

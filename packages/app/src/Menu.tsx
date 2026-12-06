@@ -3,7 +3,7 @@ import {Pressable, StyleSheet, Text, View, useWindowDimensions, type GestureResp
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
-import {cursorStyle, hoverProps, noFocusRing, secondaryProps, useHoverCursor} from './host';
+import {cursorStyle, hoverProps, noFocusRing, secondaryProps, useCursorOver, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
 import {appleKeys} from './keys';
 import {Portal} from './Portal';
@@ -17,6 +17,17 @@ export function measure(ref: RefObject<View | null>): Promise<Rect> {
     if (!ref.current) { resolve({x: 0, y: 0, width: 0, height: 0}); return; }
     ref.current.measureInWindow((x, y, width, height) => resolve({x, y, width, height}));
   });
+}
+
+/**
+ * All of the window behind what is open over it: a click there closes that, and the pointer is an arrow while it is
+ * open, whatever text lies under it.
+ */
+export function Backdrop({label, onPress, style}: {label: string; onPress: () => void; style?: StyleProp<ViewStyle>}) {
+  const over = useCursorOver('panel');
+  return <View {...over} style={StyleSheet.absoluteFill}>
+    <Pressable accessibilityLabel={label} focusable={false} style={[StyleSheet.absoluteFill, style]} onPress={onPress} />
+  </View>;
 }
 
 type PopoverProps = {
@@ -34,7 +45,7 @@ export function PopoverSheet({anchor, width, above, offset = 8, label, passive, 
   const left = Math.max(8, Math.min(anchor.x, screen.width - width - 8));
   const place: ViewStyle = above ? {bottom: screen.height - anchor.y + offset, left} : {top: anchor.y + anchor.height + offset, left};
   return <>
-    {!passive && <Pressable accessibilityLabel="Close menu" style={StyleSheet.absoluteFill} onPress={onClose} focusable={false} />}
+    {!passive && <Backdrop label="Close menu" onPress={onClose} />}
     <Appear origin={above ? 'bottom left' : 'top left'} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width}, style]}>
       {notch && !above && <View style={[styles.notch, {left: Math.max(12, Math.min(width - 24, anchor.x + anchor.width / 2 - left - 6))}]} />}
       {children}

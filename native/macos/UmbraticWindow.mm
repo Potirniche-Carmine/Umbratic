@@ -172,6 +172,9 @@ RCT_EXPORT_METHOD(setCursor:(NSString *)kind)
     }
   } else if ([kind isEqualToString:@"pointer"]) {
     cursor = [NSCursor pointingHandCursor];
+  } else if ([kind isEqualToString:@"arrow"]) {
+    // Over a menu or a panel that floats over the window: what lies under it does not say what the cursor is.
+    cursor = [NSCursor arrowCursor];
   }
   if (!cursor) {
     [[NSCursor arrowCursor] set];
@@ -186,7 +189,14 @@ RCT_EXPORT_METHOD(setCursor:(NSString *)kind)
     UmbraticWindow *strongSelf = weakSelf;
     if (!strongSelf || !strongSelf->_lockedCursor) return event;
     [strongSelf->_lockedCursor set];
-    return event.type == NSEventTypeCursorUpdate ? nil : event;
+    if (event.type == NSEventTypeCursorUpdate) return nil;
+    // A text view sets the text cursor as a move reaches it, wherever the pointer is inside it and whatever covers
+    // it: the chat under a menu, the composer under the team. Ours is set again once the move has been handled.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      UmbraticWindow *later = weakSelf;
+      if (later && later->_lockedCursor) [later->_lockedCursor set];
+    });
+    return event;
   }];
 }
 

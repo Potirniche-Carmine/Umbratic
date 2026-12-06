@@ -3,7 +3,8 @@ import {Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type TextI
 import {themed, useTheme} from './theme';
 import {Button} from './controls';
 import {pressEscape, useEscape} from './escape';
-import {desktop, keyProps, macos, noFocusRing, pressedKey} from './host';
+import {desktop, keyProps, macos, noFocusRing, pressedKey, useHoverCursor} from './host';
+import {Backdrop} from './Menu';
 import {Appear} from './motion';
 import {Portal} from './Portal';
 
@@ -15,7 +16,7 @@ export function DialogSheet({title, onClose, children, actions, style}: {
   useEscape(onClose);
   return <>
     <Appear origin="center" from={1} style={StyleSheet.absoluteFill}>
-      <Pressable accessibilityLabel="Close dialog" focusable={false} style={[StyleSheet.absoluteFill, styles.backdrop]} onPress={onClose} />
+      <Backdrop label="Close dialog" onPress={onClose} style={styles.backdrop} />
     </Appear>
     <View style={styles.center} pointerEvents="box-none">
       <Appear origin="center" from={0.97} accessibilityRole="none" accessibilityLabel={title} accessibilityViewIsModal style={[styles.card, style]}>
@@ -42,10 +43,13 @@ export function SingleLineInput({style, inputStyle, spellCheck = false, onFocus,
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [focused, setFocused] = useState(false);
+  // In a menu or a dialog, where the host holds the arrow, the field keeps the text cursor.
+  const [over, setOver] = useState(false);
+  useHoverCursor('field', over);
   const ref = useRef<TextInput>(null);
   const desktopKeys = desktop ? keyProps(['Escape'], () => pressEscape()) : {};
   // The box only hands a click to its field: Tab goes from field to field, past it.
-  return <Pressable focusable={false} tabIndex={-1} onPress={() => ref.current?.focus()}
+  return <Pressable focusable={false} tabIndex={-1} onPress={() => ref.current?.focus()} onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
     style={[styles.inputBox, focused && {borderColor: colors.muted}, style]}>
     <TextInput ref={ref} {...noFocusRing} spellCheck={spellCheck} placeholderTextColor={colors.faint}
       {...props} {...desktopKeys}
