@@ -107,7 +107,8 @@ RCT_EXPORT_METHOD(setDragRegion:(double)x y:(double)y width:(double)width height
     // An open input method composition owns Return until it is committed.
     BOOL composing = [responder isKindOfClass:NSTextView.class] && [(NSTextView *)responder hasMarkedText];
     BOOL typing = !strongSelf->_recordShortcut && editing && !composing && [strongSelf->_typingShortcuts containsObject:chord];
-    if (!strongSelf->_recordShortcut && !typing && (![strongSelf->_shortcuts containsObject:chord] || (editing && ![chord isEqual:@"Escape"]))) return event;
+    BOOL escape = [chord isEqual:@"Escape"];
+    if (!strongSelf->_recordShortcut && !typing && (![strongSelf->_shortcuts containsObject:chord] || (editing && !escape) || (composing && escape))) return event;
     NSMutableDictionary *payload = [@{@"chord": chord, @"repeat": @(event.isARepeat)} mutableCopy];
     if (typing) {
       if ([responder isKindOfClass:NSTextView.class]) payload[@"text"] = [(NSTextView *)responder string];

@@ -390,8 +390,8 @@ impl Engine {
     // ---- The CLIs
 
     fn default_team(&self) -> Answer<TeamChoice> {
-        let signed_in: Vec<ProviderId> = held(&self.providers).iter().filter(|provider| provider.signed_in).map(|provider| provider.id).collect();
-        Ok(default_team(&signed_in, self.settings()?.access))
+        let providers = held(&self.providers).clone();
+        Ok(default_team(&providers, self.settings()?.access))
     }
 
     async fn look_for_providers(&self, paths: &Paths) {

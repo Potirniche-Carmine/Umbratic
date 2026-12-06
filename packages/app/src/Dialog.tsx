@@ -4,7 +4,7 @@ import type {Colors} from './colors';
 import {themed, useTheme} from './theme';
 import {Button} from './controls';
 import {pressEscape, useEscape} from './escape';
-import {pressedKey} from './host';
+import {noFocusRing, pressedKey} from './host';
 import {Portal} from './Portal';
 
 /** A dialog in the middle of the window over a dimmed backdrop. A click on the backdrop or Escape closes it. */
@@ -25,19 +25,21 @@ export function Dialog({title, onClose, children, actions, style}: {
   </Portal>;
 }
 
-/** Asks for a name: a new workstream, or a new name for a folder or a workstream. */
-export function PromptDialog({title, initial = '', placeholder, confirm, onSubmit, onClose}: {
-  title: string; initial?: string; placeholder?: string; confirm: string; onSubmit: (value: string) => void; onClose: () => void;
+/** Asks for a name: a new workstream, a person's display name, or a new name for a folder or a workstream. */
+export function PromptDialog({title, initial = '', placeholder, confirm, allowEmpty, onSubmit, onClose}: {
+  title: string; initial?: string; placeholder?: string; confirm: string; allowEmpty?: boolean;
+  onSubmit: (value: string) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [value, setValue] = useState(initial);
   const name = value.trim();
-  const submit = () => { if (name) { onClose(); onSubmit(name); } };
+  const canSubmit = allowEmpty || !!name;
+  const submit = () => { if (canSubmit) { onClose(); onSubmit(name); } };
   return <Dialog title={title} onClose={onClose} actions={<>
     <Button label="Cancel" onPress={onClose} />
-    <Button label={confirm} primary disabled={!name} onPress={submit} />
+    <Button label={confirm} primary disabled={!canSubmit} onPress={submit} />
   </>}>
-    <TextInput autoFocus value={value} onChangeText={setValue} placeholder={placeholder} placeholderTextColor={colors.faint}
+    <TextInput autoFocus {...noFocusRing} value={value} onChangeText={setValue} placeholder={placeholder} placeholderTextColor={colors.faint}
       accessibilityLabel={title} onSubmitEditing={submit} selectTextOnFocus
       onKeyPress={event => { if (pressedKey(event).key === 'Escape') pressEscape(); }} style={styles.input} />
   </Dialog>;
@@ -57,8 +59,8 @@ export function ConfirmDialog({title, body, confirm, onConfirm, onClose}: {
 }
 
 /** A one-line field, as dialogs draw it. */
-export const dialogInput = (colors: Colors): TextStyle => ({height: 34, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder,
-  paddingHorizontal: 10, fontSize: 14, color: colors.text, backgroundColor: colors.raised});
+export const dialogInput = (colors: Colors): TextStyle => ({height: 34, borderRadius: 8, borderWidth: 1, borderColor: colors.inputBorder,
+  paddingHorizontal: 10, paddingVertical: 0, fontSize: 14, color: colors.text, backgroundColor: colors.raised});
 
 const useStyles = themed(colors => StyleSheet.create({
   backdrop: {backgroundColor: colors.backdrop},

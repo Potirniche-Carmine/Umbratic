@@ -3,7 +3,7 @@ import {Image, ScrollView, StyleSheet, Text, View, type ImageStyle, type StylePr
 import {themed, useTheme} from './theme';
 import {Button, CommandBox} from './controls';
 import {Dialog} from './Dialog';
-import {copyText, onReturn, openLink} from './host';
+import {copyText, noFocusRing, onReturn, openLink} from './host';
 import type {Provider, ProviderId} from './protocol';
 import {ProviderMark} from './ProviderMark';
 
@@ -67,7 +67,7 @@ function ProviderDetails({provider, onClose}: {provider: Provider; onClose: () =
   const styles = useStyles();
   const command = terminalCommand(provider);
   return <Dialog title={provider.name} onClose={onClose} style={styles.details} actions={<Button label="Done" primary onPress={onClose} />}>
-    {provider.error ? <Text selectable accessibilityRole="alert" style={styles.detailsError}>{provider.error}</Text> : null}
+    {provider.error ? <Text selectable {...noFocusRing} accessibilityRole="alert" style={styles.detailsError}>{provider.error}</Text> : null}
     <Text style={styles.detailsLead}>{provider.error ? 'You can also run this in a terminal:' : 'Run this in a terminal and sign in there:'}</Text>
     <CommandBox command={command} onCopy={() => copyText(command)} />
   </Dialog>;
@@ -114,7 +114,7 @@ export function Logo({style}: {style?: StyleProp<ImageStyle>}) {
 export function Connect({providers, onContinue, ...actions}: {providers: Provider[]; onContinue: () => void} & ProviderActions) {
   const styles = useStyles();
   const ready = providers.some(provider => provider.signedIn);
-  return <ScrollView contentContainerStyle={styles.page}>
+  return <ScrollView {...noFocusRing} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
     <View style={styles.column}>
       <Logo style={styles.logo} />
       <Text style={styles.title}>Connect at least one</Text>

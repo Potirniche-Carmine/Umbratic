@@ -127,6 +127,8 @@ export type Settings = {
   checkUpdates: boolean;
   /** The chords that differ from the shipped ones, by shortcut id. Null: the shortcut is off. */
   shortcuts: Record<string, string | null>;
+  /** Display name for the person's messages and top-right initials badge. Blank shows "You". */
+  userName: string;
 };
 
 export type Snapshot = {

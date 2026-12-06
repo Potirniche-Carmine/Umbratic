@@ -7,6 +7,9 @@ const window_ = NativeModules.UmbraticWindow as UmbraticWindow | undefined;
 export const macos = Platform.OS === 'macos';
 export const web = Platform.OS === 'web';
 
+/** Disables macOS's default blue focus ring on text inputs, selectable text, and custom buttons. */
+export const noFocusRing: object = macos ? {enableFocusRing: false} : {};
+
 /** Room the title bar leaves at its left: the traffic lights macOS draws there, or a margin in a browser. */
 export const TITLE_INSET = macos ? 78 : 16;
 

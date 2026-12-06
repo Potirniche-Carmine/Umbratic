@@ -244,21 +244,20 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     let providers = snapshot["providers"].as_array().unwrap();
     assert!(providers.iter().all(|provider| provider["installed"] == true && provider["signedIn"] == true), "{providers:#?}");
     let models = |index: usize| providers[index]["models"].as_array().unwrap().iter().map(|model| model["id"].as_str().unwrap()).collect::<Vec<_>>();
-    assert_eq!(models(1), ["default", "gpt-stand-in", "gpt-small"]);
-    assert_eq!(models(2), ["default", "stand-in-pro", "stand-in-flash"]);
+    assert_eq!(models(1), ["gpt-stand-in", "gpt-small"]);
+    assert_eq!(models(2), ["stand-in-pro", "stand-in-flash"]);
     assert_eq!(
         providers[1]["models"],
         json!([
-            {"id": "default", "label": "Default", "efforts": ["low"]},
             {"id": "gpt-stand-in", "label": "GPT Stand-in", "efforts": ["low", "high"]},
             {"id": "gpt-small", "label": "GPT Small", "efforts": ["low"]},
         ])
     );
-    assert_eq!(providers[0]["models"][4], json!({"id": "haiku", "label": "Haiku", "efforts": ["low", "medium", "high", "xhigh", "max"]}));
-    assert_eq!(providers[2]["models"][1]["efforts"], json!([]));
+    assert_eq!(providers[0]["models"][3], json!({"id": "haiku", "label": "Haiku", "efforts": ["low", "medium", "high", "xhigh", "max"]}));
+    assert_eq!(providers[2]["models"][0]["efforts"], json!([]));
     assert_eq!((&providers[3]["name"], &providers[3]["version"]), (&json!("Grok Build"), &json!("9.9.9")));
-    assert_eq!(models(3), ["default", "grok-stand-in", "grok-small"]);
-    assert_eq!(providers[3]["models"][2]["efforts"], json!(["low", "medium", "high"]));
+    assert_eq!(models(3), ["grok-stand-in", "grok-small"]);
+    assert_eq!(providers[3]["models"][1]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
 
     // A CLI is asked how much of its usage limits is used without taking a turn: the windows it has, shortest first.
@@ -331,7 +330,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_qa() {
     // Each CLI got its own headless command line, and continued its agent's session on the agent's next turn.
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     for expected in [
-        "--output-format stream-json --mode auto",
+        "--output-format stream-json --mode auto --sandbox",
         "--conversation agy-",
         "codex exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model gpt-stand-in -c model_reasoning_effort=\"high\" -",
         "--model gpt-stand-in -c model_reasoning_effort=\"high\" resume codex-",

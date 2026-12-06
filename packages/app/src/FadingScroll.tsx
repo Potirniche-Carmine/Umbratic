@@ -1,6 +1,7 @@
 import React, {useEffect, useId, useRef, useState, type ReactNode} from 'react';
 import {Animated, Pressable, ScrollView, StyleSheet, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
+import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {themed, useTheme} from './theme';
 
@@ -49,7 +50,7 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     else scroll.current?.scrollTo({y: at.current.y + Math.max(120, at.current.height - BELOW - 24), animated: true});
   };
   return <View style={styles.frame}>
-    <ScrollView ref={scroll} style={styles.scroll} contentContainerStyle={contentContainerStyle} scrollEventThrottle={16}
+    <ScrollView ref={scroll} {...noFocusRing} style={styles.scroll} contentContainerStyle={contentContainerStyle} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
       onScroll={event => { at.current.y = event.nativeEvent.contentOffset.y; look(); }}
       onLayout={event => { at.current.height = event.nativeEvent.layout.height; look(); }}
       onContentSizeChange={(_, content) => {
@@ -64,7 +65,7 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     <Animated.View pointerEvents="none" style={[styles.below, {opacity: below}]}><Fade colour={surface} height={BELOW} /></Animated.View>
     <Animated.View pointerEvents={more.below ? 'box-none' : 'none'}
       style={[styles.onward, {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
-      <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
+      <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
         style={({pressed}) => [styles.button, {backgroundColor: surface}, pressed && {transform: [{scale: 0.94}]}]}>
         <Icon name="chevronDown" color={colors.secondary} size={16} />
       </Pressable>

@@ -4,7 +4,7 @@ import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
 import {Dialog, dialogInput} from './Dialog';
 import {pressEscape} from './escape';
-import {pressedKey} from './host';
+import {noFocusRing, pressedKey} from './host';
 import {Icon} from './Icon';
 import type {Browse, BrowseEntry} from './protocol';
 
@@ -43,15 +43,15 @@ export function FolderBrowser({start, files, browse, onChoose, onClose}: {
   </>}>
     <View style={styles.pathRow}>
       <Button label="Up" icon="up" disabled={!listing?.parent} onPress={() => go(listing?.parent ?? undefined)} accessibilityLabel="Up to the parent folder" />
-      <TextInput value={field} onChangeText={setField} onSubmitEditing={() => go(field)} accessibilityLabel="Path"
+      <TextInput {...noFocusRing} value={field} onChangeText={setField} onSubmitEditing={() => go(field)} accessibilityLabel="Path"
         autoCorrect={false} autoCapitalize="none" spellCheck={false}
         onKeyPress={event => { if (pressedKey(event).key === 'Escape') pressEscape(); }}
         style={[styles.input, styles.path]} />
     </View>
-    <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
+    <ScrollView {...noFocusRing} style={styles.list} contentContainerStyle={styles.listContent} keyboardShouldPersistTaps="handled">
       {listing?.entries.map(entry => <Hoverable key={entry.path} accessibilityRole="button"
         accessibilityLabel={entry.folder ? `Open folder ${entry.name}` : `Choose file ${entry.name}`} onPress={() => choose(entry)}
-        style={({hovered}) => [styles.entry, hovered && {backgroundColor: colors.fill}]}>
+        style={({hovered, pressed}) => [styles.entry, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
         <Icon name={entry.folder ? 'folder' : 'file'} color={entry.folder ? colors.secondary : colors.muted} size={15} />
         <Text selectable={false} numberOfLines={1} style={[styles.entryText, !entry.folder && {color: colors.secondary}]}>{entry.name}</Text>
         {entry.folder && <Icon name="chevronRight" color={colors.faint} size={14} />}

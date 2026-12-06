@@ -1,6 +1,7 @@
 import React, {memo, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono} from './colors';
+import {noFocusRing} from './host';
 import {themed, useTheme} from './theme';
 
 /**
@@ -14,9 +15,7 @@ type Block =
   | {type: 'code'; text: string}
   | {type: 'list'; ordered: boolean; items: {marker: string; text: string}[]};
 
-/** How wide a paragraph may run before it wraps. */
-const PARAGRAPH_WIDTH = 520;
-
+/** Blocks fill their parent container cleanly instead of pinching wide screens into a narrow strip. */
 const LIST_ITEM = /^\s*([-*+]|\d+[.)])\s+(.*)$/;
 
 export function parseBlocks(source: string): Block[] {
@@ -63,7 +62,7 @@ const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n
 type InlineStyles = {code: TextStyle; bold: TextStyle; italic: TextStyle; mention: TextStyle};
 
 /** The runs of a line of text, each drawn with its style. */
-export function inline(text: string, styles: InlineStyles, key = ''): ReactNode[] {
+export function inline(text: string, styles: InlineStyles, key = '', onMentionPress?: (handle: string) => void): ReactNode[] {
   const out: ReactNode[] = [];
   let at = 0;
   for (const match of text.matchAll(INLINE)) {
@@ -74,32 +73,32 @@ export function inline(text: string, styles: InlineStyles, key = ''): ReactNode[
     if (start > at) out.push(text.slice(at, start));
     const id = `${key}${start}`;
     if (match[1]) out.push(<Text key={id} style={styles.code}>{token.slice(1, -1)}</Text>);
-    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`)}</Text>);
-    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`)}</Text>);
+    else if (match[2]) out.push(<Text key={id} style={styles.bold}>{inline(token.slice(2, -2), styles, `${id}.`, onMentionPress)}</Text>);
+    else if (match[3] || match[4]) out.push(<Text key={id} style={styles.italic}>{inline(token.slice(1, -1), styles, `${id}.`, onMentionPress)}</Text>);
     else if (match[5]) out.push(token.slice(1, token.indexOf('](')));
-    else out.push(<Text key={id} style={styles.mention}>{token}</Text>);
+    else out.push(<Text key={id} onPress={onMentionPress ? () => onMentionPress(token.slice(1).toLowerCase()) : undefined} style={styles.mention}>{token}</Text>);
     at = start + token.length;
   }
   if (at < text.length) out.push(text.slice(at));
   return out;
 }
 
-export const Markdown = memo(function Markdown({body, style}: {body: string; style?: StyleProp<TextStyle>}) {
+export const Markdown = memo(function Markdown({body, style, onMentionPress}: {body: string; style?: StyleProp<TextStyle>; onMentionPress?: (handle: string) => void}) {
   const styles = useStyles();
   const blocks = parseBlocks(body);
-  return <View>
+  return <View style={styles.root}>
     {blocks.map((block, index) => {
       const gap = index === 0 ? 0 : block.type === 'list' ? 2 : block.type === 'heading' ? 12 : 10;
       switch (block.type) {
-        case 'paragraph': return <Text key={index} selectable style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles)}</Text>;
-        case 'heading': return <Text key={index} selectable style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles)}</Text>;
-        case 'code': return <ScrollView key={index} horizontal style={[styles.codeBlock, {marginTop: gap}]} contentContainerStyle={styles.codeInner}>
-          <Text selectable style={styles.codeText}>{block.text}</Text>
+        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
+        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress)}</Text>;
+        case 'code': return <ScrollView key={index} horizontal {...noFocusRing} style={[styles.codeBlock, {marginTop: gap}]} contentContainerStyle={styles.codeInner}>
+          <Text selectable {...noFocusRing} style={styles.codeText}>{block.text}</Text>
         </ScrollView>;
         case 'list': return <View key={index} style={{marginTop: gap, gap: 2}}>
           {block.items.map((item, row) => <View key={row} style={styles.item}>
-            <Text style={[styles.text, styles.listText, style, styles.marker, block.ordered && styles.number]}>{block.ordered ? item.marker : '•'}</Text>
-            <Text selectable style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles)}</Text>
+            <Text selectable={false} style={[styles.text, styles.listText, style, styles.marker, block.ordered && styles.number]}>{block.ordered ? item.marker : '•'}</Text>
+            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress)}</Text>
           </View>)}
         </View>;
       }
@@ -108,9 +107,9 @@ export const Markdown = memo(function Markdown({body, style}: {body: string; sty
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  text: {fontSize: 16, lineHeight: 23, color: colors.text},
-  // A paragraph wraps well short of the column, as in the design; a list runs on further.
-  paragraph: {maxWidth: PARAGRAPH_WIDTH},
+  root: {minWidth: 0, flexShrink: 1},
+  text: {fontSize: 15.5, lineHeight: 23, color: colors.text, flexShrink: 1},
+  paragraph: {maxWidth: 860},
   bold: {fontWeight: '600'},
   italic: {fontStyle: 'italic'},
   code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text},
