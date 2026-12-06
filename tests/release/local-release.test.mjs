@@ -32,7 +32,7 @@ function fixture(t) {
   writeFileSync(join(root, `docs/releases/${version}.md`), `Umbratic ${version}\n`);
   const state = {
     root, version, tag, release: null, dirty: '', commit, branch: 'main', pushed: true,
-    builds: [], packaged: [], verified: [], writes: [], logs: [], signing: [], profile: true, windowsSignOk: true, created: null,
+    builds: [], packaged: [], verified: [], writes: [], logs: [], signing: [], profiles: new Set(['Umbratic']), windowsSignOk: true, created: null,
     identities: `  1) ${'A'.repeat(40)} "Developer ID Application: Fixture (TEAM123456)"\n     1 valid identities found\n`,
   };
   const write = target => {
@@ -76,7 +76,7 @@ function fixture(t) {
       return '';
     }
     if (program === '/usr/bin/security') return state.identities;
-    if (program === '/usr/bin/xcrun') { assert.equal(args.at(-1), 'Umbratic'); if (!state.profile) throw new Error('no profile'); return ''; }
+    if (program === '/usr/bin/xcrun') { if (!state.profiles.has(args.at(-1))) throw new Error('no profile'); return ''; }
     if (program === 'powershell.exe') {
       const script = args[args.indexOf('-File') + 1];
       if (script === 'scripts/windows/sign.ps1') {
@@ -207,9 +207,14 @@ test('--no-upload never contacts GitHub on macOS or Windows', t => {
 
 test('Mac and Windows releases are signed unless a development package is requested', t => {
   const state = fixture(t);
-  state.profile = false;
+  state.profiles = new Set();
   assert.throws(() => state.go({noUpload: true}, 'darwin'), /notarytool store-credentials Umbratic/);
-  state.profile = true; state.identities = '     0 valid identities found\n';
+  // Falls back cleanly to an existing Relua notarytool profile when Umbratic is not stored separately.
+  state.profiles = new Set(['Relua']);
+  state.go({noUpload: true, architecture: 'arm64'}, 'darwin');
+  assert.deepEqual(state.signing, [['A'.repeat(40), 'Relua']]);
+  state.signing = []; state.builds = [];
+  state.profiles = new Set(['Umbratic']); state.identities = '     0 valid identities found\n';
   assert.throws(() => state.go({noUpload: true}, 'darwin'), /No Developer ID Application certificate/);
   state.windowsSignOk = false;
   assert.throws(() => state.go({noUpload: true}, 'win32'), /az login/);

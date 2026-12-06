@@ -95,6 +95,9 @@ try {
             }
             if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
             if ($env:UMBRATIC_RELEASE -ne '1') {
+                Get-ChildItem (Join-Path $root 'build') -Directory -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -like 'release-*' } |
+                    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
                 Get-ChildItem (Join-Path $root 'build\windows') -Directory -ErrorAction SilentlyContinue |
                     Where-Object { $_.Name -like 'release-stage-*' } |
                     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue

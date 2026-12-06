@@ -11,6 +11,7 @@ import {checkVersion, repositoryRoot, validateVersion} from './version.mjs';
 export const distributionRepository = 'Potirniche-Carmine/Umbratic';
 const architectures = ['arm64', 'x64'];
 const defaultNotaryProfile = 'Umbratic';
+const fallbackNotaryProfiles = ['Umbratic', 'Relua'];
 const sourceMarker = /<!-- umbratic-source: ([a-f0-9]{40}) -->/;
 
 export const help = `Usage: npm run release -- VERSION [--arch arm64|x64] [--skip-build] [--no-upload] [--unsigned] [--publish]
@@ -30,11 +31,12 @@ release notes in docs/releases/VERSION.md.
 --publish     make the draft public once all ${releaseAssetNames.length} files are present
 
 Mac packages are signed with the Developer ID Application certificate in your keychain and
-notarized with the notarytool keychain profile "${defaultNotaryProfile}". Set UMBRATIC_MACOS_SIGN_IDENTITY
-or UMBRATIC_NOTARY_PROFILE to choose others. Windows packages are signed with Azure Artifact
-Signing through the signed-in Azure CLI (az login); set UMBRATIC_WINDOWS_SIGN_ACCOUNT,
-UMBRATIC_WINDOWS_SIGN_PROFILE and UMBRATIC_WINDOWS_SIGN_ENDPOINT. GitHub is reached through
-the signed-in gh CLI (gh auth login).`;
+notarized with the notarytool keychain profile "${defaultNotaryProfile}" (falling back to "Relua" if present).
+Set UMBRATIC_MACOS_SIGN_IDENTITY or UMBRATIC_NOTARY_PROFILE to choose others. Windows packages are
+signed with the Azure Artifact Signing account "Relua" and certificate profile "ReluaPublicTrust"
+through the signed-in Azure CLI (az login); set UMBRATIC_WINDOWS_SIGN_ACCOUNT,
+UMBRATIC_WINDOWS_SIGN_PROFILE or UMBRATIC_WINDOWS_SIGN_ENDPOINT to choose others. GitHub is
+reached through the signed-in gh CLI (gh auth login).`;
 
 export function parseArgs(args) {
   const options = {};
@@ -81,9 +83,16 @@ function macSigning(run, env) {
       : 'No Developer ID Application certificate is in the keychain. Install it, or pass --unsigned for a development package.');
     identity = found[0][1];
   }
-  const profile = env.UMBRATIC_NOTARY_PROFILE || defaultNotaryProfile;
-  try { run('/usr/bin/xcrun', ['notarytool', 'history', '--keychain-profile', profile], {capture: true}); }
-  catch { throw new Error(`Notarization needs the keychain profile "${profile}". Create it once with:\n  xcrun notarytool store-credentials ${profile} --apple-id YOUR_APPLE_ID --team-id YOUR_TEAM_ID\nIt asks for an app-specific password from account.apple.com. Or pass --unsigned for a development package.`); }
+  const candidates = env.UMBRATIC_NOTARY_PROFILE ? [env.UMBRATIC_NOTARY_PROFILE] : fallbackNotaryProfiles;
+  let profile = null;
+  for (const candidate of candidates) {
+    try { run('/usr/bin/xcrun', ['notarytool', 'history', '--keychain-profile', candidate], {capture: true}); profile = candidate; break; }
+    catch { /* try next fallback profile */ }
+  }
+  if (!profile) {
+    const wanted = env.UMBRATIC_NOTARY_PROFILE || defaultNotaryProfile;
+    throw new Error(`Notarization needs the keychain profile "${wanted}". Create it once with:\n  xcrun notarytool store-credentials ${wanted} --apple-id YOUR_APPLE_ID --team-id YOUR_TEAM_ID\nIt asks for an app-specific password from account.apple.com. Or pass --unsigned for a development package.`);
+  }
   return {UMBRATIC_MACOS_SIGN_IDENTITY: identity, UMBRATIC_NOTARY_PROFILE: profile};
 }
 
