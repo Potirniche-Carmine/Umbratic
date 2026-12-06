@@ -215,13 +215,33 @@ pub struct Seat {
     pub effort: String,
 }
 
-/// A team as the person chose it and as it is stored.
+/// How fast an automatic team works: the reasoning effort of every seat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Speed {
+    Fast,
+    #[default]
+    Balanced,
+    Thorough,
+}
+
+/// A team Umbratic seats itself, from the CLIs that are signed in and not switched `off`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Auto {
+    pub off: Vec<ProviderId>,
+    pub speed: Speed,
+}
+
+/// A team as the person chose it and as it is stored. While it is `auto`, `auto.rs` seats it and the seats here
+/// are the ones it goes back to when the person chooses them again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TeamChoice {
     pub lead: Seat,
     pub workers: Vec<Seat>,
     pub reviewer: Option<Seat>,
     pub access: Access,
+    #[serde(default)]
+    pub auto: Option<Auto>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -238,6 +258,7 @@ pub struct Agent {
 pub struct Team {
     pub agents: Vec<Agent>,
     pub access: Access,
+    pub auto: Option<Auto>,
 }
 
 #[derive(Clone, Debug, Serialize)]

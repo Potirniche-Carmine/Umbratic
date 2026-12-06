@@ -2,6 +2,7 @@
 //! Code, Codex, Antigravity and Grok Build CLIs, and talks to the interface over one sealed WebSocket on this
 //! computer.
 
+pub mod auto;
 pub mod engine;
 pub mod link;
 pub mod model;

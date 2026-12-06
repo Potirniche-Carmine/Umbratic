@@ -76,12 +76,15 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
  * width across all views so clicking an agent causes zero layout shift. On narrow windows it opens as a dismissible
  * drawer over a subtle backdrop.
  */
-export function ThreadsPanel({open, view, width, runs, agents, providers, activity, last, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onClose}: {
+export function ThreadsPanel({open, view, width, runs, agents, asNeeded, providers, activity, last, working, userName, steps, onView, onResize, onResizeEnd, onEditProfile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
   runs: Run[];
   agents: Agent[];
+  /** True on an automatic team, which has as many workers as Settings allows: the list of the team then names a
+   * worker only once it has been given work. */
+  asNeeded: boolean;
   providers: Provider[];
   activity: Record<string, Activity>;
   /** The last tool each agent used, by handle. */
@@ -159,6 +162,9 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
   const threadsRun = view.kind === 'threads' ? runs.find(run => run.id === view.runId) ?? null : null;
   const agentRun = view.kind === 'agent' ? resolveRun(runs, view.handle, view.runId, working) : null;
 
+  const given = runs.flatMap(subAgents);
+  const listed = asNeeded ? agents.filter(agent => agent.role !== 'worker' || given.includes(agent.handle) || activity[agent.handle]?.working) : agents;
+
   const inner = view.kind === 'threads' && threadsRun
     ? <ThreadsView run={threadsRun} agents={agents} activity={working && threadsRun === latestRun ? activity : NOBODY}
       onBack={goBack} onSelectAgent={handle => onView({kind: 'agent', handle, runId: threadsRun.id, backToThreads: true})} onClose={onClose} />
@@ -167,7 +173,7 @@ export function ThreadsPanel({open, view, width, runs, agents, providers, activi
         doing={working && (!agentRun || agentRun === latestRun) ? activity[view.handle] : undefined}
         steps={steps} backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
         onBack={goBack} onClose={onClose} />
-      : <RosterView agents={agents} providers={providers} runs={runs} activity={working ? activity : NOBODY} last={last} working={working} userName={userName}
+      : <RosterView agents={listed} providers={providers} runs={runs} activity={working ? activity : NOBODY} last={last} working={working} userName={userName}
         onSelectAgent={handle => onView({kind: 'agent', handle})}
         onOpenThreads={runId => onView({kind: 'threads', runId})}
         onEditProfile={onEditProfile} onClose={onClose} />;

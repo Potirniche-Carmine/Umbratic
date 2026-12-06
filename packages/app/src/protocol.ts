@@ -164,8 +164,17 @@ export type Access = 'read' | 'auto' | 'full';
 /** A place on a team, as the person chooses it. `model` and `effort` are "default" when left to the CLI. */
 export type Seat = {provider: ProviderId; model: string; effort: string};
 
-/** What "workstreams.setTeam" takes. */
-export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access};
+/** How fast an automatic team works: the reasoning effort of every seat. */
+export type Speed = 'fast' | 'balanced' | 'thorough';
+
+/** A team the engine seats itself, from the CLIs that are signed in and not switched `off`. */
+export type Auto = {off: ProviderId[]; speed: Speed};
+
+/**
+ * What "workstreams.setTeam" takes. The seats are read only when the team is the person's own before and after: an
+ * automatic team keeps the seats it had, and has them again once `auto` is null.
+ */
+export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access; auto: Auto | null};
 
 export type Agent = Seat & {
   /** What follows the @: "lead", "worker-1", "worker-2", "reviewer". */
@@ -179,7 +188,14 @@ export type Agent = Seat & {
  * The lead first, then the workers in order, then the reviewer when there is one. Only the person sees who sits where:
  * the agents are told each other's handles and nothing of the CLI, model or effort behind one.
  */
-export type Team = {agents: Agent[]; access: Access};
+export type Team = {
+  /** The seats as they work now. On an automatic team they are the engine's choice, with as many workers as
+   * Settings allows, of whom the lead starts as many as a request needs. */
+  agents: Agent[];
+  access: Access;
+  /** Set while the team is automatic. */
+  auto: Auto | null;
+};
 
 /** A folder on disk the agents work in. */
 export type Folder = {id: string; name: string; path: string};
@@ -343,7 +359,7 @@ export type Methods = {
   'folders.rename': {params: {id: string; name: string}; result: null};
   /** Takes it off the list with its workstreams. Nothing on disk is touched. */
   'folders.remove': {params: {id: string}; result: null};
-  /** The new workstream gets the team of the folder's newest workstream, or a default one. */
+  /** The new workstream gets the team of the folder's newest workstream, or an automatic one. */
   'workstreams.create': {params: {folderId: string; name: string}; result: Workstream};
   'workstreams.rename': {params: {id: string; name: string}; result: null};
   'workstreams.remove': {params: {id: string}; result: null};

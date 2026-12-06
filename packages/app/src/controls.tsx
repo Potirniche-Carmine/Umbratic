@@ -89,10 +89,11 @@ export function Toggle({label, value, onChange}: {label: string; value: boolean;
 }
 
 /** The switch alone, for a row that names it elsewhere; `label` is what a screen reader says. */
-export function Switch({label, value, onChange}: {label: string; value: boolean; onChange: (value: boolean) => void}) {
+export function Switch({label, value, onChange, disabled}: {label: string; value: boolean; onChange: (value: boolean) => void; disabled?: boolean}) {
   const styles = useStyles();
-  return <Hoverable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{checked: value}} onPress={() => onChange(!value)} hitSlop={4}
-    style={({pressed}) => [styles.track, value && styles.trackOn, pressed && {opacity: 0.75}]}>
+  return <Hoverable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{checked: value, disabled}} disabled={disabled}
+    onPress={() => onChange(!value)} hitSlop={4}
+    style={({pressed}) => [styles.track, value && styles.trackOn, disabled && styles.disabled, pressed && {opacity: 0.75}]}>
     <Knob on={value} />
   </Hoverable>;
 }

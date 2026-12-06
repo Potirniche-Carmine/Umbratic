@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use crate::model::{Access, Author, Folder, Message, MessageKind, Provider, ProviderId, Seat, Step, StepKind, TeamChoice, Verdict, DEFAULT};
+use crate::model::{Author, Folder, Message, MessageKind, ProviderId, Step, StepKind, TeamChoice, Verdict};
 
 pub struct Store {
     db: Mutex<Connection>,
@@ -378,39 +378,6 @@ impl Store {
             .execute("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value", params![key, value])
             .map_err(failed)
             .map(drop)
-    }
-}
-
-/// Picks a sensible concrete effort for a model when creating a default seat.
-fn preferred_effort(efforts: &[String]) -> String {
-    for want in ["medium", "high"] {
-        if let Some(found) = efforts.iter().find(|effort| effort.as_str() == want) {
-            return found.clone();
-        }
-    }
-    efforts.first().cloned().unwrap_or_else(|| DEFAULT.to_owned())
-}
-
-/// The team a first workstream starts with: everything on the first provider that is signed in, and the reviewer on
-/// another one when there is another, each on a concrete model and effort instead of an opaque "default".
-pub fn default_team(providers: &[Provider], access: Access) -> TeamChoice {
-    let signed_in: Vec<&Provider> = providers.iter().filter(|provider| provider.signed_in).collect();
-    let seat_for = |provider: Option<&Provider>, fallback: ProviderId| {
-        if let Some(provider) = provider {
-            if let Some(first) = provider.models.first() {
-                return Seat { provider: provider.id, model: first.id.clone(), effort: preferred_effort(&first.efforts) };
-            }
-            return Seat { provider: provider.id, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() };
-        }
-        Seat { provider: fallback, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() }
-    };
-    let first = signed_in.first().copied();
-    let second = signed_in.get(1).copied().or(first);
-    TeamChoice {
-        lead: seat_for(first, ProviderId::Claude),
-        workers: vec![seat_for(first, ProviderId::Claude), seat_for(first, ProviderId::Claude)],
-        reviewer: Some(seat_for(second, ProviderId::Claude)),
-        access,
     }
 }
 

@@ -208,11 +208,11 @@ export const Composer = forwardRef<ComposerHandle, {
           <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
         </Hoverable>
         <Tip text={tips.team} style={styles.teamTip}>
-          <Hoverable ref={pill} press={0.97} accessibilityRole="button" accessibilityLabel="Models. Edit team" accessibilityState={{expanded: !!teamAnchor}}
+          <Hoverable ref={pill} press={0.97} accessibilityRole="button" accessibilityLabel={`${workstream.team.auto ? 'Auto' : 'Models'}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
             onPress={() => measure(pill).then(setTeamAnchor)}
             style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
             <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
-            <Text selectable={false} numberOfLines={1} style={styles.teamText}>Models</Text>
+            <Text selectable={false} numberOfLines={1} style={styles.teamText}>{workstream.team.auto ? 'Auto' : 'Models'}</Text>
             <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
           </Hoverable>
         </Tip>

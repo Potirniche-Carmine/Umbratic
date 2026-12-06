@@ -294,6 +294,7 @@ mod tests {
             workers,
             reviewer: Some(seat(ProviderId::Antigravity, "gemini-4-neon-high")),
             access: Access::Auto,
+            auto: None,
         };
         agents(&team, 8, agent_name)
     }

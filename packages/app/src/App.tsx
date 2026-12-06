@@ -220,7 +220,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
           onAskLimits={actions.askLimits} onOpenProvider={id => openSettings('connections', id)}
           onPickFile={insert => setDialog({kind: 'browse', files: true, start: folder.path, choose: path => insert(relativePath(folder.path, path))})} />}
       </View>
-      {workstream && <ThreadsPanel open={panelOpen} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents}
+      {workstream && <ThreadsPanel open={panelOpen} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents} asNeeded={!!workstream.team.auto}
         providers={snapshot.providers} activity={activity} last={last}
         working={workstream.working} userName={settings.userName} steps={stepsSource}
         onView={setPanelView} onResize={setPanelWidth} onResizeEnd={nextWidth => actions.setSettings({panelWidth: nextWidth})}

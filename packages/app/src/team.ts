@@ -1,4 +1,4 @@
-import type {Access, Agent, Author, Model, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
+import type {Access, Agent, Author, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice} from './protocol';
 
 /** What a team may do on this computer: the choices of the team editor and of Settings, where `means` explains one. */
 export const ACCESS: {id: Access; label: string; means: string}[] = [
@@ -6,6 +6,9 @@ export const ACCESS: {id: Access; label: string; means: string}[] = [
   {id: 'auto', label: 'Auto', means: 'Agents may edit files and run commands in this folder under each CLI\'s own safety mode.'},
   {id: 'full', label: 'Full access', means: 'Nothing is blocked. Agents can change anything on this computer.'},
 ];
+
+/** How fast an automatic team works, as the team editor names it. */
+export const SPEEDS: {id: Speed; label: string}[] = [{id: 'fast', label: 'Fast'}, {id: 'balanced', label: 'Balanced'}, {id: 'thorough', label: 'Thorough'}];
 
 /** "Lead", "Worker 1", "Reviewer": the tag beside an agent's name, from its handle. */
 export function roleLabel(handle: string): string {
@@ -32,7 +35,21 @@ export function teamChoice(team: Team): TeamChoice {
     workers: team.agents.filter(agent => agent.role === 'worker').map(seat),
     reviewer: reviewer ? seat(reviewer) : null,
     access: team.access,
+    auto: team.auto,
   };
+}
+
+/** What a CLI does on a team, as the team editor says it of an automatic one: "Lead and reviewer on Fable". Empty
+ * when it has no seat. */
+export function seatsOn(team: Team, provider: ProviderId, providers: Provider[]): string {
+  const seats = team.agents.filter(agent => agent.provider === provider);
+  const roles = (['lead', 'worker', 'reviewer'] as const).filter(role => seats.some(agent => agent.role === role))
+    .map(role => (role === 'worker' ? 'workers' : role));
+  if (!roles.length) return '';
+  const listed = roles.length > 2 ? `${roles.slice(0, -1).join(', ')} and ${roles[roles.length - 1]}` : roles.join(' and ');
+  const models = [...new Set(seats.map(agent => resolvedModel(agent, providers)?.label ?? ''))];
+  const said = listed.charAt(0).toUpperCase() + listed.slice(1);
+  return models.length === 1 && models[0] ? `${said} on ${models[0]}` : said;
 }
 
 /** Agents ordered strictly by role: lead first, workers in seat order, the reviewer last. */

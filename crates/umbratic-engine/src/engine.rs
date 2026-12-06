@@ -19,12 +19,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::auto;
 use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Extensions, Limit, Message, MessageKind, Provider, ProviderId, Role, Settings,
     Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn};
-use crate::store::{default_team, random_id, Draft, Store};
+use crate::store::{random_id, Draft, Store};
 use crate::team::{self, Checked, Outcome, Task};
 
 const CURRENT: &str = "current";
@@ -134,6 +135,11 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The CLIs that are signed in, each with the models it lists: what an automatic team can sit on.
+fn connected(providers: &[Provider]) -> Vec<auto::Connected<'_>> {
+    providers.iter().filter(|provider| provider.signed_in).map(|provider| (provider.id, provider.models.as_slice())).collect()
+}
+
 fn given<T: DeserializeOwned>(params: &Value, key: &str) -> Answer<T> {
     serde_json::from_value(params[key].clone()).map_err(|_| format!("The request is missing `{key}`."))
 }
@@ -228,13 +234,16 @@ impl Engine {
             .store
             .workstreams()?
             .into_iter()
-            .map(|stored| Workstream {
-                working: working.contains(&stored.id),
-                team: Team { agents: agents(&stored.team, settings.max_workers, providers::agent_name), access: stored.team.access },
-                id: stored.id,
-                folder_id: stored.folder_id,
-                name: stored.name,
-                unread: stored.unread,
+            .map(|stored| {
+                let team = self.seated(&stored.team, settings.max_workers);
+                Workstream {
+                    working: working.contains(&stored.id),
+                    team: Team { agents: agents(&team, settings.max_workers, providers::agent_name), access: team.access, auto: team.auto },
+                    id: stored.id,
+                    folder_id: stored.folder_id,
+                    name: stored.name,
+                    unread: stored.unread,
+                }
             })
             .collect();
         let current = self.store.setting(CURRENT)?.filter(|id| workstreams.iter().any(|workstream| &workstream.id == id));
@@ -283,6 +292,11 @@ impl Engine {
         if let Ok(snapshot) = self.snapshot() {
             self.emit("snapshot", &snapshot);
         }
+    }
+
+    /// A team as it works now: `auto.rs` seats an automatic one on the CLIs that are signed in.
+    fn seated(&self, team: &TeamChoice, most: usize) -> TeamChoice {
+        auto::seated(team, &connected(&held(&self.providers)), most)
     }
 
     fn workstream(&self, id: &str) -> Answer<Workstream> {
@@ -373,7 +387,7 @@ impl Engine {
                     _ => place.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone()),
                 };
                 let folder = self.store.add_folder(&name, &path)?;
-                self.store.add_workstream(&folder.id, "Overview", &self.default_team()?)?;
+                self.store.add_workstream(&folder.id, "Overview", &self.first_team()?)?;
                 self.changed();
                 answer(folder)
             }
@@ -395,7 +409,7 @@ impl Engine {
                 let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
                 let team = match self.store.newest_team(&folder.id)? {
                     Some(team) => team,
-                    None => self.default_team()?,
+                    None => self.first_team()?,
                 };
                 let id = self.store.add_workstream(&folder.id, &named(params, "workstream")?, &team)?;
                 self.changed();
@@ -415,12 +429,17 @@ impl Engine {
             }
             "workstreams.setTeam" => {
                 let id: String = given(params, "id")?;
-                let team: TeamChoice = given(params, "team")?;
+                let mut team: TeamChoice = given(params, "team")?;
+                let kept = self.store.workstream(&id)?.team;
+                // An automatic team's seats are Umbratic's to choose: the ones the person chose stay as they were,
+                // for when the team is theirs again.
+                if kept.auto.is_some() || team.auto.is_some() {
+                    team = TeamChoice { access: team.access, auto: team.auto, ..kept };
+                }
                 let most = self.settings()?.max_workers;
                 if team.workers.is_empty() || team.workers.len() > most {
                     return Err(format!("A team has between 1 and {most} workers. Settings has the most a team can have."));
                 }
-                self.store.workstream(&id)?;
                 self.store.set_team(&id, &team)?;
                 self.changed();
                 answer(self.workstream(&id)?)
@@ -498,9 +517,10 @@ impl Engine {
         });
     }
 
-    fn default_team(&self) -> Answer<TeamChoice> {
-        let providers = held(&self.providers).clone();
-        Ok(default_team(&providers, self.settings()?.access))
+    /// The team a folder's first workstream starts with.
+    fn first_team(&self) -> Answer<TeamChoice> {
+        let access = self.settings()?.access;
+        Ok(auto::first(&connected(&held(&self.providers)), access))
     }
 
     async fn look_for_providers(&self, paths: &Paths) {
@@ -732,7 +752,7 @@ impl Engine {
         let stored = self.store.workstream(workstream_id)?;
         let folder = self.store.folder(&stored.folder_id)?;
         let settings = self.settings()?;
-        let team = agents(&stored.team, settings.max_workers, providers::agent_name);
+        let team = agents(&self.seated(&stored.team, settings.max_workers), settings.max_workers, providers::agent_name);
         let review_rounds = settings.review_rounds;
 
         let mut runs = held(&self.runs);
@@ -772,7 +792,7 @@ impl Engine {
         // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle.
         let _ = run.task.await;
         if let (true, Ok(stored)) = (say, self.store.workstream(workstream_id)) {
-            let lead = agents(&stored.team, 0, providers::agent_name).remove(0);
+            let lead = agents(&self.seated(&stored.team, 1), 0, providers::agent_name).remove(0);
             let draft = Draft {
                 workstream_id,
                 run_id: &run.id,

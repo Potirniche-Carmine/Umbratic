@@ -2,12 +2,12 @@ import React, {useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, useWindowDimensions, type StyleProp, type ViewStyle} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
-import {Button, Hoverable, IconButton, Segmented, Toggle} from './controls';
+import {Button, Hoverable, IconButton, Segmented, Switch, Toggle} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {Popover, measure, type Rect} from './Menu';
-import type {Provider, Seat, Team, TeamChoice} from './protocol';
-import {ACCESS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice} from './team';
+import type {Auto, Provider, Seat, Team, TeamChoice} from './protocol';
+import {ACCESS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, seatsOn, teamChoice} from './team';
 
 type Option = {id: string; label: string; disabled?: boolean; note?: string};
 
@@ -56,10 +56,13 @@ function Select({label, value, options, onChange, style, menu = 176}: {
 }
 
 
+const MODES: {id: 'auto' | 'custom'; label: string}[] = [{id: 'auto', label: 'Auto'}, {id: 'custom', label: 'Custom'}];
+
 /**
- * The team of the open workstream, above the team pill: the lead, the workers, the reviewer, each a provider, a model
- * and an effort, and what the team may do on this computer. Every change is saved at once. `most` is how many
- * workers Settings lets a team have.
+ * The team of the open workstream, above the team pill, and what it may do on this computer. On **Auto** the engine
+ * seats it: the person chooses only which of their connected CLIs it may use and how fast it works. On **Custom**
+ * they choose the lead, the workers and the reviewer, each a provider, a model and an effort. Every change is saved
+ * at once. `most` is how many workers Settings lets a team have.
  */
 export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
   anchor: Rect; team: Team; providers: Provider[]; most: number; onChange: (team: TeamChoice) => void; onClose: () => void;
@@ -106,7 +109,29 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
     </View>;
   };
 
+  const auto = choice.auto;
+  /** The connected CLIs an automatic team may use. The last of them cannot be switched off. */
+  const on = connected.filter(provider => !auto?.off.includes(provider.id));
+  const setAuto = (next: Partial<Auto>) => auto && update({auto: {...auto, ...next}});
+
   return <Popover anchor={anchor} above width={560} offset={10} label="Team" onClose={onClose} style={styles.panel}>
+    <Segmented label="Team" value={auto ? 'auto' : 'custom'} options={MODES} style={styles.mode}
+      onChange={mode => update({auto: mode === 'auto' ? {off: [], speed: 'balanced'} : null})} />
+    {auto ? <>
+      {connected.map(provider => {
+        const used = on.includes(provider);
+        return <View key={provider.id} style={styles.row}>
+          <Avatar provider={provider.id} size={20} />
+          <Text selectable={false} numberOfLines={1} style={styles.connection}>{provider.name}</Text>
+          <Text selectable={false} numberOfLines={1} style={styles.does}>{seatsOn(team, provider.id, providers)}</Text>
+          {connected.length > 1 && <Switch label={`Use ${provider.name}`} value={used} disabled={used && on.length === 1}
+            onChange={use => setAuto({off: use ? auto.off.filter(id => id !== provider.id) : [...auto.off, provider.id]})} />}
+        </View>;
+      })}
+      <View style={styles.rule} />
+      <Text selectable={false} style={styles.heading}>Speed</Text>
+      <Segmented label="Speed" value={auto.speed} options={SPEEDS} onChange={speed => setAuto({speed})} />
+    </> : <>
     {row('lead', 'Lead', choice.lead, seat => update({lead: seat}))}
     {choice.workers.map((seat, index) => row(`worker-${index}`, `Worker ${index + 1}`, seat,
       next => update({workers: choice.workers.map((item, at) => (at === index ? next : item))}),
@@ -122,6 +147,7 @@ export function TeamEditor({anchor, team, providers, most, onChange, onClose}: {
       <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} onChange={on => update({reviewer: on ? reviewerSeat() : null})} />
     </View>
     {choice.reviewer && row('reviewer', 'Reviewer', choice.reviewer, seat => update({reviewer: seat}))}
+    </>}
     <View style={styles.rule} />
     <Text selectable={false} style={styles.heading}>Access</Text>
     <Segmented label="Access" value={choice.access} options={ACCESS} onChange={access => update({access})} />
@@ -132,6 +158,9 @@ const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingHorizontal: 12, paddingVertical: 12, backgroundColor: colors.raised, borderColor: colors.inputBorder},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 34},
   role: {width: 86, fontSize: 13, fontWeight: '500', color: colors.text},
+  mode: {marginBottom: 8},
+  connection: {flexShrink: 0, fontSize: 13, fontWeight: '500', color: colors.text},
+  does: {flex: 1, minWidth: 0, fontSize: 13, color: colors.muted},
   remove: {width: 24, alignItems: 'center'},
   removeButton: {width: 22, height: 22},
   add: {flexDirection: 'row', marginLeft: 20, marginTop: 2},
