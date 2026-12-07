@@ -1,4 +1,4 @@
-import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState} from 'react';
+import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {AvatarStack, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
@@ -200,7 +200,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [micHovered, setMicHovered] = useState(false);
   const [dictating, setDictating] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [width, setWidth] = useState(0);
   const [teamAnchor, setTeamAnchor] = useState<Rect | null>(null);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
   const input = useRef<TextInput>(null);
@@ -231,7 +230,23 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const inlineRings = !!metrics && !metrics.floating;
   const maxBoxWidth = inlineRings ? Math.max(minBoxWidth, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - metrics!.total - 52)) : rawMaxBoxWidth;
   const shownWidth = Math.min(maxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
-  const mirrorWidth = width > 0 ? width : Math.max(120, shownWidth - 28);
+
+  // Web <textarea> cannot auto-grow from minHeight/maxHeight alone: measure its own scrollHeight synchronously before
+  // paint so line wraps expand immediately with zero mirror mismatch or frame lag. Desktop hosts (Windows/macOS)
+  // measure TextInput natively in Yoga via minHeight/maxHeight in the same layout pass.
+  useLayoutEffect(() => {
+    if (!web) return;
+    const node = input.current as unknown as {scrollHeight?: number; scrollTop?: number; style?: {height: string; overflowY: string}} | null;
+    if (!node || typeof node.scrollHeight !== 'number' || !node.style) return;
+    const prevScroll = node.scrollTop ?? 0;
+    node.style.height = '0px';
+    const measured = node.scrollHeight;
+    const next = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, measured));
+    node.style.height = `${next}px`;
+    node.style.overflowY = measured > MAX_HEIGHT ? 'auto' : 'hidden';
+    if (measured > MAX_HEIGHT && typeof node.scrollTop === 'number') node.scrollTop = prevScroll;
+    setHeight(prev => (prev === next ? prev : next));
+  }, [draft, shownWidth]);
 
   const dragStartWidth = useRef(COMPOSER_WIDTH);
   const shownWidthRef = useRef(shownWidth);
@@ -476,12 +491,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight, cursorStyle('col-resize')]}>
         <SideGrip active={sideHovered === 'right' || resizingX === 'right'} />
       </View>}
-      {/* The draft again, unseen, at the field's width: its height is the field's, up to eight lines. */}
-      <View style={[styles.mirror, {width: mirrorWidth}]} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-        <Text style={styles.mirrorText} onLayout={event => setHeight(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(event.nativeEvent.layout.height) + 2)))}>
-          {`${draft}\u200b`}
-        </Text>
-      </View>
       <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder="Message the lead…"
         placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
         accessibilityLabel="Message to the lead"
@@ -489,9 +498,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         onSelectionChange={event => { caretRef.current = event.nativeEvent.selection.end; if (selection) setSelection(undefined); }}
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         onKeyPress={onKeyPress} {...desktopKeys}
-        onLayout={event => setWidth(event.nativeEvent.layout.width)}
-        scrollEnabled={macos || shownHeight >= MAX_HEIGHT}
-        style={[styles.text, styles.input, {height: shownHeight}]} />
+        scrollEnabled={desktop || shownHeight >= MAX_HEIGHT}
+        style={[styles.text, styles.input, desktop ? styles.inputDesktop : {height: shownHeight}]} />
       <View style={styles.row}>
         <View ref={plus} collapsable={false}>
           <Tip text="Add files, folder, or actions">
@@ -557,10 +565,9 @@ const useStyles = themed(colors => StyleSheet.create({
   sideRight: {right: -5},
   sideGrip: {width: 3, height: 24, borderRadius: 1.5, backgroundColor: colors.muted},
   text: {fontSize: 15, lineHeight: LINE, color: colors.text},
-  mirrorText: {fontSize: 15, lineHeight: LINE, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, color: colors.text},
-  mirror: {position: 'absolute', opacity: 0, left: 12, top: 12},
   input: {marginTop: 0, marginHorizontal: 12, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
     backgroundColor: 'transparent', borderWidth: 0},
+  inputDesktop: {minHeight: MIN_HEIGHT, maxHeight: MAX_HEIGHT},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 28, marginTop: 10, marginBottom: 8, paddingHorizontal: 10},
   plus: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   team: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 28, borderRadius: 14, paddingLeft: 3, paddingRight: 10, backgroundColor: colors.fill, flexShrink: 1},
