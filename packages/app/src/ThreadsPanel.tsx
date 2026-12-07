@@ -1,12 +1,12 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {PanResponder, StyleSheet, Text, View} from 'react-native';
+import {Animated, PanResponder, Pressable, StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {Pulse} from './Chat';
 import {mono} from './colors';
 import {AnimatedChevron, Hoverable} from './controls';
 import {useEscape} from './escape';
 import {FadingScroll} from './FadingScroll';
-import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
+import {copyText, cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {FileLink, Markdown, namesFile} from './Markdown';
 import {useViewport} from './Portal';
@@ -111,19 +111,25 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
   const viewport = useViewport();
   const maxWidth = Math.max(220, Math.min(MAX_PANEL_WIDTH, Math.round(viewport.width * 0.48)));
   const minWidth = Math.min(MIN_PANEL_WIDTH, maxWidth);
+  const clampedPropWidth = Math.max(minWidth, Math.min(maxWidth, width));
 
-  const [localWidth, setLocalWidth] = useState(width);
+  // Drive live drag width through an Animated.Value updated at most once per animation frame so dragging the sash
+  // never triggers React reconciliation of the sidebar's messages, logs, or scroll views.
+  const widthAnim = useRef(new Animated.Value(clampedPropWidth)).current;
   const resizingRef = useRef(false);
+  const currentWidth = useRef(clampedPropWidth);
+  const pendingWidth = useRef<number | null>(null);
+  const dragRaf = useRef<number | null>(null);
   useEffect(() => {
-    if (!resizingRef.current) setLocalWidth(width);
-  }, [width]);
-  const clampedWidth = Math.max(minWidth, Math.min(maxWidth, localWidth));
+    if (!resizingRef.current) {
+      currentWidth.current = clampedPropWidth;
+      widthAnim.setValue(clampedPropWidth);
+    }
+  }, [clampedPropWidth, widthAnim]);
 
   const [sashHovered, setSashHovered] = useState(false);
   const [resizing, setResizing] = useState(false);
-  const startWidth = useRef(clampedWidth);
-  const currentWidth = useRef(clampedWidth);
-  currentWidth.current = clampedWidth;
+  const startWidth = useRef(clampedPropWidth);
   const minWidthRef = useRef(minWidth);
   minWidthRef.current = minWidth;
   const maxWidthRef = useRef(maxWidth);
@@ -135,15 +141,33 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
   const lastDraggedWidth = useRef<number | null>(null);
 
   useHoverCursor('col-resize', sashHovered);
-  useEffect(() => () => { lockDragCursor(null); }, []);
+  useEffect(() => () => {
+    lockDragCursor(null);
+    if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
+  }, []);
 
   const sashPan = useMemo(() => {
+    const flushWidth = () => {
+      dragRaf.current = null;
+      const target = pendingWidth.current;
+      if (target !== null && target !== currentWidth.current) {
+        currentWidth.current = target;
+        widthAnim.setValue(target);
+      }
+    };
     const finish = () => {
+      if (dragRaf.current !== null) {
+        cancelAnimationFrame(dragRaf.current);
+        flushWidth();
+      }
+      pendingWidth.current = null;
       resizingRef.current = false;
       setResizing(false);
       lockDragCursor(null);
       const finalWidth = lastDraggedWidth.current;
       if (finalWidth !== null) {
+        currentWidth.current = finalWidth;
+        widthAnim.setValue(finalWidth);
         onResizeRef.current?.(finalWidth);
         onResizeEndRef.current?.(finalWidth);
       }
@@ -154,19 +178,24 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
       onPanResponderGrant: () => {
         startWidth.current = currentWidth.current;
         lastDraggedWidth.current = currentWidth.current;
+        pendingWidth.current = currentWidth.current;
         resizingRef.current = true;
         setResizing(true);
         lockDragCursor('col-resize');
       },
       onPanResponderMove: (_, g) => {
         const next = Math.round(Math.max(minWidthRef.current, Math.min(maxWidthRef.current, startWidth.current - g.dx)));
+        if (next === pendingWidth.current) return;
+        pendingWidth.current = next;
         lastDraggedWidth.current = next;
-        setLocalWidth(next);
+        if (dragRaf.current === null) {
+          dragRaf.current = requestAnimationFrame(flushWidth);
+        }
       },
       onPanResponderRelease: finish,
       onPanResponderTerminate: finish,
     });
-  }, []);
+  }, [widthAnim]);
 
   const canGoBack = view.kind !== 'roster';
   const goRoster = useCallback(() => onView({kind: 'roster'}), [onView]);
@@ -200,24 +229,26 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
     }
   }
 
-  return <View accessibilityLabel="Team panel" style={[styles.docked, {width: clampedWidth}]}>
+  return <Animated.View accessibilityLabel="Team panel" style={[styles.docked, {width: widthAnim}]}>
     <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={[styles.sash, cursorStyle('col-resize')]}>
       <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
     </View>
-    {view.kind === 'threads' && threadsRun ? (
-      <ThreadsView run={threadsRun} agents={agents} activity={working && threadsRun === latestRun ? activity : NOBODY}
-        paused={paused} onBack={goRoster} onSelectAgent={handle => selectAgentFromThreads(handle, threadsRun.id)}
-        onOpenFile={onOpenFile} onDismiss={goRoster} />
-    ) : view.kind === 'agent' ? (
-      <AgentView handle={view.handle} run={agentRun} agents={agents} providers={providers}
-        doing={agentDoing} steps={steps} paused={paused}
-        backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
-        onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
-    ) : (
-      <RosterView agents={listed} activity={liveActivity} last={last} working={working} leadWait={leadWait} userName={userName}
-        paused={paused} onSelectAgent={selectAgentFromRoster} onEditProfile={onEditProfile} onClose={onClose} />
-    )}
-  </View>;
+    <View style={styles.panelBody} pointerEvents={resizing ? 'none' : 'auto'}>
+      {view.kind === 'threads' && threadsRun ? (
+        <ThreadsView run={threadsRun} agents={agents} activity={working && threadsRun === latestRun ? activity : NOBODY}
+          paused={paused} onBack={goRoster} onSelectAgent={selectAgentFromThreads}
+          onOpenFile={onOpenFile} onDismiss={goRoster} />
+      ) : view.kind === 'agent' ? (
+        <AgentView handle={view.handle} run={agentRun} agents={agents} providers={providers}
+          doing={agentDoing} steps={steps} paused={paused}
+          backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
+          onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
+      ) : (
+        <RosterView agents={listed} activity={liveActivity} last={last} working={working} leadWait={leadWait} userName={userName}
+          paused={paused} onSelectAgent={selectAgentFromRoster} onEditProfile={onEditProfile} onClose={onClose} />
+      )}
+    </View>
+  </Animated.View>;
 });
 
 /** A face, with a Discord-style status dot cutout at its bottom-right corner. */
@@ -275,7 +306,7 @@ function RosterMember({agent, indexTag, active, step, paused, onSelect}: {
 }
 
 /** Everyone in this workstream, grouped cleanly by role like Discord's member list. */
-function RosterView({agents, activity, last, working, leadWait, userName, paused, onSelectAgent, onEditProfile, onClose}: {
+const RosterView = memo(function RosterView({agents, activity, last, working, leadWait, userName, paused, onSelectAgent, onEditProfile, onClose}: {
   agents: Agent[]; activity: Record<string, Activity>; last: Record<string, Step>; working: boolean; leadWait: string | null; userName?: string;
   paused?: boolean; onSelectAgent: (handle: string) => void; onEditProfile?: () => void; onClose: () => void;
 }) {
@@ -338,10 +369,10 @@ function RosterView({agents, activity, last, working, leadWait, userName, paused
       </View>)}
     </FadingScroll>
   </>;
-}
+});
 
 /** One sub-agent's card in the Sub-agent threads view: who it is, which opens everything it did, and its thread. */
-function SubAgentCard({handle, provider, name, messages, working, paused, onSelect, onOpenFile}: {
+const SubAgentCard = memo(function SubAgentCard({handle, provider, name, messages, working, paused, onSelect, onOpenFile}: {
   handle: string; provider: Provider['id'] | null; name: string; messages: Message[]; working: boolean; paused?: boolean; onSelect: () => void; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -364,12 +395,12 @@ function SubAgentCard({handle, provider, name, messages, working, paused, onSele
       </View>)}
     </View>
   </View>;
-}
+});
 
 /** Every sub-agent's thread for one delegated run, each in its own card. */
-function ThreadsView({run, agents, activity, paused, onBack, onSelectAgent, onOpenFile, onDismiss}: {
+const ThreadsView = memo(function ThreadsView({run, agents, activity, paused, onBack, onSelectAgent, onOpenFile, onDismiss}: {
   run: Run; agents: Agent[]; activity: Record<string, Activity>; paused?: boolean;
-  onBack: () => void; onSelectAgent: (handle: string) => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
+  onBack: () => void; onSelectAgent: (handle: string, runId: string) => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const who = (handle: string) => {
@@ -392,14 +423,14 @@ function ThreadsView({run, agents, activity, paused, onBack, onSelectAgent, onOp
         const {provider, name} = who(handle);
         return <SubAgentCard key={handle} handle={handle} provider={provider} name={name}
           messages={thread(run, handle)} working={!!activity[handle]?.working} paused={paused}
-          onSelect={() => onSelectAgent(handle)} onOpenFile={onOpenFile} />;
+          onSelect={() => onSelectAgent(handle, run.id)} onOpenFile={onOpenFile} />;
       })}
     </FadingScroll>
   </>;
-}
+});
 
 /** One agent: its name, role, full model/effort summary, and full turn-by-turn log. */
-function AgentView({handle, run, agents, providers, doing, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
+const AgentView = memo(function AgentView({handle, run, agents, providers, doing, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
   handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; doing?: Activity; steps: StepsSource;
   paused?: boolean; backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
@@ -435,20 +466,43 @@ function AgentView({handle, run, agents, providers, doing, steps, paused, backLa
           : <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this workstream.</Text>}
       </View>}
   </>;
-}
+});
 
 /** One message of a thread: a line saying what it is, with the reviewer's verdict marked, and under it what was written. */
 const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Message; reader: string; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [copyHovered, setCopyHovered] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useHoverCursor('pointer', copyHovered);
+  useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
   const said = caption(message, reader);
   const body = threadBody(message);
   const failed = said.tone === 'error';
-  return <View style={styles.entry}>
+  const onCopy = () => {
+    if (!body) return;
+    copyText(body);
+    setCopied(true);
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1600);
+  };
+  const showCopy = !!body && (hovered || copyHovered || copied);
+  return <View {...hoverProps(setHovered)} style={styles.entry}>
     <View style={styles.entryHead}>
-      {said.tone === 'plain' ? null
-        : <Icon name={said.tone === 'pass' ? 'circleCheck' : 'circleAlert'} size={13} stroke={2}
-          color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
-      <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
+      <View style={styles.entryHeadTitle}>
+        {said.tone === 'plain' ? null
+          : <Icon name={said.tone === 'pass' ? 'circleCheck' : 'circleAlert'} size={13} stroke={2}
+            color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
+        <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
+      </View>
+      {body ? <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Copy ${said.text}`} onPress={onCopy} hitSlop={6}
+        onHoverIn={() => setCopyHovered(true)} onHoverOut={() => setCopyHovered(false)}
+        style={({pressed}) => [styles.entryCopy, cursorStyle('pointer'), {opacity: showCopy ? 1 : 0},
+          copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+        <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={11.5} />
+        <Text selectable={false} style={[styles.entryCopyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
+      </Pressable> : null}
     </View>
     {body ? <Markdown body={body} style={failed ? styles.bodyFailed : styles.body} onFilePress={onOpenFile} /> : null}
   </View>;
@@ -473,7 +527,7 @@ function useSteps(source: StepsSource, runId: string, handle: string): Step[] {
 
 /** One agent's whole log: its thread, and between the messages every tool it used and what its commands printed.
  * It follows the agent while it works, as long as the person stays at the end. */
-function AgentLog({run, handle, doing, steps: source, paused, onOpenFile}: {
+const AgentLog = memo(function AgentLog({run, handle, doing, steps: source, paused, onOpenFile}: {
   run: Run; handle: string; doing?: Activity; steps: StepsSource; paused?: boolean; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -497,7 +551,7 @@ function AgentLog({run, handle, doing, steps: source, paused, onOpenFile}: {
       <Text selectable={false} numberOfLines={1} style={styles.nowText}>{doing.note || 'Working'}</Text>
     </View> : null}
   </FadingScroll>;
-}
+});
 
 /** One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. */
 const Did = memo(function Did({step, onOpenFile}: {step: Step; onOpenFile?: (path: string) => void}) {
@@ -551,6 +605,7 @@ function Mono({text, most, end, boxed}: {text: string; most: number; end?: boole
 
 const useStyles = themed(colors => StyleSheet.create({
   docked: {backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, flexShrink: 0, overflow: 'hidden'},
+  panelBody: {flex: 1, minWidth: 0},
   sash: {position: 'absolute', left: -4, top: 0, bottom: 0, width: 9, alignItems: 'center', zIndex: 10},
   sashLine: {width: 2, flex: 1, backgroundColor: 'transparent'},
   top: {height: 52, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 14, paddingRight: 10,
@@ -589,7 +644,10 @@ const useStyles = themed(colors => StyleSheet.create({
   agentCardBody: {paddingHorizontal: 12, paddingVertical: 10, gap: 12, minWidth: 0},
   entryDivider: {paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   entry: {gap: 5, minWidth: 0, flexShrink: 1},
-  entryHead: {flexDirection: 'row', alignItems: 'center', gap: 5},
+  entryHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6, minHeight: 20},
+  entryHeadTitle: {flexDirection: 'row', alignItems: 'center', gap: 5, flex: 1, minWidth: 0},
+  entryCopy: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 6, height: 20, borderRadius: 5, flexShrink: 0},
+  entryCopyText: {fontSize: 11, fontWeight: '500', color: colors.muted},
   caption: {fontSize: 12, lineHeight: 16, color: colors.muted, flexShrink: 1},
   body: {fontSize: 13.5, lineHeight: 20},
   bodyFailed: {fontSize: 13.5, lineHeight: 20, color: colors.danger},

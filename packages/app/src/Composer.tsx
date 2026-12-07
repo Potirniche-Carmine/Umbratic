@@ -266,44 +266,77 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const inlineRingsRef = useRef(inlineRings);
   inlineRingsRef.current = inlineRings;
   const lastDraggedWidth = useRef<number | null>(null);
+  const pendingDragWidth = useRef<number | null>(null);
+  const dragRaf = useRef<number | null>(null);
+  const pendingTrayWidth = useRef<number | null>(null);
+  const trayRaf = useRef<number | null>(null);
   const onSaveWidthRef = useRef(onSaveWidth);
   onSaveWidthRef.current = onSaveWidth;
+
+  const onTrayLayout = useCallback((event: {nativeEvent: {layout: {width: number}}}) => {
+    const next = Math.round(event.nativeEvent.layout.width);
+    if (next <= 0 || next === pendingTrayWidth.current) return;
+    pendingTrayWidth.current = next;
+    if (trayRaf.current === null) {
+      trayRaf.current = requestAnimationFrame(() => {
+        trayRaf.current = null;
+        const measured = pendingTrayWidth.current;
+        if (measured !== null) setTrayWidth(prev => (prev === measured ? prev : measured));
+      });
+    }
+  }, []);
 
   useHoverCursor('col-resize', sideHovered !== null);
   useEffect(() => () => {
     lockDragCursor(null);
+    if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
+    if (trayRaf.current !== null) cancelAnimationFrame(trayRaf.current);
     dictationSessionRef.current++;
     stopDictationRef.current?.();
     stopDictationRef.current = null;
   }, []);
 
-  const makeSidePan = (side: 'left' | 'right') => PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
-    onPanResponderGrant: () => {
-      dragStartWidth.current = shownWidthRef.current;
-      lastDraggedWidth.current = shownWidthRef.current;
-      setResizingX(side);
-      lockDragCursor('col-resize');
-    },
-    onPanResponderMove: (_, g) => {
-      const factor = inlineRingsRef.current ? 1 : 2;
-      const delta = side === 'right' ? g.dx * factor : -g.dx * factor;
-      const next = Math.round(Math.max(MIN_COMPOSER_WIDTH, Math.min(maxWidthRef.current, dragStartWidth.current + delta)));
-      lastDraggedWidth.current = next;
-      setUserWidth(next);
-    },
-    onPanResponderRelease: () => {
+  const makeSidePan = (side: 'left' | 'right') => {
+    const flushDrag = () => {
+      dragRaf.current = null;
+      const target = pendingDragWidth.current;
+      if (target !== null) setUserWidth(prev => (prev === target ? prev : target));
+    };
+    const finish = () => {
+      if (dragRaf.current !== null) {
+        cancelAnimationFrame(dragRaf.current);
+        flushDrag();
+      }
+      pendingDragWidth.current = null;
       setResizingX(null);
       lockDragCursor(null);
       if (lastDraggedWidth.current !== null) onSaveWidthRef.current?.(lastDraggedWidth.current);
-    },
-    onPanResponderTerminate: () => {
-      setResizingX(null);
-      lockDragCursor(null);
-      if (lastDraggedWidth.current !== null) onSaveWidthRef.current?.(lastDraggedWidth.current);
-    },
-  });
+    };
+    return PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
+      onPanResponderGrant: () => {
+        dragStartWidth.current = shownWidthRef.current;
+        lastDraggedWidth.current = shownWidthRef.current;
+        pendingDragWidth.current = shownWidthRef.current;
+        setResizingX(side);
+        lockDragCursor('col-resize');
+      },
+      onPanResponderMove: (_, g) => {
+        const factor = inlineRingsRef.current ? 1 : 2;
+        const delta = side === 'right' ? g.dx * factor : -g.dx * factor;
+        const next = Math.round(Math.max(MIN_COMPOSER_WIDTH, Math.min(maxWidthRef.current, dragStartWidth.current + delta)));
+        if (next === pendingDragWidth.current) return;
+        pendingDragWidth.current = next;
+        lastDraggedWidth.current = next;
+        if (dragRaf.current === null) {
+          dragRaf.current = requestAnimationFrame(flushDrag);
+        }
+      },
+      onPanResponderRelease: finish,
+      onPanResponderTerminate: finish,
+    });
+  };
   const panLeft = useMemo(() => makeSidePan('left'), []);
   const panRight = useMemo(() => makeSidePan('right'), []);
 
@@ -492,7 +525,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const empty = !draft.trim();
   const wideEnoughToResizeX = maxBoxWidth > MIN_COMPOSER_WIDTH + 20;
 
-  return <View style={[styles.wrap, inlineRings && styles.wrapRow]} onLayout={event => setTrayWidth(event.nativeEvent.layout.width)}>
+  return <View style={[styles.wrap, inlineRings && styles.wrapRow]} onLayout={onTrayLayout}>
     {onAskLimits && metrics && <LimitRings team={workstream.team} providers={providers} availableWidth={trayAvailable} composerWidth={shownWidth} onAsk={onAskLimits}
       onOpen={id => onOpenProvider?.(id)} />}
     <View ref={box} style={[styles.box, {width: shownWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
