@@ -1,6 +1,6 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, StyleSheet, Text, View} from 'react-native';
-import {outstanding, summary} from './attention';
+import {inFolderOrder, nextWaiting, outstanding, summary} from './attention';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
 import {Connect} from './Connect';
@@ -11,6 +11,7 @@ import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {Home} from './Home';
 import {keyProps, windowReady} from './host';
+import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {PortalHost} from './Portal';
@@ -18,7 +19,7 @@ import type {FileView, Folder, ProviderId, TeamChoice, Workstream} from './proto
 import {groupRuns, subAgents} from './runs';
 import {Rail} from './Rail';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
-import {activeChords, bindingError, rebind, shortcutAction, withShortcut, type ShortcutEvent} from './shortcuts';
+import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksWhileTyping, type ShortcutEvent} from './shortcuts';
 import {Sidebar, SIDEBAR_WIDTH} from './Sidebar';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
@@ -31,12 +32,15 @@ type DialogState =
   | {kind: 'renameWorkstream' | 'removeWorkstream'; workstream: Workstream}
   | {kind: 'renameFolder' | 'removeFolder'; folder: Folder}
   | {kind: 'profile'}
+  | {kind: 'jump'}
   | {kind: 'browse'; files?: boolean; start?: string; choose: (path: string) => void};
 
 /** What every screen keeps whatever the engine says: open Settings from anywhere, or at its Keyboard section. */
 const ALWAYS = ['settings.open', 'shortcuts.open'];
+/** Going somewhere else: from a folder, from Home and from Settings alike. */
+const MOVE = ['home.open', 'workstream.switch', 'waiting.next', 'waiting.previous'];
 /** What works on Home too, where no folder is open. */
-const OUTSIDE = [...ALWAYS, 'folder.add'];
+const OUTSIDE = [...ALWAYS, ...MOVE, 'folder.add'];
 
 function Centered({children}: {children: string}) {
   const styles = useStyles();
@@ -194,6 +198,17 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     if (!action) return;
     if (action.id === 'settings.open') { openSettings(settingsAt ?? 'general', settingsAt ? providerAt : null); return; }
     if (action.id === 'shortcuts.open') { openSettings('keyboard'); return; }
+    if (!atHome && !inMain) return;
+    switch (action.id) {
+      case 'home.open': onCloseSettings(); actions.goHome(); return;
+      case 'workstream.switch': setDialog({kind: 'jump'}); return;
+      case 'waiting.next': case 'waiting.previous': {
+        const target = nextWaiting(inFolderOrder(snapshot.folders, snapshot.workstreams), atHome ? null : workstream?.id ?? null,
+          action.id === 'waiting.next' ? 1 : -1);
+        if (target) { onCloseSettings(); actions.open(target.id); }
+        return;
+      }
+    }
     if (settingsAt) return;
     if (action.id === 'folder.add') { if (atHome || inMain) browseFolders(); return; }
     if (!inMain) return;
@@ -237,12 +252,14 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   // Escape is also taken while any overlay can be dismissed, so it works on macOS even when no view holds focus.
   const held = !!dialog || menuOpen || teamOpen || !!fileRef || !!skillFile;
   const wanted = useMemo(() => {
-    const base = held || settingsAt ? activeChords(overrides, ALWAYS) : inMain ? activeChords(overrides) : activeChords(overrides, atHome ? OUTSIDE : ALWAYS);
+    const base = held ? activeChords(overrides, ALWAYS)
+      : settingsAt ? activeChords(overrides, [...ALWAYS, ...MOVE])
+        : inMain ? activeChords(overrides) : activeChords(overrides, atHome ? OUTSIDE : ALWAYS);
     return escapeActive ? [...base, 'Escape'] : base;
   }, [held, settingsAt, inMain, atHome, overrides, escapeActive]);
   useEffect(() => {
-    // Every chord here holds ⌘/Ctrl or ⌥/Alt; those with ⌘/Ctrl also work from a text field, where ⌥ types a character.
-    configureShortcuts(recording ? [] : wanted, !!recording, recording ? [] : wanted.filter(chord => chord.split('+').includes('Mod')));
+    // Every chord here holds ⌘/Ctrl or ⌥/Alt; those that type no character also work from a text field.
+    configureShortcuts(recording ? [] : wanted, !!recording, recording ? [] : wanted.filter(worksWhileTyping));
   }, [wanted, recording]);
 
   const tip = (label: string, id: string) => withShortcut(label, id, overrides, mac);
@@ -338,9 +355,9 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
       </View>
       {workstream && <ThreadsPanel open={panelOpen} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents} asNeeded={!!workstream.team.auto}
         providers={snapshot.providers} activity={activity} last={last}
-        working={workstream.working} userName={settings.userName} steps={stepsSource}
+        working={workstream.working} steps={stepsSource}
         onView={setPanelView} onResize={setPanelWidth} onResizeEnd={onResizeEnd}
-        onEditProfile={onEditProfile} onOpenFile={openFile}
+        onOpenFile={openFile}
         onClose={onClosePanel} />}
     </View>;
   }
@@ -357,8 +374,8 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
 
   return <View style={styles.root}>
     <TitleBar crumbs={crumbs} dot={homeDot} count={homeCount} notice={notice} home={atHome && !settingsAt}
-      homeTip="Home" onHome={railShown ? onHome : undefined}
-      panelTip={tip('Show team panel', 'threads.toggle')}
+      homeTip={tip('Home', 'home.open')} onHome={railShown ? onHome : undefined}
+      panelTip={tip('Show the team', 'threads.toggle')}
       update={update} onUpdate={() => openSettings('updates')}
       onTogglePanel={inMain && !settingsAt && workstream && !panelOpen ? () => setPanelOpen(true) : undefined} />
     <View style={styles.body}>
@@ -411,6 +428,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
       body="It comes off the rail with its workstreams. Nothing on disk is touched." onConfirm={() => actions.removeFolder(dialog.folder.id)} />}
     {dialog?.kind === 'profile' && <PromptDialog title="Your name" initial={settings.userName} placeholder="Your name" confirm="Save" allowEmpty onClose={close}
       onSubmit={userName => actions.setSettings({userName})} />}
+    {dialog?.kind === 'jump' && snapshot && <Jump folders={snapshot.folders} workstreams={snapshot.workstreams} onOpen={onOpenWorkstream} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
     {(skillFile || (fileRef && folder)) && <FileViewer folderId={folder?.id ?? ''} reference={skillFile?.path ?? fileRef!} directFile={skillFile ?? undefined}
       load={actions.readFile} onClose={closeViewer} />}

@@ -95,8 +95,8 @@ export function TitleBar({crumbs, dot = null, count = 0, home = false, notice, h
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Hoverable> : null}
     {onTogglePanel ? <View style={styles.rightControls}>
-      <Tip text={panelTip ?? 'Show team panel'}>
-        <IconButton icon="panelRight" label="Show team panel" size={16} onPress={onTogglePanel} style={styles.panelButton} />
+      <Tip text={panelTip ?? 'Show the team'}>
+        <IconButton icon="panelRight" label="Show the team" size={16} onPress={onTogglePanel} style={styles.panelButton} />
       </Tip>
     </View> : null}
     {windows ? <WindowControls /> : null}

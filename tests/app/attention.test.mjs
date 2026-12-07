@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {dot, folderInitials, homeOrder, inFolderOrder, nextWaiting, outstanding, readable, since, summary} from '../../packages/app/src/attention.ts';
+import {dot, folderInitials, homeOrder, inFolderOrder, jumpList, nextWaiting, outstanding, readable, since, summary} from '../../packages/app/src/attention.ts';
 import {draftOf, draftsVersion, hasDraft, keepDraft, subscribeDrafts} from '../../packages/app/src/drafts.ts';
 
 const workstream = (id, more = {}) => ({id, folderId: 'f1', name: id, team: {agents: []}, working: false, unread: 0, waiting: null, repliedAt: null, ...more});
@@ -59,6 +59,20 @@ test('the next waiting workstream goes round every folder in the rail order, ski
   assert.equal(nextWaiting(list, null, -1).id, 'b1');
   assert.equal(nextWaiting(list.slice(0, 2), 'a2', 1), null);
   assert.equal(nextWaiting([], null, 1), null);
+});
+
+test('⌘K lists every folder’s workstreams in rail order, found by their name or their folder’s', () => {
+  const folders = [{id: 'f1', name: 'umbratic'}, {id: 'f2', name: 'Payments-API'}];
+  const list = [
+    workstream('Refunds', {folderId: 'f2'}),
+    workstream('Release 0.2', {folderId: 'f1'}),
+    workstream('Docs pass', {folderId: 'f1'}),
+  ];
+  const names = query => jumpList(folders, list, query).map(item => item.name);
+  assert.deepEqual(names(''), ['Release 0.2', 'Docs pass', 'Refunds']);
+  assert.deepEqual(names('  RE '), ['Release 0.2', 'Refunds']);
+  assert.deepEqual(names('payments'), ['Refunds']);
+  assert.deepEqual(names('nothing'), []);
 });
 
 test('a folder square takes the first letters of two words, or two letters of one', () => {

@@ -39,6 +39,14 @@ export function inFolderOrder(folders: Folder[], workstreams: Workstream[]): Wor
   return folders.flatMap(folder => workstreams.filter(workstream => workstream.folderId === folder.id));
 }
 
+/** What ⌘K lists for what has been typed: every workstream in folder order whose name or folder's name holds it. */
+export function jumpList(folders: Folder[], workstreams: Workstream[], query: string): Workstream[] {
+  const typed = query.trim().toLowerCase();
+  const names = new Map(folders.map(folder => [folder.id, folder.name.toLowerCase()]));
+  return inFolderOrder(folders, workstreams).filter(workstream => !typed
+    || workstream.name.toLowerCase().includes(typed) || (names.get(workstream.folderId) ?? '').includes(typed));
+}
+
 /**
  * The waiting workstream after the open one (`direction` 1) or before it (-1), going round the end. From no open
  * workstream it starts at the first, or at the last going back. The open one itself is never the answer.

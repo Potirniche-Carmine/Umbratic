@@ -48,6 +48,15 @@ export function activeChords(overrides: Overrides, ids?: readonly string[]): str
   return [...new Set(chosen.flatMap(item => chordsOf(item.id, overrides)))];
 }
 
+/**
+ * True for a chord that also works while a text field has the focus: one with ⌘/Ctrl, or ⌥/Alt with an arrow key.
+ * Neither types a character, and the composer has the focus most of the time.
+ */
+export function worksWhileTyping(chord: string): boolean {
+  const parts = chord.split('+');
+  return parts.includes('Mod') || (parts.includes('Alt') && parts[parts.length - 1].startsWith('Arrow'));
+}
+
 /** Which shortcut a chord sets off, if any. A held key repeats only nothing: every action here is a step. */
 export function shortcutAction(event: ShortcutEvent, overrides: Overrides): ShortcutAction | null {
   if (event.repeat) return null;
