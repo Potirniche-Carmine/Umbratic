@@ -17,27 +17,33 @@ export type HoverableProps = Omit<PressableProps, 'style' | 'children'> & {
   children?: ReactNode | ((state: {hovered: boolean; pressed: boolean}) => ReactNode);
 };
 
-const PlainHoverable = forwardRef<View, HoverableProps>(function PlainHoverable({style, children, ...props}, ref) {
-  const [hovered, setHovered] = useState(false);
-  const [pressed, setPressed] = useState(false);
+const PlainHoverable = forwardRef<View, HoverableProps>(function PlainHoverable({style, children, onHoverIn, onHoverOut, onPressIn, onPressOut, ...props}, ref) {
+  const [bits, setBits] = useState(0);
+  const hovered = (bits & 1) !== 0;
+  const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered && !props.disabled);
   return <Pressable ref={ref} {...noFocusRing} {...props}
-    onHoverIn={event => { setHovered(true); props.onHoverIn?.(event); }} onHoverOut={event => { setHovered(false); props.onHoverOut?.(event); }}
-    onPressIn={event => { setPressed(true); props.onPressIn?.(event); }} onPressOut={event => { setPressed(false); props.onPressOut?.(event); }}
+    onHoverIn={event => { setBits(b => b | 1); onHoverIn?.(event); }}
+    onHoverOut={event => { setBits(b => b & ~1); onHoverOut?.(event); }}
+    onPressIn={event => { setBits(b => b | 2); onPressIn?.(event); }}
+    onPressOut={event => { setBits(b => b & ~2); onPressOut?.(event); }}
     style={[cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed})]}>
     {typeof children === 'function' ? children({hovered, pressed}) : children}
   </Pressable>;
 });
 
-const SpringHoverable = forwardRef<View, HoverableProps & {press: number}>(function SpringHoverable({style, press, children, ...props}, ref) {
-  const [hovered, setHovered] = useState(false);
-  const [pressed, setPressed] = useState(false);
+const SpringHoverable = forwardRef<View, HoverableProps & {press: number}>(function SpringHoverable({style, press, children, onHoverIn, onHoverOut, onPressIn, onPressOut, ...props}, ref) {
+  const [bits, setBits] = useState(0);
+  const hovered = (bits & 1) !== 0;
+  const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered && !props.disabled);
   const active = pressed && !props.disabled;
   const scale = useSpring(active ? press : 1, active ? SPRING.pressIn : SPRING.pressOut, NATIVE_DRIVER);
   return <AnimatedPressable ref={ref} {...noFocusRing} {...props}
-    onHoverIn={event => { setHovered(true); props.onHoverIn?.(event); }} onHoverOut={event => { setHovered(false); props.onHoverOut?.(event); }}
-    onPressIn={event => { setPressed(true); props.onPressIn?.(event); }} onPressOut={event => { setPressed(false); props.onPressOut?.(event); }}
+    onHoverIn={event => { setBits(b => b | 1); onHoverIn?.(event); }}
+    onHoverOut={event => { setBits(b => b & ~1); onHoverOut?.(event); }}
+    onPressIn={event => { setBits(b => b | 2); onPressIn?.(event); }}
+    onPressOut={event => { setBits(b => b & ~2); onPressOut?.(event); }}
     style={[cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed}), {transform: [{scale}]}]}>
     {typeof children === 'function' ? children({hovered, pressed}) : children}
   </AnimatedPressable>;
@@ -54,15 +60,24 @@ export const Hoverable = forwardRef<View, HoverableProps>(function Hoverable(pro
     : <PlainHoverable ref={ref} {...props} />;
 });
 
-/** A chevron that nudges slightly right on hover to show a row or card is clickable. */
-export function AnimatedChevron({hovered, color, activeColor, size = 13, stroke = 1.8}: {
-  hovered: boolean; color: string; activeColor?: string; size?: number; stroke?: number;
+function AnimatedChevronActive({hovered, color, activeColor, size, stroke}: {
+  hovered: boolean; color: string; activeColor?: string; size: number; stroke: number;
 }) {
   const reduced = useReducedMotion();
   const shift = useSpring(hovered && !reduced ? 2 : 0, 0.2, NATIVE_DRIVER);
   return <Animated.View style={reduced ? undefined : {transform: [{translateX: shift}]}}>
     <Icon name="chevronRight" color={hovered && activeColor ? activeColor : color} size={size} stroke={stroke} />
   </Animated.View>;
+}
+
+/** A chevron that nudges slightly right on hover to show a row or card is clickable. */
+export function AnimatedChevron({hovered, color, activeColor, size = 13, stroke = 1.8}: {
+  hovered: boolean; color: string; activeColor?: string; size?: number; stroke?: number;
+}) {
+  const engaged = useRef(hovered);
+  if (hovered) engaged.current = true;
+  if (!engaged.current) return <Icon name="chevronRight" color={color} size={size} stroke={stroke} />;
+  return <AnimatedChevronActive hovered={hovered} color={color} activeColor={activeColor} size={size} stroke={stroke} />;
 }
 
 /** A button with a word on it. `primary` is black with white text, as the send button; `quiet` has no fill. */
@@ -93,37 +108,14 @@ export function IconButton({icon, label, onPress, size = 16, color, active, styl
 }
 
 /**
- * The knob of a switch, sliding to the side it is on via GPU `translateX`. When `on` is true on initial mount,
- * a 0ms native timing commits the right-side position on frame 0 so macOS `RCTNativeAnimatedModule` draws it
- * there immediately without waiting for the first press.
+ * The knob of a switch, sliding to the side it is on. It is put there by the room at its left and not by a transform:
+ * a switch that is on when it is first drawn is then on that side in every host, where the Mac app drew it at the
+ * left until it was pressed and Windows Paper doubled non-zero native transforms.
  */
 function Knob({on}: {on: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const reduced = useReducedMotion();
-  const slide = useRef(new Animated.Value(on ? 15 : 0)).current;
-  const mounted = useRef(false);
-  useEffect(() => {
-    const toValue = on ? 15 : 0;
-    if (!mounted.current) {
-      mounted.current = true;
-      if (on) {
-        const commit = Animated.timing(slide, {toValue: 15, duration: 0, useNativeDriver: NATIVE_DRIVER});
-        commit.start();
-        return () => commit.stop();
-      }
-      slide.setValue(0);
-      return;
-    }
-    if (reduced) {
-      const snap = Animated.timing(slide, {toValue, duration: 0, useNativeDriver: NATIVE_DRIVER});
-      snap.start();
-      return () => snap.stop();
-    }
-    const moving = spring(slide, toValue, SPRING.toggle, NATIVE_DRIVER);
-    moving.start();
-    return () => moving.stop();
-  }, [slide, on, reduced]);
-  return <Animated.View style={[styles.knob, {transform: [{translateX: slide}]}]}>
+  const slide = useSpring(on ? 15 : 0, SPRING.toggle, false);
+  return <Animated.View style={[styles.knob, {marginLeft: slide}]}>
     <CircleFill size={16} fill={on ? colors.onInk : colors.knob} />
   </Animated.View>;
 }

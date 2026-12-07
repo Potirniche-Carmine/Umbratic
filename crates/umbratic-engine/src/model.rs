@@ -34,11 +34,15 @@ fn unchosen() -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
     pub label: String,
     /// The reasoning efforts it takes, lowest first. Empty when it has none to choose.
     pub efforts: Vec<String>,
+    /// Context window capacity in tokens, when the CLI lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 /// What the engine is doing with a CLI now.
@@ -249,7 +253,7 @@ pub struct Auto {
 }
 
 /// A team as the person chose it and as it is stored. While it is `auto`, `auto.rs` seats it and the seats here
-/// are the ones it goes back to when the person chooses them again.
+/// are the ones it goes back to when the person chooses them again (once `customized` is true).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TeamChoice {
     pub lead: Seat,
@@ -258,6 +262,10 @@ pub struct TeamChoice {
     pub access: Access,
     #[serde(default)]
     pub auto: Option<Auto>,
+    /// True once this workstream has been switched to or edited in Custom mode, so returning to Custom restores
+    /// these seats instead of starting fresh with a single worker.
+    #[serde(default)]
+    pub customized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -270,11 +278,21 @@ pub struct Agent {
     pub effort: String,
 }
 
+/// Previously customized seats carried on an automatic team so switching back to Custom previews them at once.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SavedSeats {
+    pub lead: Seat,
+    pub workers: Vec<Seat>,
+    pub reviewer: Option<Seat>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Team {
     pub agents: Vec<Agent>,
     pub access: Access,
     pub auto: Option<Auto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<SavedSeats>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -282,6 +300,22 @@ pub struct Folder {
     pub id: String,
     pub name: String,
     pub path: String,
+}
+
+/// Live context window usage of a workstream's lead CLI session, kept in memory by the engine.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    /// Tokens currently occupying the lead's context window (uncached + cache read + cache write input tokens).
+    pub used: u64,
+    /// Context window capacity in tokens, from the CLI or model catalog.
+    pub window: u64,
+    /// Input tokens served from the provider's prompt cache on the latest model call.
+    pub cached: u64,
+    /// True while the engine is compacting the lead's CLI session.
+    pub compacting: bool,
+    /// True when the lead currently has a saved CLI session that can be compacted or reset.
+    pub has_session: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -293,6 +327,8 @@ pub struct Workstream {
     pub team: Team,
     pub working: bool,
     pub unread: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,7 +406,7 @@ impl Default for Settings {
         Settings {
             theme: Theme::System,
             send_with_enter: true,
-            review_rounds: 3,
+            review_rounds: 2,
             max_workers: 3,
             access: Access::Auto,
             check_updates: true,

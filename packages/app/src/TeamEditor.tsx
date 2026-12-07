@@ -1,11 +1,12 @@
-import React, {memo, useCallback, useMemo, useRef, useState} from 'react';
-import {ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
+import React, {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
+import {Animated, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type StyleProp, type ViewStyle} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable, IconButton, Segmented, Toggle} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {PopoverSheet, measure, type Rect} from './Menu';
+import {EASE_OUT, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {Auto, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
 import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice} from './team';
@@ -15,6 +16,156 @@ type Option = {id: string; label: string; disabled?: boolean; note?: string};
 /** How tall a row of a dropdown's list is, and how tall the list gets before it scrolls. */
 const OPTION = 28;
 const LIST = 224;
+/** Fixed height of every seat row in the team editor, used for smooth accordion transitions. */
+const ROW_HEIGHT = 34;
+
+/** Keeps Portal children stable across prop updates so editing a team never re-renders the root PortalHost. */
+class PropsStore<T> {
+  current: T;
+  private listeners = new Set<() => void>();
+  constructor(initial: T) {
+    this.current = initial;
+  }
+  get = (): T => this.current;
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+  set(next: T) {
+    this.current = next;
+    this.listeners.forEach(listener => listener());
+  }
+}
+
+/**
+ * Accordion wrapper for a fixed-height seat row (`0 <-> 34px`): glides height, opacity, and a subtle vertical nudge
+ * together on one JS-driven clock (safe on Windows Paper) so rows enter and exit without teleporting the popover or
+ * flashing freshly rasterized SVGs.
+ */
+function CollapsibleRow({open, enterFromZero, onCollapsed, children}: {
+  open: boolean;
+  enterFromZero: boolean;
+  onCollapsed?: () => void;
+  children: ReactNode;
+}) {
+  const reduce = useReducedMotion();
+  const initial = open && (!enterFromZero || reduce) ? 1 : 0;
+  const progress = useRef(new Animated.Value(initial)).current;
+  const [rendered, setRendered] = useState(open || initial > 0);
+  const onCollapsedRef = useRef(onCollapsed);
+  onCollapsedRef.current = onCollapsed;
+
+  if (open && !rendered) setRendered(true);
+
+  useEffect(() => {
+    if (reduce) {
+      progress.setValue(open ? 1 : 0);
+      if (!open) {
+        setRendered(false);
+        onCollapsedRef.current?.();
+      }
+      return;
+    }
+    const anim = Animated.timing(progress, {
+      toValue: open ? 1 : 0,
+      duration: open ? 180 : 150,
+      easing: EASE_OUT,
+      useNativeDriver: false,
+    });
+    anim.start(({finished}) => {
+      if (finished && !open) {
+        setRendered(false);
+        onCollapsedRef.current?.();
+      }
+    });
+    return () => anim.stop();
+  }, [open, reduce, progress]);
+
+  if (!rendered) return null;
+  const height = progress.interpolate({inputRange: [0, 1], outputRange: [0, ROW_HEIGHT]});
+  const translateY = reduce ? 0 : progress.interpolate({inputRange: [0, 1], outputRange: [-4, 0]});
+  const opacity = progress.interpolate({inputRange: [0, 0.25, 1], outputRange: [0, 0.2, 1], extrapolate: 'clamp'});
+  return <Animated.View pointerEvents={open ? 'auto' : 'none'} style={{height, opacity, overflow: 'hidden'}}>
+    <Animated.View style={reduce ? undefined : {transform: [{translateY}]}}>
+      {children}
+    </Animated.View>
+  </Animated.View>;
+}
+
+/** Smoothly glides container height and fades content when switching between Auto and Custom modes. */
+function AnimatedModeBody({mode, children}: {mode: 'auto' | 'custom'; children: ReactNode}) {
+  const reduce = useReducedMotion();
+  const prevMode = useRef(mode);
+  const measuredHeight = useRef(0);
+  const liveHeight = useRef(0);
+  const heightAnim = useRef(new Animated.Value(0)).current;
+  const opacityAnim = useRef(new Animated.Value(1)).current;
+  const [animating, setAnimating] = useState(false);
+  const animatingRef = useRef(false);
+  const animHandle = useRef<Animated.CompositeAnimation | null>(null);
+
+  useEffect(() => {
+    const id = heightAnim.addListener(({value}) => { liveHeight.current = value; });
+    return () => {
+      heightAnim.removeListener(id);
+      animHandle.current?.stop();
+    };
+  }, [heightAnim]);
+
+  useLayoutEffect(() => {
+    if (prevMode.current === mode) return;
+    prevMode.current = mode;
+    if (reduce) {
+      animHandle.current?.stop();
+      animatingRef.current = false;
+      setAnimating(false);
+      opacityAnim.setValue(1);
+      return;
+    }
+    const start = animatingRef.current ? liveHeight.current : measuredHeight.current;
+    if (start > 0) {
+      animHandle.current?.stop();
+      heightAnim.setValue(start);
+      liveHeight.current = start;
+      animatingRef.current = true;
+      setAnimating(true);
+    }
+    opacityAnim.setValue(0);
+    Animated.timing(opacityAnim, {toValue: 1, duration: 150, easing: EASE_OUT, useNativeDriver: false}).start();
+  }, [mode, reduce, heightAnim, opacityAnim]);
+
+  const onInnerLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = Math.round(event.nativeEvent.layout.height);
+    if (next <= 0) return;
+    measuredHeight.current = next;
+    if (!animatingRef.current) return;
+    animHandle.current?.stop();
+    if (Math.abs(liveHeight.current - next) < 1) {
+      animatingRef.current = false;
+      setAnimating(false);
+      return;
+    }
+    const move = Animated.timing(heightAnim, {
+      toValue: next,
+      duration: 185,
+      easing: EASE_OUT,
+      useNativeDriver: false,
+    });
+    animHandle.current = move;
+    move.start(({finished}) => {
+      if (finished && animHandle.current === move) {
+        animatingRef.current = false;
+        setAnimating(false);
+      }
+    });
+  }, [heightAnim]);
+
+  return <Animated.View style={animating ? {height: heightAnim, overflow: 'hidden'} : undefined}>
+    <Animated.View style={{opacity: opacityAnim}} onLayout={onInnerLayout}>
+      {children}
+    </Animated.View>
+  </Animated.View>;
+}
 
 /** Option menu rendered inside its own Portal layer so hovering options never churns the host portal stack. */
 const SelectMenuBody = memo(function SelectMenuBody({anchor, width, above, label, value, options, onSelect, onClose}: {
@@ -67,9 +218,12 @@ const Select = memo(function Select({label, value, options, onChange, style, men
   </View>;
 });
 
-const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, onSet, onRemove}: {
+const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, removable, index, onSet, onSetIndex, onRemoveIndex}: {
   label: string; seat: Seat; providers: Provider[]; providerOptions: Option[];
-  onSet: (seat: Seat) => void; onRemove?: () => void;
+  removable?: boolean; index?: number;
+  onSet?: (seat: Seat) => void;
+  onSetIndex?: (index: number, seat: Seat) => void;
+  onRemoveIndex?: (index: number) => void;
 }) {
   const styles = useStyles();
   const activeModel = resolvedModel(seat, providers)?.id ?? seat.model;
@@ -80,19 +234,26 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
     return models.length ? models.map(model => ({id: model.id, label: model.label})) : [{id: seat.model, label: seat.model || 'Unavailable'}];
   }, [providers, seat.provider, seat.model]);
   const effortOptions = useMemo<Option[]>(() => efforts.map(effort => ({id: effort, label: effortLabel(effort)})), [efforts]);
+  const commit = useCallback((next: Seat) => {
+    if (onSetIndex && index !== undefined) onSetIndex(index, next);
+    else onSet?.(next);
+  }, [onSet, onSetIndex, index]);
   const onProvider = useCallback((id: string) => {
     const provider = providers.find(item => item.id === id);
-    if (provider) onSet(seatOn(provider));
-  }, [providers, onSet]);
+    if (provider) commit(seatOn(provider));
+  }, [providers, commit]);
   /** A seat on another model keeps its effort when that model takes it too, else chooses a concrete default effort. */
   const onModel = useCallback((model: string) => {
     const next = {...seat, model};
     const nextEfforts = effortsOf(next, providers);
-    onSet(nextEfforts.includes(seat.effort) ? next : {...next, effort: preferredEffort(nextEfforts)});
-  }, [seat, providers, onSet]);
+    commit(nextEfforts.includes(seat.effort) ? next : {...next, effort: preferredEffort(nextEfforts)});
+  }, [seat, providers, commit]);
   const onEffort = useCallback((effort: string) => {
-    onSet({...seat, model: activeModel, effort});
-  }, [seat, activeModel, onSet]);
+    commit({...seat, model: activeModel, effort});
+  }, [seat, activeModel, commit]);
+  const onRemove = useCallback(() => {
+    if (index !== undefined) onRemoveIndex?.(index);
+  }, [onRemoveIndex, index]);
   return <View style={styles.row}>
     <Avatar provider={seat.provider} size={20} />
     <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
@@ -101,7 +262,7 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
     {efforts.length
       ? <Select label={`${label} effort`} value={activeEffort} options={effortOptions} onChange={onEffort} style={styles.effort} />
       : <View style={styles.effort} />}
-    <View style={styles.remove}>{onRemove && <IconButton icon="close" label={`Remove ${label}`} size={14} onPress={onRemove} style={styles.removeButton} />}</View>
+    <View style={styles.remove}>{removable && <IconButton icon="close" label={`Remove ${label}`} size={14} onPress={onRemove} style={styles.removeButton} />}</View>
   </View>;
 });
 
@@ -113,67 +274,192 @@ type TeamEditorProps = {
   anchor: Rect; team: Team; providers: Provider[]; onChange: (team: TeamChoice) => void; onClose: () => void;
 };
 
+type WorkerRowItem = {
+  id: number;
+  seat: Seat;
+  label: string;
+  activeIndex: number;
+  fresh: boolean;
+  exiting: boolean;
+};
+
 function TeamEditorBody({anchor, team, providers, onChange, onClose}: TeamEditorProps) {
   const styles = useStyles();
   const choice = useMemo(() => teamChoice(team), [team]);
+  const choiceRef = useRef(choice);
+  choiceRef.current = choice;
   const connected = useMemo(() => providers.filter(provider => provider.signedIn), [providers]);
-  const update = useCallback((next: Partial<TeamChoice>) => onChange({...choice, ...next}), [choice, onChange]);
+  const update = useCallback((next: Partial<TeamChoice>) => onChange({...choiceRef.current, ...next}), [onChange]);
   const providerOptions = useMemo<Option[]>(() => providers.map(provider => ({
     id: provider.id,
     label: provider.agent,
     disabled: !provider.signedIn,
     note: provider.signedIn ? undefined : 'not connected',
   })), [providers]);
-  const firstSeat = (): Seat => (connected[0] ? seatOn(connected[0]) : choice.lead);
+  const firstSeat = (): Seat => (connected[0] ? seatOn(connected[0]) : choiceRef.current.lead);
   /** The reviewer on another provider than the lead's when one is connected: a second opinion. */
   const reviewerSeat = (): Seat => {
-    const other = connected.find(provider => provider.id !== choice.lead.provider);
+    const other = connected.find(provider => provider.id !== choiceRef.current.lead.provider);
     return other ? seatOn(other) : firstSeat();
   };
 
+  // Track stable worker row keys and exiting rows so adding or removing workers glides smoothly without remounting
+  // sibling rows or flashing their avatars.
+  const nextRowId = useRef(1);
+  const prevAuto = useRef(!!choice.auto);
+  const [workerRows, setWorkerRows] = useState<WorkerRowItem[]>(() => (
+    choice.auto ? [] : choice.workers.map((seat, index) => ({
+      id: nextRowId.current++,
+      seat,
+      label: `Worker ${index + 1}`,
+      activeIndex: index,
+      fresh: false,
+      exiting: false,
+    }))
+  ));
+
+  useLayoutEffect(() => {
+    const isAuto = !!choice.auto;
+    if (isAuto) {
+      prevAuto.current = true;
+      setWorkerRows(rows => (rows.length ? [] : rows));
+      return;
+    }
+    const enteringCustom = prevAuto.current;
+    prevAuto.current = false;
+    setWorkerRows(prev => {
+      if (enteringCustom) {
+        return choice.workers.map((seat, index) => ({
+          id: nextRowId.current++,
+          seat,
+          label: `Worker ${index + 1}`,
+          activeIndex: index,
+          fresh: false,
+          exiting: false,
+        }));
+      }
+      const next: WorkerRowItem[] = [];
+      let cursor = 0;
+      for (const row of prev) {
+        if (row.exiting) {
+          next.push(row);
+          continue;
+        }
+        if (cursor < choice.workers.length) {
+          const seat = choice.workers[cursor];
+          const label = `Worker ${cursor + 1}`;
+          next.push(row.seat === seat && row.label === label && row.activeIndex === cursor
+            ? row
+            : {...row, seat, label, activeIndex: cursor});
+          cursor++;
+        } else {
+          next.push({...row, exiting: true, activeIndex: -1});
+        }
+      }
+      while (cursor < choice.workers.length) {
+        next.push({
+          id: nextRowId.current++,
+          seat: choice.workers[cursor],
+          label: `Worker ${cursor + 1}`,
+          activeIndex: cursor,
+          fresh: true,
+          exiting: false,
+        });
+        cursor++;
+      }
+      return next;
+    });
+  }, [choice.auto, choice.workers]);
+
+  // Keep the last reviewer seat while the reviewer row collapses out, and avoid animating the row in on initial open.
+  const lastReviewer = useRef<Seat | null>(choice.reviewer);
+  if (choice.reviewer) lastReviewer.current = choice.reviewer;
+  const reviewerFresh = useRef(false);
+
+  const onSetLead = useCallback((seat: Seat) => update({lead: seat}), [update]);
+  const onSetReviewer = useCallback((seat: Seat) => update({reviewer: seat}), [update]);
+  const onSetWorker = useCallback((index: number, next: Seat) => {
+    const current = choiceRef.current.workers;
+    update({workers: current.map((item, at) => (at === index ? next : item))});
+  }, [update]);
+  const onRemoveWorker = useCallback((index: number) => {
+    const current = choiceRef.current.workers;
+    if (current.length <= 1) return;
+    setWorkerRows(prev => {
+      let seen = 0;
+      return prev.map(row => {
+        if (row.exiting) return row;
+        if (seen++ === index) return {...row, exiting: true, activeIndex: -1};
+        return row;
+      });
+    });
+    update({workers: current.filter((_, at) => at !== index)});
+  }, [update]);
+  const dropWorkerRow = useCallback((id: number) => {
+    setWorkerRows(prev => prev.filter(row => row.id !== id));
+  }, []);
+
   const auto = choice.auto;
   const setAuto = (next: Partial<Auto>) => auto && update({auto: {...auto, ...next}});
+  const mode: 'auto' | 'custom' = auto ? 'auto' : 'custom';
 
   return <PopoverSheet anchor={anchor} above width={560} offset={10} label="Team" onClose={onClose} style={styles.panel}>
-    <Segmented label="Team" value={auto ? 'auto' : 'custom'} options={MODES} style={styles.mode}
-      onChange={mode => update({auto: mode === 'auto' ? {lead: null, workers: null, reviewer: null, speed: 'balanced'} : null})} />
-    {auto ? <>
-      {ROLES.map(({id, role, label}) => {
-        const agent = team.agents.find(item => item.role === role);
-        return agent && <View key={id} style={styles.row}>
-          <Avatar provider={agent.provider} size={20} />
-          <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
-          <Select label={`${label} provider`} value={agent.provider} options={providerOptions} onChange={provider => setAuto({[id]: provider as ProviderId})} style={styles.provider} />
-          <Text selectable={false} numberOfLines={1} style={styles.model}>{resolvedModel(agent, providers)?.label ?? ''}</Text>
-        </View>;
-      })}
-      <View style={styles.rule} />
-      <Text selectable={false} style={styles.heading}>Speed</Text>
-      <Segmented label="Speed" value={auto.speed} options={SPEEDS} onChange={speed => setAuto({speed})} />
-    </> : <>
-      <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions}
-        onSet={seat => update({lead: seat})} />
-      {choice.workers.map((seat, index) => <SeatRow key={`worker-${index}`} label={`Worker ${index + 1}`} seat={seat}
-        providers={providers} providerOptions={providerOptions}
-        onSet={next => update({workers: choice.workers.map((item, at) => (at === index ? next : item))})}
-        onRemove={choice.workers.length > 1 ? () => update({workers: choice.workers.filter((_, at) => at !== index)}) : undefined} />)}
-      {/* At the most workers a team can have the button stays, dimmed, so the rows under it keep their place. */}
-      <View style={styles.add}>
-        <Button label="Add worker" icon="plus" quiet disabled={choice.workers.length >= MOST_WORKERS}
-          accessibilityLabel={choice.workers.length >= MOST_WORKERS ? `Add worker. A team has at most ${MOST_WORKERS}` : 'Add worker'}
-          onPress={() => update({workers: [...choice.workers, choice.workers[choice.workers.length - 1] ?? firstSeat()]})} />
-      </View>
-      <View style={styles.rule} />
-      <View style={styles.reviewer}>
-        <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} onChange={on => update({reviewer: on ? reviewerSeat() : null})} />
-      </View>
-      {choice.reviewer && <SeatRow label="Reviewer" seat={choice.reviewer} providers={providers} providerOptions={providerOptions}
-        onSet={seat => update({reviewer: seat})} />}
-    </>}
+    <Segmented label="Team" value={mode} options={MODES} style={styles.mode}
+      onChange={next => {
+        if (next === mode) return;
+        reviewerFresh.current = false;
+        update({auto: next === 'auto' ? {lead: null, workers: null, reviewer: null, speed: 'balanced'} : null});
+      }} />
+    <AnimatedModeBody mode={mode}>
+      {auto ? <>
+        {ROLES.map(({id, role, label}) => {
+          const agent = team.agents.find(item => item.role === role);
+          return agent && <View key={id} style={styles.row}>
+            <Avatar provider={agent.provider} size={20} />
+            <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
+            <Select label={`${label} provider`} value={agent.provider} options={providerOptions} onChange={provider => setAuto({[id]: provider as ProviderId})} style={styles.provider} />
+            <Text selectable={false} numberOfLines={1} style={styles.model}>{resolvedModel(agent, providers)?.label ?? ''}</Text>
+          </View>;
+        })}
+        <View style={styles.rule} />
+        <Text selectable={false} style={styles.heading}>Speed</Text>
+        <Segmented label="Speed" value={auto.speed} options={SPEEDS} onChange={speed => setAuto({speed})} />
+      </> : <>
+        <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} onSet={onSetLead} />
+        {workerRows.map(row => (
+          <CollapsibleRow key={row.id} open={!row.exiting} enterFromZero={row.fresh} onCollapsed={() => dropWorkerRow(row.id)}>
+            <SeatRow label={row.label} seat={row.seat} providers={providers} providerOptions={providerOptions}
+              index={row.activeIndex} removable={!row.exiting && choice.workers.length > 1}
+              onSetIndex={onSetWorker} onRemoveIndex={onRemoveWorker} />
+          </CollapsibleRow>
+        ))}
+        {/* At the most workers a team can have the button stays, dimmed, so the rows under it keep their place. */}
+        <View style={styles.add}>
+          <Button label="Add worker" icon="plus" quiet disabled={choice.workers.length >= MOST_WORKERS}
+            accessibilityLabel={choice.workers.length >= MOST_WORKERS ? `Add worker. A team has at most ${MOST_WORKERS}` : 'Add worker'}
+            onPress={() => update({workers: [...choiceRef.current.workers, choiceRef.current.workers[choiceRef.current.workers.length - 1] ?? firstSeat()]})} />
+        </View>
+        <View style={styles.rule} />
+        <View style={styles.reviewer}>
+          <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} onChange={on => {
+            reviewerFresh.current = true;
+            update({reviewer: on ? reviewerSeat() : null});
+          }} />
+        </View>
+        {lastReviewer.current && <CollapsibleRow open={!!choice.reviewer} enterFromZero={reviewerFresh.current}>
+          <SeatRow label="Reviewer" seat={choice.reviewer ?? lastReviewer.current} providers={providers} providerOptions={providerOptions} onSet={onSetReviewer} />
+        </CollapsibleRow>}
+      </>}
+    </AnimatedModeBody>
     <View style={styles.rule} />
     <Text selectable={false} style={styles.heading}>Access</Text>
     <Segmented label="Access" value={choice.access} options={ACCESS} onChange={access => update({access})} />
   </PopoverSheet>;
+}
+
+function TeamEditorPortal({store}: {store: PropsStore<TeamEditorProps>}) {
+  const props = useSyncExternalStore(store.subscribe, store.get);
+  return <TeamEditorBody {...props} />;
 }
 
 /**
@@ -183,12 +469,16 @@ function TeamEditorBody({anchor, team, providers, onChange, onClose}: TeamEditor
  * reviewer, each a provider, a model and an effort. Every change is saved at once.
  */
 export const TeamEditor = memo(function TeamEditor(props: TeamEditorProps) {
-  return <Portal><TeamEditorBody {...props} /></Portal>;
+  const store = useRef<PropsStore<TeamEditorProps> | null>(null);
+  if (!store.current) store.current = new PropsStore(props);
+  useLayoutEffect(() => { store.current!.set(props); }, [props]);
+  const node = useMemo(() => <TeamEditorPortal store={store.current!} />, []);
+  return <Portal>{node}</Portal>;
 });
 
 const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingHorizontal: 12, paddingVertical: 12, backgroundColor: colors.raised, borderColor: colors.inputBorder},
-  row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 34},
+  row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: ROW_HEIGHT},
   role: {width: 86, fontSize: 13, fontWeight: '500', color: colors.text},
   mode: {marginBottom: 8},
   model: {flex: 1, minWidth: 0, marginLeft: 4, fontSize: 13, color: colors.muted},

@@ -183,7 +183,7 @@ impl Paths {
 
     /// Runs a short command to its end: whether it succeeded, and what it printed.
     async fn output(&self, program: &Path, arguments: &[&str], limit: Duration) -> Option<(bool, String)> {
-        let run = self.command(program).args(arguments).output();
+        let run = self.command(program).args(arguments).stderr(Stdio::null()).output();
         let output = tokio::time::timeout(limit, run).await.ok()?.ok()?;
         Some((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
     }
@@ -206,24 +206,44 @@ async fn shell_path() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
-async fn shell_path() -> Vec<PathBuf> {
-    // Re-read User and Machine PATH from the Windows environment so newly installed CLIs are found without restarting.
-    let mut command = Command::new("powershell.exe");
+async fn reg_path(key: &str) -> String {
+    let mut command = Command::new("reg");
     command
-        .env_remove("PSModulePath")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine')",
-        ])
+        .args(["query", key, "/v", "Path"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .creation_flags(0x0800_0000);
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), command.output()).await else { return Vec::new() };
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(3), command.output()).await else { return String::new() };
     let text = String::from_utf8_lossy(&output.stdout);
-    std::env::split_paths(text.trim()).collect()
+    // `reg query` prints `    Path    REG_EXPAND_SZ    <value>`.
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("Path").or_else(|| trimmed.strip_prefix("PATH")).or_else(|| trimmed.strip_prefix("path")) {
+            let rest = rest.trim_start();
+            if let Some((_, value)) = rest.split_once(char::is_whitespace) {
+                return value.trim().to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(windows)]
+async fn shell_path() -> Vec<PathBuf> {
+    // Re-read User and Machine PATH from the registry in parallel instead of launching PowerShell.
+    let (user, machine) = tokio::join!(
+        reg_path(r"HKCU\Environment"),
+        reg_path(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+    );
+    let combined = if user.is_empty() {
+        machine
+    } else if machine.is_empty() {
+        user
+    } else {
+        format!("{user};{machine}")
+    };
+    std::env::split_paths(&combined).collect()
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -261,13 +281,24 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     };
     let Some(program) = paths.find(facts.cli) else { return provider };
     provider.installed = true;
-    let (version, listed) = tokio::join!(paths.output(&program, &["--version"], QUICK), models(id, paths, &program));
+    // Run version, model catalog, and auth-status probes concurrently so startup waits for one CLI round-trip, not two.
+    let (version, listed, authed) = tokio::join!(
+        paths.output(&program, &["--version"], QUICK),
+        models(id, paths, &program),
+        async {
+            if matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+                None
+            } else {
+                Some(signed_in_program(id, paths, &program).await)
+            }
+        }
+    );
     // "2.1.337 (Claude Code)", "codex-cli 0.174.0": the number is the version.
     let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
     provider.version = said.map(|line| version_in(&line).unwrap_or(line));
     // Antigravity and Grok Build have no command that says whether they are signed in. Antigravity lists its models
     // only when it is, and Grok Build says so above its list.
-    provider.signed_in = if matches!(id, ProviderId::Antigravity | ProviderId::Grok) { listed.is_some() } else { signed_in(id, paths).await };
+    provider.signed_in = authed.unwrap_or_else(|| listed.is_some());
     provider.models = listed.unwrap_or_default();
     provider
 }
@@ -362,22 +393,31 @@ pub async fn sign_out(id: ProviderId, paths: &Paths) -> Result<(), String> {
     tend(command).await.map_err(|why| format!("{} could not be signed out: {why}", facts.name))
 }
 
-/// Asks a CLI whether it is signed in.
-pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
-    let Some(program) = paths.find(facts(id).cli) else { return false };
+async fn signed_in_program(id: ProviderId, paths: &Paths, program: &Path) -> bool {
     match id {
         // `claude auth status` prints {"loggedIn": true, …}.
         ProviderId::Claude => paths
-            .output(&program, &["auth", "status"], QUICK)
+            .output(program, &["auth", "status"], QUICK)
             .await
             .is_some_and(|(succeeded, text)| serde_json::from_str::<Value>(&text).ok().and_then(|status| status["loggedIn"].as_bool()).unwrap_or(succeeded)),
-        ProviderId::Codex => paths.output(&program, &["login", "status"], QUICK).await.is_some_and(|(succeeded, _)| succeeded),
-        ProviderId::Antigravity | ProviderId::Grok => models(id, paths, &program).await.is_some(),
+        ProviderId::Codex => paths.output(program, &["login", "status"], QUICK).await.is_some_and(|(succeeded, _)| succeeded),
+        ProviderId::Antigravity | ProviderId::Grok => models(id, paths, program).await.is_some(),
     }
 }
 
+/// Asks a CLI whether it is signed in.
+pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
+    let Some(program) = paths.find(facts(id).cli) else { return false };
+    signed_in_program(id, paths, &program).await
+}
+
 async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Model>> {
-    let model = |id: &str, label: &str, efforts: Vec<String>| Model { id: id.to_owned(), label: label.to_owned(), efforts };
+    let model = |id: &str, label: &str, efforts: Vec<String>, context_window: Option<u64>| Model {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        efforts,
+        context_window,
+    };
     match id {
         // Claude Code names its newest models by these aliases and has no command that lists them: the one it uses
         // by default first, as the other CLIs list theirs. Each takes the efforts of `claude --effort`.
@@ -386,7 +426,7 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             Some(
                 [("opus", "Opus"), ("fable", "Fable"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
                     .iter()
-                    .map(|(id, label)| model(id, label, efforts()))
+                    .map(|(id, label)| model(id, label, efforts(), None))
                     .collect(),
             )
         }
@@ -403,7 +443,10 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             };
             Some(
                 listed
-                    .filter_map(|entry| Some(model(entry["slug"].as_str()?, entry["display_name"].as_str().or(entry["slug"].as_str())?, efforts(entry))))
+                    .filter_map(|entry| {
+                        let window = entry["context_window"].as_u64().filter(|&n| n > 0);
+                        Some(model(entry["slug"].as_str()?, entry["display_name"].as_str().or(entry["slug"].as_str())?, efforts(entry), window))
+                    })
                     .collect(),
             )
         }
@@ -418,6 +461,25 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
     }
 }
 
+/// Best known context window capacity in tokens for a provider and model: prefers the CLI's own catalog value,
+/// falling back to the maker's standard window until a turn reports `contextWindow` directly.
+pub fn context_window_for(provider: ProviderId, model: &str, catalog: &[Model]) -> u64 {
+    if let Some(found) = catalog.iter().find(|entry| entry.id == model).and_then(|entry| entry.context_window) {
+        return found;
+    }
+    if model.is_empty() || model == DEFAULT {
+        if let Some(first) = catalog.first().and_then(|entry| entry.context_window) {
+            return first;
+        }
+    }
+    match provider {
+        ProviderId::Claude => 200_000,
+        ProviderId::Codex => 272_000,
+        ProviderId::Antigravity => 1_000_000,
+        ProviderId::Grok => 500_000,
+    }
+}
+
 /// What `grok models` prints: a line on how it is signed in, then its models, each after a `-`, or after a `*` for
 /// its default, which comes first here. None when it is not signed in. It does not say which efforts a model takes;
 /// these are the ones every Grok model has.
@@ -429,7 +491,12 @@ fn grok_models(text: &str) -> Option<Vec<Model>> {
     let named = |line: &'_ str, mark: &str| line.strip_prefix(mark)?.split_whitespace().next().map(str::to_owned);
     let mut listed: Vec<(bool, String)> = lines.filter_map(|line| named(line, "* ").map(|id| (false, id)).or(named(line, "- ").map(|id| (true, id)))).collect();
     listed.sort_by_key(|(after, _)| *after);
-    Some(listed.into_iter().map(|(_, id)| Model { label: id.clone(), id, efforts: ["low", "medium", "high"].map(str::to_owned).to_vec() }).collect())
+    Some(
+        listed
+            .into_iter()
+            .map(|(_, id)| Model { label: id.clone(), id, efforts: ["low", "medium", "high"].map(str::to_owned).to_vec(), context_window: None })
+            .collect(),
+    )
 }
 
 /// Parses `agy models` into base models with separate reasoning efforts. Slugs like `gemini-4-neon-high`
@@ -456,10 +523,10 @@ fn agy_models(text: &str) -> Vec<Model> {
                     existing.efforts.push(effort.to_owned());
                 }
             } else {
-                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()] });
+                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()], context_window: None });
             }
         } else {
-            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new() });
+            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new(), context_window: None });
         }
     }
     for model in &mut models {
@@ -772,6 +839,17 @@ fn seconds_of(time: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
 
+/// Token and prompt-cache counts reported by a CLI during or at the end of a turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnUsage {
+    /// Total input tokens filling the context window on the latest model call (including cached tokens).
+    pub context_tokens: u64,
+    /// Input tokens served from the provider's prompt cache on the latest model call.
+    pub cached_tokens: u64,
+    /// Model context window capacity when reported by the CLI (e.g. Claude/Grok `modelUsage.*.contextWindow`).
+    pub context_window: Option<u64>,
+}
+
 /// What a turn says while it runs.
 pub enum Heard {
     /// A few words on what the agent is doing.
@@ -780,6 +858,8 @@ pub enum Heard {
     Did(Did),
     /// How much of the account's usage limits is used.
     Limits(Vec<Limit>),
+    /// Live context window and cache-hit token usage reported during or after a model call.
+    Usage(TurnUsage),
 }
 
 /// One thing an agent did in a turn: something it wrote on the way, a tool it used, what a command printed.
@@ -807,6 +887,17 @@ pub struct Turn<'a> {
 pub struct Reply {
     pub text: String,
     pub session: Option<String>,
+}
+
+/// Result of compacting a CLI session.
+#[derive(Debug, Default, PartialEq)]
+pub struct CompactReply {
+    /// Session id to keep (same session for in-place compaction, or None when replaced by a handoff summary).
+    pub session: Option<String>,
+    /// Post-compaction context usage when reported by the CLI.
+    pub usage: Option<TurnUsage>,
+    /// Optional handoff summary to prepend to the next fresh session when a CLI lacks headless in-place `/compact`.
+    pub handoff: Option<String>,
 }
 
 /// The command line of a turn, and whether the prompt goes in on stdin.
@@ -907,6 +998,10 @@ struct Progress {
     paused: bool,
     /// What the CLI just said of the account's limits.
     limits: Option<Vec<Limit>>,
+    /// Latest per-call token and cache usage to emit to the caller.
+    usage: Option<TurnUsage>,
+    /// Last seen context window size and latest known token count within this turn.
+    last_usage: Option<TurnUsage>,
     /// What the agent did that is not told yet.
     did: Vec<Did>,
     /// The commands whose output is still to come, by the id their CLI gave the call.
@@ -1042,6 +1137,50 @@ fn text_of(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned).filter(|text| !text.is_empty())
 }
 
+fn u64_of(value: &Value, keys: &[&str]) -> u64 {
+    keys.iter().find_map(|key| value[*key].as_u64()).unwrap_or(0)
+}
+
+/// Reads the first positive `contextWindow` reported inside a `modelUsage` object (Claude Code & Grok Build).
+fn model_usage_window(value: &Value) -> Option<u64> {
+    value.as_object()?.values().find_map(|entry| entry["contextWindow"].as_u64().filter(|&n| n > 0))
+}
+
+impl Progress {
+    fn record_usage(&mut self, context_tokens: u64, cached_tokens: u64, context_window: Option<u64>) {
+        let window = context_window.filter(|&n| n > 0).or(self.last_usage.and_then(|u| u.context_window));
+        let next = TurnUsage { context_tokens, cached_tokens: cached_tokens.min(context_tokens), context_window: window };
+        self.last_usage = Some(next);
+        self.usage = Some(next);
+    }
+
+    fn record_window(&mut self, window: u64) {
+        if window == 0 {
+            return;
+        }
+        if let Some(mut prev) = self.last_usage {
+            if prev.context_window != Some(window) {
+                prev.context_window = Some(window);
+                self.last_usage = Some(prev);
+                self.usage = Some(prev);
+            }
+        } else {
+            let next = TurnUsage { context_tokens: 0, cached_tokens: 0, context_window: Some(window) };
+            self.last_usage = Some(next);
+            self.usage = Some(next);
+        }
+    }
+}
+
+/// Extracts context size (`input + cache_read + cache_creation`) and cache-read tokens from an Anthropic/Grok usage block.
+fn additive_usage(usage: &Value) -> Option<(u64, u64)> {
+    let input = u64_of(usage, &["input_tokens", "inputTokens"]);
+    let cache_read = u64_of(usage, &["cache_read_input_tokens", "cacheReadInputTokens", "cache_read_tokens"]);
+    let cache_create = u64_of(usage, &["cache_creation_input_tokens", "cacheCreationInputTokens"]);
+    let total = input + cache_read + cache_create;
+    (total > 0).then_some((total, cache_read))
+}
+
 /// Reads one line of a CLI's event stream. Returns a few words on what the agent is doing, when the line says, and
 /// adds what it did to `progress`.
 fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<String> {
@@ -1049,11 +1188,26 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
         ProviderId::Claude => match event["type"].as_str()? {
             "system" => {
                 progress.session = text_of(&event["session_id"]).or(progress.session.take());
+                if event["subtype"].as_str() == Some("compact_boundary") {
+                    let meta = &event["compact_metadata"];
+                    let post = meta["post_tokens"]
+                        .as_u64()
+                        .or_else(|| meta["postTokens"].as_u64())
+                        .or_else(|| event["postTokens"].as_u64());
+                    if let Some(tokens) = post {
+                        progress.record_usage(tokens, 0, None);
+                    }
+                }
                 None
             }
             "assistant" => {
                 // What a sub-agent of the CLI's own does stays inside the tool call that started it.
                 let own = event["parent_tool_use_id"].is_null();
+                if own {
+                    if let Some((total, cached)) = additive_usage(&event["message"]["usage"]) {
+                        progress.record_usage(total, cached, None);
+                    }
+                }
                 let mut doing = None;
                 for block in event["message"]["content"].as_array()? {
                     match block["type"].as_str() {
@@ -1097,6 +1251,17 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             "result" => {
                 progress.session = text_of(&event["session_id"]).or(progress.session.take());
+                let window = model_usage_window(&event["modelUsage"]);
+                if let Some(window) = window {
+                    progress.record_window(window);
+                }
+                // Only fall back to `result.usage` when no per-call `assistant` usage arrived (since `result.usage`
+                // sums across tool calls within a turn).
+                if progress.last_usage.is_none_or(|u| u.context_tokens == 0) {
+                    if let Some((total, cached)) = additive_usage(&event["usage"]) {
+                        progress.record_usage(total, cached, window);
+                    }
+                }
                 if event["is_error"].as_bool() == Some(true) {
                     progress.error = text_of(&event["result"]).or(text_of(&event["subtype"]));
                 } else {
@@ -1146,6 +1311,17 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 }
                 Some(doing)
             }
+            "turn.completed" => {
+                let usage = &event["usage"];
+                // In Codex JSONL, `input_tokens` already includes `cached_input_tokens`.
+                let input = u64_of(usage, &["input_tokens"]);
+                let cached = u64_of(usage, &["cached_input_tokens"]);
+                let window = usage["model_context_window"].as_u64().or_else(|| event["model_context_window"].as_u64());
+                if input > 0 {
+                    progress.record_usage(input, cached, window);
+                }
+                None
+            }
             "turn.failed" => {
                 progress.error = text_of(&event["error"]["message"]).or(Some("The turn failed.".to_owned()));
                 None
@@ -1164,6 +1340,10 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             "step_update" => {
                 let step = &event["step_update"];
                 progress.session = text_of(&step["conversation_id"]).or(progress.session.take());
+                let usage = step.get("usage").filter(|v| v.is_object()).unwrap_or(&event["usage"]);
+                if let Some((total, cached)) = additive_usage(usage) {
+                    progress.record_usage(total, cached, usage["context_window"].as_u64());
+                }
                 match step["step_type"].as_str()? {
                     "tool" => {
                         progress.told_writing();
@@ -1222,6 +1402,16 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 progress.told();
                 let result = &event["result"];
                 progress.session = text_of(&result["conversation_id"]).or(progress.session.take());
+                let usage = result.get("usage").filter(|v| v.is_object()).unwrap_or(&event["usage"]);
+                let window = usage["context_window"].as_u64().or_else(|| result["context_window"].as_u64());
+                if let Some(window) = window {
+                    progress.record_window(window);
+                }
+                if progress.last_usage.is_none_or(|u| u.context_tokens == 0) {
+                    if let Some((total, cached)) = additive_usage(usage) {
+                        progress.record_usage(total, cached, window);
+                    }
+                }
                 if result["status"].as_str() == Some("SUCCESS") {
                     progress.text = Some(result["response"].as_str().unwrap_or_default().to_owned());
                 } else {
@@ -1284,8 +1474,24 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 }
                 None
             }
+            "usage" => {
+                let usage = event.get("usage").filter(|v| v.is_object()).unwrap_or(event);
+                if let Some((total, cached)) = additive_usage(usage) {
+                    progress.record_usage(total, cached, None);
+                }
+                None
+            }
             "end" => {
                 progress.session = text_of(&event["sessionId"]).or(progress.session.take());
+                let window = model_usage_window(&event["modelUsage"]);
+                if let Some(window) = window {
+                    progress.record_window(window);
+                }
+                if progress.last_usage.is_none_or(|u| u.context_tokens == 0) {
+                    if let Some((total, cached)) = additive_usage(&event["usage"]) {
+                        progress.record_usage(total, cached, window);
+                    }
+                }
                 None
             }
             "error" => {
@@ -1375,58 +1581,94 @@ impl Drop for Running {
     }
 }
 
-fn stop_group(id: u32) {
+#[cfg(target_os = "linux")]
+fn process_parents() -> Vec<(u32, u32)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let mut pairs = Vec::with_capacity(128);
+    let mut path = String::with_capacity(32);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        path.clear();
+        path.push_str("/proc/");
+        path.push_str(name.to_str().unwrap_or_default());
+        path.push_str("/stat");
+        let Ok(stat) = std::fs::read_to_string(&path) else { continue };
+        let Some(end_comm) = stat.rfind(')') else { continue };
+        let mut fields = stat[end_comm + 1..].split_whitespace();
+        let _state = fields.next();
+        if let Some(ppid) = fields.next().and_then(|field| field.parse::<u32>().ok()) {
+            pairs.push((pid, ppid));
+        }
+    }
+    pairs
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_parents() -> Vec<(u32, u32)> {
+    let Ok(output) = std::process::Command::new("ps").args(["-eo", "pid=,ppid="]).output() else { return Vec::new() };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+fn stop_groups(roots: &[u32]) {
+    if roots.is_empty() {
+        return;
+    }
     #[cfg(unix)]
     {
         // Some CLIs (such as Codex unified_exec) spawn shell children in new sessions, so killpg alone
-        // misses them. Walk the process tree first, then signal both descendants and the process group.
+        // misses them. Walk the process tree once for all roots, then signal both descendants and each process group.
+        let pairs = process_parents();
+        let mut seen: HashSet<u32> = roots.iter().copied().collect();
+        let mut queue: Vec<u32> = roots.to_vec();
         let mut descendants = Vec::new();
-        if let Ok(output) = std::process::Command::new("ps").args(["-eo", "pid=,ppid="]).output() {
-            let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| {
-                    let mut parts = line.split_whitespace();
-                    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-                })
-                .collect();
-            let mut queue = vec![id];
-            while let Some(parent) = queue.pop() {
-                for &(child, ppid) in &pairs {
-                    if ppid == parent && child != id && !descendants.contains(&child) {
-                        descendants.push(child);
-                        queue.push(child);
-                    }
+        while let Some(parent) = queue.pop() {
+            for &(child, ppid) in &pairs {
+                if ppid == parent && seen.insert(child) {
+                    descendants.push(child);
+                    queue.push(child);
                 }
             }
         }
-        // SAFETY: `kill` / `killpg` only send SIGKILL to the CLI process group and its descendants.
+        // SAFETY: `kill` / `killpg` only send SIGKILL to the CLI process groups and their descendants.
         unsafe {
             for child in descendants {
                 libc::kill(child as libc::pid_t, libc::SIGKILL);
             }
-            libc::killpg(id as libc::pid_t, libc::SIGKILL);
+            for &id in roots {
+                libc::killpg(id as libc::pid_t, libc::SIGKILL);
+            }
         }
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &id.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let mut command = std::process::Command::new("taskkill");
+        command.args(["/F", "/T"]);
+        for &id in roots {
+            command.arg("/PID").arg(id.to_string());
+        }
+        let _ = command.creation_flags(CREATE_NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = id;
+    let _ = roots;
+}
+
+fn stop_group(id: u32) {
+    stop_groups(&[id]);
 }
 
 /// Stops every CLI still running. Called as the engine exits.
 pub fn stop_all() {
-    for id in std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())) {
-        stop_group(id);
-    }
+    let ids = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    stop_groups(&ids);
 }
 
 /// Runs one turn to its end. `heard` gets what the agent is doing as it goes, each thing it did, and what its CLI says of
@@ -1470,6 +1712,9 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         if let Some(limits) = progress.limits.take() {
             heard(Heard::Limits(limits));
         }
+        if let Some(usage) = progress.usage.take() {
+            heard(Heard::Usage(usage));
+        }
     }
     progress.rest().into_iter().for_each(|did| heard(Heard::Did(did)));
     let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
@@ -1483,6 +1728,136 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         Some(text) if !text.trim().is_empty() => Ok(Reply { text: text.trim().to_owned(), session: progress.session }),
         _ if status.success() => Err(format!("{} ended its turn without an answer.", facts.name)),
         _ => Err(format!("{} could not run: {}", facts.name, clip_end(&complaints))),
+    }
+}
+
+const COMPACT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Compacts a saved CLI session using the CLI's own compaction mechanism (Claude `/compact`, Codex app-server
+/// `thread/compact/start`, Grok `/compact`), or summarizes into a clean handoff for Antigravity which does not
+/// accept slash commands in `stream-json`.
+pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &str, access: Access, folder: &Path, session: &str) -> Result<CompactReply, String> {
+    let facts = facts(provider);
+    let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
+    if !folder.is_dir() {
+        return Err(format!("The folder {} is not there.", folder.display()));
+    }
+    match provider {
+        ProviderId::Claude | ProviderId::Grok => {
+            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact" };
+            let (arguments, prompt_on_stdin) = arguments(&turn);
+            let mut command = paths.command(&program);
+            command.args(arguments).current_dir(folder);
+            if prompt_on_stdin {
+                command.stdin(Stdio::piped());
+            }
+            #[cfg(unix)]
+            command.process_group(0);
+            let mut child = command.spawn().map_err(|error| format!("{} could not start compaction: {error}.", facts.name))?;
+            let running = Running::of(&child);
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"/compact").await;
+            }
+            let mut complaints = child.stderr.take().expect("stderr is piped");
+            let complaints = tokio::spawn(async move {
+                let mut text = String::new();
+                let _ = complaints.read_to_string(&mut text).await;
+                text
+            });
+            let mut progress = Progress { folder: folder.to_owned(), ..Progress::default() };
+            let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+            let drain = async {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+                    read(provider, &event, &mut progress);
+                }
+            };
+            tokio::time::timeout(COMPACT_TIMEOUT, drain).await.map_err(|_| format!("{} took too long to compact.", facts.name))?;
+            let status = child.wait().await.map_err(|error| format!("{} stopped while compacting: {error}.", facts.name))?;
+            running.ended();
+            let complaints = complaints.await.unwrap_or_default();
+            if let Some(error) = progress.error {
+                return Err(format!("{} could not compact: {}", facts.name, clip_end(&error)));
+            }
+            if !status.success() {
+                return Err(format!("{} could not compact: {}", facts.name, clip_end(&complaints)));
+            }
+            Ok(CompactReply {
+                session: progress.session.or_else(|| Some(session.to_owned())),
+                usage: progress.last_usage,
+                handoff: None,
+            })
+        }
+        ProviderId::Codex => {
+            let client = json!({"name": "umbratic", "title": "Umbratic", "version": env!("CARGO_PKG_VERSION")});
+            let mut command = paths.command(&program);
+            command.args(["app-server"]).current_dir(folder).stdin(Stdio::piped()).stderr(Stdio::null());
+            #[cfg(unix)]
+            command.process_group(0);
+            let mut child = command.spawn().map_err(|error| format!("Codex could not start compaction: {error}."))?;
+            let running = Running::of(&child);
+            let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+                return Err("Codex could not open compaction channel.".to_owned());
+            };
+            let mut lines = BufReader::new(stdout).lines();
+            let requests = [
+                json!({"method": "initialize", "id": 0, "params": {"clientInfo": client}}),
+                json!({"method": "initialized", "params": {}}),
+                json!({"method": "thread/resume", "id": 1, "params": {"threadId": session}}),
+                json!({"method": "thread/compact/start", "id": 2, "params": {"threadId": session}}),
+            ];
+            let talk = async {
+                for request in &requests {
+                    stdin.write_all(format!("{request}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+                    if let Some(id) = request.get("id").filter(|v| !v.is_null()) {
+                        loop {
+                            let line = lines.next_line().await.map_err(|e| e.to_string())?.ok_or_else(|| "Codex closed before compacting.".to_owned())?;
+                            let Ok(reply) = serde_json::from_str::<Value>(&line) else { continue };
+                            if reply.get("id") == Some(id) {
+                                if let Some(err) = reply.get("error").filter(|v| !v.is_null()) {
+                                    let msg = err["message"].as_str().unwrap_or("compaction failed");
+                                    return Err(format!("Codex could not compact: {msg}"));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Wait for compaction turn completion notification.
+                while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                    let method = msg["method"].as_str().unwrap_or_default();
+                    if method == "turn/completed" || (method == "item/completed" && msg["params"]["item"]["type"].as_str() == Some("contextCompaction")) {
+                        break;
+                    }
+                    if method == "error" || method == "turn/failed" {
+                        let text = msg["params"]["error"]["message"].as_str().or(msg["params"]["message"].as_str()).unwrap_or("compaction failed");
+                        return Err(format!("Codex could not compact: {text}"));
+                    }
+                }
+                Ok::<(), String>(())
+            };
+            let result = tokio::time::timeout(COMPACT_TIMEOUT, talk)
+                .await
+                .map_err(|_| "Codex took too long to compact.".to_owned())?;
+            drop(stdin);
+            drop(running);
+            result?;
+            Ok(CompactReply { session: Some(session.to_owned()), usage: None, handoff: None })
+        }
+        ProviderId::Antigravity => {
+            // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
+            // start a clean session carrying that summary forward on the next turn.
+            let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
+            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt };
+            let reply = run(paths, turn, |_| {}).await?;
+            let approx = (reply.text.chars().count() as u64 / 4).max(1);
+            Ok(CompactReply {
+                session: None,
+                usage: Some(TurnUsage { context_tokens: approx, cached_tokens: 0, context_window: None }),
+                handoff: Some(reply.text),
+            })
+        }
     }
 }
 
@@ -2084,5 +2459,69 @@ mod tests {
                 ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", &[][..]),
             ]
         );
+    }
+
+    #[test]
+    fn context_usage_is_read_live_for_every_cli() {
+        // Claude: per-call assistant usage (additive input + cache_read + cache_creation) + modelUsage.contextWindow,
+        // and compact_boundary updates post_tokens.
+        let (claude, _) = feed(
+            ProviderId::Claude,
+            &[
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {
+                    "usage": {"input_tokens": 1200, "cache_read_input_tokens": 45_000, "cache_creation_input_tokens": 1800},
+                    "content": [{"type": "text", "text": "Done."}]
+                }}),
+                json!({"type": "result", "session_id": "s-1", "result": "Done.",
+                    "usage": {"input_tokens": 99_999},
+                    "modelUsage": {"claude-opus": {"contextWindow": 1_000_000}}}),
+            ],
+        );
+        assert_eq!(
+            claude.last_usage,
+            Some(TurnUsage { context_tokens: 48_000, cached_tokens: 45_000, context_window: Some(1_000_000) })
+        );
+
+        let (compacted, _) = feed(
+            ProviderId::Claude,
+            &[json!({"type": "system", "subtype": "compact_boundary", "session_id": "s-1", "compact_metadata": {"post_tokens": 6_400}})],
+        );
+        assert_eq!(compacted.last_usage, Some(TurnUsage { context_tokens: 6_400, cached_tokens: 0, context_window: None }));
+
+        // Codex: turn.completed input_tokens already includes cached_input_tokens.
+        let (codex, _) = feed(
+            ProviderId::Codex,
+            &[json!({"type": "turn.completed", "usage": {"input_tokens": 64_000, "cached_input_tokens": 52_000, "model_context_window": 272_000}})],
+        );
+        assert_eq!(codex.last_usage, Some(TurnUsage { context_tokens: 64_000, cached_tokens: 52_000, context_window: Some(272_000) }));
+
+        // Antigravity: step_update live usage (additive input + cache_read).
+        let (agy, _) = feed(
+            ProviderId::Antigravity,
+            &[json!({"event": "step_update", "step_update": {
+                "step_type": "agent_response", "step_index": 0, "text_delta": "Hi",
+                "usage": {"input_tokens": 3_000, "cache_read_tokens": 27_000, "context_window": 1_000_000}
+            }})],
+        );
+        assert_eq!(agy.last_usage, Some(TurnUsage { context_tokens: 30_000, cached_tokens: 27_000, context_window: Some(1_000_000) }));
+
+        // Grok: live usage event + end.modelUsage.contextWindow.
+        let (grok, _) = feed(
+            ProviderId::Grok,
+            &[
+                json!({"type": "usage", "input_tokens": 2_000, "cache_read_input_tokens": 18_000, "cache_creation_input_tokens": 500}),
+                json!({"type": "end", "sessionId": "g-1", "modelUsage": {"grok-code": {"contextWindow": 500_000}}}),
+            ],
+        );
+        assert_eq!(grok.last_usage, Some(TurnUsage { context_tokens: 20_500, cached_tokens: 18_000, context_window: Some(500_000) }));
+
+        // Catalog lookup prefers model-specific window, then default model's window, then provider fallback.
+        let catalog = vec![
+            Model { id: "gpt-default".into(), label: "GPT".into(), efforts: vec![], context_window: Some(272_000) },
+            Model { id: "gpt-big".into(), label: "GPT Big".into(), efforts: vec![], context_window: Some(500_000) },
+        ];
+        assert_eq!(context_window_for(ProviderId::Codex, "gpt-big", &catalog), 500_000);
+        assert_eq!(context_window_for(ProviderId::Codex, DEFAULT, &catalog), 272_000);
+        assert_eq!(context_window_for(ProviderId::Claude, DEFAULT, &[]), 200_000);
     }
 }

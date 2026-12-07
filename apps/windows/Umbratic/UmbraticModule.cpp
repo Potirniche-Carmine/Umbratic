@@ -104,6 +104,12 @@ void UmbraticWindowModule::SetCursor(std::string kind) noexcept {
   });
 }
 
+void UmbraticWindowModule::WindowReady() noexcept {
+  context.UIDispatcher().Post([]() {
+    RevealWindow();
+  });
+}
+
 void UmbraticWindowModule::StartDictation() noexcept {
   context.UIDispatcher().Post([]() {
     if (!mainWindow || GetForegroundWindow() != mainWindow) return;

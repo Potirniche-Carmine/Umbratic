@@ -6,6 +6,8 @@
 //! from the launch's key and those bytes (HKDF-SHA256), and every later frame is AES-256-GCM under a counter. A
 //! frame that does not open ends the connection, so a program without the key can neither read nor say anything.
 
+use std::borrow::Cow;
+
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
@@ -16,6 +18,24 @@ pub const VERSION: u64 = 1;
 const FROM_INTERFACE: &[u8] = b"umbratic interface";
 const FROM_ENGINE: &[u8] = b"umbratic engine";
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+const UNHEX: [u8; 256] = {
+    let mut table = [0xffu8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        table[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut i = 0u8;
+    while i < 6 {
+        table[(b'a' + i) as usize] = 10 + i;
+        table[(b'A' + i) as usize] = 10 + i;
+        i += 1;
+    }
+    table
+};
+
 fn random() -> [u8; 32] {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("the system has no source of random numbers");
@@ -23,30 +43,67 @@ fn random() -> [u8; 32] {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 0x0f) as usize]);
+    }
+    // SAFETY: every byte pushed comes from the ASCII table `HEX`.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    let digit = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
-    let text = text.as_bytes();
-    text.len().is_multiple_of(2).then(|| text.chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect())?
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = UNHEX[pair[0] as usize];
+        let lo = UNHEX[pair[1] as usize];
+        if (hi | lo) & 0xf0 != 0 {
+            return None;
+        }
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
 }
 
 /// JSON with every character outside ASCII written as `\uXXXX`, so the interface needs no UTF-8 decoder.
-fn ascii(json: &str) -> String {
+fn ascii(json: &str) -> Cow<'_, str> {
     if json.is_ascii() {
-        return json.to_owned();
+        return Cow::Borrowed(json);
     }
-    let mut plain = String::with_capacity(json.len() + 16);
-    for character in json.chars() {
-        if character.is_ascii() {
-            plain.push(character);
-        } else {
-            let mut units = [0u16; 2];
-            plain.extend(character.encode_utf16(&mut units).iter().map(|unit| format!("\\u{unit:04x}")));
+    let bytes = json.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 32);
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] < 0x80 {
+            i += 1;
+            continue;
         }
+        if start < i {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        let ch = json[i..].chars().next().expect("valid utf-8 boundary");
+        let mut units = [0u16; 2];
+        for &unit in ch.encode_utf16(&mut units).iter() {
+            out.push(b'\\');
+            out.push(b'u');
+            out.push(HEX[((unit >> 12) & 0x0f) as usize]);
+            out.push(HEX[((unit >> 8) & 0x0f) as usize]);
+            out.push(HEX[((unit >> 4) & 0x0f) as usize]);
+            out.push(HEX[(unit & 0x0f) as usize]);
+        }
+        i += ch.len_utf8();
+        start = i;
     }
-    plain
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    // SAFETY: only ASCII bytes from `json` and ASCII `\uXXXX` escapes were pushed.
+    Cow::Owned(unsafe { String::from_utf8_unchecked(out) })
 }
 
 /// The key of one launch of the engine.
@@ -104,7 +161,8 @@ pub struct Sealer {
 
 impl Sealer {
     pub fn seal(&mut self, json: &str) -> String {
-        let sealed = self.cipher.encrypt(Nonce::from_slice(&nonce(self.sent)), ascii(json).as_bytes()).expect("a frame is far below what AES-GCM can seal");
+        let plain = ascii(json);
+        let sealed = self.cipher.encrypt(Nonce::from_slice(&nonce(self.sent)), plain.as_bytes()).expect("a frame is far below what AES-GCM can seal");
         self.sent += 1;
         hex(&sealed)
     }

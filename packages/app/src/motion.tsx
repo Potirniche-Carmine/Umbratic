@@ -1,8 +1,11 @@
 import React, {useEffect, useRef, useState, type ReactNode} from 'react';
 import {AccessibilityInfo, Animated, Easing, type StyleProp, type ViewStyle} from 'react-native';
-import {web} from './host';
+import {macos} from './host';
 
-export const NATIVE_DRIVER = !web;
+// Native driver is used on macOS only: web has no native driver, and React Native Windows (Paper) applies static
+// `UIElement.TransformMatrix` on top of Composition `Translation`/`Scale`, which doubles animated transforms when
+// views mount with a non-zero offset or re-render.
+export const NATIVE_DRIVER = macos;
 export const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
 export const EASE_IN_OUT = Easing.bezier(0.77, 0, 0.175, 1);
 export const DURATION = {press: 120, tip: 125, menu: 160, modal: 200, exit: 140, settings: 180} as const;
@@ -105,20 +108,22 @@ export function Appear({origin, from = 0.96, offsetY = 0, response = SPRING.popo
   return <Animated.View {...rest} style={[style, {opacity, ...(transform.length ? {transform} : null), transformOrigin: origin}]}>{children}</Animated.View>;
 }
 
-/** Something new in a list, as it arrives: a short fade, rising a few points into its place. */
-export function Arrive({fresh, children}: {fresh: boolean; children: ReactNode}) {
+function ArriveAnimated({children}: {children: ReactNode}) {
   const reduce = useReducedMotion();
-  const moves = useRef(fresh).current;
-  const shown = useRef(new Animated.Value(moves ? 0 : 1)).current;
+  const shown = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    if (!moves) return;
     const arriving = Animated.timing(shown, {toValue: 1, duration: 160, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
     arriving.start();
     return () => arriving.stop();
-  }, [moves, shown]);
-  if (!moves) return <>{children}</>;
+  }, [shown]);
   const rise = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [5, 0]});
   return <Animated.View style={reduce ? {opacity: shown} : {opacity: shown, transform: [{translateY: rise}]}}>{children}</Animated.View>;
+}
+
+/** Something new in a list, as it arrives: a short fade, rising a few points into its place. */
+export function Arrive({fresh, children}: {fresh: boolean; children: ReactNode}) {
+  const moves = useRef(fresh).current;
+  return moves ? <ArriveAnimated>{children}</ArriveAnimated> : <>{children}</>;
 }
 
 /** Opacity-only fade for modal backdrops: enters in 160ms and exits in 130ms on the compositor. */

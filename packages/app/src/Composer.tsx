@@ -1,6 +1,7 @@
-import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState} from 'react';
+import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {AvatarStack, CircleFill} from './Avatar';
+import {ContextRing, contextRingMetrics} from './ContextRing';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
 import {canDictate, cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
@@ -47,6 +48,10 @@ export type ComposerProps = {
   onAskLimits?: (id: ProviderId) => void;
   /** Opens a CLI's page in Settings: a click on its usage ring. */
   onOpenProvider?: (id: ProviderId) => void;
+  /** Compacts the lead's saved CLI session for this workstream. */
+  onCompact?: () => void;
+  /** Clears saved CLI sessions for this workstream so the next turn starts fresh. */
+  onNewSession?: () => void;
   /** Persisted horizontal width from Settings, if the person dragged the sides. */
   savedWidth?: number | null;
   /** Called on drag release to persist the chosen horizontal width in SQLite Settings. */
@@ -185,7 +190,7 @@ function PlusMenu(props: PlusMenuProps) {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   workstream, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, leadActions, onAskLimits, onOpenProvider, savedWidth, onSaveWidth, onTeamEditor,
+  onPickFile, onPickFolder, leadActions, onAskLimits, onOpenProvider, onCompact, onNewSession, savedWidth, onSaveWidth, onTeamEditor,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -200,9 +205,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [micHovered, setMicHovered] = useState(false);
   const [dictating, setDictating] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [width, setWidth] = useState(0);
   const [teamAnchor, setTeamAnchor] = useState<Rect | null>(null);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
+  const [contextOpen, setContextOpen] = useState(false);
   const input = useRef<TextInput>(null);
   const box = useRef<View>(null);
   const plus = useRef<View>(null);
@@ -228,10 +233,30 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const rawMaxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(minBoxWidth, trayAvailable - 36));
   const wantedBoxWidth = Math.min(rawMaxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
   const metrics = onAskLimits ? ringMetrics(trayAvailable, activeCount, wantedBoxWidth) : null;
-  const inlineRings = !!metrics && !metrics.floating;
-  const maxBoxWidth = inlineRings ? Math.max(minBoxWidth, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - metrics!.total - 52)) : rawMaxBoxWidth;
+  const contextMetrics = workstream.context && onCompact && onNewSession ? contextRingMetrics(trayAvailable, metrics, wantedBoxWidth) : null;
+  const inlineLeft = !!metrics && !metrics.floating;
+  const inlineRight = !!contextMetrics && !contextMetrics.floating;
+  const inlineRings = inlineLeft || inlineRight;
+  const inlineReserved = (inlineLeft ? metrics!.total + 12 : 0) + (inlineRight ? contextMetrics!.size + 12 : 0) + 40;
+  const maxBoxWidth = inlineRings ? Math.max(minBoxWidth, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - inlineReserved)) : rawMaxBoxWidth;
   const shownWidth = Math.min(maxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
-  const mirrorWidth = width > 0 ? width : Math.max(120, shownWidth - 28);
+
+  // Web <textarea> cannot auto-grow from minHeight/maxHeight alone: measure its own scrollHeight synchronously before
+  // paint so line wraps expand immediately with zero mirror mismatch or frame lag. Desktop hosts (Windows/macOS)
+  // measure TextInput natively in Yoga via minHeight/maxHeight in the same layout pass.
+  useLayoutEffect(() => {
+    if (!web) return;
+    const node = input.current as unknown as {scrollHeight?: number; scrollTop?: number; style?: {height: string; overflowY: string}} | null;
+    if (!node || typeof node.scrollHeight !== 'number' || !node.style) return;
+    const prevScroll = node.scrollTop ?? 0;
+    node.style.height = '0px';
+    const measured = node.scrollHeight;
+    const next = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, measured));
+    node.style.height = `${next}px`;
+    node.style.overflowY = measured > MAX_HEIGHT ? 'auto' : 'hidden';
+    if (measured > MAX_HEIGHT && typeof node.scrollTop === 'number') node.scrollTop = prevScroll;
+    setHeight(prev => (prev === next ? prev : next));
+  }, [draft, shownWidth]);
 
   const dragStartWidth = useRef(COMPOSER_WIDTH);
   const shownWidthRef = useRef(shownWidth);
@@ -241,49 +266,83 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const inlineRingsRef = useRef(inlineRings);
   inlineRingsRef.current = inlineRings;
   const lastDraggedWidth = useRef<number | null>(null);
+  const pendingDragWidth = useRef<number | null>(null);
+  const dragRaf = useRef<number | null>(null);
+  const pendingTrayWidth = useRef<number | null>(null);
+  const trayRaf = useRef<number | null>(null);
   const onSaveWidthRef = useRef(onSaveWidth);
   onSaveWidthRef.current = onSaveWidth;
+
+  const onTrayLayout = useCallback((event: {nativeEvent: {layout: {width: number}}}) => {
+    const next = Math.round(event.nativeEvent.layout.width);
+    if (next <= 0 || next === pendingTrayWidth.current) return;
+    pendingTrayWidth.current = next;
+    if (trayRaf.current === null) {
+      trayRaf.current = requestAnimationFrame(() => {
+        trayRaf.current = null;
+        const measured = pendingTrayWidth.current;
+        if (measured !== null) setTrayWidth(prev => (prev === measured ? prev : measured));
+      });
+    }
+  }, []);
 
   useHoverCursor('col-resize', sideHovered !== null);
   useEffect(() => () => {
     lockDragCursor(null);
+    if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
+    if (trayRaf.current !== null) cancelAnimationFrame(trayRaf.current);
     dictationSessionRef.current++;
     stopDictationRef.current?.();
     stopDictationRef.current = null;
   }, []);
 
-  const makeSidePan = (side: 'left' | 'right') => PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
-    onPanResponderGrant: () => {
-      dragStartWidth.current = shownWidthRef.current;
-      lastDraggedWidth.current = shownWidthRef.current;
-      setResizingX(side);
-      lockDragCursor('col-resize');
-    },
-    onPanResponderMove: (_, g) => {
-      const factor = inlineRingsRef.current ? 1 : 2;
-      const delta = side === 'right' ? g.dx * factor : -g.dx * factor;
-      const next = Math.round(Math.max(MIN_COMPOSER_WIDTH, Math.min(maxWidthRef.current, dragStartWidth.current + delta)));
-      lastDraggedWidth.current = next;
-      setUserWidth(next);
-    },
-    onPanResponderRelease: () => {
+  const makeSidePan = (side: 'left' | 'right') => {
+    const flushDrag = () => {
+      dragRaf.current = null;
+      const target = pendingDragWidth.current;
+      if (target !== null) setUserWidth(prev => (prev === target ? prev : target));
+    };
+    const finish = () => {
+      if (dragRaf.current !== null) {
+        cancelAnimationFrame(dragRaf.current);
+        flushDrag();
+      }
+      pendingDragWidth.current = null;
       setResizingX(null);
       lockDragCursor(null);
       if (lastDraggedWidth.current !== null) onSaveWidthRef.current?.(lastDraggedWidth.current);
-    },
-    onPanResponderTerminate: () => {
-      setResizingX(null);
-      lockDragCursor(null);
-      if (lastDraggedWidth.current !== null) onSaveWidthRef.current?.(lastDraggedWidth.current);
-    },
-  });
+    };
+    return PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        dragStartWidth.current = shownWidthRef.current;
+        lastDraggedWidth.current = shownWidthRef.current;
+        pendingDragWidth.current = shownWidthRef.current;
+        setResizingX(side);
+        lockDragCursor('col-resize');
+      },
+      onPanResponderMove: (_, g) => {
+        const factor = inlineRingsRef.current ? 1 : 2;
+        const delta = side === 'right' ? g.dx * factor : -g.dx * factor;
+        const next = Math.round(Math.max(MIN_COMPOSER_WIDTH, Math.min(maxWidthRef.current, dragStartWidth.current + delta)));
+        if (next === pendingDragWidth.current) return;
+        pendingDragWidth.current = next;
+        lastDraggedWidth.current = next;
+        if (dragRaf.current === null) {
+          dragRaf.current = requestAnimationFrame(flushDrag);
+        }
+      },
+      onPanResponderRelease: finish,
+      onPanResponderTerminate: finish,
+    });
+  };
   const panLeft = useMemo(() => makeSidePan('left'), []);
   const panRight = useMemo(() => makeSidePan('right'), []);
 
   useEffect(() => { drafts.set(workstream.id, draft); }, [workstream.id, draft]);
-  useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor); }, [teamAnchor, plusAnchor, onTeamEditor]);
+  useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor || contextOpen); }, [teamAnchor, plusAnchor, contextOpen, onTeamEditor]);
   useEffect(() => () => onTeamEditor?.(false), [onTeamEditor]);
   useImperativeHandle(ref, () => ({
     focus: () => input.current?.focus(),
@@ -458,13 +517,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const leadAgent = workstream.team.agents.find(agent => agent.role === 'lead') ?? workstream.team.agents[0];
   const leadProvider = leadAgent ? providers.find(provider => provider.id === leadAgent.provider) : undefined;
   const leadName = leadProvider?.agent ?? leadAgent?.name ?? 'Lead';
+  const leadModelLabel = leadAgent?.model && leadAgent.model !== 'default'
+    ? (leadProvider?.models.find(model => model.id === leadAgent.model)?.label ?? leadAgent.model)
+    : undefined;
   const dictateAvailable = canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const working = workstream.working;
   const empty = !draft.trim();
   const wideEnoughToResizeX = maxBoxWidth > MIN_COMPOSER_WIDTH + 20;
 
-  return <View style={[styles.wrap, inlineRings && styles.wrapRow]} onLayout={event => setTrayWidth(event.nativeEvent.layout.width)}>
+  return <View style={[styles.wrap, inlineRings && styles.wrapRow]} onLayout={onTrayLayout}>
     {onAskLimits && metrics && <LimitRings team={workstream.team} providers={providers} availableWidth={trayAvailable} composerWidth={shownWidth} onAsk={onAskLimits}
       onOpen={id => onOpenProvider?.(id)} />}
     <View ref={box} style={[styles.box, {width: shownWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
@@ -476,12 +538,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight, cursorStyle('col-resize')]}>
         <SideGrip active={sideHovered === 'right' || resizingX === 'right'} />
       </View>}
-      {/* The draft again, unseen, at the field's width: its height is the field's, up to eight lines. */}
-      <View style={[styles.mirror, {width: mirrorWidth}]} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-        <Text style={styles.mirrorText} onLayout={event => setHeight(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(event.nativeEvent.layout.height) + 2)))}>
-          {`${draft}\u200b`}
-        </Text>
-      </View>
       <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder="Message the lead…"
         placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
         accessibilityLabel="Message to the lead"
@@ -489,9 +545,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         onSelectionChange={event => { caretRef.current = event.nativeEvent.selection.end; if (selection) setSelection(undefined); }}
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         onKeyPress={onKeyPress} {...desktopKeys}
-        onLayout={event => setWidth(event.nativeEvent.layout.width)}
-        scrollEnabled={macos || shownHeight >= MAX_HEIGHT}
-        style={[styles.text, styles.input, {height: shownHeight}]} />
+        scrollEnabled={desktop || shownHeight >= MAX_HEIGHT}
+        style={[styles.text, styles.input, desktop ? styles.inputDesktop : {height: shownHeight}]} />
       <View style={styles.row}>
         <View ref={plus} collapsable={false}>
           <Tip text="Add files, folder, or actions">
@@ -540,6 +595,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           </Hoverable></Tip>}
       </View>
     </View>
+    {workstream.context && contextMetrics && onCompact && onNewSession && (
+      <ContextRing context={workstream.context} leadName={leadName} modelLabel={leadModelLabel} working={working}
+        metrics={contextMetrics} onCompact={onCompact} onNewSession={onNewSession} onOpenChange={setContextOpen} />
+    )}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
     {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} onChange={onSetTeam} onClose={closeTeam} />}
@@ -557,10 +616,9 @@ const useStyles = themed(colors => StyleSheet.create({
   sideRight: {right: -5},
   sideGrip: {width: 3, height: 24, borderRadius: 1.5, backgroundColor: colors.muted},
   text: {fontSize: 15, lineHeight: LINE, color: colors.text},
-  mirrorText: {fontSize: 15, lineHeight: LINE, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, color: colors.text},
-  mirror: {position: 'absolute', opacity: 0, left: 12, top: 12},
   input: {marginTop: 0, marginHorizontal: 12, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
     backgroundColor: 'transparent', borderWidth: 0},
+  inputDesktop: {minHeight: MIN_HEIGHT, maxHeight: MAX_HEIGHT},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 28, marginTop: 10, marginBottom: 8, paddingHorizontal: 10},
   plus: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   team: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 28, borderRadius: 14, paddingLeft: 3, paddingRight: 10, backgroundColor: colors.fill, flexShrink: 1},

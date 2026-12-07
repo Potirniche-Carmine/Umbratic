@@ -45,29 +45,73 @@ async fn run() -> Result<(), String> {
     let engine = Engine::start(&data_folder(), owned)?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| format!("Port {port} on this computer cannot be used: {error}."))?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
-    println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex()}));
+    println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex(), "theme": engine.initial_theme()}));
     if web.is_some() {
         eprintln!("Umbratic is at http://127.0.0.1:{port}/#{}", key.hex());
     }
     // The app that started the engine has its address at once; finding the CLIs takes a moment longer, and asking
     // for their newest versions longer still.
-    tokio::spawn(engine.clone().keep_looking_for_updates());
+    let background = tokio::spawn(engine.clone().keep_looking_for_updates());
 
     let closed = async {
-        let mut stdin = tokio::io::stdin();
-        let mut ignored = [0u8; 256];
-        while owned && matches!(stdin.read(&mut ignored).await, Ok(read) if read > 0) {}
-        if !owned {
+        if owned {
+            wait_stdin_closed().await;
+        } else {
             std::future::pending::<()>().await;
         }
     };
-    tokio::select! {
-        served = server::serve(engine, listener, key, web) => served.map_err(|error| error.to_string())?,
-        _ = closed => {}
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminated() => {}
+    let result = tokio::select! {
+        served = server::serve(engine, listener, key, web) => served.map_err(|error| error.to_string()),
+        _ = closed => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = terminated() => Ok(()),
+    };
+    background.abort();
+    let _ = background.await;
+    result
+}
+
+#[cfg(unix)]
+async fn wait_stdin_closed() {
+    use tokio::io::unix::AsyncFd;
+    // Wait on pipe stdin directly via epoll/kqueue instead of occupying a blocking thread pool worker.
+    let flags = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL) };
+    if flags >= 0 && unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0 {
+        // SAFETY: `STDIN_FILENO` stays valid and open for the lifetime of this task and nothing else reads or closes it.
+        if let Ok(fd) = unsafe { AsyncFd::register_with_interest(libc::STDIN_FILENO, tokio::io::Interest::READABLE) } {
+            let mut buf = [0u8; 256];
+            loop {
+                let Ok(mut guard) = fd.readable().await else { return };
+                loop {
+                    let read = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+                    if read == 0 {
+                        return;
+                    }
+                    if read < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            guard.clear_ready();
+                            break;
+                        }
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
     }
-    Ok(())
+    let mut stdin = tokio::io::stdin();
+    let mut ignored = [0u8; 256];
+    while matches!(stdin.read(&mut ignored).await, Ok(read) if read > 0) {}
+}
+
+#[cfg(not(unix))]
+async fn wait_stdin_closed() {
+    let mut stdin = tokio::io::stdin();
+    let mut ignored = [0u8; 256];
+    while matches!(stdin.read(&mut ignored).await, Ok(read) if read > 0) {}
 }
 
 #[cfg(unix)]
@@ -90,10 +134,10 @@ async fn main() -> ExitCode {
     // Whatever the teams' CLIs were doing ends with the engine.
     providers::stop_all();
     match ended {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => std::process::exit(0),
         Err(error) => {
             eprintln!("{error}");
-            ExitCode::FAILURE
+            std::process::exit(1);
         }
     }
 }

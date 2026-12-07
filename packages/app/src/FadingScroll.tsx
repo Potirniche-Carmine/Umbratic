@@ -11,7 +11,7 @@ const ABOVE = 22;
 const BELOW = 72;
 
 /** The surface's colour thinning out to nothing over `height`, from the edge the content runs under. */
-function Fade({colour, width, height, up}: {colour: string; width: number; height: number; up?: boolean}) {
+const Fade = React.memo(function Fade({colour, width, height, up}: {colour: string; width: number; height: number; up?: boolean}) {
   const id = `fade${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
   if (width <= 0) return null;
   // Eased, so the content dissolves rather than meeting a visible band.
@@ -24,7 +24,7 @@ function Fade({colour, width, height, up}: {colour: string; width: number; heigh
     </Defs>
     <Rect x="0" y="0" width={width} height={height} fill={`url(#${id})`} />
   </Svg>;
-}
+});
 
 /**
  * A scrolling column on a surface. Where there is more above or below, the content dissolves into the surface instead
@@ -39,8 +39,14 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
   const reduced = useReducedMotion();
   const scroll = useRef<ScrollView>(null);
   const at = useRef({y: 0, height: 0, content: 0});
-  const [frameWidth, setFrameWidth] = useState(0);
+  // Keep fade SVG width bucketed (560px covers the entire right-sidebar range) and clipped by `overflow: 'hidden'`
+  // so resizing the panel never re-renders FadingScroll or reallocates Direct2D SVG surfaces on Windows.
+  const [fadeWidth, setFadeWidth] = useState(560);
   const [more, setMore] = useState({above: false, below: false});
+  const seenAbove = useRef(false);
+  const seenBelow = useRef(false);
+  if (more.above) seenAbove.current = true;
+  if (more.below) seenBelow.current = true;
   const above = useRef(new Animated.Value(0)).current;
   const below = useRef(new Animated.Value(0)).current;
   const look = () => {
@@ -49,11 +55,13 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     setMore(now => (now.above === next.above && now.below === next.below ? now : next));
   };
   useEffect(() => {
+    if (!seenAbove.current) return;
     const anim = Animated.timing(above, {toValue: more.above ? 1 : 0, duration: 150, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
     anim.start();
     return () => anim.stop();
   }, [above, more.above]);
   useEffect(() => {
+    if (!seenBelow.current) return;
     const anim = Animated.timing(below, {toValue: more.below ? 1 : 0, duration: 150, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
     anim.start();
     return () => anim.stop();
@@ -62,7 +70,12 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     if (onward === 'end') scroll.current?.scrollToEnd({animated: !reduced});
     else scroll.current?.scrollTo({y: at.current.y + Math.max(120, at.current.height - BELOW - 24), animated: !reduced});
   };
-  return <View style={styles.frame} onLayout={event => setFrameWidth(Math.ceil(event.nativeEvent.layout.width))}>
+  return <View style={styles.frame} onLayout={event => {
+    const w = event.nativeEvent.layout.width;
+    if (w <= 0) return;
+    const bucket = Math.max(560, Math.ceil(w / 256) * 256);
+    setFadeWidth(prev => (prev === bucket ? prev : bucket));
+  }}>
     <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll}
       contentContainerStyle={[styles.inner, contentContainerStyle]} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
       onScroll={event => { at.current.y = event.nativeEvent.contentOffset.y; look(); }}
@@ -75,17 +88,19 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
       }}>
       {children}
     </ScrollView>
-    <Animated.View pointerEvents="none" style={[styles.above, {opacity: above}]}><Fade colour={surface} width={frameWidth} height={ABOVE} up /></Animated.View>
-    <Animated.View pointerEvents="none" style={[styles.below, {opacity: below}]}><Fade colour={surface} width={frameWidth} height={BELOW} /></Animated.View>
-    <Animated.View pointerEvents={more.below ? 'box-none' : 'none'}
-      style={[styles.onward, reduced ? {opacity: below} : {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
-      <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
-        style={({pressed}) => [styles.button, pressed && {opacity: 0.7}]}>
-        <CircleFill size={30} fill={surface} stroke={colors.inputBorder} strokeWidth={1} contentStyle={{paddingTop: 1}}>
-          <Icon name="chevronDown" color={colors.secondary} size={16} />
-        </CircleFill>
-      </Pressable>
-    </Animated.View>
+    {seenAbove.current ? <Animated.View pointerEvents="none" style={[styles.above, {opacity: above}]}><Fade colour={surface} width={fadeWidth} height={ABOVE} up /></Animated.View> : null}
+    {seenBelow.current ? <>
+      <Animated.View pointerEvents="none" style={[styles.below, {opacity: below}]}><Fade colour={surface} width={fadeWidth} height={BELOW} /></Animated.View>
+      <Animated.View pointerEvents={more.below ? 'box-none' : 'none'}
+        style={[styles.onward, reduced ? {opacity: below} : {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
+        <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
+          style={({pressed}) => [styles.button, pressed && {opacity: 0.7}]}>
+          <CircleFill size={30} fill={surface} stroke={colors.inputBorder} strokeWidth={1} contentStyle={{paddingTop: 1}}>
+            <Icon name="chevronDown" color={colors.secondary} size={16} />
+          </CircleFill>
+        </Pressable>
+      </Animated.View>
+    </> : null}
   </View>;
 }
 
@@ -93,8 +108,8 @@ const useStyles = themed(colors => StyleSheet.create({
   frame: {flex: 1, minWidth: 0, overflow: 'hidden'},
   scroll: {flex: 1, minWidth: 0},
   inner: {width: '100%', minWidth: 0},
-  above: {position: 'absolute', top: 0, left: 0, right: 0, height: ABOVE},
-  below: {position: 'absolute', bottom: 0, left: 0, right: 0, height: BELOW},
+  above: {position: 'absolute', top: 0, left: 0, right: 0, height: ABOVE, overflow: 'hidden'},
+  below: {position: 'absolute', bottom: 0, left: 0, right: 0, height: BELOW, overflow: 'hidden'},
   onward: {position: 'absolute', bottom: 14, left: 0, right: 0, alignItems: 'center'},
   button: {width: 30, height: 30, alignItems: 'center', justifyContent: 'center',
     shadowColor: colors.shadow, shadowOpacity: 0.12, shadowRadius: 8, shadowOffset: {width: 0, height: 2}},

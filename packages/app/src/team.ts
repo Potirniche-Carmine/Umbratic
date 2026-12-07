@@ -1,4 +1,4 @@
-import type {Access, Agent, Author, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice} from './protocol';
+import type {Access, Activity, Agent, Author, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice} from './protocol';
 
 /** What a team may do on this computer: the choices of the team editor and of Settings, where `means` explains one. */
 export const ACCESS: {id: Access; label: string; means: string}[] = [
@@ -13,10 +13,23 @@ export const MOST_WORKERS = 8;
 
 export const SPEEDS: {id: Speed; label: string}[] = [{id: 'fast', label: 'Fast'}, {id: 'balanced', label: 'Balanced'}, {id: 'thorough', label: 'Thorough'}];
 
+const ROLE_LABELS: Record<string, string> = {
+  lead: 'Lead',
+  reviewer: 'Reviewer',
+  'worker-1': 'Worker 1',
+  'worker-2': 'Worker 2',
+  'worker-3': 'Worker 3',
+  'worker-4': 'Worker 4',
+  'worker-5': 'Worker 5',
+  'worker-6': 'Worker 6',
+  'worker-7': 'Worker 7',
+  'worker-8': 'Worker 8',
+};
+
 /** "Lead", "Worker 1", "Reviewer": the tag beside an agent's name, from its handle. */
 export function roleLabel(handle: string): string {
-  if (handle === 'lead') return 'Lead';
-  if (handle === 'reviewer') return 'Reviewer';
+  const known = ROLE_LABELS[handle];
+  if (known !== undefined) return known;
   const worker = /^worker-(\d+)$/.exec(handle);
   if (worker) return `Worker ${worker[1]}`;
   return handle;
@@ -122,4 +135,21 @@ export function agentSummary(agent: Agent, providers: Provider[]): string {
   const effortWord = effortId && effortId !== DEFAULT ? (SHORT_EFFORTS[effortId] ?? effortLabel(effortId)) : '';
   const lead = modelLabel && modelLabel.toLowerCase().startsWith(agent.name.toLowerCase()) ? modelLabel : [agent.name, modelLabel].filter(Boolean).join(' ');
   return [lead, effortWord].filter(Boolean).join(' ');
+}
+
+/** While a workstream is running and the lead is waiting on sub-agents rather than taking its own turn, names who it waits on. */
+export function leadWaitNote(agents: Agent[], activity: Record<string, Activity>, working: boolean): string | null {
+  if (!working || activity.lead?.working) return null;
+  const workers = agents.filter(agent => agent.role === 'worker');
+  const activeWorkers = workers.filter(agent => activity[agent.handle]?.working);
+  const activeReviewer = agents.some(agent => agent.role === 'reviewer' && activity[agent.handle]?.working);
+  if (!activeWorkers.length && !activeReviewer) return null;
+  if (activeWorkers.length && activeReviewer) {
+    return activeWorkers.length === 1 && workers.length === 1
+      ? 'Waiting on worker and reviewer'
+      : 'Waiting on workers and reviewer';
+  }
+  if (activeReviewer) return 'Waiting on reviewer';
+  if (activeWorkers.length > 1) return 'Waiting on workers';
+  return workers.length > 1 ? `Waiting on ${roleLabel(activeWorkers[0].handle)}` : 'Waiting on worker';
 }
