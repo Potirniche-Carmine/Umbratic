@@ -1,8 +1,11 @@
 import React, {useEffect, useRef, useState, type ReactNode} from 'react';
 import {AccessibilityInfo, Animated, Easing, type StyleProp, type ViewStyle} from 'react-native';
-import {web} from './host';
+import {macos} from './host';
 
-export const NATIVE_DRIVER = !web;
+// Native driver is used on macOS only: web has no native driver, and React Native Windows (Paper) applies static
+// `UIElement.TransformMatrix` on top of Composition `Translation`/`Scale`, which doubles animated transforms when
+// views mount with a non-zero offset or re-render.
+export const NATIVE_DRIVER = macos;
 export const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
 export const EASE_IN_OUT = Easing.bezier(0.77, 0, 0.175, 1);
 export const DURATION = {press: 120, tip: 125, menu: 160, modal: 200, exit: 140, settings: 180} as const;
