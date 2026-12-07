@@ -59,10 +59,14 @@ function syncCursor() {
   window_?.setCursor?.(next);
 }
 
-/** Locks the cursor during an active resize drag on desktop hosts, and releases it when called with null. */
+/** Locks the cursor during an active resize drag on desktop hosts (and suppresses web text selection), releasing on null. */
 export function lockDragCursor(kind: CursorKind | null) {
   dragCursor = kind;
   if (desktop) syncCursor();
+  if (web && typeof document !== 'undefined' && document.body?.style) {
+    document.body.style.userSelect = kind ? 'none' : '';
+    document.body.style.cursor = kind ?? '';
+  }
 }
 
 /** Style prop for hover cursors on macOS and web. The desktop hosts also hold the cursor themselves, by useHoverCursor. */

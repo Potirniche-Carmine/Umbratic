@@ -315,6 +315,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     return PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
+      onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
         dragStartWidth.current = shownWidthRef.current;
         lastDraggedWidth.current = shownWidthRef.current;

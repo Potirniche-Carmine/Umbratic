@@ -175,6 +175,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
     return PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
+      onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
         startWidth.current = currentWidth.current;
         lastDraggedWidth.current = currentWidth.current;
