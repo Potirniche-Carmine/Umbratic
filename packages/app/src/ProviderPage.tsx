@@ -341,7 +341,7 @@ const ConnectorRow = memo(function ConnectorRow({connector, switches, changing, 
   const status = connector.status ?? (connector.enabled ? null : 'Off');
   const word = status?.toLowerCase() ?? '';
   const dot = word.startsWith('connected') ? colors.pass : word.startsWith('failed') || word.startsWith('blocked') ? colors.danger
-    : word.startsWith('needs') || word.startsWith('pending') ? colors.working : colors.faint;
+    : word.startsWith('needs') || word.startsWith('pending') ? colors.waiting : colors.faint;
   return <View style={[styles.row, changing === `remove:${connector.name}` && styles.leaving]}>
     <View style={styles.copy}>
       <Text numberOfLines={1} style={styles.name}>{connector.name}</Text>

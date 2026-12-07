@@ -76,7 +76,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
     const access = ACCESS.find(item => item.id === settings.access) ?? ACCESS[1];
     const displayName = settings.userName.trim();
     body = <Group>
-      <Row label="Your name" caption="Shown on your messages and in the top-right profile badge.">
+      <Row label="Your name" caption="Shown on your messages and at the foot of the folders.">
         <View style={styles.profileRow}>
           <Avatar userName={displayName} size={24} />
           <Text numberOfLines={1} style={styles.profileValue}>{displayName || 'You'}</Text>

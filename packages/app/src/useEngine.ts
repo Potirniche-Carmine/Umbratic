@@ -159,6 +159,8 @@ export function useEngine(props: EngineProps | undefined) {
   const openRef = useRef<string | null>(null);
   const folderRef = useRef<string | null>(null);
   const snapshotRef = useRef<Snapshot | null>(null);
+  /** The workstream last open in each folder, which its square on the rail opens again. */
+  const lastIn = useRef<Record<string, string>>({});
   const opening = useRef(0);
 
   const fail = useCallback((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)), []);
@@ -196,7 +198,7 @@ export function useEngine(props: EngineProps | undefined) {
     if (!id) { setLoadingMessages(false); return; }
     if (switching) setLoadingMessages(true);
     const workstream = snapshotRef.current?.workstreams.find(item => item.id === id);
-    if (workstream) { folderRef.current = workstream.folderId; setFolderId(workstream.folderId); }
+    if (workstream) { folderRef.current = workstream.folderId; setFolderId(workstream.folderId); lastIn.current[workstream.folderId] = id; }
     call('workstreams.open', {id}).then(result => {
       if (ticket !== opening.current) return;
       setMessages(result.messages);
@@ -306,10 +308,13 @@ export function useEngine(props: EngineProps | undefined) {
   const actions = useMemo(() => ({
     open,
     openFolder(id: string) {
-      const first = snapshotRef.current?.workstreams.find(item => item.folderId === id);
+      const inFolder = snapshotRef.current?.workstreams.filter(item => item.folderId === id) ?? [];
+      const target = inFolder.find(item => item.id === lastIn.current[id]) ?? inFolder[0];
       folderRef.current = id; setFolderId(id);
-      open(first?.id ?? null);
+      open(target?.id ?? null);
     },
+    /** Marks a workstream's replies read without opening it. */
+    markRead(id: string) { call('workstreams.read', {id}).then(refresh, fail); },
     send(body: string) {
       const id = openRef.current;
       if (!id) return;

@@ -8,6 +8,7 @@ import {canDictate, cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, 
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {LimitRings, ringMetrics} from './LimitRings';
+import {draftOf, keepDraft} from './drafts';
 import {continueMarkdownList} from './listEdit';
 import {MenuRow, MenuRule, PopoverSheet, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
@@ -23,10 +24,6 @@ const LINE = 22;
 const MIN_HEIGHT = 28;
 const MAX_LINES = 8;
 const MAX_HEIGHT = LINE * MAX_LINES + 4;
-
-/** Drafts kept per workstream while the window is open, so switching away does not lose one. The composer is drawn
- * afresh for each workstream (its `key`), and starts from that workstream's draft. */
-const drafts = new Map<string, string>();
 
 /** What the shortcuts do to the composer from outside it. */
 export type ComposerHandle = {focus: () => void; toggleTeam: () => void};
@@ -195,7 +192,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
   const [trayWidth, setTrayWidth] = useState(0);
-  const [draft, setDraft] = useState(() => drafts.get(workstream.id) ?? '');
+  const [draft, setDraft] = useState(() => draftOf(workstream.id));
   const [height, setHeight] = useState(MIN_HEIGHT);
   const [selection, setSelection] = useState<{start: number; end: number} | undefined>(undefined);
   const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
@@ -341,7 +338,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const panLeft = useMemo(() => makeSidePan('left'), []);
   const panRight = useMemo(() => makeSidePan('right'), []);
 
-  useEffect(() => { drafts.set(workstream.id, draft); }, [workstream.id, draft]);
+  // The composer is drawn afresh for each workstream (its `key`) and starts from that workstream's draft.
+  useEffect(() => { keepDraft(workstream.id, draft); }, [workstream.id, draft]);
   useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor || contextOpen); }, [teamAnchor, plusAnchor, contextOpen, onTeamEditor]);
   useEffect(() => () => onTeamEditor?.(false), [onTeamEditor]);
   useImperativeHandle(ref, () => ({

@@ -1,13 +1,11 @@
-import React, {memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
+import React, {memo, useMemo, useState, type ReactNode, type RefObject} from 'react';
 import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type StyleProp, type ViewStyle} from 'react-native';
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
-import {cursorStyle, hoverProps, noFocusRing, secondaryProps, useCursorOver, useHoverCursor, useSuspendDragRegion} from './host';
+import {hoverProps, secondaryProps, useCursorOver, useSuspendDragRegion} from './host';
 import {Icon, type IconName} from './Icon';
-import {appleKeys} from './keys';
 import {Portal, useViewport} from './Portal';
-import {shortcutLabel} from './shortcuts';
 
 export type Rect = {x: number; y: number; width: number; height: number};
 
@@ -105,53 +103,9 @@ export const MenuRow = memo(function MenuRow({label, icon, selected, danger, rig
   </View>;
 });
 
-/**
- * What sits at the right of a row that has options of its own: the three dots, there while the row is pointed at,
- * and after them the row's `status` (a check, a dot) in a place of its own, so nothing moves when the dots come and
- * go. The dots open a small menu beside them with `children`, as does `open` set by a secondary click on the row.
- */
-export function RowOptions({name, hovered, open, onOpen, onClose, status, children}: {
-  name: string; hovered: boolean; open: boolean; onOpen: () => void; onClose: () => void; status?: ReactNode; children: ReactNode;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const more = useRef<View>(null);
-  const [over, setOver] = useState(false);
-  const [anchor, setAnchor] = useState<Rect | null>(null);
-  const shown = hovered || open;
-  useHoverCursor('pointer', over && shown);
-  useEffect(() => {
-    if (!open) { setAnchor(null); return; }
-    let wanted = true;
-    measure(more).then(rect => { if (wanted) setAnchor(rect); });
-    return () => { wanted = false; };
-  }, [open]);
-  return <View style={styles.options} pointerEvents="box-none">
-    <View ref={more} collapsable={false} pointerEvents={shown ? 'auto' : 'none'} style={{opacity: shown ? 1 : 0}}>
-      <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${name}`} accessibilityState={{expanded: open}} hitSlop={4}
-        onPress={onOpen} onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
-        style={({pressed}) => [styles.more, cursorStyle('pointer'), (over || open) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.7}]}>
-        <Icon name="more" color={colors.secondary} size={15} />
-      </Pressable>
-    </View>
-    <View style={styles.status} pointerEvents="none">{status}</View>
-    {open && anchor && <Popover anchor={anchor} width={172} offset={4} label={`Options for ${name}`} onClose={onClose} style={styles.sub}>{children}</Popover>}
-  </View>;
-}
-
-/** A menu row's shortcut, at its right, as a Mac menu shows it. */
-export function Accelerator({chord}: {chord: string | null}) {
-  const styles = useStyles();
-  return chord ? <Text selectable={false} style={styles.accelerator}>{shortcutLabel(chord, appleKeys())}</Text> : null;
-}
-
 export function MenuRule() {
   const styles = useStyles();
   return <View style={styles.rule} />;
-}
-
-export function MenuHeading({children}: {children: string}) {
-  const styles = useStyles();
-  return <Text selectable={false} style={styles.heading}>{children}</Text>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
@@ -161,13 +115,7 @@ const useStyles = themed(colors => StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder, borderTopLeftRadius: 2},
   row: {height: 29, marginHorizontal: 8, borderRadius: 6, flexDirection: 'row', alignItems: 'center', paddingRight: 11},
   accessory: {position: 'absolute', right: 14, top: 0, bottom: 0, justifyContent: 'center'},
-  options: {flexDirection: 'row', alignItems: 'center', gap: 4},
-  more: {width: 22, height: 20, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
-  status: {width: 18, height: 20, alignItems: 'center', justifyContent: 'center'},
-  sub: {paddingVertical: 5, borderRadius: 10},
   rowIcon: {width: 30, alignItems: 'center', justifyContent: 'center', paddingLeft: 2},
   rowText: {flex: 1, fontSize: 15, color: colors.text},
-  accelerator: {fontSize: 13, color: colors.muted, marginLeft: 8},
   rule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.menuBorder, marginHorizontal: 8, marginVertical: 7},
-  heading: {fontSize: 12.5, fontWeight: '500', color: colors.muted, marginLeft: 18, marginTop: 14, marginBottom: 6},
 }));

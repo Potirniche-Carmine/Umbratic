@@ -108,10 +108,13 @@ function Details({provider, now}: {provider: Provider; now: number}) {
  * limit in a card over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
  * Scales with the available tray width so it stays visible beside the composer without overlapping it.
  */
-export const LimitRings = memo(function LimitRings({team, providers, availableWidth, composerWidth, onAsk, onOpen}: {
+export const LimitRings = memo(function LimitRings({team, providers, availableWidth, composerWidth, size, onAsk, onOpen}: {
   team: Team; providers: Provider[];
   /** Width of the composer footer tray; falls back to the window width. */
-  availableWidth?: number; composerWidth?: number; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
+  availableWidth?: number; composerWidth?: number;
+  /** Rings of this size in a row, whatever the width: the foot of the workstreams. */
+  size?: number;
+  onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
 }) {
   const viewport = useViewport();
   const styles = useStyles();
@@ -123,8 +126,10 @@ export const LimitRings = memo(function LimitRings({team, providers, availableWi
     return () => clearInterval(tick);
   }, []);
   const active = teamProviders(team).map(id => providers.find(provider => provider.id === id)).filter((provider): provider is Provider => !!provider);
-  const metrics = ringMetrics(availableWidth ?? viewport.width, active.length, composerWidth);
-  if (!metrics) return null;
+  const metrics = size
+    ? {size, gap: 8, stroke: 2.6, icon: Math.round(size * 0.44), floating: false}
+    : ringMetrics(availableWidth ?? viewport.width, active.length, composerWidth);
+  if (!metrics || !active.length) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
   const show = (id: ProviderId, ref: RefObject<View | null>) => {
     setNow(Date.now());
@@ -132,7 +137,7 @@ export const LimitRings = memo(function LimitRings({team, providers, availableWi
     // Measuring takes a moment: a pointer that has left the ring by then opens nothing.
     measure(ref).then(anchor => { if (over.current === id) setShown({id, anchor}); });
   };
-  return <View style={[metrics.floating ? styles.floating : styles.inline, {gap: metrics.gap}]}>
+  return <View style={[size ? styles.row : metrics.floating ? styles.floating : styles.inline, {gap: metrics.gap}]}>
     {active.map(provider => <Ring key={provider.id} provider={provider} now={now}
       size={metrics.size} stroke={metrics.stroke} icon={metrics.icon} onOpen={() => { setShown(null); onOpen(provider.id); }}
       onHover={(hovered, ref) => {
@@ -149,6 +154,7 @@ export const LimitRings = memo(function LimitRings({team, providers, availableWi
 const useStyles = themed(colors => StyleSheet.create({
   floating: {position: 'absolute', left: 18, bottom: 20, flexDirection: 'row', zIndex: 2},
   inline: {flexDirection: 'row', alignItems: 'center', marginBottom: 8, flexShrink: 0},
+  row: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
   ring: {alignItems: 'center', justifyContent: 'center'},
   details: {paddingHorizontal: 14, paddingTop: 4, paddingBottom: 2, gap: 10},
   windows: {gap: 10},

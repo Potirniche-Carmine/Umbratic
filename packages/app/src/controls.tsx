@@ -80,6 +80,17 @@ export function AnimatedChevron({hovered, color, activeColor, size = 13, stroke 
   return <AnimatedChevronActive hovered={hovered} color={color} activeColor={activeColor} size={size} stroke={stroke} />;
 }
 
+/** What a press calls to make two presses close together one double-click, which calls `handler`. */
+export function useDoublePress(handler: () => void): () => void {
+  const last = useRef(0);
+  const latest = useRef(handler);
+  latest.current = handler;
+  return useRef(() => {
+    const now = Date.now();
+    if (now - last.current < 400) { last.current = 0; latest.current(); } else last.current = now;
+  }).current;
+}
+
 /** A button with a word on it. `primary` is black with white text, as the send button; `quiet` has no fill. */
 export function Button({label, onPress, primary, quiet, danger, disabled, icon, style, accessibilityLabel}: {
   label: string; onPress: () => void; primary?: boolean; quiet?: boolean; danger?: boolean; disabled?: boolean;
@@ -231,7 +242,7 @@ export function Segmented<T extends string | number>({label, value, options, onC
 
 let lastTipClosedAt = 0;
 
-function TipBubble({text, anchor, warm}: {text: string; anchor: Rect; warm: boolean}) {
+function TipBubble({text, anchor, warm, right}: {text: string; anchor: Rect; warm: boolean; right?: boolean}) {
   const styles = useStyles();
   const reduced = useReducedMotion();
   const instant = warm || reduced;
@@ -242,17 +253,19 @@ function TipBubble({text, anchor, warm}: {text: string; anchor: Rect; warm: bool
     fade.start();
     return () => fade.stop();
   }, [opacity, instant]);
-  return <Animated.View pointerEvents="none"
-    style={[styles.tip, {opacity, top: anchor.y + anchor.height + 6, left: Math.max(6, anchor.x + anchor.width / 2 - 110)}]}>
+  const place = right
+    ? {top: anchor.y + anchor.height / 2 - 12, left: anchor.x + anchor.width + 6, alignItems: 'flex-start' as const}
+    : {top: anchor.y + anchor.height + 6, left: Math.max(6, anchor.x + anchor.width / 2 - 110)};
+  return <Animated.View pointerEvents="none" style={[styles.tip, {opacity}, place]}>
     <Text selectable={false} style={styles.tipText}>{text}</Text>
   </Animated.View>;
 }
 
 /**
  * Says what a control does, with its shortcut, when the pointer rests on it: the Mac's own tooltip, or a small label
- * under it in a browser. Moving between tips within 350ms opens the next one immediately.
+ * under it in a browser, or at its `right`. Moving between tips within 350ms opens the next one immediately.
  */
-export function Tip({text, children, style}: {text: string; children: ReactNode; style?: StyleProp<ViewStyle>}) {
+export function Tip({text, right, children, style}: {text: string; right?: boolean; children: ReactNode; style?: StyleProp<ViewStyle>}) {
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
   const [shown, setShown] = useState<{rect: Rect; warm: boolean} | null>(null);
@@ -289,6 +302,6 @@ export function Tip({text, children, style}: {text: string; children: ReactNode;
   if (desktop) return <View style={style} {...{tooltip: text}}>{children}</View>;
   return <View ref={ref} style={style} collapsable={false} {...hoverProps(setHovered)}>
     {children}
-    {shown && <Portal><TipBubble text={text} anchor={shown.rect} warm={shown.warm} /></Portal>}
+    {shown && <Portal><TipBubble text={text} anchor={shown.rect} warm={shown.warm} right={right} /></Portal>}
   </View>;
 }

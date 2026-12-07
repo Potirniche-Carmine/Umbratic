@@ -367,7 +367,7 @@ pub struct Settings {
     pub access: Access,
     pub check_updates: bool,
     pub shortcuts: BTreeMap<String, Option<String>>,
-    /// The person's display name for chat messages and the top-right profile badge. Blank shows "You".
+    /// The person's display name for chat messages and their face at the foot of the rail. Blank shows "You".
     pub user_name: String,
     /// Saved horizontal width of the composer prompt box in logical pixels; None uses the default width.
     pub composer_width: Option<u32>,

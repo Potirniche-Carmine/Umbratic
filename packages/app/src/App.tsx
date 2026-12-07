@@ -1,30 +1,30 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, StyleSheet, Text, View} from 'react-native';
+import {outstanding, summary} from './attention';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
 import {Connect, NoFolder} from './Connect';
+import {Button} from './controls';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pressEscape, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
-import {FolderMenu} from './FolderMenu';
 import {keyProps, windowReady} from './host';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
-import {measure, type Rect} from './Menu';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {PortalHost} from './Portal';
 import type {FileView, Folder, ProviderId, TeamChoice, Workstream} from './protocol';
 import {groupRuns, subAgents} from './runs';
+import {Rail} from './Rail';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
-import {activeChords, binding, bindingError, rebind, shortcutAction, withShortcut, type ShortcutEvent} from './shortcuts';
+import {activeChords, bindingError, rebind, shortcutAction, withShortcut, type ShortcutEvent} from './shortcuts';
+import {Sidebar, SIDEBAR_WIDTH} from './Sidebar';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type EngineProps} from './useEngine';
-import {WorkstreamMenu} from './WorkstreamMenu';
 
-type Menu = {kind: 'folder' | 'workstream'; anchor: Rect; instant?: boolean};
 type DialogState =
   | {kind: 'newWorkstream'}
   | {kind: 'renameWorkstream' | 'removeWorkstream'; workstream: Workstream}
@@ -55,7 +55,7 @@ export default function App(props: {engine?: EngineProps}) {
   }, []);
   if (!props.engine) {
     return <ThemeProvider theme={DEFAULT_SETTINGS.theme}><Frame>
-      <TitleBar folderName={null} workstreamName={null} open={null} onFolder={() => undefined} onWorkstream={() => undefined} />
+      <TitleBar crumbs={[]} />
       <Centered>The Umbratic engine did not start.</Centered>
     </Frame></ThemeProvider>;
   }
@@ -80,7 +80,8 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const {colors} = useTheme(); const styles = useStyles();
   const {status, snapshot, workstream, folder, messages, loadingMessages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
   const [connecting, setConnecting] = useState(false);
-  const [menu, setMenu] = useState<Menu | null>(null);
+  /** A folder's or a workstream's menu is open. */
+  const [menuOpen, setMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   // The team sidebar stays open as a normal docked pane unless the person closes it themselves.
   const [panelOpen, setPanelOpen] = useState(true);
@@ -97,7 +98,6 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const [fileRef, setFileRef] = useState<string | null>(null);
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
   const composer = useRef<ComposerHandle>(null);
-  const workstreamButton = useRef<View>(null);
   const update = useUpdateNotice();
   const mac = appleKeys();
   const overrides = settings.shortcuts;
@@ -167,7 +167,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     setDialog({kind: 'browse', start: home, choose: path => actions.addFolder(path)});
   }, [home, actions]);
   const openSettings = useCallback((section: SettingsSection, provider: ProviderId | null = null) => {
-    setMenu(null); setDialog(null); setFileRef(null); setSkillFile(null); setProviderAt(provider); setSettingsAt(section);
+    setDialog(null); setFileRef(null); setSkillFile(null); setProviderAt(provider); setSettingsAt(section);
   }, []);
   const onCloseSettings = useCallback(() => { setRecording(null); setSettingsAt(null); }, []);
   const openThreads = useCallback((runId: string) => { setPanelView({kind: 'threads', runId}); setPanelOpen(true); }, []);
@@ -192,11 +192,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     if (action.id === 'shortcuts.open') { openSettings('keyboard'); return; }
     if (!inMain || settingsAt) return;
     switch (action.id) {
-      case 'workstream.new': setMenu(null); setDialog({kind: 'newWorkstream'}); break;
-      case 'workstream.switch':
-        if (menu?.kind === 'workstream') setMenu(null);
-        else measure(workstreamButton).then(anchor => setMenu({kind: 'workstream', anchor, instant: true}));
-        break;
+      case 'workstream.new': setDialog({kind: 'newWorkstream'}); break;
       case 'workstream.jump': {
         const target = folderWorkstreams[action.index ?? 0];
         if (target) actions.open(target.id);
@@ -234,13 +230,11 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
 
   // Which chords the host takes now. While a dialog or a menu is open only Settings does; while recording, every key.
   // Escape is also taken while any overlay can be dismissed, so it works on macOS even when no view holds focus.
-  const held = !!dialog || !!menu || teamOpen || !!fileRef || !!skillFile;
+  const held = !!dialog || menuOpen || teamOpen || !!fileRef || !!skillFile;
   const wanted = useMemo(() => {
-    const base = held || settingsAt || !inMain
-      ? activeChords(overrides, menu?.kind === 'workstream' ? [...ALWAYS, 'workstream.switch'] : ALWAYS)
-      : activeChords(overrides);
+    const base = held || settingsAt || !inMain ? activeChords(overrides, ALWAYS) : activeChords(overrides);
     return escapeActive ? [...base, 'Escape'] : base;
-  }, [held, settingsAt, inMain, overrides, menu?.kind, escapeActive]);
+  }, [held, settingsAt, inMain, overrides, escapeActive]);
   useEffect(() => {
     // Every chord here holds ⌘/Ctrl or ⌥/Alt; those with ⌘/Ctrl also work from a text field, where ⌥ types a character.
     configureShortcuts(recording ? [] : wanted, !!recording, recording ? [] : wanted.filter(chord => chord.split('+').includes('Mod')));
@@ -285,6 +279,21 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const leadProvider = workstream?.team.agents.find(agent => agent.role === 'lead')?.provider;
   const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
   const anyWorking = useMemo(() => !!snapshot?.workstreams.some(item => item.working), [snapshot?.workstreams]);
+  const allWorkstreams = snapshot?.workstreams;
+  const homeDot = useMemo(() => summary(allWorkstreams ?? []), [allWorkstreams]);
+  const homeCount = useMemo(() => (allWorkstreams ?? []).filter(outstanding).length, [allWorkstreams]);
+  const onOpenFolder = useCallback((id: string) => { onCloseSettings(); actions.openFolder(id); }, [onCloseSettings, actions]);
+  const onOpenWorkstream = useCallback((id: string) => { onCloseSettings(); actions.open(id); }, [onCloseSettings, actions]);
+  const onToggleSettings = useCallback(() => (settingsAt ? onCloseSettings() : openSettings('general')), [settingsAt, onCloseSettings, openSettings]);
+  const onRenameFolder = useCallback((item: Folder) => setDialog({kind: 'renameFolder', folder: item}), []);
+  const onRemoveFolder = useCallback((item: Folder) => setDialog({kind: 'removeFolder', folder: item}), []);
+  const onMarkAllRead = useCallback((list: Workstream[]) => list.forEach(item => actions.markRead(item.id)), [actions]);
+  const onNewWorkstream = useCallback(() => setDialog({kind: 'newWorkstream'}), []);
+  const onRenameWorkstream = useCallback((item: Workstream) => setDialog({kind: 'renameWorkstream', workstream: item}), []);
+  const onRemoveWorkstream = useCallback((item: Workstream) => setDialog({kind: 'removeWorkstream', workstream: item}), []);
+  const onMarkRead = useCallback((item: Workstream) => actions.markRead(item.id), [actions]);
+  const onSidebarWidth = useCallback((sidebarWidth: number) => actions.setSettings({sidebarWidth}), [actions]);
+  const onRenameOpenFolder = useCallback(() => { if (folder) setDialog({kind: 'renameFolder', folder}); }, [folder]);
 
   let body: React.ReactNode;
   if (!snapshot) body = <Centered>{status === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</Centered>;
@@ -293,11 +302,19 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   } else if (!snapshot.folders.length || !folder) body = <NoFolder onAdd={browseFolders} />;
   else {
     body = <View style={styles.workspace}>
+      <Sidebar folder={folder} workstreams={folderWorkstreams} currentId={workstream?.id ?? null} width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
+        providers={snapshot.providers} current={workstream} newTip={tip('New workstream', 'workstream.new')}
+        onResizeEnd={onSidebarWidth} onOpen={onOpenWorkstream} onCreate={onNewWorkstream} onRenameFolder={onRenameOpenFolder}
+        onRename={onRenameWorkstream} onMarkRead={onMarkRead} onRemove={onRemoveWorkstream}
+        onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onMenu={setMenuOpen} />
       <View style={styles.chatPane}>
         {workstream
           ? <Chat workstream={workstream} messages={messages} runs={runs} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
             onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} />
-          : <Centered>Make a workstream to start.</Centered>}
+          : <View style={styles.centered}>
+            <Text style={styles.quiet}>No workstreams yet.</Text>
+            <Button label="New workstream" primary onPress={onNewWorkstream} style={styles.firstButton} />
+          </View>}
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {error && <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
           <Text accessibilityRole="alert" style={styles.error} onPress={actions.dismissError}>{error}</Text>
@@ -328,21 +345,20 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     ? {opacity: settingsProgress}
     : {opacity: settingsProgress, transform: [{scale: settingsScale}, {translateY: settingsTranslateY}]};
 
+  const crumbs = settingsAt ? ['Settings'] : inMain ? [folder!.name, ...(workstream ? [workstream.name] : [])] : [];
+  const railShown = !!snapshot && !connect;
+
   return <View style={styles.root}>
-    <TitleBar folderName={inMain ? folder!.name : null} workstreamName={workstream?.name ?? null} open={menu?.kind ?? null} notice={notice}
-      switchTip={tip('Switch workstream', 'workstream.switch')}
-      settingsTip={tip('Settings', 'settings.open')}
-      panelTip={tip(panelOpen ? 'Hide team panel' : 'Show team panel', 'threads.toggle')}
-      panelOpen={inMain && !settingsAt && panelOpen}
-      settingsOpen={!!settingsAt}
-      userName={settings.userName}
-      workstreamRef={workstreamButton}
+    <TitleBar crumbs={crumbs} dot={homeDot} count={homeCount} notice={notice}
+      panelTip={tip('Show team panel', 'threads.toggle')}
       update={update} onUpdate={() => openSettings('updates')}
-      onFolder={anchor => setMenu({kind: 'folder', anchor})} onWorkstream={anchor => setMenu({kind: 'workstream', anchor, instant: false})}
-      onTogglePanel={inMain && !settingsAt && workstream && !panelOpen ? () => setPanelOpen(true) : undefined}
-      onSettings={snapshot ? () => (settingsAt ? onCloseSettings() : openSettings('general')) : undefined}
-      onProfile={snapshot ? onEditProfile : undefined} />
+      onTogglePanel={inMain && !settingsAt && workstream && !panelOpen ? () => setPanelOpen(true) : undefined} />
     <View style={styles.body}>
+      {railShown && <Rail folders={snapshot.folders} workstreams={snapshot.workstreams} currentId={settingsAt ? null : folder?.id ?? null}
+        settingsOpen={!!settingsAt} userName={settings.userName} addTip={tip('Add folder', 'folder.add')} settingsTip={tip('Settings', 'settings.open')}
+        onOpen={onOpenFolder} onAdd={browseFolders} onSettings={onToggleSettings} onProfile={onEditProfile}
+        onRename={onRenameFolder} onMarkRead={onMarkAllRead} onRemove={onRemoveFolder} onMenu={setMenuOpen} />}
+      <View style={styles.main}>
       {body}
       {snapshot && settingsShown ? (
         <Animated.View pointerEvents={settingsOpen ? 'auto' : 'none'}
@@ -372,17 +388,8 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
           />
         </Animated.View>
       ) : null}
+      </View>
     </View>
-
-    {menu?.kind === 'workstream' && snapshot && folder && <WorkstreamMenu anchor={menu.anchor} instant={menu.instant} currentId={workstream?.id ?? null}
-      workstreams={folderWorkstreams} onClose={() => setMenu(null)}
-      onSelect={id => { onCloseSettings(); actions.open(id); }} onCreate={() => setDialog({kind: 'newWorkstream'})}
-      onRename={item => setDialog({kind: 'renameWorkstream', workstream: item})} onRemove={item => setDialog({kind: 'removeWorkstream', workstream: item})} />}
-    {menu?.kind === 'folder' && snapshot && <FolderMenu anchor={menu.anchor} folders={snapshot.folders} currentId={folder?.id ?? null}
-      chords={{add: binding('folder.add', overrides), settings: binding('settings.open', overrides)}}
-      onClose={() => setMenu(null)} onSelect={id => { onCloseSettings(); actions.openFolder(id); }} onAdd={browseFolders}
-      onRename={item => setDialog({kind: 'renameFolder', folder: item})} onRemove={item => setDialog({kind: 'removeFolder', folder: item})}
-      onConnections={() => openSettings('connections')} onSettings={() => openSettings('general')} />}
 
     {dialog?.kind === 'newWorkstream' && folder && <PromptDialog title="New workstream" placeholder="Name" confirm="Create" onClose={close}
       onSubmit={name => actions.createWorkstream(folder.id, name)} />}
@@ -393,7 +400,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     {dialog?.kind === 'renameFolder' && <PromptDialog title="Rename folder" initial={dialog.folder.name} confirm="Rename" onClose={close}
       onSubmit={name => actions.renameFolder(dialog.folder.id, name)} />}
     {dialog?.kind === 'removeFolder' && <ConfirmDialog title={`Remove ${dialog.folder.name}?`} confirm="Remove" onClose={close}
-      body="It comes off the list with its workstreams. Nothing on disk is touched." onConfirm={() => actions.removeFolder(dialog.folder.id)} />}
+      body="It comes off the rail with its workstreams. Nothing on disk is touched." onConfirm={() => actions.removeFolder(dialog.folder.id)} />}
     {dialog?.kind === 'profile' && <PromptDialog title="Your name" initial={settings.userName} placeholder="Your name" confirm="Save" allowEmpty onClose={close}
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
@@ -404,12 +411,14 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
 
 const useStyles = themed(colors => StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  body: {flex: 1, overflow: 'hidden'},
+  body: {flex: 1, flexDirection: 'row', overflow: 'hidden'},
+  main: {flex: 1, minWidth: 0},
   settingsOverlay: {...StyleSheet.absoluteFillObject},
   workspace: {flex: 1, flexDirection: 'row', minWidth: 0},
   chatPane: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
   centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
   quiet: {fontSize: 15, color: colors.muted, textAlign: 'center'},
+  firstButton: {marginTop: 16, height: 32, paddingHorizontal: 14},
   errorRow: {height: 0, zIndex: 1},
   errorPlace: {position: 'absolute', left: 16, right: 16, bottom: 8, alignItems: 'center'},
   error: {fontSize: 12.5, color: colors.danger, backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 5, overflow: 'hidden'},

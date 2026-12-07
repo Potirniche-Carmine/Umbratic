@@ -269,7 +269,7 @@ export type Settings = {
   checkUpdates: boolean;
   /** The chords that differ from the shipped ones, by shortcut id. Null: the shortcut is off. */
   shortcuts: Record<string, string | null>;
-  /** Display name for the person's messages and top-right initials badge. Blank shows "You". */
+  /** Display name for the person's messages and their face at the foot of the rail. Blank shows "You". */
   userName: string;
   /** Saved horizontal width of the composer prompt box; null uses the default. */
   composerWidth: number | null;

@@ -2,7 +2,7 @@ import {Platform} from 'react-native';
 
 /** Every colour the interface draws with, light and dark side by side. The light one is taken from the design's
  * screenshot: a white window, warm light grays for fills, near-black text. Everything is a gray but what has to be
- * told at a glance: a team at work, an answer not yet read, a verdict, a danger, a name in a text that stands for
+ * told at a glance: a workstream that waits on the person, an answer not yet read, a verdict, a danger, a name in a text that stands for
  * something (a file, a teammate, you), and each CLI's own face. */
 export const lightColors = {
   bg: '#ffffff',
@@ -36,9 +36,11 @@ export const lightColors = {
   onInk: '#ffffff',
   user: '#2b2b2b',
   /** The dot of a team at work. */
-  working: '#e6ad1a',
-  /** The dot of a workstream with an answer not yet read. */
-  unread: '#58a8ee',
+  working: '#adada7',
+  /** The dot of a workstream with an answer not yet read: the blue of a link. */
+  unread: '#1f6dc4',
+  /** The dot of a workstream that waits on the person: a question to answer, or a run that stopped. */
+  waiting: '#e6ad1a',
   code: '#f4f4f1',
   /** A name in a text that stands for something: a file, a teammate, the person an answer is for. */
   link: '#1f6dc4',
@@ -101,8 +103,9 @@ export const darkColors: Colors = {
   ink: '#f2f2f0',
   onInk: '#1c1c1e',
   user: '#4a4a4c',
-  working: '#f0c33c',
-  unread: '#74b9f5',
+  working: '#7d7d7a',
+  unread: '#7db9f2',
+  waiting: '#f0c33c',
   code: '#ffffff0f',
   link: '#7db9f2',
   mention: '#7db9f233',
