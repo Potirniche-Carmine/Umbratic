@@ -332,7 +332,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
           tips={composerTips}
           leadActions={leadActions}
           onSend={actions.send} onStop={actions.stop} onSetTeam={onSetTeam} onTeamEditor={onTeamEditor}
-          onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider}
+          showContext={settings.showContext}
           onCompact={onCompact} onNewSession={onNewSession}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />}
       </View>

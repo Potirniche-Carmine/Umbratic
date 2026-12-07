@@ -158,7 +158,7 @@ export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, wi
         open={menu?.workstream.id === item.id} onOpen={onOpen} onMenu={openMenu} />)}
     </ScrollView>
     {current ? <View style={styles.foot}>
-      <LimitRings team={current.team} providers={providers} size={32} onAsk={onAskLimits} onOpen={onOpenProvider} />
+      <LimitRings team={current.team} providers={providers} onAsk={onAskLimits} onOpen={onOpenProvider} />
     </View> : null}
     <View {...grip.panHandlers} {...hoverProps(setGripHovered)} accessibilityLabel="Resize workstreams" style={[styles.grip, cursorStyle('col-resize')]}>
       <View style={[styles.gripLine, (gripHovered || dragged !== null) && {backgroundColor: colors.faint}]} />

@@ -11,37 +11,20 @@ import {themed, useTheme} from './theme';
 
 const CARD = 264;
 
-export type ContextMetrics = {size: number; stroke: number; floating: boolean};
-
-/** Matches `LimitRings`' size and floating/inline mode so the left and right composer indicators stay symmetrical. */
-export function contextRingMetrics(
-  availableWidth: number,
-  leftMetrics: {size: number; stroke: number; floating: boolean; total: number} | null,
-  composerWidth: number,
-): ContextMetrics | null {
-  if (leftMetrics) return {size: leftMetrics.size, stroke: leftMetrics.stroke, floating: leftMetrics.floating};
-  if (availableWidth < 680) return null;
-  for (const [minWidth, size, stroke] of [[1240, 36, 2.8], [1040, 32, 2.6], [840, 28, 2.4]] as const) {
-    if (availableWidth < minWidth) continue;
-    if (availableWidth >= composerWidth + 2 * (size + 24)) return {size, stroke, floating: true};
-  }
-  const size = availableWidth >= 820 ? 28 : 26;
-  if (availableWidth - size - 56 >= 480) return {size, stroke: 2.3, floating: false};
-  return null;
-}
+const SIZE = 32;
+const STROKE = 2.6;
 
 /**
- * Bottom-right radial context gauge for the lead agent's active CLI session. Updates live as turns run, and opens
+ * In the chat's lower right corner, while Settings › General shows it: a radial gauge of the lead's CLI session. Updates live as turns run, and opens
  * a compact popover showing token usage, prompt-cache hit rate, Compact, and New session controls.
  */
 export const ContextRing = memo(function ContextRing({
-  context, leadName, modelLabel, working, metrics, onCompact, onNewSession, onOpenChange,
+  context, leadName, modelLabel, working, onCompact, onNewSession, onOpenChange,
 }: {
   context: ContextUsage;
   leadName: string;
   modelLabel?: string;
   working: boolean;
-  metrics: ContextMetrics;
   onCompact: () => void;
   onNewSession: () => void;
   onOpenChange?: (open: boolean) => void;
@@ -72,11 +55,11 @@ export const ContextRing = memo(function ContextRing({
     return () => loop.stop();
   }, [active, pulse]);
 
-  const {size, stroke, floating} = metrics;
+  const [size, stroke] = [SIZE, STROKE];
   const radius = (size - stroke) / 2;
   const around = 2 * Math.PI * radius;
   const arc = context.compacting ? around * 0.28 : around * Math.min(1, pct / 100);
-  const fontSize = size >= 34 ? 10 : size >= 30 ? 9.5 : 8.5;
+  const fontSize = 9.5;
   const canAct = context.hasSession && !working && !context.compacting;
 
   const toggle = () => {
@@ -90,7 +73,7 @@ export const ContextRing = memo(function ContextRing({
       ? `Lead context · ${pct}% (${formatTokens(context.used)} / ${formatTokens(context.window)})`
       : 'Lead context · Fresh session';
 
-  return <View style={floating ? styles.floating : styles.inline}>
+  return <View style={styles.corner}>
     <View ref={ringRef} collapsable={false}>
       <Tip text={tipText}>
         <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel={tipText} accessibilityState={{expanded: !!anchor}}
@@ -156,8 +139,7 @@ export const ContextRing = memo(function ContextRing({
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  floating: {position: 'absolute', right: 18, bottom: 20, zIndex: 2},
-  inline: {alignItems: 'center', justifyContent: 'center', marginBottom: 8, flexShrink: 0},
+  corner: {position: 'absolute', right: 18, bottom: 20, zIndex: 2},
   ring: {alignItems: 'center', justifyContent: 'center'},
   ringPct: {fontWeight: '600', fontVariant: ['tabular-nums']},
   card: {paddingHorizontal: 14, paddingTop: 4, paddingBottom: 4, gap: 10},
@@ -175,5 +157,6 @@ const useStyles = themed(colors => StyleSheet.create({
   cacheValue: {fontSize: 12, fontWeight: '500', fontVariant: ['tabular-nums']},
   cacheMuted: {fontSize: 12, color: colors.muted},
   actions: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 2},
-  actionBtn: {flex: 1, height: 28, paddingHorizontal: 8},
+  // As wide as their words at least, so New session stays on one line.
+  actionBtn: {flexGrow: 1, flexShrink: 0, flexBasis: 'auto', height: 28, paddingHorizontal: 8},
 }));
