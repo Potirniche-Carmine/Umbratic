@@ -24,7 +24,7 @@
 export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok';
 
 /** Something a CLI can run. `efforts` are the reasoning efforts it takes, lowest first; empty when it has none to choose. */
-export type Model = {id: string; label: string; efforts: string[]};
+export type Model = {id: string; label: string; efforts: string[]; contextWindow?: number};
 
 /** One window of a CLI's usage limit, as the CLI itself reports it. */
 export type Limit = {
@@ -217,6 +217,20 @@ export type Team = {
 /** A folder on disk the agents work in. */
 export type Folder = {id: string; name: string; path: string};
 
+/** Live context window usage of a workstream's lead CLI session. */
+export type ContextUsage = {
+  /** Tokens currently filling the lead's context window (uncached + cache read + cache write input tokens). */
+  used: number;
+  /** Context window capacity in tokens, from the CLI or model catalog. */
+  window: number;
+  /** Input tokens served from the provider's prompt cache on the latest model call. */
+  cached: number;
+  /** True while the engine is compacting the lead's CLI session. */
+  compacting: boolean;
+  /** True when the lead currently has a saved CLI session that can be compacted or reset. */
+  hasSession: boolean;
+};
+
 /** A channel inside a folder: one chat with one team. */
 export type Workstream = {
   id: string;
@@ -227,6 +241,8 @@ export type Workstream = {
   working: boolean;
   /** Replies to the person that have not been looked at. */
   unread: number;
+  /** Live context usage of the lead's CLI session, kept in memory. */
+  context?: ContextUsage | null;
 };
 
 export type Theme = 'system' | 'light' | 'dark';
@@ -396,6 +412,10 @@ export type Methods = {
   'workstreams.rename': {params: {id: string; name: string}; result: null};
   'workstreams.remove': {params: {id: string}; result: null};
   'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
+  /** Compacts the workstream lead's CLI session using its CLI's own compaction command. */
+  'workstreams.compact': {params: {id: string}; result: ContextUsage};
+  /** Clears saved CLI sessions for a workstream so the next message starts fresh at 0% context. */
+  'workstreams.newSession': {params: {id: string}; result: ContextUsage};
   /** Its whole chat, oldest first, what its agents are doing, and the `last` tool each of them used. Makes it
    * `current` and marks it read. */
   'workstreams.open': {params: {id: string}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
@@ -413,6 +433,8 @@ export type Events = {
   snapshot: Snapshot;
   message: Message;
   activity: Activity;
+  /** Live context window usage update for a workstream's lead session. */
+  context: {workstreamId: string; context: ContextUsage};
   /** In any workstream; the interface keeps each agent's last tool, and those of the agent whose log is open. */
   step: Step;
   /** What a CLI lists now, asked behind its page. Not sent for a listing that a change has overtaken. */

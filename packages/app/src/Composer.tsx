@@ -1,6 +1,7 @@
 import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {AvatarStack, CircleFill} from './Avatar';
+import {ContextRing, contextRingMetrics} from './ContextRing';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
 import {canDictate, cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
@@ -47,6 +48,10 @@ export type ComposerProps = {
   onAskLimits?: (id: ProviderId) => void;
   /** Opens a CLI's page in Settings: a click on its usage ring. */
   onOpenProvider?: (id: ProviderId) => void;
+  /** Compacts the lead's saved CLI session for this workstream. */
+  onCompact?: () => void;
+  /** Clears saved CLI sessions for this workstream so the next turn starts fresh. */
+  onNewSession?: () => void;
   /** Persisted horizontal width from Settings, if the person dragged the sides. */
   savedWidth?: number | null;
   /** Called on drag release to persist the chosen horizontal width in SQLite Settings. */
@@ -185,7 +190,7 @@ function PlusMenu(props: PlusMenuProps) {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   workstream, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, leadActions, onAskLimits, onOpenProvider, savedWidth, onSaveWidth, onTeamEditor,
+  onPickFile, onPickFolder, leadActions, onAskLimits, onOpenProvider, onCompact, onNewSession, savedWidth, onSaveWidth, onTeamEditor,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -202,6 +207,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [focused, setFocused] = useState(false);
   const [teamAnchor, setTeamAnchor] = useState<Rect | null>(null);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
+  const [contextOpen, setContextOpen] = useState(false);
   const input = useRef<TextInput>(null);
   const box = useRef<View>(null);
   const plus = useRef<View>(null);
@@ -227,8 +233,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const rawMaxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(minBoxWidth, trayAvailable - 36));
   const wantedBoxWidth = Math.min(rawMaxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
   const metrics = onAskLimits ? ringMetrics(trayAvailable, activeCount, wantedBoxWidth) : null;
-  const inlineRings = !!metrics && !metrics.floating;
-  const maxBoxWidth = inlineRings ? Math.max(minBoxWidth, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - metrics!.total - 52)) : rawMaxBoxWidth;
+  const contextMetrics = workstream.context && onCompact && onNewSession ? contextRingMetrics(trayAvailable, metrics, wantedBoxWidth) : null;
+  const inlineLeft = !!metrics && !metrics.floating;
+  const inlineRight = !!contextMetrics && !contextMetrics.floating;
+  const inlineRings = inlineLeft || inlineRight;
+  const inlineReserved = (inlineLeft ? metrics!.total + 12 : 0) + (inlineRight ? contextMetrics!.size + 12 : 0) + 40;
+  const maxBoxWidth = inlineRings ? Math.max(minBoxWidth, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - inlineReserved)) : rawMaxBoxWidth;
   const shownWidth = Math.min(maxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
 
   // Web <textarea> cannot auto-grow from minHeight/maxHeight alone: measure its own scrollHeight synchronously before
@@ -298,7 +308,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const panRight = useMemo(() => makeSidePan('right'), []);
 
   useEffect(() => { drafts.set(workstream.id, draft); }, [workstream.id, draft]);
-  useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor); }, [teamAnchor, plusAnchor, onTeamEditor]);
+  useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor || contextOpen); }, [teamAnchor, plusAnchor, contextOpen, onTeamEditor]);
   useEffect(() => () => onTeamEditor?.(false), [onTeamEditor]);
   useImperativeHandle(ref, () => ({
     focus: () => input.current?.focus(),
@@ -473,6 +483,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const leadAgent = workstream.team.agents.find(agent => agent.role === 'lead') ?? workstream.team.agents[0];
   const leadProvider = leadAgent ? providers.find(provider => provider.id === leadAgent.provider) : undefined;
   const leadName = leadProvider?.agent ?? leadAgent?.name ?? 'Lead';
+  const leadModelLabel = leadAgent?.model && leadAgent.model !== 'default'
+    ? (leadProvider?.models.find(model => model.id === leadAgent.model)?.label ?? leadAgent.model)
+    : undefined;
   const dictateAvailable = canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const working = workstream.working;
@@ -548,6 +561,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           </Hoverable></Tip>}
       </View>
     </View>
+    {workstream.context && contextMetrics && onCompact && onNewSession && (
+      <ContextRing context={workstream.context} leadName={leadName} modelLabel={leadModelLabel} working={working}
+        metrics={contextMetrics} onCompact={onCompact} onNewSession={onNewSession} onOpenChange={setContextOpen} />
+    )}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
     {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} onChange={onSetTeam} onClose={closeTeam} />}

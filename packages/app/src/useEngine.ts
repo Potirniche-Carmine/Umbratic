@@ -259,6 +259,16 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('step', step => {
         if (step.workstreamId === openRef.current && step.kind === 'tool') setLast(map => ({...map, [step.handle]: step}));
       }),
+      engine.on('context', ({workstreamId, context}) => {
+        const current = snapshotRef.current;
+        if (!current) return;
+        const next = {
+          ...current,
+          workstreams: current.workstreams.map(item => (item.id === workstreamId ? {...item, context} : item)),
+        };
+        snapshotRef.current = next;
+        setSnapshot(next);
+      }),
     ];
     return () => { offs.forEach(off => off()); engine.close(); };
   }, [engine, accept, open, fail, keepExtensions]);
@@ -336,6 +346,12 @@ export function useEngine(props: EngineProps | undefined) {
         clearPending();
         fail(cause);
       });
+    },
+    compactSession(id: string) {
+      call('workstreams.compact', {id}).catch(fail);
+    },
+    newSession(id: string) {
+      call('workstreams.newSession', {id}).catch(fail);
     },
     async addFolder(path: string) {
       try {

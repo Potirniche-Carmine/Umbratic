@@ -34,11 +34,15 @@ fn unchosen() -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
     pub label: String,
     /// The reasoning efforts it takes, lowest first. Empty when it has none to choose.
     pub efforts: Vec<String>,
+    /// Context window capacity in tokens, when the CLI lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 /// What the engine is doing with a CLI now.
@@ -298,6 +302,22 @@ pub struct Folder {
     pub path: String,
 }
 
+/// Live context window usage of a workstream's lead CLI session, kept in memory by the engine.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    /// Tokens currently occupying the lead's context window (uncached + cache read + cache write input tokens).
+    pub used: u64,
+    /// Context window capacity in tokens, from the CLI or model catalog.
+    pub window: u64,
+    /// Input tokens served from the provider's prompt cache on the latest model call.
+    pub cached: u64,
+    /// True while the engine is compacting the lead's CLI session.
+    pub compacting: bool,
+    /// True when the lead currently has a saved CLI session that can be compacted or reset.
+    pub has_session: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workstream {
@@ -307,6 +327,8 @@ pub struct Workstream {
     pub team: Team,
     pub working: bool,
     pub unread: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

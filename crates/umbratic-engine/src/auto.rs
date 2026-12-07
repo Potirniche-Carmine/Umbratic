@@ -117,6 +117,7 @@ mod tests {
             id: (*id).to_owned(),
             label: (*label).to_owned(),
             efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+            context_window: None,
         };
         listed.iter().map(model).collect()
     }

@@ -249,6 +249,8 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
   const workstreamId = workstream?.id ?? null;
   const onSetTeam = useCallback((team: TeamChoice) => { if (workstreamId) actions.setTeam(workstreamId, team); }, [actions, workstreamId]);
+  const onCompact = useCallback(() => { if (workstreamId) actions.compactSession(workstreamId); }, [actions, workstreamId]);
+  const onNewSession = useCallback(() => { if (workstreamId) actions.newSession(workstreamId); }, [actions, workstreamId]);
   const onOpenProvider = useCallback((id: ProviderId) => openSettings('connections', id), [openSettings]);
   const folderPath = folder?.path ?? null;
   const onPickFile = useCallback((insert: (relative: string) => void) => {
@@ -295,6 +297,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
           leadActions={leadActions}
           onSend={actions.send} onStop={actions.stop} onSetTeam={onSetTeam} onTeamEditor={onTeamEditor}
           onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider}
+          onCompact={onCompact} onNewSession={onNewSession}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />}
       </View>
       {workstream && <ThreadsPanel open={panelOpen} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents} asNeeded={!!workstream.team.auto}

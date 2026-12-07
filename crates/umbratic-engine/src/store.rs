@@ -369,6 +369,21 @@ impl Store {
         .map(drop)
     }
 
+    pub fn has_session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<bool> {
+        self.db()
+            .query_row(
+                "select exists(select 1 from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3)",
+                params![workstream_id, handle, provider.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(failed)
+    }
+
+    /// Removes every agent's saved CLI session for a workstream so the next turn starts a fresh conversation.
+    pub fn clear_sessions(&self, workstream_id: &str) -> Result<()> {
+        self.db().execute("delete from sessions where workstream_id = ?1", [workstream_id]).map_err(failed).map(drop)
+    }
+
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         self.db().query_row("select value from settings where key = ?1", [key], |row| row.get(0)).optional().map_err(failed)
     }
