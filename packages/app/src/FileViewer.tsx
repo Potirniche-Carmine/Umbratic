@@ -1,5 +1,5 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type ViewStyle} from 'react-native';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Animated, FlatList, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent, type TextStyle, type ViewStyle} from 'react-native';
 import {mono} from './colors';
 import {Button, Hoverable, IconButton} from './controls';
 import {useEscape} from './escape';
@@ -9,10 +9,12 @@ import {Backdrop} from './Menu';
 import {Appear, EASE_OUT, FadeBackdrop, NATIVE_DRIVER, SPRING} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {FileView} from './protocol';
-import {detectLanguage, LANGUAGE_LABELS, parseFileRef, tokenizeCode, type TokenKind} from './syntax';
+import {detectLanguage, LANGUAGE_LABELS, parseFileRef, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
 
 const LINE_HEIGHT = 20;
+const VIRTUALIZE_AT = 120;
+const OVERSCAN = 25;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -28,6 +30,40 @@ type FileViewerProps = {
   onClose: () => void;
 };
 
+type FileViewerStyles = ReturnType<typeof useStyles>;
+
+const CodeRow = memo(function CodeRow({lineNo, tokens, highlighted, gutterWidth, wrap, styles}: {
+  lineNo: number; tokens: Token[]; highlighted: boolean; gutterWidth: number; wrap: boolean; styles: FileViewerStyles;
+}) {
+  const styleFor = (kind: TokenKind) => {
+    switch (kind) {
+      case 'keyword': return styles.tokKeyword;
+      case 'string': return styles.tokString;
+      case 'comment': return styles.tokComment;
+      case 'number': return styles.tokNumber;
+      case 'type': return styles.tokType;
+      case 'function': return styles.tokFunction;
+      case 'property': return styles.tokProperty;
+      case 'operator': return styles.tokOperator;
+      case 'tag': return styles.tokTag;
+      default: return undefined;
+    }
+  };
+  return <View style={[styles.row, highlighted && styles.rowHighlighted]}>
+    {highlighted ? <View style={styles.highlightBar} /> : null}
+    <View style={[styles.gutter, {width: gutterWidth}]}>
+      <Text selectable={false} style={[styles.lineNumber, highlighted && styles.lineNumberHighlighted]}>{lineNo}</Text>
+    </View>
+    <Text selectable {...noFocusRing} style={[styles.codeLine, wrap ? styles.codeLineWrap : styles.codeLineNoWrap]}>
+      {tokens.length ? tokens.map((token, idx) => (
+        token.kind === 'plain'
+          ? token.text
+          : <Text key={idx} style={styleFor(token.kind)}>{token.text}</Text>
+      )) : ' '}
+    </Text>
+  </View>;
+});
+
 function FileViewerSheet({folderId, reference, load, directFile, onClose}: FileViewerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -38,8 +74,10 @@ function FileViewerSheet({folderId, reference, load, directFile, onClose}: FileV
   const [wrap, setWrap] = useState(true);
   const [copied, setCopied] = useState<'code' | 'path' | null>(null);
   const [bodySize, setBodySize] = useState<{width: number; height: number}>({width: 0, height: 0});
+  const [noWrapScrollY, setNoWrapScrollY] = useState(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const verticalScroll = useRef<ScrollView>(null);
+  const flatList = useRef<FlatList<Token[]>>(null);
   const contentOpacity = useRef(new Animated.Value(directFile ? 1 : 0)).current;
   const wasLoading = useRef(!directFile);
 
@@ -92,14 +130,28 @@ function FileViewerSheet({folderId, reference, load, directFile, onClose}: FileV
 
   const lang = useMemo(() => detectLanguage(file?.name ?? parsed.path), [file?.name, parsed.path]);
   const tokenized = useMemo(() => (file && !file.binary ? tokenizeCode(file.content, lang) : []), [file, lang]);
+  const maxLineChars = useMemo(() => {
+    if (!file || file.binary) return 0;
+    let max = 0;
+    for (const line of file.content.split('\n')) if (line.length > max) max = line.length;
+    return max;
+  }, [file]);
+  const virtualized = tokenized.length > VIRTUALIZE_AT;
+
+  useEffect(() => {
+    setNoWrapScrollY(0);
+  }, [file]);
 
   useEffect(() => {
     if (!file || file.binary || !parsed.line) return;
+    const offset = Math.max(0, (parsed.line - 5) * LINE_HEIGHT);
     const frame = requestAnimationFrame(() => {
-      verticalScroll.current?.scrollTo({y: Math.max(0, (parsed.line! - 5) * LINE_HEIGHT), animated: false});
+      if (wrap && virtualized) flatList.current?.scrollToOffset({offset, animated: false});
+      else verticalScroll.current?.scrollTo({y: offset, animated: false});
+      if (!wrap) setNoWrapScrollY(offset);
     });
     return () => cancelAnimationFrame(frame);
-  }, [file, parsed.line]);
+  }, [file, parsed.line, wrap, virtualized]);
 
   const flashCopied = (which: 'code' | 'path', value: string) => {
     copyText(value);
@@ -120,42 +172,47 @@ function FileViewerSheet({folderId, reference, load, directFile, onClose}: FileV
 
   const cardWidth = Math.min(1080, Math.max(360, viewport.width - 56));
   const cardHeight = Math.min(780, Math.max(320, viewport.height - 72));
+  const bodyHeight = bodySize.height || Math.max(240, cardHeight - 54);
+  const bodyWidth = bodySize.width || cardWidth;
+
+  const onNoWrapScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    if (!virtualized) return;
+    const y = event.nativeEvent.contentOffset.y;
+    setNoWrapScrollY(prev => (Math.abs(y - prev) >= LINE_HEIGHT * 4 ? y : prev));
+  }, [virtualized]);
+
+  const renderFlatItem = useCallback(({item, index}: {item: Token[]; index: number}) => {
+    const lineNo = index + 1;
+    const highlighted = !!targetStart && lineNo >= targetStart && lineNo <= (targetEnd ?? targetStart);
+    return <CodeRow lineNo={lineNo} tokens={item} highlighted={highlighted} gutterWidth={gutterWidth} wrap styles={styles} />;
+  }, [targetStart, targetEnd, gutterWidth, styles]);
+
+  const keyExtractor = useCallback((_: Token[], index: number) => String(index + 1), []);
 
   const codeRows = useMemo(() => {
-    const styleFor = (kind: TokenKind) => {
-      switch (kind) {
-        case 'keyword': return styles.tokKeyword;
-        case 'string': return styles.tokString;
-        case 'comment': return styles.tokComment;
-        case 'number': return styles.tokNumber;
-        case 'type': return styles.tokType;
-        case 'function': return styles.tokFunction;
-        case 'property': return styles.tokProperty;
-        case 'operator': return styles.tokOperator;
-        case 'tag': return styles.tokTag;
-        default: return undefined;
-      }
-    };
-    return <View style={[styles.codeSheet, !wrap && styles.codeSheetNoWrap]}>
+    if (wrap && virtualized) return null;
+    if (!wrap && virtualized) {
+      const start = Math.max(0, Math.floor(noWrapScrollY / LINE_HEIGHT) - OVERSCAN);
+      const end = Math.min(tokenized.length, Math.ceil((noWrapScrollY + bodyHeight) / LINE_HEIGHT) + OVERSCAN);
+      const minNoWrapWidth = Math.max(bodyWidth, Math.ceil(maxLineChars * 8.1) + gutterWidth + 40);
+      return <View style={[styles.codeSheetNoWrap, {minWidth: minNoWrapWidth}]}>
+        {start > 0 ? <View style={{height: start * LINE_HEIGHT}} /> : null}
+        {tokenized.slice(start, end).map((tokens, idx) => {
+          const lineNo = start + idx + 1;
+          const highlighted = !!targetStart && lineNo >= targetStart && lineNo <= (targetEnd ?? targetStart);
+          return <CodeRow key={lineNo} lineNo={lineNo} tokens={tokens} highlighted={highlighted} gutterWidth={gutterWidth} wrap={false} styles={styles} />;
+        })}
+        {end < tokenized.length ? <View style={{height: (tokenized.length - end) * LINE_HEIGHT}} /> : null}
+      </View>;
+    }
+    return <View style={wrap ? styles.codeSheet : styles.codeSheetNoWrap}>
       {tokenized.map((tokens, index) => {
         const lineNo = index + 1;
         const highlighted = !!targetStart && lineNo >= targetStart && lineNo <= (targetEnd ?? targetStart);
-        return <View key={lineNo} style={[styles.row, highlighted && styles.rowHighlighted]}>
-          {highlighted ? <View style={styles.highlightBar} /> : null}
-          <View style={[styles.gutter, {width: gutterWidth}]}>
-            <Text selectable={false} style={[styles.lineNumber, highlighted && styles.lineNumberHighlighted]}>{lineNo}</Text>
-          </View>
-          <Text selectable {...noFocusRing} style={[styles.codeLine, wrap && styles.codeLineWrap]}>
-            {tokens.length ? tokens.map((token, idx) => (
-              token.kind === 'plain'
-                ? token.text
-                : <Text key={idx} style={styleFor(token.kind)}>{token.text}</Text>
-            )) : ' '}
-          </Text>
-        </View>;
+        return <CodeRow key={lineNo} lineNo={lineNo} tokens={tokens} highlighted={highlighted} gutterWidth={gutterWidth} wrap={wrap} styles={styles} />;
       })}
     </View>;
-  }, [tokenized, targetStart, targetEnd, gutterWidth, wrap, styles]);
+  }, [tokenized, virtualized, noWrapScrollY, bodyHeight, bodyWidth, maxLineChars, targetStart, targetEnd, gutterWidth, wrap, styles]);
 
   return <>
     <FadeBackdrop style={StyleSheet.absoluteFill}>
@@ -208,21 +265,27 @@ function FileViewerSheet({folderId, reference, load, directFile, onClose}: FileV
           <Text selectable={false} style={styles.stateText}>{`Binary file (${formatBytes(file.size)}) cannot be previewed as text.`}</Text>
         </View> : <View style={styles.body} onLayout={onBodyLayout}>
           <Animated.View style={[styles.fill, {opacity: contentOpacity}]}>
-            {wrap ? (
+            {wrap && virtualized ? (
+              <FlatList ref={flatList} data={tokenized} renderItem={renderFlatItem} keyExtractor={keyExtractor}
+                initialNumToRender={45} maxToRenderPerBatch={25} windowSize={5}
+                horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing}
+                style={styles.fill} contentContainerStyle={styles.bodyContent} />
+            ) : wrap ? (
               <ScrollView ref={verticalScroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing}
                 style={styles.fill} contentContainerStyle={styles.bodyContent}>
                 {codeRows}
               </ScrollView>
             ) : web ? (
-              <ScrollView ref={verticalScroll} {...noFocusRing}
+              <ScrollView ref={verticalScroll} onScroll={onNoWrapScroll} scrollEventThrottle={32} {...noFocusRing}
                 style={[styles.fill, {overflowX: 'auto', overflowY: 'auto'} as unknown as ViewStyle]} contentContainerStyle={styles.bodyContentNoWrap}>
                 {codeRows}
               </ScrollView>
             ) : (
               <ScrollView horizontal showsHorizontalScrollIndicator showsVerticalScrollIndicator={false} {...noFocusRing}
                 style={styles.fill} contentContainerStyle={styles.horizontalOuter}>
-                <ScrollView ref={verticalScroll} horizontal={false} showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator {...noFocusRing}
-                  style={{height: bodySize.height || Math.max(240, cardHeight - 54), minWidth: bodySize.width || cardWidth, flexGrow: 0, flexShrink: 0}}
+                <ScrollView ref={verticalScroll} onScroll={onNoWrapScroll} scrollEventThrottle={32}
+                  horizontal={false} showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator {...noFocusRing}
+                  style={{height: bodyHeight, minWidth: bodyWidth, flexGrow: 0, flexShrink: 0}}
                   contentContainerStyle={styles.bodyContentNoWrap}>
                   {codeRows}
                 </ScrollView>
@@ -272,10 +335,10 @@ const useStyles = themed(colors => StyleSheet.create({
   body: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
   fill: {flex: 1, minWidth: 0},
   bodyContent: {paddingVertical: 10, minWidth: '100%'},
-  bodyContentNoWrap: {paddingVertical: 10, minWidth: '100%', alignSelf: 'flex-start'},
+  bodyContentNoWrap: {paddingVertical: 10, minWidth: '100%', alignSelf: 'flex-start', ...(web ? ({width: 'max-content'} as unknown as ViewStyle) : {})},
   horizontalOuter: {minWidth: '100%'},
   codeSheet: {width: '100%', minWidth: 0},
-  codeSheetNoWrap: {width: undefined, minWidth: '100%'},
+  codeSheetNoWrap: {minWidth: '100%', ...(web ? ({width: 'max-content'} as unknown as ViewStyle) : {})},
   row: {flexDirection: 'row', alignItems: 'flex-start', minHeight: LINE_HEIGHT, paddingRight: 16},
   rowHighlighted: {backgroundColor: colors.lineHighlight},
   highlightBar: {position: 'absolute', left: 0, top: 0, bottom: 0, width: 2.5, backgroundColor: colors.lineHighlightBorder, zIndex: 1},
@@ -285,6 +348,7 @@ const useStyles = themed(colors => StyleSheet.create({
   lineNumberHighlighted: {color: colors.link, fontWeight: '600'},
   codeLine: {fontFamily: mono, fontSize: 13, lineHeight: LINE_HEIGHT, color: colors.text},
   codeLineWrap: {flex: 1, minWidth: 0},
+  codeLineNoWrap: {flexShrink: 0, ...(web ? ({whiteSpace: 'pre'} as unknown as TextStyle) : {})},
   tokKeyword: {color: colors.synKeyword},
   tokString: {color: colors.synString},
   tokComment: {color: colors.synComment},

@@ -437,7 +437,7 @@ fn told_with_folders(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> (
                 }
             }
             plugin.description = plugin.description.or(says.description);
-            plugin.author = says.author;
+            plugin.author = says.author.or(plugin.author);
             plugin.link = plugin.link.or(says.link).or_else(|| market.filter(|_| inside).and_then(|market| market.link.clone()));
             if plugin.installed && plugin.enabled {
                 if let Some(folder) = folder {
@@ -513,7 +513,7 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
             from: text_at(entry, &["marketplaceName", "marketplace"]).or(market).map(str::to_owned),
             version: text_at(entry, &["version"]).filter(|version| *version != "unknown").map(str::to_owned),
             description: text_at(entry, &["description"]).map(about),
-            author: None,
+            author: told(entry).author,
             link: repository(source),
             installed,
             enabled: installed && entry["enabled"].as_bool().unwrap_or(true),
@@ -524,6 +524,7 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
         // Listed as installed and again as offered: one plugin, and the offer says what it is for.
         if let Some(known) = at.get(&plugin.id).map(|index| &mut plugins[*index]) {
             known.plugin.description = known.plugin.description.take().or(plugin.description);
+            known.plugin.author = known.plugin.author.take().or(plugin.author);
             known.plugin.link = known.plugin.link.take().or(plugin.link);
             known.plugin.installed |= plugin.installed;
             known.plugin.enabled |= plugin.enabled;
