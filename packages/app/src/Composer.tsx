@@ -1,15 +1,17 @@
-import React, {forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState} from 'react';
-import {PanResponder, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
+import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState} from 'react';
+import {Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {AvatarStack, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
-import {cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, useHoverCursor, windows, type KeyInfo, type WantedKey} from './host';
+import {canDictate, cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {LimitRings, ringMetrics} from './LimitRings';
-import {measure, type Rect} from './Menu';
-import {useViewport} from './Portal';
-import type {Provider, ProviderId, TeamChoice, Workstream} from './protocol';
+import {continueMarkdownList} from './listEdit';
+import {MenuRow, MenuRule, PopoverSheet, measure, type Rect} from './Menu';
+import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
+import {Portal, useViewport} from './Portal';
+import type {Provider, ProviderId, Skill, TeamChoice, Workstream} from './protocol';
 import {teamPillProviders, teamProviders} from './team';
 import {TeamEditor} from './TeamEditor';
 
@@ -19,6 +21,7 @@ const MAX_COMPOSER_WIDTH = 1200;
 const LINE = 22;
 const MIN_HEIGHT = 28;
 const MAX_LINES = 8;
+const MAX_HEIGHT = LINE * MAX_LINES + 4;
 
 /** Drafts kept per workstream while the window is open, so switching away does not lose one. The composer is drawn
  * afresh for each workstream (its `key`), and starts from that workstream's draft. */
@@ -27,14 +30,7 @@ const drafts = new Map<string, string>();
 /** What the shortcuts do to the composer from outside it. */
 export type ComposerHandle = {focus: () => void; toggleTeam: () => void};
 
-/**
- * Where the person writes to the lead. With Send with Enter on, Enter sends and Shift-Enter starts a new line;
- * off, Enter starts a new line and Mod-Enter sends. + puts a file's path in; the team pill opens the team editor.
- * While the team works, the send button stops it, and Enter still sends (the message waits for the lead). On
- * macOS the field hands over only the keys it is told of (`keyDownEvents`), with exactly their modifiers, so the
- * others stay the field's own.
- */
-export const Composer = forwardRef<ComposerHandle, {
+export type ComposerProps = {
   workstream: Workstream; providers: Provider[]; sendWithEnter: boolean;
   /** Focus the message field when this workstream opens. */
   autoFocus?: boolean;
@@ -43,6 +39,10 @@ export const Composer = forwardRef<ComposerHandle, {
   onSend: (body: string) => void; onStop: () => void; onSetTeam: (team: TeamChoice) => void;
   /** Opens the folder browser on files; `insert` puts the chosen path in the draft. */
   onPickFile: (insert: (relative: string) => void) => void;
+  /** Opens the folder browser on folders; `insert` puts the chosen path in the draft. */
+  onPickFolder?: (insert: (relative: string) => void) => void;
+  /** Enabled skills and slash commands of the team's lead provider, shown under `+ -> Actions`. */
+  leadActions?: Skill[];
   /** Usage-limit rings rendered at the bottom left of the composer tray. */
   onAskLimits?: (id: ProviderId) => void;
   /** Opens a CLI's page in Settings: a click on its usage ring. */
@@ -51,33 +51,179 @@ export const Composer = forwardRef<ComposerHandle, {
   savedWidth?: number | null;
   /** Called on drag release to persist the chosen horizontal width in SQLite Settings. */
   onSaveWidth?: (width: number) => void;
-  /** The team editor opened or closed: while it is open, shortcuts are held. */
+  /** The team editor or context menu opened or closed: while open, shortcuts are held. */
   onTeamEditor?: (open: boolean) => void;
-}>(function Composer({workstream, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam, onPickFile, onAskLimits, onOpenProvider, savedWidth, onSaveWidth, onTeamEditor}, ref) {
+};
+
+function joinSpeech(base: string, spoken: string): string {
+  if (!spoken) return base;
+  const trimmed = spoken.replace(/^\s+/, '');
+  if (!trimmed) return base;
+  return `${base}${base && !/\s$/.test(base) ? ' ' : ''}${trimmed}`;
+}
+
+function SideGrip({active}: {active: boolean}) {
+  const styles = useStyles();
+  const reduce = useReducedMotion();
+  const opacity = useRef(new Animated.Value(active ? 1 : 0)).current;
+  useEffect(() => {
+    if (reduce) { opacity.setValue(active ? 1 : 0); return; }
+    const fade = Animated.timing(opacity, {
+      toValue: active ? 1 : 0,
+      duration: active ? 130 : 160,
+      easing: EASE_OUT,
+      useNativeDriver: NATIVE_DRIVER,
+    });
+    fade.start();
+    return () => fade.stop();
+  }, [active, reduce, opacity]);
+  return <Animated.View style={[styles.sideGrip, {opacity}]} />;
+}
+
+function DictateGlyph({active, hovered, available}: {active: boolean; hovered: boolean; available: boolean}) {
+  const {colors} = useTheme();
+  const reduce = useReducedMotion();
+  const pulse = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    if (!active || reduce) {
+      pulse.setValue(1);
+      return;
+    }
+    const loop = Animated.loop(Animated.sequence([
+      Animated.timing(pulse, {toValue: 0.45, duration: 650, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
+      Animated.timing(pulse, {toValue: 1, duration: 650, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
+    ]));
+    loop.start();
+    return () => loop.stop();
+  }, [active, reduce, pulse]);
+  if (active) {
+    return <Animated.View style={{opacity: pulse}}>
+      <CircleFill size={28} fill={colors.dangerTint}>
+        <Icon name="mic" color={colors.danger} size={16} stroke={1.75} />
+      </CircleFill>
+    </Animated.View>;
+  }
+  return <CircleFill size={28} fill={hovered && available ? colors.fill : 'transparent'}>
+    <Icon name={available ? 'mic' : 'micOff'} color={available ? colors.muted : colors.faint} size={16} stroke={1.75} />
+  </CircleFill>;
+}
+
+type PlusMenuProps = {
+  anchor: Rect; leadName: string; actions: Skill[];
+  onPickFiles: () => void; onPickFolder: () => void; onPickAction: (name: string) => void; onClose: () => void;
+};
+
+/** Context menu body rendered inside its own Portal so hovering/filtering never churns PortalHost. */
+function PlusMenuBody({anchor, leadName, actions, onPickFiles, onPickFolder, onPickAction, onClose}: PlusMenuProps) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [screen, setScreen] = useState<'root' | 'actions'>('root');
+  const [query, setQuery] = useState('');
+  const fieldOver = useCursorOver('field');
+  const needle = query.trim().toLowerCase();
+  const filtered = useMemo(() => (needle
+    ? actions.filter(action =>
+      action.name.toLowerCase().includes(needle)
+      || action.description?.toLowerCase().includes(needle)
+      || action.from?.toLowerCase().includes(needle))
+    : actions), [actions, needle]);
+
+  return <PopoverSheet above anchor={anchor} width={252} offset={8} label="Add context" onClose={onClose} style={styles.plusMenu}>
+    {screen === 'root' ? <>
+      <MenuRow label="Files" icon="paperclip" onPress={() => { onClose(); onPickFiles(); }} />
+      <MenuRow label="Folder" icon="folder" onPress={() => { onClose(); onPickFolder(); }} />
+      <MenuRow label="Actions" icon="slash" onPress={() => setScreen('actions')}
+        right={<View style={styles.menuRight}>
+          {actions.length > 0 ? <Text selectable={false} style={styles.menuCount}>{actions.length}</Text> : null}
+          <Icon name="chevronRight" color={colors.muted} size={14} stroke={1.8} />
+        </View>} />
+    </> : <>
+      <Hoverable accessibilityRole="button" accessibilityLabel="Back to add context" onPress={() => { setScreen('root'); setQuery(''); }}
+        style={({hovered, pressed}) => [styles.actionsHeader, hovered && {backgroundColor: colors.menuField}, pressed && {opacity: 0.72}]}>
+        <Icon name="chevronLeft" color={colors.secondary} size={14} stroke={2} />
+        <Text selectable={false} style={styles.actionsTitle}>Actions</Text>
+        <Text selectable={false} numberOfLines={1} style={styles.actionsLead}>{leadName}</Text>
+      </Hoverable>
+      <MenuRule />
+      {actions.length > 6 && <View {...fieldOver} style={styles.actionsSearch}>
+        <TextInput autoFocus {...noFocusRing} spellCheck={false} autoCorrect={false} autoCapitalize="none"
+          value={query} onChangeText={setQuery} placeholder="Filter actions…" placeholderTextColor={colors.placeholder}
+          selectionColor={windows ? undefined : colors.selection}
+          accessibilityLabel="Filter actions" style={styles.actionsSearchInput} />
+        <Icon name="search" color={colors.muted} size={15} />
+      </View>}
+      <ScrollView {...noFocusRing} style={styles.actionsList} keyboardShouldPersistTaps="handled">
+        {filtered.map(action => {
+          const slug = action.name.replace(/^\/+/, '');
+          return <Hoverable key={`${action.from ?? ''}:${action.name}`} accessibilityRole="menuitem"
+            accessibilityLabel={`/${slug}${action.description ? `, ${action.description}` : ''}`}
+            onPress={() => { onClose(); onPickAction(slug); }}
+            style={({hovered, pressed}) => [styles.actionRow, hovered && {backgroundColor: colors.menuField}, pressed && {opacity: 0.75}]}>
+            <View style={styles.actionHead}>
+              <Text selectable={false} numberOfLines={1} style={styles.actionName}>{`/${slug}`}</Text>
+              {action.from ? <Text selectable={false} numberOfLines={1} style={styles.actionTag}>{action.from}</Text> : null}
+            </View>
+            {action.description ? <Text selectable={false} numberOfLines={1} style={styles.actionDesc}>{action.description}</Text> : null}
+          </Hoverable>;
+        })}
+        {!actions.length && <Text selectable={false} style={styles.actionsEmpty}>{`No enabled actions for ${leadName}.`}</Text>}
+        {actions.length > 0 && !filtered.length && <Text selectable={false} style={styles.actionsEmpty}>{`No actions matching “${query.trim()}”.`}</Text>}
+      </ScrollView>
+    </>}
+  </PopoverSheet>;
+}
+
+function PlusMenu(props: PlusMenuProps) {
+  return <Portal><PlusMenuBody {...props} /></Portal>;
+}
+
+/**
+ * Where the person writes to the lead. With Send with Enter on, Enter sends and Shift-Enter starts a new line;
+ * off, Enter starts a new line and Mod-Enter sends. + opens Files, Folder, and Actions; the team pill opens the team
+ * editor; the mic starts voice dictation. While the team works, the send button stops it, and Enter still sends (the
+ * message waits for the lead). On macOS the field hands over only the keys it is told of (`keyDownEvents`), with
+ * exactly their modifiers, so the others stay the field's own.
+ */
+export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
+  workstream, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
+  onPickFile, onPickFolder, leadActions, onAskLimits, onOpenProvider, savedWidth, onSaveWidth, onTeamEditor,
+}, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
   const [trayWidth, setTrayWidth] = useState(0);
   const [draft, setDraft] = useState(() => drafts.get(workstream.id) ?? '');
   const [height, setHeight] = useState(MIN_HEIGHT);
+  const [selection, setSelection] = useState<{start: number; end: number} | undefined>(undefined);
   const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
   const [resizingX, setResizingX] = useState<'left' | 'right' | null>(null);
   const [sideHovered, setSideHovered] = useState<'left' | 'right' | null>(null);
   const [plusHovered, setPlusHovered] = useState(false);
+  const [micHovered, setMicHovered] = useState(false);
+  const [dictating, setDictating] = useState(false);
   const [focused, setFocused] = useState(false);
   const [width, setWidth] = useState(0);
   const [teamAnchor, setTeamAnchor] = useState<Rect | null>(null);
+  const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
   const input = useRef<TextInput>(null);
   const box = useRef<View>(null);
+  const plus = useRef<View>(null);
   const pill = useRef<View>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const caretRef = useRef(draft.length);
   /** Set when Enter has sent, so the newline a native field may still insert after it is dropped. */
   const sent = useRef(false);
+  const stopDictationRef = useRef<(() => void) | null>(null);
+  const dictationSessionRef = useRef(0);
+  const dictationBaseRef = useRef('');
+  const dictationFinalRef = useRef('');
+  const dictationInterimRef = useRef('');
+
   useEffect(() => {
     if (!resizingX && savedWidth !== undefined) setUserWidth(savedWidth);
   }, [savedWidth, resizingX]);
-  const maxHeight = LINE * MAX_LINES;
-  const shownHeight = Math.min(maxHeight, Math.max(MIN_HEIGHT, height));
+  const shownHeight = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, height));
   const trayAvailable = trayWidth || viewport.width;
-  const minBoxWidth = Math.min(MIN_COMPOSER_WIDTH, Math.max(240, trayAvailable - 32));
+  const minBoxWidth = Math.min(MIN_COMPOSER_WIDTH, Math.max(300, trayAvailable - 32));
   const activeCount = teamProviders(workstream.team).filter(id => providers.some(provider => provider.id === id)).length;
   const rawMaxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(minBoxWidth, trayAvailable - 36));
   const wantedBoxWidth = Math.min(rawMaxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
@@ -85,6 +231,7 @@ export const Composer = forwardRef<ComposerHandle, {
   const inlineRings = !!metrics && !metrics.floating;
   const maxBoxWidth = inlineRings ? Math.max(minBoxWidth, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - metrics!.total - 52)) : rawMaxBoxWidth;
   const shownWidth = Math.min(maxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
+  const mirrorWidth = width > 0 ? width : Math.max(120, shownWidth - 28);
 
   const dragStartWidth = useRef(COMPOSER_WIDTH);
   const shownWidthRef = useRef(shownWidth);
@@ -98,7 +245,12 @@ export const Composer = forwardRef<ComposerHandle, {
   onSaveWidthRef.current = onSaveWidth;
 
   useHoverCursor('col-resize', sideHovered !== null);
-  useEffect(() => () => { lockDragCursor(null); }, []);
+  useEffect(() => () => {
+    lockDragCursor(null);
+    dictationSessionRef.current++;
+    stopDictationRef.current?.();
+    stopDictationRef.current = null;
+  }, []);
 
   const makeSidePan = (side: 'left' | 'right') => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
@@ -131,11 +283,15 @@ export const Composer = forwardRef<ComposerHandle, {
   const panRight = useMemo(() => makeSidePan('right'), []);
 
   useEffect(() => { drafts.set(workstream.id, draft); }, [workstream.id, draft]);
-  useEffect(() => { onTeamEditor?.(!!teamAnchor); }, [teamAnchor, onTeamEditor]);
+  useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor); }, [teamAnchor, plusAnchor, onTeamEditor]);
   useEffect(() => () => onTeamEditor?.(false), [onTeamEditor]);
   useImperativeHandle(ref, () => ({
     focus: () => input.current?.focus(),
-    toggleTeam: () => { if (teamAnchor) setTeamAnchor(null); else measure(pill).then(setTeamAnchor); },
+    toggleTeam: () => {
+      setPlusAnchor(null);
+      if (teamAnchor) setTeamAnchor(null);
+      else measure(pill).then(setTeamAnchor);
+    },
   }), [teamAnchor]);
 
   useEffect(() => {
@@ -144,22 +300,136 @@ export const Composer = forwardRef<ComposerHandle, {
     return () => cancelAnimationFrame(frame);
   }, []);
 
+  const applyCursor = (cursor: number) => {
+    caretRef.current = cursor;
+    if (web) {
+      requestAnimationFrame(() => {
+        const node = input.current as (TextInput & {selectionStart?: number; selectionEnd?: number; setSelectionRange?: (start: number, end: number) => void}) | null;
+        if (!node) return;
+        if (typeof node.setSelectionRange === 'function') node.setSelectionRange(cursor, cursor);
+        else if ('selectionStart' in node) { node.selectionStart = cursor; node.selectionEnd = cursor; }
+      });
+    } else {
+      setSelection({start: cursor, end: cursor});
+    }
+  };
+
+  const stopDictation = useCallback(() => {
+    dictationSessionRef.current++;
+    stopDictationRef.current?.();
+    stopDictationRef.current = null;
+    setDictating(false);
+  }, []);
+
   const change = (text: string) => {
-    if (sent.current) { sent.current = false; if (!text.trim()) { setDraft(''); return; } }
+    if (sent.current) {
+      sent.current = false;
+      if (!text.trim()) {
+        draftRef.current = '';
+        setDraft('');
+        return;
+      }
+    }
+    if (dictating) {
+      dictationBaseRef.current = text;
+      dictationFinalRef.current = '';
+      dictationInterimRef.current = '';
+    }
+    const edited = continueMarkdownList(draftRef.current, text, caretRef.current);
+    if (edited) {
+      draftRef.current = edited.text;
+      setDraft(edited.text);
+      if (edited.cursor !== edited.text.length) applyCursor(edited.cursor);
+      else caretRef.current = edited.cursor;
+      return;
+    }
+    draftRef.current = text;
     setDraft(text);
   };
+
   const send = () => {
-    const body = draft.trim();
+    const body = draftRef.current.replace(/\r\n?/g, '\n').trim();
     if (!body) return;
+    stopDictation();
     sent.current = true;
+    draftRef.current = '';
+    caretRef.current = 0;
+    setSelection(undefined);
     setDraft('');
     setHeight(MIN_HEIGHT);
     onSend(body);
     setTimeout(() => { sent.current = false; }, 100);
   };
-  const insertPath = (relative: string) => {
-    setDraft(text => `${text}${text && !/\s$/.test(text) ? ' ' : ''}\`${relative}\` `);
+
+  const insertPath = useCallback((relative: string) => {
+    setDraft(text => {
+      const next = `${text}${text && !/\s$/.test(text) ? ' ' : ''}\`${relative}\` `;
+      draftRef.current = next;
+      caretRef.current = next.length;
+      return next;
+    });
+    requestAnimationFrame(() => input.current?.focus());
+  }, []);
+
+  const insertAction = useCallback((name: string) => {
+    const slug = name.replace(/^\/+/, '');
+    setDraft(text => {
+      const next = `${text}${text && !/\s$/.test(text) ? ' ' : ''}/${slug} `;
+      draftRef.current = next;
+      caretRef.current = next.length;
+      return next;
+    });
+    requestAnimationFrame(() => input.current?.focus());
+  }, []);
+
+  const toggleDictation = () => {
     input.current?.focus();
+    if (!web) {
+      startNativeDictation();
+      return;
+    }
+    if (dictating) {
+      stopDictation();
+      return;
+    }
+    const session = ++dictationSessionRef.current;
+    dictationBaseRef.current = draftRef.current;
+    dictationFinalRef.current = '';
+    dictationInterimRef.current = '';
+    const syncSpeech = () => {
+      if (dictationSessionRef.current !== session) return;
+      const spoken = joinSpeech(dictationFinalRef.current, dictationInterimRef.current);
+      const next = joinSpeech(dictationBaseRef.current, spoken);
+      draftRef.current = next;
+      caretRef.current = next.length;
+      setDraft(next);
+    };
+    const stop = startWebDictation({
+      onTranscript: text => {
+        if (dictationSessionRef.current !== session) return;
+        dictationFinalRef.current = joinSpeech(dictationFinalRef.current, text);
+        syncSpeech();
+      },
+      onInterim: text => {
+        if (dictationSessionRef.current !== session) return;
+        dictationInterimRef.current = text;
+        syncSpeech();
+      },
+      onEnd: () => {
+        if (dictationSessionRef.current !== session) return;
+        stopDictationRef.current = null;
+        setDictating(false);
+      },
+      onError: () => {
+        if (dictationSessionRef.current !== session) return;
+        stopDictationRef.current = null;
+        setDictating(false);
+      },
+    });
+    if (stop) {
+      stopDictationRef.current = stop;
+      setDictating(true);
+    }
   };
 
   /** Returns true for a key it used. */
@@ -175,63 +445,94 @@ export const Composer = forwardRef<ComposerHandle, {
   const enter: WantedKey = sendWithEnter ? 'Enter' : {key: 'Enter', mod: true};
   const desktopKeys = desktop ? keyProps(['Escape', enter], onKey) : {};
 
+  const closeTeam = useCallback(() => setTeamAnchor(null), []);
+  const closePlus = useCallback(() => setPlusAnchor(null), []);
+  const openPlus = () => {
+    setTeamAnchor(null);
+    if (plusAnchor) { setPlusAnchor(null); return; }
+    measure(plus).then(setPlusAnchor);
+  };
+  const pickFiles = useCallback(() => onPickFile(insertPath), [onPickFile, insertPath]);
+  const pickFolder = useCallback(() => (onPickFolder ?? onPickFile)(insertPath), [onPickFolder, onPickFile, insertPath]);
+
+  const leadAgent = workstream.team.agents.find(agent => agent.role === 'lead') ?? workstream.team.agents[0];
+  const leadProvider = leadAgent ? providers.find(provider => provider.id === leadAgent.provider) : undefined;
+  const leadName = leadProvider?.agent ?? leadAgent?.name ?? 'Lead';
+  const dictateAvailable = canDictate();
+  const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const working = workstream.working;
   const empty = !draft.trim();
   const wideEnoughToResizeX = maxBoxWidth > MIN_COMPOSER_WIDTH + 20;
+
   return <View style={[styles.wrap, inlineRings && styles.wrapRow]} onLayout={event => setTrayWidth(event.nativeEvent.layout.width)}>
     {onAskLimits && metrics && <LimitRings team={workstream.team} providers={providers} availableWidth={trayAvailable} composerWidth={shownWidth} onAsk={onAskLimits}
       onOpen={id => onOpenProvider?.(id)} />}
-    <View ref={box} style={[styles.box, inlineRings && styles.boxInline, {maxWidth: shownWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
+    <View ref={box} style={[styles.box, {width: shownWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
       {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>
-        <View style={[styles.sideGrip, (sideHovered === 'left' || resizingX === 'left') && styles.resizeGripActive]} />
+        <SideGrip active={sideHovered === 'left' || resizingX === 'left'} />
       </View>}
       {wideEnoughToResizeX && <View {...panRight.panHandlers} {...hoverProps(over => setSideHovered(over ? 'right' : current => (current === 'right' ? null : current)))}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight, cursorStyle('col-resize')]}>
-        <View style={[styles.sideGrip, (sideHovered === 'right' || resizingX === 'right') && styles.resizeGripActive]} />
+        <SideGrip active={sideHovered === 'right' || resizingX === 'right'} />
       </View>}
       {/* The draft again, unseen, at the field's width: its height is the field's, up to eight lines. */}
-      <View style={[styles.mirror, {width}]} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-        <Text style={styles.mirrorText} onLayout={event => setHeight(Math.min(LINE * MAX_LINES, Math.max(MIN_HEIGHT, Math.ceil(event.nativeEvent.layout.height) + 6)))}>
+      <View style={[styles.mirror, {width: mirrorWidth}]} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+        <Text style={styles.mirrorText} onLayout={event => setHeight(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(event.nativeEvent.layout.height) + 2)))}>
           {`${draft}\u200b`}
         </Text>
       </View>
       <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder="Message the lead…"
         placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
         accessibilityLabel="Message to the lead"
+        selection={selection}
+        onSelectionChange={event => { caretRef.current = event.nativeEvent.selection.end; if (selection) setSelection(undefined); }}
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         onKeyPress={onKeyPress} {...desktopKeys}
         onLayout={event => setWidth(event.nativeEvent.layout.width)}
-        scrollEnabled={macos || shownHeight >= LINE * MAX_LINES}
-        style={[styles.text, styles.input, !macos && {lineHeight: LINE}, {height: shownHeight}]} />
+        scrollEnabled={macos || shownHeight >= MAX_HEIGHT}
+        style={[styles.text, styles.input, {height: shownHeight}]} />
       <View style={styles.row}>
-        <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel="Add a file's path" hitSlop={6} onPress={() => onPickFile(insertPath)}
-          onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
-          style={({pressed}) => [styles.plus, pressed && {opacity: 0.65}]}>
-          <CircleFill size={28} fill={plusHovered ? colors.fill : 'transparent'}>
-            <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
-          </CircleFill>
-        </Hoverable>
+        <View ref={plus} collapsable={false}>
+          <Tip text="Add files, folder, or actions">
+            <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel="Add files, folder, or actions" accessibilityState={{expanded: !!plusAnchor}}
+              hitSlop={6} onPress={openPlus} onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
+              style={({pressed}) => [styles.plus, pressed && {opacity: 0.65}]}>
+              <CircleFill size={28} fill={plusHovered || plusAnchor ? colors.fill : 'transparent'}>
+                <Icon name="plus" color={colors.muted} size={17} stroke={1.6} />
+              </CircleFill>
+            </Hoverable>
+          </Tip>
+        </View>
         <View ref={pill} collapsable={false} style={styles.teamTip}>
           <Tip text={tips.team} style={styles.teamTip}>
-            <Hoverable press={0.97} accessibilityRole="button" accessibilityLabel={`${workstream.team.auto ? 'Auto' : 'Models'}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
-              onPress={() => measure(pill).then(setTeamAnchor)}
+            <Hoverable press={0.97} accessibilityRole="button" accessibilityLabel={`${workstream.team.auto ? 'Auto' : 'Custom'}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
+              onPress={() => { setPlusAnchor(null); measure(pill).then(setTeamAnchor); }}
               style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
               <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
-              <Text selectable={false} numberOfLines={1} style={styles.teamText}>{workstream.team.auto ? 'Auto' : 'Models'}</Text>
+              <Text selectable={false} numberOfLines={1} style={styles.teamText}>{workstream.team.auto ? 'Auto' : 'Custom'}</Text>
               <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
             </Hoverable>
           </Tip>
         </View>
         <View style={styles.spacer} />
+        <Tip text={micTip}>
+          <Hoverable press={0.94} accessibilityRole="button"
+            accessibilityLabel={dictating ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
+            accessibilityState={{disabled: !dictateAvailable, selected: dictating}} disabled={!dictateAvailable} hitSlop={6}
+            onPress={toggleDictation} onHoverIn={() => setMicHovered(true)} onHoverOut={() => setMicHovered(false)}
+            style={({pressed}) => [styles.mic, !dictateAvailable && styles.micDisabled, pressed && dictateAvailable && {opacity: 0.72}]}>
+            <DictateGlyph active={dictating} hovered={micHovered} available={dictateAvailable} />
+          </Hoverable>
+        </Tip>
         {working
-          ? <Tip text={tips.stop}><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
+          ? <Tip text={tips.stop}><Hoverable press={0.94} accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
             style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
             <CircleFill size={28} fill={colors.ink}>
               <View style={styles.stopSquare} />
             </CircleFill>
           </Hoverable></Tip>
-          : <Tip text={tips.send}><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
+          : <Tip text={tips.send}><Hoverable press={0.94} accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
             style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.88}, pressed && !empty && {opacity: 0.72}]}>
             <CircleFill size={28} fill={colors.ink}>
               <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
@@ -239,35 +540,51 @@ export const Composer = forwardRef<ComposerHandle, {
           </Hoverable></Tip>}
       </View>
     </View>
-    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} onChange={onSetTeam} onClose={() => setTeamAnchor(null)} />}
+    {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
+      onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
+    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} onChange={onSetTeam} onClose={closeTeam} />}
   </View>;
-});
+}));
 
 const useStyles = themed(colors => StyleSheet.create({
-  wrap: {paddingHorizontal: 16, paddingTop: 10, paddingBottom: 14, backgroundColor: colors.panel,
-    borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  wrap: {paddingHorizontal: 16, paddingTop: 6, paddingBottom: 14, backgroundColor: 'transparent'},
   wrapRow: {flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'center', gap: 12},
-  box: {width: '100%', maxWidth: COMPOSER_WIDTH, alignSelf: 'center', backgroundColor: colors.raised, borderRadius: 14,
-    paddingTop: 11, borderWidth: 1, borderColor: colors.inputBorder,
-    shadowColor: colors.shadow, shadowOpacity: 0.1, shadowRadius: 12, shadowOffset: {width: 0, height: 4}},
-  boxInline: {flex: 1, width: undefined, alignSelf: 'auto'},
-  resizeGripActive: {backgroundColor: colors.muted},
+  box: {alignSelf: 'center', backgroundColor: colors.composer, borderRadius: 16,
+    paddingTop: 12, borderWidth: 1, borderColor: colors.inputBorder,
+    shadowColor: colors.shadow, shadowOpacity: 0.08, shadowRadius: 10, shadowOffset: {width: 0, height: 3}},
   sideStrip: {position: 'absolute', top: 10, bottom: 10, width: 10, alignItems: 'center', justifyContent: 'center', zIndex: 3},
   sideLeft: {left: -5},
   sideRight: {right: -5},
-  sideGrip: {width: 3, height: 24, borderRadius: 1.5, backgroundColor: 'transparent'},
-  text: {fontSize: 15, color: colors.text},
-  mirrorText: {fontSize: 15, lineHeight: LINE, color: colors.text},
-  mirror: {position: 'absolute', opacity: 0, left: 12, top: 11},
+  sideGrip: {width: 3, height: 24, borderRadius: 1.5, backgroundColor: colors.muted},
+  text: {fontSize: 15, lineHeight: LINE, color: colors.text},
+  mirrorText: {fontSize: 15, lineHeight: LINE, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, color: colors.text},
+  mirror: {position: 'absolute', opacity: 0, left: 12, top: 12},
   input: {marginTop: 0, marginHorizontal: 12, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
     backgroundColor: 'transparent', borderWidth: 0},
-  row: {flexDirection: 'row', alignItems: 'center', height: 28, marginTop: 10, marginBottom: 7, paddingLeft: 7, paddingRight: 7},
-  plus: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center', marginRight: 10},
+  row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 28, marginTop: 10, marginBottom: 8, paddingHorizontal: 10},
+  plus: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   team: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 28, borderRadius: 14, paddingLeft: 3, paddingRight: 10, backgroundColor: colors.fill, flexShrink: 1},
   teamText: {fontSize: 14, color: colors.text, flexShrink: 1},
   teamTip: {flexShrink: 1, minWidth: 0},
-  spacer: {flex: 1},
+  spacer: {flex: 1, minWidth: 0},
+  mic: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
+  micDisabled: {opacity: 0.45},
   send: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   sendDisabled: {opacity: 0.35},
   stopSquare: {width: 9, height: 9, borderRadius: 2, backgroundColor: colors.onInk},
+  plusMenu: {paddingVertical: 6},
+  menuRight: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  menuCount: {fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums']},
+  actionsHeader: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 30, marginHorizontal: 8, paddingHorizontal: 6, borderRadius: 6},
+  actionsTitle: {fontSize: 14, fontWeight: '500', color: colors.text},
+  actionsLead: {flex: 1, fontSize: 12.5, color: colors.muted, textAlign: 'right'},
+  actionsSearch: {flexDirection: 'row', alignItems: 'center', height: 30, marginHorizontal: 8, marginBottom: 6, borderRadius: 7, backgroundColor: colors.menuField, paddingHorizontal: 8},
+  actionsSearchInput: {flex: 1, minWidth: 0, fontSize: 13.5, color: colors.text, height: macos ? 18 : 22, paddingVertical: 0, paddingHorizontal: 0, backgroundColor: 'transparent', borderWidth: 0},
+  actionsList: {maxHeight: 240},
+  actionRow: {marginHorizontal: 8, paddingHorizontal: 8, paddingVertical: 6, borderRadius: 6},
+  actionHead: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  actionName: {fontSize: 13.5, fontWeight: '600', color: colors.text, flexShrink: 1},
+  actionTag: {fontSize: 11, color: colors.tagText, backgroundColor: colors.tag, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, overflow: 'hidden', flexShrink: 1},
+  actionDesc: {fontSize: 12, color: colors.muted, marginTop: 2},
+  actionsEmpty: {fontSize: 12.5, color: colors.muted, paddingHorizontal: 14, paddingVertical: 10},
 }));

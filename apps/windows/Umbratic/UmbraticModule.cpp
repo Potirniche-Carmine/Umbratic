@@ -104,6 +104,24 @@ void UmbraticWindowModule::SetCursor(std::string kind) noexcept {
   });
 }
 
+void UmbraticWindowModule::StartDictation() noexcept {
+  context.UIDispatcher().Post([]() {
+    if (!mainWindow || GetForegroundWindow() != mainWindow) return;
+    INPUT inputs[4]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = VK_LWIN;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = 'H';
+    inputs[2].type = INPUT_KEYBOARD;
+    inputs[2].ki.wVk = 'H';
+    inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[3].type = INPUT_KEYBOARD;
+    inputs[3].ki.wVk = VK_LWIN;
+    inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(static_cast<UINT>(sizeof(inputs) / sizeof(inputs[0])), inputs, sizeof(INPUT));
+  });
+}
+
 void NotifyWindowState(bool maximized) {
   if (windowContext.Handle()) {
     windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticWindowState", JSValueObject{{"maximized", maximized}});

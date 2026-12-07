@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {detectLanguage, parseFileRef, tokenizeCode} from '../../packages/app/src/syntax.ts';
+import {detectLanguage, namesFile, parseFileRef, tokenizeCode} from '../../packages/app/src/syntax.ts';
 
 test('parseFileRef extracts path, line, and line range while keeping Windows drive letters', () => {
   assert.deepEqual(parseFileRef('src/engine.rs:120'), {path: 'src/engine.rs', line: 120});
@@ -75,3 +75,46 @@ test('tokenizeCode handles CSS /*/ comments cleanly and guards ultra-long minifi
   const minLines = tokenizeCode(minified, 'js');
   assert.deepEqual(minLines, [[{text: minified, kind: 'plain'}]]);
 });
+
+test('namesFile accepts files, dotfiles, known extensionless files, and line-suffixed paths', () => {
+  assert.equal(namesFile('App.tsx'), true);
+  assert.equal(namesFile('src/engine.rs'), true);
+  assert.equal(namesFile('CHANGELOG.md'), true);
+  assert.equal(namesFile('C:\\Users\\dev\\App.tsx'), true);
+
+  assert.equal(namesFile('.gitignore'), true);
+  assert.equal(namesFile('.env'), true);
+  assert.equal(namesFile('packages/.prettierrc'), true);
+
+  assert.equal(namesFile('Makefile'), true);
+  assert.equal(namesFile('Dockerfile'), true);
+  assert.equal(namesFile('LICENSE'), true);
+  assert.equal(namesFile('tools/Makefile'), true);
+
+  assert.equal(namesFile('App.tsx:42'), true);
+  assert.equal(namesFile('src/engine.rs:120:14'), true);
+  assert.equal(namesFile('packages/app/src/App.tsx#L42-L58'), true);
+  assert.equal(namesFile('scripts/build:12'), true);
+});
+
+test('namesFile rejects folders, globs, flags, and non-file inline code', () => {
+  assert.equal(namesFile('ReluaWebsite/'), false);
+  assert.equal(namesFile('crates/umbratic-engine/'), false);
+  assert.equal(namesFile('src\\'), false);
+  assert.equal(namesFile('packages/app'), false);
+  assert.equal(namesFile('.git'), false);
+  assert.equal(namesFile('.github'), false);
+  assert.equal(namesFile('.vscode'), false);
+  assert.equal(namesFile('.'), false);
+  assert.equal(namesFile('..'), false);
+
+  assert.equal(namesFile('src/*.ts'), false);
+  assert.equal(namesFile('**/*.rs'), false);
+
+  assert.equal(namesFile(''), false);
+  assert.equal(namesFile('--watch'), false);
+  assert.equal(namesFile('npm test'), false);
+  assert.equal(namesFile('event.type'), false);
+  assert.equal(namesFile('127.0.0.1'), false);
+});
+

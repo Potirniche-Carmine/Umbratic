@@ -6,6 +6,7 @@ type UmbraticWindow = {
   setDragRegion(x: number, y: number, width: number, height: number): void;
   windowCommand?(name: 'minimize' | 'maximize' | 'close'): void;
   setCursor?(kind: string): void;
+  startDictation?(): void;
   addListener?(name: string): void;
   removeListeners?(count: number): void;
 };
@@ -40,11 +41,16 @@ type Hovered = 'pointer' | 'col-resize' | 'panel' | 'field';
 let dragCursor: CursorKind | null = null;
 const hovering: Record<Hovered, number> = {pointer: 0, 'col-resize': 0, panel: 0, field: 0};
 
+let lastSentCursor: string | null = null;
+
 function syncCursor() {
   // Over a floating panel the host holds the arrow: a text under the panel, the chat's or the composer's, sets the
   // text cursor wherever the pointer is inside it, covered or not. A field in the panel keeps its own.
   const held = hovering['col-resize'] > 0 ? 'col-resize' : hovering.pointer > 0 ? 'pointer' : hovering.panel > 0 && hovering.field === 0 ? 'arrow' : 'default';
-  window_?.setCursor?.(dragCursor ?? held);
+  const next = dragCursor ?? held;
+  if (next === lastSentCursor) return;
+  lastSentCursor = next;
+  window_?.setCursor?.(next);
 }
 
 /** Locks the cursor during an active resize drag on desktop hosts, and releases it when called with null. */
@@ -179,7 +185,98 @@ export function secondaryProps(handler: (() => void) | undefined): object {
 /** Props that tell whether the pointer is over a view, its children included. Pressable's own hover leaves the view
  * when the pointer moves onto a button inside it in a browser; these do not. */
 export function hoverProps(set: (hovered: boolean) => void): object {
-  if (web) return {onPointerEnter: () => set(true), onPointerLeave: () => set(false)};
+  if (web) {
+    return {
+      onPointerEnter: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') set(true); },
+      onPointerLeave: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') set(false); },
+    };
+  }
   if (desktop) return {onMouseEnter: () => set(true), onMouseLeave: () => set(false)};
   return {};
+}
+
+type SpeechRecognitionAlternativeLike = {transcript?: string};
+type SpeechRecognitionResultLike = {isFinal?: boolean; length: number; [index: number]: SpeechRecognitionAlternativeLike | undefined};
+type SpeechRecognitionEventLike = {resultIndex?: number; results: {length: number; [index: number]: SpeechRecognitionResultLike | undefined}};
+type SpeechRecognitionErrorEventLike = {error?: string; message?: string};
+type SpeechRecognitionLike = {
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onend: (() => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  start(): void;
+  stop(): void;
+  abort?(): void;
+};
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+function webSpeechConstructor(): SpeechRecognitionConstructor | null {
+  if (!web) return null;
+  const scope = globalThis as {SpeechRecognition?: SpeechRecognitionConstructor; webkitSpeechRecognition?: SpeechRecognitionConstructor};
+  return scope.SpeechRecognition ?? scope.webkitSpeechRecognition ?? null;
+}
+
+/** Whether voice dictation is available on this host (native desktop dictation, or browser SpeechRecognition). */
+export function canDictate(): boolean {
+  return macos || windows || !!webSpeechConstructor();
+}
+
+/** Triggers the desktop host's native dictation UI on a focused field, returning false when unavailable. */
+export function startNativeDictation(): boolean {
+  if (!desktop || typeof window_?.startDictation !== 'function') return false;
+  window_.startDictation();
+  return true;
+}
+
+/** Starts continuous browser speech recognition when on web; returns a stop callback or null if unsupported. */
+export function startWebDictation(handlers: {
+  onTranscript: (text: string) => void;
+  onInterim?: (text: string) => void;
+  onEnd?: () => void;
+  onError?: (error: string) => void;
+}): (() => void) | null {
+  const SpeechRecognition = webSpeechConstructor();
+  if (!SpeechRecognition) return null;
+  const recognition = new SpeechRecognition();
+  recognition.continuous = true;
+  recognition.interimResults = true;
+  let stopped = false;
+  let ended = false;
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    handlers.onEnd?.();
+  };
+  recognition.onresult = event => {
+    let finalText = '';
+    let interimText = '';
+    const start = event.resultIndex ?? 0;
+    for (let index = start; index < event.results.length; index++) {
+      const result = event.results[index];
+      const transcript = result?.[0]?.transcript ?? '';
+      if (!transcript) continue;
+      if (result?.isFinal) finalText += transcript;
+      else interimText += transcript;
+    }
+    if (finalText) handlers.onTranscript(finalText);
+    handlers.onInterim?.(interimText);
+  };
+  recognition.onerror = event => {
+    if (stopped && event.error === 'aborted') return;
+    handlers.onError?.(event.error || event.message || 'Speech recognition failed.');
+    finish();
+  };
+  recognition.onend = finish;
+  try {
+    recognition.start();
+  } catch (cause) {
+    handlers.onError?.(cause instanceof Error ? cause.message : String(cause));
+    return null;
+  }
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    try { recognition.stop(); } catch { recognition.abort?.(); }
+  };
 }

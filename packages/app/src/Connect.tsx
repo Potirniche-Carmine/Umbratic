@@ -1,11 +1,14 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Path} from 'react-native-svg';
 import {CircleDot} from './Avatar';
 import {themed, useTheme} from './theme';
 import {AnimatedChevron, Button, CommandBox, Hoverable} from './controls';
-import {Dialog, SingleLineInput} from './Dialog';
-import {copyText, noFocusRing, onReturn, openLink} from './host';
+import {DialogSheet, SingleLineInput} from './Dialog';
+import {copyText, noFocusRing, openLink} from './host';
+import {Icon} from './Icon';
+import {Spin} from './motion';
+import {Portal} from './Portal';
 import type {Provider, ProviderId} from './protocol';
 import {ProviderMark} from './ProviderMark';
 
@@ -14,6 +17,9 @@ const LOGO_PATH = 'M 9.655 12.829 C 7.237 15.500, 7.085 551.874, 9.500 557.654 C
 /** What the engine is doing with a CLI, as its row says it. */
 const BUSY = {installing: 'Installing…', updating: 'Updating…', signingIn: 'Finish signing in in your browser…', signingOut: 'Signing out…'};
 
+/** Minimum wait after a manual refresh completes before another can be started. */
+export const REFRESH_COOLDOWN_MS = 8000;
+
 /** The command that does in a terminal what the row could not do from here. */
 function terminalCommand(provider: Provider): string {
   if (!provider.installed) return provider.install;
@@ -21,15 +27,82 @@ function terminalCommand(provider: Provider): string {
 }
 
 /**
+ * A refresh button with a spinning icon while looking and an 8-second cooldown afterwards so CLI scans cannot be
+ * spammed.
+ */
+export function RefreshButton({onRefresh, disabled, quiet, label = 'Refresh', accessibilityLabel, style}: {
+  onRefresh: () => Promise<unknown> | void;
+  disabled?: boolean;
+  quiet?: boolean;
+  label?: string;
+  accessibilityLabel?: string;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [refreshing, setRefreshing] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+  const mounted = useRef(true);
+  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (timer.current !== null) { clearInterval(timer.current); timer.current = null; }
+    };
+  }, []);
+
+  const startCooldown = () => {
+    const until = Date.now() + REFRESH_COOLDOWN_MS;
+    if (timer.current !== null) clearInterval(timer.current);
+    setCooldown(Math.ceil(REFRESH_COOLDOWN_MS / 1000));
+    timer.current = setInterval(() => {
+      if (!mounted.current) return;
+      const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      setCooldown(left);
+      if (left <= 0 && timer.current !== null) {
+        clearInterval(timer.current);
+        timer.current = null;
+      }
+    }, 500);
+  };
+
+  const press = () => {
+    if (refreshing || cooldown > 0 || disabled) return;
+    setRefreshing(true);
+    Promise.resolve().then(() => onRefresh()).finally(() => {
+      if (!mounted.current) return;
+      setRefreshing(false);
+      startCooldown();
+    });
+  };
+
+  const isDisabled = !!disabled || refreshing || cooldown > 0;
+  const text = refreshing ? 'Refreshing…' : cooldown > 0 ? `${label} (${cooldown}s)` : label;
+  return <Hoverable press={0.97} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? text}
+    accessibilityState={{disabled: isDisabled}} disabled={isDisabled} onPress={press}
+    style={({hovered, pressed}) => [
+      styles.refreshBtn,
+      quiet ? styles.refreshQuiet : styles.refreshSecondary,
+      hovered && !isDisabled && {backgroundColor: colors.fill},
+      pressed && !isDisabled && {opacity: 0.8},
+      isDisabled && styles.refreshDisabled,
+      style,
+    ]}>
+    <Spin active={refreshing}><Icon name="refresh" color={colors.text} size={14} /></Spin>
+    <Text selectable={false} numberOfLines={1} style={styles.refreshLabel}>{text}</Text>
+  </Hoverable>;
+}
+
+/**
  * One CLI: its mark, its name over a dot and a line that say how it stands, and at the right what it needs next. The
  * row is the same height and its name and line are in the same place whatever it says, so nothing moves when a CLI
  * changes. With `onOpen`, the row of an installed CLI is pressed to open its page.
  */
-function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, onSignIn, onSubmitCode, onCancel}: {
-  provider: Provider; last: boolean; onDetails: () => void; onOpen?: () => void;
+const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, onSignIn, onSubmitCode, onCancel}: {
+  provider: Provider; last: boolean; onDetails: (id: ProviderId) => void; onOpen?: (id: ProviderId) => void;
 } & Omit<ProviderActions, 'onRefresh'>) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [hovered, setHovered] = useState(false);
   const [code, setCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const busy = provider.busy;
@@ -58,34 +131,35 @@ function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, on
       <Button label="Cancel" style={styles.next} onPress={() => onCancel(provider.id)} accessibilityLabel={`Cancel ${doing} ${provider.name}`} />
     </>;
   } else {
-    const details = error ? <Button label="Details" quiet onPress={onDetails} accessibilityLabel={`What went wrong with ${provider.name}`} /> : null;
+    const details = error ? <Button label="Details" quiet onPress={() => onDetails(provider.id)} accessibilityLabel={`What went wrong with ${provider.name}`} /> : null;
     const next = provider.signedIn
       ? provider.newer ? <Button label={`Update to ${provider.newer}`} onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name} to ${provider.newer}`} /> : null
       : !provider.installed ? <Button label="Install" primary style={styles.next} onPress={() => onInstall(provider.id)} accessibilityLabel={`Install ${provider.name}`} />
       : provider.canSignIn ? <Button label="Sign in" primary style={styles.next} onPress={() => onSignIn(provider.id)} accessibilityLabel={`Sign in to ${provider.name}`} />
       // A CLI that signs in only in a terminal: the dialog has its command.
-      : <Button label="Sign in…" primary style={styles.next} onPress={onDetails} accessibilityLabel={`How to sign in to ${provider.name}`} />;
+      : <Button label="Sign in…" primary style={styles.next} onPress={() => onDetails(provider.id)} accessibilityLabel={`How to sign in to ${provider.name}`} />;
     actions = <>{details}{next}</>;
   }
   const opens = onOpen && provider.installed ? onOpen : undefined;
-  const row = <>
-      <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' || provider.id === 'grok' ? colors.text : undefined} /></View>
-      <View style={styles.copy}>
-        <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
-        <View style={styles.lineRow}>
-          <CircleDot size={7} color={busy ? colors.working : error ? colors.danger : provider.signedIn ? colors.pass : colors.faint} />
-          <Text numberOfLines={1} accessibilityRole={error ? 'alert' : undefined} accessibilityLiveRegion="polite"
-            style={[styles.line, connected && {color: colors.secondary}, error ? {color: colors.danger} : null]}>{line}</Text>
-        </View>
+  const renderRow = (hovered: boolean) => <>
+    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' || provider.id === 'grok' ? colors.text : undefined} /></View>
+    <View style={styles.copy}>
+      <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
+      <View style={styles.lineRow}>
+        <CircleDot size={7} color={busy ? colors.working : error ? colors.danger : provider.signedIn ? colors.pass : colors.faint} />
+        <Text numberOfLines={1} accessibilityRole={error ? 'alert' : undefined} accessibilityLiveRegion="polite"
+          style={[styles.line, connected && {color: colors.secondary}, error ? {color: colors.danger} : null]}>{line}</Text>
       </View>
-      <View style={styles.actions}>{actions}</View>
-      {opens ? <AnimatedChevron hovered={hovered} color={colors.faint} activeColor={colors.text} size={14} /> : null}
+    </View>
+    <View style={styles.actions}>{actions}</View>
+    {opens ? <AnimatedChevron hovered={hovered} color={colors.faint} activeColor={colors.text} size={14} /> : null}
   </>;
   return <View style={[styles.providerWrap, last && {borderBottomWidth: 0}]}>
-    {opens ? <Hoverable accessibilityRole="button" accessibilityLabel={`${provider.name}: its plugins, connectors and skills`} onPress={opens}
-      onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-      style={state => [styles.provider, state.hovered && {backgroundColor: colors.fill}]}>{row}</Hoverable>
-      : <View style={styles.provider}>{row}</View>}
+    {opens ? <Hoverable accessibilityRole="button" accessibilityLabel={`${provider.name}: its plugins, connectors and skills`} onPress={() => opens(provider.id)}
+      style={state => [styles.provider, state.hovered && {backgroundColor: colors.fill}]}>
+      {({hovered}) => renderRow(hovered)}
+    </Hoverable>
+      : <View style={styles.provider}>{renderRow(false)}</View>}
     {waitingForCode ? <View style={styles.codeRow}>
       <SingleLineInput autoFocus value={code} onChangeText={setCode} placeholder="Paste authentication code…"
         accessibilityLabel={`Authentication code for ${provider.name}`}
@@ -95,22 +169,26 @@ function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, on
         accessibilityLabel={`Submit authentication code for ${provider.name}`} style={styles.codeSubmit} />
     </View> : null}
   </View>;
+});
+
+function ProviderDetailsBody({provider, onClose}: {provider: Provider; onClose: () => void}) {
+  const styles = useStyles();
+  const command = terminalCommand(provider);
+  return <DialogSheet title={provider.name} onClose={onClose} style={styles.details} actions={<Button label="Done" primary onPress={onClose} />}>
+    {provider.error ? <Text selectable {...noFocusRing} accessibilityRole="alert" style={styles.detailsError}>{provider.error}</Text> : null}
+    <Text style={styles.detailsLead}>{provider.error ? 'You can also run this in a terminal:' : 'Run this in a terminal and sign in there:'}</Text>
+    <CommandBox command={command} onCopy={() => copyText(command)} />
+  </DialogSheet>;
 }
 
 /** What went wrong with a CLI in full, or how to sign in to one that does so only in a terminal, with the command. */
 function ProviderDetails({provider, onClose}: {provider: Provider; onClose: () => void}) {
-  const styles = useStyles();
-  const command = terminalCommand(provider);
-  return <Dialog title={provider.name} onClose={onClose} style={styles.details} actions={<Button label="Done" primary onPress={onClose} />}>
-    {provider.error ? <Text selectable {...noFocusRing} accessibilityRole="alert" style={styles.detailsError}>{provider.error}</Text> : null}
-    <Text style={styles.detailsLead}>{provider.error ? 'You can also run this in a terminal:' : 'Run this in a terminal and sign in there:'}</Text>
-    <CommandBox command={command} onCopy={() => copyText(command)} />
-  </Dialog>;
+  return <Portal><ProviderDetailsBody provider={provider} onClose={onClose} /></Portal>;
 }
 
 export type ProviderActions = {
   /** Looks for the CLIs again; with `updates`, for their newest versions too. */
-  onRefresh: (updates?: boolean) => void;
+  onRefresh: (updates?: boolean) => Promise<void> | void;
   onInstall: (id: ProviderId) => void; onUpdate: (id: ProviderId) => void; onSignIn: (id: ProviderId) => void;
   /** Signs out with the CLI's own command: its page asks first. */
   onSignOut: (id: ProviderId) => void;
@@ -121,25 +199,21 @@ export type ProviderActions = {
 };
 
 /**
- * The CLIs in a framed list, each with what it needs next. The Connect screen and Settings both show it. While it is
- * on screen it looks again as it appears and each time the person comes back to Umbratic, so what they did in a
- * terminal or a browser shows without a button. With `onOpen`, a row opens its CLI's page.
+ * The CLIs in a framed list, each with what it needs next. The Connect screen and Settings both show it. With
+ * `onOpen`, a row opens its CLI's page.
  */
-export function ProviderList({providers, onRefresh, onOpen, ...actions}: {providers: Provider[]; onOpen?: (id: ProviderId) => void} & ProviderActions) {
+export function ProviderList({providers, onRefresh: _onRefresh, onOpen, ...actions}: {
+  providers: Provider[]; onOpen?: (id: ProviderId) => void;
+} & Omit<ProviderActions, 'onRefresh'> & {onRefresh?: ProviderActions['onRefresh']}) {
   const styles = useStyles();
   const [details, setDetails] = useState<ProviderId | null>(null);
-  const refresh = useRef(onRefresh);
-  refresh.current = onRefresh;
-  useEffect(() => {
-    refresh.current();
-    return onReturn(() => refresh.current());
-  }, []);
+  const closeDetails = useCallback(() => setDetails(null), []);
   // The dialog goes away with what it was about: an error that cleared, or a sign-in that took.
   const explained = providers.find(provider => provider.id === details && !provider.busy && (provider.error || !provider.signedIn));
   return <View style={styles.list}>
     {providers.map((provider, index) => <ProviderRow key={provider.id} provider={provider} last={index === providers.length - 1}
-      onDetails={() => setDetails(provider.id)} onOpen={onOpen && (() => onOpen(provider.id))} {...actions} />)}
-    {explained ? <ProviderDetails provider={explained} onClose={() => setDetails(null)} /> : null}
+      onDetails={setDetails} onOpen={onOpen} {...actions} />)}
+    {explained ? <ProviderDetails provider={explained} onClose={closeDetails} /> : null}
   </View>;
 }
 
@@ -153,7 +227,7 @@ export function Logo({style}: {style?: StyleProp<ViewStyle>}) {
   </View>;
 }
 
-/** Shown until a CLI is connected, and from Connections in the folder menu: the CLIs and how to connect each. */
+/** Shown until a CLI is connected: the CLIs, how to connect each, and manual refresh / continue controls. */
 export function Connect({providers, onContinue, ...actions}: {providers: Provider[]; onContinue: () => void} & ProviderActions) {
   const styles = useStyles();
   const ready = providers.some(provider => provider.signedIn);
@@ -162,7 +236,10 @@ export function Connect({providers, onContinue, ...actions}: {providers: Provide
       <Logo style={styles.logo} />
       <Text style={styles.title}>Connect at least one</Text>
       <ProviderList providers={providers} {...actions} />
-      <Button label="Continue" primary disabled={!ready} onPress={onContinue} style={styles.continue} />
+      <View style={styles.connectActions}>
+        <RefreshButton onRefresh={() => actions.onRefresh(true)} accessibilityLabel="Refresh coding agents" style={styles.connectRefresh} />
+        <Button label="Continue" primary disabled={!ready} onPress={onContinue} style={styles.connectContinue} />
+      </View>
     </View>
   </ScrollView>;
 }
@@ -205,5 +282,13 @@ const useStyles = themed(colors => StyleSheet.create({
   details: {width: 460},
   detailsError: {fontSize: 13, lineHeight: 19, color: colors.danger},
   detailsLead: {fontSize: 13, lineHeight: 19, color: colors.secondary, marginBottom: -6},
+  refreshBtn: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, height: 30, minWidth: 114, paddingHorizontal: 12, borderRadius: 8},
+  refreshSecondary: {backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  refreshQuiet: {backgroundColor: 'transparent'},
+  refreshDisabled: {opacity: 0.4},
+  refreshLabel: {fontSize: 13, fontWeight: '500', color: colors.text},
+  connectActions: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, marginTop: 22},
+  connectRefresh: {height: 34},
+  connectContinue: {paddingHorizontal: 22, height: 34},
   continue: {alignSelf: 'center', marginTop: 22, paddingHorizontal: 22, height: 34},
 }));

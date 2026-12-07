@@ -200,6 +200,29 @@ RCT_EXPORT_METHOD(setCursor:(NSString *)kind)
   }];
 }
 
+#pragma mark - Dictation
+
+static BOOL IsTextResponder(NSResponder *responder)
+{
+  return [responder isKindOfClass:NSTextView.class] || [responder isKindOfClass:NSTextField.class];
+}
+
+RCT_EXPORT_METHOD(startDictation)
+{
+  NSWindow *window = NSApp.keyWindow ?: NSApp.mainWindow;
+  if (!window) return;
+  if (IsTextResponder(window.firstResponder)) {
+    [NSApp sendAction:@selector(startDictation:) to:nil from:nil];
+    return;
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+    NSWindow *active = NSApp.keyWindow ?: NSApp.mainWindow;
+    if (active && IsTextResponder(active.firstResponder)) {
+      [NSApp sendAction:@selector(startDictation:) to:nil from:nil];
+    }
+  });
+}
+
 #pragma mark - Lifetime
 
 // A reload creates a new module; the old one's monitors must not outlive it.

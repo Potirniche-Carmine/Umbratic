@@ -4,6 +4,7 @@ import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {CircleFill} from './Avatar';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
+import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {themed, useTheme} from './theme';
 
 const ABOVE = 22;
@@ -35,6 +36,7 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
   surface: string; onward: 'page' | 'end'; label: string; follow?: boolean; contentContainerStyle?: StyleProp<ViewStyle>; children: ReactNode;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const reduced = useReducedMotion();
   const scroll = useRef<ScrollView>(null);
   const at = useRef({y: 0, height: 0, content: 0});
   const [frameWidth, setFrameWidth] = useState(0);
@@ -46,11 +48,19 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     const next = {above: y > 2, below: content - height - y > 2};
     setMore(now => (now.above === next.above && now.below === next.below ? now : next));
   };
-  useEffect(() => { Animated.timing(above, {toValue: more.above ? 1 : 0, duration: 160, useNativeDriver: false}).start(); }, [above, more.above]);
-  useEffect(() => { Animated.timing(below, {toValue: more.below ? 1 : 0, duration: 160, useNativeDriver: false}).start(); }, [below, more.below]);
+  useEffect(() => {
+    const anim = Animated.timing(above, {toValue: more.above ? 1 : 0, duration: 150, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
+    anim.start();
+    return () => anim.stop();
+  }, [above, more.above]);
+  useEffect(() => {
+    const anim = Animated.timing(below, {toValue: more.below ? 1 : 0, duration: 150, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
+    anim.start();
+    return () => anim.stop();
+  }, [below, more.below]);
   const on = () => {
-    if (onward === 'end') scroll.current?.scrollToEnd({animated: true});
-    else scroll.current?.scrollTo({y: at.current.y + Math.max(120, at.current.height - BELOW - 24), animated: true});
+    if (onward === 'end') scroll.current?.scrollToEnd({animated: !reduced});
+    else scroll.current?.scrollTo({y: at.current.y + Math.max(120, at.current.height - BELOW - 24), animated: !reduced});
   };
   return <View style={styles.frame} onLayout={event => setFrameWidth(Math.ceil(event.nativeEvent.layout.width))}>
     <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll}
@@ -68,7 +78,7 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     <Animated.View pointerEvents="none" style={[styles.above, {opacity: above}]}><Fade colour={surface} width={frameWidth} height={ABOVE} up /></Animated.View>
     <Animated.View pointerEvents="none" style={[styles.below, {opacity: below}]}><Fade colour={surface} width={frameWidth} height={BELOW} /></Animated.View>
     <Animated.View pointerEvents={more.below ? 'box-none' : 'none'}
-      style={[styles.onward, {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
+      style={[styles.onward, reduced ? {opacity: below} : {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
       <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
         style={({pressed}) => [styles.button, pressed && {opacity: 0.7}]}>
         <CircleFill size={30} fill={surface} stroke={colors.inputBorder} strokeWidth={1} contentStyle={{paddingTop: 1}}>

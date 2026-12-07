@@ -8,7 +8,7 @@
 //! marketplace's list of plugins, in the folders the CLI keeps them in. Umbratic writes none of it down, and never
 //! reads out what a connector signs in with: its headers and its environment.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,8 +17,6 @@ use serde_json::Value;
 use super::{clip, clip_end, facts, home, strip_ansi, Paths};
 use crate::model::{Connector, ExtensionAction, ExtensionKind, Extensions, Plugin, ProviderId, Skill};
 
-/// A list may wait for the CLI to ask each connector whether it answers.
-const LIST: Duration = Duration::from_secs(45);
 /// An install downloads the plugin.
 const CHANGE: Duration = Duration::from_secs(180);
 /// Bringing the marketplaces up to date is not waited for longer: what the CLI already has of them is shown.
@@ -30,6 +28,8 @@ const FIRST: usize = 40;
 const CATALOGUE: usize = 20_000;
 /// What a plugin is for is kept whole, to a length no description reaches.
 const ABOUT: usize = 2_000;
+/// Maximum characters retained from a skill or command markdown body.
+const SKILL_CONTENT: usize = 24_000;
 /// How many plugins' own manifests one listing opens.
 const MANIFESTS: usize = 2_000;
 
@@ -52,6 +52,8 @@ struct Ways {
     catalogues: &'static [&'static str],
     /// The skill folders in the person's home.
     skills: &'static [&'static str],
+    /// The command or workflow folders in the person's home.
+    commands: &'static [&'static str],
 }
 
 fn ways(id: ProviderId) -> Ways {
@@ -67,6 +69,7 @@ fn ways(id: ProviderId) -> Ways {
             manifests: &[".claude-plugin/plugin.json"],
             catalogues: &[".claude-plugin/marketplace.json"],
             skills: &[".claude/skills"],
+            commands: &[".claude/commands"],
         },
         // Codex has its maker's marketplace built in, and brings that one up to date as it starts a turn.
         ProviderId::Codex => Ways {
@@ -80,6 +83,7 @@ fn ways(id: ProviderId) -> Ways {
             manifests: &[".codex-plugin/plugin.json"],
             catalogues: &[".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"],
             skills: &[".agents/skills", ".codex/skills"],
+            commands: &[],
         },
         // Antigravity shows what its marketplaces offer only on its own screen: it has no command that lists them.
         ProviderId::Antigravity => Ways {
@@ -93,6 +97,7 @@ fn ways(id: ProviderId) -> Ways {
             manifests: &["plugin.json", ".antigravity-plugin/plugin.json"],
             catalogues: &[],
             skills: &[".gemini/config/skills", ".gemini/antigravity-cli/skills", ".gemini/skills"],
+            commands: &[".gemini/workflows", ".gemini/config/workflows", ".gemini/antigravity-cli/workflows"],
         },
         // Grok Build's documentation names these commands and not their arguments: they are taken to be Claude
         // Code's, whose plugins and marketplaces it reads.
@@ -107,6 +112,7 @@ fn ways(id: ProviderId) -> Ways {
             manifests: &[".grok-plugin/plugin.json", ".claude-plugin/plugin.json"],
             catalogues: &[".grok-plugin/marketplace.json", ".claude-plugin/marketplace.json"],
             skills: &[".grok/skills", ".agents/skills"],
+            commands: &[".grok/commands"],
         },
     }
 }
@@ -125,13 +131,19 @@ impl Said {
 }
 
 /// Runs one of the CLI's own commands to its end, in the person's home so that no folder's settings come into it.
-async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Duration) -> Result<Said, String> {
+async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Option<Duration>) -> Result<Said, String> {
     let mut command = paths.command(program);
     command.args(arguments).current_dir(home()).env("NO_COLOR", "1");
-    match tokio::time::timeout(limit, command.output()).await {
-        Err(_) => Err("it did not answer in time.".to_owned()),
-        Ok(Err(error)) => Err(format!("it could not be started: {error}.")),
-        Ok(Ok(output)) => Ok(Said {
+    let output = match limit {
+        Some(limit) => match tokio::time::timeout(limit, command.output()).await {
+            Err(_) => return Err("it did not answer in time.".to_owned()),
+            Ok(result) => result,
+        },
+        None => command.output().await,
+    };
+    match output {
+        Err(error) => Err(format!("it could not be started: {error}.")),
+        Ok(output) => Ok(Said {
             ok: output.status.success(),
             out: strip_ansi(&String::from_utf8_lossy(&output.stdout)),
             err: strip_ansi(&String::from_utf8_lossy(&output.stderr)),
@@ -155,17 +167,18 @@ pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed
     let offered = async {
         if let Some(arguments) = ways.refresh.filter(|_| refresh) {
             // Offline, or a marketplace that is gone: what the CLI has is listed all the same.
-            let _ = say(paths, &program, arguments, REFRESH).await;
+            let _ = say(paths, &program, arguments, Some(REFRESH)).await;
         }
         let mut listed = plugins(id, paths, &program).await;
-        if refresh && listed.1.is_none() && listed.0.iter().all(|plugin| plugin.installed) && add_marketplace(id, paths, &program).await {
+        if refresh && listed.2.is_none() && listed.0.iter().all(|plugin| plugin.installed) && add_marketplace(id, paths, &program).await {
             listed = plugins(id, paths, &program).await;
         }
         listed
     };
-    let ((plugins, plugins_error), (connectors, connectors_error)) = tokio::join!(offered, connectors(id, paths, &program));
+    let ((plugins, plugin_folders, plugins_error), (connectors, connectors_error)) = tokio::join!(offered, connectors(id, paths, &program));
     let home = home();
-    let folders: Vec<PathBuf> = ways.skills.iter().map(|folder| home.join(folder)).collect();
+    let skill_folders: Vec<PathBuf> = ways.skills.iter().map(|folder| home.join(folder)).collect();
+    let command_folders: Vec<PathBuf> = ways.commands.iter().map(|folder| home.join(folder)).collect();
     // The installed ones lead the list.
     let offered = plugins.iter().filter(|plugin| !plugin.installed).count();
     let shown = plugins[..plugins.len() - offered + offered.min(FIRST)].to_vec();
@@ -177,7 +190,7 @@ pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed
             plugins_error,
             connectors,
             connectors_error,
-            skills: skills_in(&folders),
+            skills: discover_skills(&skill_folders, &command_folders, &plugin_folders),
             switches_plugins: ways.switches_plugins,
             switches_connectors: ways.switches_connectors,
         },
@@ -221,18 +234,18 @@ pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
 /// Adds the maker's marketplace to a CLI that knows none. True when it was added.
 async fn add_marketplace(id: ProviderId, paths: &Paths, program: &Path) -> bool {
     let Some(source) = ways(id).marketplace else { return false };
-    let known = say(paths, program, &["plugin", "marketplace", "list", "--json"], LIST).await.ok().filter(|said| said.ok).and_then(|said| json_in(&said.out));
+    let known = say(paths, program, &["plugin", "marketplace", "list", "--json"], None).await.ok().filter(|said| said.ok).and_then(|said| json_in(&said.out));
     if !known.is_some_and(|known| known.as_array().is_some_and(Vec::is_empty)) {
         return false;
     }
-    say(paths, program, &["plugin", "marketplace", "add", source], CHANGE).await.is_ok_and(|said| said.ok)
+    say(paths, program, &["plugin", "marketplace", "add", source], Some(CHANGE)).await.is_ok_and(|said| said.ok)
 }
 
-async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>, Option<String>) {
+async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>, Vec<PluginFolder>, Option<String>) {
     let listing = async {
         let mut why = String::new();
         for arguments in ways(id).plugins {
-            match say(paths, program, arguments, LIST).await {
+            match say(paths, program, arguments, None).await {
                 Ok(said) if said.ok => match json_in(&said.out) {
                     Some(listed) => return Ok(plugins_in(&listed)),
                     // "No plugins installed." is a list too.
@@ -246,8 +259,11 @@ async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>,
         Err(why)
     };
     match tokio::join!(listing, markets(id, paths, program)) {
-        (Ok(found), markets) => (told_of(id, found, &markets), None),
-        (Err(why), _) => (Vec::new(), Some(why)),
+        (Ok(found), markets) => {
+            let (plugins, folders) = told_with_folders(id, found, &markets);
+            (plugins, folders, None)
+        }
+        (Err(why), _) => (Vec::new(), Vec::new(), Some(why)),
     }
 }
 
@@ -264,7 +280,7 @@ async fn markets(id: ProviderId, paths: &Paths, program: &Path) -> Vec<Market> {
     if ways(id).catalogues.is_empty() {
         return Vec::new();
     }
-    let said = say(paths, program, &["plugin", "marketplace", "list", "--json"], LIST).await;
+    let said = say(paths, program, &["plugin", "marketplace", "list", "--json"], None).await;
     said.ok().filter(|said| said.ok).and_then(|said| json_in(&said.out)).map(|listed| markets_in(&listed)).unwrap_or_default()
 }
 
@@ -376,10 +392,18 @@ fn kept(id: ProviderId, plugin: &Plugin) -> Option<PathBuf> {
     }
 }
 
+/// Resolved folder and metadata for an installed and enabled plugin, used to discover bundled skills and commands.
+struct PluginFolder {
+    folder: PathBuf,
+    name: String,
+    author: Option<String>,
+    link: Option<String>,
+}
+
 /// Adds what the CLI's own files say of each plugin and its list does not: who made it, what it is for, where it
 /// comes from. A marketplace's list of its plugins is read in the folder the CLI keeps the marketplace in, and a
 /// plugin's own manifest in the folder the CLI's list, or its maker's documentation, says the plugin is in.
-fn told_of(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> Vec<Plugin> {
+fn told_with_folders(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> (Vec<Plugin>, Vec<PluginFolder>) {
     let ways = ways(id);
     let mut listed: HashMap<String, Told> = HashMap::new();
     for market in markets {
@@ -397,22 +421,38 @@ fn told_of(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> Vec<Plugin>
         }
     }
     let mut opened = 0;
-    let complete = |Found { mut plugin, folder, inside }: Found| {
-        let market = markets.iter().find(|market| plugin.from.as_deref() == Some(market.name.as_str()));
-        let mut says = listed.remove(&plugin.id).unwrap_or_default();
-        let folder = folder.and_then(|named| folder_of(&named, market)).or_else(|| plugin.installed.then(|| kept(id, &plugin)).flatten());
-        if let Some(folder) = folder.filter(|_| opened < MANIFESTS && (plugin.description.is_none() || says.author.is_none())) {
-            opened += 1;
-            if let Some(own) = ways.manifests.iter().find_map(|name| json_at(&folder.join(name), 1 << 20)).map(|manifest| told(&manifest)) {
-                says = Told { description: says.description.or(own.description), author: own.author.or(says.author), link: says.link.or(own.link) };
+    let mut enabled_folders = Vec::new();
+    let plugins = found
+        .into_iter()
+        .map(|Found { mut plugin, folder, inside }| {
+            let market = markets.iter().find(|market| plugin.from.as_deref() == Some(market.name.as_str()));
+            let mut says = listed.remove(&plugin.id).unwrap_or_default();
+            let folder = folder.and_then(|named| folder_of(&named, market)).or_else(|| plugin.installed.then(|| kept(id, &plugin)).flatten());
+            if let Some(ref folder) = folder {
+                if opened < MANIFESTS && (plugin.description.is_none() || says.author.is_none()) {
+                    opened += 1;
+                    if let Some(own) = ways.manifests.iter().find_map(|name| json_at(&folder.join(name), 1 << 20)).map(|manifest| told(&manifest)) {
+                        says = Told { description: says.description.or(own.description), author: own.author.or(says.author), link: says.link.or(own.link) };
+                    }
+                }
             }
-        }
-        plugin.description = plugin.description.or(says.description);
-        plugin.author = says.author;
-        plugin.link = plugin.link.or(says.link).or_else(|| market.filter(|_| inside).and_then(|market| market.link.clone()));
-        plugin
-    };
-    found.into_iter().map(complete).collect()
+            plugin.description = plugin.description.or(says.description);
+            plugin.author = says.author.or(plugin.author);
+            plugin.link = plugin.link.or(says.link).or_else(|| market.filter(|_| inside).and_then(|market| market.link.clone()));
+            if plugin.installed && plugin.enabled {
+                if let Some(folder) = folder {
+                    enabled_folders.push(PluginFolder { folder, name: plugin.name.clone(), author: plugin.author.clone(), link: plugin.link.clone() });
+                }
+            }
+            plugin
+        })
+        .collect();
+    (plugins, enabled_folders)
+}
+
+#[cfg(test)]
+fn told_of(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> Vec<Plugin> {
+    told_with_folders(id, found, markets).0
 }
 
 /// The JSON in what a command printed, which may have a line of its own before it.
@@ -473,7 +513,7 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
             from: text_at(entry, &["marketplaceName", "marketplace"]).or(market).map(str::to_owned),
             version: text_at(entry, &["version"]).filter(|version| *version != "unknown").map(str::to_owned),
             description: text_at(entry, &["description"]).map(about),
-            author: None,
+            author: told(entry).author,
             link: repository(source),
             installed,
             enabled: installed && entry["enabled"].as_bool().unwrap_or(true),
@@ -484,6 +524,7 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
         // Listed as installed and again as offered: one plugin, and the offer says what it is for.
         if let Some(known) = at.get(&plugin.id).map(|index| &mut plugins[*index]) {
             known.plugin.description = known.plugin.description.take().or(plugin.description);
+            known.plugin.author = known.plugin.author.take().or(plugin.author);
             known.plugin.link = known.plugin.link.take().or(plugin.link);
             known.plugin.installed |= plugin.installed;
             known.plugin.enabled |= plugin.enabled;
@@ -513,7 +554,7 @@ async fn connectors(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Conne
     }
     let json = id != ProviderId::Claude;
     let arguments: &[&str] = if json { &["mcp", "list", "--json"] } else { &["mcp", "list"] };
-    match say(paths, program, arguments, LIST).await {
+    match say(paths, program, arguments, None).await {
         Ok(said) if said.ok && !json => (connectors_said(&said.out), None),
         Ok(said) if said.ok => match json_in(&said.out) {
             Some(listed) => (connectors_in(&listed), None),
@@ -595,64 +636,369 @@ fn connectors_in(listed: &Value) -> Vec<Connector> {
     connectors
 }
 
-/// The skills in the CLI's own folders: a folder with a `SKILL.md`, which names it and says what it is for.
-fn skills_in(folders: &[PathBuf]) -> Vec<Skill> {
-    fn gather(folder: &Path, deeper: usize, skills: &mut Vec<Skill>) {
-        let Ok(entries) = std::fs::read_dir(folder) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() || skills.len() >= MOST {
-                continue;
-            }
-            match std::fs::read_to_string(path.join("SKILL.md")) {
-                Ok(text) => skills.push(skill_in(&text, &entry.file_name().to_string_lossy())),
-                // A folder of skills in the folder: the ones a CLI brings, or the ones synced from an account.
-                Err(_) if deeper > 0 => gather(&path, deeper - 1, skills),
-                Err(_) => {}
+/// Normalizes repository or homepage links (`https://`, `git+https://`, `git://`, `ssh://`, `git@host:owner/repo`,
+/// `github.com/owner/repo`, and optionally `owner/repo`) via `link()`.
+fn normalized_link(text: &str, allow_owner_repo: bool) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(found) = link(text) {
+        return Some(found);
+    }
+    if let Some(rest) = text.strip_prefix("git+") {
+        if let Some(found) = link(rest) {
+            return Some(found);
+        }
+    }
+    if let Some(rest) = text.strip_prefix("git://") {
+        if let Some(found) = link(&format!("https://{rest}")) {
+            return Some(found);
+        }
+    }
+    if let Some(rest) = text.strip_prefix("ssh://") {
+        let rest = rest.rsplit('@').next().unwrap_or(rest);
+        if let Some(found) = link(&format!("https://{rest}")) {
+            return Some(found);
+        }
+    }
+    if !text.contains("://") {
+        if let Some((user, host_and_path)) = text.split_once('@') {
+            if !user.is_empty() && !user.contains(['/', '\\', ' ']) {
+                if let Some((host, path)) = host_and_path.split_once(':') {
+                    if !host.is_empty() && !path.is_empty() {
+                        return link(&format!("https://{host}/{path}"));
+                    }
+                }
             }
         }
     }
-    let mut skills = Vec::new();
-    for folder in folders {
-        gather(folder, 1, &mut skills);
+    if text.starts_with("github.com/") {
+        return link(&format!("https://{text}"));
     }
-    skills.sort_by_key(|skill| skill.name.to_lowercase());
-    skills.dedup_by(|skill, before| skill.name == before.name);
+    if allow_owner_repo {
+        if let Some((owner, name)) = text.split_once('/') {
+            if word(owner) && word(name) {
+                return Some(format!("https://github.com/{owner}/{name}"));
+            }
+        }
+    }
+    None
+}
+
+fn is_origin_section(header: &str) -> bool {
+    let Some(inner) = header.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { return false };
+    let Some((section, subsection)) = inner.trim().split_once(char::is_whitespace) else { return false };
+    section.eq_ignore_ascii_case("remote") && subsection.trim() == "\"origin\""
+}
+
+fn origin_url_in(text: &str) -> Option<String> {
+    let mut in_origin = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_origin = is_origin_section(line);
+            continue;
+        }
+        if in_origin {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("url") {
+                    let url = value.trim().trim_matches('"');
+                    if !url.is_empty() {
+                        return Some(url.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Checks `start` and up to 2 parent directories for a `.git/config` `[remote "origin"]` URL.
+fn git_remote_link(start: &Path) -> Option<String> {
+    let mut dir = Some(start);
+    for _ in 0..3 {
+        let current = dir?;
+        let config = current.join(".git/config");
+        if let Ok(meta) = std::fs::metadata(&config) {
+            if meta.is_file() && meta.len() <= (1 << 20) {
+                if let Ok(text) = std::fs::read_to_string(&config) {
+                    if let Some(url) = origin_url_in(&text) {
+                        if let Some(found) = normalized_link(&url, false) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+/// Splits optional `---` YAML frontmatter from the remaining markdown body.
+fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut offset = 0usize;
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return (None, text);
+    };
+    if first.trim() != "---" {
+        return (None, text);
+    }
+    offset += first.len();
+    let head_start = offset;
+    for line in lines {
+        if line.trim() == "---" {
+            let head = &text[head_start..offset];
+            let body = &text[offset + line.len()..];
+            return (Some(head), body);
+        }
+        offset += line.len();
+    }
+    (None, text)
+}
+
+fn clip_body(text: &str, limit: usize) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= limit {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("{}…", trimmed.chars().take(limit).collect::<String>().trim_end()))
+    }
+}
+
+/// Discovers skills and commands from user folders and installed, enabled plugin folders, deduplicated by `(kind, name)`.
+fn discover_skills(skill_folders: &[PathBuf], command_folders: &[PathBuf], plugin_folders: &[PluginFolder]) -> Vec<Skill> {
+    let mut skills = Vec::new();
+    let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+
+    for folder in skill_folders {
+        gather_skills(folder, 1, None, &mut skills, &mut seen);
+    }
+    for folder in command_folders {
+        gather_commands(folder, 1, "", None, &mut skills, &mut seen);
+    }
+    for plugin in plugin_folders {
+        gather_skills(&plugin.folder.join("skills"), 1, Some(plugin), &mut skills, &mut seen);
+        gather_commands(&plugin.folder.join("commands"), 1, "", Some(plugin), &mut skills, &mut seen);
+    }
+
+    skills.sort_by(|a, b| (a.name.to_lowercase(), a.kind.as_deref()).cmp(&(b.name.to_lowercase(), b.kind.as_deref())));
     skills
 }
 
-/// A skill from the head of its `SKILL.md`: `name` and `description` between two `---` lines.
-fn skill_in(text: &str, folder: &str) -> Skill {
+fn gather_skills(folder: &Path, deeper: usize, plugin: Option<&PluginFolder>, skills: &mut Vec<Skill>, seen: &mut HashSet<(Option<String>, String)>) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if skills.len() >= MOST {
+            break;
+        }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if dir_name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let skill_file = path.join("SKILL.md");
+        if let Ok(meta) = std::fs::metadata(&skill_file) {
+            if meta.is_file() && meta.len() <= (1 << 20) {
+                if let Ok(text) = std::fs::read_to_string(&skill_file) {
+                    let mut skill = skill_in(&text, &dir_name, Some(&skill_file));
+                    if let Some(plugin) = plugin {
+                        skill.from = Some(plugin.name.clone());
+                        skill.author = skill.author.or_else(|| plugin.author.clone());
+                        skill.link = skill.link.or_else(|| plugin.link.clone());
+                    }
+                    let key = (skill.kind.clone(), skill.name.to_lowercase());
+                    if seen.insert(key) {
+                        skills.push(skill);
+                    }
+                    continue;
+                }
+            }
+        }
+        // A folder of skills in the folder: the ones a CLI brings, or the ones synced from an account.
+        if deeper > 0 {
+            gather_skills(&path, deeper - 1, plugin, skills, seen);
+        }
+    }
+}
+
+fn gather_commands(
+    folder: &Path,
+    deeper: usize,
+    prefix: &str,
+    plugin: Option<&PluginFolder>,
+    skills: &mut Vec<Skill>,
+    seen: &mut HashSet<(Option<String>, String)>,
+) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if skills.len() >= MOST {
+            break;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            if deeper > 0 {
+                let next_prefix = if prefix.is_empty() { file_name } else { format!("{prefix}:{file_name}") };
+                gather_commands(&path, deeper - 1, &next_prefix, plugin, skills, seen);
+            }
+            continue;
+        }
+        if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() > (1 << 20) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(&file_name);
+        let fallback = if prefix.is_empty() { stem.to_owned() } else { format!("{prefix}:{stem}") };
+        let mut skill = skill_in(&text, &fallback, Some(&path));
+        skill.kind = Some("command".to_owned());
+        if let Some(plugin) = plugin {
+            skill.from = Some(plugin.name.clone());
+            skill.author = skill.author.or_else(|| plugin.author.clone());
+            skill.link = skill.link.or_else(|| plugin.link.clone());
+        }
+        let key = (skill.kind.clone(), skill.name.to_lowercase());
+        if seen.insert(key) {
+            skills.push(skill);
+        }
+    }
+}
+
+#[cfg(test)]
+fn skills_in(folders: &[PathBuf]) -> Vec<Skill> {
+    discover_skills(folders, &[], &[])
+}
+
+/// A skill from the head of its `SKILL.md` (frontmatter and markdown body) with git remote fallback.
+fn skill_in(text: &str, folder: &str, path: Option<&Path>) -> Skill {
+    let (head, body) = split_frontmatter(text);
     let mut name = None;
     let mut description = None;
-    let mut lines = text.lines();
-    if lines.next().map(str::trim) == Some("---") {
-        let head: Vec<&str> = lines.take_while(|line| line.trim() != "---").collect();
+    let mut author_fields: [Option<String>; 4] = Default::default();
+    let mut link_fields: [Option<String>; 5] = Default::default();
+
+    if let Some(head) = head {
+        let lines: Vec<&str> = head.lines().collect();
         let mut at = 0;
-        while at < head.len() {
-            let line = head[at];
+        while at < lines.len() {
+            let line = lines[at];
             at += 1;
-            let Some((key, value)) = line.split_once(':').filter(|_| !line.starts_with([' ', '\t'])) else { continue };
-            let mut value = value.trim().to_owned();
+            let Some((key, raw_value)) = line.split_once(':').filter(|_| !line.starts_with([' ', '\t'])) else { continue };
+            let key = key.trim();
+            let raw_trimmed = raw_value.trim();
+            let mut nested = Vec::new();
+            let mut value = raw_trimmed.to_owned();
             // A value written on the lines under its key.
-            if matches!(value.as_str(), "" | ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+            if matches!(raw_trimmed, "" | ">" | "|" | ">-" | "|-" | ">+" | "|+") {
                 value.clear();
-                while at < head.len() && (head[at].starts_with([' ', '\t']) || head[at].trim().is_empty()) {
-                    value.push_str(head[at].trim());
-                    value.push(' ');
+                while at < lines.len() && (lines[at].starts_with([' ', '\t']) || lines[at].trim().is_empty()) {
+                    let sub = lines[at].trim();
+                    if !sub.is_empty() {
+                        nested.push(sub);
+                        value.push_str(sub);
+                        value.push(' ');
+                    }
                     at += 1;
                 }
             }
-            let value = value.trim();
-            let value = ['"', '\''].iter().find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote)).unwrap_or(value).trim();
-            match key.trim() {
+            fn strip_quotes(s: &str) -> &str {
+                let s = s.trim();
+                ['"', '\''].iter().find_map(|quote| s.strip_prefix(*quote)?.strip_suffix(*quote)).unwrap_or(s).trim()
+            }
+            let value = strip_quotes(&value);
+            let subvalue = |subkeys: &[&str]| -> Option<String> {
+                if !raw_trimmed.is_empty() {
+                    return None;
+                }
+                nested.iter().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if subkeys.iter().any(|wanted| k.trim() == *wanted) {
+                        let v = strip_quotes(v);
+                        (!v.is_empty()).then(|| v.to_owned())
+                    } else {
+                        None
+                    }
+                })
+            };
+            match key {
                 "name" if !value.is_empty() => name = Some(clip(value, 80)),
-                "description" if !value.is_empty() => description = Some(clip(value, WORDS)),
+                "description" if !value.is_empty() => description = Some(about(value)),
+                "author" => {
+                    let v = subvalue(&["name"]).unwrap_or_else(|| value.to_owned());
+                    if !v.is_empty() {
+                        author_fields[0] = Some(clip(&v, 80));
+                    }
+                }
+                "developer" => {
+                    let v = subvalue(&["name"]).unwrap_or_else(|| value.to_owned());
+                    if !v.is_empty() {
+                        author_fields[1] = Some(clip(&v, 80));
+                    }
+                }
+                "creator" => {
+                    let v = subvalue(&["name"]).unwrap_or_else(|| value.to_owned());
+                    if !v.is_empty() {
+                        author_fields[2] = Some(clip(&v, 80));
+                    }
+                }
+                "owner" => {
+                    let v = subvalue(&["name"]).unwrap_or_else(|| value.to_owned());
+                    if !v.is_empty() {
+                        author_fields[3] = Some(clip(&v, 80));
+                    }
+                }
+                "homepage" => link_fields[0] = normalized_link(value, false),
+                "repository" => {
+                    let v = subvalue(&["url", "repo"]).unwrap_or_else(|| value.to_owned());
+                    link_fields[1] = normalized_link(&v, true);
+                }
+                "source" => {
+                    let v = subvalue(&["url", "repo"]).unwrap_or_else(|| value.to_owned());
+                    link_fields[2] = normalized_link(&v, true);
+                }
+                "url" => link_fields[3] = normalized_link(value, false),
+                "github" => link_fields[4] = normalized_link(value, true),
                 _ => {}
             }
         }
     }
-    Skill { name: name.unwrap_or_else(|| clip(folder, 80)), description }
+
+    let author = author_fields.into_iter().flatten().next();
+    let link = link_fields.into_iter().flatten().next().or_else(|| path.and_then(|p| p.parent()).and_then(git_remote_link));
+    Skill {
+        name: name.unwrap_or_else(|| clip(folder, 80)),
+        description,
+        author,
+        link,
+        path: path.map(|p| p.display().to_string()),
+        content: clip_body(body, SKILL_CONTENT),
+        from: None,
+        kind: Some("skill".to_owned()),
+    }
 }
 
 fn word(text: &str) -> bool {
@@ -794,7 +1140,7 @@ pub async fn change(id: ProviderId, paths: &Paths, kind: ExtensionKind, action: 
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed.", facts.name))?;
     let arguments = arguments(id, kind, action, name, target)?;
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let said = say(paths, &program, &arguments, CHANGE).await.map_err(|why| format!("{} could not do that: {why}", facts.name))?;
+    let said = say(paths, &program, &arguments, Some(CHANGE)).await.map_err(|why| format!("{} could not do that: {why}", facts.name))?;
     outcome(&said).map_err(|why| format!("{} could not do that: {why}", facts.name))
 }
 
@@ -1053,11 +1399,29 @@ mod tests {
 
     #[test]
     fn a_skill_is_named_and_described_by_the_head_of_its_file() {
-        let skill = skill_in("---\nname: release-notes\ndescription: \"Writes the notes for a release.\"\nallowed-tools: Read\n---\n# Notes\n", "folder");
-        assert_eq!((skill.name.as_str(), skill.description.as_deref()), ("release-notes", Some("Writes the notes for a release.")));
-        let folded = skill_in("---\ndescription: >\n  Use when the person asks\n  for a diagram.\nmetadata:\n  name: inner\n---\n", "diagrams");
-        assert_eq!((folded.name.as_str(), folded.description.as_deref()), ("diagrams", Some("Use when the person asks for a diagram.")));
-        assert_eq!(skill_in("# No head\n", "plain"), Skill { name: "plain".to_owned(), description: None });
+        let skill = skill_in("---\nname: release-notes\ndescription: \"Writes the notes for a release.\"\nallowed-tools: Read\n---\n# Notes\n", "folder", None);
+        assert_eq!(
+            (skill.name.as_str(), skill.description.as_deref(), skill.content.as_deref(), skill.kind.as_deref()),
+            ("release-notes", Some("Writes the notes for a release."), Some("# Notes"), Some("skill"))
+        );
+        let folded = skill_in("---\ndescription: >\n  Use when the person asks\n  for a diagram.\nmetadata:\n  name: inner\n---\n", "diagrams", None);
+        assert_eq!(
+            (folded.name.as_str(), folded.description.as_deref(), folded.content.as_deref()),
+            ("diagrams", Some("Use when the person asks for a diagram."), None)
+        );
+        assert_eq!(
+            skill_in("# No head\n", "plain", None),
+            Skill {
+                name: "plain".to_owned(),
+                description: None,
+                author: None,
+                link: None,
+                path: None,
+                content: Some("# No head".to_owned()),
+                from: None,
+                kind: Some("skill".to_owned()),
+            }
+        );
 
         let home = tempfile::tempdir().unwrap();
         for (folder, text) in
@@ -1068,6 +1432,126 @@ mod tests {
         }
         let skills = skills_in(&[home.path().join("skills"), home.path().join("more"), home.path().join("missing")]);
         assert_eq!(skills.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(), ["alpha", "zeta"]);
+    }
+
+    #[test]
+    fn skill_in_parses_frontmatter_content_and_git_remote_fallback() {
+        let long_desc = "a".repeat(500);
+        let long_body = format!("## Body\n\n{}", "é".repeat(SKILL_CONTENT + 50));
+        let doc = format!(
+            "---\nname: deep-review\ndescription: \"{long_desc}\"\nowner: Fallback Owner\ndeveloper: Jane Doe\ngithub: obra/superpowers\n---\n\n{long_body}\n"
+        );
+        let skill_path = Path::new("/tmp/skills/deep-review/SKILL.md");
+        let parsed = skill_in(&doc, "fallback", Some(skill_path));
+        assert_eq!(parsed.name, "deep-review");
+        assert_eq!(parsed.description.as_deref(), Some(long_desc.as_str()));
+        // `developer` takes precedence over `owner`.
+        assert_eq!(parsed.author.as_deref(), Some("Jane Doe"));
+        assert_eq!(parsed.link.as_deref(), Some("https://github.com/obra/superpowers"));
+        assert_eq!(parsed.path.as_deref(), Some("/tmp/skills/deep-review/SKILL.md"));
+        assert_eq!(parsed.kind.as_deref(), Some("skill"));
+        let content = parsed.content.as_deref().unwrap();
+        assert!(content.starts_with("## Body\n\n"));
+        assert!(content.ends_with('…'));
+        assert_eq!(content.chars().count(), SKILL_CONTENT + 1);
+
+        // Unsafe links are dropped; valid git@github.com remote up to 2 parents away is picked up and normalized.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        std::fs::write(
+            repo.path().join(".git/config"),
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Potirniche-Carmine/Umbratic.git\n",
+        )
+        .unwrap();
+        let nested_skill = repo.path().join("skills/my-skill/SKILL.md");
+        std::fs::create_dir_all(nested_skill.parent().unwrap()).unwrap();
+        let raw = "---\nname: git-skill\nhomepage: javascript:alert(1)\n---\nUse git remote.";
+        std::fs::write(&nested_skill, raw).unwrap();
+        let with_git = skill_in(raw, "my-skill", Some(&nested_skill));
+        assert_eq!(with_git.link.as_deref(), Some("https://github.com/Potirniche-Carmine/Umbratic"));
+        assert_eq!(with_git.content.as_deref(), Some("Use git remote."));
+
+        // HTTPS remote with credentials strips the credentials cleanly.
+        let https_repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(https_repo.path().join(".git")).unwrap();
+        std::fs::write(https_repo.path().join(".git/config"), "[remote \"origin\"]\n\turl = https://user:secret@github.com/acme/tools.git\n").unwrap();
+        let direct_skill = https_repo.path().join("my-skill/SKILL.md");
+        std::fs::create_dir_all(direct_skill.parent().unwrap()).unwrap();
+        let with_https_git = skill_in("---\nname: https-git\n---\n", "my-skill", Some(&direct_skill));
+        assert_eq!(with_https_git.link.as_deref(), Some("https://github.com/acme/tools"));
+    }
+
+    #[test]
+    fn discover_skills_scans_commands_and_enabled_plugins_and_deduplicates_by_kind_and_name() {
+        let root = tempfile::tempdir().unwrap();
+        let user_skills = root.path().join("user-skills");
+        let user_commands = root.path().join("user-commands");
+        std::fs::create_dir_all(user_skills.join("review")).unwrap();
+        std::fs::write(user_skills.join("review/SKILL.md"), "---\nname: review\ndescription: User skill wins.\n---\nSkill body").unwrap();
+        std::fs::create_dir_all(user_commands.join("git")).unwrap();
+        std::fs::write(user_commands.join("review.md"), "---\ndescription: User command same name.\n---\nCommand body").unwrap();
+        std::fs::write(user_commands.join("git/commit.md"), "Commit changes neatly.").unwrap();
+
+        let enabled_dir = root.path().join("plugins/enabled");
+        std::fs::create_dir_all(enabled_dir.join("skills/review")).unwrap();
+        std::fs::write(enabled_dir.join("skills/review/SKILL.md"), "---\nname: Review\ndescription: Plugin duplicate.\n---\nPlugin body").unwrap();
+        std::fs::create_dir_all(enabled_dir.join("skills/design")).unwrap();
+        std::fs::write(enabled_dir.join("skills/design/SKILL.md"), "---\nname: design\ndescription: Design guide.\n---\nDesign body").unwrap();
+        std::fs::create_dir_all(enabled_dir.join("commands")).unwrap();
+        std::fs::write(enabled_dir.join("commands/deploy.md"), "---\nauthor: Override Author\n---\nDeploy now.").unwrap();
+
+        let disabled_dir = root.path().join("plugins/disabled");
+        std::fs::create_dir_all(disabled_dir.join("skills/hidden")).unwrap();
+        std::fs::write(disabled_dir.join("skills/hidden/SKILL.md"), "---\nname: hidden\n---\nShould not appear").unwrap();
+
+        let listed = json!({
+            "installed": [
+                {"id": "toolkit@acme", "name": "toolkit", "enabled": true, "installPath": enabled_dir.to_string_lossy()},
+                {"id": "muted@acme", "name": "muted", "enabled": false, "installPath": disabled_dir.to_string_lossy()},
+            ],
+            "available": [],
+        });
+        let markets = markets_in(&json!([{"name": "acme", "source": "github", "repo": "acme/plugins"}]));
+        std::fs::create_dir_all(enabled_dir.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            enabled_dir.join(".claude-plugin/plugin.json"),
+            json!({"name": "toolkit", "author": "Acme Studio", "homepage": "https://acme.example/toolkit"}).to_string(),
+        )
+        .unwrap();
+        let (_plugins, plugin_folders) = told_with_folders(ProviderId::Claude, plugins_in(&listed), &markets);
+        assert_eq!(plugin_folders.len(), 1);
+
+        let discovered = discover_skills(&[user_skills], &[user_commands], &plugin_folders);
+        let summary: Vec<_> = discovered.iter().map(|s| (s.name.as_str(), s.kind.as_deref(), s.from.as_deref(), s.author.as_deref())).collect();
+        assert_eq!(
+            summary,
+            [
+                ("deploy", Some("command"), Some("toolkit"), Some("Override Author")),
+                ("design", Some("skill"), Some("toolkit"), Some("Acme Studio")),
+                ("git:commit", Some("command"), None, None),
+                ("review", Some("command"), None, None),
+                ("review", Some("skill"), None, None),
+            ]
+        );
+        // Inherited link from plugin when skill frontmatter lacks its own.
+        let design = discovered.iter().find(|s| s.name == "design").unwrap();
+        assert_eq!(design.link.as_deref(), Some("https://acme.example/toolkit"));
+        // User skill won over plugin skill of the same `(kind, name.to_lowercase())`.
+        let user_review_skill = discovered.iter().find(|s| s.name == "review" && s.kind.as_deref() == Some("skill")).unwrap();
+        assert_eq!(user_review_skill.description.as_deref(), Some("User skill wins."));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn say_supports_no_timeout_and_enforces_some_timeout() {
+        let paths = Paths::resolve(false).await;
+        let sh = Path::new("/bin/sh");
+        let slow = say(&paths, sh, &["-c", "sleep 0.2; echo ok"], None).await.unwrap();
+        assert!(slow.ok);
+        assert_eq!(slow.out.trim(), "ok");
+
+        let timed_out = say(&paths, sh, &["-c", "sleep 1"], Some(Duration::from_millis(50))).await;
+        assert_eq!(timed_out.err().as_deref(), Some("it did not answer in time."));
     }
 
     #[test]
