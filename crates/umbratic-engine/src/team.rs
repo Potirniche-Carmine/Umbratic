@@ -5,7 +5,7 @@
 //! Agents know each other by handle alone. Nothing here says which CLI or model sits in a seat, so a worker cannot
 //! write for the reviewer it expects, and a reviewer cannot go easy on its own kind. Only the person sees that.
 
-use crate::model::{Agent, Role, Verdict, LEAD, REVIEWER};
+use crate::model::{Agent, MessageKind, Role, Verdict, Waiting, LEAD, REVIEWER};
 
 /// How often the lead may delegate for one request before it has to answer.
 pub const DELEGATION_ROUNDS: usize = 8;
@@ -271,6 +271,32 @@ pub fn asks_lead(report: &str) -> bool {
     after_q.trim_start_matches(|letter: char| matches!(letter, '*' | '_' | '`' | ' ')).starts_with(':')
 }
 
+/// What the lead says in the chat when the person stops the team. The person stopped it, so it waits on nobody.
+pub const STOPPED: &str = "Stopped before the team finished.";
+
+/// Whether the lead's latest reply to the person waits on them: it ends with a `QUESTION:` line, the choices under it
+/// as a list, or it is an error that ended the run. The line may be dressed in markdown, as `**QUESTION:**`.
+pub fn waiting(kind: MessageKind, body: &str) -> Option<Waiting> {
+    match kind {
+        MessageKind::Error if body != STOPPED => Some(Waiting::Stopped),
+        MessageKind::Message => {
+            let dressing = |letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>');
+            // A list item: a dash, star or plus, or a number with a dot or a bracket, then a space.
+            let choice = |line: &str| {
+                let line = line.trim_start();
+                let digits = line.find(|letter: char| !letter.is_ascii_digit()).unwrap_or(line.len());
+                let marker = if digits > 0 { line[digits..].strip_prefix(['.', ')']) } else { line.strip_prefix(['-', '*', '+']) };
+                marker.is_some_and(|after| after.starts_with(char::is_whitespace))
+            };
+            let last = body.lines().rev().find(|line| !line.trim().is_empty() && !choice(line))?;
+            let rest = last.trim_start_matches(dressing);
+            let asked = rest.get(..8).filter(|word| word.eq_ignore_ascii_case("QUESTION")).map(|_| rest[8..].trim_start_matches(dressing))?;
+            asked.strip_prefix(':').filter(|ask| !ask.trim_matches(dressing).is_empty()).map(|_| Waiting::Question)
+        }
+        _ => None,
+    }
+}
+
 /// What the reviewer made of a worker's result.
 pub enum Checked {
     /// The team has no reviewer, or the task was not a worker's.
@@ -352,6 +378,23 @@ mod tests {
     use super::*;
     use crate::model::{agents, Access, ProviderId, Seat, TeamChoice};
     use crate::providers::agent_name;
+
+    /// A reply waits on the person when its last line, the choices under it aside, asks them; an error that ended
+    /// the run does too, and the line the person's own Stop leaves does not.
+    #[test]
+    fn reads_what_waits_on_the_person() {
+        let asked = "@You We need your call.\n\nQUESTION: Should part six target prod or staging?\n- Staging (recommended): safe\n- Production: live";
+        assert_eq!(waiting(MessageKind::Message, asked), Some(Waiting::Question));
+        assert_eq!(waiting(MessageKind::Message, "Done.\n\n**QUESTION:** Which date?\n1. Monday\n2) Friday\n"), Some(Waiting::Question));
+        assert_eq!(waiting(MessageKind::Message, "Which date should it carry?\nQUESTION: Monday or Friday?"), Some(Waiting::Question));
+        assert_eq!(waiting(MessageKind::Message, "QUESTION: Which one?\n\nI went with Monday."), None);
+        assert_eq!(waiting(MessageKind::Message, "QUESTION:\n- Monday\n- Friday"), None);
+        assert_eq!(waiting(MessageKind::Message, "All done: both parts are verified."), None);
+        assert_eq!(waiting(MessageKind::Message, "- Monday\n- Friday"), None);
+        assert_eq!(waiting(MessageKind::Error, "Codex could not run: the model is overloaded."), Some(Waiting::Stopped));
+        assert_eq!(waiting(MessageKind::Error, STOPPED), None);
+        assert_eq!(waiting(MessageKind::Report, "QUESTION: JSON or CSV?"), None);
+    }
 
     /// One seat on each CLI, each on a model whose name is nowhere else.
     fn team() -> Vec<Agent> {

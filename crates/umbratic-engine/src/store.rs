@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use crate::model::{Author, Folder, Message, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, LEAD};
+use crate::model::{Author, Folder, Message, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
+use crate::team;
 
 const SCHEMA_VERSION: i64 = 2;
 
@@ -30,6 +31,10 @@ pub struct StoredWorkstream {
     pub name: String,
     pub team: TeamChoice,
     pub unread: u32,
+    /// What the lead's latest reply to the person waits on them for, until they write back.
+    pub waiting: Option<Waiting>,
+    /// When the lead last replied to the person.
+    pub replied_at: Option<i64>,
 }
 
 /// Everything `Engine::snapshot` needs from SQLite, loaded under one connection lock.
@@ -48,6 +53,33 @@ pub struct OpenedWorkstream {
     pub last: Vec<Step>,
     /// Whether opening changed `current` or cleared unread messages (and therefore warrants a snapshot broadcast).
     pub changed: bool,
+}
+
+/// A workstream with its unread replies, and the lead's latest reply to the person (`r`): its kind and when it was
+/// written, and its words while the person has not written since.
+macro_rules! workstream_select {
+    () => {
+        "select w.id, w.folder_id, w.name, w.team,
+           (select count(*) from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' and m.seq > w.read_seq),
+           r.kind, r.at,
+           case when exists (select 1 from messages u where u.workstream_id = w.id and u.main = 1 and u.sender = 'user' and u.seq > r.seq)
+             then null else r.body end
+         from workstreams w left join messages r on r.rowid =
+           (select m.rowid from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' order by m.seq desc limit 1)"
+    };
+}
+
+/// A workstream's row as `workstream_select!` reads it.
+struct WorkstreamRow {
+    id: String,
+    folder_id: String,
+    name: String,
+    team: String,
+    unread: u32,
+    reply_kind: Option<String>,
+    replied_at: Option<i64>,
+    /// The latest reply's words, while the person has not written since.
+    unanswered: Option<String>,
 }
 
 /// A message about to be stored: the store gives it its id, place and time.
@@ -295,21 +327,28 @@ impl Store {
         Ok(())
     }
 
-    const WORKSTREAMS_ALL: &'static str = "select w.id, w.folder_id, w.name, w.team,
-        (select count(*) from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' and m.seq > w.read_seq)
-        from workstreams w order by w.created_at, w.rowid";
+    const WORKSTREAMS_ALL: &'static str = concat!(workstream_select!(), " order by w.created_at, w.rowid");
+    const WORKSTREAM_ONE: &'static str = concat!(workstream_select!(), " where w.id = ?1");
 
-    const WORKSTREAM_ONE: &'static str = "select w.id, w.folder_id, w.name, w.team,
-        (select count(*) from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' and m.seq > w.read_seq)
-        from workstreams w where w.id = ?1";
-
-    fn workstream_row(row: &Row) -> rusqlite::Result<(String, String, String, String, u32)> {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+    fn workstream_row(row: &Row) -> rusqlite::Result<WorkstreamRow> {
+        Ok(WorkstreamRow {
+            id: row.get(0)?,
+            folder_id: row.get(1)?,
+            name: row.get(2)?,
+            team: row.get(3)?,
+            unread: row.get(4)?,
+            reply_kind: row.get(5)?,
+            replied_at: row.get(6)?,
+            unanswered: row.get(7)?,
+        })
     }
 
-    fn workstream_from((id, folder_id, name, team, unread): (String, String, String, String, u32)) -> Result<StoredWorkstream> {
+    fn workstream_from(row: WorkstreamRow) -> Result<StoredWorkstream> {
+        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered } = row;
         let team = serde_json::from_str(&team).map_err(|_| format!("The team of the workstream {name} could not be read."))?;
-        Ok(StoredWorkstream { id, folder_id, name, team, unread })
+        // Written back to, a reply waits on nobody: then its words are not read.
+        let waiting = reply_kind.zip(unanswered).and_then(|(kind, body)| team::waiting(message_kind_from_str(&kind), &body));
+        Ok(StoredWorkstream { id, folder_id, name, team, unread, waiting, replied_at })
     }
 
     fn workstreams_in(db: &Connection) -> Result<Vec<StoredWorkstream>> {
@@ -523,7 +562,8 @@ impl Store {
                 message.at,
             ])
             .map_err(failed)?;
-        if message.main && message.from != "user" {
+        // A reply changes the unread count and what waits on the person; the person's own message clears that.
+        if message.main {
             inner.snapshot = None;
         }
         Ok(message)

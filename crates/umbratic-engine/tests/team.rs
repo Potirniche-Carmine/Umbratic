@@ -39,6 +39,7 @@ case "$prompt" in
   *'Ship part four'*) reply='@worker-1 Do part four.' ;;
   *'Ship part five'*) reply='@worker-1 Do part five.' ;;
   *'Ship part six'*) reply='@worker-1 Do part six.' ;;
+  *'Ship part seven'*) echo "error: the stand-in lead is overloaded" >&2; exit 1 ;;
   *'Ship the feature'*) reply='Two parts, one each.\n\n@worker-1 Do part one.\n@worker-2 Do part two.' ;;
   *) reply='Hello.' ;;
 esac
@@ -734,6 +735,15 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     assert!(verdicts(&messages, run, "worker-1").is_empty());
     assert!(messages.last().unwrap()["body"].as_str().unwrap().contains("QUESTION: Should part six target prod or staging?"));
 
+    // A run that ends in a question waits on the person until they answer it; a failed turn of the lead waits too.
+    let waiting = |snapshot: &Value| (snapshot["workstreams"][0]["waiting"].clone(), snapshot["workstreams"][0]["repliedAt"].clone());
+    assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("question"), messages.last().unwrap()["at"].clone()));
+    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Staging, please."})).await;
+    assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await).0, Value::Null);
+    let messages = request(&engine, &workstream, "Ship part seven").await;
+    assert_eq!(messages.last().unwrap()["kind"], "error");
+    assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("stopped"), messages.last().unwrap()["at"].clone()));
+
     // The fourth CLI takes its prompt inside an option and writes its answer in pieces; what it wrote after its last
     // tool is the answer, and its next turn continues its session.
     let on_grok = json!({
@@ -783,7 +793,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         (messages.last().unwrap()["kind"].as_str(), messages.last().unwrap()["body"].as_str()),
         (Some("error"), Some("Stopped before the team finished."))
     );
-    assert_eq!(ask(&engine, "snapshot", json!({})).await["workstreams"][0]["working"], false);
+    // The person stopped it themselves, so it waits on nobody.
+    let snapshot = ask(&engine, "snapshot", json!({})).await;
+    assert_eq!((&snapshot["workstreams"][0]["working"], &snapshot["workstreams"][0]["waiting"]), (&json!(false), &Value::Null));
     for _ in 0..40 {
         if !alive(process) {
             break;

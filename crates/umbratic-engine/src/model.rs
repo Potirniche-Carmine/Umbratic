@@ -318,6 +318,16 @@ pub struct ContextUsage {
     pub has_session: bool,
 }
 
+/// Why a workstream waits on the person, read from the lead's latest reply to them (`team::waiting`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Waiting {
+    /// The reply ends with a `QUESTION:` line.
+    Question,
+    /// The run ended with an error: the lead's turn failed.
+    Stopped,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workstream {
@@ -327,6 +337,10 @@ pub struct Workstream {
     pub team: Team,
     pub working: bool,
     pub unread: u32,
+    /// What the person has to answer before the team goes on. The person writing back clears it.
+    pub waiting: Option<Waiting>,
+    /// When the lead last replied to the person, in milliseconds since 1970.
+    pub replied_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
 }
@@ -359,6 +373,10 @@ pub struct Settings {
     pub composer_width: Option<u32>,
     /// Saved horizontal width of the right-hand team panel in logical pixels; None uses the default width.
     pub panel_width: Option<u32>,
+    /// Saved width of the workstreams beside the folders in logical pixels; None uses the default width.
+    pub sidebar_width: Option<u32>,
+    /// The lead's context ring in the chat's corner.
+    pub show_context: bool,
 }
 
 impl Settings {
@@ -371,6 +389,8 @@ impl Settings {
     const MAX_COMPOSER_WIDTH: u32 = 1200;
     const MIN_PANEL_WIDTH: u32 = 260;
     const MAX_PANEL_WIDTH: u32 = 540;
+    const MIN_SIDEBAR_WIDTH: u32 = 200;
+    const MAX_SIDEBAR_WIDTH: u32 = 400;
 
     /// Says what is wrong with settings the interface sent, if anything is.
     pub fn check(&self) -> Result<(), String> {
@@ -391,6 +411,11 @@ impl Settings {
         if let Some(width) = self.panel_width {
             if !(Self::MIN_PANEL_WIDTH..=Self::MAX_PANEL_WIDTH).contains(&width) {
                 return Err(format!("Team panel width must be between {} and {} pixels.", Self::MIN_PANEL_WIDTH, Self::MAX_PANEL_WIDTH));
+            }
+        }
+        if let Some(width) = self.sidebar_width {
+            if !(Self::MIN_SIDEBAR_WIDTH..=Self::MAX_SIDEBAR_WIDTH).contains(&width) {
+                return Err(format!("The workstreams can be between {} and {} pixels wide.", Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH));
             }
         }
         let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
@@ -414,6 +439,8 @@ impl Default for Settings {
             user_name: String::new(),
             composer_width: None,
             panel_width: None,
+            sidebar_width: None,
+            show_context: false,
         }
     }
 }
