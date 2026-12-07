@@ -220,26 +220,60 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
   </View>;
 }
 
+type ProseBlock = Exclude<Block, {type: 'code'}>;
+type Section = {type: 'prose'; blocks: ProseBlock[]} | {type: 'code'; text: string; lang?: string};
+
+/** Groups contiguous prose blocks (paragraphs, headings, lists) so native text selection spans across them in one drag. */
+function groupSections(blocks: Block[]): Section[] {
+  const sections: Section[] = [];
+  for (const block of blocks) {
+    if (block.type === 'code') {
+      sections.push({type: 'code', text: block.text, lang: block.lang});
+      continue;
+    }
+    const last = sections[sections.length - 1];
+    if (last?.type === 'prose') last.blocks.push(block);
+    else sections.push({type: 'prose', blocks: [block]});
+  }
+  return sections;
+}
+
 export const Markdown = memo(function Markdown({body, style, userName, onMentionPress, onFilePress}: {
   body: string; style?: StyleProp<TextStyle>; userName?: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
 }) {
   const styles = useStyles();
-  const blocks = useMemo(() => parseBlocks(body), [body]);
+  const sections = useMemo(() => groupSections(parseBlocks(body)), [body]);
   const person = useMemo(() => userHandle(userName), [userName]);
   return <View style={styles.root}>
-    {blocks.map((block, index) => {
-      const gap = index === 0 ? 0 : block.type === 'list' ? 2 : block.type === 'heading' ? 12 : 10;
-      switch (block.type) {
-        case 'paragraph': return <Text key={index} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, person, onFilePress)}</Text>;
-        case 'heading': return <Text key={index} selectable {...noFocusRing} style={[styles.text, style, styles.bold, {marginTop: gap}]}>{inline(block.text, styles, '', onMentionPress, person, onFilePress)}</Text>;
-        case 'code': return <CodeBlock key={index} text={block.text} lang={block.lang} marginTop={gap} />;
-        case 'list': return <View key={index} style={{marginTop: gap, gap: 2}}>
-          {block.items.map((item, row) => <View key={row} style={styles.item}>
-            <Text selectable={false} style={[styles.text, styles.listText, style, styles.marker, block.ordered && styles.number]}>{block.ordered ? item.marker : '•'}</Text>
-            <Text selectable {...noFocusRing} style={[styles.text, styles.listText, style, styles.itemText]}>{inline(item.text, styles, '', onMentionPress, person, onFilePress)}</Text>
-          </View>)}
-        </View>;
+    {sections.map((section, sectionIndex) => {
+      const gap = sectionIndex === 0 ? 0 : 10;
+      if (section.type === 'code') {
+        return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap} />;
       }
+      return <Text key={sectionIndex} selectable {...noFocusRing} style={[styles.text, styles.paragraph, style, {marginTop: gap}]}>
+        {section.blocks.map((block, index) => {
+          const prev = index > 0 ? section.blocks[index - 1] : null;
+          const sep = !prev ? null : (block.type === 'list' || prev.type === 'heading' ? '\n' : '\n\n');
+          const prefix = `${sectionIndex}.${index}.`;
+          switch (block.type) {
+            case 'paragraph':
+              return <React.Fragment key={index}>{sep}{inline(block.text, styles, prefix, onMentionPress, person, onFilePress)}</React.Fragment>;
+            case 'heading':
+              return <React.Fragment key={index}>{sep}<Text style={styles.bold}>{inline(block.text, styles, prefix, onMentionPress, person, onFilePress)}</Text></React.Fragment>;
+            case 'list':
+              return <React.Fragment key={index}>
+                {sep}
+                {block.items.map((item, row) => <React.Fragment key={row}>
+                  {row > 0 ? '\n' : null}
+                  <Text style={[styles.listText, style]}>
+                    {`${block.ordered ? item.marker : '•'} `}
+                    {inline(item.text, styles, `${prefix}${row}.`, onMentionPress, person, onFilePress)}
+                  </Text>
+                </React.Fragment>)}
+              </React.Fragment>;
+          }
+        })}
+      </Text>;
     })}
   </View>;
 });
@@ -268,8 +302,4 @@ const useStyles = themed(colors => StyleSheet.create({
   codeText: {fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.text},
   // A list sits a step smaller than the paragraph that leads into it, as in the design.
   listText: {fontSize: 14.5, lineHeight: 21},
-  item: {flexDirection: 'row'},
-  marker: {width: 14, paddingLeft: 1},
-  number: {width: 22},
-  itemText: {flex: 1},
 }));

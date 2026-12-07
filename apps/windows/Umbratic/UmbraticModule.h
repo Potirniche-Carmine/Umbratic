@@ -8,6 +8,7 @@ void NotifyWindowState(bool maximized);
 void NotifyWindowActive();
 void SetDragRegion(double x, double y, double width, double height);
 void SetCursorKind(std::string const& kind);
+void RevealWindow();
 void StopEngine();
 std::string DataDirectory();
 std::filesystem::path LocalAppData();
@@ -32,6 +33,8 @@ struct UmbraticWindowModule {
   void WindowCommand(std::string name) noexcept;
   REACT_METHOD(SetCursor, L"setCursor")
   void SetCursor(std::string kind) noexcept;
+  REACT_METHOD(WindowReady, L"windowReady")
+  void WindowReady() noexcept;
   REACT_METHOD(StartDictation, L"startDictation")
   void StartDictation() noexcept;
   REACT_METHOD(AddListener, L"addListener")

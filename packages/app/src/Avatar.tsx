@@ -1,4 +1,4 @@
-import React from 'react';
+import React, {memo} from 'react';
 import {StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Circle, Path} from 'react-native-svg';
 import {useTheme} from './theme';
@@ -17,7 +17,7 @@ export function initialsForName(name: string): string {
  * A crisp antialiased vector circle drawn via Direct2D/CoreGraphics SVG instead of rounded View borders, which alias
  * and stair-step at small diameters on Windows XAML Islands.
  */
-export function CircleFill({size, fill, stroke, strokeWidth = 1, style, contentStyle, children}: {
+export const CircleFill = memo(function CircleFill({size, fill, stroke, strokeWidth = 1, style, contentStyle, children}: {
   size: number; fill: string; stroke?: string; strokeWidth?: number;
   style?: StyleProp<ViewStyle>; contentStyle?: StyleProp<ViewStyle>; children?: React.ReactNode;
 }) {
@@ -33,10 +33,10 @@ export function CircleFill({size, fill, stroke, strokeWidth = 1, style, contentS
     </View> : null}
     {children ? <View style={[styles.circleFg, contentStyle]}>{children}</View> : null}
   </View>;
-}
+});
 
 /** A crisp antialiased vector status dot, optionally set inside a cutout ring of the underlying surface colour. */
-export function CircleDot({size, color, ring, ringWidth = 2, stroke, strokeWidth = 1.5, style}: {
+export const CircleDot = memo(function CircleDot({size, color, ring, ringWidth = 2, stroke, strokeWidth = 1.5, style}: {
   size: number; color: string; ring?: string; ringWidth?: number; stroke?: string; strokeWidth?: number; style?: StyleProp<ViewStyle>;
 }) {
   const half = size / 2;
@@ -48,7 +48,7 @@ export function CircleDot({size, color, ring, ringWidth = 2, stroke, strokeWidth
       <Circle cx={half} cy={half} r={innerR} fill={color} stroke={stroke} strokeWidth={stroke ? strokeWidth : 0} />
     </Svg>
   </View>;
-}
+});
 
 /** Snaps an inner icon diameter to the same integer parity as its circular frame so margins are exact whole DIPs. */
 function snapMarkSize(frame: number, scale: number): number {
@@ -68,7 +68,7 @@ const faces: Record<ProviderId, {background: string; mark?: string; border: bool
 };
 
 /** Who wrote something: the person (`provider` absent, showing initials when named) or an agent of a provider. */
-export function Avatar({provider, userName, size = 26}: {provider?: ProviderId | null; userName?: string; size?: number}) {
+export const Avatar = memo(function Avatar({provider, userName, size = 26}: {provider?: ProviderId | null; userName?: string; size?: number}) {
   const {colors} = useTheme();
   if (!provider) {
     const initials = userName ? initialsForName(userName) : '';
@@ -92,11 +92,11 @@ export function Avatar({provider, userName, size = 26}: {provider?: ProviderId |
   return <CircleFill size={size} fill={face.background} stroke={face.border ? colors.faceBorder : undefined} strokeWidth={1}>
     <ProviderMark provider={provider} size={markSize} color={face.mark} />
   </CircleFill>;
-}
+});
 
 /** Faces side by side, each a little over the one before it, as on the pills. A crisp vector ring of the surface's
  * colour keeps them apart. */
-export function AvatarStack({providers, size = 20, ring}: {providers: (ProviderId | null)[]; size?: number; ring?: string}) {
+export const AvatarStack = memo(function AvatarStack({providers, size = 20, ring}: {providers: (ProviderId | null)[]; size?: number; ring?: string}) {
   const {colors} = useTheme();
   const ringSize = size + 4;
   const overlap = Math.round(size * 0.34);
@@ -106,7 +106,7 @@ export function AvatarStack({providers, size = 20, ring}: {providers: (ProviderI
       <Avatar provider={provider} size={size} />
     </CircleFill>)}
   </View>;
-}
+});
 
 const styles = StyleSheet.create({
   // `zIndex: 0` gives each circle its own local stacking context on web so overlapping circles (AvatarStack) paint in sibling order.

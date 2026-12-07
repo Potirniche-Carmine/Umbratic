@@ -22,10 +22,10 @@ use tokio::task::JoinHandle;
 
 use crate::auto;
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Extensions, FileView, Limit, Message, MessageKind, Provider, ProviderId, Role,
-    Settings, Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, LEAD, USER,
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, ContextUsage, Extensions, FileView, Limit, Message, MessageKind, Provider, ProviderId,
+    Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Theme, Verdict, Workstream, DEFAULT, LEAD, USER,
 };
-use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn};
+use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn, TurnUsage};
 use crate::store::{random_id, Draft, Store};
 use crate::team::{self, Checked, Outcome, Task};
 
@@ -40,6 +40,15 @@ const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60 * 60);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(8);
 /// The least time between two askings of one CLI for its limits.
 const ASK_LIMITS: Duration = Duration::from_secs(60);
+
+/// Lead context-window tracking held in memory per workstream, tagged with the lead's provider and model so switching
+/// seats resets stale token counts cleanly.
+#[derive(Clone)]
+struct KeptContext {
+    provider: ProviderId,
+    model: String,
+    usage: ContextUsage,
+}
 
 pub struct Engine {
     /// The data folder: the one place Umbratic keeps anything.
@@ -64,6 +73,10 @@ pub struct Engine {
     /// What each CLI last listed of its plugins, connectors and skills. In memory only, as the limits are: it is
     /// the CLI's to say again.
     extensions: Mutex<HashMap<ProviderId, Kept>>,
+    /// Live context-window usage of each workstream's lead CLI session, kept in memory only.
+    contexts: Mutex<HashMap<String, KeptContext>>,
+    /// One-shot compaction summary to prepend to the lead's next fresh session (used when a CLI compacts by handoff).
+    handoffs: Mutex<HashMap<String, String>>,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -222,6 +235,8 @@ impl Engine {
             jobs: Mutex::default(),
             asked: Mutex::default(),
             extensions: Mutex::default(),
+            contexts: Mutex::default(),
+            handoffs: Mutex::default(),
         }))
     }
 
@@ -274,6 +289,66 @@ impl Engine {
         let _ = self.events.send(json!({"event": event, "data": data}).to_string());
     }
 
+    fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
+        let providers = held(&self.providers);
+        let catalog = providers.iter().find(|known| known.id == provider).map(|known| known.models.as_slice()).unwrap_or_default();
+        providers::context_window_for(provider, model, catalog)
+    }
+
+    fn context_for(&self, workstream_id: &str, lead: &Agent) -> ContextUsage {
+        let fallback_window = self.context_window(lead.provider, &lead.model);
+        let has_session = self.store.has_session(workstream_id, LEAD, lead.provider).unwrap_or(false)
+            || held(&self.handoffs).contains_key(workstream_id);
+        let contexts = held(&self.contexts);
+        if let Some(kept) = contexts.get(workstream_id) {
+            if kept.provider == lead.provider {
+                let mut usage = kept.usage.clone();
+                if usage.window == 0 || kept.model != lead.model {
+                    usage.window = fallback_window;
+                }
+                usage.has_session = has_session || usage.has_session;
+                return usage;
+            }
+        }
+        ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
+    }
+
+    fn emit_context(&self, workstream_id: &str, context: &ContextUsage) {
+        self.emit("context", &json!({"workstreamId": workstream_id, "context": context}));
+    }
+
+    fn record_lead_usage(&self, workstream_id: &str, lead: &Agent, reported: TurnUsage) {
+        let fallback_window = self.context_window(lead.provider, &lead.model);
+        let updated = {
+            let mut map = held(&self.contexts);
+            let entry = map.entry(workstream_id.to_owned()).or_insert_with(|| KeptContext {
+                provider: lead.provider,
+                model: lead.model.clone(),
+                usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true },
+            });
+            if entry.provider != lead.provider {
+                entry.provider = lead.provider;
+                entry.model = lead.model.clone();
+                entry.usage = ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true };
+            } else if entry.model != lead.model {
+                entry.model = lead.model.clone();
+                entry.usage.window = fallback_window;
+            }
+            if let Some(window) = reported.context_window.filter(|w| *w > 0) {
+                entry.usage.window = window;
+            } else if entry.usage.window == 0 {
+                entry.usage.window = fallback_window;
+            }
+            if reported.context_tokens > 0 {
+                entry.usage.used = reported.context_tokens;
+                entry.usage.cached = reported.cached_tokens;
+            }
+            entry.usage.has_session = true;
+            entry.usage.clone()
+        };
+        self.emit_context(workstream_id, &updated);
+    }
+
     fn snapshot(&self) -> Answer<Snapshot> {
         let working: Vec<String> = held(&self.runs).keys().cloned().collect();
         let settings = self.settings()?;
@@ -283,13 +358,21 @@ impl Engine {
             .into_iter()
             .map(|stored| {
                 let team = self.seated(&stored.team, settings.max_workers);
+                let seated_agents = agents(&team, providers::agent_name);
+                let context = seated_agents.first().map(|lead| self.context_for(&stored.id, lead));
+                let saved = (stored.team.auto.is_some() && stored.team.customized).then(|| SavedSeats {
+                    lead: stored.team.lead.clone(),
+                    workers: stored.team.workers.clone(),
+                    reviewer: stored.team.reviewer.clone(),
+                });
                 Workstream {
                     working: working.contains(&stored.id),
-                    team: Team { agents: agents(&team, providers::agent_name), access: team.access, auto: team.auto },
+                    team: Team { agents: seated_agents, access: team.access, auto: team.auto, saved },
                     id: stored.id,
                     folder_id: stored.folder_id,
                     name: stored.name,
                     unread: stored.unread,
+                    context,
                 }
             })
             .collect();
@@ -309,6 +392,11 @@ impl Engine {
     fn settings(&self) -> Answer<Settings> {
         // Settings kept by a newer version that this one cannot read fall back to the shipped ones.
         Ok(self.store.setting(SETTINGS)?.and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default())
+    }
+
+    /// The saved theme read straight from SQLite on startup so the native host paints the right surface on frame 0.
+    pub fn initial_theme(&self) -> Theme {
+        self.settings().map(|settings| settings.theme).unwrap_or_default()
     }
 
     /// Changes the settings the interface names and leaves the others as they are.
@@ -436,8 +524,11 @@ impl Engine {
             }
             "folders.remove" => {
                 let id: String = given(params, "id")?;
-                for workstream in self.store.workstreams()?.iter().filter(|workstream| workstream.folder_id == id) {
-                    self.stop(&workstream.id, false).await;
+                let removed: Vec<String> = self.store.workstreams()?.into_iter().filter(|workstream| workstream.folder_id == id).map(|w| w.id).collect();
+                for workstream_id in &removed {
+                    self.stop(workstream_id, false).await;
+                    held(&self.contexts).remove(workstream_id);
+                    held(&self.handoffs).remove(workstream_id);
                 }
                 self.store.remove_folder(&id)?;
                 self.changed();
@@ -464,6 +555,8 @@ impl Engine {
             "workstreams.remove" => {
                 let id: String = given(params, "id")?;
                 self.stop(&id, false).await;
+                held(&self.contexts).remove(&id);
+                held(&self.handoffs).remove(&id);
                 self.store.remove_workstream(&id)?;
                 self.changed();
                 Ok(Value::Null)
@@ -472,10 +565,30 @@ impl Engine {
                 let id: String = given(params, "id")?;
                 let mut team: TeamChoice = given(params, "team")?;
                 let kept = self.store.workstream(&id)?.team;
-                // An automatic team's seats are Umbratic's to choose: the ones the person chose stay as they were,
-                // for when the team is theirs again.
-                if kept.auto.is_some() || team.auto.is_some() {
-                    team = TeamChoice { access: team.access, auto: team.auto, ..kept };
+                match (&kept.auto, &team.auto) {
+                    // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
+                    (Some(_), Some(_)) => {
+                        team = TeamChoice { access: team.access, auto: team.auto, ..kept };
+                    }
+                    // Switching Custom -> Auto: remember the custom seats (including legacy teams that predate `customized`).
+                    (None, Some(_)) => {
+                        team = TeamChoice { access: team.access, auto: team.auto, customized: true, ..kept };
+                    }
+                    // Switching Auto -> Custom: restore previously customized seats, or start fresh from the active
+                    // automatic seats with a single worker on first use.
+                    (Some(_), None) => {
+                        if kept.customized {
+                            team = TeamChoice { access: team.access, auto: None, customized: true, ..kept };
+                        } else {
+                            let mut seeded = self.seated(&kept, 1);
+                            seeded.workers.truncate(1);
+                            team = TeamChoice { access: team.access, auto: None, customized: true, ..seeded };
+                        }
+                    }
+                    // Editing Custom seats directly: keep the person's seats and mark as customized.
+                    (None, None) => {
+                        team.customized = true;
+                    }
                 }
                 if team.workers.is_empty() || team.workers.len() > Settings::MOST_WORKERS {
                     return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
@@ -501,6 +614,8 @@ impl Engine {
                 self.changed();
                 Ok(Value::Null)
             }
+            "workstreams.compact" => answer(self.compact_workstream(&given::<String>(params, "id")?, paths).await?),
+            "workstreams.newSession" => answer(self.new_session(&given::<String>(params, "id")?)?),
             "steps" => {
                 answer(self.store.steps(&given::<String>(params, "workstreamId")?, &given::<String>(params, "runId")?, &given::<String>(params, "handle")?)?)
             }
@@ -1077,6 +1192,133 @@ impl Engine {
         }
     }
 
+    /// Compacts the lead's saved CLI session for a workstream and updates live context usage.
+    async fn compact_workstream(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<ContextUsage> {
+        if held(&self.runs).contains_key(id) {
+            return Err("Wait for the team to finish before compacting.".to_owned());
+        }
+        let stored = self.store.workstream(id)?;
+        let folder = self.store.folder(&stored.folder_id)?;
+        let settings = self.settings()?;
+        let team_agents = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
+        let lead = team_agents[0].clone();
+        let Some((session, _)) = self.store.session(id, LEAD, lead.provider)? else {
+            return Err("There is no active lead session to compact yet.".to_owned());
+        };
+
+        let fallback_window = self.context_window(lead.provider, &lead.model);
+        let starting = {
+            let mut map = held(&self.contexts);
+            let entry = map.entry(id.to_owned()).or_insert_with(|| KeptContext {
+                provider: lead.provider,
+                model: lead.model.clone(),
+                usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true },
+            });
+            if entry.usage.compacting {
+                return Err("The lead session is already compacting.".to_owned());
+            }
+            if entry.provider != lead.provider {
+                entry.provider = lead.provider;
+                entry.model = lead.model.clone();
+                entry.usage = ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true };
+            } else if entry.usage.window == 0 {
+                entry.usage.window = fallback_window;
+            }
+            entry.usage.compacting = true;
+            entry.usage.has_session = true;
+            entry.usage.clone()
+        };
+        self.emit_context(id, &starting);
+
+        struct CompactingGuard<'a> {
+            engine: &'a Engine,
+            workstream_id: String,
+            active: bool,
+        }
+        impl Drop for CompactingGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let updated = {
+                    let mut map = held(&self.engine.contexts);
+                    map.get_mut(&self.workstream_id).map(|entry| {
+                        entry.usage.compacting = false;
+                        entry.usage.clone()
+                    })
+                };
+                if let Some(usage) = updated {
+                    self.engine.emit_context(&self.workstream_id, &usage);
+                }
+            }
+        }
+        let mut guard = CompactingGuard { engine: self, workstream_id: id.to_owned(), active: true };
+
+        let one_at_a_time = held(&self.turns).entry((id.to_owned(), LEAD.to_owned())).or_default().clone();
+        let _turn = one_at_a_time.lock().await;
+        if held(&self.runs).contains_key(id) {
+            return Err("Wait for the team to finish before compacting.".to_owned());
+        }
+        let takes = |provider: &Provider| {
+            provider.id == lead.provider && provider.models.iter().any(|model| model.id == lead.model && model.efforts.contains(&lead.effort))
+        };
+        let effort = if held(&self.providers).iter().any(takes) { lead.effort.as_str() } else { DEFAULT };
+        let reply = providers::compact(paths, lead.provider, &lead.model, effort, stored.team.access, Path::new(&folder.path), &session).await?;
+
+        let roster = team::roster(&lead, &team_agents);
+        if let Some(handoff) = reply.handoff {
+            self.store.set_session(id, LEAD, lead.provider, None, "")?;
+            held(&self.handoffs).insert(id.to_owned(), handoff);
+        } else if let Some(new_session) = reply.session.as_deref() {
+            self.store.set_session(id, LEAD, lead.provider, Some(new_session), &roster)?;
+        }
+
+        let has_session = self.store.has_session(id, LEAD, lead.provider).unwrap_or(false) || held(&self.handoffs).contains_key(id);
+        guard.active = false;
+        let updated = {
+            let mut map = held(&self.contexts);
+            let entry = map.entry(id.to_owned()).or_insert_with(|| KeptContext {
+                provider: lead.provider,
+                model: lead.model.clone(),
+                usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session },
+            });
+            entry.usage.compacting = false;
+            entry.usage.has_session = has_session;
+            if let Some(usage) = reply.usage {
+                entry.usage.used = usage.context_tokens;
+                entry.usage.cached = usage.cached_tokens;
+                if let Some(window) = usage.context_window.filter(|w| *w > 0) {
+                    entry.usage.window = window;
+                }
+            } else {
+                entry.usage.used = 0;
+                entry.usage.cached = 0;
+            }
+            entry.usage.clone()
+        };
+        self.emit_context(id, &updated);
+        Ok(updated)
+    }
+
+    /// Clears every agent's saved CLI session in a workstream so the next turn starts cleanly with an empty context.
+    fn new_session(&self, id: &str) -> Answer<ContextUsage> {
+        if held(&self.runs).contains_key(id) {
+            return Err("Stop the team before starting a new session.".to_owned());
+        }
+        if held(&self.contexts).get(id).is_some_and(|entry| entry.usage.compacting) {
+            return Err("Wait for compaction to finish before starting a new session.".to_owned());
+        }
+        let stored = self.store.workstream(id)?;
+        let settings = self.settings()?;
+        let lead = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name).remove(0);
+        self.store.clear_sessions(id)?;
+        held(&self.handoffs).remove(id);
+        let usage = ContextUsage { used: 0, window: self.context_window(lead.provider, &lead.model), cached: 0, compacting: false, has_session: false };
+        held(&self.contexts).insert(id.to_owned(), KeptContext { provider: lead.provider, model: lead.model, usage: usage.clone() });
+        self.emit_context(id, &usage);
+        Ok(usage)
+    }
+
     /// One turn of one agent: its CLI continues the agent's session, or starts one with the agent's brief.
     async fn turn(self: &Arc<Self>, context: &Context, agent: &Agent, prompt: &str) -> Answer<String> {
         let key = (context.workstream_id.clone(), agent.handle.clone());
@@ -1085,6 +1327,14 @@ impl Engine {
         let _working = Working::start(self, &context.workstream_id, &agent.handle);
         let (session, told) =
             self.store.session(&context.workstream_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
+        // If a prior compaction produced a handoff summary for the lead, fold it into the first turn of the fresh session.
+        let pending_handoff = if agent.handle == LEAD && session.is_none() {
+            held(&self.handoffs).remove(&context.workstream_id)
+        } else {
+            None
+        };
+        let prompt_with_handoff = pending_handoff.as_deref().map(|summary| format!("Summary of earlier session:\n{summary}\n\n{prompt}"));
+        let prompt = prompt_with_handoff.as_deref().unwrap_or(prompt);
         // A session that goes on after its team changed, or from before what it was told was kept, hears the team
         // as it is now, once: its brief named the team as it was.
         let roster = team::roster(agent, &context.team);
@@ -1131,6 +1381,11 @@ impl Engine {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
                 }
+                Heard::Usage(usage) => {
+                    if agent.handle == LEAD {
+                        self.record_lead_usage(&context.workstream_id, agent, usage);
+                    }
+                }
             };
             providers::run(self.paths(), turn, heard).await
         };
@@ -1144,8 +1399,36 @@ impl Engine {
         if !told.load(Ordering::Relaxed) {
             self.ask_limits(agent.provider);
         }
-        let reply = reply?;
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Some(summary) = pending_handoff {
+                    held(&self.handoffs).insert(context.workstream_id.clone(), summary);
+                }
+                return Err(error);
+            }
+        };
         self.store.set_session(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref(), &roster)?;
+        if agent.handle == LEAD && reply.session.is_some() {
+            let fallback_window = self.context_window(agent.provider, &agent.model);
+            let updated = {
+                let mut map = held(&self.contexts);
+                let entry = map.entry(context.workstream_id.clone()).or_insert_with(|| KeptContext {
+                    provider: agent.provider,
+                    model: agent.model.clone(),
+                    usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: false },
+                });
+                if !entry.usage.has_session {
+                    entry.usage.has_session = true;
+                    Some(entry.usage.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(usage) = updated {
+                self.emit_context(&context.workstream_id, &usage);
+            }
+        }
         Ok(reply.text)
     }
 
@@ -1498,7 +1781,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, SignInSignal, MAX_FILE_BYTES};
-    use crate::model::{Extensions, ProviderId, Skill};
+    use crate::model::{Access, Extensions, ProviderId, Skill, TeamChoice, DEFAULT};
     use crate::providers::extensions;
     use crate::store::random_id;
 
@@ -1671,5 +1954,146 @@ mod tests {
         assert_eq!(ev2["event"], "snapshot");
         assert!(events.try_recv().is_err(), "workstreams.setTeam should emit only one snapshot event");
         assert!(ev2["data"]["workstreams"].as_array().unwrap().contains(&updated));
+    }
+
+    #[tokio::test]
+    async fn custom_starts_with_one_worker_until_customized_and_handles_legacy_teams() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+        // Fresh Auto workstream has no saved custom seats yet.
+        assert!(snap["workstreams"][0]["team"]["saved"].is_null());
+
+        // Simulate a legacy pre-`customized` automatic workstream stored with 2 default workers.
+        let legacy = TeamChoice {
+            lead: crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
+            workers: vec![
+                crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
+                crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
+            ],
+            reviewer: Some(crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() }),
+            access: Access::Auto,
+            auto: Some(crate::model::Auto::default()),
+            customized: false,
+        };
+        engine.store.set_team(&id, &legacy).unwrap();
+
+        let worker_count = |ws: &Value| ws["team"]["agents"].as_array().unwrap().iter().filter(|a| a["role"] == "worker").count();
+
+        // First switch Auto -> Custom starts with 1 worker even for legacy uncustomized teams.
+        let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
+        let first_custom = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy, dummy, dummy], "reviewer": dummy, "access": "auto", "auto": null}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker_count(&first_custom), 1);
+
+        // User adds two more workers in Custom (3 total).
+        let custom_three = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy, dummy, dummy], "reviewer": null, "access": "full", "auto": null}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker_count(&custom_three), 3);
+
+        // Switch back to Auto: saved preview carries the 3 custom workers & null reviewer.
+        let auto_again = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "full", "auto": {"lead": null, "workers": null, "reviewer": null, "speed": "balanced"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_again["team"]["saved"]["workers"].as_array().unwrap().len(), 3);
+        assert!(auto_again["team"]["saved"]["reviewer"].is_null());
+
+        // Returning to Custom restores all 3 custom workers and null reviewer.
+        let custom_again = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "full", "auto": null}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker_count(&custom_again), 3);
+        assert!(custom_again["team"]["agents"].as_array().unwrap().iter().all(|a| a["role"] != "reviewer"));
+    }
+
+    #[tokio::test]
+    async fn context_usage_resets_on_new_session_and_compact_requires_session() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+        let lead_provider: ProviderId = serde_json::from_value(snap["workstreams"][0]["team"]["agents"][0]["provider"].clone()).unwrap();
+        let lead_model = snap["workstreams"][0]["team"]["agents"][0]["model"].as_str().unwrap().to_owned();
+
+        // Snapshot populates initial lead context with a positive window and no session yet.
+        let initial = &snap["workstreams"][0]["context"];
+        assert!(initial["window"].as_u64().unwrap() > 0);
+        assert_eq!(initial["used"], 0);
+        assert_eq!(initial["hasSession"], false);
+
+        // Compacting without an active lead session fails cleanly.
+        assert!(engine.call("workstreams.compact", &json!({"id": id})).await.is_err());
+
+        // Simulate an active lead session with live context usage and a pending handoff.
+        engine.store.set_session(&id, crate::model::LEAD, lead_provider, Some("sess-1"), "").unwrap();
+        engine.store.set_session(&id, "worker-1", lead_provider, Some("sess-w1"), "").unwrap();
+        held(&engine.handoffs).insert(id.clone(), "Earlier summary".to_owned());
+        engine.record_lead_usage(
+            &id,
+            &crate::model::Agent {
+                handle: crate::model::LEAD.to_owned(),
+                role: crate::model::Role::Lead,
+                name: "Lead".to_owned(),
+                provider: lead_provider,
+                model: lead_model,
+                effort: DEFAULT.to_owned(),
+            },
+            crate::providers::TurnUsage { context_tokens: 42_000, cached_tokens: 38_000, context_window: Some(200_000) },
+        );
+
+        let snap2 = engine.call("snapshot", &json!({})).await.unwrap();
+        assert_eq!(snap2["workstreams"][0]["context"]["used"], 42_000);
+        assert_eq!(snap2["workstreams"][0]["context"]["cached"], 38_000);
+        assert_eq!(snap2["workstreams"][0]["context"]["hasSession"], true);
+
+        // Starting a new session clears every agent's stored session, clears handoffs, resets context, and emits `context`.
+        let mut events = engine.events();
+        let reset = engine.call("workstreams.newSession", &json!({"id": id})).await.unwrap();
+        assert_eq!(reset["used"], 0);
+        assert_eq!(reset["cached"], 0);
+        assert_eq!(reset["hasSession"], false);
+        assert!(engine.store.session(&id, crate::model::LEAD, lead_provider).unwrap().is_none());
+        assert!(engine.store.session(&id, "worker-1", lead_provider).unwrap().is_none());
+        assert!(!held(&engine.handoffs).contains_key(&id));
+        let ev: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["event"], "context");
+        assert_eq!(ev["data"]["workstreamId"], id);
+        assert_eq!(ev["data"]["context"]["hasSession"], false);
+
+        // Saved theme is readable immediately on startup for flash-free host window chrome.
+        assert_eq!(engine.initial_theme(), crate::model::Theme::System);
+        engine.call("settings.set", &json!({"theme": "dark"})).await.unwrap();
+        assert_eq!(engine.initial_theme(), crate::model::Theme::Dark);
     }
 }

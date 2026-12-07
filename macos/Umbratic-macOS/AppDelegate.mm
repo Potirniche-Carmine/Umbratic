@@ -60,6 +60,10 @@ static NSDictionary *UmbraticEngineFromLine(NSData *line)
   id url = ((NSDictionary *)json)[@"url"];
   id key = ((NSDictionary *)json)[@"key"];
   if (![url isKindOfClass:NSString.class] || ![key isKindOfClass:NSString.class] || ((NSString *)url).length == 0 || ((NSString *)key).length == 0) return nil;
+  id theme = ((NSDictionary *)json)[@"theme"];
+  if ([theme isKindOfClass:NSString.class] && [@[@"system", @"light", @"dark"] containsObject:theme]) {
+    return @{@"url": url, @"key": key, @"theme": theme};
+  }
   return @{@"url": url, @"key": key};
 }
 
@@ -284,6 +288,12 @@ void UmbraticStopEngine(void)
   // The interface reports the empty part of its bar, which UmbraticWindow.mm makes drag the window.
   window.movableByWindowBackground = NO;
   window.minSize = UmbraticWindowMinimumSize;
+  NSString *initialTheme = self.initialProps[@"engine"][@"theme"];
+  if ([initialTheme isEqual:@"dark"] || [initialTheme isEqual:@"light"]) {
+    NSAppearance *initialAppearance = [NSAppearance appearanceNamed:[initialTheme isEqual:@"dark"] ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    NSApp.appearance = initialAppearance;
+    window.appearance = initialAppearance;
+  }
   // The window's color shows through the root view, and follows the appearance (UmbraticWindow's setAppearance).
   window.backgroundColor = UmbraticWindowBackground();
   window.acceptsMouseMovedEvents = YES;
@@ -402,6 +412,7 @@ void UmbraticStopEngine(void)
   if (flag || !self.window) return YES;
   [self.window makeKeyAndOrderFront:self];
   [self positionTrafficLights];
+  [self fitReactContentToWindow];
   return NO;
 }
 

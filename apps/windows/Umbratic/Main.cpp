@@ -34,6 +34,10 @@ static FrameworkElement appearanceRoot{nullptr};
 static Media::SolidColorBrush selectionBrush{nullptr};
 static hstring appearance{L"system"};
 static COLORREF surfaceColor = RGB(28, 28, 30);
+static bool windowCloaked = false;
+static constexpr UINT_PTR REVEAL_TIMER_ID = 1;
+static constexpr DWORD UMBRATIC_DWMWA_CLOAK = 13;
+static constexpr DWORD UMBRATIC_DWMWA_CAPTION_COLOR = 35;
 
 // Engine child process handles. Holding engineInWrite open keeps `umbratic-engine.exe --owned` alive;
 // closing it (or crashing) ends the engine cleanly without leaving orphans.
@@ -44,6 +48,7 @@ static HANDLE engineInWrite{};
 struct EngineConnection {
   std::string url;
   std::string key;
+  std::string theme{"system"};
 };
 
 static std::filesystem::path EngineBinaryPath() {
@@ -128,7 +133,9 @@ static EngineConnection StartEngine() {
       auto json = Windows::Data::Json::JsonObject::Parse(to_hstring(line));
       auto url = to_string(json.GetNamedString(L"url", L""));
       auto key = to_string(json.GetNamedString(L"key", L""));
-      if (!url.empty() && !key.empty()) connection = {std::move(url), std::move(key)};
+      auto theme = to_string(json.GetNamedString(L"theme", L"system"));
+      if (theme != "light" && theme != "dark") theme = "system";
+      if (!url.empty() && !key.empty()) connection = {std::move(url), std::move(key), std::move(theme)};
     } catch (...) {}
   }
 
@@ -188,8 +195,18 @@ static void ApplySurface(bool dark) {
   }
   if (umbratic::windows::mainWindow) {
     DwmSetWindowAttribute(umbratic::windows::mainWindow, DWMWA_BORDER_COLOR, &surfaceColor, sizeof(surfaceColor));
+    DwmSetWindowAttribute(umbratic::windows::mainWindow, UMBRATIC_DWMWA_CAPTION_COLOR, &surfaceColor, sizeof(surfaceColor));
     InvalidateRect(umbratic::windows::mainWindow, nullptr, FALSE);
   }
+}
+
+void umbratic::windows::RevealWindow() {
+  if (!windowCloaked || !mainWindow) return;
+  windowCloaked = false;
+  KillTimer(mainWindow, REVEAL_TIMER_ID);
+  BOOL cloak = FALSE;
+  DwmSetWindowAttribute(mainWindow, UMBRATIC_DWMWA_CLOAK, &cloak, sizeof(cloak));
+  RedrawWindow(mainWindow, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
 
 void umbratic::windows::ApplyAppearance(hstring const& theme) {
@@ -300,9 +317,12 @@ void umbratic::windows::SetCursorKind(std::string const& kind) {
 }
 
 static void LayoutIsland(HWND window) {
-  if (!islandWindow) return;
+  // Never collapse the XAML Island HWND to 0x0 while minimized: tearing down its swapchain causes a multi-frame
+  // black/white flash and full React/XAML re-layout stall when restoring during an active turn.
+  if (!islandWindow || IsIconic(window)) return;
   RECT client{};
   GetClientRect(window, &client);
+  if (client.right <= 0 || client.bottom <= 0) return;
   auto band = ResizeBand(window);
   auto inset = band * 96.0 / GetDpiForWindow(window);
   if (appearanceRoot && appearanceRoot.Margin().Top != inset) appearanceRoot.Margin(Thickness{0, inset, 0, 0});
@@ -324,9 +344,16 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam
       return 0;
     }
     case WM_SIZE:
+      if (wParam == SIZE_MINIMIZED) return 0;
       LayoutIsland(window);
-      if (wParam != SIZE_MINIMIZED) umbratic::windows::NotifyWindowState(wParam == SIZE_MAXIMIZED);
+      umbratic::windows::NotifyWindowState(wParam == SIZE_MAXIMIZED);
       return 0;
+    case WM_TIMER:
+      if (wParam == REVEAL_TIMER_ID) {
+        umbratic::windows::RevealWindow();
+        return 0;
+      }
+      break;
     case WM_NCCALCSIZE:
       if (wParam) {
         auto& params = *reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
@@ -551,7 +578,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     ReactRootView root;
     root.ComponentName(L"Umbratic");
     root.ReactNativeHost(host);
-    root.InitialProps([url = engine.url, key = engine.key](IJSValueWriter const& writer) {
+    root.InitialProps([url = engine.url, key = engine.key, theme = engine.theme](IJSValueWriter const& writer) {
       writer.WriteObjectBegin();
       if (!url.empty() && !key.empty()) {
         writer.WritePropertyName(L"engine");
@@ -560,12 +587,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         writer.WriteString(to_hstring(url));
         writer.WritePropertyName(L"key");
         writer.WriteString(to_hstring(key));
+        writer.WritePropertyName(L"theme");
+        writer.WriteString(to_hstring(theme));
         writer.WriteObjectEnd();
       }
       writer.WriteObjectEnd();
     });
 
     appearanceRoot = root;
+    appearance = to_hstring(engine.theme);
     umbratic::windows::ApplyAppearance(appearance);
     islandSurface.Children().Append(root);
     island.Content(islandSurface);
@@ -595,6 +625,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (!SetLayeredWindowAttributes(resizeWindow, 0, 255, LWA_ALPHA)) check_win32(GetLastError());
 
     LayoutIsland(window);
+    // Cloak the window during XAML/JS initial paint so DWM never flashes an unpainted white/black frame on startup.
+    BOOL cloak = TRUE;
+    if (SUCCEEDED(DwmSetWindowAttribute(window, UMBRATIC_DWMWA_CLOAK, &cloak, sizeof(cloak)))) {
+      windowCloaked = true;
+      SetTimer(window, REVEAL_TIMER_ID, 400, nullptr);
+    }
     ShowWindow(islandWindow, SW_SHOW);
     ShowWindow(window, show);
     UpdateWindow(window);

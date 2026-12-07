@@ -28,11 +28,13 @@ export function themed<T>(factory: (colors: Colors) => T): () => T {
 type WindowModule = {setAppearance?: (theme: Theme) => void};
 
 /** The light or dark colours, as the person chose in Settings; "system" follows the computer. */
-export function ThemeProvider({theme, children}: {theme: Theme; children: ReactNode}) {
+export function ThemeProvider({theme, syncNative = true, children}: {theme: Theme; syncNative?: boolean; children: ReactNode}) {
   const scheme = useColorScheme();
   const dark = theme === 'dark' || (theme === 'system' && scheme === 'dark');
-  // The Mac window draws its own title bar and corners: it is told which appearance to take.
-  useEffect(() => { (NativeModules.UmbraticWindow as WindowModule | undefined)?.setAppearance?.(theme); }, [theme]);
+  // The desktop window draws its own chrome and backdrop: sync once the theme is known so startup never flickers.
+  useEffect(() => {
+    if (syncNative) (NativeModules.UmbraticWindow as WindowModule | undefined)?.setAppearance?.(theme);
+  }, [theme, syncNative]);
   const value = useMemo(() => ({colors: dark ? darkColors : lightColors, dark}), [dark]);
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }

@@ -1,4 +1,4 @@
-import type {Access, Agent, Author, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice} from './protocol';
+import type {Access, Activity, Agent, Author, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice} from './protocol';
 
 /** What a team may do on this computer: the choices of the team editor and of Settings, where `means` explains one. */
 export const ACCESS: {id: Access; label: string; means: string}[] = [
@@ -122,4 +122,21 @@ export function agentSummary(agent: Agent, providers: Provider[]): string {
   const effortWord = effortId && effortId !== DEFAULT ? (SHORT_EFFORTS[effortId] ?? effortLabel(effortId)) : '';
   const lead = modelLabel && modelLabel.toLowerCase().startsWith(agent.name.toLowerCase()) ? modelLabel : [agent.name, modelLabel].filter(Boolean).join(' ');
   return [lead, effortWord].filter(Boolean).join(' ');
+}
+
+/** While a workstream is running and the lead is waiting on sub-agents rather than taking its own turn, names who it waits on. */
+export function leadWaitNote(agents: Agent[], activity: Record<string, Activity>, working: boolean): string | null {
+  if (!working || activity.lead?.working) return null;
+  const workers = agents.filter(agent => agent.role === 'worker');
+  const activeWorkers = workers.filter(agent => activity[agent.handle]?.working);
+  const activeReviewer = agents.some(agent => agent.role === 'reviewer' && activity[agent.handle]?.working);
+  if (!activeWorkers.length && !activeReviewer) return null;
+  if (activeWorkers.length && activeReviewer) {
+    return activeWorkers.length === 1 && workers.length === 1
+      ? 'Waiting on worker and reviewer'
+      : 'Waiting on workers and reviewer';
+  }
+  if (activeReviewer) return 'Waiting on reviewer';
+  if (activeWorkers.length > 1) return 'Waiting on workers';
+  return workers.length > 1 ? `Waiting on ${roleLabel(activeWorkers[0].handle)}` : 'Waiting on worker';
 }

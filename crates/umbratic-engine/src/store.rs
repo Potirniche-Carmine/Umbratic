@@ -65,6 +65,7 @@ impl Store {
         let db = Connection::open(file).map_err(failed)?;
         db.execute_batch(
             "pragma journal_mode = wal;
+             pragma busy_timeout = 5000;
              pragma foreign_keys = on;
              create table if not exists folders (id text primary key, name text not null, path text not null, created_at integer not null);
              create table if not exists workstreams (id text primary key, folder_id text not null references folders(id) on delete cascade,
@@ -367,6 +368,21 @@ impl Store {
         }
         .map_err(failed)
         .map(drop)
+    }
+
+    pub fn has_session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<bool> {
+        self.db()
+            .query_row(
+                "select exists(select 1 from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3)",
+                params![workstream_id, handle, provider.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(failed)
+    }
+
+    /// Removes every agent's saved CLI session for a workstream so the next turn starts a fresh conversation.
+    pub fn clear_sessions(&self, workstream_id: &str) -> Result<()> {
+        self.db().execute("delete from sessions where workstream_id = ?1", [workstream_id]).map_err(failed).map(drop)
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {

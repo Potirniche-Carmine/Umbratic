@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentSummary, effortLabel, effortsOf, seatOn, teamChoice, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentSummary, effortLabel, effortsOf, leadWaitNote, seatOn, teamChoice, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, error: null});
@@ -40,4 +40,17 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
 
 test('efforts read as words, also one a CLI adds later', () => {
   assert.deepEqual(['default', 'low', 'xhigh', 'max', 'turbo'].map(effortLabel), ['Default', 'Low', 'Extra high', 'Max', 'Turbo']);
+});
+
+test('leadWaitNote describes who the lead is waiting on during delegation', () => {
+  const active = handle => ({workstreamId: 'w1', handle, working: true, note: 'Working'});
+  const singleWorkerAgents = [team.agents[0], team.agents[1], team.agents[3]];
+  assert.equal(leadWaitNote(team.agents, {}, false), null);
+  assert.equal(leadWaitNote(team.agents, {lead: active('lead'), 'worker-1': active('worker-1')}, true), null);
+  assert.equal(leadWaitNote(team.agents, {'worker-1': active('worker-1'), 'worker-2': active('worker-2')}, true), 'Waiting on workers');
+  assert.equal(leadWaitNote(team.agents, {'worker-1': active('worker-1')}, true), 'Waiting on Worker 1');
+  assert.equal(leadWaitNote(singleWorkerAgents, {'worker-1': active('worker-1')}, true), 'Waiting on worker');
+  assert.equal(leadWaitNote(team.agents, {reviewer: active('reviewer')}, true), 'Waiting on reviewer');
+  assert.equal(leadWaitNote(team.agents, {'worker-1': active('worker-1'), reviewer: active('reviewer')}, true), 'Waiting on workers and reviewer');
+  assert.equal(leadWaitNote(singleWorkerAgents, {'worker-1': active('worker-1'), reviewer: active('reviewer')}, true), 'Waiting on worker and reviewer');
 });
