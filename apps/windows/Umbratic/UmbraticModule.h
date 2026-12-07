@@ -32,6 +32,8 @@ struct UmbraticWindowModule {
   void WindowCommand(std::string name) noexcept;
   REACT_METHOD(SetCursor, L"setCursor")
   void SetCursor(std::string kind) noexcept;
+  REACT_METHOD(StartDictation, L"startDictation")
+  void StartDictation() noexcept;
   REACT_METHOD(AddListener, L"addListener")
   void AddListener(std::string) noexcept {}
   REACT_METHOD(RemoveListeners, L"removeListeners")

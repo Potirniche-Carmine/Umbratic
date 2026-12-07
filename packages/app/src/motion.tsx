@@ -1,11 +1,24 @@
-import React, {useEffect, useRef, type ReactNode} from 'react';
-import {AccessibilityInfo, Animated, type StyleProp, type ViewStyle} from 'react-native';
+import React, {useEffect, useRef, useState, type ReactNode} from 'react';
+import {AccessibilityInfo, Animated, Easing, type StyleProp, type ViewStyle} from 'react-native';
+import {web} from './host';
+
+export const NATIVE_DRIVER = !web;
+export const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
+export const EASE_IN_OUT = Easing.bezier(0.77, 0, 0.175, 1);
+export const DURATION = {press: 120, tip: 125, menu: 160, modal: 200, exit: 140, settings: 180} as const;
+export const SPRING = {pressIn: 0.12, pressOut: 0.2, segment: 0.2, toggle: 0.2, popover: 0.18, modal: 0.22} as const;
 
 // Whether the person asked their computer for less motion: asked once, and heard of when it changes.
 let reduced = false;
+const motionListeners = new Set<(value: boolean) => void>();
+const notifyReduced = (value: boolean) => {
+  if (reduced === value) return;
+  reduced = value;
+  motionListeners.forEach(listener => listener(value));
+};
 try {
-  AccessibilityInfo.isReduceMotionEnabled().then(value => { reduced = value; }, () => undefined);
-  AccessibilityInfo.addEventListener('reduceMotionChanged', value => { reduced = value; });
+  AccessibilityInfo.isReduceMotionEnabled().then(notifyReduced, () => undefined);
+  AccessibilityInfo.addEventListener('reduceMotionChanged', notifyReduced);
 } catch { /* A host that cannot say moves as usual. */ }
 
 /** Whether movement is to be left out, and only fades kept. */
@@ -13,57 +26,160 @@ export function reducedMotion(): boolean {
   return reduced;
 }
 
+/** Subscribes to the system's Reduce Motion preference so animated components react live. */
+export function useReducedMotion(): boolean {
+  const [value, setValue] = useState(reduced);
+  useEffect(() => {
+    setValue(reduced);
+    motionListeners.add(setValue);
+    return () => { motionListeners.delete(setValue); };
+  }, []);
+  return value;
+}
+
 /**
  * Moves a value to `toValue` as a critically damped spring that settles in about `response` seconds: it never
  * overshoots, and a new target takes over from wherever the value is, at the speed it has.
  */
-export function spring(value: Animated.Value, toValue: number, response = 0.3): Animated.CompositeAnimation {
+export function spring(value: Animated.Value, toValue: number, response = 0.24, native = NATIVE_DRIVER): Animated.CompositeAnimation {
   const stiffness = (2 * Math.PI / response) ** 2;
-  return Animated.spring(value, {toValue, stiffness, damping: 2 * Math.sqrt(stiffness), mass: 1, useNativeDriver: false});
+  return Animated.spring(value, {toValue, stiffness, damping: 2 * Math.sqrt(stiffness), mass: 1, useNativeDriver: native});
 }
 
 /** A value that follows `target` on that spring: a control's answer to the pointer. */
-export function useSpring(target: number, response = 0.3): Animated.Value {
+export function useSpring(target: number, response = 0.24, native = NATIVE_DRIVER): Animated.Value {
+  const reduce = useReducedMotion();
   const value = useRef(new Animated.Value(target)).current;
   useEffect(() => {
-    if (reduced) { value.setValue(target); return; }
-    const moving = spring(value, target, response);
+    if (reduce) { value.setValue(target); return; }
+    const moving = spring(value, target, response, native);
     moving.start();
     return () => moving.stop();
-  }, [value, target, response]);
+  }, [value, target, response, native, reduce]);
   return value;
 }
 
 /**
  * What opens over the window, as it opens: it fades in while growing its last few percent out of `origin`, the
- * corner nearest what was pressed. With less motion asked for it only fades.
+ * corner nearest what was pressed, and optionally sliding `offsetY` points into place. With less motion asked for
+ * it only fades; with `instant` it settles immediately at rest.
  */
-export function Appear({origin, from = 0.96, style, children, ...rest}: {
-  origin: string; from?: number; style?: StyleProp<ViewStyle>; children: ReactNode;
+export function Appear({origin, from = 0.96, offsetY = 0, response = SPRING.popover, instant, exiting, style, children, ...rest}: {
+  origin: string; from?: number; offsetY?: number; response?: number; instant?: boolean; exiting?: boolean;
+  style?: StyleProp<ViewStyle>; children: ReactNode;
 } & Omit<React.ComponentProps<typeof Animated.View>, 'style'>) {
-  const shown = useRef(new Animated.Value(0)).current;
+  const reduce = useReducedMotion();
+  const shown = useRef(new Animated.Value(instant && !exiting ? 1 : 0)).current;
   useEffect(() => {
-    const opening = reduced ? Animated.timing(shown, {toValue: 1, duration: 120, useNativeDriver: false}) : spring(shown, 1, 0.22);
+    if (exiting) {
+      const closing = Animated.timing(shown, {
+        toValue: 0,
+        duration: DURATION.exit,
+        easing: EASE_OUT,
+        useNativeDriver: NATIVE_DRIVER,
+      });
+      closing.start();
+      return () => closing.stop();
+    }
+    if (instant) {
+      shown.setValue(1);
+      return;
+    }
+    const opening = reduce
+      ? Animated.timing(shown, {toValue: 1, duration: 120, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER})
+      : spring(shown, 1, response, NATIVE_DRIVER);
     opening.start();
     return () => opening.stop();
-  }, [shown]);
-  const scale = reduced ? 1 : shown.interpolate({inputRange: [0, 1], outputRange: [from, 1]});
+  }, [shown, instant, exiting, reduce, response]);
+  if (instant && exiting === undefined) {
+    return <Animated.View {...rest} style={[style, {transformOrigin: origin}]}>{children}</Animated.View>;
+  }
+  const scale = !reduce && from !== 1 ? shown.interpolate({inputRange: [0, 1], outputRange: [from, 1]}) : null;
+  const translateY = !reduce && offsetY !== 0 ? shown.interpolate({inputRange: [0, 1], outputRange: [offsetY, 0]}) : null;
+  const transform = [
+    ...(scale ? [{scale}] : []),
+    ...(translateY ? [{translateY}] : []),
+  ];
   // The opacity is there well before the size is: what opened can be read at once.
   const opacity = shown.interpolate({inputRange: [0, 0.6], outputRange: [0, 1], extrapolate: 'clamp'});
-  return <Animated.View {...rest} style={[style, {opacity, transform: [{scale}], transformOrigin: origin}]}>{children}</Animated.View>;
+  return <Animated.View {...rest} style={[style, {opacity, ...(transform.length ? {transform} : null), transformOrigin: origin}]}>{children}</Animated.View>;
 }
 
 /** Something new in a list, as it arrives: a short fade, rising a few points into its place. */
 export function Arrive({fresh, children}: {fresh: boolean; children: ReactNode}) {
+  const reduce = useReducedMotion();
   const moves = useRef(fresh).current;
   const shown = useRef(new Animated.Value(moves ? 0 : 1)).current;
   useEffect(() => {
     if (!moves) return;
-    const arriving = Animated.timing(shown, {toValue: 1, duration: 180, useNativeDriver: false});
+    const arriving = Animated.timing(shown, {toValue: 1, duration: 160, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
     arriving.start();
     return () => arriving.stop();
   }, [moves, shown]);
   if (!moves) return <>{children}</>;
-  const rise = reduced ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [5, 0]});
-  return <Animated.View style={{opacity: shown, transform: [{translateY: rise}]}}>{children}</Animated.View>;
+  const rise = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [5, 0]});
+  return <Animated.View style={reduce ? {opacity: shown} : {opacity: shown, transform: [{translateY: rise}]}}>{children}</Animated.View>;
+}
+
+/** Opacity-only fade for modal backdrops: enters in 160ms and exits in 130ms on the compositor. */
+export function FadeBackdrop({exiting, style, children, ...rest}: {
+  exiting?: boolean; style?: StyleProp<ViewStyle>; children: ReactNode;
+} & Omit<React.ComponentProps<typeof Animated.View>, 'style'>) {
+  const opacity = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const fade = Animated.timing(opacity, {
+      toValue: exiting ? 0 : 1,
+      duration: exiting ? 130 : 160,
+      easing: EASE_OUT,
+      useNativeDriver: NATIVE_DRIVER,
+    });
+    fade.start();
+    return () => fade.stop();
+  }, [opacity, exiting]);
+  return <Animated.View {...rest} style={[style, {opacity}]}>{children}</Animated.View>;
+}
+
+/** Continuous 360° compositor rotation while `active`, settling cleanly to rest when stopped. */
+export function Spin({active, children, style}: {active: boolean; children: ReactNode; style?: StyleProp<ViewStyle>}) {
+  const reduce = useReducedMotion();
+  const turn = useRef(new Animated.Value(0)).current;
+  const startedAt = useRef<number | null>(null);
+  useEffect(() => {
+    if (reduce) {
+      startedAt.current = null;
+      turn.setValue(0);
+      return;
+    }
+    if (active) {
+      startedAt.current = Date.now();
+      turn.setValue(0);
+      const loop = Animated.loop(
+        Animated.timing(turn, {toValue: 1, duration: 850, easing: Easing.linear, useNativeDriver: NATIVE_DRIVER}),
+      );
+      loop.start();
+      return () => loop.stop();
+    }
+    if (startedAt.current === null) {
+      turn.setValue(0);
+      return;
+    }
+    const progress = ((Date.now() - startedAt.current) % 850) / 850;
+    startedAt.current = null;
+    if (progress <= 0.03 || progress >= 0.97) {
+      turn.setValue(0);
+      return;
+    }
+    const settle = Animated.timing(turn, {
+      toValue: 1,
+      duration: Math.max(80, Math.round((1 - progress) * 850)),
+      easing: EASE_OUT,
+      useNativeDriver: NATIVE_DRIVER,
+    });
+    settle.start(({finished}) => {
+      if (finished) turn.setValue(0);
+    });
+    return () => settle.stop();
+  }, [active, reduce, turn]);
+  const rotate = reduce ? '0deg' : turn.interpolate({inputRange: [0, 1], outputRange: ['0deg', '360deg']});
+  return <Animated.View style={[style, !reduce && {transform: [{rotate}]}]}>{children}</Animated.View>;
 }

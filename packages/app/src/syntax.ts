@@ -108,6 +108,32 @@ export function parseFileRef(raw: string): FileRef {
   return {path: trimmed};
 }
 
+/** The endings of the files agents name. A bare `name.ext` is a file only with one of them: `event.type` has the
+ * same shape. */
+const ENDING = /\.(?:[cm]?[jt]sx?|json[c5]?|rs|pyi?|ipynb|rb|go|java|kts?|gradle|swift|storyboard|xib|mm?|[ch](?:pp|xx)?|cc|hh|inl|def|asm|s|cs|s?css|sass|less|html?|xaml|xml|svg|mdx?|txt|tex|rst|toml|ya?ml|lock|sh|bash|zsh|fish|ps1|psm1|bat|cmd|sql|sqlite|db|ini|conf|cfg|env|plist|proto|vue|svelte|php|lua|dart|zig|ex|exs|erl|hs|ml|r|jl|graphql|gql|prisma|tf|hcl|nix|cmake|dockerfile|csv|log|png|jpe?g|gif|webp|ico|icns|pdf|zip|gz|dmg|wasm|map|csproj|vcxproj|sln|props|targets|appxmanifest|wapproj|rc|entitlements|pbxproj|xcconfig|xcodeproj)$/i;
+/** Files that have no such ending, and dot-directories excluded when matching dotfiles. */
+const KNOWN = /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|Gemfile|Podfile|Justfile|Rakefile|Procfile|Vagrantfile|Brewfile|CODEOWNERS|NOTICE|AUTHORS)$/;
+const DOTFILE = /^\.[A-Za-z][\w.-]*$/;
+const DOT_DIR = /^\.(?:git|github|gitlab|vscode|idea|cargo|venv|next|nuxt|expo|cache|turbo|gradle|mvn)$/i;
+
+/**
+ * Whether a piece of inline code names a file (not a folder), which is drawn in link colour and opens in the file
+ * viewer when clicked: a path (`src/engine.rs:120`, `packages/app/src/App.tsx`), or a file's name (`App.tsx`,
+ * `.gitignore`, `Makefile`). Bare folder paths, globs, commands, options, addresses and expressions are not.
+ */
+export function namesFile(code: string): boolean {
+  const suffix = /(?::\d+){1,2}$|#L\d+(?:-L?\d+)?$/i.exec(code);
+  const name = suffix ? code.slice(0, suffix.index) : code;
+  if (!name || /[/\\]$/.test(name) || /\*/.test(name)) return false;
+  if (!/^(?:[A-Za-z]:)?[\w.~/\\+-]+$/.test(name) || name.startsWith('-')) return false;
+  const slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+  const base = slash >= 0 ? name.slice(slash + 1) : name;
+  if (!base || base === '.' || base === '..') return false;
+  if (ENDING.test(base) || KNOWN.test(base)) return true;
+  if (DOTFILE.test(base) && !DOT_DIR.test(base)) return true;
+  return !!suffix && slash >= 0 && /[A-Za-z]/.test(base);
+}
+
 const EXT_MAP: Record<string, Language> = {
   ts: 'ts', tsx: 'ts', mts: 'ts', cts: 'ts', typescript: 'ts',
   js: 'js', jsx: 'js', mjs: 'js', cjs: 'js', javascript: 'js',

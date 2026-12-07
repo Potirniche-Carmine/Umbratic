@@ -5,7 +5,7 @@ import {Button} from './controls';
 import {pressEscape, useEscape} from './escape';
 import {desktop, keyProps, macos, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
 import {Backdrop} from './Menu';
-import {Appear} from './motion';
+import {Appear, FadeBackdrop, SPRING} from './motion';
 import {Portal} from './Portal';
 
 /** Dialog chrome rendered inside an already-open Portal layer. */
@@ -15,11 +15,11 @@ export function DialogSheet({title, onClose, children, actions, style}: {
   const styles = useStyles();
   useEscape(onClose);
   return <>
-    <Appear origin="center" from={1} style={StyleSheet.absoluteFill}>
+    <FadeBackdrop style={StyleSheet.absoluteFill}>
       <Backdrop label="Close dialog" onPress={onClose} style={styles.backdrop} />
-    </Appear>
+    </FadeBackdrop>
     <View style={styles.center} pointerEvents="box-none">
-      <Appear origin="center" from={0.97} accessibilityRole="none" accessibilityLabel={title} accessibilityViewIsModal style={[styles.card, style]}>
+      <Appear origin="center" from={0.96} response={SPRING.modal} accessibilityRole="none" accessibilityLabel={title} accessibilityViewIsModal style={[styles.card, style]}>
         <Text style={styles.title}>{title}</Text>
         {children}
         {actions && <View style={styles.actions}>{actions}</View>}

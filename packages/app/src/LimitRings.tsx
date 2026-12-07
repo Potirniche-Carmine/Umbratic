@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {memo, useEffect, useRef, useState, type RefObject} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {themed, useTheme} from './theme';
@@ -46,26 +46,30 @@ function ink(provider: ProviderId, text: string): string {
 
 /** One CLI's mark inside a ring that is as full as its limit is used. An empty ring when the CLI has not said.
  * Pointing at it shows the rest, and pressing it opens the CLI's page in Settings. */
-function Ring({provider, now, size, stroke, icon, onHover, onOpen}: {
-  provider: Provider; now: number; size: number; stroke: number; icon: number; onHover: (hovered: boolean) => void; onOpen: () => void;
+const Ring = memo(function Ring({provider, now, size, stroke, icon, onHover, onOpen}: {
+  provider: Provider; now: number; size: number; stroke: number; icon: number;
+  onHover: (hovered: boolean, ref: RefObject<View | null>) => void; onOpen: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const ringRef = useRef<View>(null);
   const limit = shownLimit(provider.limits);
   const used = limit ? usedAt(limit, now) : 0;
   const colour = ink(provider.id, colors.text);
   const radius = (size - stroke) / 2;
   const around = 2 * Math.PI * radius;
   const label = limit ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used` : `${provider.name}: usage limit not reported`;
-  return <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel={`${label}. Open its page`} onPress={onOpen}
-    onHoverIn={() => onHover(true)} onHoverOut={() => onHover(false)} style={() => [styles.ring, {width: size, height: size}]}>
-    <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
-      <Circle cx={size / 2} cy={size / 2} r={radius} stroke={colors.hairline} strokeWidth={stroke} fill="none" />
-      {used > 0 && <Circle cx={size / 2} cy={size / 2} r={radius} stroke={used >= NEARLY ? colors.danger : colour} strokeWidth={stroke} fill="none"
-        strokeLinecap="round" strokeDasharray={`${around * Math.min(1, used / 100)} ${around}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />}
-    </Svg>
-    <ProviderMark provider={provider.id} size={icon} color={colour} />
-  </Hoverable>;
-}
+  return <View ref={ringRef} collapsable={false}>
+    <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel={`${label}. Open its page`} onPress={onOpen}
+      onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={() => [styles.ring, {width: size, height: size}]}>
+      <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
+        <Circle cx={size / 2} cy={size / 2} r={radius} stroke={colors.hairline} strokeWidth={stroke} fill="none" />
+        {used > 0 && <Circle cx={size / 2} cy={size / 2} r={radius} stroke={used >= NEARLY ? colors.danger : colour} strokeWidth={stroke} fill="none"
+          strokeLinecap="round" strokeDasharray={`${around * Math.min(1, used / 100)} ${around}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />}
+      </Svg>
+      <ProviderMark provider={provider.id} size={icon} color={colour} />
+    </Hoverable>
+  </View>;
+});
 
 /** Every window of a CLI's limit: how much is used, as a number and a bar, and when it starts over. */
 export function LimitBars({provider, now}: {provider: Provider; now: number}) {
@@ -104,14 +108,13 @@ function Details({provider, now}: {provider: Provider; now: number}) {
  * limit in a card over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
  * Scales with the available tray width so it stays visible beside the composer without overlapping it.
  */
-export function LimitRings({team, providers, availableWidth, composerWidth, onAsk, onOpen}: {
+export const LimitRings = memo(function LimitRings({team, providers, availableWidth, composerWidth, onAsk, onOpen}: {
   team: Team; providers: Provider[];
   /** Width of the composer footer tray; falls back to the window width. */
   availableWidth?: number; composerWidth?: number; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
 }) {
   const viewport = useViewport();
   const styles = useStyles();
-  const row = useRef<View>(null);
   const over = useRef<ProviderId | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
@@ -123,25 +126,25 @@ export function LimitRings({team, providers, availableWidth, composerWidth, onAs
   const metrics = ringMetrics(availableWidth ?? viewport.width, active.length, composerWidth);
   if (!metrics) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
-  const show = (id: ProviderId) => {
+  const show = (id: ProviderId, ref: RefObject<View | null>) => {
     setNow(Date.now());
     onAsk(id);
     // Measuring takes a moment: a pointer that has left the ring by then opens nothing.
-    measure(row).then(anchor => { if (over.current === id) setShown({id, anchor}); });
+    measure(ref).then(anchor => { if (over.current === id) setShown({id, anchor}); });
   };
-  return <View ref={row} collapsable={false} style={[metrics.floating ? styles.floating : styles.inline, {gap: metrics.gap}]}>
+  return <View style={[metrics.floating ? styles.floating : styles.inline, {gap: metrics.gap}]}>
     {active.map(provider => <Ring key={provider.id} provider={provider} now={now}
       size={metrics.size} stroke={metrics.stroke} icon={metrics.icon} onOpen={() => { setShown(null); onOpen(provider.id); }}
-      onHover={hovered => {
+      onHover={(hovered, ref) => {
         over.current = hovered ? provider.id : over.current === provider.id ? null : over.current;
-        if (hovered) show(provider.id); else setShown(current => (current?.id === provider.id ? null : current));
+        if (hovered) show(provider.id, ref); else setShown(current => (current?.id === provider.id ? null : current));
       }} />)}
     {shown && detailed && <Popover key={detailed.id} anchor={shown.anchor} width={CARD} above offset={10} label={`${detailed.name} usage limits`}
       passive onClose={() => setShown(null)}>
       <Details provider={detailed} now={now} />
     </Popover>}
   </View>;
-}
+});
 
 const useStyles = themed(colors => StyleSheet.create({
   floating: {position: 'absolute', left: 18, bottom: 20, flexDirection: 'row', zIndex: 2},

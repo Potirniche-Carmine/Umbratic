@@ -10,6 +10,8 @@ export const lightColors = {
   panel: '#f7f7f5',
   /** What sits on the window: the composer, a dialog, the threads panel, a field. White on white in light. */
   raised: '#ffffff',
+  /** The composer prompt box itself: pure white in light, sleek subtle lift over `bg` in dark. */
+  composer: '#ffffff',
   text: '#1d1d1b',
   secondary: '#4a4a46',
   muted: '#8a8a85',
@@ -80,6 +82,7 @@ export const darkColors: Colors = {
   bg: '#1c1c1e',
   panel: '#222224',
   raised: '#2c2c2e',
+  composer: '#222224',
   text: '#ececea',
   secondary: '#c4c4c0',
   muted: '#8e8e8a',

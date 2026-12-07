@@ -6,35 +6,61 @@ import {themed, useTheme} from './theme';
 import {cursorStyle, desktop, hoverProps, noFocusRing, useHoverCursor, web} from './host';
 import {Icon, type IconName} from './Icon';
 import {measure, type Rect} from './Menu';
-import {reducedMotion, spring, useSpring} from './motion';
+import {DURATION, EASE_OUT, NATIVE_DRIVER, SPRING, spring, useReducedMotion, useSpring} from './motion';
 import {Portal} from './Portal';
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
-/**
- * A Pressable whose style also knows whether the pointer is over it, with a pointer cursor on desktop and web. With
- * `press`, a button gives under the pointer: it shrinks to that scale the moment it is pressed and springs back when
- * let go. Rows and other wide things only change their fill.
- */
-export const Hoverable = forwardRef<View, Omit<PressableProps, 'style'> & {
-  style: (state: {hovered: boolean; pressed: boolean}) => StyleProp<ViewStyle>; press?: number;
-}>(function Hoverable({style, press, ...props}, ref) {
+export type HoverableProps = Omit<PressableProps, 'style' | 'children'> & {
+  style: (state: {hovered: boolean; pressed: boolean}) => StyleProp<ViewStyle>;
+  press?: number;
+  children?: ReactNode | ((state: {hovered: boolean; pressed: boolean}) => ReactNode);
+};
+
+const PlainHoverable = forwardRef<View, HoverableProps>(function PlainHoverable({style, children, ...props}, ref) {
   const [hovered, setHovered] = useState(false);
   const [pressed, setPressed] = useState(false);
   useHoverCursor('pointer', hovered && !props.disabled);
-  const scale = useSpring(press && pressed && !props.disabled ? press : 1, 0.2);
+  return <Pressable ref={ref} {...noFocusRing} {...props}
+    onHoverIn={event => { setHovered(true); props.onHoverIn?.(event); }} onHoverOut={event => { setHovered(false); props.onHoverOut?.(event); }}
+    onPressIn={event => { setPressed(true); props.onPressIn?.(event); }} onPressOut={event => { setPressed(false); props.onPressOut?.(event); }}
+    style={[cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed})]}>
+    {typeof children === 'function' ? children({hovered, pressed}) : children}
+  </Pressable>;
+});
+
+const SpringHoverable = forwardRef<View, HoverableProps & {press: number}>(function SpringHoverable({style, press, children, ...props}, ref) {
+  const [hovered, setHovered] = useState(false);
+  const [pressed, setPressed] = useState(false);
+  useHoverCursor('pointer', hovered && !props.disabled);
+  const active = pressed && !props.disabled;
+  const scale = useSpring(active ? press : 1, active ? SPRING.pressIn : SPRING.pressOut, NATIVE_DRIVER);
   return <AnimatedPressable ref={ref} {...noFocusRing} {...props}
     onHoverIn={event => { setHovered(true); props.onHoverIn?.(event); }} onHoverOut={event => { setHovered(false); props.onHoverOut?.(event); }}
     onPressIn={event => { setPressed(true); props.onPressIn?.(event); }} onPressOut={event => { setPressed(false); props.onPressOut?.(event); }}
-    style={[cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed}), press ? {transform: [{scale}]} : null]} />;
+    style={[cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed}), {transform: [{scale}]}]}>
+    {typeof children === 'function' ? children({hovered, pressed}) : children}
+  </AnimatedPressable>;
+});
+
+/**
+ * A Pressable whose style also knows whether the pointer is over it, with a pointer cursor on desktop and web. With
+ * `press`, a button gives under the pointer: it shrinks to that scale the moment it is pressed and springs back when
+ * let go. Rows and other wide things only change their fill without allocating an animated value.
+ */
+export const Hoverable = forwardRef<View, HoverableProps>(function Hoverable(props, ref) {
+  return props.press !== undefined
+    ? <SpringHoverable ref={ref} {...props} press={props.press} />
+    : <PlainHoverable ref={ref} {...props} />;
 });
 
 /** A chevron that nudges slightly right on hover to show a row or card is clickable. */
 export function AnimatedChevron({hovered, color, activeColor, size = 13, stroke = 1.8}: {
   hovered: boolean; color: string; activeColor?: string; size?: number; stroke?: number;
 }) {
-  const shift = useSpring(hovered ? 2 : 0, 0.25);
-  return <Animated.View style={{transform: [{translateX: shift}]}}>
+  const reduced = useReducedMotion();
+  const shift = useSpring(hovered && !reduced ? 2 : 0, 0.2, NATIVE_DRIVER);
+  return <Animated.View style={reduced ? undefined : {transform: [{translateX: shift}]}}>
     <Icon name="chevronRight" color={hovered && activeColor ? activeColor : color} size={size} stroke={stroke} />
   </Animated.View>;
 }
@@ -60,23 +86,44 @@ export function IconButton({icon, label, onPress, size = 16, color, active, styl
   icon: IconName; label: string; onPress: () => void; size?: number; color?: string; active?: boolean; style?: StyleProp<ViewStyle>;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [hovered, setHovered] = useState(false);
   return <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel={label} accessibilityState={active === undefined ? undefined : {selected: active}} onPress={onPress} hitSlop={6}
-    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    style={({pressed}) => [styles.iconButton, (hovered || active) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}, style]}>
-    <Icon name={icon} color={color ?? (active || hovered ? colors.text : colors.muted)} size={size} />
+    style={({hovered, pressed}) => [styles.iconButton, (hovered || active) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}, style]}>
+    {({hovered}) => <Icon name={icon} color={color ?? (active || hovered ? colors.text : colors.muted)} size={size} />}
   </Hoverable>;
 }
 
 /**
- * The knob of a switch, sliding to the side it is on. It is put there by the room at its left and not by a transform:
- * a switch that is on when it is first drawn is then on that side in every host, where the Mac app drew it at the
- * left until it was pressed.
+ * The knob of a switch, sliding to the side it is on via GPU `translateX`. When `on` is true on initial mount,
+ * a 0ms native timing commits the right-side position on frame 0 so macOS `RCTNativeAnimatedModule` draws it
+ * there immediately without waiting for the first press.
  */
 function Knob({on}: {on: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const slide = useSpring(on ? 15 : 0, 0.25);
-  return <Animated.View style={[styles.knob, {marginLeft: slide}]}>
+  const reduced = useReducedMotion();
+  const slide = useRef(new Animated.Value(on ? 15 : 0)).current;
+  const mounted = useRef(false);
+  useEffect(() => {
+    const toValue = on ? 15 : 0;
+    if (!mounted.current) {
+      mounted.current = true;
+      if (on) {
+        const commit = Animated.timing(slide, {toValue: 15, duration: 0, useNativeDriver: NATIVE_DRIVER});
+        commit.start();
+        return () => commit.stop();
+      }
+      slide.setValue(0);
+      return;
+    }
+    if (reduced) {
+      const snap = Animated.timing(slide, {toValue, duration: 0, useNativeDriver: NATIVE_DRIVER});
+      snap.start();
+      return () => snap.stop();
+    }
+    const moving = spring(slide, toValue, SPRING.toggle, NATIVE_DRIVER);
+    moving.start();
+    return () => moving.stop();
+  }, [slide, on, reduced]);
+  return <Animated.View style={[styles.knob, {transform: [{translateX: slide}]}]}>
     <CircleFill size={16} fill={on ? colors.onInk : colors.knob} />
   </Animated.View>;
 }
@@ -155,6 +202,7 @@ export function Segmented<T extends string | number>({label, value, options, onC
   label: string; value: T; options: {id: T; label: string}[]; onChange: (value: T) => void; style?: StyleProp<ViewStyle>;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const reduced = useReducedMotion();
   const [width, setWidth] = useState(0);
   const each = width ? (width - 4) / options.length : 0;
   const at = Math.max(0, options.findIndex(item => item.id === value));
@@ -162,12 +210,22 @@ export function Segmented<T extends string | number>({label, value, options, onC
   const placed = useRef(false);
   useEffect(() => {
     if (!each) return;
+    const toValue = at * each;
     // Where it is when the row is first laid out, it simply is; from then on it slides.
-    if (!placed.current || reducedMotion()) { placed.current = true; left.setValue(at * each); return; }
-    const moving = spring(left, at * each, 0.3);
+    if (!placed.current || reduced) {
+      placed.current = true;
+      if (NATIVE_DRIVER) {
+        const commit = Animated.timing(left, {toValue, duration: 0, useNativeDriver: NATIVE_DRIVER});
+        commit.start();
+        return () => commit.stop();
+      }
+      left.setValue(toValue);
+      return;
+    }
+    const moving = spring(left, toValue, SPRING.segment, NATIVE_DRIVER);
     moving.start();
     return () => moving.stop();
-  }, [left, at, each]);
+  }, [left, at, each, reduced]);
   return <View accessibilityRole="radiogroup" accessibilityLabel={label} style={[styles.segments, style]}
     onLayout={(event: LayoutChangeEvent) => setWidth(event.nativeEvent.layout.width)}>
     {each ? <Animated.View style={[styles.thumb, {width: each, transform: [{translateX: left}]}]} /> : null}
@@ -179,27 +237,66 @@ export function Segmented<T extends string | number>({label, value, options, onC
   </View>;
 }
 
+let lastTipClosedAt = 0;
+
+function TipBubble({text, anchor, warm}: {text: string; anchor: Rect; warm: boolean}) {
+  const styles = useStyles();
+  const reduced = useReducedMotion();
+  const instant = warm || reduced;
+  const opacity = useRef(new Animated.Value(instant ? 1 : 0)).current;
+  useEffect(() => {
+    if (instant) { opacity.setValue(1); return; }
+    const fade = Animated.timing(opacity, {toValue: 1, duration: DURATION.tip, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
+    fade.start();
+    return () => fade.stop();
+  }, [opacity, instant]);
+  return <Animated.View pointerEvents="none"
+    style={[styles.tip, {opacity, top: anchor.y + anchor.height + 6, left: Math.max(6, anchor.x + anchor.width / 2 - 110)}]}>
+    <Text selectable={false} style={styles.tipText}>{text}</Text>
+  </Animated.View>;
+}
+
 /**
  * Says what a control does, with its shortcut, when the pointer rests on it: the Mac's own tooltip, or a small label
- * under it in a browser.
+ * under it in a browser. Moving between tips within 350ms opens the next one immediately.
  */
 export function Tip({text, children, style}: {text: string; children: ReactNode; style?: StyleProp<ViewStyle>}) {
-  const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
-  const [anchor, setAnchor] = useState<Rect | null>(null);
+  const [shown, setShown] = useState<{rect: Rect; warm: boolean} | null>(null);
+  const openRef = useRef(false);
   useEffect(() => {
-    if (!web || !hovered) { setAnchor(null); return; }
-    const timer = setTimeout(() => { measure(ref).then(setAnchor); }, 600);
-    return () => clearTimeout(timer);
+    if (!web || !hovered) {
+      if (openRef.current) { openRef.current = false; lastTipClosedAt = Date.now(); }
+      setShown(null);
+      return;
+    }
+    let cancelled = false;
+    const warm = Date.now() - lastTipClosedAt <= 350;
+    const show = () => {
+      measure(ref).then(rect => {
+        if (cancelled) return;
+        openRef.current = true;
+        setShown({rect, warm});
+      });
+    };
+    if (warm) {
+      show();
+      return () => {
+        cancelled = true;
+        if (openRef.current) { openRef.current = false; lastTipClosedAt = Date.now(); }
+      };
+    }
+    const timer = setTimeout(show, 600);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      if (openRef.current) { openRef.current = false; lastTipClosedAt = Date.now(); }
+    };
   }, [hovered]);
   if (desktop) return <View style={style} {...{tooltip: text}}>{children}</View>;
   return <View ref={ref} style={style} collapsable={false} {...hoverProps(setHovered)}>
     {children}
-    {anchor && <Portal>
-      <View pointerEvents="none" style={[styles.tip, {top: anchor.y + anchor.height + 6, left: Math.max(6, anchor.x + anchor.width / 2 - 110)}]}>
-        <Text selectable={false} style={styles.tipText}>{text}</Text>
-      </View>
-    </Portal>}
+    {shown && <Portal><TipBubble text={text} anchor={shown.rect} warm={shown.warm} /></Portal>}
   </View>;
 }

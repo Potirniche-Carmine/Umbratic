@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState, type ReactNode, type RefObject} from 'react';
+import React, {memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
 import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type StyleProp, type ViewStyle} from 'react-native';
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
@@ -36,15 +36,18 @@ export function Backdrop({label, onPress, style}: {label: string; onPress: () =>
   </View>;
 }
 
-type PopoverProps = {
+export type PopoverProps = {
   anchor: Rect; width: number; above?: boolean; offset?: number; label: string; passive?: boolean;
   /** A small arrow on the panel's top edge, pointing up at the middle of the anchor, as a title bar menu has. */
-  notch?: boolean; onClose: () => void;
+  notch?: boolean;
+  /** Opens immediately without an entrance animation (for frequent keyboard shortcuts). */
+  instant?: boolean;
+  onClose: () => void;
   style?: StyleProp<ViewStyle>; children: ReactNode;
 };
 
 /** Popover chrome rendered inside an already-open Portal layer. */
-export function PopoverSheet({anchor, width, above, offset = 8, label, passive, notch, onClose, style, children}: PopoverProps) {
+export function PopoverSheet({anchor, width, above, offset = 8, label, passive, notch, instant, onClose, style, children}: PopoverProps) {
   const styles = useStyles();
   const viewport = useViewport();
   useEscape(onClose, !passive);
@@ -55,9 +58,11 @@ export function PopoverSheet({anchor, width, above, offset = 8, label, passive, 
   const place: ViewStyle = above
     ? {bottom: Math.max(8, Math.min(viewport.height - ay + offset, Math.max(8, viewport.height - 64))), left}
     : {top: Math.max(8, Math.min(ay + anchor.height + offset, Math.max(8, viewport.height - 64))), left};
+  const originX = Math.max(12, Math.min(clampedWidth - 12, Math.round(ax + anchor.width / 2 - left)));
+  const origin = `${originX}px ${above ? '100%' : '0%'}`;
   return <>
     {!passive && <Backdrop label="Close menu" onPress={onClose} />}
-    <Appear origin={above ? 'bottom left' : 'top left'} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width: clampedWidth}, style]}>
+    <Appear origin={origin} offsetY={above ? 4 : -4} instant={instant} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width: clampedWidth}, style]}>
       {notch && !above && <View style={[styles.notch, {left: Math.max(12, Math.min(clampedWidth - 24, ax + anchor.width / 2 - left - 6))}]} />}
       {children}
     </Appear>
@@ -78,13 +83,14 @@ export function isControlClick(event: GestureResponderEvent): boolean {
 }
 
 /** A row of a menu: an optional icon in the left column, its label, and what sits at its right. */
-export function MenuRow({label, icon, selected, danger, right, onPress, onSecondary, accessibilityLabel}: {
+export const MenuRow = memo(function MenuRow({label, icon, selected, danger, right, onPress, onSecondary, accessibilityLabel}: {
   label: string; icon?: IconName | null; selected?: boolean; danger?: boolean; right?: ReactNode | ((hovered: boolean) => ReactNode);
   onPress: () => void; onSecondary?: () => void; accessibilityLabel?: string;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
-  return <View {...hoverProps(setHovered)}>
+  const hover = useMemo(() => hoverProps(setHovered), []);
+  return <View {...hover}>
     <Pressable accessibilityRole="menuitem" accessibilityLabel={accessibilityLabel ?? label} accessibilityState={{selected}}
       onPress={event => (onSecondary && isControlClick(event) ? onSecondary() : onPress())}
       onLongPress={onSecondary} {...secondaryProps(onSecondary)}
@@ -96,7 +102,7 @@ export function MenuRow({label, icon, selected, danger, right, onPress, onSecond
     {/* Beside the row rather than in it, so a press on it is not also a press on the row. */}
     {typeof right === 'function' && <View style={styles.accessory} pointerEvents="box-none">{right(hovered)}</View>}
   </View>;
-}
+});
 
 /**
  * What sits at the right of a row that has options of its own: the three dots, there while the row is pointed at,
