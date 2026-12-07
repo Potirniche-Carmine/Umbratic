@@ -93,37 +93,14 @@ export function IconButton({icon, label, onPress, size = 16, color, active, styl
 }
 
 /**
- * The knob of a switch, sliding to the side it is on via GPU `translateX`. When `on` is true on initial mount,
- * a 0ms native timing commits the right-side position on frame 0 so macOS `RCTNativeAnimatedModule` draws it
- * there immediately without waiting for the first press.
+ * The knob of a switch, sliding to the side it is on. It is put there by the room at its left and not by a transform:
+ * a switch that is on when it is first drawn is then on that side in every host, where the Mac app drew it at the
+ * left until it was pressed and Windows Paper doubled non-zero native transforms.
  */
 function Knob({on}: {on: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const reduced = useReducedMotion();
-  const slide = useRef(new Animated.Value(on ? 15 : 0)).current;
-  const mounted = useRef(false);
-  useEffect(() => {
-    const toValue = on ? 15 : 0;
-    if (!mounted.current) {
-      mounted.current = true;
-      if (on) {
-        const commit = Animated.timing(slide, {toValue: 15, duration: 0, useNativeDriver: NATIVE_DRIVER});
-        commit.start();
-        return () => commit.stop();
-      }
-      slide.setValue(0);
-      return;
-    }
-    if (reduced) {
-      const snap = Animated.timing(slide, {toValue, duration: 0, useNativeDriver: NATIVE_DRIVER});
-      snap.start();
-      return () => snap.stop();
-    }
-    const moving = spring(slide, toValue, SPRING.toggle, NATIVE_DRIVER);
-    moving.start();
-    return () => moving.stop();
-  }, [slide, on, reduced]);
-  return <Animated.View style={[styles.knob, {transform: [{translateX: slide}]}]}>
+  const slide = useSpring(on ? 15 : 0, SPRING.toggle, false);
+  return <Animated.View style={[styles.knob, {marginLeft: slide}]}>
     <CircleFill size={16} fill={on ? colors.onInk : colors.knob} />
   </Animated.View>;
 }
