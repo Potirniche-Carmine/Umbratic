@@ -1,19 +1,19 @@
 import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {AvatarStack, CircleFill} from './Avatar';
-import {ContextRing, contextRingMetrics} from './ContextRing';
+import {ContextRing} from './ContextRing';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
 import {canDictate, cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
-import {LimitRings, ringMetrics} from './LimitRings';
+import {draftOf, keepDraft} from './drafts';
 import {continueMarkdownList} from './listEdit';
 import {MenuRow, MenuRule, PopoverSheet, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
-import type {Provider, ProviderId, Skill, TeamChoice, Workstream} from './protocol';
-import {teamPillProviders, teamProviders} from './team';
+import type {Provider, Skill, TeamChoice, Workstream} from './protocol';
+import {teamPillProviders} from './team';
 import {TeamEditor} from './TeamEditor';
 
 export const COMPOSER_WIDTH = 860;
@@ -23,10 +23,6 @@ const LINE = 22;
 const MIN_HEIGHT = 28;
 const MAX_LINES = 8;
 const MAX_HEIGHT = LINE * MAX_LINES + 4;
-
-/** Drafts kept per workstream while the window is open, so switching away does not lose one. The composer is drawn
- * afresh for each workstream (its `key`), and starts from that workstream's draft. */
-const drafts = new Map<string, string>();
 
 /** What the shortcuts do to the composer from outside it. */
 export type ComposerHandle = {focus: () => void; toggleTeam: () => void};
@@ -44,10 +40,8 @@ export type ComposerProps = {
   onPickFolder?: (insert: (relative: string) => void) => void;
   /** Enabled skills and slash commands of the team's lead provider, shown under `+ -> Actions`. */
   leadActions?: Skill[];
-  /** Usage-limit rings rendered at the bottom left of the composer tray. */
-  onAskLimits?: (id: ProviderId) => void;
-  /** Opens a CLI's page in Settings: a click on its usage ring. */
-  onOpenProvider?: (id: ProviderId) => void;
+  /** Show the lead's context ring in the chat's lower right corner (Settings › General). */
+  showContext?: boolean;
   /** Compacts the lead's saved CLI session for this workstream. */
   onCompact?: () => void;
   /** Clears saved CLI sessions for this workstream so the next turn starts fresh. */
@@ -190,12 +184,12 @@ function PlusMenu(props: PlusMenuProps) {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   workstream, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, leadActions, onAskLimits, onOpenProvider, onCompact, onNewSession, savedWidth, onSaveWidth, onTeamEditor,
+  onPickFile, onPickFolder, leadActions, showContext, onCompact, onNewSession, savedWidth, onSaveWidth, onTeamEditor,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
   const [trayWidth, setTrayWidth] = useState(0);
-  const [draft, setDraft] = useState(() => drafts.get(workstream.id) ?? '');
+  const [draft, setDraft] = useState(() => draftOf(workstream.id));
   const [height, setHeight] = useState(MIN_HEIGHT);
   const [selection, setSelection] = useState<{start: number; end: number} | undefined>(undefined);
   const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
@@ -227,18 +221,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (!resizingX && savedWidth !== undefined) setUserWidth(savedWidth);
   }, [savedWidth, resizingX]);
   const shownHeight = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, height));
+  const ring = !!showContext && !!workstream.context && !!onCompact && !!onNewSession;
+  // The ring's corner (18 from the edge, 32 wide, 16 clear of the box) is kept free on both sides, so the box stays centred.
+  const side = ring ? 18 + 32 + 16 : 16;
   const trayAvailable = trayWidth || viewport.width;
-  const minBoxWidth = Math.min(MIN_COMPOSER_WIDTH, Math.max(300, trayAvailable - 32));
-  const activeCount = teamProviders(workstream.team).filter(id => providers.some(provider => provider.id === id)).length;
-  const rawMaxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(minBoxWidth, trayAvailable - 36));
-  const wantedBoxWidth = Math.min(rawMaxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
-  const metrics = onAskLimits ? ringMetrics(trayAvailable, activeCount, wantedBoxWidth) : null;
-  const contextMetrics = workstream.context && onCompact && onNewSession ? contextRingMetrics(trayAvailable, metrics, wantedBoxWidth) : null;
-  const inlineLeft = !!metrics && !metrics.floating;
-  const inlineRight = !!contextMetrics && !contextMetrics.floating;
-  const inlineRings = inlineLeft || inlineRight;
-  const inlineReserved = (inlineLeft ? metrics!.total + 12 : 0) + (inlineRight ? contextMetrics!.size + 12 : 0) + 40;
-  const maxBoxWidth = inlineRings ? Math.max(minBoxWidth, Math.min(MAX_COMPOSER_WIDTH, trayAvailable - inlineReserved)) : rawMaxBoxWidth;
+  const minBoxWidth = Math.min(MIN_COMPOSER_WIDTH, Math.max(300, trayAvailable - 2 * side));
+  const maxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(minBoxWidth, trayAvailable - 2 * side - 4));
   const shownWidth = Math.min(maxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
 
   // Web <textarea> cannot auto-grow from minHeight/maxHeight alone: measure its own scrollHeight synchronously before
@@ -263,8 +251,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   shownWidthRef.current = shownWidth;
   const maxWidthRef = useRef(maxBoxWidth);
   maxWidthRef.current = maxBoxWidth;
-  const inlineRingsRef = useRef(inlineRings);
-  inlineRingsRef.current = inlineRings;
   const lastDraggedWidth = useRef<number | null>(null);
   const pendingDragWidth = useRef<number | null>(null);
   const dragRaf = useRef<number | null>(null);
@@ -324,8 +310,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         lockDragCursor('col-resize');
       },
       onPanResponderMove: (_, g) => {
-        const factor = inlineRingsRef.current ? 1 : 2;
-        const delta = side === 'right' ? g.dx * factor : -g.dx * factor;
+        // The box stays centred, so it grows on both sides at once.
+        const delta = side === 'right' ? g.dx * 2 : -g.dx * 2;
         const next = Math.round(Math.max(MIN_COMPOSER_WIDTH, Math.min(maxWidthRef.current, dragStartWidth.current + delta)));
         if (next === pendingDragWidth.current) return;
         pendingDragWidth.current = next;
@@ -341,7 +327,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const panLeft = useMemo(() => makeSidePan('left'), []);
   const panRight = useMemo(() => makeSidePan('right'), []);
 
-  useEffect(() => { drafts.set(workstream.id, draft); }, [workstream.id, draft]);
+  // The composer is drawn afresh for each workstream (its `key`) and starts from that workstream's draft.
+  useEffect(() => { keepDraft(workstream.id, draft); }, [workstream.id, draft]);
   useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor || contextOpen); }, [teamAnchor, plusAnchor, contextOpen, onTeamEditor]);
   useEffect(() => () => onTeamEditor?.(false), [onTeamEditor]);
   useImperativeHandle(ref, () => ({
@@ -526,9 +513,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const empty = !draft.trim();
   const wideEnoughToResizeX = maxBoxWidth > MIN_COMPOSER_WIDTH + 20;
 
-  return <View style={[styles.wrap, inlineRings && styles.wrapRow]} onLayout={onTrayLayout}>
-    {onAskLimits && metrics && <LimitRings team={workstream.team} providers={providers} availableWidth={trayAvailable} composerWidth={shownWidth} onAsk={onAskLimits}
-      onOpen={id => onOpenProvider?.(id)} />}
+  return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
     <View ref={box} style={[styles.box, {width: shownWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
       {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>
@@ -595,9 +580,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           </Hoverable></Tip>}
       </View>
     </View>
-    {workstream.context && contextMetrics && onCompact && onNewSession && (
+    {ring && workstream.context && onCompact && onNewSession && (
       <ContextRing context={workstream.context} leadName={leadName} modelLabel={leadModelLabel} working={working}
-        metrics={contextMetrics} onCompact={onCompact} onNewSession={onNewSession} onOpenChange={setContextOpen} />
+        onCompact={onCompact} onNewSession={onNewSession} onOpenChange={setContextOpen} />
     )}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
@@ -606,8 +591,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 }));
 
 const useStyles = themed(colors => StyleSheet.create({
-  wrap: {paddingHorizontal: 16, paddingTop: 6, paddingBottom: 14, backgroundColor: 'transparent'},
-  wrapRow: {flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'center', gap: 12},
+  wrap: {paddingTop: 6, paddingBottom: 14, backgroundColor: 'transparent'},
   box: {alignSelf: 'center', backgroundColor: colors.composer, borderRadius: 16,
     paddingTop: 12, borderWidth: 1, borderColor: colors.inputBorder,
     shadowColor: colors.shadow, shadowOpacity: 0.08, shadowRadius: 10, shadowOffset: {width: 0, height: 3}},

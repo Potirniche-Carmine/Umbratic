@@ -391,6 +391,8 @@ impl Engine {
                     folder_id: stored.folder_id.clone(),
                     name: stored.name.clone(),
                     unread: stored.unread,
+                    waiting: stored.waiting,
+                    replied_at: stored.replied_at,
                     context,
                 }
             })
@@ -1109,7 +1111,7 @@ impl Engine {
                 to: vec![USER.to_owned()],
                 kind: MessageKind::Error,
                 main: true,
-                body: "Stopped before the team finished.",
+                body: team::STOPPED,
                 verdict: None,
                 author: Some(Author::from(&lead)),
             };

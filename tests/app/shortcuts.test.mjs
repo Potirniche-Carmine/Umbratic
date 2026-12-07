@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   activeChords, anyChanged, binding, bindingError, changed, chordKeys, chordOf, chordsOf, rebind, referenceRows, resetOne, shortcutAction,
-  shortcutLabel, shortcuts, withShortcut,
+  shortcutLabel, shortcuts, withShortcut, worksWhileTyping,
 } from '../../packages/app/src/shortcuts.ts';
 
 const press = (key, code, modifiers = {}) => ({key, code, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...modifiers});
@@ -13,8 +13,11 @@ test('the registry has unique ids and chords, and every rebindable default holds
   const chords = activeChords({});
   assert.equal(new Set(chords).size, chords.length);
   for (const item of shortcuts) assert.match(item.key, /(^|\+)(Mod|Alt)\+/, item.id);
-  for (const id of ['workstream.new', 'workstream.switch', 'workstream.jump', 'workstream.remove', 'folder.add', 'threads.toggle', 'team.edit',
-    'composer.focus', 'run.stop', 'settings.open', 'shortcuts.open']) assert.ok(ids.includes(id), id);
+  for (const id of ['home.open', 'workstream.switch', 'waiting.next', 'waiting.previous', 'workstream.new', 'workstream.jump', 'workstream.remove',
+    'folder.add', 'threads.toggle', 'team.edit', 'composer.focus', 'run.stop', 'settings.open', 'shortcuts.open']) assert.ok(ids.includes(id), id);
+  assert.equal(binding('home.open', {}), 'Mod+Shift+H');
+  assert.equal(binding('waiting.next', {}), 'Alt+Shift+ArrowDown');
+  assert.equal(binding('waiting.previous', {}), 'Alt+Shift+ArrowUp');
   assert.equal(binding('workstream.new', {}), 'Mod+N');
   assert.equal(binding('workstream.remove', {}), 'Mod+Shift+Backspace');
   assert.equal(binding('nonsense', {}), null);
@@ -33,6 +36,13 @@ test('a chord sets off its shortcut; the jump knows which workstream; held keys 
   assert.ok(!activeChords({'workstream.switch': null}).includes('Mod+K'));
   // Only the ids asked for.
   assert.deepEqual(activeChords({}, ['settings.open', 'shortcuts.open']), ['Mod+,', 'Mod+/']);
+});
+
+test('a chord that types nothing also works from a text field', () => {
+  assert.ok(worksWhileTyping('Mod+K'));
+  assert.ok(worksWhileTyping('Alt+Shift+ArrowDown'));
+  assert.ok(!worksWhileTyping('Alt+K'));
+  assert.ok(!worksWhileTyping('Alt+Shift+H'));
 });
 
 test('names key presses as the Mac host does', () => {

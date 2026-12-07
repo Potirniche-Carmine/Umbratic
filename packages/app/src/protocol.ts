@@ -241,6 +241,13 @@ export type Workstream = {
   working: boolean;
   /** Replies to the person that have not been looked at. */
   unread: number;
+  /**
+   * Why it waits on the person, read from the lead's latest reply to them and cleared when they write back:
+   * `question` when the reply ends with a `QUESTION:` line, `stopped` when the run ended with an error.
+   */
+  waiting: 'question' | 'stopped' | null;
+  /** When the lead last replied to the person, in milliseconds since 1970. */
+  repliedAt: number | null;
   /** Live context usage of the lead's CLI session, kept in memory. */
   context?: ContextUsage | null;
 };
@@ -262,12 +269,16 @@ export type Settings = {
   checkUpdates: boolean;
   /** The chords that differ from the shipped ones, by shortcut id. Null: the shortcut is off. */
   shortcuts: Record<string, string | null>;
-  /** Display name for the person's messages and top-right initials badge. Blank shows "You". */
+  /** Display name for the person's messages and their face at the foot of the rail. Blank shows "You". */
   userName: string;
   /** Saved horizontal width of the composer prompt box; null uses the default. */
   composerWidth: number | null;
   /** Saved horizontal width of the right-hand team panel; null uses the default. */
   panelWidth: number | null;
+  /** Saved width of the workstreams beside the folders, 200 to 400; null uses the default. */
+  sidebarWidth: number | null;
+  /** Show the lead's context ring in the chat's corner. */
+  showContext: boolean;
 };
 
 export type Snapshot = {

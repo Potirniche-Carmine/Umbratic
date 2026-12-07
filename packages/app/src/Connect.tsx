@@ -244,26 +244,12 @@ export function Connect({providers, onContinue, ...actions}: {providers: Provide
   </ScrollView>;
 }
 
-/** After connecting, until there is a folder: one button that opens the folder browser. */
-export function NoFolder({onAdd}: {onAdd: () => void}) {
-  const styles = useStyles();
-  return <View style={styles.page}>
-    <View style={[styles.column, styles.center]}>
-      <Logo style={styles.logo} />
-      <Text style={[styles.title, styles.titleOnly]}>Add a folder for your team to work in</Text>
-      <Button label="Choose folder…" primary onPress={onAdd} style={styles.continue} />
-    </View>
-  </View>;
-}
-
 const useStyles = themed(colors => StyleSheet.create({
   page: {flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 32},
   // Wide enough for the longest install command on one line.
   column: {width: 620, maxWidth: '100%', alignItems: 'stretch'},
-  center: {alignItems: 'center'},
   logo: {width: 32, height: 40, alignSelf: 'center'},
   title: {fontSize: 20, fontWeight: '600', color: colors.text, textAlign: 'center', marginTop: 18, marginBottom: 22},
-  titleOnly: {marginBottom: 0},
   list: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, overflow: 'hidden'},
   // One height for every state: a button coming or going, or a longer line, moves nothing.
   providerWrap: {borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
@@ -290,5 +276,4 @@ const useStyles = themed(colors => StyleSheet.create({
   connectActions: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, marginTop: 22},
   connectRefresh: {height: 34},
   connectContinue: {paddingHorizontal: 22, height: 34},
-  continue: {alignSelf: 'center', marginTop: 22, paddingHorizontal: 22, height: 34},
 }));

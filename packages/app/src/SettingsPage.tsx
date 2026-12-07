@@ -76,7 +76,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
     const access = ACCESS.find(item => item.id === settings.access) ?? ACCESS[1];
     const displayName = settings.userName.trim();
     body = <Group>
-      <Row label="Your name" caption="Shown on your messages and in the top-right profile badge.">
+      <Row label="Your name" caption="Shown on your messages and at the foot of the folders.">
         <View style={styles.profileRow}>
           <Avatar userName={displayName} size={24} />
           <Text numberOfLines={1} style={styles.profileValue}>{displayName || 'You'}</Text>
@@ -85,6 +85,9 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       </Row>
       <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
         <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
+      </Row>
+      <Row label="Show the lead’s context" caption="A ring in the corner of the chat, with Compact and New session.">
+        <Switch label="Show the lead’s context" value={settings.showContext} onChange={showContext => onSet({showContext})} />
       </Row>
       <Row label="Max review rounds" caption="How often the reviewer may send a worker's result back before the lead gets it unchecked.">
         <Segmented label="Max review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />

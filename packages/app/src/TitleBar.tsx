@@ -1,12 +1,11 @@
-import React, {useEffect, useRef, useState, type RefObject} from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
-import {Avatar, CircleDot} from './Avatar';
+import React, {useEffect, useRef, useState} from 'react';
+import {StyleSheet, Text, View} from 'react-native';
+import {CircleDot} from './Avatar';
 import {themed, useTheme} from './theme';
-import {noFocusRing, setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
+import {setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
 import {Logo} from './Connect';
 import {Hoverable, IconButton, Tip} from './controls';
 import {Icon} from './Icon';
-import {measure, type Rect} from './Menu';
 import {useViewport} from './Portal';
 import type {UpdateNotice} from './updateHost';
 
@@ -23,23 +22,6 @@ export function WindowDragSpace({layoutKey}: {layoutKey?: unknown}) {
   useEffect(() => { const frame = requestAnimationFrame(report); return () => cancelAnimationFrame(frame); }, [width, height, layoutKey]);
   useEffect(() => () => setDragRegion(0, 0, 0, 0), []);
   return <View ref={space} collapsable={false} style={styles.dragSpace} onLayout={report} />;
-}
-
-/** A name in the title bar that opens its menu. Drawn as a gray pill while the menu is open. */
-function NameButton({label, accessibilityLabel, open, onOpen, buttonRef}: {
-  label: string; accessibilityLabel: string; open: boolean; onOpen: (anchor: Rect) => void; buttonRef?: RefObject<View | null>;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const own = useRef<View>(null);
-  const ref = buttonRef ?? own;
-  const [hovered, setHovered] = useState(false);
-  return <Pressable ref={ref} {...noFocusRing} accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{expanded: open}}
-    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    onPress={() => { measure(ref).then(onOpen); }}
-    style={({pressed}) => [styles.name, (open || hovered) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-    <Text selectable={false} numberOfLines={1} style={styles.nameText}>{label}</Text>
-    <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
-  </Pressable>;
 }
 
 function WindowControls() {
@@ -66,53 +48,57 @@ function WindowControls() {
   </View>;
 }
 
-/**
- * The logo, then the folder's name and the workstream's name, each opening its menu; the rest drags the window. At the
- * right end: notices, the team panel toggle, Settings, and the person's profile initials badge.
- */
-export function TitleBar({folderName, workstreamName, open, notice, switchTip, settingsTip, panelTip, panelOpen, settingsOpen, userName,
-  workstreamRef, update, onUpdate, onFolder, onWorkstream, onTogglePanel, onSettings, onProfile}: {
-  folderName: string | null; workstreamName: string | null; open: 'folder' | 'workstream' | null; notice?: string | null;
-  /** What the workstream's name says when the pointer rests on it, with its shortcut. */
-  switchTip?: string; settingsTip?: string; panelTip?: string;
-  panelOpen?: boolean; settingsOpen?: boolean; userName?: string;
-  workstreamRef?: RefObject<View | null>;
-  update?: UpdateNotice; onUpdate?: () => void;
-  onFolder: (anchor: Rect) => void; onWorkstream: (anchor: Rect) => void;
-  onTogglePanel?: () => void; onSettings?: () => void; onProfile?: () => void;
+/** The logo, which opens Home, with a dot while anything waits on the person (yellow) or is unread (blue). */
+function HomeButton({dot, count, on, tip, onPress}: {
+  dot: 'waiting' | 'unread' | null; count: number; on: boolean; tip: string; onPress?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const workstreamButton = <NameButton label={workstreamName ?? 'New workstream'} accessibilityLabel={`Workstream ${workstreamName ?? 'none'}. Choose workstream`}
-    open={open === 'workstream'} onOpen={onWorkstream} buttonRef={workstreamRef} />;
-  return <View style={styles.bar}>
+  const mark = <>
     <Logo style={styles.logo} />
-    {folderName !== null && <>
+    {dot ? <CircleDot size={12} ring={colors.bg} ringWidth={2} color={dot === 'waiting' ? colors.waiting : colors.unread} style={styles.homeDot} /> : null}
+  </>;
+  if (!onPress) return <View style={styles.home}>{mark}</View>;
+  return <Tip text={tip}>
+    <Hoverable accessibilityRole="button" accessibilityLabel={`Home${count ? `, ${count} waiting` : ''}`} accessibilityState={{selected: on}} onPress={onPress}
+      style={({hovered, pressed}) => [styles.home, (hovered || on) && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
+      {mark}
+    </Hoverable>
+  </Tip>;
+}
+
+/**
+ * The logo, which opens Home, then where the window is: Settings, Home, or the folder and the workstream. The rest
+ * drags the window. At the right end: notices, and the button that shows the team panel while it is hidden.
+ */
+export function TitleBar({crumbs, dot = null, count = 0, home = false, notice, homeTip = 'Home', panelTip, update, onUpdate, onHome, onTogglePanel}: {
+  crumbs: string[]; dot?: 'waiting' | 'unread' | null;
+  /** How many workstreams wait on the person or have a reply they have not read. */
+  count?: number;
+  /** Home is on screen. */
+  home?: boolean;
+  notice?: string | null; homeTip?: string; panelTip?: string;
+  update?: UpdateNotice; onUpdate?: () => void;
+  onHome?: () => void; onTogglePanel?: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <View style={styles.bar}>
+    <HomeButton dot={dot} count={count} on={home} tip={homeTip} onPress={onHome} />
+    {crumbs.map((crumb, index) => <React.Fragment key={index}>
       <Text selectable={false} style={styles.slash}>/</Text>
-      <NameButton label={folderName} accessibilityLabel={`Folder ${folderName}. Choose folder`} open={open === 'folder'} onOpen={onFolder} />
-      <Text selectable={false} style={styles.slash}>/</Text>
-      {switchTip ? <Tip text={switchTip} style={styles.tip}>{workstreamButton}</Tip> : workstreamButton}
-    </>}
-    <WindowDragSpace layoutKey={`${folderName}/${workstreamName}/${notice}/${update}/${panelOpen}/${settingsOpen}/${userName}`} />
+      <Text selectable={false} numberOfLines={1} style={styles.crumb}>{crumb}</Text>
+    </React.Fragment>)}
+    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onTogglePanel}/${dot}`} />
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
     {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
       style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
       <CircleDot size={7} color={colors.unread} />
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Hoverable> : null}
-    <View style={styles.rightControls}>
-      {onTogglePanel && !panelOpen && folderName !== null ? <Tip text={panelTip ?? 'Show team panel'}>
-        <IconButton icon="panelRight" label="Show team panel" onPress={onTogglePanel} />
-      </Tip> : null}
-      {onSettings ? <Tip text={settingsTip ?? 'Settings'}>
-        <IconButton icon="settings" label="Settings" active={settingsOpen} onPress={onSettings} />
-      </Tip> : null}
-      {onProfile ? <Tip text={userName?.trim() ? `Profile: ${userName.trim()}` : 'Set your name'}>
-        <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel={userName?.trim() ? `Profile: ${userName.trim()}` : 'Set your name'} hitSlop={4} onPress={onProfile}
-          style={({hovered, pressed}) => [styles.profileButton, hovered && {opacity: 0.85}, pressed && {opacity: 0.7}]}>
-          <Avatar userName={userName} size={28} />
-        </Hoverable>
-      </Tip> : null}
-    </View>
+    {onTogglePanel ? <View style={styles.rightControls}>
+      <Tip text={panelTip ?? 'Show the team'}>
+        <IconButton icon="panelRight" label="Show the team" size={16} onPress={onTogglePanel} style={styles.panelButton} />
+      </Tip>
+    </View> : null}
     {windows ? <WindowControls /> : null}
   </View>;
 }
@@ -120,18 +106,19 @@ export function TitleBar({folderName, workstreamName, open, notice, switchTip, s
 const useStyles = themed(colors => StyleSheet.create({
   bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: windows ? 0 : 14,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, backgroundColor: colors.bg},
-  logo: {width: 16, height: 20, marginLeft: TITLE_INSET > 20 ? 39 : 6, marginRight: 14},
-  slash: {fontSize: 17, color: colors.faint, marginHorizontal: 3},
-  name: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 30, paddingHorizontal: 9, borderRadius: 8, maxWidth: 260, flexShrink: 1},
-  nameText: {fontSize: 16, color: colors.title, flexShrink: 1},
+  // On a Mac the logo sits after the window's buttons; elsewhere it is over the folders' rail.
+  home: {width: 40, height: 32, borderRadius: 8, alignItems: 'center', justifyContent: 'center', marginLeft: TITLE_INSET > 20 ? 6 : -2},
+  logo: {width: 15, height: 19},
+  homeDot: {position: 'absolute', top: 2, right: 6},
+  slash: {fontSize: 17, color: colors.faint, marginHorizontal: 6},
+  crumb: {fontSize: 15, color: colors.title, maxWidth: 300, flexShrink: 1},
   dragSpace: {flex: 1, alignSelf: 'stretch', minWidth: 24},
   notice: {fontSize: 12, color: colors.muted},
-  tip: {flexShrink: 1, minWidth: 0},
   update: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 26, paddingHorizontal: 10, marginLeft: 10, borderRadius: 13,
     backgroundColor: colors.fill},
   updateText: {fontSize: 12.5, fontWeight: '500', color: colors.text},
   rightControls: {flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 10, marginRight: windows ? 6 : 0},
-  profileButton: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
+  panelButton: {width: 32, height: 32, borderRadius: 8},
   captionGroup: {flexDirection: 'row', alignItems: 'stretch', height: TITLE_HEIGHT},
   captionButton: {width: 44, height: TITLE_HEIGHT, alignItems: 'center', justifyContent: 'center'},
   closeHover: {backgroundColor: '#c42b1c'},
