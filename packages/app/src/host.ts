@@ -6,6 +6,7 @@ type UmbraticWindow = {
   setDragRegion(x: number, y: number, width: number, height: number): void;
   windowCommand?(name: 'minimize' | 'maximize' | 'close'): void;
   setCursor?(kind: string): void;
+  windowReady?(): void;
   startDictation?(): void;
   addListener?(name: string): void;
   removeListeners?(count: number): void;
@@ -26,6 +27,11 @@ export const TITLE_INSET = macos ? 78 : 14;
 /** Tells the host which rectangle of the window drags it: the empty stretch of the title bar. */
 export function setDragRegion(x: number, y: number, width: number, height: number) {
   window_?.setDragRegion(x, y, width, height);
+}
+
+/** Tells the Windows host that the initial React tree has painted so it can uncloak without a white/black flash. */
+export function windowReady() {
+  window_?.windowReady?.();
 }
 
 /** Sends a window chrome command on Windows (minimize, maximize/restore, close). */

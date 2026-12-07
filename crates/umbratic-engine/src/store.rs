@@ -65,6 +65,7 @@ impl Store {
         let db = Connection::open(file).map_err(failed)?;
         db.execute_batch(
             "pragma journal_mode = wal;
+             pragma busy_timeout = 5000;
              pragma foreign_keys = on;
              create table if not exists folders (id text primary key, name text not null, path text not null, created_at integer not null);
              create table if not exists workstreams (id text primary key, folder_id text not null references folders(id) on delete cascade,

@@ -156,8 +156,8 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstream, messages, activity, userName, paused, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
-  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string; paused?: boolean;
+export const Chat = memo(function Chat({workstream, messages, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
+  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -217,6 +217,7 @@ export const Chat = memo(function Chat({workstream, messages, activity, userName
   };
 
   if (!threads.length) {
+    if (loading) return <View style={styles.scroll} />;
     // Placed from the window's height, not centred in what the composer leaves: it stays put as the composer grows.
     return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((viewport.height - TITLE_HEIGHT) / 2) - 80)}]}>
       <Text style={styles.emptyText}>Tell the team what to do.</Text>

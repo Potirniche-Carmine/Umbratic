@@ -1,9 +1,9 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Engine, type EngineStatus} from './engine';
-import type {Activity, Agent, Extend, Extensions, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Workstream} from './protocol';
+import type {Activity, Agent, Extend, Extensions, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
 
-/** Where the engine listens and the key of this launch, as the host got them from the engine's first line. */
-export type EngineProps = {url: string; key: string};
+/** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
+export type EngineProps = {url: string; key: string; theme?: Theme};
 
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null};
@@ -139,6 +139,7 @@ export function useEngine(props: EngineProps | undefined) {
   /** The folder on screen; it can have no workstream yet. */
   const [folderId, setFolderId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
   const [activity, setActivity] = useState<Record<string, Activity>>({});
   /** The last tool each agent of the open workstream used, by handle. */
   const [last, setLast] = useState<Record<string, Step>>({});
@@ -188,10 +189,12 @@ export function useEngine(props: EngineProps | undefined) {
 
   const open = useCallback((id: string | null) => {
     const ticket = ++opening.current;
-    if (id !== openRef.current) { setMessages([]); setActivity({}); setLast({}); }
+    const switching = id !== openRef.current;
+    if (switching) { setMessages([]); setActivity({}); setLast({}); }
     openRef.current = id;
     setOpenId(id);
-    if (!id) return;
+    if (!id) { setLoadingMessages(false); return; }
+    if (switching) setLoadingMessages(true);
     const workstream = snapshotRef.current?.workstreams.find(item => item.id === id);
     if (workstream) { folderRef.current = workstream.folderId; setFolderId(workstream.folderId); }
     call('workstreams.open', {id}).then(result => {
@@ -199,7 +202,11 @@ export function useEngine(props: EngineProps | undefined) {
       setMessages(result.messages);
       setActivity(Object.fromEntries(result.activity.map(item => [item.handle, item])));
       setLast(Object.fromEntries(result.last.map(step => [step.handle, step])));
-    }, fail);
+      setLoadingMessages(false);
+    }, cause => {
+      if (ticket === opening.current) setLoadingMessages(false);
+      fail(cause);
+    });
   }, [call, fail]);
 
   const accept = useCallback((next: Snapshot) => {
@@ -428,7 +435,7 @@ export function useEngine(props: EngineProps | undefined) {
 
   const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot: effectiveSnapshot, workstream, folder, messages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions};
+  return {engine: !!engine, status, snapshot: effectiveSnapshot, workstream, folder, messages, loadingMessages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions};
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;

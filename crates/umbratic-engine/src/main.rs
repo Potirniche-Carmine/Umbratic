@@ -45,7 +45,7 @@ async fn run() -> Result<(), String> {
     let engine = Engine::start(&data_folder(), owned)?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| format!("Port {port} on this computer cannot be used: {error}."))?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
-    println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex()}));
+    println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex(), "theme": engine.initial_theme()}));
     if web.is_some() {
         eprintln!("Umbratic is at http://127.0.0.1:{port}/#{}", key.hex());
     }

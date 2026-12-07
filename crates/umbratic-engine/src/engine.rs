@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use crate::auto;
 use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, ContextUsage, Extensions, FileView, Limit, Message, MessageKind, Provider, ProviderId,
-    Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, LEAD, USER,
+    Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Theme, Verdict, Workstream, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn, TurnUsage};
 use crate::store::{random_id, Draft, Store};
@@ -392,6 +392,11 @@ impl Engine {
     fn settings(&self) -> Answer<Settings> {
         // Settings kept by a newer version that this one cannot read fall back to the shipped ones.
         Ok(self.store.setting(SETTINGS)?.and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default())
+    }
+
+    /// The saved theme read straight from SQLite on startup so the native host paints the right surface on frame 0.
+    pub fn initial_theme(&self) -> Theme {
+        self.settings().map(|settings| settings.theme).unwrap_or_default()
     }
 
     /// Changes the settings the interface names and leaves the others as they are.
@@ -2085,5 +2090,10 @@ mod tests {
         assert_eq!(ev["event"], "context");
         assert_eq!(ev["data"]["workstreamId"], id);
         assert_eq!(ev["data"]["context"]["hasSession"], false);
+
+        // Saved theme is readable immediately on startup for flash-free host window chrome.
+        assert_eq!(engine.initial_theme(), crate::model::Theme::System);
+        engine.call("settings.set", &json!({"theme": "dark"})).await.unwrap();
+        assert_eq!(engine.initial_theme(), crate::model::Theme::Dark);
     }
 }

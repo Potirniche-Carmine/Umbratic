@@ -8,7 +8,7 @@ import {pressEscape, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {FolderMenu} from './FolderMenu';
-import {keyProps} from './host';
+import {keyProps, windowReady} from './host';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {measure, type Rect} from './Menu';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
@@ -42,6 +42,17 @@ function Centered({children}: {children: string}) {
 
 /** The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the engine. */
 export default function App(props: {engine?: EngineProps}) {
+  // Uncloak the Windows host window once the initial themed React frame has committed to XAML.
+  useEffect(() => {
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => windowReady());
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      if (second) cancelAnimationFrame(second);
+    };
+  }, []);
   if (!props.engine) {
     return <ThemeProvider theme={DEFAULT_SETTINGS.theme}><Frame>
       <TitleBar folderName={null} workstreamName={null} open={null} onFolder={() => undefined} onWorkstream={() => undefined} />
@@ -61,12 +72,13 @@ function Frame({children}: {children: React.ReactNode}) {
 
 function Main({engine}: {engine: EngineProps}) {
   const api = useEngine(engine);
-  return <ThemeProvider theme={api.settings.theme}><Frame><Screens api={api} /></Frame></ThemeProvider>;
+  const theme = api.snapshot ? api.settings.theme : (engine.theme ?? api.settings.theme);
+  return <ThemeProvider theme={theme} syncNative={!!api.snapshot || !!engine.theme}><Frame><Screens api={api} /></Frame></ThemeProvider>;
 }
 
 function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const {status, snapshot, workstream, folder, messages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
+  const {status, snapshot, workstream, folder, messages, loadingMessages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
   const [connecting, setConnecting] = useState(false);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -283,7 +295,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     body = <View style={styles.workspace}>
       <View style={styles.chatPane}>
         {workstream
-          ? <Chat workstream={workstream} messages={messages} activity={activity} userName={settings.userName} paused={!!settingsAt}
+          ? <Chat workstream={workstream} messages={messages} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
             onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} />
           : <Centered>Make a workstream to start.</Centered>}
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
@@ -309,9 +321,10 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     </View>;
   }
 
-  const settingsScale = reduceMotion ? 1 : settingsProgress.interpolate({inputRange: [0, 1], outputRange: [0.988, 1]});
-  const settingsTranslateY = reduceMotion ? 0 : settingsProgress.interpolate({inputRange: [0, 1], outputRange: [6, 0]});
-  const settingsAnimStyle = reduceMotion
+  const animateSettingsTransform = !reduceMotion && NATIVE_DRIVER;
+  const settingsScale = animateSettingsTransform ? settingsProgress.interpolate({inputRange: [0, 1], outputRange: [0.988, 1]}) : 1;
+  const settingsTranslateY = animateSettingsTransform ? settingsProgress.interpolate({inputRange: [0, 1], outputRange: [6, 0]}) : 0;
+  const settingsAnimStyle = !animateSettingsTransform
     ? {opacity: settingsProgress}
     : {opacity: settingsProgress, transform: [{scale: settingsScale}, {translateY: settingsTranslateY}]};
 
