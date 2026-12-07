@@ -21,9 +21,15 @@ case "$prompt" in
       *'first try'*) reply='The tests are missing.\nVERDICT: FAIL' ;;
       *) reply='Ran the tests; they pass.\nVERDICT: PASS' ;;
     esac ;;
+  *'Results from your team:'*'JSON or CSV'*) reply='@worker-1 Use JSON for part five.' ;;
+  *'Results from your team:'*'prod or staging'*) reply='@You We need your call before continuing.\n\nQUESTION: Should part six target prod or staging?\n- Staging (recommended): safe to test first\n- Production: deploy live immediately' ;;
+  *'Results from your team:'*'Built part five with JSON'*) reply='@You Part five is done with JSON.' ;;
   *'Results from your team:'*) reply='All done: both parts are verified.' ;;
   *'sent it back'*'cannot work'*) reply='BLOCKED: the task has to change before this can pass.' ;;
   *'sent it back'*) reply='Did part one again, with tests. Fixed.' ;;
+  *'Task from'*'Use JSON for part five'*) reply='Built part five with JSON.' ;;
+  *'Task from'*'part five'*) reply='QUESTION: Should part five use JSON or CSV?' ;;
+  *'Task from'*'part six'*) reply='QUESTION: Should part six target prod or staging?' ;;
   *'Task from'*'part one'*) reply='Did part one, first try.' ;;
   *'Task from'*'part two'*) reply='Did part two.' ;;
   *'Task from'*'part three'*) reply='Did part three.' ;;
@@ -31,6 +37,8 @@ case "$prompt" in
   *'Take your time'*) echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
   *'Ship part three'*) reply='@worker-1 Do part three.' ;;
   *'Ship part four'*) reply='@worker-1 Do part four.' ;;
+  *'Ship part five'*) reply='@worker-1 Do part five.' ;;
+  *'Ship part six'*) reply='@worker-1 Do part six.' ;;
   *'Ship the feature'*) reply='Two parts, one each.\n\n@worker-1 Do part one.\n@worker-2 Do part two.' ;;
   *) reply='Hello.' ;;
 esac
@@ -701,6 +709,30 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     for name in ["codex", "gpt", "overloaded"] {
         assert!(!told.to_lowercase().contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
+
+    // A worker who is unsure asks the lead directly (skipping the reviewer). When the lead knows the answer,
+    // it delegates the decision back to the worker and finishes without prompting the person.
+    let messages = request(&engine, &workstream, "Ship part five").await;
+    let run = &messages.last().unwrap()["runId"];
+    let reports: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "report").collect();
+    assert_eq!(
+        reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("lead", "QUESTION: Should part five use JSON or CSV?"), ("reviewer", "Built part five with JSON.")]
+    );
+    assert_eq!(verdicts(&messages, run, "worker-1"), ["pass"]);
+    assert_eq!(messages.last().unwrap()["body"], "@You Part five is done with JSON.");
+
+    // When the lead is also unsure after a worker's question, the lead stops and asks the person directly (still
+    // without sending the worker's unanswered question to the reviewer).
+    let messages = request(&engine, &workstream, "Ship part six").await;
+    let run = &messages.last().unwrap()["runId"];
+    let reports: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "report").collect();
+    assert_eq!(
+        reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("lead", "QUESTION: Should part six target prod or staging?")]
+    );
+    assert!(verdicts(&messages, run, "worker-1").is_empty());
+    assert!(messages.last().unwrap()["body"].as_str().unwrap().contains("QUESTION: Should part six target prod or staging?"));
 
     // The fourth CLI takes its prompt inside an option and writes its answer in pieces; what it wrote after its last
     // tool is the answer, and its next turn continues its session.

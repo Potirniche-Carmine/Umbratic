@@ -1163,15 +1163,24 @@ impl Engine {
                     return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
                 }
             };
+            // A worker asking the lead a question goes straight back to the lead without going through the reviewer.
+            if agent.role == Role::Worker && team::asks_lead(&report) {
+                self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
+                return Outcome { handle, report: Ok(report), checked: Checked::AskedLead };
+            }
             let Some(reviewer) = reviewer else {
                 self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
                 return Outcome { handle, report: Ok(report), checked: Checked::NotAsked };
             };
-            // A worker who answers the reviewer that the task itself has to change goes back to whoever gave it, with
-            // the review.
-            if let Some(review) = sent_back.take().filter(|_| team::blocked(&report)) {
+            // A worker who says the task itself has to change goes straight back to whoever gave it (carrying the prior
+            // review when sent back by the reviewer).
+            if team::blocked(&report) {
                 self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
-                return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(Verdict::Fail, review, round - 1) };
+                let checked = match sent_back.take() {
+                    Some(review) => Checked::Reviewed(Verdict::Fail, review, round - 1),
+                    None => Checked::NotAsked,
+                };
+                return Outcome { handle, report: Ok(report), checked };
             }
             self.say(context, &handle, &[reviewer.handle.as_str()], MessageKind::Report, false, &report, None);
             let review = match self.turn(context, reviewer, &team::review_prompt(&handle, &task.body, &report, round)).await {

@@ -55,6 +55,9 @@ export type Moment =
   | {type: 'message'; message: Message}
   | {type: 'step'; key: string; text: string; handles: string[]};
 
+const WORKER_QUESTION = /^(?:[*_`#>\s]*)(?:@lead(?:[*_`#>:,—–\-\s]+))?QUESTION[*_` ]*:/i;
+const WORKER_BLOCKED = /^\s*[*_`#>]*\s*BLOCKED\b/i;
+
 /** A run as the main chat shows it. A step is only ever added at the end, so what is above it holds still. */
 export function timeline(run: Run): Moment[] {
   const out: Moment[] = [];
@@ -73,7 +76,8 @@ export function timeline(run: Run): Moment[] {
         break;
       case 'report':
         if (to === 'reviewer') step(message, `${roleLabel(message.from)} sent its work to the reviewer`, message.from);
-        else if (/^\s*BLOCKED:/.test(message.body)) step(message, `${roleLabel(message.from)} says the task has to change`, message.from);
+        else if (to === 'lead' && WORKER_QUESTION.test(message.body)) step(message, `${roleLabel(message.from)} asked the lead a question`, message.from);
+        else if (WORKER_BLOCKED.test(message.body)) step(message, `${roleLabel(message.from)} says the task has to change`, message.from);
         else step(message, `${roleLabel(message.from)} finished`, message.from);
         break;
       case 'review':
@@ -148,7 +152,11 @@ export function caption(message: Message, reader?: string): {text: string; tone:
   const others = (handles: string[]) => handles.map(who).join(', ');
   switch (message.kind) {
     case 'task': return {text: `Task from ${who(message.from)}`, tone: 'plain'};
-    case 'report': return {text: reader && message.to.includes(reader) ? `Report from ${who(message.from)}` : `Report to ${others(message.to)}`, tone: 'plain'};
+    case 'report':
+      if (message.to.includes('lead') && WORKER_QUESTION.test(message.body)) {
+        return {text: reader && message.to.includes(reader) ? `Question from ${who(message.from)}` : `Question for ${others(message.to)}`, tone: 'plain'};
+      }
+      return {text: reader && message.to.includes(reader) ? `Report from ${who(message.from)}` : `Report to ${others(message.to)}`, tone: 'plain'};
     case 'review': {
       const review = message.from === reader ? `Review of ${others(message.to)}` : 'Review';
       return message.verdict === 'pass' ? {text: `${review} · Passed`, tone: 'pass'} : {text: `${review} · Sent back`, tone: 'fail'};
