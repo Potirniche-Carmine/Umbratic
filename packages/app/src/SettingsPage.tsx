@@ -86,8 +86,8 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
         <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
       </Row>
-      <Row label="Review rounds" caption="How often the reviewer may send a worker's result back before the lead gets it unchecked.">
-        <Segmented label="Review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />
+      <Row label="Max review rounds" caption="How often the reviewer may send a worker's result back before the lead gets it unchecked.">
+        <Segmented label="Max review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />
       </Row>
       <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
         <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
