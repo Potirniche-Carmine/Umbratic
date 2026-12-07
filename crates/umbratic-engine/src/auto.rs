@@ -96,15 +96,16 @@ pub fn seated(team: &TeamChoice, connected: &[Connected], most: usize) -> TeamCh
         reviewer: Some(seat(reviewer, true, auto.speed)),
         access: team.access,
         auto: team.auto.clone(),
+        customized: team.customized,
     }
 }
 
-/// The team a folder's first workstream starts with: automatic, keeping the seats it has now, with two workers, for
-/// when the person chooses the seats themselves.
+/// The team a folder's first workstream starts with: automatic, keeping a single worker for the first time the
+/// person switches to a custom team.
 pub fn first(connected: &[Connected], access: Access) -> TeamChoice {
     let unchosen = || Seat { provider: Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() };
-    let unseated = TeamChoice { lead: unchosen(), workers: vec![unchosen(); 2], reviewer: Some(unchosen()), access, auto: Some(Auto::default()) };
-    seated(&unseated, connected, 2)
+    let unseated = TeamChoice { lead: unchosen(), workers: vec![unchosen()], reviewer: Some(unchosen()), access, auto: Some(Auto::default()), customized: false };
+    seated(&unseated, connected, 1)
 }
 
 #[cfg(test)]
@@ -196,7 +197,7 @@ mod tests {
         assert_eq!(seated(&kept, &[], 6), kept);
         assert_eq!(
             (on(&kept.lead), kept.workers.iter().map(on).collect::<Vec<_>>(), on(kept.reviewer.as_ref().unwrap())),
-            ("claude fable medium".to_owned(), vec!["claude opus medium".to_owned(); 2], "codex gpt-6.2-astra medium".to_owned())
+            ("claude fable medium".to_owned(), vec!["claude opus medium".to_owned()], "codex gpt-6.2-astra medium".to_owned())
         );
         let own = TeamChoice { auto: None, ..kept };
         assert_eq!(seated(&own, &[grok], 6), own);

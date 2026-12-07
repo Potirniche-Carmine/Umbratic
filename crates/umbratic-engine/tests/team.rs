@@ -480,15 +480,14 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         (seated[0].as_str(), seated[3].as_str(), seated[4].as_str()),
         ("lead codex gpt-stand-in high", "worker-3 grok grok-stand-in high", "reviewer antigravity stand-in-pro default")
     );
-    // Made the person's own again, the team has the seats it kept, and from then on the seats they send.
+    // Switched to Custom for the first time, the team seeds from the active automatic seats with a single worker.
     let own = ask(&engine, "workstreams.setTeam", choice(Value::Null)).await;
     assert_eq!(own["team"]["auto"], Value::Null);
     assert_eq!(
         seats(&own["team"]),
         [
-            "lead claude fable medium",
-            "worker-1 antigravity stand-in-pro default",
-            "worker-2 antigravity stand-in-pro default",
+            "lead codex gpt-stand-in high",
+            "worker-1 grok grok-stand-in high",
             "reviewer antigravity stand-in-pro default"
         ]
     );
@@ -502,6 +501,21 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     let set = ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
     let efforts: Vec<&str> = set["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["effort"].as_str().unwrap()).collect();
     assert_eq!(efforts, ["default", "high", "ultra", "max"]);
+    // Returning to Auto and back to Custom restores the person's customized two-worker team intact.
+    let back_auto = ask(&engine, "workstreams.setTeam", choice(chosen.clone())).await;
+    assert_eq!(back_auto["team"]["saved"]["workers"].as_array().unwrap().len(), 2);
+    let back_custom = ask(&engine, "workstreams.setTeam", choice(Value::Null)).await;
+    assert_eq!(
+        seats(&back_custom["team"]),
+        [
+            "lead antigravity default default",
+            "worker-1 codex gpt-stand-in high",
+            "worker-2 claude default ultra",
+            "reviewer claude haiku max",
+        ]
+    );
+    // Restore Auto access setting to `auto` for the run below.
+    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
 
     // One request: the lead says what it is starting and hands out two tasks, the reviewer sends the first back once,
     // and the answer comes last.

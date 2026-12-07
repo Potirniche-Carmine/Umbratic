@@ -249,7 +249,7 @@ pub struct Auto {
 }
 
 /// A team as the person chose it and as it is stored. While it is `auto`, `auto.rs` seats it and the seats here
-/// are the ones it goes back to when the person chooses them again.
+/// are the ones it goes back to when the person chooses them again (once `customized` is true).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TeamChoice {
     pub lead: Seat,
@@ -258,6 +258,10 @@ pub struct TeamChoice {
     pub access: Access,
     #[serde(default)]
     pub auto: Option<Auto>,
+    /// True once this workstream has been switched to or edited in Custom mode, so returning to Custom restores
+    /// these seats instead of starting fresh with a single worker.
+    #[serde(default)]
+    pub customized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -270,11 +274,21 @@ pub struct Agent {
     pub effort: String,
 }
 
+/// Previously customized seats carried on an automatic team so switching back to Custom previews them at once.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SavedSeats {
+    pub lead: Seat,
+    pub workers: Vec<Seat>,
+    pub reviewer: Option<Seat>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Team {
     pub agents: Vec<Agent>,
     pub access: Access,
     pub auto: Option<Auto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<SavedSeats>,
 }
 
 #[derive(Clone, Debug, Serialize)]

@@ -196,6 +196,9 @@ export type Agent = Seat & {
   name: string;
 };
 
+/** Previously customized seats carried on an automatic team so switching back to Custom previews them at once. */
+export type SavedSeats = {lead: Seat; workers: Seat[]; reviewer: Seat | null};
+
 /**
  * The lead first, then the workers in order, then the reviewer when there is one. Only the person sees who sits where:
  * the agents are told each other's handles and nothing of the CLI, model or effort behind one.
@@ -207,6 +210,8 @@ export type Team = {
   access: Access;
   /** Set while the team is automatic. */
   auto: Auto | null;
+  /** Set while the team is automatic and this workstream has already used Custom: the seats Custom will restore. */
+  saved?: SavedSeats | null;
 };
 
 /** A folder on disk the agents work in. */

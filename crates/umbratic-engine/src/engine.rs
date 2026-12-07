@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use crate::auto;
 use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, Extensions, FileView, Limit, Message, MessageKind, Provider, ProviderId, Role,
-    Settings, Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, LEAD, USER,
+    SavedSeats, Settings, Snapshot, Team, TeamChoice, Verdict, Workstream, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn};
 use crate::store::{random_id, Draft, Store};
@@ -283,9 +283,14 @@ impl Engine {
             .into_iter()
             .map(|stored| {
                 let team = self.seated(&stored.team, settings.max_workers);
+                let saved = (stored.team.auto.is_some() && stored.team.customized).then(|| SavedSeats {
+                    lead: stored.team.lead.clone(),
+                    workers: stored.team.workers.clone(),
+                    reviewer: stored.team.reviewer.clone(),
+                });
                 Workstream {
                     working: working.contains(&stored.id),
-                    team: Team { agents: agents(&team, providers::agent_name), access: team.access, auto: team.auto },
+                    team: Team { agents: agents(&team, providers::agent_name), access: team.access, auto: team.auto, saved },
                     id: stored.id,
                     folder_id: stored.folder_id,
                     name: stored.name,
@@ -472,10 +477,30 @@ impl Engine {
                 let id: String = given(params, "id")?;
                 let mut team: TeamChoice = given(params, "team")?;
                 let kept = self.store.workstream(&id)?.team;
-                // An automatic team's seats are Umbratic's to choose: the ones the person chose stay as they were,
-                // for when the team is theirs again.
-                if kept.auto.is_some() || team.auto.is_some() {
-                    team = TeamChoice { access: team.access, auto: team.auto, ..kept };
+                match (&kept.auto, &team.auto) {
+                    // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
+                    (Some(_), Some(_)) => {
+                        team = TeamChoice { access: team.access, auto: team.auto, ..kept };
+                    }
+                    // Switching Custom -> Auto: remember the custom seats (including legacy teams that predate `customized`).
+                    (None, Some(_)) => {
+                        team = TeamChoice { access: team.access, auto: team.auto, customized: true, ..kept };
+                    }
+                    // Switching Auto -> Custom: restore previously customized seats, or start fresh from the active
+                    // automatic seats with a single worker on first use.
+                    (Some(_), None) => {
+                        if kept.customized {
+                            team = TeamChoice { access: team.access, auto: None, customized: true, ..kept };
+                        } else {
+                            let mut seeded = self.seated(&kept, 1);
+                            seeded.workers.truncate(1);
+                            team = TeamChoice { access: team.access, auto: None, customized: true, ..seeded };
+                        }
+                    }
+                    // Editing Custom seats directly: keep the person's seats and mark as customized.
+                    (None, None) => {
+                        team.customized = true;
+                    }
                 }
                 if team.workers.is_empty() || team.workers.len() > Settings::MOST_WORKERS {
                     return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
@@ -1498,7 +1523,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, SignInSignal, MAX_FILE_BYTES};
-    use crate::model::{Extensions, ProviderId, Skill};
+    use crate::model::{Access, Auto, Extensions, ProviderId, Seat, Skill, TeamChoice, DEFAULT};
     use crate::providers::extensions;
     use crate::store::random_id;
 
@@ -1671,5 +1696,80 @@ mod tests {
         assert_eq!(ev2["event"], "snapshot");
         assert!(events.try_recv().is_err(), "workstreams.setTeam should emit only one snapshot event");
         assert!(ev2["data"]["workstreams"].as_array().unwrap().contains(&updated));
+    }
+
+    #[tokio::test]
+    async fn custom_starts_with_one_worker_until_customized_and_handles_legacy_teams() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+        // Fresh Auto workstream has no saved custom seats yet.
+        assert!(snap["workstreams"][0]["team"]["saved"].is_null());
+
+        // Simulate a legacy pre-`customized` automatic workstream stored with 2 default workers.
+        let legacy = TeamChoice {
+            lead: crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
+            workers: vec![
+                crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
+                crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
+            ],
+            reviewer: Some(crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() }),
+            access: Access::Auto,
+            auto: Some(crate::model::Auto::default()),
+            customized: false,
+        };
+        engine.store.set_team(&id, &legacy).unwrap();
+
+        let worker_count = |ws: &Value| ws["team"]["agents"].as_array().unwrap().iter().filter(|a| a["role"] == "worker").count();
+
+        // First switch Auto -> Custom starts with 1 worker even for legacy uncustomized teams.
+        let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
+        let first_custom = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy, dummy, dummy], "reviewer": dummy, "access": "auto", "auto": null}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker_count(&first_custom), 1);
+
+        // User adds two more workers in Custom (3 total).
+        let custom_three = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy, dummy, dummy], "reviewer": null, "access": "full", "auto": null}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker_count(&custom_three), 3);
+
+        // Switch back to Auto: saved preview carries the 3 custom workers & null reviewer.
+        let auto_again = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "full", "auto": {"lead": null, "workers": null, "reviewer": null, "speed": "balanced"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_again["team"]["saved"]["workers"].as_array().unwrap().len(), 3);
+        assert!(auto_again["team"]["saved"]["reviewer"].is_null());
+
+        // Returning to Custom restores all 3 custom workers and null reviewer.
+        let custom_again = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "full", "auto": null}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker_count(&custom_again), 3);
+        assert!(custom_again["team"]["agents"].as_array().unwrap().iter().all(|a| a["role"] != "reviewer"));
     }
 }

@@ -318,6 +318,7 @@ mod tests {
             reviewer: Some(seat(ProviderId::Antigravity, "gemini-4-neon-high")),
             access: Access::Auto,
             auto: None,
+            customized: true,
         };
         agents(&team, agent_name)
     }

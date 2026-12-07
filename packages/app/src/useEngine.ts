@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Engine, type EngineStatus} from './engine';
-import type {Activity, Agent, Extend, Extensions, Message, Methods, Provider, ProviderId, Role, Seat, Settings, Snapshot, Step, Team, TeamChoice, Workstream} from './protocol';
+import type {Activity, Agent, Extend, Extensions, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Workstream} from './protocol';
 
 /** Where the engine listens and the key of this launch, as the host got them from the engine's first line. */
 export type EngineProps = {url: string; key: string};
@@ -21,6 +21,17 @@ function fallback(snapshot: Snapshot, folderId: string | null): string | null {
   return snapshot.workstreams[0]?.id ?? null;
 }
 
+function seatsFromAgents(agents: Agent[]): SavedSeats {
+  const toSeat = (agent: Agent): Seat => ({provider: agent.provider, model: agent.model, effort: agent.effort});
+  const lead = agents.find(agent => agent.role === 'lead') ?? agents[0];
+  const reviewer = agents.find(agent => agent.role === 'reviewer');
+  return {
+    lead: toSeat(lead),
+    workers: agents.filter(agent => agent.role === 'worker').map(toSeat),
+    reviewer: reviewer ? toSeat(reviewer) : null,
+  };
+}
+
 /** Builds an immediate optimistic team preview before the engine confirms `workstreams.setTeam`. */
 function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: Provider[]): Team {
   const providerOf = (id: ProviderId) => providers.find(item => item.id === id);
@@ -34,11 +45,15 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
       model: seat.model,
       effort: seat.effort,
     });
+    // Switching Auto -> Custom matches the engine: restore previously customized seats, or start fresh with 1 worker.
+    const seats: SavedSeats = workstream.team.auto
+      ? (workstream.team.saved ?? {lead: choice.lead, workers: choice.workers.slice(0, 1), reviewer: choice.reviewer})
+      : {lead: choice.lead, workers: choice.workers, reviewer: choice.reviewer};
     return {
       agents: [
-        seatAgent('lead', 'lead', choice.lead),
-        ...choice.workers.map((worker, index) => seatAgent(`worker-${index + 1}`, 'worker', worker)),
-        ...(choice.reviewer ? [seatAgent('reviewer', 'reviewer', choice.reviewer)] : []),
+        seatAgent('lead', 'lead', seats.lead),
+        ...seats.workers.map((worker, index) => seatAgent(`worker-${index + 1}`, 'worker', worker)),
+        ...(seats.reviewer ? [seatAgent('reviewer', 'reviewer', seats.reviewer)] : []),
       ],
       access: choice.access,
       auto: null,
@@ -75,7 +90,21 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
       effort: 'default',
     }];
   }
-  return {agents, access: choice.access, auto};
+  const saved = workstream.team.auto ? (workstream.team.saved ?? undefined) : seatsFromAgents(workstream.team.agents);
+  return {agents, access: choice.access, auto, ...(saved ? {saved} : null)};
+}
+
+function sameSeat(a: Seat | null | undefined, b: Seat | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return a.provider === b.provider && a.model === b.model && a.effort === b.effort;
+}
+
+function sameSaved(a: SavedSeats | null | undefined, b: SavedSeats | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return sameSeat(a.lead, b.lead)
+    && sameSeat(a.reviewer, b.reviewer)
+    && a.workers.length === b.workers.length
+    && a.workers.every((seat, index) => sameSeat(seat, b.workers[index]));
 }
 
 function sameTeam(a: Team, b: Team): boolean {
@@ -83,6 +112,7 @@ function sameTeam(a: Team, b: Team): boolean {
   if (a.auto && b.auto && (a.auto.lead !== b.auto.lead || a.auto.workers !== b.auto.workers || a.auto.reviewer !== b.auto.reviewer || a.auto.speed !== b.auto.speed)) {
     return false;
   }
+  if (!sameSaved(a.saved, b.saved)) return false;
   if (a.agents.length !== b.agents.length) return false;
   return a.agents.every((agent, index) => {
     const other = b.agents[index];
