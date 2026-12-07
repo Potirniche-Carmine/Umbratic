@@ -138,6 +138,8 @@ export function useEngine(props: EngineProps | undefined) {
   const [openId, setOpenId] = useState<string | null>(null);
   /** The folder on screen; it can have no workstream yet. */
   const [folderId, setFolderId] = useState<string | null>(null);
+  /** Home is on screen: no workstream is open, so nothing is read by being looked at. */
+  const [home, setHome] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [activity, setActivity] = useState<Record<string, Activity>>({});
@@ -157,6 +159,7 @@ export function useEngine(props: EngineProps | undefined) {
   const teamTicket = useRef(0);
   const latestTeamTickets = useRef<Record<string, number>>({});
   const openRef = useRef<string | null>(null);
+  const homeRef = useRef(false);
   const folderRef = useRef<string | null>(null);
   const snapshotRef = useRef<Snapshot | null>(null);
   /** The workstream last open in each folder, which its square on the rail opens again. */
@@ -190,6 +193,7 @@ export function useEngine(props: EngineProps | undefined) {
   }, [call, keepExtensions]);
 
   const open = useCallback((id: string | null) => {
+    if (id) { homeRef.current = false; setHome(false); }
     const ticket = ++opening.current;
     const switching = id !== openRef.current;
     if (switching) { setMessages([]); setActivity({}); setLast({}); }
@@ -215,6 +219,7 @@ export function useEngine(props: EngineProps | undefined) {
     snapshotRef.current = next;
     setSnapshot(next);
     warmExtensions(next.providers);
+    if (homeRef.current) return;
     const current = openRef.current;
     if (current && next.workstreams.some(item => item.id === current)) return;
     const folder = folderRef.current && next.folders.some(item => item.id === folderRef.current) ? folderRef.current : null;
@@ -307,7 +312,13 @@ export function useEngine(props: EngineProps | undefined) {
 
   const actions = useMemo(() => ({
     open,
+    /** Shows Home, with no workstream open. */
+    goHome() {
+      homeRef.current = true; setHome(true);
+      open(null);
+    },
     openFolder(id: string) {
+      homeRef.current = false; setHome(false);
       const inFolder = snapshotRef.current?.workstreams.filter(item => item.folderId === id) ?? [];
       const target = inFolder.find(item => item.id === lastIn.current[id]) ?? inFolder[0];
       folderRef.current = id; setFolderId(id);
@@ -376,6 +387,7 @@ export function useEngine(props: EngineProps | undefined) {
         const next = await call('snapshot', {});
         accept(next);
         const first = next.workstreams.find(item => item.folderId === added.id);
+        homeRef.current = false; setHome(false);
         folderRef.current = added.id; setFolderId(added.id);
         open(first?.id ?? null);
       } catch (cause) { fail(cause); }
@@ -445,7 +457,7 @@ export function useEngine(props: EngineProps | undefined) {
 
   const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot: effectiveSnapshot, workstream, folder, messages, loadingMessages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions};
+  return {engine: !!engine, status, snapshot: effectiveSnapshot, home, workstream, folder, messages, loadingMessages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions};
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;

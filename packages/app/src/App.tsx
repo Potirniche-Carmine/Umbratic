@@ -3,12 +3,13 @@ import {Animated, StyleSheet, Text, View} from 'react-native';
 import {outstanding, summary} from './attention';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
-import {Connect, NoFolder} from './Connect';
+import {Connect} from './Connect';
 import {Button} from './controls';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pressEscape, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
+import {Home} from './Home';
 import {keyProps, windowReady} from './host';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
@@ -34,6 +35,8 @@ type DialogState =
 
 /** What every screen keeps whatever the engine says: open Settings from anywhere, or at its Keyboard section. */
 const ALWAYS = ['settings.open', 'shortcuts.open'];
+/** What works on Home too, where no folder is open. */
+const OUTSIDE = [...ALWAYS, 'folder.add'];
 
 function Centered({children}: {children: string}) {
   const styles = useStyles();
@@ -78,7 +81,7 @@ function Main({engine}: {engine: EngineProps}) {
 
 function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const {status, snapshot, workstream, folder, messages, loadingMessages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
+  const {status, snapshot, home: homeChosen, workstream, folder, messages, loadingMessages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
   const [connecting, setConnecting] = useState(false);
   /** A folder's or a workstream's menu is open. */
   const [menuOpen, setMenuOpen] = useState(false);
@@ -179,7 +182,8 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setSkillFile(file); }, []);
   const closeViewer = useCallback(() => { setFileRef(null); setSkillFile(null); }, []);
 
-  const inMain = !!snapshot && !connect && !!folder;
+  const atHome = !!snapshot && !connect && (homeChosen || !folder);
+  const inMain = !!snapshot && !connect && !atHome;
   const folderWorkstreams = snapshot && folder ? snapshot.workstreams.filter(item => item.folderId === folder.id) : [];
 
   // What the shortcuts do. Read through a ref, so the host's listener is set once and always sees the latest state.
@@ -190,7 +194,9 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     if (!action) return;
     if (action.id === 'settings.open') { openSettings(settingsAt ?? 'general', settingsAt ? providerAt : null); return; }
     if (action.id === 'shortcuts.open') { openSettings('keyboard'); return; }
-    if (!inMain || settingsAt) return;
+    if (settingsAt) return;
+    if (action.id === 'folder.add') { if (atHome || inMain) browseFolders(); return; }
+    if (!inMain) return;
     switch (action.id) {
       case 'workstream.new': setDialog({kind: 'newWorkstream'}); break;
       case 'workstream.jump': {
@@ -199,7 +205,6 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
         break;
       }
       case 'workstream.remove': if (workstream) setDialog({kind: 'removeWorkstream', workstream}); break;
-      case 'folder.add': browseFolders(); break;
       case 'threads.toggle': {
         if (panelOpen && panelView.kind !== 'roster') { setPanelView({kind: 'roster'}); break; }
         const latest = [...runs].reverse().find(item => subAgents(item).length > 0);
@@ -232,9 +237,9 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   // Escape is also taken while any overlay can be dismissed, so it works on macOS even when no view holds focus.
   const held = !!dialog || menuOpen || teamOpen || !!fileRef || !!skillFile;
   const wanted = useMemo(() => {
-    const base = held || settingsAt || !inMain ? activeChords(overrides, ALWAYS) : activeChords(overrides);
+    const base = held || settingsAt ? activeChords(overrides, ALWAYS) : inMain ? activeChords(overrides) : activeChords(overrides, atHome ? OUTSIDE : ALWAYS);
     return escapeActive ? [...base, 'Escape'] : base;
-  }, [held, settingsAt, inMain, overrides, escapeActive]);
+  }, [held, settingsAt, inMain, atHome, overrides, escapeActive]);
   useEffect(() => {
     // Every chord here holds ⌘/Ctrl or ⌥/Alt; those with ⌘/Ctrl also work from a text field, where ⌥ types a character.
     configureShortcuts(recording ? [] : wanted, !!recording, recording ? [] : wanted.filter(chord => chord.split('+').includes('Mod')));
@@ -284,6 +289,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const homeCount = useMemo(() => (allWorkstreams ?? []).filter(outstanding).length, [allWorkstreams]);
   const onOpenFolder = useCallback((id: string) => { onCloseSettings(); actions.openFolder(id); }, [onCloseSettings, actions]);
   const onOpenWorkstream = useCallback((id: string) => { onCloseSettings(); actions.open(id); }, [onCloseSettings, actions]);
+  const onHome = useCallback(() => { onCloseSettings(); actions.goHome(); }, [onCloseSettings, actions]);
   const onToggleSettings = useCallback(() => (settingsAt ? onCloseSettings() : openSettings('general')), [settingsAt, onCloseSettings, openSettings]);
   const onRenameFolder = useCallback((item: Folder) => setDialog({kind: 'renameFolder', folder: item}), []);
   const onRemoveFolder = useCallback((item: Folder) => setDialog({kind: 'removeFolder', folder: item}), []);
@@ -299,8 +305,9 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   if (!snapshot) body = <Centered>{status === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</Centered>;
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
-  } else if (!snapshot.folders.length || !folder) body = <NoFolder onAdd={browseFolders} />;
-  else {
+  } else if (atHome) {
+    body = <Home folders={snapshot.folders} workstreams={snapshot.workstreams} onOpen={onOpenWorkstream} onMarkRead={onMarkAllRead} onAddFolder={browseFolders} />;
+  } else if (folder) {
     body = <View style={styles.workspace}>
       <Sidebar folder={folder} workstreams={folderWorkstreams} currentId={workstream?.id ?? null} width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
         providers={snapshot.providers} current={workstream} newTip={tip('New workstream', 'workstream.new')}
@@ -345,16 +352,17 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     ? {opacity: settingsProgress}
     : {opacity: settingsProgress, transform: [{scale: settingsScale}, {translateY: settingsTranslateY}]};
 
-  const crumbs = settingsAt ? ['Settings'] : inMain ? [folder!.name, ...(workstream ? [workstream.name] : [])] : [];
+  const crumbs = settingsAt ? ['Settings'] : inMain && folder ? [folder.name, ...(workstream ? [workstream.name] : [])] : atHome ? ['Home'] : [];
   const railShown = !!snapshot && !connect;
 
   return <View style={styles.root}>
-    <TitleBar crumbs={crumbs} dot={homeDot} count={homeCount} notice={notice}
+    <TitleBar crumbs={crumbs} dot={homeDot} count={homeCount} notice={notice} home={atHome && !settingsAt}
+      homeTip="Home" onHome={railShown ? onHome : undefined}
       panelTip={tip('Show team panel', 'threads.toggle')}
       update={update} onUpdate={() => openSettings('updates')}
       onTogglePanel={inMain && !settingsAt && workstream && !panelOpen ? () => setPanelOpen(true) : undefined} />
     <View style={styles.body}>
-      {railShown && <Rail folders={snapshot.folders} workstreams={snapshot.workstreams} currentId={settingsAt ? null : folder?.id ?? null}
+      {railShown && <Rail folders={snapshot.folders} workstreams={snapshot.workstreams} currentId={settingsAt || atHome ? null : folder?.id ?? null}
         settingsOpen={!!settingsAt} userName={settings.userName} addTip={tip('Add folder', 'folder.add')} settingsTip={tip('Settings', 'settings.open')}
         onOpen={onOpenFolder} onAdd={browseFolders} onSettings={onToggleSettings} onProfile={onEditProfile}
         onRename={onRenameFolder} onMarkRead={onMarkAllRead} onRemove={onRemoveFolder} onMenu={setMenuOpen} />}
