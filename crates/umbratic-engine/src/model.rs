@@ -406,7 +406,7 @@ impl Default for Settings {
         Settings {
             theme: Theme::System,
             send_with_enter: true,
-            review_rounds: 3,
+            review_rounds: 2,
             max_workers: 3,
             access: Access::Auto,
             check_updates: true,

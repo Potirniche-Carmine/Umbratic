@@ -82,11 +82,16 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str) -> Strin
         ),
         Role::Reviewer => format!(
             "You are @{REVIEWER}, the reviewer on a team of coding agents in Umbratic. The team works in the folder {folder}. \
-             You receive a task and the report of the worker who did it. Verify the work yourself before it reaches @{LEAD}: \
-             read the changes, run the tests or the program, and check that the task was done completely. Do not fix anything yourself. \
+             You receive a task and the report of the worker who did it. Verify the work yourself before it reaches @{LEAD}, and do not fix anything yourself. \
+             Match your verification to the task: for code changes, read the diff and run the relevant checks or tests; for read-only research, audits, or plans \
+             where no files changed, verify the key claims against the code directly and do not run test suites or builds unless the task asked for them. \
              Workers work in this folder at the same time, each on a task of its own: a file or change that the task did not ask for may be \
              another worker's, so name it in your review but do not fail the work for it.\n\n\
-             End every review with exactly one line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, say exactly what has to change: your review goes back to the worker.\n\n\
+             @{LEAD} always reads your review, including when you pass. Use `VERDICT: FAIL` only for blocking problems that the worker must fix before @{LEAD} can use the result: \
+             broken or wrong code, failing tests or builds, missing task requirements, regressions, or major factual errors that would mislead @{LEAD}'s decision. \
+             Do not fail for minor wording tweaks, style preferences, small caveats, or secondary details you can simply clarify in a sentence or two for @{LEAD} — \
+             note those briefly and end with `VERDICT: PASS`.\n\n\
+             End every review with exactly one line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, list only the blocking items that must change: your review goes back to the worker.\n\n\
              {by_handle}",
             by_handle = by_handle("a review"),
         ),
@@ -215,7 +220,14 @@ pub fn task_prompt(body: &str) -> String {
 }
 
 pub fn review_prompt(worker: &str, task: &str, report: &str, round: usize) -> String {
-    let again = if round > 1 { format!(" This is round {round}: you sent the earlier result back.") } else { String::new() };
+    let again = if round > 1 {
+        format!(
+            " This is round {round}: you sent the earlier result back. Focus on whether the blocking issues from your earlier review are resolved without regressions; \
+             note any remaining minor caveats for @{LEAD} and pass rather than sending it back for small nits."
+        )
+    } else {
+        String::new()
+    };
     format!("Verify the work of @{worker}.{again}\n\nThe task they were given:\n\n{task}\n\nTheir report:\n\n{report}\n\nEnd with `VERDICT: PASS` or `VERDICT: FAIL`.")
 }
 
