@@ -1,9 +1,9 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
-import {noFocusRing} from './host';
+import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
@@ -57,21 +57,69 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
   return <View accessibilityRole="radiogroup" style={styles.choices}>
     {choices.map((choice, index) => {
       const label = chosen(choice.label);
+      const isRecommended = recommended(choice.label);
       const taken = answer !== null && label === answer.trim();
       const dim = !open && !taken;
       return <Hoverable key={index} accessibilityRole="radio" accessibilityLabel={[choice.label, choice.detail].filter(Boolean).join('. ')}
         accessibilityState={{checked: taken, disabled: !open}} disabled={!open} onPress={() => onChoose?.(label)}
-        style={({hovered, pressed}) => [styles.choice, index > 0 && styles.choiceRule, open && hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-        <View style={styles.choiceWords}>
-          <Text selectable={false} style={[styles.choiceText, dim && {color: colors.muted}]}>
-            {label}{recommended(choice.label) ? <Text style={styles.choiceNote}>{'  Recommended'}</Text> : null}
-          </Text>
-          {choice.detail ? <Text selectable={false} style={[styles.choiceDetail, dim && {color: colors.faint}]}>{choice.detail}</Text> : null}
-        </View>
-        {taken ? <Icon name="check" color={colors.text} size={14} stroke={2} /> : null}
+        style={({hovered, pressed}) => [
+          styles.choice,
+          index > 0 && styles.choiceRule,
+          taken && styles.choiceTaken,
+          open && hovered && {backgroundColor: colors.fill},
+          pressed && {opacity: 0.72},
+        ]}>
+        {({hovered}) => <>
+          <View style={styles.choiceMark}>
+            <CircleFill size={16} fill={taken ? colors.ink : 'transparent'}
+              stroke={taken ? colors.ink : open && hovered ? colors.text : dim ? colors.hairline : colors.faint} strokeWidth={1.5}>
+              {taken ? <Icon name="check" color={colors.onInk} size={10} stroke={2.6} /> : null}
+            </CircleFill>
+          </View>
+          <View style={styles.choiceWords}>
+            <View style={styles.choiceHead}>
+              <Text selectable={false} style={[styles.choiceText, taken && styles.choiceTextTaken, dim && {color: colors.muted}]}>
+                {label}
+              </Text>
+              {isRecommended ? <View style={[styles.choiceBadge, dim && styles.choiceBadgeDim]}>
+                <Text selectable={false} style={[styles.choiceBadgeText, dim && {color: colors.muted}]}>Recommended</Text>
+              </View> : null}
+            </View>
+            {choice.detail ? <Text selectable={false} style={[styles.choiceDetail, dim && {color: colors.faint}]}>{choice.detail}</Text> : null}
+          </View>
+        </>}
       </Hoverable>;
     })}
   </View>;
+}
+
+/** Hover-revealed button that copies an entire chat message (all paragraphs and code blocks) in one click. */
+function MessageCopyButton({body, onKeepVisible, floating}: {
+  body: string; onKeepVisible: (keep: boolean) => void; floating?: boolean;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useHoverCursor('pointer', hovered);
+  useEffect(() => { onKeepVisible(hovered || copied); }, [hovered, copied, onKeepVisible]);
+  useEffect(() => () => {
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    onKeepVisible(false);
+  }, [onKeepVisible]);
+  const onCopy = () => {
+    copyText(body);
+    setCopied(true);
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1600);
+  };
+  const btn = <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy message" onPress={onCopy} hitSlop={6}
+    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+    style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+    <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={12} />
+    <Text selectable={false} style={[styles.copyBtnText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
+  </Pressable>;
+  return floating ? <View style={styles.floatingCopy}>{btn}</View> : btn;
 }
 
 /**
@@ -86,20 +134,26 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
 }) {
   const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [keepCopy, setKeepCopy] = useState(false);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
   const person = userName?.trim() || 'You';
   const sender = author?.name ?? person;
   const asked = author && message.kind === 'message' ? question(message.body) : null;
   const above = first ? 0 : head ? ROW : 8;
-  return <View style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
+  const showCopy = !!message.body && (hovered || keepCopy);
+  return <View {...hoverProps(setHovered)} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
     {head && !first ? <View style={[styles.rail, {top: 0, height: above - 3}]} /> : null}
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}
     {head ? <View style={styles.face}><Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} size={FACE} /></View> : null}
     <View style={styles.content}>
-      {head ? <Text selectable={false} numberOfLines={1} style={styles.header}>
-        <Text style={styles.name}>{sender}</Text>
-      </Text> : null}
+      {head ? <View style={styles.headerRow}>
+        <Text selectable={false} numberOfLines={1} style={styles.header}>
+          <Text style={styles.name}>{sender}</Text>
+        </Text>
+        {showCopy ? <MessageCopyButton body={message.body} onKeepVisible={setKeepCopy} /> : null}
+      </View> : (showCopy ? <MessageCopyButton body={message.body} onKeepVisible={setKeepCopy} floating /> : null)}
       {asked ? <>
         {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
@@ -259,20 +313,30 @@ const useStyles = themed(colors => StyleSheet.create({
   rail: {position: 'absolute', left: FACE / 2 - 0.5, width: 1, backgroundColor: colors.hairline},
   face: {width: GUTTER, paddingTop: 1},
   content: {flex: 1, minWidth: 0},
-  header: {height: 22, marginBottom: 1, fontSize: 13, lineHeight: 22, color: colors.muted},
+  headerRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, height: 22, marginBottom: 2},
+  header: {fontSize: 13, lineHeight: 22, color: colors.muted, flexShrink: 1},
   name: {fontSize: 15, fontWeight: '600', color: colors.text},
+  copyBtn: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 22, borderRadius: 6, flexShrink: 0},
+  copyBtnText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
+  floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
-  askAfter: {marginTop: 12},
-  choices: {alignSelf: 'flex-start', minWidth: 280, maxWidth: 560, marginTop: 8, borderRadius: 10, overflow: 'hidden',
+  askAfter: {marginTop: 14},
+  choices: {width: '100%', maxWidth: 620, marginTop: 10, borderRadius: 12, overflow: 'hidden',
     backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
-  choice: {flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 38, paddingHorizontal: 12, paddingVertical: 8},
+  choice: {flexDirection: 'row', alignItems: 'flex-start', gap: 11, paddingHorizontal: 14, paddingVertical: 11},
   choiceRule: {borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
-  choiceWords: {flex: 1, minWidth: 0},
-  choiceText: {fontSize: 14, lineHeight: 20, color: colors.text},
-  choiceNote: {fontSize: 12.5, color: colors.muted},
-  choiceDetail: {fontSize: 13, lineHeight: 18, color: colors.muted, marginTop: 1},
+  choiceTaken: {backgroundColor: colors.fill},
+  choiceMark: {width: 16, height: 16, marginTop: 2, alignItems: 'center', justifyContent: 'center', flexShrink: 0},
+  choiceWords: {flex: 1, minWidth: 0, gap: 3},
+  choiceHead: {flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8},
+  choiceText: {fontSize: 14, lineHeight: 20, fontWeight: '500', color: colors.text, flexShrink: 1},
+  choiceTextTaken: {fontWeight: '600'},
+  choiceBadge: {backgroundColor: colors.mention, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1.5},
+  choiceBadgeDim: {backgroundColor: colors.tag},
+  choiceBadgeText: {fontSize: 11, lineHeight: 15, fontWeight: '600', color: colors.link},
+  choiceDetail: {fontSize: 13, lineHeight: 19, color: colors.secondary},
   // A line down from the face of the message that set the team to work, with a node on it for each step.
   steps: {marginLeft: FACE / 2 - 0.5, paddingTop: 8, paddingLeft: GUTTER - FACE / 2 - 0.5, borderLeftWidth: 1, borderColor: colors.hairline},
   step: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, alignSelf: 'flex-start', maxWidth: '100%'},

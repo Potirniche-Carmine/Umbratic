@@ -86,6 +86,12 @@ export function userHandle(userName?: string): string {
 /** A handle as it stands on its ground: with a space at each end that does not break from it. */
 export const mentioned = (handle: string) => `\u00a0${handle}\u00a0`;
 
+function hasWebSelection(): boolean {
+  if (!web) return false;
+  const scope = globalThis as {getSelection?: () => {toString(): string} | null};
+  return (scope.getSelection?.()?.toString().length ?? 0) > 0;
+}
+
 /** Inline clickable file reference with pointer cursor, hover underline/tint, and instant press feedback. */
 export function FileLink({code, onPress, style}: {code: string; onPress: (path: string) => void; style?: StyleProp<TextStyle>}) {
   const styles = useStyles();
@@ -99,7 +105,7 @@ export function FileLink({code, onPress, style}: {code: string; onPress: (path: 
   const webPress: object = web
     ? {onPointerDown: () => setPressed(true), onPointerUp: () => setPressed(false), onPointerCancel: () => setPressed(false)}
     : {};
-  return <Text {...hoverProps(onHover)} {...webPress} onPress={() => onPress(code)}
+  return <Text {...hoverProps(onHover)} {...webPress} onPress={() => { if (!hasWebSelection()) onPress(code); }}
     onPressIn={() => setPressed(true)} onPressOut={() => setPressed(false)}
     accessibilityRole="link" accessibilityLabel={`Open ${code}`}
     style={[styles.file, style, cursorStyle('pointer'), hovered && styles.fileHovered, pressed && styles.filePressed]}>
@@ -120,7 +126,7 @@ function MentionLink({label, handle, onPress}: {label: string; handle: string; o
   const webPress: object = web
     ? {onPointerDown: () => setPressed(true), onPointerUp: () => setPressed(false), onPointerCancel: () => setPressed(false)}
     : {};
-  return <Text {...hoverProps(onHover)} {...webPress} onPress={() => onPress(handle)}
+  return <Text {...hoverProps(onHover)} {...webPress} onPress={() => { if (!hasWebSelection()) onPress(handle); }}
     onPressIn={() => setPressed(true)} onPressOut={() => setPressed(false)}
     accessibilityRole="button" accessibilityLabel={`Inspect ${handle}`}
     style={[styles.mention, cursorStyle('pointer'), hovered && styles.mentionHovered, pressed && styles.filePressed]}>
