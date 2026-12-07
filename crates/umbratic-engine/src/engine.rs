@@ -5,7 +5,7 @@
 //! first of them is shown to the person at once; a worker's report goes to the reviewer until the reviewer passes
 //! it; all results of a round go back to the lead together; a reply with no task in it is the answer.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,7 +52,8 @@ struct KeptContext {
 
 pub struct Engine {
     /// The data folder: the one place Umbratic keeps anything.
-    data: PathBuf,
+    data_display: String,
+    home: String,
     store: Store,
     ask_shell: bool,
     /// Where the CLIs are looked for. Known once the engine has looked for them, which every request waits for.
@@ -222,7 +223,8 @@ impl Engine {
         std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
         only_mine(data);
         Ok(Arc::new(Engine {
-            data: data.to_owned(),
+            data_display: data.display().to_string(),
+            home: providers::home().display().to_string(),
             store: Store::open(&data.join("umbratic.sqlite"))?,
             ask_shell,
             paths: tokio::sync::OnceCell::new(),
@@ -286,7 +288,17 @@ impl Engine {
 
     fn emit<T: Serialize>(&self, event: &str, data: &T) {
         // Nobody listening is not an error: the windows may all be closed while a team works.
-        let _ = self.events.send(json!({"event": event, "data": data}).to_string());
+        if self.events.receiver_count() == 0 {
+            return;
+        }
+        #[derive(Serialize)]
+        struct Envelope<'a, T: Serialize> {
+            event: &'a str,
+            data: &'a T,
+        }
+        if let Ok(line) = serde_json::to_string(&Envelope { event, data }) {
+            let _ = self.events.send(line);
+        }
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
@@ -295,26 +307,14 @@ impl Engine {
         providers::context_window_for(provider, model, catalog)
     }
 
-    fn context_for(&self, workstream_id: &str, lead: &Agent) -> ContextUsage {
-        let fallback_window = self.context_window(lead.provider, &lead.model);
-        let has_session = self.store.has_session(workstream_id, LEAD, lead.provider).unwrap_or(false)
-            || held(&self.handoffs).contains_key(workstream_id);
-        let contexts = held(&self.contexts);
-        if let Some(kept) = contexts.get(workstream_id) {
-            if kept.provider == lead.provider {
-                let mut usage = kept.usage.clone();
-                if usage.window == 0 || kept.model != lead.model {
-                    usage.window = fallback_window;
-                }
-                usage.has_session = has_session || usage.has_session;
-                return usage;
-            }
-        }
-        ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
-    }
-
     fn emit_context(&self, workstream_id: &str, context: &ContextUsage) {
-        self.emit("context", &json!({"workstreamId": workstream_id, "context": context}));
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ContextEvent<'a> {
+            workstream_id: &'a str,
+            context: &'a ContextUsage,
+        }
+        self.emit("context", &ContextEvent { workstream_id, context });
     }
 
     fn record_lead_usage(&self, workstream_id: &str, lead: &Agent, reported: TurnUsage) {
@@ -350,16 +350,35 @@ impl Engine {
     }
 
     fn snapshot(&self) -> Answer<Snapshot> {
-        let working: Vec<String> = held(&self.runs).keys().cloned().collect();
-        let settings = self.settings()?;
-        let workstreams: Vec<Workstream> = self
-            .store
-            .workstreams()?
-            .into_iter()
+        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        let working: HashSet<String> = held(&self.runs).keys().cloned().collect();
+        let providers = held(&self.providers).clone();
+        let connected_list = connected(&providers);
+        let handoffs = held(&self.handoffs);
+        let contexts = held(&self.contexts);
+        let workstreams: Vec<Workstream> = data
+            .workstreams
+            .iter()
             .map(|stored| {
-                let team = self.seated(&stored.team, settings.max_workers);
+                let team = auto::seated(&stored.team, &connected_list, data.settings.max_workers);
                 let seated_agents = agents(&team, providers::agent_name);
-                let context = seated_agents.first().map(|lead| self.context_for(&stored.id, lead));
+                let context = seated_agents.first().map(|lead| {
+                    let catalog = providers.iter().find(|known| known.id == lead.provider).map(|known| known.models.as_slice()).unwrap_or_default();
+                    let fallback_window = providers::context_window_for(lead.provider, &lead.model, catalog);
+                    let has_session = data.lead_sessions.get(&stored.id).is_some_and(|provider| provider == lead.provider.as_str())
+                        || handoffs.contains_key(&stored.id);
+                    if let Some(kept) = contexts.get(&stored.id) {
+                        if kept.provider == lead.provider {
+                            let mut usage = kept.usage.clone();
+                            if usage.window == 0 || kept.model != lead.model {
+                                usage.window = fallback_window;
+                            }
+                            usage.has_session = has_session || usage.has_session;
+                            return usage;
+                        }
+                    }
+                    ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
+                });
                 let saved = (stored.team.auto.is_some() && stored.team.customized).then(|| SavedSeats {
                     lead: stored.team.lead.clone(),
                     workers: stored.team.workers.clone(),
@@ -368,23 +387,25 @@ impl Engine {
                 Workstream {
                     working: working.contains(&stored.id),
                     team: Team { agents: seated_agents, access: team.access, auto: team.auto, saved },
-                    id: stored.id,
-                    folder_id: stored.folder_id,
-                    name: stored.name,
+                    id: stored.id.clone(),
+                    folder_id: stored.folder_id.clone(),
+                    name: stored.name.clone(),
                     unread: stored.unread,
                     context,
                 }
             })
             .collect();
-        let current = self.store.setting(CURRENT)?.filter(|id| workstreams.iter().any(|workstream| &workstream.id == id));
+        drop(contexts);
+        drop(handoffs);
+        let current = data.current.as_ref().filter(|id| workstreams.iter().any(|workstream| &workstream.id == *id)).cloned();
         Ok(Snapshot {
-            providers: held(&self.providers).clone(),
-            folders: self.store.folders()?,
+            providers,
+            folders: data.folders.clone(),
             workstreams,
             current,
-            settings,
-            home: providers::home().display().to_string(),
-            data: self.data.display().to_string(),
+            settings: data.settings.clone(),
+            home: self.home.clone(),
+            data: self.data_display.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         })
     }
@@ -431,6 +452,28 @@ impl Engine {
 
     /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.
     pub async fn call(self: &Arc<Self>, method: &str, params: &Value) -> Answer {
+        // Pure local reads do not touch CLI paths or provider status, so answer them without waiting on CLI detection.
+        match method {
+            "browse" => return answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
+            "files.read" => {
+                let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
+                let path: String = given(params, "path")?;
+                return answer(read_file(Path::new(&folder.path), &path)?);
+            }
+            "steps" => {
+                return answer(self.store.steps(&given::<String>(params, "workstreamId")?, &given::<String>(params, "runId")?, &given::<String>(params, "handle")?)?);
+            }
+            "workstreams.open" => {
+                let id: String = given(params, "id")?;
+                let opened = self.store.open_workstream(&id, CURRENT)?;
+                if opened.changed && self.paths.initialized() {
+                    self.changed();
+                }
+                let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.workstream_id == id).cloned().collect();
+                return Ok(json!({"messages": opened.messages, "activity": activity, "last": opened.last}));
+            }
+            _ => {}
+        }
         let paths = self.ready().await;
         match method {
             "snapshot" => answer(self.snapshot()?),
@@ -496,12 +539,6 @@ impl Engine {
                 Ok(Value::Null)
             }
             "settings.set" => answer(self.set_settings(params)?),
-            "browse" => answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
-            "files.read" => {
-                let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
-                let path: String = given(params, "path")?;
-                answer(read_file(Path::new(&folder.path), &path)?)
-            }
             "folders.add" => {
                 let path: String = given(params, "path")?;
                 let place = Path::new(&path);
@@ -600,15 +637,6 @@ impl Engine {
                     snap.workstreams.into_iter().find(|workstream| workstream.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())?;
                 answer(workstream)
             }
-            "workstreams.open" => {
-                let id: String = given(params, "id")?;
-                let messages = self.store.messages(&self.store.workstream(&id)?.id)?;
-                self.store.set_setting(CURRENT, &id)?;
-                self.store.mark_read(&id)?;
-                self.changed();
-                let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.workstream_id == id).cloned().collect();
-                Ok(json!({"messages": messages, "activity": activity, "last": self.store.last_steps(&id)?}))
-            }
             "workstreams.read" => {
                 self.store.mark_read(&given::<String>(params, "id")?)?;
                 self.changed();
@@ -616,9 +644,6 @@ impl Engine {
             }
             "workstreams.compact" => answer(self.compact_workstream(&given::<String>(params, "id")?, paths).await?),
             "workstreams.newSession" => answer(self.new_session(&given::<String>(params, "id")?)?),
-            "steps" => {
-                answer(self.store.steps(&given::<String>(params, "workstreamId")?, &given::<String>(params, "runId")?, &given::<String>(params, "handle")?)?)
-            }
             "send" => answer(self.send(&given::<String>(params, "workstreamId")?, &given::<String>(params, "body")?)?),
             "stop" => {
                 self.stop(&given::<String>(params, "workstreamId")?, true).await;
@@ -1163,15 +1188,24 @@ impl Engine {
                     return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
                 }
             };
+            // A worker asking the lead a question goes straight back to the lead without going through the reviewer.
+            if agent.role == Role::Worker && team::asks_lead(&report) {
+                self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
+                return Outcome { handle, report: Ok(report), checked: Checked::AskedLead };
+            }
             let Some(reviewer) = reviewer else {
                 self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
                 return Outcome { handle, report: Ok(report), checked: Checked::NotAsked };
             };
-            // A worker who answers the reviewer that the task itself has to change goes back to whoever gave it, with
-            // the review.
-            if let Some(review) = sent_back.take().filter(|_| team::blocked(&report)) {
+            // A worker who says the task itself has to change goes straight back to whoever gave it (carrying the prior
+            // review when sent back by the reviewer).
+            if team::blocked(&report) {
                 self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
-                return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(Verdict::Fail, review, round - 1) };
+                let checked = match sent_back.take() {
+                    Some(review) => Checked::Reviewed(Verdict::Fail, review, round - 1),
+                    None => Checked::NotAsked,
+                };
+                return Outcome { handle, report: Ok(report), checked };
             }
             self.say(context, &handle, &[reviewer.handle.as_str()], MessageKind::Report, false, &report, None);
             let review = match self.turn(context, reviewer, &team::review_prompt(&handle, &task.body, &report, round)).await {
@@ -1672,36 +1706,50 @@ fn join_normalized(root: &Path, rel: &str) -> PathBuf {
 
 /// Bounded breadth-first search inside `root` for a file matching a bare filename or relative path suffix (e.g. `App.tsx`).
 fn find_in_workspace(root: &Path, normalized: &str) -> Option<PathBuf> {
-    let suffix = format!("/{normalized}");
-    let suffix_lower = suffix.to_ascii_lowercase();
+    let target_name = normalized.rsplit('/').next().unwrap_or(normalized);
+    let multi_segment = normalized.contains('/');
+    let suffix = multi_segment.then(|| format!("/{normalized}"));
+    let suffix_lower = suffix.as_ref().map(|s| s.to_ascii_lowercase());
     let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
     let mut visited = 0usize;
     let mut fallback: Option<PathBuf> = None;
 
     while let Some((dir, rel_dir, depth)) = queue.pop_front() {
         let Ok(listing) = std::fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<_> = listing.filter_map(Result::ok).collect();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
+        let mut entries: Vec<_> = listing.filter_map(Result::ok).map(|entry| (entry.file_name(), entry)).collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (raw_name, entry) in entries {
             visited += 1;
             if visited > MAX_SEARCH_ENTRIES {
                 return fallback;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let path = entry.path();
             let Ok(file_type) = entry.file_type() else { continue };
-            let rel = if rel_dir.is_empty() { name.clone() } else { format!("{rel_dir}/{name}") };
+            let name = raw_name.to_string_lossy();
             if file_type.is_dir() {
-                if depth < MAX_SEARCH_DEPTH && !SKIP_DIRS.contains(&name.as_str()) {
-                    queue.push_back((path, rel, depth + 1));
+                if depth < MAX_SEARCH_DEPTH && !SKIP_DIRS.contains(&name.as_ref()) {
+                    let rel = if rel_dir.is_empty() { name.into_owned() } else { format!("{rel_dir}/{name}") };
+                    queue.push_back((entry.path(), rel, depth + 1));
                 }
             } else if file_type.is_file() {
-                let candidate = format!("/{rel}");
-                if candidate.ends_with(&suffix) {
-                    return Some(path);
+                // Skip non-matching filenames before allocating relative paths or lowercasing.
+                if !name.eq_ignore_ascii_case(target_name) {
+                    continue;
                 }
-                if fallback.is_none() && candidate.to_ascii_lowercase().ends_with(&suffix_lower) {
-                    fallback = Some(path);
+                if !multi_segment {
+                    if name == target_name {
+                        return Some(entry.path());
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(entry.path());
+                    }
+                    continue;
+                }
+                let candidate = if rel_dir.is_empty() { format!("/{name}") } else { format!("/{rel_dir}/{name}") };
+                if suffix.as_ref().is_some_and(|s| candidate.ends_with(s)) {
+                    return Some(entry.path());
+                }
+                if fallback.is_none() && suffix_lower.as_ref().is_some_and(|s| candidate.to_ascii_lowercase().ends_with(s)) {
+                    fallback = Some(entry.path());
                 }
             }
         }
@@ -1769,8 +1817,30 @@ fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
     if truncated {
         bytes.truncate(MAX_FILE_BYTES);
     }
-    let content = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
-    let lines = if content.is_empty() { 0 } else { content.split('\n').count() };
+    // Single-pass CR/CRLF normalization only when `\r` is present; otherwise take UTF-8 ownership with zero copies.
+    if bytes.contains(&b'\r') {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' {
+                out.push(b'\n');
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        bytes = out;
+    }
+    let content = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    let lines = if content.is_empty() { 0 } else { content.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1 };
     Ok(FileView { path: full_path, relative_path, name, content, lines, truncated, binary: false, size })
 }
 

@@ -17,27 +17,33 @@ export type HoverableProps = Omit<PressableProps, 'style' | 'children'> & {
   children?: ReactNode | ((state: {hovered: boolean; pressed: boolean}) => ReactNode);
 };
 
-const PlainHoverable = forwardRef<View, HoverableProps>(function PlainHoverable({style, children, ...props}, ref) {
-  const [hovered, setHovered] = useState(false);
-  const [pressed, setPressed] = useState(false);
+const PlainHoverable = forwardRef<View, HoverableProps>(function PlainHoverable({style, children, onHoverIn, onHoverOut, onPressIn, onPressOut, ...props}, ref) {
+  const [bits, setBits] = useState(0);
+  const hovered = (bits & 1) !== 0;
+  const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered && !props.disabled);
   return <Pressable ref={ref} {...noFocusRing} {...props}
-    onHoverIn={event => { setHovered(true); props.onHoverIn?.(event); }} onHoverOut={event => { setHovered(false); props.onHoverOut?.(event); }}
-    onPressIn={event => { setPressed(true); props.onPressIn?.(event); }} onPressOut={event => { setPressed(false); props.onPressOut?.(event); }}
+    onHoverIn={event => { setBits(b => b | 1); onHoverIn?.(event); }}
+    onHoverOut={event => { setBits(b => b & ~1); onHoverOut?.(event); }}
+    onPressIn={event => { setBits(b => b | 2); onPressIn?.(event); }}
+    onPressOut={event => { setBits(b => b & ~2); onPressOut?.(event); }}
     style={[cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed})]}>
     {typeof children === 'function' ? children({hovered, pressed}) : children}
   </Pressable>;
 });
 
-const SpringHoverable = forwardRef<View, HoverableProps & {press: number}>(function SpringHoverable({style, press, children, ...props}, ref) {
-  const [hovered, setHovered] = useState(false);
-  const [pressed, setPressed] = useState(false);
+const SpringHoverable = forwardRef<View, HoverableProps & {press: number}>(function SpringHoverable({style, press, children, onHoverIn, onHoverOut, onPressIn, onPressOut, ...props}, ref) {
+  const [bits, setBits] = useState(0);
+  const hovered = (bits & 1) !== 0;
+  const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered && !props.disabled);
   const active = pressed && !props.disabled;
   const scale = useSpring(active ? press : 1, active ? SPRING.pressIn : SPRING.pressOut, NATIVE_DRIVER);
   return <AnimatedPressable ref={ref} {...noFocusRing} {...props}
-    onHoverIn={event => { setHovered(true); props.onHoverIn?.(event); }} onHoverOut={event => { setHovered(false); props.onHoverOut?.(event); }}
-    onPressIn={event => { setPressed(true); props.onPressIn?.(event); }} onPressOut={event => { setPressed(false); props.onPressOut?.(event); }}
+    onHoverIn={event => { setBits(b => b | 1); onHoverIn?.(event); }}
+    onHoverOut={event => { setBits(b => b & ~1); onHoverOut?.(event); }}
+    onPressIn={event => { setBits(b => b | 2); onPressIn?.(event); }}
+    onPressOut={event => { setBits(b => b & ~2); onPressOut?.(event); }}
     style={[cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed}), {transform: [{scale}]}]}>
     {typeof children === 'function' ? children({hovered, pressed}) : children}
   </AnimatedPressable>;
@@ -54,15 +60,24 @@ export const Hoverable = forwardRef<View, HoverableProps>(function Hoverable(pro
     : <PlainHoverable ref={ref} {...props} />;
 });
 
-/** A chevron that nudges slightly right on hover to show a row or card is clickable. */
-export function AnimatedChevron({hovered, color, activeColor, size = 13, stroke = 1.8}: {
-  hovered: boolean; color: string; activeColor?: string; size?: number; stroke?: number;
+function AnimatedChevronActive({hovered, color, activeColor, size, stroke}: {
+  hovered: boolean; color: string; activeColor?: string; size: number; stroke: number;
 }) {
   const reduced = useReducedMotion();
   const shift = useSpring(hovered && !reduced ? 2 : 0, 0.2, NATIVE_DRIVER);
   return <Animated.View style={reduced ? undefined : {transform: [{translateX: shift}]}}>
     <Icon name="chevronRight" color={hovered && activeColor ? activeColor : color} size={size} stroke={stroke} />
   </Animated.View>;
+}
+
+/** A chevron that nudges slightly right on hover to show a row or card is clickable. */
+export function AnimatedChevron({hovered, color, activeColor, size = 13, stroke = 1.8}: {
+  hovered: boolean; color: string; activeColor?: string; size?: number; stroke?: number;
+}) {
+  const engaged = useRef(hovered);
+  if (hovered) engaged.current = true;
+  if (!engaged.current) return <Icon name="chevronRight" color={color} size={size} stroke={stroke} />;
+  return <AnimatedChevronActive hovered={hovered} color={color} activeColor={activeColor} size={size} stroke={stroke} />;
 }
 
 /** A button with a word on it. `primary` is black with white text, as the send button; `quiet` has no fill. */

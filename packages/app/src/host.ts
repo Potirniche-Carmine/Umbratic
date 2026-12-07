@@ -24,9 +24,28 @@ export const noFocusRing: object = desktop ? {enableFocusRing: false} : {};
 /** Room the title bar leaves at its left: the traffic lights macOS draws there, or a margin on Windows and in a browser. */
 export const TITLE_INSET = macos ? 78 : 14;
 
+let savedDragRegion: [number, number, number, number] = [0, 0, 0, 0];
+let dragSuspended = 0;
+
 /** Tells the host which rectangle of the window drags it: the empty stretch of the title bar. */
 export function setDragRegion(x: number, y: number, width: number, height: number) {
-  window_?.setDragRegion(x, y, width, height);
+  savedDragRegion = [x, y, width, height];
+  if (dragSuspended === 0) window_?.setDragRegion(x, y, width, height);
+}
+
+/**
+ * Temporarily hides the native title-bar drag region while an overlay (such as the file viewer, a dialog or a menu)
+ * sits over the window, so controls near the top edge receive clicks instead of being swallowed by the drag band.
+ */
+export function useSuspendDragRegion(active: boolean) {
+  useEffect(() => {
+    if (!active || !desktop) return;
+    if (dragSuspended++ === 0) window_?.setDragRegion(0, 0, 0, 0);
+    return () => {
+      dragSuspended = Math.max(0, dragSuspended - 1);
+      if (dragSuspended === 0) window_?.setDragRegion(...savedDragRegion);
+    };
+  }, [active]);
 }
 
 /** Tells the Windows host that the initial React tree has painted so it can uncloak without a white/black flash. */
@@ -69,9 +88,15 @@ export function lockDragCursor(kind: CursorKind | null) {
   }
 }
 
+const CURSOR_STYLES: Record<CursorKind, ViewStyle> = {
+  default: (macos || web ? {cursor: 'default'} : {}) as ViewStyle,
+  pointer: (macos || web ? {cursor: 'pointer'} : {}) as ViewStyle,
+  'col-resize': (macos || web ? {cursor: 'col-resize'} : {}) as ViewStyle,
+};
+
 /** Style prop for hover cursors on macOS and web. The desktop hosts also hold the cursor themselves, by useHoverCursor. */
 export function cursorStyle(kind: CursorKind): ViewStyle {
-  return macos || web ? ({cursor: kind} as ViewStyle) : {};
+  return CURSOR_STYLES[kind];
 }
 
 /**

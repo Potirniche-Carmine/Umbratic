@@ -13,10 +13,23 @@ export const MOST_WORKERS = 8;
 
 export const SPEEDS: {id: Speed; label: string}[] = [{id: 'fast', label: 'Fast'}, {id: 'balanced', label: 'Balanced'}, {id: 'thorough', label: 'Thorough'}];
 
+const ROLE_LABELS: Record<string, string> = {
+  lead: 'Lead',
+  reviewer: 'Reviewer',
+  'worker-1': 'Worker 1',
+  'worker-2': 'Worker 2',
+  'worker-3': 'Worker 3',
+  'worker-4': 'Worker 4',
+  'worker-5': 'Worker 5',
+  'worker-6': 'Worker 6',
+  'worker-7': 'Worker 7',
+  'worker-8': 'Worker 8',
+};
+
 /** "Lead", "Worker 1", "Reviewer": the tag beside an agent's name, from its handle. */
 export function roleLabel(handle: string): string {
-  if (handle === 'lead') return 'Lead';
-  if (handle === 'reviewer') return 'Reviewer';
+  const known = ROLE_LABELS[handle];
+  if (known !== undefined) return known;
   const worker = /^worker-(\d+)$/.exec(handle);
   if (worker) return `Worker ${worker[1]}`;
   return handle;

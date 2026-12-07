@@ -183,7 +183,7 @@ impl Paths {
 
     /// Runs a short command to its end: whether it succeeded, and what it printed.
     async fn output(&self, program: &Path, arguments: &[&str], limit: Duration) -> Option<(bool, String)> {
-        let run = self.command(program).args(arguments).output();
+        let run = self.command(program).args(arguments).stderr(Stdio::null()).output();
         let output = tokio::time::timeout(limit, run).await.ok()?.ok()?;
         Some((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
     }
@@ -206,24 +206,44 @@ async fn shell_path() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
-async fn shell_path() -> Vec<PathBuf> {
-    // Re-read User and Machine PATH from the Windows environment so newly installed CLIs are found without restarting.
-    let mut command = Command::new("powershell.exe");
+async fn reg_path(key: &str) -> String {
+    let mut command = Command::new("reg");
     command
-        .env_remove("PSModulePath")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine')",
-        ])
+        .args(["query", key, "/v", "Path"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .creation_flags(0x0800_0000);
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), command.output()).await else { return Vec::new() };
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(3), command.output()).await else { return String::new() };
     let text = String::from_utf8_lossy(&output.stdout);
-    std::env::split_paths(text.trim()).collect()
+    // `reg query` prints `    Path    REG_EXPAND_SZ    <value>`.
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("Path").or_else(|| trimmed.strip_prefix("PATH")).or_else(|| trimmed.strip_prefix("path")) {
+            let rest = rest.trim_start();
+            if let Some((_, value)) = rest.split_once(char::is_whitespace) {
+                return value.trim().to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(windows)]
+async fn shell_path() -> Vec<PathBuf> {
+    // Re-read User and Machine PATH from the registry in parallel instead of launching PowerShell.
+    let (user, machine) = tokio::join!(
+        reg_path(r"HKCU\Environment"),
+        reg_path(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+    );
+    let combined = if user.is_empty() {
+        machine
+    } else if machine.is_empty() {
+        user
+    } else {
+        format!("{user};{machine}")
+    };
+    std::env::split_paths(&combined).collect()
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -261,13 +281,24 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     };
     let Some(program) = paths.find(facts.cli) else { return provider };
     provider.installed = true;
-    let (version, listed) = tokio::join!(paths.output(&program, &["--version"], QUICK), models(id, paths, &program));
+    // Run version, model catalog, and auth-status probes concurrently so startup waits for one CLI round-trip, not two.
+    let (version, listed, authed) = tokio::join!(
+        paths.output(&program, &["--version"], QUICK),
+        models(id, paths, &program),
+        async {
+            if matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+                None
+            } else {
+                Some(signed_in_program(id, paths, &program).await)
+            }
+        }
+    );
     // "2.1.337 (Claude Code)", "codex-cli 0.174.0": the number is the version.
     let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
     provider.version = said.map(|line| version_in(&line).unwrap_or(line));
     // Antigravity and Grok Build have no command that says whether they are signed in. Antigravity lists its models
     // only when it is, and Grok Build says so above its list.
-    provider.signed_in = if matches!(id, ProviderId::Antigravity | ProviderId::Grok) { listed.is_some() } else { signed_in(id, paths).await };
+    provider.signed_in = authed.unwrap_or_else(|| listed.is_some());
     provider.models = listed.unwrap_or_default();
     provider
 }
@@ -362,18 +393,22 @@ pub async fn sign_out(id: ProviderId, paths: &Paths) -> Result<(), String> {
     tend(command).await.map_err(|why| format!("{} could not be signed out: {why}", facts.name))
 }
 
-/// Asks a CLI whether it is signed in.
-pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
-    let Some(program) = paths.find(facts(id).cli) else { return false };
+async fn signed_in_program(id: ProviderId, paths: &Paths, program: &Path) -> bool {
     match id {
         // `claude auth status` prints {"loggedIn": true, …}.
         ProviderId::Claude => paths
-            .output(&program, &["auth", "status"], QUICK)
+            .output(program, &["auth", "status"], QUICK)
             .await
             .is_some_and(|(succeeded, text)| serde_json::from_str::<Value>(&text).ok().and_then(|status| status["loggedIn"].as_bool()).unwrap_or(succeeded)),
-        ProviderId::Codex => paths.output(&program, &["login", "status"], QUICK).await.is_some_and(|(succeeded, _)| succeeded),
-        ProviderId::Antigravity | ProviderId::Grok => models(id, paths, &program).await.is_some(),
+        ProviderId::Codex => paths.output(program, &["login", "status"], QUICK).await.is_some_and(|(succeeded, _)| succeeded),
+        ProviderId::Antigravity | ProviderId::Grok => models(id, paths, program).await.is_some(),
     }
+}
+
+/// Asks a CLI whether it is signed in.
+pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
+    let Some(program) = paths.find(facts(id).cli) else { return false };
+    signed_in_program(id, paths, &program).await
 }
 
 async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Model>> {
@@ -1546,58 +1581,94 @@ impl Drop for Running {
     }
 }
 
-fn stop_group(id: u32) {
+#[cfg(target_os = "linux")]
+fn process_parents() -> Vec<(u32, u32)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let mut pairs = Vec::with_capacity(128);
+    let mut path = String::with_capacity(32);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        path.clear();
+        path.push_str("/proc/");
+        path.push_str(name.to_str().unwrap_or_default());
+        path.push_str("/stat");
+        let Ok(stat) = std::fs::read_to_string(&path) else { continue };
+        let Some(end_comm) = stat.rfind(')') else { continue };
+        let mut fields = stat[end_comm + 1..].split_whitespace();
+        let _state = fields.next();
+        if let Some(ppid) = fields.next().and_then(|field| field.parse::<u32>().ok()) {
+            pairs.push((pid, ppid));
+        }
+    }
+    pairs
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_parents() -> Vec<(u32, u32)> {
+    let Ok(output) = std::process::Command::new("ps").args(["-eo", "pid=,ppid="]).output() else { return Vec::new() };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+fn stop_groups(roots: &[u32]) {
+    if roots.is_empty() {
+        return;
+    }
     #[cfg(unix)]
     {
         // Some CLIs (such as Codex unified_exec) spawn shell children in new sessions, so killpg alone
-        // misses them. Walk the process tree first, then signal both descendants and the process group.
+        // misses them. Walk the process tree once for all roots, then signal both descendants and each process group.
+        let pairs = process_parents();
+        let mut seen: HashSet<u32> = roots.iter().copied().collect();
+        let mut queue: Vec<u32> = roots.to_vec();
         let mut descendants = Vec::new();
-        if let Ok(output) = std::process::Command::new("ps").args(["-eo", "pid=,ppid="]).output() {
-            let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| {
-                    let mut parts = line.split_whitespace();
-                    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-                })
-                .collect();
-            let mut queue = vec![id];
-            while let Some(parent) = queue.pop() {
-                for &(child, ppid) in &pairs {
-                    if ppid == parent && child != id && !descendants.contains(&child) {
-                        descendants.push(child);
-                        queue.push(child);
-                    }
+        while let Some(parent) = queue.pop() {
+            for &(child, ppid) in &pairs {
+                if ppid == parent && seen.insert(child) {
+                    descendants.push(child);
+                    queue.push(child);
                 }
             }
         }
-        // SAFETY: `kill` / `killpg` only send SIGKILL to the CLI process group and its descendants.
+        // SAFETY: `kill` / `killpg` only send SIGKILL to the CLI process groups and their descendants.
         unsafe {
             for child in descendants {
                 libc::kill(child as libc::pid_t, libc::SIGKILL);
             }
-            libc::killpg(id as libc::pid_t, libc::SIGKILL);
+            for &id in roots {
+                libc::killpg(id as libc::pid_t, libc::SIGKILL);
+            }
         }
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &id.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let mut command = std::process::Command::new("taskkill");
+        command.args(["/F", "/T"]);
+        for &id in roots {
+            command.arg("/PID").arg(id.to_string());
+        }
+        let _ = command.creation_flags(CREATE_NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = id;
+    let _ = roots;
+}
+
+fn stop_group(id: u32) {
+    stop_groups(&[id]);
 }
 
 /// Stops every CLI still running. Called as the engine exits.
 pub fn stop_all() {
-    for id in std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())) {
-        stop_group(id);
-    }
+    let ids = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    stop_groups(&ids);
 }
 
 /// Runs one turn to its end. `heard` gets what the agent is doing as it goes, each thing it did, and what its CLI says of

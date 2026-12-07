@@ -108,20 +108,22 @@ export function Appear({origin, from = 0.96, offsetY = 0, response = SPRING.popo
   return <Animated.View {...rest} style={[style, {opacity, ...(transform.length ? {transform} : null), transformOrigin: origin}]}>{children}</Animated.View>;
 }
 
-/** Something new in a list, as it arrives: a short fade, rising a few points into its place. */
-export function Arrive({fresh, children}: {fresh: boolean; children: ReactNode}) {
+function ArriveAnimated({children}: {children: ReactNode}) {
   const reduce = useReducedMotion();
-  const moves = useRef(fresh).current;
-  const shown = useRef(new Animated.Value(moves ? 0 : 1)).current;
+  const shown = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    if (!moves) return;
     const arriving = Animated.timing(shown, {toValue: 1, duration: 160, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
     arriving.start();
     return () => arriving.stop();
-  }, [moves, shown]);
-  if (!moves) return <>{children}</>;
+  }, [shown]);
   const rise = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [5, 0]});
   return <Animated.View style={reduce ? {opacity: shown} : {opacity: shown, transform: [{translateY: rise}]}}>{children}</Animated.View>;
+}
+
+/** Something new in a list, as it arrives: a short fade, rising a few points into its place. */
+export function Arrive({fresh, children}: {fresh: boolean; children: ReactNode}) {
+  const moves = useRef(fresh).current;
+  return moves ? <ArriveAnimated>{children}</ArriveAnimated> : <>{children}</>;
 }
 
 /** Opacity-only fade for modal backdrops: enters in 160ms and exits in 130ms on the compositor. */

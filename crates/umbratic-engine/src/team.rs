@@ -56,6 +56,9 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str) -> Strin
              A reply with no line that starts with a handle is your answer to @{person}; start it with @{person}. They do not read what your teammates wrote, so make it complete. \
              An @ with a teammate's handle sends work, so when you only speak of a teammate, to @{person} or inside a task, write the name without it: worker-1, reviewer. \
              Answer a small request yourself, without delegating.\n\n\
+             Workers will stop and ask you a question (starting with `QUESTION:`) whenever they are unsure or face a decision they should not make alone. \
+             {question_routing}If you know the answer or can make the call within @{person}'s request, answer the worker yourself by delegating back to them with your decision. \
+             Only if you are also unsure, or only @{person} can decide, stop and prompt @{person} directly (starting with @{person}).\n\n\
              When only @{person} can decide something, do not guess: ask them as your answer. Say first, in a short paragraph, what you found \
              and why the decision is theirs. If there are choices, end the reply with a line that starts with `QUESTION:` and the choices under it \
              as a list, the one you recommend first and marked so, each with what choosing it means after a colon:\n\n\
@@ -66,6 +69,7 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str) -> Strin
              {by_handle}",
             team = teammates.join(", "),
             reviewed = if has_reviewer { "A worker's result is verified by @reviewer before it comes back to you. " } else { "" },
+            question_routing = if has_reviewer { "Those questions come straight to you without going through @reviewer. " } else { "" },
             by_handle = by_handle("a task"),
         ),
         Role::Worker => format!(
@@ -73,11 +77,13 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str) -> Strin
              @{LEAD} leads it and gives you tasks, which other workers may be doing beside you in the same folder: touch only what your task needs.\n\n\
              Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open. \
              {reviewed}\n\n\
-             When the task needs a decision that only the person the team works for can make, do not guess: say in your report what has to be decided, \
-             and the lead asks them.\n\n\
+             Whenever you are unsure about something, the task is ambiguous, or you face a decision you should not make on your own, do not guess: \
+             stop and ask @{LEAD} directly by starting your reply with `QUESTION:` followed by what you need decided and any options or context. \
+             {question_routing}@{LEAD} will answer you (or ask the person if @{LEAD} is also unsure) and follow up with your next step.\n\n\
              {by_handle}",
             handle = agent.handle,
             reviewed = if has_reviewer { "Your report goes to @reviewer, who verifies the work before it reaches the lead. If @reviewer sends it back, fix what they found and report again." } else { "Your report goes back to whoever gave you the task." },
+            question_routing = if has_reviewer { "Questions to @lead go straight to @lead without going through @reviewer; " } else { "" },
             by_handle = by_handle("a report"),
         ),
         Role::Reviewer => format!(
@@ -243,14 +249,34 @@ pub fn rework_prompt(review: &str) -> String {
 pub fn blocked(report: &str) -> bool {
     report
         .trim_start_matches(|letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>'))
-        .to_ascii_uppercase()
-        .starts_with("BLOCKED")
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("BLOCKED"))
+}
+
+/// A worker's reply asking the lead a question before finishing the task: goes straight to the lead without going
+/// through the reviewer. Accepts optional markdown wrappers or a leading `@lead` address.
+pub fn asks_lead(report: &str) -> bool {
+    let mut rest = report.trim_start_matches(|letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>'));
+    if let Some(after) = rest.strip_prefix('@') {
+        let len = after.find(|letter: char| !(letter.is_ascii_alphanumeric() || letter == '-')).unwrap_or(after.len());
+        if after[..len].eq_ignore_ascii_case(LEAD) {
+            rest = after[len..].trim_start_matches(|letter: char| {
+                letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>' | ':' | ',' | '-' | '—' | '–')
+            });
+        }
+    }
+    let Some(after_q) = rest.get(..8).filter(|prefix| prefix.eq_ignore_ascii_case("QUESTION")).map(|_| &rest[8..]) else {
+        return false;
+    };
+    after_q.trim_start_matches(|letter: char| matches!(letter, '*' | '_' | '`' | ' ')).starts_with(':')
 }
 
 /// What the reviewer made of a worker's result.
 pub enum Checked {
     /// The team has no reviewer, or the task was not a worker's.
     NotAsked,
+    /// The worker stopped to ask the lead a question before finishing; skipped the reviewer.
+    AskedLead,
     /// The reviewer's last review, its verdict, and the rounds it took.
     Reviewed(Verdict, String, usize),
     /// The reviewer could not review it. Why is the person's to read: it names the CLI.
@@ -275,6 +301,7 @@ impl Outcome {
         let (heading, review) = match (&self.report, &self.checked) {
             (Err(_), _) => (format!("{name} could not do the task"), None),
             (_, Checked::NotAsked) => (name.to_owned(), None),
+            (_, Checked::AskedLead) => (format!("{name} · asked you a question (not yet reviewed)"), None),
             (_, Checked::Reviewed(Verdict::Pass, review, rounds)) => {
                 (format!("{name} · verified by the reviewer{}", if *rounds > 1 { format!(" in round {rounds}") } else { String::new() }), Some(review.as_str()))
             }
@@ -297,9 +324,15 @@ impl Outcome {
 /// What the lead is told when a round of its delegation is over.
 pub fn results_prompt(outcomes: &[Outcome], last_round: bool, person: &str) -> String {
     let told: Vec<String> = outcomes.iter().map(Outcome::told).collect();
+    let has_question = outcomes.iter().any(|outcome| matches!(outcome.checked, Checked::AskedLead));
     let next = if last_round {
         format!(
             "That was the last round of delegation for this request. Answer @{person} now (start with @{person}), naming teammates without the @ (worker-1, reviewer)."
+        )
+    } else if has_question {
+        format!(
+            "A worker asked you a question. If you know the answer or can decide within @{person}'s request, answer them by delegating back to their @handle so they can finish. \
+             Only if you are also unsure, or only @{person} can decide, stop and ask @{person} (start with @{person}), naming teammates without the @ (worker-1, reviewer): a line that starts with a teammate's @handle is always a new task."
         )
     } else {
         format!(
@@ -468,5 +501,29 @@ mod tests {
         assert!(blocked("BLOCKED: package.json says ES modules, the task says CommonJS."));
         assert!(blocked("\n**Blocked:** the lead has to decide."));
         assert!(!blocked("Fixed it. Nothing is blocked now."));
+    }
+
+    #[test]
+    fn a_worker_can_ask_the_lead_a_question() {
+        assert!(asks_lead("QUESTION: Should the endpoint return 404 or an empty list?"));
+        assert!(asks_lead("\n**QUESTION:** Which serializer should we use?"));
+        assert!(asks_lead("**Question**: Keep the legacy field?"));
+        assert!(asks_lead("@lead QUESTION: Should I keep backward compatibility?"));
+        assert!(asks_lead("**@lead**\n\nQUESTION: Which config file takes precedence?"));
+        assert!(asks_lead("> ## QUESTION: Should retries be exponential?"));
+        assert!(!asks_lead("Fixed the parser. Let me know if you have any questions."));
+        assert!(!asks_lead("Questionable behavior was fixed."));
+        assert!(!asks_lead("Questions in the README were updated."));
+
+        let outcomes = [Outcome {
+            handle: "worker-1".into(),
+            report: Ok("QUESTION: Should the export use CSV or JSON?".into()),
+            checked: Checked::AskedLead,
+        }];
+        let told = results_prompt(&outcomes, false, "Carmine");
+        assert!(told.contains("### worker-1 · asked you a question (not yet reviewed)"), "{told}");
+        assert!(told.contains("answer them by delegating back to their @handle"), "{told}");
+        assert!(told.contains("Only if you are also unsure, or only @Carmine can decide, stop and ask @Carmine"), "{told}");
+        assert!(delegation(&told, &team(), LEAD).is_empty());
     }
 }

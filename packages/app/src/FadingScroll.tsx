@@ -43,6 +43,10 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
   // so resizing the panel never re-renders FadingScroll or reallocates Direct2D SVG surfaces on Windows.
   const [fadeWidth, setFadeWidth] = useState(560);
   const [more, setMore] = useState({above: false, below: false});
+  const seenAbove = useRef(false);
+  const seenBelow = useRef(false);
+  if (more.above) seenAbove.current = true;
+  if (more.below) seenBelow.current = true;
   const above = useRef(new Animated.Value(0)).current;
   const below = useRef(new Animated.Value(0)).current;
   const look = () => {
@@ -51,11 +55,13 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     setMore(now => (now.above === next.above && now.below === next.below ? now : next));
   };
   useEffect(() => {
+    if (!seenAbove.current) return;
     const anim = Animated.timing(above, {toValue: more.above ? 1 : 0, duration: 150, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
     anim.start();
     return () => anim.stop();
   }, [above, more.above]);
   useEffect(() => {
+    if (!seenBelow.current) return;
     const anim = Animated.timing(below, {toValue: more.below ? 1 : 0, duration: 150, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
     anim.start();
     return () => anim.stop();
@@ -82,17 +88,19 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
       }}>
       {children}
     </ScrollView>
-    <Animated.View pointerEvents="none" style={[styles.above, {opacity: above}]}><Fade colour={surface} width={fadeWidth} height={ABOVE} up /></Animated.View>
-    <Animated.View pointerEvents="none" style={[styles.below, {opacity: below}]}><Fade colour={surface} width={fadeWidth} height={BELOW} /></Animated.View>
-    <Animated.View pointerEvents={more.below ? 'box-none' : 'none'}
-      style={[styles.onward, reduced ? {opacity: below} : {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
-      <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
-        style={({pressed}) => [styles.button, pressed && {opacity: 0.7}]}>
-        <CircleFill size={30} fill={surface} stroke={colors.inputBorder} strokeWidth={1} contentStyle={{paddingTop: 1}}>
-          <Icon name="chevronDown" color={colors.secondary} size={16} />
-        </CircleFill>
-      </Pressable>
-    </Animated.View>
+    {seenAbove.current ? <Animated.View pointerEvents="none" style={[styles.above, {opacity: above}]}><Fade colour={surface} width={fadeWidth} height={ABOVE} up /></Animated.View> : null}
+    {seenBelow.current ? <>
+      <Animated.View pointerEvents="none" style={[styles.below, {opacity: below}]}><Fade colour={surface} width={fadeWidth} height={BELOW} /></Animated.View>
+      <Animated.View pointerEvents={more.below ? 'box-none' : 'none'}
+        style={[styles.onward, reduced ? {opacity: below} : {opacity: below, transform: [{translateY: below.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}]}]}>
+        <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={label} onPress={on} focusable={more.below}
+          style={({pressed}) => [styles.button, pressed && {opacity: 0.7}]}>
+          <CircleFill size={30} fill={surface} stroke={colors.inputBorder} strokeWidth={1} contentStyle={{paddingTop: 1}}>
+            <Icon name="chevronDown" color={colors.secondary} size={16} />
+          </CircleFill>
+        </Pressable>
+      </Animated.View>
+    </> : null}
   </View>;
 }
 

@@ -3,7 +3,7 @@ import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type Styl
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
-import {cursorStyle, hoverProps, noFocusRing, secondaryProps, useCursorOver, useHoverCursor} from './host';
+import {cursorStyle, hoverProps, noFocusRing, secondaryProps, useCursorOver, useHoverCursor, useSuspendDragRegion} from './host';
 import {Icon, type IconName} from './Icon';
 import {appleKeys} from './keys';
 import {Portal, useViewport} from './Portal';
@@ -26,10 +26,11 @@ export function measure(ref: RefObject<View | null>): Promise<Rect> {
 }
 
 /**
- * All of the window behind what is open over it: a click there closes that, and the pointer is an arrow while it is
- * open, whatever text lies under it.
+ * All of the window behind what is open over it: a click there closes that, the title-bar drag band steps aside so
+ * controls near the top edge stay clickable, and the pointer is an arrow while it is open, whatever text lies under it.
  */
 export function Backdrop({label, onPress, style}: {label: string; onPress: () => void; style?: StyleProp<ViewStyle>}) {
+  useSuspendDragRegion(true);
   const over = useCursorOver('panel');
   return <View {...over} style={StyleSheet.absoluteFill}>
     <Pressable accessibilityLabel={label} focusable={false} style={[StyleSheet.absoluteFill, style]} onPress={onPress} />

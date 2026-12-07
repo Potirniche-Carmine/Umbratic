@@ -15,52 +15,62 @@ const ANTIGRAVITY = 'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 
 const GROK_SLASH = 'M395.479 633.828L735.91 381.105C752.599 368.715 776.454 373.548 784.406 392.792C826.26 494.285 807.561 616.253 724.288 699.996C641.016 783.739 525.151 802.104 419.247 760.277L303.556 814.143C469.49 928.202 670.987 899.995 796.901 773.282C896.776 672.843 927.708 535.937 898.785 412.476L899.047 412.739C857.105 231.37 909.358 158.874 1016.4 10.6326C1018.93 7.11771 1021.47 3.60279 1024 0L883.144 141.651V141.212L395.392 633.916';
 const GROK_RING = 'M325.226 695.251C206.128 580.84 226.662 403.776 328.285 301.668C403.431 226.097 526.549 195.254 634.026 240.596L749.454 186.994C728.657 171.88 702.007 155.623 671.424 144.2C533.19 86.9942 367.693 115.465 255.323 228.382C147.234 337.081 113.244 504.215 171.613 646.833C215.216 753.423 143.739 828.818 71.7385 904.916C46.2237 931.893 20.6216 958.87 0 987.429L325.139 695.339';
 
-/** A provider's official mark. Renders full brand colors when `color` is omitted, or monochrome when tinted. */
-export function ProviderMark({provider, size, color}: {provider: ProviderId; size: number; color?: string}) {
+function CodexMark({size, color}: {size: number; color?: string}) {
   const gradId = `pm-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  return <Svg width={size} height={size} viewBox="0 0 180 180">
+    {!color && <Defs>
+      <LinearGradient id={gradId} x1="50%" y1="0%" x2="50%" y2="100%">
+        <Stop offset="0%" stopColor="#4A4E62" />
+        <Stop offset="55%" stopColor="#232531" />
+        <Stop offset="100%" stopColor="#141620" />
+      </LinearGradient>
+    </Defs>}
+    <Path d={CODEX} fill={color ?? `url(#${gradId})`} />
+  </Svg>;
+}
+
+function AntigravityMark({size}: {size: number}) {
+  const gradId = `pm-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  // Matches the current Google Antigravity app icon: blue legs and inner curve, with green upper-left,
+  // yellow crown, and red upper-right radial glows layered inside the same silhouette.
+  return <Svg width={size} height={size} viewBox="0 0 24 24">
+    <Defs>
+      <RadialGradient id={`${gradId}g`} cx="24%" cy="40%" rx="44%" ry="46%" fx="24%" fy="40%">
+        <Stop offset="0%" stopColor="#26C260" stopOpacity={1} />
+        <Stop offset="42%" stopColor="#26C260" stopOpacity={0.78} />
+        <Stop offset="100%" stopColor="#26C260" stopOpacity={0} />
+      </RadialGradient>
+      <RadialGradient id={`${gradId}y`} cx="46%" cy="10%" rx="38%" ry="36%" fx="46%" fy="10%">
+        <Stop offset="0%" stopColor="#FFDC2A" stopOpacity={1} />
+        <Stop offset="42%" stopColor="#FFDC2A" stopOpacity={0.82} />
+        <Stop offset="100%" stopColor="#FFDC2A" stopOpacity={0} />
+      </RadialGradient>
+      <RadialGradient id={`${gradId}r`} cx="68%" cy="24%" rx="40%" ry="38%" fx="68%" fy="24%">
+        <Stop offset="0%" stopColor="#F54336" stopOpacity={1} />
+        <Stop offset="42%" stopColor="#F54336" stopOpacity={0.8} />
+        <Stop offset="100%" stopColor="#F54336" stopOpacity={0} />
+      </RadialGradient>
+    </Defs>
+    <Path d={ANTIGRAVITY} fill="#3B82F6" />
+    <Path d={ANTIGRAVITY} fill={`url(#${gradId}g)`} />
+    <Path d={ANTIGRAVITY} fill={`url(#${gradId}r)`} />
+    <Path d={ANTIGRAVITY} fill={`url(#${gradId}y)`} />
+  </Svg>;
+}
+
+/** A provider's official mark. Renders full brand colors when `color` is omitted, or monochrome when tinted. */
+export const ProviderMark = React.memo(function ProviderMark({provider, size, color}: {provider: ProviderId; size: number; color?: string}) {
   switch (provider) {
     case 'claude':
       return <Svg width={size} height={size} viewBox="0 0 248 248"><Path d={CLAUDE} fill={color ?? '#D97757'} /></Svg>;
     case 'codex':
-      return <Svg width={size} height={size} viewBox="0 0 180 180">
-        {!color && <Defs>
-          <LinearGradient id={gradId} x1="50%" y1="0%" x2="50%" y2="100%">
-            <Stop offset="0%" stopColor="#4A4E62" />
-            <Stop offset="55%" stopColor="#232531" />
-            <Stop offset="100%" stopColor="#141620" />
-          </LinearGradient>
-        </Defs>}
-        <Path d={CODEX} fill={color ?? `url(#${gradId})`} />
-      </Svg>;
+      return color
+        ? <Svg width={size} height={size} viewBox="0 0 180 180"><Path d={CODEX} fill={color} /></Svg>
+        : <CodexMark size={size} />;
     case 'antigravity':
-      if (color) {
-        return <Svg width={size} height={size} viewBox="0 0 24 24"><Path d={ANTIGRAVITY} fill={color} /></Svg>;
-      }
-      // Matches the current Google Antigravity app icon: blue legs and inner curve, with green upper-left,
-      // yellow crown, and red upper-right radial glows layered inside the same silhouette.
-      return <Svg width={size} height={size} viewBox="0 0 24 24">
-        <Defs>
-          <RadialGradient id={`${gradId}g`} cx="24%" cy="40%" rx="44%" ry="46%" fx="24%" fy="40%">
-            <Stop offset="0%" stopColor="#26C260" stopOpacity={1} />
-            <Stop offset="42%" stopColor="#26C260" stopOpacity={0.78} />
-            <Stop offset="100%" stopColor="#26C260" stopOpacity={0} />
-          </RadialGradient>
-          <RadialGradient id={`${gradId}y`} cx="46%" cy="10%" rx="38%" ry="36%" fx="46%" fy="10%">
-            <Stop offset="0%" stopColor="#FFDC2A" stopOpacity={1} />
-            <Stop offset="42%" stopColor="#FFDC2A" stopOpacity={0.82} />
-            <Stop offset="100%" stopColor="#FFDC2A" stopOpacity={0} />
-          </RadialGradient>
-          <RadialGradient id={`${gradId}r`} cx="68%" cy="24%" rx="40%" ry="38%" fx="68%" fy="24%">
-            <Stop offset="0%" stopColor="#F54336" stopOpacity={1} />
-            <Stop offset="42%" stopColor="#F54336" stopOpacity={0.8} />
-            <Stop offset="100%" stopColor="#F54336" stopOpacity={0} />
-          </RadialGradient>
-        </Defs>
-        <Path d={ANTIGRAVITY} fill="#3B82F6" />
-        <Path d={ANTIGRAVITY} fill={`url(#${gradId}g)`} />
-        <Path d={ANTIGRAVITY} fill={`url(#${gradId}r)`} />
-        <Path d={ANTIGRAVITY} fill={`url(#${gradId}y)`} />
-      </Svg>;
+      return color
+        ? <Svg width={size} height={size} viewBox="0 0 24 24"><Path d={ANTIGRAVITY} fill={color} /></Svg>
+        : <AntigravityMark size={size} />;
     case 'grok': {
       const fill = color ?? '#000000';
       return <Svg width={size} height={size} viewBox="0 0 1024 1024">
@@ -69,4 +79,4 @@ export function ProviderMark({provider, size, color}: {provider: ProviderId; siz
       </Svg>;
     }
   }
-}
+});

@@ -116,16 +116,32 @@ const KNOWN = /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|Gemfile|Podfile|
 const DOTFILE = /^\.[A-Za-z][\w.-]*$/;
 const DOT_DIR = /^\.(?:git|github|gitlab|vscode|idea|cargo|venv|next|nuxt|expo|cache|turbo|gradle|mvn)$/i;
 
+const NAMES_FILE_CACHE = new Map<string, boolean>();
+const MAX_NAMES_FILE_CACHE = 512;
+
 /**
  * Whether a piece of inline code names a file (not a folder), which is drawn in link colour and opens in the file
  * viewer when clicked: a path (`src/engine.rs:120`, `packages/app/src/App.tsx`), or a file's name (`App.tsx`,
  * `.gitignore`, `Makefile`). Bare folder paths, globs, commands, options, addresses and expressions are not.
  */
 export function namesFile(code: string): boolean {
+  if (!code) return false;
+  const cached = NAMES_FILE_CACHE.get(code);
+  if (cached !== undefined) return cached;
+  const result = computeNamesFile(code);
+  if (NAMES_FILE_CACHE.size >= MAX_NAMES_FILE_CACHE) NAMES_FILE_CACHE.clear();
+  NAMES_FILE_CACHE.set(code, result);
+  return result;
+}
+
+function computeNamesFile(code: string): boolean {
+  if (code.charCodeAt(0) === 45 || code.indexOf(' ') >= 0 || code.indexOf('*') >= 0) return false;
   const suffix = /(?::\d+){1,2}$|#L\d+(?:-L?\d+)?$/i.exec(code);
   const name = suffix ? code.slice(0, suffix.index) : code;
-  if (!name || /[/\\]$/.test(name) || /\*/.test(name)) return false;
-  if (!/^(?:[A-Za-z]:)?[\w.~/\\+-]+$/.test(name) || name.startsWith('-')) return false;
+  if (!name) return false;
+  const lastCode = name.charCodeAt(name.length - 1);
+  if (lastCode === 47 || lastCode === 92) return false;
+  if (!/^(?:[A-Za-z]:)?[\w.~/\\+-]+$/.test(name) || name.charCodeAt(0) === 45) return false;
   const slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
   const base = slash >= 0 ? name.slice(slash + 1) : name;
   if (!base || base === '.' || base === '..') return false;
@@ -259,6 +275,56 @@ type LexState = {
   mdFence: boolean;
 };
 
+const F_IDENT_START = 1; // A-Za-z_
+const F_IDENT = 2;       // A-Za-z0-9_$
+const F_CODE_OP = 4;     // +-*/%=<>!&|^~?:;,.
+const F_JSON_OP = 8;     // {}[]:,
+const F_CSS_OP = 16;     // {}:;,()
+const F_YT_BOUND = 32;   // \s,[\]=:
+
+const CHAR_FLAGS = new Uint8Array(128);
+for (let c = 65; c <= 90; c++) CHAR_FLAGS[c] |= F_IDENT_START | F_IDENT;
+for (let c = 97; c <= 122; c++) CHAR_FLAGS[c] |= F_IDENT_START | F_IDENT;
+for (let c = 48; c <= 57; c++) CHAR_FLAGS[c] |= F_IDENT;
+CHAR_FLAGS[95] |= F_IDENT_START | F_IDENT; // _
+CHAR_FLAGS[36] |= F_IDENT;                 // $
+for (const ch of '+-*/%=<>!&|^~?:;,.') CHAR_FLAGS[ch.charCodeAt(0)] |= F_CODE_OP;
+for (const ch of '{}[]:,') CHAR_FLAGS[ch.charCodeAt(0)] |= F_JSON_OP;
+for (const ch of '{}:;,()') CHAR_FLAGS[ch.charCodeAt(0)] |= F_CSS_OP;
+for (const ch of ' \t\r\n,[]=:') CHAR_FLAGS[ch.charCodeAt(0)] |= F_YT_BOUND;
+
+const RE_JSON_NUM = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const RE_JSON_KW = /(?:true|false|null)\b/y;
+const RE_MD_LINK = /\[[^\]]+\]\([^)]+\)/y;
+const RE_HTML_TAG = /<\/?[\w:.-]+/y;
+const RE_HTML_ATTR = /[\w:.-]+/y;
+const RE_CSS_AT = /@[\w-]+/y;
+const RE_CSS_HEX = /#[0-9a-fA-F]{3,8}\b/y;
+const RE_CSS_PROP = /([a-zA-Z_-][\w-]*)(\s*:)/y;
+const RE_CSS_NUM = /\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|s|ms|deg|fr)?\b/y;
+const RE_YT_NUM = /-?\d+(?:\.\d+)?\b/y;
+const RE_YT_KW = /(?:true|false|null|yes|no)\b/iy;
+const RE_C_DIR = /#\s*[a-zA-Z_]\w*/y;
+const RE_DECORATOR = /@[A-Za-z_][\w.]*/y;
+const RE_SH_VAR = /\$(?:\{[^}]+\}|[A-Za-z_]\w*|[0-9?@#*$!-])/y;
+const RE_SH_FLAG = /--?[A-Za-z0-9][\w-]*/y;
+const RE_RS_CHAR = /'(?:\\.|[^'\\])'/y;
+const RE_RS_LIFE = /'[A-Za-z_]\w*/y;
+const RE_CODE_NUM = /(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?(?:[uif](?:8|16|32|64|128|size)|[fFdDlLuUn])?)/y;
+
+function execAt(re: RegExp, line: string, index: number): RegExpExecArray | null {
+  re.lastIndex = index;
+  return re.exec(line);
+}
+
+function isAllWhitespaceBefore(line: string, end: number): boolean {
+  for (let j = 0; j < end; j++) {
+    const c = line.charCodeAt(j);
+    if (c !== 32 && c !== 9 && c !== 13 && c !== 12 && c !== 11 && c !== 0xa0) return false;
+  }
+  return true;
+}
+
 function pushToken(out: Token[], text: string, kind: TokenKind) {
   if (!text) return;
   const last = out[out.length - 1];
@@ -266,50 +332,60 @@ function pushToken(out: Token[], text: string, kind: TokenKind) {
   else out.push({text, kind});
 }
 
-function readString(line: string, start: number, quote: string): number {
+function readString(line: string, start: number, quoteCode: number): number {
+  const len = line.length;
   let i = start + 1;
-  while (i < line.length) {
-    const ch = line[i];
-    if (ch === '\\' && i + 1 < line.length) { i += 2; continue; }
-    if (ch === quote) return i + 1;
+  while (i < len) {
+    const c = line.charCodeAt(i);
+    if (c === 92 && i + 1 < len) { i += 2; continue; }
+    if (c === quoteCode) return i + 1;
     i++;
   }
-  return line.length;
+  return len;
 }
 
 function tokenizeJson(line: string): Token[] {
   const out: Token[] = [];
+  const len = line.length;
   let i = 0;
-  while (i < line.length) {
-    const ch = line[i];
-    if (ch === '/' && line[i + 1] === '/') {
+  let plainStart = -1;
+  const flushPlain = (end: number) => {
+    if (plainStart >= 0) { pushToken(out, line.slice(plainStart, end), 'plain'); plainStart = -1; }
+  };
+  while (i < len) {
+    const code = line.charCodeAt(i);
+    if (code === 47 && line.charCodeAt(i + 1) === 47) {
+      flushPlain(i);
       pushToken(out, line.slice(i), 'comment');
-      break;
+      return out;
     }
-    if (ch === '"') {
-      const end = readString(line, i, '"');
+    if (code === 34) {
+      flushPlain(i);
+      const end = readString(line, i, 34);
       let rest = end;
-      while (rest < line.length && (line[rest] === ' ' || line[rest] === '\t')) rest++;
-      pushToken(out, line.slice(i, end), line[rest] === ':' ? 'property' : 'string');
+      while (rest < len && (line.charCodeAt(rest) === 32 || line.charCodeAt(rest) === 9)) rest++;
+      pushToken(out, line.slice(i, end), line.charCodeAt(rest) === 58 ? 'property' : 'string');
       i = end;
       continue;
     }
-    if ((ch >= '0' && ch <= '9') || (ch === '-' && line[i + 1] >= '0' && line[i + 1] <= '9')) {
-      const m = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(line.slice(i));
-      if (m) { pushToken(out, m[0], 'number'); i += m[0].length; continue; }
+    if ((code >= 48 && code <= 57) || (code === 45 && i + 1 < len && line.charCodeAt(i + 1) >= 48 && line.charCodeAt(i + 1) <= 57)) {
+      const m = execAt(RE_JSON_NUM, line, i);
+      if (m) { flushPlain(i); pushToken(out, m[0], 'number'); i += m[0].length; continue; }
     }
-    if (/[a-z]/.test(ch)) {
-      const m = /^(?:true|false|null)\b/.exec(line.slice(i));
-      if (m) { pushToken(out, m[0], 'keyword'); i += m[0].length; continue; }
+    if (code === 116 || code === 102 || code === 110) {
+      const m = execAt(RE_JSON_KW, line, i);
+      if (m) { flushPlain(i); pushToken(out, m[0], 'keyword'); i += m[0].length; continue; }
     }
-    if ('{}[]:,'.includes(ch)) {
-      pushToken(out, ch, 'operator');
+    if (code < 128 && (CHAR_FLAGS[code] & F_JSON_OP)) {
+      flushPlain(i);
+      pushToken(out, line[i], 'operator');
       i++;
       continue;
     }
-    pushToken(out, ch, 'plain');
+    if (plainStart < 0) plainStart = i;
     i++;
   }
+  flushPlain(len);
   return out;
 }
 
@@ -338,156 +414,208 @@ function tokenizeMarkdown(line: string, state: LexState): Token[] {
     pushToken(out, m[1], 'operator');
     i = m[1].length;
   }
-  while (i < line.length) {
-    if (line[i] === '`') {
+  const len = line.length;
+  let plainStart = -1;
+  const flushPlain = (end: number) => {
+    if (plainStart >= 0) { pushToken(out, line.slice(plainStart, end), 'plain'); plainStart = -1; }
+  };
+  while (i < len) {
+    const code = line.charCodeAt(i);
+    if (code === 96) {
       const end = line.indexOf('`', i + 1);
       if (end > i) {
+        flushPlain(i);
         pushToken(out, line.slice(i, end + 1), 'string');
         i = end + 1;
         continue;
       }
     }
-    if (line[i] === '*' && line[i + 1] === '*') {
+    if (code === 42 && line.charCodeAt(i + 1) === 42) {
       const end = line.indexOf('**', i + 2);
       if (end > i) {
+        flushPlain(i);
         pushToken(out, line.slice(i, end + 2), 'type');
         i = end + 2;
         continue;
       }
     }
-    if (line[i] === '[') {
-      const link = /^\[[^\]]+\]\([^)]+\)/.exec(line.slice(i));
+    if (code === 91) {
+      const link = execAt(RE_MD_LINK, line, i);
       if (link) {
+        flushPlain(i);
         pushToken(out, link[0], 'function');
         i += link[0].length;
         continue;
       }
     }
-    pushToken(out, line[i], 'plain');
+    if (plainStart < 0) plainStart = i;
     i++;
   }
+  flushPlain(len);
   return out;
 }
 
 function tokenizeHtml(line: string, state: LexState): Token[] {
   const out: Token[] = [];
+  const len = line.length;
   let i = 0;
-  while (i < line.length) {
+  let plainStart = -1;
+  const flushPlain = (end: number) => {
+    if (plainStart >= 0) { pushToken(out, line.slice(plainStart, end), 'plain'); plainStart = -1; }
+  };
+  while (i < len) {
     if (state.htmlComment) {
+      flushPlain(i);
       const end = line.indexOf('-->', i);
-      if (end < 0) { pushToken(out, line.slice(i), 'comment'); break; }
+      if (end < 0) { pushToken(out, line.slice(i), 'comment'); return out; }
       pushToken(out, line.slice(i, end + 3), 'comment');
       state.htmlComment = false;
       i = end + 3;
       continue;
     }
-    if (line.startsWith('<!--', i)) {
-      state.htmlComment = true;
-      const end = line.indexOf('-->', i + 4);
-      if (end < 0) { pushToken(out, line.slice(i), 'comment'); break; }
-      pushToken(out, line.slice(i, end + 3), 'comment');
-      state.htmlComment = false;
-      i = end + 3;
-      continue;
-    }
-    if (line[i] === '<') {
-      const tag = /^<\/?[\w:.-]+/.exec(line.slice(i));
+    const code = line.charCodeAt(i);
+    if (code === 60) {
+      if (line.startsWith('<!--', i)) {
+        flushPlain(i);
+        state.htmlComment = true;
+        const end = line.indexOf('-->', i + 4);
+        if (end < 0) { pushToken(out, line.slice(i), 'comment'); return out; }
+        pushToken(out, line.slice(i, end + 3), 'comment');
+        state.htmlComment = false;
+        i = end + 3;
+        continue;
+      }
+      const tag = execAt(RE_HTML_TAG, line, i);
       if (tag) {
-        pushToken(out, tag[0][1] === '/' ? '</' : '<', 'operator');
-        pushToken(out, tag[0].slice(tag[0][1] === '/' ? 2 : 1), 'tag');
+        flushPlain(i);
+        const closing = tag[0].charCodeAt(1) === 47;
+        pushToken(out, closing ? '</' : '<', 'operator');
+        pushToken(out, tag[0].slice(closing ? 2 : 1), 'tag');
         i += tag[0].length;
         // Scan attributes until > or end of line.
-        while (i < line.length && line[i] !== '>') {
-          if (line[i] === '/' && line[i + 1] === '>') {
+        while (i < len && line.charCodeAt(i) !== 62) {
+          const ac = line.charCodeAt(i);
+          if (ac === 47 && line.charCodeAt(i + 1) === 62) {
+            flushPlain(i);
             pushToken(out, '/>', 'operator');
             i += 2;
             break;
           }
-          if (line[i] === '"' || line[i] === "'") {
-            const end = readString(line, i, line[i]);
+          if (ac === 34 || ac === 39) {
+            flushPlain(i);
+            const end = readString(line, i, ac);
             pushToken(out, line.slice(i, end), 'string');
             i = end;
             continue;
           }
-          const attr = /^[\w:.-]+/.exec(line.slice(i));
+          const attr = execAt(RE_HTML_ATTR, line, i);
           if (attr) {
+            flushPlain(i);
             pushToken(out, attr[0], 'property');
             i += attr[0].length;
             continue;
           }
-          pushToken(out, line[i], line[i] === '=' ? 'operator' : 'plain');
+          if (ac === 61) {
+            flushPlain(i);
+            pushToken(out, '=', 'operator');
+          } else if (plainStart < 0) {
+            plainStart = i;
+          }
           i++;
         }
-        if (i < line.length && line[i] === '>') { pushToken(out, '>', 'operator'); i++; }
+        flushPlain(i);
+        if (i < len && line.charCodeAt(i) === 62) { pushToken(out, '>', 'operator'); i++; }
         continue;
       }
     }
-    pushToken(out, line[i], 'plain');
+    if (plainStart < 0) plainStart = i;
     i++;
   }
+  flushPlain(len);
   return out;
 }
 
 function tokenizeCss(line: string, state: LexState): Token[] {
   const out: Token[] = [];
+  const len = line.length;
   let i = 0;
-  while (i < line.length) {
+  let plainStart = -1;
+  const flushPlain = (end: number) => {
+    if (plainStart >= 0) { pushToken(out, line.slice(plainStart, end), 'plain'); plainStart = -1; }
+  };
+  while (i < len) {
     if (state.blockComment) {
+      flushPlain(i);
       const end = line.indexOf('*/', i);
-      if (end < 0) { pushToken(out, line.slice(i), 'comment'); break; }
+      if (end < 0) { pushToken(out, line.slice(i), 'comment'); return out; }
       pushToken(out, line.slice(i, end + 2), 'comment');
       state.blockComment = false;
       i = end + 2;
       continue;
     }
-    if (line[i] === '/' && line[i + 1] === '*') {
-      state.blockComment = true;
-      const end = line.indexOf('*/', i + 2);
-      if (end < 0) { pushToken(out, line.slice(i), 'comment'); break; }
-      pushToken(out, line.slice(i, end + 2), 'comment');
-      state.blockComment = false;
-      i = end + 2;
-      continue;
+    const code = line.charCodeAt(i);
+    if (code === 47) {
+      const next = line.charCodeAt(i + 1);
+      if (next === 42) {
+        flushPlain(i);
+        state.blockComment = true;
+        const end = line.indexOf('*/', i + 2);
+        if (end < 0) { pushToken(out, line.slice(i), 'comment'); return out; }
+        pushToken(out, line.slice(i, end + 2), 'comment');
+        state.blockComment = false;
+        i = end + 2;
+        continue;
+      }
+      if (next === 47) {
+        flushPlain(i);
+        pushToken(out, line.slice(i), 'comment');
+        return out;
+      }
     }
-    if (line[i] === '/' && line[i + 1] === '/') {
-      pushToken(out, line.slice(i), 'comment');
-      break;
-    }
-    if (line[i] === '"' || line[i] === "'") {
-      const end = readString(line, i, line[i]);
+    if (code === 34 || code === 39) {
+      flushPlain(i);
+      const end = readString(line, i, code);
       pushToken(out, line.slice(i, end), 'string');
       i = end;
       continue;
     }
-    if (line[i] === '@') {
-      const m = /^@[\w-]+/.exec(line.slice(i));
-      if (m) { pushToken(out, m[0], 'keyword'); i += m[0].length; continue; }
+    if (code === 64) {
+      const m = execAt(RE_CSS_AT, line, i);
+      if (m) { flushPlain(i); pushToken(out, m[0], 'keyword'); i += m[0].length; continue; }
     }
-    if (line[i] === '#') {
-      const hex = /^#[0-9a-fA-F]{3,8}\b/.exec(line.slice(i));
-      if (hex) { pushToken(out, hex[0], 'number'); i += hex[0].length; continue; }
+    if (code === 35) {
+      const hex = execAt(RE_CSS_HEX, line, i);
+      if (hex) { flushPlain(i); pushToken(out, hex[0], 'number'); i += hex[0].length; continue; }
     }
-    const prop = /^([a-zA-Z_-][\w-]*)(\s*:)/.exec(line.slice(i));
-    if (prop) {
-      pushToken(out, prop[1], 'property');
-      pushToken(out, prop[2], 'operator');
-      i += prop[0].length;
-      continue;
+    if ((code < 128 && (CHAR_FLAGS[code] & F_IDENT_START)) || code === 45) {
+      const prop = execAt(RE_CSS_PROP, line, i);
+      if (prop) {
+        flushPlain(i);
+        pushToken(out, prop[1], 'property');
+        pushToken(out, prop[2], 'operator');
+        i += prop[0].length;
+        continue;
+      }
     }
-    const num = /^\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|s|ms|deg|fr)?\b/.exec(line.slice(i));
-    if (num) {
-      pushToken(out, num[0], 'number');
-      i += num[0].length;
-      continue;
+    if (code >= 48 && code <= 57) {
+      const num = execAt(RE_CSS_NUM, line, i);
+      if (num) {
+        flushPlain(i);
+        pushToken(out, num[0], 'number');
+        i += num[0].length;
+        continue;
+      }
     }
-    if ('{}:;,()'.includes(line[i])) {
+    if (code < 128 && (CHAR_FLAGS[code] & F_CSS_OP)) {
+      flushPlain(i);
       pushToken(out, line[i], 'operator');
       i++;
       continue;
     }
-    pushToken(out, line[i], 'plain');
+    if (plainStart < 0) plainStart = i;
     i++;
   }
+  flushPlain(len);
   return out;
 }
 
@@ -520,30 +648,36 @@ function tokenizeYamlToml(line: string, lang: 'yaml' | 'toml'): Token[] {
       i += keyMatch[4].length;
     }
   }
-  while (i < line.length) {
-    const ch = line[i];
-    if (ch === '#') { pushToken(out, line.slice(i), 'comment'); break; }
-    if (ch === '"' || ch === "'") {
-      const end = readString(line, i, ch);
+  const len = line.length;
+  let plainStart = -1;
+  const flushPlain = (end: number) => {
+    if (plainStart >= 0) { pushToken(out, line.slice(plainStart, end), 'plain'); plainStart = -1; }
+  };
+  while (i < len) {
+    const code = line.charCodeAt(i);
+    if (code === 35) { flushPlain(i); pushToken(out, line.slice(i), 'comment'); return out; }
+    if (code === 34 || code === 39) {
+      flushPlain(i);
+      const end = readString(line, i, code);
       pushToken(out, line.slice(i, end), 'string');
       i = end;
       continue;
     }
-    const num = /^-?\d+(?:\.\d+)?\b/.exec(line.slice(i));
-    if (num && (i === 0 || /[\s,[\]=:]/.test(line[i - 1]))) {
-      pushToken(out, num[0], 'number');
-      i += num[0].length;
-      continue;
+    const prevBound = i === 0 || (line.charCodeAt(i - 1) < 128 && (CHAR_FLAGS[line.charCodeAt(i - 1)] & F_YT_BOUND) !== 0);
+    if (prevBound) {
+      if ((code >= 48 && code <= 57) || (code === 45 && i + 1 < len && line.charCodeAt(i + 1) >= 48 && line.charCodeAt(i + 1) <= 57)) {
+        const num = execAt(RE_YT_NUM, line, i);
+        if (num) { flushPlain(i); pushToken(out, num[0], 'number'); i += num[0].length; continue; }
+      }
+      if (code === 116 || code === 84 || code === 102 || code === 70 || code === 110 || code === 78 || code === 121 || code === 89) {
+        const kw = execAt(RE_YT_KW, line, i);
+        if (kw) { flushPlain(i); pushToken(out, kw[0], 'keyword'); i += kw[0].length; continue; }
+      }
     }
-    const kw = /^(?:true|false|null|yes|no)\b/i.exec(line.slice(i));
-    if (kw && (i === 0 || /[\s,[\]=:]/.test(line[i - 1]))) {
-      pushToken(out, kw[0], 'keyword');
-      i += kw[0].length;
-      continue;
-    }
-    pushToken(out, ch, 'plain');
+    if (plainStart < 0) plainStart = i;
     i++;
   }
+  flushPlain(len);
   return out;
 }
 
@@ -551,89 +685,125 @@ function tokenizeCodeLine(line: string, lang: Language, state: LexState): Token[
   const out: Token[] = [];
   const keywords = KEYWORDS[lang];
   const builtins = BUILTIN_TYPES[lang];
-  const hashComments = lang === 'python' || lang === 'shell';
+  const isTsJs = lang === 'ts' || lang === 'js';
+  const isRust = lang === 'rust';
+  const isPython = lang === 'python';
+  const isShell = lang === 'shell';
+  const hashComments = isPython || isShell;
   const dashComments = lang === 'sql';
   const slashComments = !hashComments && !dashComments;
-  const blockComments = slashComments || lang === 'sql';
+  const blockComments = slashComments || dashComments;
+  const hasDecorators = isPython || lang === 'java' || lang === 'swift' || lang === 'ts';
+  const backtickStrings = isTsJs || lang === 'go' || isShell;
+  const len = line.length;
   let i = 0;
+  let plainStart = -1;
+  const flushPlain = (end: number) => {
+    if (plainStart >= 0) { pushToken(out, line.slice(plainStart, end), 'plain'); plainStart = -1; }
+  };
 
-  while (i < line.length) {
+  while (i < len) {
     if (state.blockComment) {
+      flushPlain(i);
       const end = line.indexOf('*/', i);
-      if (end < 0) { pushToken(out, line.slice(i), 'comment'); break; }
+      if (end < 0) { pushToken(out, line.slice(i), 'comment'); return out; }
       pushToken(out, line.slice(i, end + 2), 'comment');
       state.blockComment = false;
       i = end + 2;
       continue;
     }
     if (state.tripleQuote) {
-      const delim = state.tripleQuote.repeat(3);
+      flushPlain(i);
+      const delim = state.tripleQuote === '"' ? '"""' : "'''";
       const end = line.indexOf(delim, i);
-      if (end < 0) { pushToken(out, line.slice(i), 'string'); break; }
+      if (end < 0) { pushToken(out, line.slice(i), 'string'); return out; }
       pushToken(out, line.slice(i, end + 3), 'string');
       state.tripleQuote = null;
       i = end + 3;
       continue;
     }
 
-    const ch = line[i];
+    const code = line.charCodeAt(i);
 
-    // Comments
-    if (slashComments && ch === '/' && line[i + 1] === '/') {
-      pushToken(out, line.slice(i), 'comment');
-      break;
-    }
-    if (blockComments && ch === '/' && line[i + 1] === '*') {
-      state.blockComment = true;
-      const end = line.indexOf('*/', i + 2);
-      if (end < 0) { pushToken(out, line.slice(i), 'comment'); break; }
-      pushToken(out, line.slice(i, end + 2), 'comment');
-      state.blockComment = false;
-      i = end + 2;
+    // Fast path for whitespace (never starts a non-plain token; batches indentation and gaps).
+    if (code === 32 || code === 9) {
+      if (plainStart < 0) plainStart = i;
+      i++;
+      while (i < len && (line.charCodeAt(i) === 32 || line.charCodeAt(i) === 9)) i++;
       continue;
     }
-    if (hashComments && ch === '#') {
-      pushToken(out, line.slice(i), 'comment');
-      break;
+
+    // Comments
+    if (code === 47) {
+      const next = line.charCodeAt(i + 1);
+      if (slashComments && next === 47) {
+        flushPlain(i);
+        pushToken(out, line.slice(i), 'comment');
+        return out;
+      }
+      if (blockComments && next === 42) {
+        flushPlain(i);
+        state.blockComment = true;
+        const end = line.indexOf('*/', i + 2);
+        if (end < 0) { pushToken(out, line.slice(i), 'comment'); return out; }
+        pushToken(out, line.slice(i, end + 2), 'comment');
+        state.blockComment = false;
+        i = end + 2;
+        continue;
+      }
     }
-    if (dashComments && ch === '-' && line[i + 1] === '-') {
+    if (hashComments && code === 35) {
+      flushPlain(i);
       pushToken(out, line.slice(i), 'comment');
-      break;
+      return out;
+    }
+    if (dashComments && code === 45 && line.charCodeAt(i + 1) === 45) {
+      flushPlain(i);
+      pushToken(out, line.slice(i), 'comment');
+      return out;
     }
 
     // C/C++ preprocessor directives and Rust attributes
-    if (lang === 'c' && ch === '#' && line.slice(0, i).trim() === '') {
-      const dir = /^#\s*[a-zA-Z_]\w*/.exec(line.slice(i));
-      if (dir) { pushToken(out, dir[0], 'keyword'); i += dir[0].length; continue; }
+    if (code === 35) {
+      if (lang === 'c' && isAllWhitespaceBefore(line, i)) {
+        const dir = execAt(RE_C_DIR, line, i);
+        if (dir) { flushPlain(i); pushToken(out, dir[0], 'keyword'); i += dir[0].length; continue; }
+      }
+      if (isRust && (line.charCodeAt(i + 1) === 91 || (line.charCodeAt(i + 1) === 33 && line.charCodeAt(i + 2) === 91))) {
+        flushPlain(i);
+        const inner = line.charCodeAt(i + 1) === 33;
+        pushToken(out, inner ? '#![' : '#[', 'tag');
+        i += inner ? 3 : 2;
+        continue;
+      }
     }
-    if (lang === 'rust' && ch === '#' && (line[i + 1] === '[' || (line[i + 1] === '!' && line[i + 2] === '['))) {
-      pushToken(out, line[i + 1] === '!' ? '#![' : '#[', 'tag');
-      i += line[i + 1] === '!' ? 3 : 2;
-      continue;
-    }
-    // Python decorators & Swift/Java annotations
-    if ((lang === 'python' || lang === 'java' || lang === 'swift' || lang === 'ts') && ch === '@') {
-      const dec = /^@[A-Za-z_][\w.]*/.exec(line.slice(i));
-      if (dec) { pushToken(out, dec[0], 'tag'); i += dec[0].length; continue; }
+    // Python decorators & Swift/Java/TS annotations
+    if (hasDecorators && code === 64) {
+      const dec = execAt(RE_DECORATOR, line, i);
+      if (dec) { flushPlain(i); pushToken(out, dec[0], 'tag'); i += dec[0].length; continue; }
     }
     // Shell variables & flags
-    if (lang === 'shell' && ch === '$') {
-      const v = /^\$(?:\{[^}]+\}|[A-Za-z_]\w*|[0-9?@#*$!-])/.exec(line.slice(i));
-      if (v) { pushToken(out, v[0], 'type'); i += v[0].length; continue; }
-    }
-    if (lang === 'shell' && ch === '-' && (i === 0 || line[i - 1] === ' ')) {
-      const flag = /^--?[A-Za-z0-9][\w-]*/.exec(line.slice(i));
-      if (flag) { pushToken(out, flag[0], 'property'); i += flag[0].length; continue; }
+    if (isShell) {
+      if (code === 36) {
+        const v = execAt(RE_SH_VAR, line, i);
+        if (v) { flushPlain(i); pushToken(out, v[0], 'type'); i += v[0].length; continue; }
+      }
+      if (code === 45 && (i === 0 || line.charCodeAt(i - 1) === 32)) {
+        const flag = execAt(RE_SH_FLAG, line, i);
+        if (flag) { flushPlain(i); pushToken(out, flag[0], 'property'); i += flag[0].length; continue; }
+      }
     }
 
     // Python triple-quoted strings
-    if (lang === 'python' && (ch === '"' || ch === "'") && line[i + 1] === ch && line[i + 2] === ch) {
-      const delim = ch.repeat(3);
+    if (isPython && (code === 34 || code === 39) && line.charCodeAt(i + 1) === code && line.charCodeAt(i + 2) === code) {
+      flushPlain(i);
+      const quote = code === 34 ? '"' : "'";
+      const delim = code === 34 ? '"""' : "'''";
       const end = line.indexOf(delim, i + 3);
       if (end < 0) {
-        state.tripleQuote = ch;
+        state.tripleQuote = quote;
         pushToken(out, line.slice(i), 'string');
-        break;
+        return out;
       }
       pushToken(out, line.slice(i, end + 3), 'string');
       i = end + 3;
@@ -641,15 +811,17 @@ function tokenizeCodeLine(line: string, lang: Language, state: LexState): Token[
     }
 
     // Rust lifetimes ('a, 'static) vs char literals ('x', '\n')
-    if (lang === 'rust' && ch === "'") {
-      const charLit = /^'(?:\\.|[^'\\])'/.exec(line.slice(i));
+    if (isRust && code === 39) {
+      const charLit = execAt(RE_RS_CHAR, line, i);
       if (charLit) {
+        flushPlain(i);
         pushToken(out, charLit[0], 'string');
         i += charLit[0].length;
         continue;
       }
-      const life = /^'[A-Za-z_]\w*/.exec(line.slice(i));
+      const life = execAt(RE_RS_LIFE, line, i);
       if (life) {
+        flushPlain(i);
         pushToken(out, life[0], 'type');
         i += life[0].length;
         continue;
@@ -657,62 +829,88 @@ function tokenizeCodeLine(line: string, lang: Language, state: LexState): Token[
     }
 
     // Quoted strings
-    if (ch === '"' || ch === "'" || ((lang === 'ts' || lang === 'js' || lang === 'go' || lang === 'shell') && ch === '`')) {
-      const end = readString(line, i, ch);
+    if (code === 34 || code === 39 || (backtickStrings && code === 96)) {
+      flushPlain(i);
+      const end = readString(line, i, code);
       pushToken(out, line.slice(i, end), 'string');
       i = end;
       continue;
     }
 
     // Numbers
-    if ((ch >= '0' && ch <= '9') && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]))) {
-      const num = /^(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?(?:[uif](?:8|16|32|64|128|size)|[fFdDlLuUn])?)/.exec(line.slice(i));
-      if (num) {
-        pushToken(out, num[0], 'number');
-        i += num[0].length;
-        continue;
+    if (code >= 48 && code <= 57) {
+      const prevCode = i > 0 ? line.charCodeAt(i - 1) : 0;
+      if (i === 0 || prevCode >= 128 || !(CHAR_FLAGS[prevCode] & F_IDENT)) {
+        const num = execAt(RE_CODE_NUM, line, i);
+        if (num) {
+          flushPlain(i);
+          pushToken(out, num[0], 'number');
+          i += num[0].length;
+          continue;
+        }
       }
     }
 
     // Identifiers, keywords, types, functions, properties
-    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_' || ((lang === 'ts' || lang === 'js') && ch === '$')) {
-      const ident = /^[A-Za-z_$][\w$]*/.exec(line.slice(i))!;
-      const word = ident[0];
-      const nextIdx = i + word.length;
-      const nextCh = line[nextIdx];
-      const prevCh = i > 0 ? line[i - 1] : '';
-      const lookup = lang === 'sql' ? word.toLowerCase() : word;
+    if ((code < 128 && (CHAR_FLAGS[code] & F_IDENT_START)) || (isTsJs && code === 36)) {
+      const firstUpper = code >= 65 && code <= 90;
+      let hasLower = false;
+      let hasDollar = code === 36;
+      let nextIdx = i + 1;
+      while (nextIdx < len) {
+        const c = line.charCodeAt(nextIdx);
+        if (c >= 128 || !(CHAR_FLAGS[c] & F_IDENT)) break;
+        if (c >= 97 && c <= 122) hasLower = true;
+        else if (c === 36) hasDollar = true;
+        nextIdx++;
+      }
+      const word = line.slice(i, nextIdx);
+      const nextCode = nextIdx < len ? line.charCodeAt(nextIdx) : 0;
+      const prevCode = i > 0 ? line.charCodeAt(i - 1) : 0;
+      const lookup = dashComments ? word.toLowerCase() : word;
 
       if (keywords?.has(lookup)) {
+        flushPlain(i);
         pushToken(out, word, 'keyword');
       } else if (builtins?.has(word)) {
+        flushPlain(i);
         pushToken(out, word, 'type');
-      } else if ((lang === 'ts' || lang === 'js') && (prevCh === '<' || (prevCh === '/' && i >= 2 && line[i - 2] === '<'))) {
-        pushToken(out, word, /^[A-Z]/.test(word) ? 'type' : 'tag');
-      } else if (nextCh === '(' || (lang === 'rust' && nextCh === '!')) {
-        pushToken(out, lang === 'rust' && nextCh === '!' ? `${word}!` : word, 'function');
-        if (lang === 'rust' && nextCh === '!') { i = nextIdx + 1; continue; }
-      } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word) && !/^[A-Z0-9_]+$/.test(word)) {
+      } else if (isTsJs && (prevCode === 60 || (prevCode === 47 && i >= 2 && line.charCodeAt(i - 2) === 60))) {
+        flushPlain(i);
+        pushToken(out, word, firstUpper ? 'type' : 'tag');
+      } else if (nextCode === 40 || (isRust && nextCode === 33)) {
+        flushPlain(i);
+        if (isRust && nextCode === 33) {
+          pushToken(out, `${word}!`, 'function');
+          i = nextIdx + 1;
+          continue;
+        }
+        pushToken(out, word, 'function');
+      } else if (firstUpper && !hasDollar && hasLower) {
+        flushPlain(i);
         pushToken(out, word, 'type');
-      } else if (prevCh === '.') {
+      } else if (prevCode === 46) {
+        flushPlain(i);
         pushToken(out, word, 'property');
       } else {
-        pushToken(out, word, 'plain');
+        if (plainStart < 0) plainStart = i;
       }
       i = nextIdx;
       continue;
     }
 
     // Operators / punctuation
-    if ('+-*/%=<>!&|^~?:;,.'.includes(ch)) {
-      pushToken(out, ch, 'operator');
+    if (code < 128 && (CHAR_FLAGS[code] & F_CODE_OP)) {
+      flushPlain(i);
+      pushToken(out, line[i], 'operator');
       i++;
       continue;
     }
 
-    pushToken(out, ch, 'plain');
+    if (plainStart < 0) plainStart = i;
     i++;
   }
+  flushPlain(len);
   return out;
 }
 
@@ -721,21 +919,25 @@ const MAX_TOKENIZE_LINE = 2000;
 
 /** Tokenizes a full text buffer into per-line syntax token arrays, preserving multi-line comments and blocks. */
 export function tokenizeCode(source: string, lang: Language): Token[][] {
-  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const normalized = source.indexOf('\r') >= 0 ? source.replace(/\r\n?/g, '\n') : source;
+  const lines = normalized.split('\n');
   if (lang === 'plain') return lines.map(line => (line ? [{text: line, kind: 'plain'}] : []));
   const state: LexState = {blockComment: false, htmlComment: false, tripleQuote: null, mdFence: false};
-  return lines.map((line, index) => {
-    if (!line) return [];
+  const out = new Array<Token[]>(lines.length);
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (!line) { out[index] = []; continue; }
     // Skip tokenizing minified ultra-long lines or lines deep into massive files so rendering never stalls.
-    if (index >= MAX_HIGHLIGHT_LINES || line.length > MAX_TOKENIZE_LINE) return [{text: line, kind: 'plain'}];
+    if (index >= MAX_HIGHLIGHT_LINES || line.length > MAX_TOKENIZE_LINE) { out[index] = [{text: line, kind: 'plain'}]; continue; }
     switch (lang) {
-      case 'json': return tokenizeJson(line);
-      case 'markdown': return tokenizeMarkdown(line, state);
-      case 'html': return tokenizeHtml(line, state);
-      case 'css': return tokenizeCss(line, state);
+      case 'json': out[index] = tokenizeJson(line); break;
+      case 'markdown': out[index] = tokenizeMarkdown(line, state); break;
+      case 'html': out[index] = tokenizeHtml(line, state); break;
+      case 'css': out[index] = tokenizeCss(line, state); break;
       case 'yaml':
-      case 'toml': return tokenizeYamlToml(line, lang);
-      default: return tokenizeCodeLine(line, lang, state);
+      case 'toml': out[index] = tokenizeYamlToml(line, lang); break;
+      default: out[index] = tokenizeCodeLine(line, lang, state); break;
     }
-  });
+  }
+  return out;
 }

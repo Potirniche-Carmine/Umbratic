@@ -61,13 +61,15 @@ test('the steps say when there is no reviewer, when a worker is blocked or fails
     message('n', 'lead', ['worker-1'], 'task', false),
     message('n', 'worker-1', ['lead'], 'report', false),
     message('n', 'lead', ['worker-1'], 'task', false),
+    message('n', 'worker-1', ['lead'], 'report', false, {body: 'QUESTION: Should the export use JSON or CSV?'}),
+    message('n', 'lead', ['worker-1'], 'task', false),
     message('n', 'worker-1', ['lead'], 'report', false, {body: 'BLOCKED: the task has to change.'}),
     message('n', 'lead', ['worker-2'], 'task', false),
     message('n', 'worker-2', ['lead'], 'error', false),
     message('n', 'lead', ['worker-3'], 'task', false),
     message('n', 'worker-3', ['reviewer'], 'report', false),
     message('n', 'reviewer', ['worker-3'], 'error', false),
-  ]), ['Worker 1 started', 'Worker 1 finished', 'Worker 1 started', 'Worker 1 says the task has to change', 'Worker 2 started', 'Worker 2 could not finish',
+  ]), ['Worker 1 started', 'Worker 1 finished', 'Worker 1 started', 'Worker 1 asked the lead a question', 'Worker 1 started', 'Worker 1 says the task has to change', 'Worker 2 started', 'Worker 2 could not finish',
     'Worker 3 started', 'Worker 3 sent its work to the reviewer', "The reviewer could not check Worker 3's work"]);
   const direct = groupRuns([message('d', 'user', ['lead'], 'message', true), message('d', 'lead', ['user'], 'message', true)])[0];
   assert.deepEqual(timeline(direct).map(moment => moment.type), ['message', 'message']);
@@ -107,6 +109,8 @@ test('a choice carries what choosing it means, however the lead set it off', () 
 test('captions say what a thread message is', () => {
   assert.deepEqual(caption(message('c', 'lead', ['worker-1'], 'task', false)), {text: 'Task from Lead', tone: 'plain'});
   assert.deepEqual(caption(message('c', 'worker-2', ['reviewer'], 'report', false)), {text: 'Report to Reviewer', tone: 'plain'});
+  assert.deepEqual(caption(message('c', 'worker-1', ['lead'], 'report', false, {body: 'QUESTION: JSON or CSV?'})), {text: 'Question for Lead', tone: 'plain'});
+  assert.deepEqual(caption(message('c', 'worker-1', ['lead'], 'report', false, {body: '@lead QUESTION: JSON or CSV?'}), 'lead'), {text: 'Question from Worker 1', tone: 'plain'});
   assert.deepEqual(caption(message('c', 'reviewer', ['worker-1'], 'review', false, {verdict: 'pass'})), {text: 'Review · Passed', tone: 'pass'});
   assert.deepEqual(caption(message('c', 'reviewer', ['worker-1'], 'review', false, {verdict: 'fail'})), {text: 'Review · Sent back', tone: 'fail'});
   assert.deepEqual(caption(message('c', 'worker-1', ['lead'], 'error', false)), {text: 'Error', tone: 'error'});

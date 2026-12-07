@@ -1,15 +1,15 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
-import {noFocusRing} from './host';
+import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Workstream} from './protocol';
-import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment} from './runs';
+import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment, type Run} from './runs';
 import {roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
@@ -25,6 +25,7 @@ const ROW = 16;
 const THREAD = 40;
 
 type Step = Extract<Moment, {type: 'step'}>;
+type AskedQuestion = ReturnType<typeof question>;
 
 /** A dot that breathes while the team works. */
 export function Pulse({size = 7, color, paused = false}: {size?: number; color?: string; paused?: boolean}) {
@@ -57,21 +58,69 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
   return <View accessibilityRole="radiogroup" style={styles.choices}>
     {choices.map((choice, index) => {
       const label = chosen(choice.label);
+      const isRecommended = recommended(choice.label);
       const taken = answer !== null && label === answer.trim();
       const dim = !open && !taken;
       return <Hoverable key={index} accessibilityRole="radio" accessibilityLabel={[choice.label, choice.detail].filter(Boolean).join('. ')}
         accessibilityState={{checked: taken, disabled: !open}} disabled={!open} onPress={() => onChoose?.(label)}
-        style={({hovered, pressed}) => [styles.choice, index > 0 && styles.choiceRule, open && hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-        <View style={styles.choiceWords}>
-          <Text selectable={false} style={[styles.choiceText, dim && {color: colors.muted}]}>
-            {label}{recommended(choice.label) ? <Text style={styles.choiceNote}>{'  Recommended'}</Text> : null}
-          </Text>
-          {choice.detail ? <Text selectable={false} style={[styles.choiceDetail, dim && {color: colors.faint}]}>{choice.detail}</Text> : null}
-        </View>
-        {taken ? <Icon name="check" color={colors.text} size={14} stroke={2} /> : null}
+        style={({hovered, pressed}) => [
+          styles.choice,
+          index > 0 && styles.choiceRule,
+          taken && styles.choiceTaken,
+          open && hovered && {backgroundColor: colors.fill},
+          pressed && {opacity: 0.72},
+        ]}>
+        {({hovered}) => <>
+          <View style={styles.choiceMark}>
+            <CircleFill size={16} fill={taken ? colors.ink : 'transparent'}
+              stroke={taken ? colors.ink : open && hovered ? colors.text : dim ? colors.hairline : colors.faint} strokeWidth={1.5}>
+              {taken ? <Icon name="check" color={colors.onInk} size={10} stroke={2.6} /> : null}
+            </CircleFill>
+          </View>
+          <View style={styles.choiceWords}>
+            <View style={styles.choiceHead}>
+              <Text selectable={false} style={[styles.choiceText, taken && styles.choiceTextTaken, dim && {color: colors.muted}]}>
+                {label}
+              </Text>
+              {isRecommended ? <View style={[styles.choiceBadge, dim && styles.choiceBadgeDim]}>
+                <Text selectable={false} style={[styles.choiceBadgeText, dim && {color: colors.muted}]}>Recommended</Text>
+              </View> : null}
+            </View>
+            {choice.detail ? <Text selectable={false} style={[styles.choiceDetail, dim && {color: colors.faint}]}>{choice.detail}</Text> : null}
+          </View>
+        </>}
       </Hoverable>;
     })}
   </View>;
+}
+
+/** Hover-revealed button that copies an entire chat message (all paragraphs and code blocks) in one click. */
+function MessageCopyButton({body, onKeepVisible, floating}: {
+  body: string; onKeepVisible: (keep: boolean) => void; floating?: boolean;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useHoverCursor('pointer', hovered);
+  useEffect(() => { onKeepVisible(hovered || copied); }, [hovered, copied, onKeepVisible]);
+  useEffect(() => () => {
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    onKeepVisible(false);
+  }, [onKeepVisible]);
+  const onCopy = () => {
+    copyText(body);
+    setCopied(true);
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1600);
+  };
+  const btn = <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy message" onPress={onCopy} hitSlop={6}
+    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+    style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+    <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={12} />
+    <Text selectable={false} style={[styles.copyBtnText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
+  </Pressable>;
+  return floating ? <View style={styles.floatingCopy}>{btn}</View> : btn;
 }
 
 /**
@@ -81,39 +130,43 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
  * `last` say where the thread's line begins and ends. `answer` is what the person wrote back next, or null when they
  * have not yet.
  */
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, answer, onChoose, onOpenAgent, onOpenFile}: {
-  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; answer: string | null;
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, person, asked, answer, onChoose, onOpenAgent, onOpenFile}: {
+  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; person: string; asked: AskedQuestion; answer: string | null;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
 }) {
   const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [keepCopy, setKeepCopy] = useState(false);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
-  const person = userName?.trim() || 'You';
   const sender = author?.name ?? person;
-  const asked = author && message.kind === 'message' ? question(message.body) : null;
   const above = first ? 0 : head ? ROW : 8;
-  return <View style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
+  const showCopy = !!message.body && (hovered || keepCopy);
+  return <View {...hoverProps(setHovered)} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
     {head && !first ? <View style={[styles.rail, {top: 0, height: above - 3}]} /> : null}
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}
     {head ? <View style={styles.face}><Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} size={FACE} /></View> : null}
     <View style={styles.content}>
-      {head ? <Text selectable={false} numberOfLines={1} style={styles.header}>
-        <Text style={styles.name}>{sender}</Text>
-      </Text> : null}
+      {head ? <View style={styles.headerRow}>
+        <Text selectable={false} numberOfLines={1} style={styles.header}>
+          <Text style={styles.name}>{sender}</Text>
+        </Text>
+        {showCopy ? <MessageCopyButton body={message.body} onKeepVisible={setKeepCopy} /> : null}
+      </View> : (showCopy ? <MessageCopyButton body={message.body} onKeepVisible={setKeepCopy} floating /> : null)}
       {asked ? <>
         {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
-      </> : <View style={message.kind === 'error' && styles.error}>
-        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />
-      </View>}
+      </> : (message.kind === 'error'
+        ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
+        : <Markdown body={message.body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />)}
     </View>
   </View>;
 });
 
 /** One quiet line under the message that set the team to work, with its node on the line down from the face. It
  * opens what it is about. */
-function Line({text, live, paused, onPress}: {text: string; live?: boolean; paused?: boolean; onPress: () => void}) {
+const Line = memo(function Line({text, live, paused, onPress}: {text: string; live?: boolean; paused?: boolean; onPress: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${text}. Open the details`} onPress={onPress}
     style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
@@ -124,14 +177,25 @@ function Line({text, live, paused, onPress}: {text: string; live?: boolean; paus
         </View>
         : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>}
       <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && {color: colors.text}]}>{text}</Text>
-      <View style={{opacity: hovered ? 1 : 0}}><Icon name="chevronRight" color={colors.muted} size={13} /></View>
+      {hovered ? <Icon name="chevronRight" color={colors.muted} size={13} /> : null}
     </>}
   </Hoverable>;
-}
+});
+
+/** A completed step line with stable press routing so step rows skip re-rendering on live activity updates. */
+const StepLine = memo(function StepLine({step, runId, onOpenThreads, onOpenAgent}: {
+  step: Step; runId: string; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
+}) {
+  const onPress = useCallback(() => {
+    if (step.handles.length > 1) onOpenThreads(runId);
+    else onOpenAgent(step.handles[0], runId);
+  }, [step.handles, runId, onOpenThreads, onOpenAgent]);
+  return <Line text={step.text} onPress={onPress} />;
+});
 
 /** Who is at work now and on what, as the last line of the newest run. It keeps its place and its height while the
  * agents start, change what they do and finish. */
-function LiveLine({activity, agents, paused, onOpenAgent, onOpenThreads}: {
+const LiveLine = memo(function LiveLine({activity, agents, paused, onOpenAgent, onOpenThreads}: {
   activity: Record<string, Activity>; agents: Agent[]; paused?: boolean; onOpenAgent: (handle: string) => void; onOpenThreads: () => void;
 }) {
   const busy = agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle);
@@ -139,12 +203,13 @@ function LiveLine({activity, agents, paused, onOpenAgent, onOpenThreads}: {
   const text = busy.length > 1 ? `${names(busy)} are working`
     : busy.length ? `${roleLabel(busy[0])} · ${activity[busy[0]]?.note || 'Working'}`
       : 'Lead · Thinking';
-  return <Line live paused={paused} text={text} onPress={() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'lead'))} />;
-}
+  const onPress = useCallback(() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'lead')), [busy, onOpenThreads, onOpenAgent]);
+  return <Line live paused={paused} text={text} onPress={onPress} />;
+});
 
 /** What the chat draws, top to bottom: a message, or the steps between two of them. */
 type Block =
-  | {type: 'message'; key: string; message: Message; head: boolean; runId: string; answer: string | null}
+  | {type: 'message'; key: string; message: Message; head: boolean; runId: string; asked: AskedQuestion; answer: string | null}
   | {type: 'steps'; key: string; steps: Step[]; runId: string; live: boolean};
 
 /** What belongs together: a request, what the team did about it and the answer, and after an answer that asked the
@@ -156,8 +221,8 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstream, messages, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
-  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
+export const Chat = memo(function Chat({workstream, messages, runs: precomputedRuns, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
+  workstream: Workstream | null; messages: Message[]; runs?: Run[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -167,27 +232,31 @@ export const Chat = memo(function Chat({workstream, messages, activity, userName
   const atBottom = useRef(true);
   const agents = workstream?.team.agents ?? [];
   const working = !!workstream?.working;
+  const person = userName?.trim() || 'You';
 
   const threads = useMemo(() => {
-    const runs = groupRuns(messages);
+    const runs = precomputedRuns ?? groupRuns(messages);
     const out: Thread[] = [];
     // The message drawn last, and whether it asked the person something: what they write next answers it.
     let before: Extract<Block, {type: 'message'}> | null = null;
     let asked = false;
-    runs.forEach((run, index) => {
+    for (let index = 0; index < runs.length; index++) {
+      const run = runs[index];
       const moments = timeline(run);
       const opens = moments[0]?.type === 'message' && moments[0].message.from === 'user';
       let thread = asked && opens ? out[out.length - 1] : null;
       if (!thread) { thread = {key: run.id, blocks: []}; out.push(thread); }
       const blocks = thread.blocks;
-      for (const moment of moments) {
+      for (let m = 0; m < moments.length; m++) {
+        const moment = moments[m];
         const last = blocks[blocks.length - 1];
         if (moment.type === 'message') {
           if (before && last === before && moment.message.from === 'user') before.answer = moment.message.body;
-          before = {type: 'message', key: moment.message.id, message: moment.message, runId: run.id, answer: null,
+          const parsedQuestion = moment.message.author && moment.message.kind === 'message' ? question(moment.message.body) : null;
+          before = {type: 'message', key: moment.message.id, message: moment.message, runId: run.id, asked: parsedQuestion, answer: null,
             head: !(last?.type === 'message' && last.message.from === moment.message.from)};
           blocks.push(before);
-          asked = !!moment.message.author && moment.message.kind === 'message' && !!question(moment.message.body);
+          asked = !!parsedQuestion;
         } else if (last?.type === 'steps' && last.runId === run.id) last.steps.push(moment);
         else blocks.push({type: 'steps', key: `steps-${moment.key}`, steps: [moment], runId: run.id, live: false});
       }
@@ -196,14 +265,22 @@ export const Chat = memo(function Chat({workstream, messages, activity, userName
         if (last?.type === 'steps' && last.runId === run.id) last.live = true;
         else blocks.push({type: 'steps', key: `steps-live-${run.id}-${blocks.length}`, steps: [], runId: run.id, live: true});
       }
-    });
+    }
     return out;
-  }, [messages, working]);
+  }, [precomputedRuns, messages, working]);
 
-  // What was here when the workstream opened is drawn in place; what comes after arrives.
-  const seen = useRef<{id: string | undefined; keys: Set<string> | null}>({id: undefined, keys: null});
-  if (seen.current.id !== workstream?.id) seen.current = {id: workstream?.id, keys: null};
-  const fresh = (key: string) => !!seen.current.keys && !seen.current.keys.has(key);
+  // What was here when the workstream opened is drawn in place with zero animation wrapper overhead; what comes
+  // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
+  const seen = useRef<{id: string | undefined; keys: Set<string> | null; arrived: Set<string>}>({id: undefined, keys: null, arrived: new Set()});
+  if (seen.current.id !== workstream?.id) seen.current = {id: workstream?.id, keys: null, arrived: new Set()};
+  const shouldArrive = (key: string) => {
+    if (seen.current.arrived.has(key)) return true;
+    if (seen.current.keys && !seen.current.keys.has(key)) {
+      seen.current.arrived.add(key);
+      return true;
+    }
+    return false;
+  };
   useEffect(() => {
     if (!threads.length && !seen.current.keys) return;
     const keys = seen.current.keys ?? (seen.current.keys = new Set());
@@ -230,20 +307,22 @@ export const Chat = memo(function Chat({workstream, messages, activity, userName
     onContentSizeChange={() => { if (atBottom.current) scroll.current?.scrollToEnd({animated: false}); }}>
     <View style={styles.column}>
       {threads.map((thread, at) => <View key={thread.key} style={at > 0 && styles.thread}>
-        {thread.blocks.map((block, index) => (block.type === 'message'
-          ? <Arrive key={block.key} fresh={fresh(block.key)}>
-            <ChatMessage message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
-              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />
-          </Arrive>
-          : <View key={block.key} style={styles.steps}>
-            {block.steps.map(step => <Arrive key={step.key} fresh={fresh(step.key)}>
-              <Line text={step.text}
-                onPress={() => (step.handles.length > 1 ? onOpenThreads(block.runId) : onOpenAgent(step.handles[0], block.runId))} />
-            </Arrive>)}
+        {thread.blocks.map((block, index) => {
+          if (block.type === 'message') {
+            const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
+              userName={userName} person={person} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />;
+            return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
+          }
+          return <View key={block.key} style={styles.steps}>
+            {block.steps.map(step => {
+              const stepEl = <StepLine key={step.key} step={step} runId={block.runId} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
+              return shouldArrive(step.key) ? <Arrive key={step.key} fresh>{stepEl}</Arrive> : stepEl;
+            })}
             {block.live ? <LiveLine activity={activity} agents={agents} paused={paused}
               onOpenAgent={handle => onOpenAgent(handle, block.runId)} onOpenThreads={() => onOpenThreads(block.runId)} /> : null}
-          </View>))}
+          </View>;
+        })}
       </View>)}
     </View>
   </ScrollView>;
@@ -259,20 +338,30 @@ const useStyles = themed(colors => StyleSheet.create({
   rail: {position: 'absolute', left: FACE / 2 - 0.5, width: 1, backgroundColor: colors.hairline},
   face: {width: GUTTER, paddingTop: 1},
   content: {flex: 1, minWidth: 0},
-  header: {height: 22, marginBottom: 1, fontSize: 13, lineHeight: 22, color: colors.muted},
+  headerRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, height: 22, marginBottom: 2},
+  header: {fontSize: 13, lineHeight: 22, color: colors.muted, flexShrink: 1},
   name: {fontSize: 15, fontWeight: '600', color: colors.text},
+  copyBtn: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 22, borderRadius: 6, flexShrink: 0},
+  copyBtnText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
+  floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
-  askAfter: {marginTop: 12},
-  choices: {alignSelf: 'flex-start', minWidth: 280, maxWidth: 560, marginTop: 8, borderRadius: 10, overflow: 'hidden',
+  askAfter: {marginTop: 14},
+  choices: {width: '100%', maxWidth: 620, marginTop: 10, borderRadius: 12, overflow: 'hidden',
     backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
-  choice: {flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 38, paddingHorizontal: 12, paddingVertical: 8},
+  choice: {flexDirection: 'row', alignItems: 'flex-start', gap: 11, paddingHorizontal: 14, paddingVertical: 11},
   choiceRule: {borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
-  choiceWords: {flex: 1, minWidth: 0},
-  choiceText: {fontSize: 14, lineHeight: 20, color: colors.text},
-  choiceNote: {fontSize: 12.5, color: colors.muted},
-  choiceDetail: {fontSize: 13, lineHeight: 18, color: colors.muted, marginTop: 1},
+  choiceTaken: {backgroundColor: colors.fill},
+  choiceMark: {width: 16, height: 16, marginTop: 2, alignItems: 'center', justifyContent: 'center', flexShrink: 0},
+  choiceWords: {flex: 1, minWidth: 0, gap: 3},
+  choiceHead: {flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8},
+  choiceText: {fontSize: 14, lineHeight: 20, fontWeight: '500', color: colors.text, flexShrink: 1},
+  choiceTextTaken: {fontWeight: '600'},
+  choiceBadge: {backgroundColor: colors.mention, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1.5},
+  choiceBadgeDim: {backgroundColor: colors.tag},
+  choiceBadgeText: {fontSize: 11, lineHeight: 15, fontWeight: '600', color: colors.link},
+  choiceDetail: {fontSize: 13, lineHeight: 19, color: colors.secondary},
   // A line down from the face of the message that set the team to work, with a node on it for each step.
   steps: {marginLeft: FACE / 2 - 0.5, paddingTop: 8, paddingLeft: GUTTER - FACE / 2 - 0.5, borderLeftWidth: 1, borderColor: colors.hairline},
   step: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, alignSelf: 'flex-start', maxWidth: '100%'},

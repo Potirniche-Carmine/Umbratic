@@ -261,10 +261,15 @@ export function useEngine(props: EngineProps | undefined) {
       }),
       engine.on('activity', item => {
         if (item.workstreamId !== openRef.current) return;
-        setActivity(map => ({...map, [item.handle]: item}));
+        setActivity(map => {
+          const prev = map[item.handle];
+          return prev && prev.working === item.working && prev.note === item.note ? map : {...map, [item.handle]: item};
+        });
       }),
       engine.on('step', step => {
-        if (step.workstreamId === openRef.current && step.kind === 'tool') setLast(map => ({...map, [step.handle]: step}));
+        if (step.workstreamId === openRef.current && step.kind === 'tool') {
+          setLast(map => (map[step.handle]?.id === step.id ? map : {...map, [step.handle]: step}));
+        }
       }),
       engine.on('context', ({workstreamId, context}) => {
         const current = snapshotRef.current;

@@ -4,7 +4,9 @@
 #include "AutolinkedNativeModules.g.h"
 #include <string>
 #include <thread>
+#include <future>
 #include <fstream>
+#include <unordered_map>
 #include <dwmapi.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
@@ -123,20 +125,39 @@ static EngineConnection StartEngine() {
     } else if (WaitForSingleObject(info.hProcess, 0) != WAIT_TIMEOUT) {
       break;
     } else {
-      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
   }
 
+  auto jsonStringField = [](std::string const& text, std::string const& field) -> std::string {
+    std::string needle = "\"" + field + "\"";
+    auto pos = text.find(needle);
+    if (pos == std::string::npos) return {};
+    pos = text.find(':', pos + needle.size());
+    if (pos == std::string::npos) return {};
+    pos = text.find('"', pos + 1);
+    if (pos == std::string::npos) return {};
+    std::string value;
+    for (++pos; pos < text.size(); ++pos) {
+      char ch = text[pos];
+      if (ch == '\\' && pos + 1 < text.size()) {
+        value.push_back(text[++pos]);
+      } else if (ch == '"') {
+        return value;
+      } else {
+        value.push_back(ch);
+      }
+    }
+    return {};
+  };
+
   EngineConnection connection;
   if (foundNewline) {
-    try {
-      auto json = Windows::Data::Json::JsonObject::Parse(to_hstring(line));
-      auto url = to_string(json.GetNamedString(L"url", L""));
-      auto key = to_string(json.GetNamedString(L"key", L""));
-      auto theme = to_string(json.GetNamedString(L"theme", L"system"));
-      if (theme != "light" && theme != "dark") theme = "system";
-      if (!url.empty() && !key.empty()) connection = {std::move(url), std::move(key), std::move(theme)};
-    } catch (...) {}
+    auto url = jsonStringField(line, "url");
+    auto key = jsonStringField(line, "key");
+    auto theme = jsonStringField(line, "theme");
+    if (theme != "light" && theme != "dark") theme = "system";
+    if (!url.empty() && !key.empty()) connection = {std::move(url), std::move(key), std::move(theme)};
   }
 
   if (connection.url.empty()) {
@@ -160,6 +181,16 @@ static EngineConnection StartEngine() {
     CloseHandle(outRead);
   }).detach();
   return connection;
+}
+
+static void SignalEngineShutdown() {
+  HANDLE inWrite{};
+  {
+    std::lock_guard lock(engineMutex);
+    inWrite = engineInWrite;
+    engineInWrite = nullptr;
+  }
+  if (inWrite) CloseHandle(inWrite);
 }
 
 void umbratic::windows::StopEngine() {
@@ -287,6 +318,35 @@ void umbratic::windows::SetDragRegion(double x, double y, double width, double h
   if (mainWindow) LayoutDragRegion(mainWindow);
 }
 
+static std::unordered_map<HWND, WNDPROC> islandChildProcs;
+
+// XAML Islands routes pointer input through child InputSite HWNDs inside islandWindow; selectable TextBlocks
+// answer WM_SETCURSOR directly on those child windows with IDC_IBEAM before it can reach IslandProcedure.
+static LRESULT CALLBACK IslandChildProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+  if (message == WM_SETCURSOR && customCursor && LOWORD(lParam) == HTCLIENT) {
+    ::SetCursor(customCursor);
+    return TRUE;
+  }
+  auto it = islandChildProcs.find(window);
+  WNDPROC prev = it != islandChildProcs.end() ? it->second : nullptr;
+  if (message == WM_NCDESTROY && it != islandChildProcs.end()) {
+    SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
+    islandChildProcs.erase(it);
+  }
+  return prev ? CallWindowProcW(prev, window, message, wParam, lParam) : DefWindowProcW(window, message, wParam, lParam);
+}
+
+static void SubclassIslandChildren() {
+  if (!islandWindow) return;
+  EnumChildWindows(islandWindow, [](HWND child, LPARAM) -> BOOL {
+    if (islandChildProcs.find(child) == islandChildProcs.end()) {
+      auto prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(child, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(IslandChildProcedure)));
+      if (prev && prev != IslandChildProcedure) islandChildProcs.emplace(child, prev);
+    }
+    return TRUE;
+  }, 0);
+}
+
 static LRESULT CALLBACK IslandProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
   if (message == WM_SETCURSOR && customCursor && LOWORD(lParam) == HTCLIENT) {
     ::SetCursor(customCursor);
@@ -308,12 +368,25 @@ void umbratic::windows::SetCursorKind(std::string const& kind) {
   } else {
     customCursor = nullptr;
   }
+  SubclassIslandChildren();
   try {
     if (auto coreWindow = Windows::UI::Core::CoreWindow::GetForCurrentThread()) {
       coreWindow.PointerCursor(CoreCursor{coreType, 0});
     }
   } catch (...) {}
-  ::SetCursor(customCursor ? customCursor : LoadCursor(nullptr, IDC_ARROW));
+  if (customCursor) {
+    ::SetCursor(customCursor);
+    return;
+  }
+  POINT pt{};
+  if (GetCursorPos(&pt)) {
+    HWND target = WindowFromPoint(pt);
+    if (target && mainWindow && GetAncestor(target, GA_ROOT) == mainWindow) {
+      SendMessageW(target, WM_SETCURSOR, reinterpret_cast<WPARAM>(target), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+      return;
+    }
+  }
+  ::SetCursor(LoadCursor(nullptr, IDC_ARROW));
 }
 
 static void LayoutIsland(HWND window) {
@@ -432,7 +505,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   RegisterInstalledVersion();
   try {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    auto engine = StartEngine();
+    // Start the engine in parallel with XAML Islands and window initialization.
+    auto engineFuture = std::async(std::launch::async, StartEngine);
 
     Windows::System::DispatcherQueueController dispatcher{nullptr};
     if (!Windows::System::DispatcherQueue::GetForCurrentThread()) {
@@ -578,6 +652,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     ReactRootView root;
     root.ComponentName(L"Umbratic");
     root.ReactNativeHost(host);
+    auto engine = engineFuture.get();
     root.InitialProps([url = engine.url, key = engine.key, theme = engine.theme](IJSValueWriter const& writer) {
       writer.WriteObjectBegin();
       if (!url.empty() && !key.empty()) {
@@ -599,6 +674,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     umbratic::windows::ApplyAppearance(appearance);
     islandSurface.Children().Append(root);
     island.Content(islandSurface);
+    SubclassIslandChildren();
     // Size the XAML Island window before LoadInstance so React Native's DeviceInfo reads real non-zero dimensions.
     LayoutIsland(window);
     XamlUIService::SetXamlRoot(host.InstanceSettings().Properties(), islandSurface.XamlRoot());
@@ -647,6 +723,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
       }
     }
 
+    // Signal the engine to exit first so its shutdown overlaps with XAML and JS teardown.
+    SignalEngineShutdown();
     appearanceRoot = nullptr;
     selectionBrush = nullptr;
     island.Content(nullptr);

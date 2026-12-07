@@ -1,7 +1,7 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, FlatList, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent, type TextStyle, type ViewStyle} from 'react-native';
 import {mono} from './colors';
-import {Button, Hoverable, IconButton} from './controls';
+import {Button, Hoverable} from './controls';
 import {useEscape} from './escape';
 import {copyText, noFocusRing, web} from './host';
 import {Icon} from './Icon';
@@ -246,7 +246,10 @@ function FileViewerSheet({folderId, reference, load, directFile, onClose}: FileV
               onPress={() => flashCopied('path', relPath)} style={styles.actionBtn} />
             {file && !file.binary ? <Button label={copied === 'code' ? 'Copied' : 'Copy'} icon={copied === 'code' ? 'check' : 'copy'} quiet
               onPress={() => flashCopied('code', file.content)} style={styles.actionBtn} /> : null}
-            <IconButton icon="close" label="Close file viewer" onPress={onClose} />
+            <Hoverable accessibilityRole="button" accessibilityLabel="Close file viewer" onPress={onClose} hitSlop={8}
+              style={({hovered, pressed}) => [styles.closeBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+              {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.muted} size={16} />}
+            </Hoverable>
           </View>
         </View>
 
@@ -312,7 +315,7 @@ const useStyles = themed(colors => StyleSheet.create({
   card: {backgroundColor: colors.bg, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, overflow: 'hidden',
     shadowColor: colors.shadow, shadowOpacity: 0.24, shadowRadius: 34, shadowOffset: {width: 0, height: 14}},
   header: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingLeft: 16, paddingRight: 10, paddingVertical: 10,
-    backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+    backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, zIndex: 2},
   headerLeft: {flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, minWidth: 0},
   titleStack: {flex: 1, minWidth: 0, gap: 1},
   titleLine: {flexDirection: 'row', alignItems: 'center', gap: 7, minWidth: 0},
@@ -322,12 +325,13 @@ const useStyles = themed(colors => StyleSheet.create({
   langTagText: {fontSize: 11, fontWeight: '500', color: colors.tagText},
   lineTag: {backgroundColor: colors.mention, borderRadius: 5, paddingHorizontal: 6, height: 18, justifyContent: 'center', flexShrink: 0},
   lineTagText: {fontFamily: mono, fontSize: 11, fontWeight: '600', color: colors.link},
-  headerRight: {flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0},
+  headerRight: {flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0, zIndex: 3},
   meta: {fontSize: 11.5, color: colors.muted, marginRight: 6},
   pillBtn: {height: 26, paddingHorizontal: 9, borderRadius: 7, alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth, borderColor: 'transparent'},
   pillBtnActive: {backgroundColor: colors.tag, borderColor: colors.hairline},
   pillBtnText: {fontSize: 12, fontWeight: '500', color: colors.muted},
   actionBtn: {height: 26, paddingHorizontal: 8},
+  closeBtn: {width: 28, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
   banner: {backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, paddingHorizontal: 16, paddingVertical: 6},
   bannerText: {fontSize: 12, color: colors.muted},
   stateBox: {flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, padding: 28},
