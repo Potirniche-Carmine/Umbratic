@@ -4,6 +4,7 @@
 #include "AutolinkedNativeModules.g.h"
 #include <string>
 #include <thread>
+#include <future>
 #include <fstream>
 #include <unordered_map>
 #include <dwmapi.h>
@@ -124,20 +125,39 @@ static EngineConnection StartEngine() {
     } else if (WaitForSingleObject(info.hProcess, 0) != WAIT_TIMEOUT) {
       break;
     } else {
-      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
   }
 
+  auto jsonStringField = [](std::string const& text, std::string const& field) -> std::string {
+    std::string needle = "\"" + field + "\"";
+    auto pos = text.find(needle);
+    if (pos == std::string::npos) return {};
+    pos = text.find(':', pos + needle.size());
+    if (pos == std::string::npos) return {};
+    pos = text.find('"', pos + 1);
+    if (pos == std::string::npos) return {};
+    std::string value;
+    for (++pos; pos < text.size(); ++pos) {
+      char ch = text[pos];
+      if (ch == '\\' && pos + 1 < text.size()) {
+        value.push_back(text[++pos]);
+      } else if (ch == '"') {
+        return value;
+      } else {
+        value.push_back(ch);
+      }
+    }
+    return {};
+  };
+
   EngineConnection connection;
   if (foundNewline) {
-    try {
-      auto json = Windows::Data::Json::JsonObject::Parse(to_hstring(line));
-      auto url = to_string(json.GetNamedString(L"url", L""));
-      auto key = to_string(json.GetNamedString(L"key", L""));
-      auto theme = to_string(json.GetNamedString(L"theme", L"system"));
-      if (theme != "light" && theme != "dark") theme = "system";
-      if (!url.empty() && !key.empty()) connection = {std::move(url), std::move(key), std::move(theme)};
-    } catch (...) {}
+    auto url = jsonStringField(line, "url");
+    auto key = jsonStringField(line, "key");
+    auto theme = jsonStringField(line, "theme");
+    if (theme != "light" && theme != "dark") theme = "system";
+    if (!url.empty() && !key.empty()) connection = {std::move(url), std::move(key), std::move(theme)};
   }
 
   if (connection.url.empty()) {
@@ -161,6 +181,16 @@ static EngineConnection StartEngine() {
     CloseHandle(outRead);
   }).detach();
   return connection;
+}
+
+static void SignalEngineShutdown() {
+  HANDLE inWrite{};
+  {
+    std::lock_guard lock(engineMutex);
+    inWrite = engineInWrite;
+    engineInWrite = nullptr;
+  }
+  if (inWrite) CloseHandle(inWrite);
 }
 
 void umbratic::windows::StopEngine() {
@@ -475,7 +505,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   RegisterInstalledVersion();
   try {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    auto engine = StartEngine();
+    // Start the engine in parallel with XAML Islands and window initialization.
+    auto engineFuture = std::async(std::launch::async, StartEngine);
 
     Windows::System::DispatcherQueueController dispatcher{nullptr};
     if (!Windows::System::DispatcherQueue::GetForCurrentThread()) {
@@ -621,6 +652,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     ReactRootView root;
     root.ComponentName(L"Umbratic");
     root.ReactNativeHost(host);
+    auto engine = engineFuture.get();
     root.InitialProps([url = engine.url, key = engine.key, theme = engine.theme](IJSValueWriter const& writer) {
       writer.WriteObjectBegin();
       if (!url.empty() && !key.empty()) {
@@ -691,6 +723,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
       }
     }
 
+    // Signal the engine to exit first so its shutdown overlaps with XAML and JS teardown.
+    SignalEngineShutdown();
     appearanceRoot = nullptr;
     selectionBrush = nullptr;
     island.Content(nullptr);

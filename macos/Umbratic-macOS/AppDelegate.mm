@@ -261,6 +261,7 @@ void UmbraticStopEngine(void)
 - (void)stopEngine
 {
   if (!_engine.running) return;
+  [_engineInput.fileHandleForWriting closeFile];
   [_engine terminate];
   dispatch_semaphore_wait(_engineEnded, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
 }
