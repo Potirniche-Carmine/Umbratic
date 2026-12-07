@@ -88,9 +88,15 @@ export function lockDragCursor(kind: CursorKind | null) {
   }
 }
 
+const CURSOR_STYLES: Record<CursorKind, ViewStyle> = {
+  default: (macos || web ? {cursor: 'default'} : {}) as ViewStyle,
+  pointer: (macos || web ? {cursor: 'pointer'} : {}) as ViewStyle,
+  'col-resize': (macos || web ? {cursor: 'col-resize'} : {}) as ViewStyle,
+};
+
 /** Style prop for hover cursors on macOS and web. The desktop hosts also hold the cursor themselves, by useHoverCursor. */
 export function cursorStyle(kind: CursorKind): ViewStyle {
-  return macos || web ? ({cursor: kind} as ViewStyle) : {};
+  return CURSOR_STYLES[kind];
 }
 
 /**

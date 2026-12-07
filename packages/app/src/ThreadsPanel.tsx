@@ -211,16 +211,25 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
     onView({kind: 'agent', handle, runId, backToThreads: true});
   }, [onView]);
 
-  if (!open) return null;
-
   const latestRun = runs[runs.length - 1] ?? null;
   const threadsRun = view.kind === 'threads' ? runs.find(run => run.id === view.runId) ?? null : null;
   const agentRun = view.kind === 'agent' ? resolveRun(runs, view.handle, view.runId, working) : null;
   const liveActivity = working ? activity : NOBODY;
-  const leadWait = leadWaitNote(agents, liveActivity, working);
+  const needsLeadWait = view.kind === 'roster' || (view.kind === 'agent' && view.handle === 'lead');
+  const leadWait = needsLeadWait ? leadWaitNote(agents, liveActivity, working) : null;
 
-  const given = runs.flatMap(subAgents);
-  const listed = asNeeded ? agents.filter(agent => agent.role !== 'worker' || given.includes(agent.handle) || liveActivity[agent.handle]?.working) : agents;
+  const listed = useMemo(() => {
+    if (view.kind !== 'roster') return agents;
+    if (!asNeeded) return agents;
+    const given = new Set<string>();
+    for (let i = 0; i < runs.length; i++) {
+      const subs = subAgents(runs[i]);
+      for (let j = 0; j < subs.length; j++) given.add(subs[j]);
+    }
+    return agents.filter(agent => agent.role !== 'worker' || given.has(agent.handle) || liveActivity[agent.handle]?.working);
+  }, [view.kind, asNeeded, runs, agents, liveActivity]);
+
+  if (!open) return null;
 
   let agentDoing: Activity | undefined;
   if (view.kind === 'agent' && working && (!agentRun || agentRun === latestRun)) {
@@ -469,26 +478,41 @@ const AgentView = memo(function AgentView({handle, run, agents, providers, doing
   </>;
 });
 
-/** One message of a thread: a line saying what it is, with the reviewer's verdict marked, and under it what was written. */
-const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Message; reader: string; onOpenFile?: (path: string) => void}) {
+/** Hover-revealed copy button for a thread entry, mounted only while hovered or showing Copied. */
+function EntryCopyButton({body, label, onKeepVisible}: {body: string; label: string; onKeepVisible: (keep: boolean) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
-  const [copyHovered, setCopyHovered] = useState(false);
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useHoverCursor('pointer', copyHovered);
-  useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
-  const said = caption(message, reader);
-  const body = threadBody(message);
-  const failed = said.tone === 'error';
+  useHoverCursor('pointer', hovered);
+  useEffect(() => { onKeepVisible(hovered || copied); }, [hovered, copied, onKeepVisible]);
+  useEffect(() => () => {
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    onKeepVisible(false);
+  }, [onKeepVisible]);
   const onCopy = () => {
-    if (!body) return;
     copyText(body);
     setCopied(true);
     if (timer.current !== undefined) clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), 1600);
   };
-  const showCopy = !!body && (hovered || copyHovered || copied);
+  return <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Copy ${label}`} onPress={onCopy} hitSlop={6}
+    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+    style={({pressed}) => [styles.entryCopy, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+    <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={11.5} />
+    <Text selectable={false} style={[styles.entryCopyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
+  </Pressable>;
+}
+
+/** One message of a thread: a line saying what it is, with the reviewer's verdict marked, and under it what was written. */
+const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Message; reader: string; onOpenFile?: (path: string) => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [keepCopy, setKeepCopy] = useState(false);
+  const said = caption(message, reader);
+  const body = threadBody(message);
+  const failed = said.tone === 'error';
+  const showCopy = !!body && (hovered || keepCopy);
   return <View {...hoverProps(setHovered)} style={styles.entry}>
     <View style={styles.entryHead}>
       <View style={styles.entryHeadTitle}>
@@ -497,13 +521,7 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
             color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
         <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
       </View>
-      {body ? <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Copy ${said.text}`} onPress={onCopy} hitSlop={6}
-        onHoverIn={() => setCopyHovered(true)} onHoverOut={() => setCopyHovered(false)}
-        style={({pressed}) => [styles.entryCopy, cursorStyle('pointer'), {opacity: showCopy ? 1 : 0},
-          copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-        <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={11.5} />
-        <Text selectable={false} style={[styles.entryCopyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
-      </Pressable> : null}
+      {showCopy ? <EntryCopyButton body={body} label={said.text} onKeepVisible={setKeepCopy} /> : null}
     </View>
     {body ? <Markdown body={body} style={failed ? styles.bodyFailed : styles.body} onFilePress={onOpenFile} /> : null}
   </View>;
@@ -515,10 +533,28 @@ function useSteps(source: StepsSource, runId: string, handle: string): Step[] {
   const [steps, setSteps] = useState<Step[]>([]);
   useEffect(() => {
     let wanted = true;
-    const add = (more: Step[]) => setSteps(have => {
-      const fresh = more.filter(step => !have.some(kept => kept.id === step.id));
-      return fresh.length ? [...have, ...fresh] : have;
-    });
+    const add = (more: Step[]) => {
+      if (!more.length) return;
+      setSteps(have => {
+        if (!have.length) return more;
+        if (more.length === 1) {
+          const id = more[0].id;
+          for (let i = have.length - 1; i >= 0; i--) if (have[i].id === id) return have;
+          return [...have, more[0]];
+        }
+        const seen = new Set<number>();
+        for (let i = 0; i < have.length; i++) seen.add(have[i].id);
+        let fresh: Step[] | null = null;
+        for (let i = 0; i < more.length; i++) {
+          const step = more[i];
+          if (seen.has(step.id)) continue;
+          seen.add(step.id);
+          if (!fresh) fresh = [];
+          fresh.push(step);
+        }
+        return fresh ? [...have, ...fresh] : have;
+      });
+    };
     const off = source.listen(step => { if (step.runId === runId && step.handle === handle) add([step]); });
     source.load(runId, handle).then(kept => { if (wanted) add(kept); }, () => undefined);
     return () => { wanted = false; off(); };
@@ -586,23 +622,38 @@ const Did = memo(function Did({step, onOpenFile}: {step: Step; onOpenFile?: (pat
   </View>;
 });
 
+/** Slices the first `most` lines of `text` and counts total lines without allocating a full split array. */
+function outputStart(text: string, most: number): {text: string; lines: number; cut: boolean} {
+  let newlines = 0;
+  let cutPos = -1;
+  let scan = 0;
+  while (scan < text.length) {
+    const next = text.indexOf('\n', scan);
+    if (next < 0) break;
+    newlines++;
+    if (newlines === most && cutPos < 0) cutPos = next;
+    scan = next + 1;
+  }
+  const lines = newlines + 1;
+  return cutPos >= 0 ? {text: text.slice(0, cutPos), lines, cut: true} : {text, lines, cut: false};
+}
+
 /** A command, or what one printed. A long one shows `most` lines, its last with `end`, and a line that opens the rest. */
-function Mono({text, most, end, boxed}: {text: string; most: number; end?: boolean; boxed?: boolean}) {
+const Mono = memo(function Mono({text, most, end, boxed}: {text: string; most: number; end?: boolean; boxed?: boolean}) {
   const styles = useStyles();
   const [whole, setWhole] = useState(false);
-  const lines = text.split('\n');
-  const long = lines.length > most;
-  const shown = whole || !long ? text : end ? outputEnd(text, most).text : lines.slice(0, most).join('\n');
-  const more = long ? <Hoverable accessibilityRole="button" hitSlop={6} onPress={() => setWhole(now => !now)}
+  const clipped = useMemo(() => (end ? outputEnd(text, most) : outputStart(text, most)), [text, most, end]);
+  const shown = whole || !clipped.cut ? text : clipped.text;
+  const more = clipped.cut ? <Hoverable accessibilityRole="button" hitSlop={6} onPress={() => setWhole(now => !now)}
     style={({hovered, pressed}) => [styles.more, hovered && {opacity: 0.8}, pressed && {opacity: 0.6}]}>
-    <Text selectable={false} style={styles.moreText}>{whole ? 'Show less' : `Show all ${lines.length} lines`}</Text>
+    <Text selectable={false} style={styles.moreText}>{whole ? 'Show less' : `Show all ${clipped.lines} lines`}</Text>
   </Hoverable> : null;
   return <View style={boxed ? styles.box : styles.monoWrap}>
     {end ? more : null}
     <Text selectable {...noFocusRing} style={[styles.mono, boxed && styles.printed]}>{shown}</Text>
     {end ? null : more}
   </View>;
-}
+});
 
 const useStyles = themed(colors => StyleSheet.create({
   docked: {backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, flexShrink: 0, overflow: 'hidden'},

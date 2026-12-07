@@ -295,7 +295,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     body = <View style={styles.workspace}>
       <View style={styles.chatPane}>
         {workstream
-          ? <Chat workstream={workstream} messages={messages} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
+          ? <Chat workstream={workstream} messages={messages} runs={runs} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
             onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} />
           : <Centered>Make a workstream to start.</Centered>}
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}

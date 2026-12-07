@@ -9,7 +9,7 @@ import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Workstream} from './protocol';
-import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment} from './runs';
+import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment, type Run} from './runs';
 import {roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
@@ -25,6 +25,7 @@ const ROW = 16;
 const THREAD = 40;
 
 type Step = Extract<Moment, {type: 'step'}>;
+type AskedQuestion = ReturnType<typeof question>;
 
 /** A dot that breathes while the team works. */
 export function Pulse({size = 7, color, paused = false}: {size?: number; color?: string; paused?: boolean}) {
@@ -129,8 +130,8 @@ function MessageCopyButton({body, onKeepVisible, floating}: {
  * `last` say where the thread's line begins and ends. `answer` is what the person wrote back next, or null when they
  * have not yet.
  */
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, answer, onChoose, onOpenAgent, onOpenFile}: {
-  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; answer: string | null;
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, person, asked, answer, onChoose, onOpenAgent, onOpenFile}: {
+  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; person: string; asked: AskedQuestion; answer: string | null;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
 }) {
   const styles = useStyles();
@@ -138,9 +139,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const [keepCopy, setKeepCopy] = useState(false);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
-  const person = userName?.trim() || 'You';
   const sender = author?.name ?? person;
-  const asked = author && message.kind === 'message' ? question(message.body) : null;
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!message.body && (hovered || keepCopy);
   return <View {...hoverProps(setHovered)} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
@@ -158,16 +157,16 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
-      </> : <View style={message.kind === 'error' && styles.error}>
-        <Markdown body={message.body} style={message.kind === 'error' && styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />
-      </View>}
+      </> : (message.kind === 'error'
+        ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
+        : <Markdown body={message.body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />)}
     </View>
   </View>;
 });
 
 /** One quiet line under the message that set the team to work, with its node on the line down from the face. It
  * opens what it is about. */
-function Line({text, live, paused, onPress}: {text: string; live?: boolean; paused?: boolean; onPress: () => void}) {
+const Line = memo(function Line({text, live, paused, onPress}: {text: string; live?: boolean; paused?: boolean; onPress: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${text}. Open the details`} onPress={onPress}
     style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
@@ -178,14 +177,25 @@ function Line({text, live, paused, onPress}: {text: string; live?: boolean; paus
         </View>
         : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>}
       <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && {color: colors.text}]}>{text}</Text>
-      <View style={{opacity: hovered ? 1 : 0}}><Icon name="chevronRight" color={colors.muted} size={13} /></View>
+      {hovered ? <Icon name="chevronRight" color={colors.muted} size={13} /> : null}
     </>}
   </Hoverable>;
-}
+});
+
+/** A completed step line with stable press routing so step rows skip re-rendering on live activity updates. */
+const StepLine = memo(function StepLine({step, runId, onOpenThreads, onOpenAgent}: {
+  step: Step; runId: string; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
+}) {
+  const onPress = useCallback(() => {
+    if (step.handles.length > 1) onOpenThreads(runId);
+    else onOpenAgent(step.handles[0], runId);
+  }, [step.handles, runId, onOpenThreads, onOpenAgent]);
+  return <Line text={step.text} onPress={onPress} />;
+});
 
 /** Who is at work now and on what, as the last line of the newest run. It keeps its place and its height while the
  * agents start, change what they do and finish. */
-function LiveLine({activity, agents, paused, onOpenAgent, onOpenThreads}: {
+const LiveLine = memo(function LiveLine({activity, agents, paused, onOpenAgent, onOpenThreads}: {
   activity: Record<string, Activity>; agents: Agent[]; paused?: boolean; onOpenAgent: (handle: string) => void; onOpenThreads: () => void;
 }) {
   const busy = agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle);
@@ -193,12 +203,13 @@ function LiveLine({activity, agents, paused, onOpenAgent, onOpenThreads}: {
   const text = busy.length > 1 ? `${names(busy)} are working`
     : busy.length ? `${roleLabel(busy[0])} · ${activity[busy[0]]?.note || 'Working'}`
       : 'Lead · Thinking';
-  return <Line live paused={paused} text={text} onPress={() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'lead'))} />;
-}
+  const onPress = useCallback(() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'lead')), [busy, onOpenThreads, onOpenAgent]);
+  return <Line live paused={paused} text={text} onPress={onPress} />;
+});
 
 /** What the chat draws, top to bottom: a message, or the steps between two of them. */
 type Block =
-  | {type: 'message'; key: string; message: Message; head: boolean; runId: string; answer: string | null}
+  | {type: 'message'; key: string; message: Message; head: boolean; runId: string; asked: AskedQuestion; answer: string | null}
   | {type: 'steps'; key: string; steps: Step[]; runId: string; live: boolean};
 
 /** What belongs together: a request, what the team did about it and the answer, and after an answer that asked the
@@ -210,8 +221,8 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstream, messages, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
-  workstream: Workstream | null; messages: Message[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
+export const Chat = memo(function Chat({workstream, messages, runs: precomputedRuns, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
+  workstream: Workstream | null; messages: Message[]; runs?: Run[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -221,27 +232,31 @@ export const Chat = memo(function Chat({workstream, messages, activity, userName
   const atBottom = useRef(true);
   const agents = workstream?.team.agents ?? [];
   const working = !!workstream?.working;
+  const person = userName?.trim() || 'You';
 
   const threads = useMemo(() => {
-    const runs = groupRuns(messages);
+    const runs = precomputedRuns ?? groupRuns(messages);
     const out: Thread[] = [];
     // The message drawn last, and whether it asked the person something: what they write next answers it.
     let before: Extract<Block, {type: 'message'}> | null = null;
     let asked = false;
-    runs.forEach((run, index) => {
+    for (let index = 0; index < runs.length; index++) {
+      const run = runs[index];
       const moments = timeline(run);
       const opens = moments[0]?.type === 'message' && moments[0].message.from === 'user';
       let thread = asked && opens ? out[out.length - 1] : null;
       if (!thread) { thread = {key: run.id, blocks: []}; out.push(thread); }
       const blocks = thread.blocks;
-      for (const moment of moments) {
+      for (let m = 0; m < moments.length; m++) {
+        const moment = moments[m];
         const last = blocks[blocks.length - 1];
         if (moment.type === 'message') {
           if (before && last === before && moment.message.from === 'user') before.answer = moment.message.body;
-          before = {type: 'message', key: moment.message.id, message: moment.message, runId: run.id, answer: null,
+          const parsedQuestion = moment.message.author && moment.message.kind === 'message' ? question(moment.message.body) : null;
+          before = {type: 'message', key: moment.message.id, message: moment.message, runId: run.id, asked: parsedQuestion, answer: null,
             head: !(last?.type === 'message' && last.message.from === moment.message.from)};
           blocks.push(before);
-          asked = !!moment.message.author && moment.message.kind === 'message' && !!question(moment.message.body);
+          asked = !!parsedQuestion;
         } else if (last?.type === 'steps' && last.runId === run.id) last.steps.push(moment);
         else blocks.push({type: 'steps', key: `steps-${moment.key}`, steps: [moment], runId: run.id, live: false});
       }
@@ -250,14 +265,22 @@ export const Chat = memo(function Chat({workstream, messages, activity, userName
         if (last?.type === 'steps' && last.runId === run.id) last.live = true;
         else blocks.push({type: 'steps', key: `steps-live-${run.id}-${blocks.length}`, steps: [], runId: run.id, live: true});
       }
-    });
+    }
     return out;
-  }, [messages, working]);
+  }, [precomputedRuns, messages, working]);
 
-  // What was here when the workstream opened is drawn in place; what comes after arrives.
-  const seen = useRef<{id: string | undefined; keys: Set<string> | null}>({id: undefined, keys: null});
-  if (seen.current.id !== workstream?.id) seen.current = {id: workstream?.id, keys: null};
-  const fresh = (key: string) => !!seen.current.keys && !seen.current.keys.has(key);
+  // What was here when the workstream opened is drawn in place with zero animation wrapper overhead; what comes
+  // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
+  const seen = useRef<{id: string | undefined; keys: Set<string> | null; arrived: Set<string>}>({id: undefined, keys: null, arrived: new Set()});
+  if (seen.current.id !== workstream?.id) seen.current = {id: workstream?.id, keys: null, arrived: new Set()};
+  const shouldArrive = (key: string) => {
+    if (seen.current.arrived.has(key)) return true;
+    if (seen.current.keys && !seen.current.keys.has(key)) {
+      seen.current.arrived.add(key);
+      return true;
+    }
+    return false;
+  };
   useEffect(() => {
     if (!threads.length && !seen.current.keys) return;
     const keys = seen.current.keys ?? (seen.current.keys = new Set());
@@ -284,20 +307,22 @@ export const Chat = memo(function Chat({workstream, messages, activity, userName
     onContentSizeChange={() => { if (atBottom.current) scroll.current?.scrollToEnd({animated: false}); }}>
     <View style={styles.column}>
       {threads.map((thread, at) => <View key={thread.key} style={at > 0 && styles.thread}>
-        {thread.blocks.map((block, index) => (block.type === 'message'
-          ? <Arrive key={block.key} fresh={fresh(block.key)}>
-            <ChatMessage message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
-              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />
-          </Arrive>
-          : <View key={block.key} style={styles.steps}>
-            {block.steps.map(step => <Arrive key={step.key} fresh={fresh(step.key)}>
-              <Line text={step.text}
-                onPress={() => (step.handles.length > 1 ? onOpenThreads(block.runId) : onOpenAgent(step.handles[0], block.runId))} />
-            </Arrive>)}
+        {thread.blocks.map((block, index) => {
+          if (block.type === 'message') {
+            const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
+              userName={userName} person={person} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />;
+            return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
+          }
+          return <View key={block.key} style={styles.steps}>
+            {block.steps.map(step => {
+              const stepEl = <StepLine key={step.key} step={step} runId={block.runId} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
+              return shouldArrive(step.key) ? <Arrive key={step.key} fresh>{stepEl}</Arrive> : stepEl;
+            })}
             {block.live ? <LiveLine activity={activity} agents={agents} paused={paused}
               onOpenAgent={handle => onOpenAgent(handle, block.runId)} onOpenThreads={() => onOpenThreads(block.runId)} /> : null}
-          </View>))}
+          </View>;
+        })}
       </View>)}
     </View>
   </ScrollView>;

@@ -43,7 +43,7 @@ const icons = {
 
 export type IconName = keyof typeof icons;
 
-export function Icon({name, color, size = 16, stroke = 1.8}: {name: IconName; color: string; size?: number; stroke?: number}) {
+export const Icon = React.memo(function Icon({name, color, size = 16, stroke = 1.8}: {name: IconName; color: string; size?: number; stroke?: number}) {
   const Glyph = icons[name];
   return <Glyph accessible={false} size={size} color={color} strokeWidth={stroke} />;
-}
+});
