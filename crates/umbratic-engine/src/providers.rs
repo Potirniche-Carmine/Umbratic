@@ -129,6 +129,15 @@ pub fn home() -> PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Output from running `git` through `Paths`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitOutput {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 impl Paths {
     pub async fn resolve(ask_shell: bool) -> Paths {
         Paths { ask_shell, places: RwLock::new(Self::places(ask_shell).await) }
@@ -191,6 +200,34 @@ impl Paths {
     /// A long-running command with piped stdin and output, such as a CLI's sign-in.
     pub fn spawn(&self, program: &Path, arguments: &[&str]) -> std::io::Result<tokio::process::Child> {
         self.command(program).args(arguments).stdin(Stdio::piped()).spawn()
+    }
+
+    /// Runs `git` inside `dir` non-interactively with a 60-second timeout.
+    pub async fn git(&self, dir: &Path, args: &[&str]) -> Result<GitOutput, String> {
+        self.git_with_timeout(dir, args, Duration::from_secs(60)).await
+    }
+
+    /// Runs `git` inside `dir` non-interactively with the given timeout using the resolved PATH.
+    pub async fn git_with_timeout(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<GitOutput, String> {
+        let program = self.find("git").ok_or_else(|| "Git is not installed on this computer.".to_owned())?;
+        let mut command = self.command(&program);
+        command
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GCM_INTERACTIVE", "never")
+            .env("LC_ALL", "C");
+        let output = tokio::time::timeout(limit, command.output())
+            .await
+            .map_err(|_| "Git took too long to finish.".to_owned())?
+            .map_err(|error| format!("Git could not run: {error}."))?;
+        Ok(GitOutput {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }
 

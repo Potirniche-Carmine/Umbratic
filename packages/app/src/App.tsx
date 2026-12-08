@@ -165,7 +165,7 @@ type ChatPaneProps = {
   onNewSession: (workstreamId: string) => void;
   onOpenThreads: (pane: Pane, runId: string) => void;
   onOpenAgent: (pane: Pane, handle: string, runId?: string) => void;
-  onOpenFile: (folderId: string, path: string) => void;
+  onOpenFile: (folderId: string, path: string, workstreamId?: string) => void;
   onReadImage: (path: string) => Promise<string>;
   onPickFile: (folderPath: string, insert: (relative: string) => void) => void;
   onPickFolder: (folderPath: string, insert: (relative: string) => void) => void;
@@ -201,7 +201,7 @@ const ChatPane = memo(function ChatPane({
   const newSession = useCallback(() => onNewSession(wsId), [onNewSession, wsId]);
   const openThreads = useCallback((runId: string) => onOpenThreads(pane, runId), [onOpenThreads, pane]);
   const openAgent = useCallback((handle: string, runId?: string) => onOpenAgent(pane, handle, runId), [onOpenAgent, pane]);
-  const openFile = useCallback((path: string) => onOpenFile(folderId, path), [onOpenFile, folderId]);
+  const openFile = useCallback((path: string) => onOpenFile(folderId, path, wsId), [onOpenFile, folderId, wsId]);
   const pickFile = useCallback((insert: (relative: string) => void) => {
     if (folderPath) onPickFile(folderPath, insert);
   }, [folderPath, onPickFile]);
@@ -319,7 +319,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
   const [teamOpenPanes, setTeamOpenPanes] = useState<{primary: boolean; secondary: boolean}>({primary: false, secondary: false});
-  const [fileRef, setFileRef] = useState<{folderId: string; path: string} | null>(null);
+  const [fileRef, setFileRef] = useState<{folderId: string; path: string; workstreamId?: string} | null>(null);
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
   const primaryComposer = useRef<ComposerHandle>(null);
   const secondaryComposer = useRef<ComposerHandle>(null);
@@ -434,16 +434,16 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     setPanelView({kind: 'agent', handle, runId});
     setPanelOpen(true);
   }, []);
-  const openFile = useCallback((targetFolderId: string, path: string) => {
+  const openFile = useCallback((targetFolderId: string, path: string, workstreamId?: string) => {
     setSkillFile(null);
-    setFileRef({folderId: targetFolderId, path});
+    setFileRef({folderId: targetFolderId, path, workstreamId});
   }, []);
   const openActiveFile = useCallback((path: string) => {
     const targetFolderId = activeWorkstream?.folderId ?? folder?.id ?? '';
     if (!targetFolderId) return;
     setSkillFile(null);
-    setFileRef({folderId: targetFolderId, path});
-  }, [activeWorkstream?.folderId, folder?.id]);
+    setFileRef({folderId: targetFolderId, path, workstreamId: activeWorkstream?.id});
+  }, [activeWorkstream?.folderId, activeWorkstream?.id, folder?.id]);
   const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setSkillFile(file); }, []);
   const closeViewer = useCallback(() => { setFileRef(null); setSkillFile(null); }, []);
 
@@ -958,7 +958,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'jump' && snapshot && <Jump folders={snapshot.folders} workstreams={snapshot.workstreams} onOpen={onOpenWorkstream} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
-    {(skillFile || fileRef) && <FileViewer folderId={fileRef?.folderId ?? folder?.id ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
+    {(skillFile || fileRef) && <FileViewer folderId={fileRef?.folderId ?? folder?.id ?? ''} reference={skillFile?.path ?? fileRef!.path} workstreamId={fileRef?.workstreamId} directFile={skillFile ?? undefined}
       load={actions.readFile} onClose={closeViewer} />}
   </View>;
 }

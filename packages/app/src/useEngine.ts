@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true,
   shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
   browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
+  worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion',
 };
 
 const MAX_MESSAGE_CACHE = 8;
@@ -198,7 +199,11 @@ function sameSettings(a: Settings, b: Settings): boolean {
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.reviewRounds !== b.reviewRounds
     || a.maxWorkers !== b.maxWorkers || a.access !== b.access || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
-    || a.sidebarWidth !== b.sidebarWidth || a.showContext !== b.showContext || a.keepAwake !== b.keepAwake) {
+    || a.sidebarWidth !== b.sidebarWidth || a.showContext !== b.showContext || a.keepAwake !== b.keepAwake
+    || a.worktrees !== b.worktrees || a.reviewCadence !== b.reviewCadence) {
+    return false;
+  }
+  if (a.copyIgnored.length !== b.copyIgnored.length || a.copyIgnored.some((item, i) => item !== b.copyIgnored[i])) {
     return false;
   }
   const ab = a.browser, bb = b.browser;
@@ -836,7 +841,9 @@ export function useEngine(props: EngineProps | undefined) {
     },
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
     /** Reads a file inside one of the workspace folders for the in-app file viewer. */
-    readFile(folderId: string, path: string) { return call('files.read', {folderId, path}); },
+    readFile(folderId: string, path: string, workstreamId?: string) {
+      return call('files.read', workstreamId ? {folderId, path, workstreamId} : {folderId, path});
+    },
     /** Reads the markdown body of a single skill or command on demand. */
     readSkill(path: string) { return call('skills.read', {path}); },
     dismissError() { setError(null); },

@@ -24,8 +24,9 @@ function formatBytes(bytes: number): string {
 
 type FileViewerProps = {
   folderId: string;
+  workstreamId?: string;
   reference: string;
-  load: (folderId: string, path: string) => Promise<FileView>;
+  load: (folderId: string, path: string, workstreamId?: string) => Promise<FileView>;
   directFile?: FileView;
   onClose: () => void;
 };
@@ -64,7 +65,7 @@ const CodeRow = memo(function CodeRow({lineNo, tokens, highlighted, gutterWidth,
   </View>;
 });
 
-function FileViewerSheet({folderId, reference, load, directFile, onClose}: FileViewerProps) {
+function FileViewerSheet({folderId, workstreamId, reference, load, directFile, onClose}: FileViewerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
   const parsed = useMemo(() => parseFileRef(reference), [reference]);
@@ -95,12 +96,12 @@ function FileViewerSheet({folderId, reference, load, directFile, onClose}: FileV
     setLoading(true);
     setError(null);
     setFile(null);
-    load(folderId, parsed.path).then(
+    load(folderId, parsed.path, workstreamId).then(
       loaded => { if (active) { setFile(loaded); setLoading(false); } },
       cause => { if (active) { setError(cause instanceof Error ? cause.message : String(cause)); setLoading(false); } },
     );
     return () => { active = false; };
-  }, [folderId, parsed.path, load, directFile]);
+  }, [folderId, workstreamId, parsed.path, load, directFile]);
 
   useEffect(() => {
     if (loading || !file || file.binary) {

@@ -24,11 +24,13 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::auto;
 use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, ContextUsage, Extensions, FileView, ImageAttachment, Limit, Message,
-    MessageImage, MessageKind, Provider, ProviderId, Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Theme, Verdict, Workstream, DEFAULT, LEAD, USER,
+    MessageImage, MessageKind, Provider, ProviderId, ReviewCadence, Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Theme, Verdict, Workstream,
+    DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn, TurnUsage};
-use crate::store::{random_id, Draft, Store};
+use crate::store::{random_id, Draft, SeatState, Store};
 use crate::team::{self, Checked, Outcome, Task};
+use crate::worktrees::{self, ActiveWorktree, FolderBaseline, MergeOutcome};
 
 const CURRENT: &str = "current";
 const SETTINGS: &str = "settings";
@@ -120,6 +122,12 @@ pub struct Engine {
     extension_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes `workstreams.setTeam` edits per workstream so rapid Access/Auto toggles apply strictly in order.
     team_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes worker->`team/` snapshots and merges per workstream (`merge_lock` -> `turns[(ws, lead)]`).
+    merge_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes lazy `reviewer/` worktree setup + review turns per workstream in `PerWorker` mode.
+    reviewer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Leaf locks per canonical repo root serializing `git worktree add/remove/prune`.
+    repo_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -215,15 +223,25 @@ struct Run {
 }
 
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
+#[derive(Clone)]
 struct Context {
     workstream_id: String,
     run_id: String,
     folder: PathBuf,
+    team_cwd: PathBuf,
+    worktree: Option<ActiveWorktree>,
     team: Vec<Agent>,
     access: Access,
     browser: BrowserSettings,
     /// How often the reviewer may send a worker's result back before the lead gets it as it is.
     review_rounds: usize,
+    review_cadence: ReviewCadence,
+    copy_ignored: Vec<String>,
+    want_worktrees: bool,
+    workstream_name: String,
+    stored_branch: Option<String>,
+    stored_base_branch: Option<String>,
+    stored_base_commit: Option<String>,
     /// The person's `@`-mention handle so the lead can address them directly.
     person: String,
 }
@@ -232,6 +250,13 @@ impl Context {
     fn agent(&self, handle: &str) -> Option<&Agent> {
         self.team.iter().find(|agent| agent.handle == handle)
     }
+}
+
+enum LeadTurnResult {
+    Cancelled,
+    Error,
+    Delegated(Vec<Task>),
+    FinalAnswer(String),
 }
 
 type Answer<T = Value> = Result<T, String>;
@@ -299,6 +324,9 @@ impl Engine {
             browser_sync_locks: Mutex::default(),
             extension_locks: Mutex::default(),
             team_locks: Mutex::default(),
+            merge_locks: Mutex::default(),
+            reviewer_locks: Mutex::default(),
+            repo_locks: Mutex::default(),
         }))
     }
 
@@ -358,6 +386,34 @@ impl Engine {
 
     fn paths(&self) -> &Paths {
         self.paths.get().expect("every request waits for `ready`")
+    }
+
+    fn merge_lock(&self, ws_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        held(&self.merge_locks).entry(ws_id.to_owned()).or_default().clone()
+    }
+
+    fn reviewer_lock(&self, ws_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        held(&self.reviewer_locks).entry(ws_id.to_owned()).or_default().clone()
+    }
+
+    fn repo_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        held(&self.repo_locks).entry(key).or_default().clone()
+    }
+
+    async fn repo_lock_for_folder(&self, paths: &Paths, folder: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let root = if folder.is_dir() {
+            paths
+                .git(folder, &["rev-parse", "--show-toplevel"])
+                .await
+                .ok()
+                .filter(|out| out.success)
+                .map(|out| PathBuf::from(out.stdout.trim()))
+                .filter(|path| path.is_dir())
+        } else {
+            None
+        };
+        self.repo_lock(root.as_deref().unwrap_or(folder))
     }
 
     pub fn events(&self) -> broadcast::Receiver<BroadcastEvent> {
@@ -662,6 +718,16 @@ impl Engine {
             "files.read" => {
                 let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
                 let path: String = given(params, "path")?;
+                if let Some(ws_id) = params.get("workstreamId").and_then(Value::as_str) {
+                    if self.store.workstream(ws_id).is_ok_and(|ws| ws.folder_id == folder.id) && worktrees::team_dir(&self.data_dir, ws_id).is_dir() {
+                        let paths = self.ready().await;
+                        if let Some(team_cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, Path::new(&folder.path), ws_id).await {
+                            if let Ok(view) = read_file(&team_cwd, &path) {
+                                return answer(view);
+                            }
+                        }
+                    }
+                }
                 return answer(read_file(Path::new(&folder.path), &path)?);
             }
             "skills.read" => {
@@ -795,11 +861,23 @@ impl Engine {
             }
             "folders.remove" => {
                 let id: String = given(params, "id")?;
-                let removed: Vec<String> = self.store.workstreams()?.into_iter().filter(|workstream| workstream.folder_id == id).map(|w| w.id).collect();
-                for workstream_id in &removed {
-                    self.stop(workstream_id, false).await;
-                    held(&self.contexts).remove(workstream_id);
-                    held(&self.handoffs).remove(workstream_id);
+                let folder = self.store.folder(&id).ok();
+                let removed: Vec<_> = self.store.workstreams()?.into_iter().filter(|workstream| workstream.folder_id == id).collect();
+                for ws in &removed {
+                    self.stop(&ws.id, false).await;
+                    held(&self.contexts).remove(&ws.id);
+                    held(&self.handoffs).remove(&ws.id);
+                    held(&self.merge_locks).remove(&ws.id);
+                    held(&self.reviewer_locks).remove(&ws.id);
+                    held(&self.team_locks).remove(&ws.id);
+                }
+                if let Some(folder) = folder.as_ref().filter(|_| !removed.is_empty()) {
+                    let folder_path = Path::new(&folder.path);
+                    let repo_lock = self.repo_lock_for_folder(paths, folder_path).await;
+                    let _repo = repo_lock.lock().await;
+                    for ws in &removed {
+                        worktrees::cleanup_workstream(paths, &self.data_dir, folder_path, &ws.id, ws.branch.as_deref(), ws.base_branch.as_deref()).await;
+                    }
                 }
                 self.store.remove_folder(&id)?;
                 self.changed();
@@ -827,9 +905,19 @@ impl Engine {
             "workstreams.remove" => {
                 let id: String = given(params, "id")?;
                 let removed = self.store.workstream(&id).ok();
+                let folder = removed.as_ref().and_then(|ws| self.store.folder(&ws.folder_id).ok());
                 self.stop(&id, false).await;
                 held(&self.contexts).remove(&id);
                 held(&self.handoffs).remove(&id);
+                held(&self.merge_locks).remove(&id);
+                held(&self.reviewer_locks).remove(&id);
+                held(&self.team_locks).remove(&id);
+                if let (Some(ws), Some(folder)) = (&removed, &folder) {
+                    let folder_path = Path::new(&folder.path);
+                    let repo_lock = self.repo_lock_for_folder(paths, folder_path).await;
+                    let _repo = repo_lock.lock().await;
+                    worktrees::cleanup_workstream(paths, &self.data_dir, folder_path, &id, ws.branch.as_deref(), ws.base_branch.as_deref()).await;
+                }
                 self.store.remove_workstream(&id)?;
                 // Always keep at least one workstream in a folder: if the last one was removed, recreate "Default".
                 if let Some(removed) = removed {
@@ -1491,14 +1579,24 @@ impl Engine {
             None => {
                 let run_id = random_id(8);
                 let message = self.store.post(written(workstream_id, &run_id, body, images.clone()))?;
+                let folder_path = PathBuf::from(folder.path);
                 let context = Arc::new(Context {
                     workstream_id: workstream_id.to_owned(),
                     run_id: run_id.clone(),
-                    folder: PathBuf::from(folder.path),
+                    team_cwd: folder_path.clone(),
+                    folder: folder_path,
+                    worktree: None,
                     team,
                     access: stored.team.access,
                     browser: settings.browser,
                     review_rounds,
+                    review_cadence: settings.review_cadence,
+                    copy_ignored: settings.copy_ignored,
+                    want_worktrees: stored.isolated.unwrap_or(settings.worktrees),
+                    workstream_name: stored.name,
+                    stored_branch: stored.branch,
+                    stored_base_branch: stored.base_branch,
+                    stored_base_commit: stored.base_commit,
                     person,
                 });
                 let steer = Arc::new(Notify::new());
@@ -1579,8 +1677,21 @@ impl Engine {
         waiting
     }
 
-    /// Runs one lead turn, returning any delegated tasks and posting the lead's message/opening or error to the chat.
-    /// Returns `None` if cancelled by Stop.
+    /// Snapshots uncommitted changes made directly by `@lead` in `team/` under `merge_lock` -> `turns[(ws_id, lead)]`.
+    async fn snapshot_team(&self, context: &Context) -> Answer<()> {
+        let Some(wt) = &context.worktree else {
+            return Ok(());
+        };
+        let merge_lock = self.merge_lock(&context.workstream_id);
+        let _merge = merge_lock.lock().await;
+        let lead_turn = held(&self.turns).entry((context.workstream_id.clone(), LEAD.to_owned())).or_default().clone();
+        let _lead = lead_turn.lock().await;
+        worktrees::snapshot_seat(self.paths(), &wt.team_dir, None, "umbratic: lead edits", &context.copy_ignored)
+            .await
+            .map(|_| ())
+    }
+
+    /// Runs one lead turn, returning delegated tasks, a proposed final answer (not yet posted), `Error`, or `Cancelled`.
     async fn lead_turn(
         self: &Arc<Self>,
         context: &Arc<Context>,
@@ -1588,30 +1699,31 @@ impl Engine {
         images: &[MessageImage],
         rounds: usize,
         cancel: &Notify,
-    ) -> Option<Vec<Task>> {
+    ) -> LeadTurnResult {
         let result = tokio::select! {
             biased;
-            _ = cancel.notified() => return None,
+            _ = cancel.notified() => return LeadTurnResult::Cancelled,
             result = self.turn(context, &context.team[0], prompt, images) => result,
         };
-        let tasks = match result {
+        match result {
             Ok(reply) => {
                 let tasks = if rounds < team::DELEGATION_ROUNDS { team::delegation(&reply, &context.team, LEAD) } else { Vec::new() };
-                // With no task in it the reply is the answer; with tasks, what comes before them is for the person.
-                let said = if tasks.is_empty() { reply } else { team::opening(&reply, &context.team, LEAD) };
-                if !said.is_empty() {
-                    // When the lead is giving its final answer (`tasks.is_empty()`), let `run` emit one snapshot
-                    // right after `finish` clears `working` instead of broadcasting `working: true` then `false`.
-                    self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &said, None, !tasks.is_empty());
+                if tasks.is_empty() {
+                    LeadTurnResult::FinalAnswer(reply)
+                } else {
+                    // With tasks, what comes before them is for the person immediately while workers work.
+                    let said = team::opening(&reply, &context.team, LEAD);
+                    if !said.is_empty() {
+                        self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &said, None, true);
+                    }
+                    LeadTurnResult::Delegated(tasks)
                 }
-                tasks
             }
             Err(error) => {
                 self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                Vec::new()
+                LeadTurnResult::Error
             }
-        };
-        Some(tasks)
+        }
     }
 
     async fn run(self: Arc<Self>, context: Arc<Context>, request: String, mut images: Vec<MessageImage>, steer: Arc<Notify>, cancel: Arc<Notify>) {
@@ -1639,23 +1751,154 @@ impl Engine {
             }
         }
         let _run_guard = RunGuard { engine: self.clone(), workstream_id: context.workstream_id.clone(), run_id: context.run_id.clone() };
+
+        let context = if context.want_worktrees {
+            let repo_lock = self.repo_lock_for_folder(self.paths(), &context.folder).await;
+            let ensured = {
+                let _repo = repo_lock.lock().await;
+                worktrees::ensure_team_worktree(
+                    self.paths(),
+                    &self.store,
+                    &self.data_dir,
+                    &context.folder,
+                    &context.workstream_id,
+                    &context.workstream_name,
+                    context.stored_branch.as_deref(),
+                    context.stored_base_branch.as_deref(),
+                    context.stored_base_commit.as_deref(),
+                    context.access,
+                    &context.copy_ignored,
+                )
+                .await
+            };
+            match ensured {
+                Ok(Some(wt)) => Arc::new(Context {
+                    team_cwd: wt.team_cwd(),
+                    worktree: Some(wt),
+                    ..(*context).clone()
+                }),
+                Ok(None) => context,
+                Err(error) => {
+                    self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
+                    let _ = self.finish(&context.workstream_id);
+                    self.changed();
+                    return;
+                }
+            }
+        } else {
+            context
+        };
+
+        let has_reviewer = context.team.iter().any(|agent| agent.role == Role::Reviewer);
+        let mut run_base_commit: Option<String> = context.worktree.as_ref().map(|wt| wt.run_base_commit.clone());
+        let mut direct_baseline: Option<FolderBaseline> =
+            if context.worktree.is_none() && context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
+                Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await)
+            } else {
+                None
+            };
+        let mut original_request = request.clone();
+        let mut completion_reviews = 0usize;
         let mut prompt = request;
         let mut rounds = 0;
+
         loop {
             let lead_images = std::mem::take(&mut images);
-            let Some(tasks) = self.lead_turn(&context, &prompt, &lead_images, rounds, &cancel).await else {
-                return;
-            };
-            if tasks.is_empty() {
-                let waiting = self.finish(&context.workstream_id);
-                if waiting.is_empty() {
-                    return self.changed();
+            let tasks = match self.lead_turn(&context, &prompt, &lead_images, rounds, &cancel).await {
+                LeadTurnResult::Cancelled => return,
+                LeadTurnResult::Delegated(tasks) => tasks,
+                LeadTurnResult::Error => {
+                    let waiting = self.finish(&context.workstream_id);
+                    if waiting.is_empty() {
+                        return self.changed();
+                    }
+                    self.changed();
+                    let (bodies, next_images) = split_waiting(waiting);
+                    original_request = bodies.join("\n\n");
+                    if let Some(wt) = &context.worktree {
+                        if let Ok(out) = self.paths().git(&wt.team_dir, &["rev-parse", "--verify", "HEAD"]).await {
+                            if out.success {
+                                run_base_commit = Some(out.stdout.trim().to_owned());
+                            }
+                        }
+                    } else if context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
+                        direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
+                    }
+                    (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
+                    continue;
                 }
-                self.changed();
-                let (bodies, next_images) = split_waiting(waiting);
-                (prompt, images, rounds) = (team::followup_prompt(&bodies), next_images, 0);
-                continue;
-            }
+                LeadTurnResult::FinalAnswer(answer) => {
+                    let _ = self.snapshot_team(&context).await;
+                    if context.review_cadence == ReviewCadence::Completion
+                        && completion_reviews < context.review_rounds
+                        && team::waiting(MessageKind::Message, &answer).is_none()
+                    {
+                        if let Some(reviewer) = context.team.iter().find(|agent| agent.role == Role::Reviewer) {
+                            let diff = if let (Some(wt), Some(base)) = (&context.worktree, run_base_commit.as_deref()) {
+                                worktrees::diff_since(self.paths(), &wt.team_dir, base).await.ok().flatten()
+                            } else if let Some(baseline) = direct_baseline.as_ref() {
+                                worktrees::direct_changes_since(self.paths(), &context.folder, baseline).await.ok().flatten()
+                            } else {
+                                None
+                            };
+                            if let Some(diff) = diff {
+                                completion_reviews += 1;
+                                let review_prompt =
+                                    team::completion_review_prompt(&original_request, &answer, &diff.stat, &diff.diff, completion_reviews);
+                                let rev_result = tokio::select! {
+                                    biased;
+                                    _ = cancel.notified() => return,
+                                    res = self.turn_in(&context, &context.team_cwd, reviewer, &review_prompt, &[]) => res,
+                                };
+                                match rev_result {
+                                    Ok(review) => {
+                                        let verdict = team::verdict(&review);
+                                        self.say(&context, &reviewer.handle, &[LEAD], MessageKind::Review, false, &review, Some(verdict));
+                                        if verdict == Verdict::Fail && completion_reviews < context.review_rounds {
+                                            let mut next_prompt = team::completion_rework_prompt(&review, &context.person);
+                                            let waiting = self.take_waiting(&context.workstream_id);
+                                            if !waiting.is_empty() {
+                                                let (bodies, next_images) = split_waiting(waiting);
+                                                next_prompt = format!("{next_prompt}\n\n{}", team::followup_prompt(&bodies));
+                                                images = next_images;
+                                            }
+                                            (prompt, rounds) = (next_prompt, 0);
+                                            continue;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        self.say(&context, &reviewer.handle, &[LEAD], MessageKind::Error, false, &error, None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !answer.is_empty() {
+                        // When the lead gives its final answer, let `self.changed()` right after `finish` emit one
+                        // snapshot with `working: false` instead of broadcasting `working: true` then `false`.
+                        self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Message, true, &answer, None, false);
+                    }
+                    let waiting = self.finish(&context.workstream_id);
+                    if waiting.is_empty() {
+                        return self.changed();
+                    }
+                    self.changed();
+                    let (bodies, next_images) = split_waiting(waiting);
+                    original_request = bodies.join("\n\n");
+                    if let Some(wt) = &context.worktree {
+                        if let Ok(out) = self.paths().git(&wt.team_dir, &["rev-parse", "--verify", "HEAD"]).await {
+                            if out.success {
+                                run_base_commit = Some(out.stdout.trim().to_owned());
+                            }
+                        }
+                    } else if context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
+                        direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
+                    }
+                    (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
+                    continue;
+                }
+            };
+            let _ = self.snapshot_team(&context).await;
             rounds += 1;
             let mut in_flight: JoinSet<Outcome> = JoinSet::new();
             let mut active_handles: Vec<String> = Vec::new();
@@ -1679,19 +1922,29 @@ impl Engine {
                 let arrived = self.take_waiting(&context.workstream_id);
                 if !arrived.is_empty() {
                     let (bodies, steer_images) = split_waiting(arrived);
+                    original_request.push_str(&format!("\n\nFollow-up:\n{}", bodies.join("\n\n")));
                     let mut finished_now = std::mem::take(&mut completed);
                     finished_now.sort_by_key(|o| context.team.iter().position(|a| a.handle == o.handle));
                     let still = unique_in_team_order(&active_handles, &context.team);
                     let steer_prompt = team::steering_prompt(&still, &finished_now, &bodies, rounds >= team::DELEGATION_ROUNDS, &context.person);
-                    let Some(steer_tasks) = self.lead_turn(&context, &steer_prompt, &steer_images, rounds, &cancel).await else {
-                        in_flight.shutdown().await;
-                        return;
-                    };
-                    if steer_tasks.is_empty() {
-                        self.changed();
-                    } else {
-                        rounds += 1;
-                        spawn_tasks(steer_tasks, &mut in_flight, &mut active_handles);
+                    match self.lead_turn(&context, &steer_prompt, &steer_images, rounds, &cancel).await {
+                        LeadTurnResult::Cancelled => {
+                            in_flight.shutdown().await;
+                            return;
+                        }
+                        LeadTurnResult::Error => self.changed(),
+                        LeadTurnResult::FinalAnswer(reply) => {
+                            if !reply.is_empty() {
+                                self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Message, true, &reply, None, true);
+                            } else {
+                                self.changed();
+                            }
+                        }
+                        LeadTurnResult::Delegated(steer_tasks) => {
+                            let _ = self.snapshot_team(&context).await;
+                            rounds += 1;
+                            spawn_tasks(steer_tasks, &mut in_flight, &mut active_handles);
+                        }
                     }
                     continue;
                 }
@@ -1719,7 +1972,17 @@ impl Engine {
                     return self.changed();
                 }
                 let (bodies, next_images) = split_waiting(waiting);
-                (prompt, images, rounds) = (team::followup_prompt(&bodies), next_images, 0);
+                original_request = bodies.join("\n\n");
+                if let Some(wt) = &context.worktree {
+                    if let Ok(out) = self.paths().git(&wt.team_dir, &["rev-parse", "--verify", "HEAD"]).await {
+                        if out.success {
+                            run_base_commit = Some(out.stdout.trim().to_owned());
+                        }
+                    }
+                } else if context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
+                    direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
+                }
+                (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
                 continue;
             }
             completed.sort_by_key(|o| context.team.iter().position(|a| a.handle == o.handle));
@@ -1727,44 +1990,87 @@ impl Engine {
             let waiting = self.take_waiting(&context.workstream_id);
             if !waiting.is_empty() {
                 let (bodies, next_images) = split_waiting(waiting);
+                original_request.push_str(&format!("\n\nFollow-up:\n{}", bodies.join("\n\n")));
                 prompt = format!("{prompt}\n\n{}", team::followup_prompt(&bodies));
                 images = next_images;
             }
         }
     }
 
-    /// One task of the lead's from start to end: the agent does it, and a worker's result goes to the reviewer until
-    /// the reviewer passes it. The task message itself is posted before spawning so parallel tasks keep team order.
+    /// One task of the lead's from start to end: each worker executes in an isolated worktree (`worker-N/`), runs an
+    /// optional per-worker review in lazy `reviewer/` when `ReviewCadence::PerWorker` is active, and merges back into `team/`.
     async fn task(self: &Arc<Self>, context: &Context, task: Task) -> Outcome {
         let from = LEAD;
         let handle = task.to.clone();
         let Some(agent) = context.agent(&handle) else {
             return Outcome { handle, report: Err("That teammate is not on the team.".to_owned()), checked: Checked::NotAsked };
         };
-        let reviewer = context.team.iter().find(|other| other.role == Role::Reviewer).filter(|_| agent.role == Role::Worker);
+        let (seat_dir, cwd) = if agent.role == Role::Worker {
+            if let Some(wt) = &context.worktree {
+                let repo_lock = self.repo_lock(&wt.repo_root);
+                let prepared = {
+                    let _repo = repo_lock.lock().await;
+                    worktrees::prepare_worker_worktree(
+                        self.paths(),
+                        &self.store,
+                        &self.data_dir,
+                        &wt.repo_root,
+                        &wt.rel_prefix,
+                        &context.workstream_id,
+                        &handle,
+                        &wt.branch,
+                        &context.copy_ignored,
+                    )
+                    .await
+                };
+                match prepared {
+                    Ok(dir) => {
+                        let seat_cwd = wt.seat_cwd(&dir);
+                        (Some(dir), seat_cwd)
+                    }
+                    Err(error) => {
+                        self.say(context, &handle, &[from], MessageKind::Error, false, &error, None);
+                        return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
+                    }
+                }
+            } else {
+                (None, context.team_cwd.clone())
+            }
+        } else {
+            (None, context.team_cwd.clone())
+        };
+
+        let per_worker_reviewer = context
+            .team
+            .iter()
+            .find(|other| other.role == Role::Reviewer)
+            .filter(|_| agent.role == Role::Worker && context.review_cadence == ReviewCadence::PerWorker);
+
         let mut prompt = team::task_prompt(&task.body);
         let mut round = 1;
         let mut sent_back: Option<String> = None;
-        loop {
-            let report = match self.turn(context, agent, &prompt, &[]).await {
+
+        let (mut final_report, checked, reported_to_reviewer) = loop {
+            let report = match self.turn_in(context, &cwd, agent, &prompt, &[]).await {
                 Ok(report) => report,
                 Err(error) => {
                     self.say(context, &handle, &[from], MessageKind::Error, false, &error, None);
                     return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
                 }
             };
-            // A worker asking the lead a question goes straight back to the lead without going through the reviewer.
+            // A worker asking the lead a question goes straight back to the lead without going through the reviewer or merging.
             if agent.role == Role::Worker && team::asks_lead(&report) {
+                if seat_dir.is_some() {
+                    let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                }
                 self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
                 return Outcome { handle, report: Ok(report), checked: Checked::AskedLead };
             }
-            let Some(reviewer) = reviewer else {
-                self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
-                return Outcome { handle, report: Ok(report), checked: Checked::NotAsked };
-            };
-            // A worker who says the task itself has to change goes straight back to whoever gave it (carrying the prior
-            // review when sent back by the reviewer).
-            if team::blocked(&report) {
+            // A worker who says the task itself has to change goes straight back to the lead (carrying the prior review).
+            if agent.role == Role::Worker && team::blocked(&report) && per_worker_reviewer.is_some() {
+                if seat_dir.is_some() {
+                    let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                }
                 self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
                 let checked = match sent_back.take() {
                     Some(review) => Checked::Reviewed(Verdict::Fail, review, round - 1),
@@ -1772,23 +2078,163 @@ impl Engine {
                 };
                 return Outcome { handle, report: Ok(report), checked };
             }
+            let Some(reviewer) = per_worker_reviewer else {
+                break (report, Checked::NotAsked, false);
+            };
             self.say(context, &handle, &[reviewer.handle.as_str()], MessageKind::Report, false, &report, None);
-            let review = match self.turn(context, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[]).await {
+            let rev_result = if let (Some(wt), Some(w_dir)) = (&context.worktree, &seat_dir) {
+                let worker_ref = worktrees::seat_ref(&context.workstream_id, &handle);
+                if let Err(error) = worktrees::snapshot_seat(
+                    self.paths(),
+                    w_dir,
+                    Some(&worker_ref),
+                    &format!("umbratic: {handle} work"),
+                    &context.copy_ignored,
+                )
+                .await
+                {
+                    let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                    self.say(context, &reviewer.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
+                    return Outcome { handle, report: Ok(report), checked: Checked::Unavailable };
+                }
+                let reviewer_lock = self.reviewer_lock(&context.workstream_id);
+                let _reviewer_guard = reviewer_lock.lock().await;
+                let rev_dir = {
+                    let repo_lock = self.repo_lock(&wt.repo_root);
+                    let _repo = repo_lock.lock().await;
+                    worktrees::prepare_reviewer_worktree(
+                        self.paths(),
+                        &self.data_dir,
+                        &wt.repo_root,
+                        &wt.rel_prefix,
+                        &context.workstream_id,
+                        &worker_ref,
+                        &context.copy_ignored,
+                    )
+                    .await
+                };
+                match rev_dir {
+                    Ok(dir) => {
+                        let rev_cwd = wt.seat_cwd(&dir);
+                        self.turn_in(context, &rev_cwd, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[]).await
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.turn_in(context, &context.team_cwd, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[]).await
+            };
+            let review = match rev_result {
                 Ok(review) => review,
                 Err(error) => {
+                    if seat_dir.is_some() {
+                        let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                    }
                     self.say(context, &reviewer.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
                     return Outcome { handle, report: Ok(report), checked: Checked::Unavailable };
                 }
             };
             let verdict = team::verdict(&review);
             self.say(context, &reviewer.handle, &[handle.as_str()], MessageKind::Review, false, &review, Some(verdict));
-            if verdict == Verdict::Pass || round >= context.review_rounds {
-                return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(verdict, review, round) };
+            if verdict == Verdict::Pass {
+                break (report, Checked::Reviewed(Verdict::Pass, review, round), true);
+            }
+            if round >= context.review_rounds {
+                if seat_dir.is_some() {
+                    let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                }
+                return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(Verdict::Fail, review, round) };
+            }
+            if seat_dir.is_some() {
+                let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
             }
             prompt = team::rework_prompt(&review);
             sent_back = Some(review);
             round += 1;
+        };
+
+        if let (Some(wt), Some(w_dir)) = (&context.worktree, &seat_dir) {
+            let worker_ref = worktrees::seat_ref(&context.workstream_id, &handle);
+            let snapshot_msg = format!("umbratic: {handle} work");
+            let snap_res = worktrees::snapshot_seat(self.paths(), w_dir, Some(&worker_ref), &snapshot_msg, &context.copy_ignored).await;
+            if let Err(err) = snap_res {
+                let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                final_report.push_str(&format!("\n\n[Note: Umbratic could not snapshot changes from {handle}: {err}]"));
+            } else {
+                for attempt in 0..=2 {
+                    let merge_res = {
+                        let merge_lock = self.merge_lock(&context.workstream_id);
+                        let _merge = merge_lock.lock().await;
+                        let lead_turn = held(&self.turns).entry((context.workstream_id.clone(), LEAD.to_owned())).or_default().clone();
+                        let _lead = lead_turn.lock().await;
+                        worktrees::merge_worker_into_team(
+                            self.paths(),
+                            &wt.team_dir,
+                            w_dir,
+                            &wt.branch,
+                            &handle,
+                            &worker_ref,
+                            &context.copy_ignored,
+                        )
+                        .await
+                    };
+                    match merge_res {
+                        Ok(MergeOutcome::NoChanges) => {
+                            let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Clean, None);
+                            break;
+                        }
+                        Ok(MergeOutcome::Merged { head }) => {
+                            let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Clean, Some(&head));
+                            break;
+                        }
+                        Ok(MergeOutcome::Conflict { files }) => {
+                            let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                            if attempt < 2 {
+                                let conflict_prompt = team::conflict_prompt(&files);
+                                match self.turn_in(context, &cwd, agent, &conflict_prompt, &[]).await {
+                                    Ok(resolution) => {
+                                        if !resolution.trim().is_empty() {
+                                            final_report = format!("{final_report}\n\n{resolution}");
+                                        }
+                                        if let Err(err) = worktrees::snapshot_seat(
+                                            self.paths(),
+                                            w_dir,
+                                            Some(&worker_ref),
+                                            "umbratic: resolve conflict",
+                                            &context.copy_ignored,
+                                        )
+                                        .await
+                                        {
+                                            final_report.push_str(&format!("\n\n[Note: Umbratic could not snapshot conflict resolution: {err}]"));
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        final_report.push_str(&format!("\n\n[Note: Merge conflicts in {} could not be resolved: {err}]", files.join(", ")));
+                                        break;
+                                    }
+                                }
+                            } else {
+                                final_report.push_str(&format!(
+                                    "\n\n[Note: Merge conflicts in {} remain unresolved after retries and were kept in {handle}'s workspace.]",
+                                    files.join(", ")
+                                ));
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                            final_report.push_str(&format!("\n\n[Note: Could not integrate changes from {handle}: {err}]"));
+                            break;
+                        }
+                    }
+                }
+            }
         }
+        if !reported_to_reviewer {
+            self.say(context, &handle, &[from], MessageKind::Report, false, &final_report, None);
+        }
+        Outcome { handle, report: Ok(final_report), checked }
     }
 
     /// Compacts the lead's saved CLI session for a workstream and updates live context usage.
@@ -1862,9 +2308,12 @@ impl Engine {
             provider.id == lead.provider && provider.models.iter().any(|model| model.id == lead.model && model.efforts.contains(&lead.effort))
         };
         let effort = if held(&self.providers).iter().any(takes) { lead.effort.as_str() } else { DEFAULT };
-        let reply = providers::compact(paths, lead.provider, &lead.model, effort, stored.team.access, Path::new(&folder.path), &session).await?;
+        let compact_cwd = worktrees::existing_team_cwd(paths, &self.data_dir, Path::new(&folder.path), id)
+            .await
+            .unwrap_or_else(|| PathBuf::from(&folder.path));
+        let reply = providers::compact(paths, lead.provider, &lead.model, effort, stored.team.access, &compact_cwd, &session).await?;
 
-        let roster = team::roster(&lead, &team_agents);
+        let roster = team::roster(&lead, &team_agents, settings.review_cadence);
         if let Some(handoff) = reply.handoff {
             self.store.set_session(id, LEAD, lead.provider, None, "")?;
             held(&self.handoffs).insert(id.to_owned(), handoff);
@@ -1918,8 +2367,13 @@ impl Engine {
         Ok(usage)
     }
 
-    /// One turn of one agent: its CLI continues the agent's session, or starts one with the agent's brief.
+    /// One turn of one agent inside the workstream's `team/` folder (or project folder when non-isolated).
     async fn turn(self: &Arc<Self>, context: &Context, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<String> {
+        self.turn_in(context, &context.team_cwd, agent, prompt, images).await
+    }
+
+    /// One turn of one agent in `cwd`: its CLI continues the agent's session, or starts one with the agent's brief.
+    async fn turn_in(self: &Arc<Self>, context: &Context, cwd: &Path, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<String> {
         let key = (context.workstream_id.clone(), agent.handle.clone());
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
@@ -1936,7 +2390,7 @@ impl Engine {
         let prompt = prompt_with_handoff.as_deref().unwrap_or(prompt);
         // A session that goes on after its team changed, or from before what it was told was kept, hears the team
         // as it is now, once: its brief named the team as it was.
-        let roster = team::roster(agent, &context.team);
+        let roster = team::roster(agent, &context.team, context.review_cadence);
         let retold = (!roster.is_empty() && told.as_deref() != Some(roster.as_str())).then(|| format!("{roster}\n\n{prompt}"));
         let retold = retold.as_deref();
         // An effort the seat's model does not take, because the model was changed since, is left to the model.
@@ -1967,7 +2421,10 @@ impl Engine {
             let prompt = match session {
                 Some(_) => retold.unwrap_or(prompt),
                 None => {
-                    briefed = format!("{}\n\n{prompt}", team::brief(agent, &context.team, &context.folder.display().to_string(), &context.person));
+                    briefed = format!(
+                        "{}\n\n{prompt}",
+                        team::brief(agent, &context.team, &cwd.display().to_string(), &context.person, context.review_cadence, context.worktree.is_some())
+                    );
                     &briefed
                 }
             };
@@ -1976,7 +2433,7 @@ impl Engine {
                 model: &agent.model,
                 effort,
                 access: context.access,
-                folder: &context.folder,
+                folder: cwd,
                 session: session.as_deref(),
                 prompt,
                 images,

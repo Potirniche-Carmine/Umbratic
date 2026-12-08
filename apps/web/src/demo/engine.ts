@@ -76,7 +76,8 @@ export class Engine {
   private drafts: Record<string, string> = {[DRAFT.workstream]: DRAFT.body};
   private settings: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: false, shortcuts: {},
     userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
-    browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true}, ...shown};
+    browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
+    worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', ...shown};
   private ids = 0;
   private stepId = 0;
   private quiet = false;

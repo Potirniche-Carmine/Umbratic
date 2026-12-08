@@ -1,7 +1,7 @@
 //! What Umbratic keeps between launches: folders, workstreams with their teams, every message, what each agent did
 //! in its turns, and each agent's CLI session. One SQLite file in the data folder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,7 +11,29 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use crate::model::{Author, Folder, ImageAttachment, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatState {
+    Clean,
+    Dirty,
+}
+
+impl SeatState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SeatState::Clean => "clean",
+            SeatState::Dirty => "dirty",
+        }
+    }
+
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "dirty" => SeatState::Dirty,
+            _ => SeatState::Clean,
+        }
+    }
+}
 
 struct Inner {
     db: Connection,
@@ -42,6 +64,14 @@ pub struct StoredWorkstream {
     pub replied_at: Option<i64>,
     /// Saved unsent composer text for this workstream, if any.
     pub draft: Option<String>,
+    /// Persistent git workstream branch (`umbratic/<slug>`), set lazily on first isolated run.
+    pub branch: Option<String>,
+    /// Starting branch (or detached short SHA) in the user's folder when branched.
+    pub base_branch: Option<String>,
+    /// Initial commit SHA when the workstream branched.
+    pub base_commit: Option<String>,
+    /// Optional per-workstream worktree override: `None` follows `settings.worktrees`.
+    pub isolated: Option<bool>,
 }
 
 /// Everything `Engine::snapshot` needs from SQLite, loaded under one connection lock.
@@ -74,7 +104,7 @@ macro_rules! workstream_select {
            r.kind, r.at,
            case when exists (select 1 from messages u where u.workstream_id = w.id and u.main = 1 and u.sender = 'user' and u.seq > r.seq)
              then null else r.body end,
-           w.draft
+           w.draft, w.branch, w.base_branch, w.base_commit, w.isolated
          from workstreams w left join messages r on r.rowid =
            (select m.rowid from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' order by m.seq desc limit 1)"
     };
@@ -92,6 +122,10 @@ struct WorkstreamRow {
     /// The latest reply's words, while the person has not written since.
     unanswered: Option<String>,
     draft: Option<String>,
+    branch: Option<String>,
+    base_branch: Option<String>,
+    base_commit: Option<String>,
+    isolated: Option<i64>,
 }
 
 /// A message about to be stored: the store gives it its id, place and time.
@@ -280,13 +314,15 @@ impl Store {
                 )
                 .map_err(failed)?;
             }
-            // Partial indexes for O(log N) unread counts on workstreams and latest tool step lookup on open.
-            db.execute_batch(
-                "create index if not exists messages_unread on messages (workstream_id, seq) where main = 1 and sender <> 'user';
-                 create index if not exists steps_last_tool on steps (workstream_id, handle, id desc) where kind = 'tool';
-                 pragma user_version = 2;",
-            )
-            .map_err(failed)?;
+            if version < 2 {
+                // Partial indexes for O(log N) unread counts on workstreams and latest tool step lookup on open.
+                db.execute_batch(
+                    "create index if not exists messages_unread on messages (workstream_id, seq) where main = 1 and sender <> 'user';
+                     create index if not exists steps_last_tool on steps (workstream_id, handle, id desc) where kind = 'tool';
+                     pragma user_version = 2;",
+                )
+                .map_err(failed)?;
+            }
             if version < 3 {
                 let has_images: bool =
                     db.query_row("select count(*) from pragma_table_info('messages') where name = 'images'", [], |row| row.get(0)).map_err(failed)?;
@@ -309,6 +345,33 @@ impl Store {
                     db.execute_batch("alter table workstreams add column draft text").map_err(failed)?;
                 }
                 db.execute_batch("pragma user_version = 5;").map_err(failed)?;
+            }
+            if version < 6 {
+                let existing_cols: HashSet<String> = {
+                    let mut stmt = db.prepare("select name from pragma_table_info('workstreams')").map_err(failed)?;
+                    let cols = stmt
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(failed)?
+                        .collect::<rusqlite::Result<HashSet<String>>>()
+                        .map_err(failed)?;
+                    cols
+                };
+                for (col, ty) in [("branch", "text"), ("base_branch", "text"), ("base_commit", "text"), ("isolated", "integer")] {
+                    if !existing_cols.contains(col) {
+                        db.execute_batch(&format!("alter table workstreams add column {col} {ty}")).map_err(failed)?;
+                    }
+                }
+                db.execute_batch(
+                    "create table if not exists worktree_seats (
+                       workstream_id text not null references workstreams(id) on delete cascade,
+                       handle text not null,
+                       state text not null,
+                       last_commit text,
+                       primary key (workstream_id, handle)
+                     );
+                     pragma user_version = 6;",
+                )
+                .map_err(failed)?;
             }
         }
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
@@ -410,15 +473,32 @@ impl Store {
             replied_at: row.get(6)?,
             unanswered: row.get(7)?,
             draft: row.get(8)?,
+            branch: row.get(9)?,
+            base_branch: row.get(10)?,
+            base_commit: row.get(11)?,
+            isolated: row.get(12)?,
         })
     }
 
     fn workstream_from(row: WorkstreamRow) -> Result<StoredWorkstream> {
-        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft } = row;
+        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, isolated } = row;
         let team = serde_json::from_str(&team).map_err(|_| format!("The team of the workstream {name} could not be read."))?;
         // Written back to, a reply waits on nobody: then its words are not read.
         let waiting = reply_kind.zip(unanswered).and_then(|(kind, body)| team::waiting(message_kind_from_str(&kind), &body));
-        Ok(StoredWorkstream { id, folder_id, name, team, unread, waiting, replied_at, draft })
+        Ok(StoredWorkstream {
+            id,
+            folder_id,
+            name,
+            team,
+            unread,
+            waiting,
+            replied_at,
+            draft,
+            branch,
+            base_branch,
+            base_commit,
+            isolated: isolated.map(|v| v != 0),
+        })
     }
 
     fn workstreams_in(db: &Connection) -> Result<Vec<StoredWorkstream>> {
@@ -649,6 +729,66 @@ impl Store {
                 ws.draft = value.map(str::to_owned);
             }
         }
+        Ok(())
+    }
+
+    /// Persists the workstream's git branch metadata (`branch`, `base_branch`, `base_commit`) once branched.
+    pub fn set_workstream_git(&self, id: &str, branch: &str, base_branch: &str, base_commit: &str) -> Result<()> {
+        let mut inner = self.lock();
+        inner
+            .db
+            .prepare_cached("update workstreams set branch = ?2, base_branch = ?3, base_commit = ?4 where id = ?1")
+            .map_err(failed)?
+            .execute(params![id, branch, base_branch, base_commit])
+            .map_err(failed)?;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.branch = Some(branch.to_owned());
+                ws.base_branch = Some(base_branch.to_owned());
+                ws.base_commit = Some(base_commit.to_owned());
+            } else {
+                inner.snapshot = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn seat_state(&self, workstream_id: &str, handle: &str) -> Result<Option<(SeatState, Option<String>)>> {
+        self.read_lock()
+            .prepare_cached("select state, last_commit from worktree_seats where workstream_id = ?1 and handle = ?2")
+            .map_err(failed)?
+            .query_row(params![workstream_id, handle], |row| {
+                let state: String = row.get(0)?;
+                let last_commit: Option<String> = row.get(1)?;
+                Ok((SeatState::parse(&state), last_commit))
+            })
+            .optional()
+            .map_err(failed)
+    }
+
+    pub fn set_seat_state(&self, workstream_id: &str, handle: &str, state: SeatState, last_commit: Option<&str>) -> Result<()> {
+        let inner = self.lock();
+        inner
+            .db
+            .prepare_cached(
+                "insert into worktree_seats (workstream_id, handle, state, last_commit) values (?1, ?2, ?3, ?4)
+                 on conflict (workstream_id, handle) do update set state = excluded.state, last_commit = excluded.last_commit",
+            )
+            .map_err(failed)?
+            .execute(params![workstream_id, handle, state.as_str(), last_commit])
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    pub fn clear_worktree_seats(&self, workstream_id: &str) -> Result<()> {
+        let inner = self.lock();
+        inner
+            .db
+            .prepare_cached("delete from worktree_seats where workstream_id = ?1")
+            .map_err(failed)?
+            .execute([workstream_id])
+            .map_err(failed)?;
         Ok(())
     }
 
@@ -1319,7 +1459,7 @@ mod tests {
         let reader = store.read_lock();
         let mut stmt = reader.prepare("select name from sqlite_master where type = 'table' order by name").unwrap();
         let tables: Vec<String> = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect();
-        let allowed = ["folders", "messages", "sessions", "settings", "sqlite_sequence", "steps", "workstreams"];
+        let allowed = ["folders", "messages", "sessions", "settings", "sqlite_sequence", "steps", "workstreams", "worktree_seats"];
         for table in &tables {
             assert!(allowed.contains(&table.as_str()), "Unexpected SQLite table `{table}`; credentials, limits, accounts, and CLI extensions must stay out of SQLite.");
         }
@@ -1392,5 +1532,63 @@ mod tests {
         // Whitespace-only drafts normalize to NULL.
         store.set_draft(&ws, "   \n  ").unwrap();
         assert_eq!(store.workstream(&ws).unwrap().draft, None);
+    }
+
+    #[test]
+    fn migrates_v5_to_v6_and_tracks_worktree_seats_with_cascade() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "pragma foreign_keys = on;
+                 create table folders (id text primary key, name text not null, path text not null, created_at integer not null);
+                 create table workstreams (id text primary key, folder_id text not null references folders(id) on delete cascade,
+                   name text not null, team text not null, read_seq integer not null default 0, created_at integer not null, draft text);
+                 create table messages (id text primary key, workstream_id text not null references workstreams(id) on delete cascade,
+                   run_id text not null, seq integer not null, sender text not null, recipients text not null, kind text not null,
+                   main integer not null, body text not null, verdict text, author text, at integer not null, images text);
+                 create table sessions (workstream_id text not null references workstreams(id) on delete cascade,
+                   handle text not null, provider text not null, session text not null, roster text, primary key (workstream_id, handle));
+                 create table steps (id integer primary key autoincrement,
+                   workstream_id text not null references workstreams(id) on delete cascade, run_id text not null, handle text not null,
+                   after_seq integer not null, kind text not null, body text not null, detail text, at integer not null);
+                 create table settings (key text primary key, value text not null);
+                 insert into folders values ('f1', 'repo', '/tmp/repo', 1);
+                 insert into workstreams values ('w1', 'f1', 'Default',
+                   '{\"lead\":{\"provider\":\"claude\",\"model\":\"m\",\"effort\":\"default\"},\"workers\":[],\"reviewer\":null,\"access\":\"auto\"}', 0, 1, null);
+                 pragma user_version = 5;",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let snap0 = store.snapshot_data("settings", "current").unwrap();
+        assert_eq!(snap0.workstreams[0].branch, None);
+        assert_eq!(snap0.workstreams[0].base_branch, None);
+        assert_eq!(snap0.workstreams[0].base_commit, None);
+        assert_eq!(snap0.workstreams[0].isolated, None);
+
+        store.set_workstream_git("w1", "umbratic/default", "release/1.2", "deadbeef").unwrap();
+        let ws = store.workstream("w1").unwrap();
+        assert_eq!(ws.branch.as_deref(), Some("umbratic/default"));
+        assert_eq!(ws.base_branch.as_deref(), Some("release/1.2"));
+        assert_eq!(ws.base_commit.as_deref(), Some("deadbeef"));
+        let snap1 = store.snapshot_data("settings", "current").unwrap();
+        assert_eq!(snap1.workstreams[0].branch.as_deref(), Some("umbratic/default"));
+
+        assert_eq!(store.seat_state("w1", "worker-1").unwrap(), None);
+        store.set_seat_state("w1", "worker-1", SeatState::Dirty, Some("abc123")).unwrap();
+        assert_eq!(store.seat_state("w1", "worker-1").unwrap(), Some((SeatState::Dirty, Some("abc123".to_owned()))));
+        store.set_seat_state("w1", "worker-1", SeatState::Clean, Some("def456")).unwrap();
+        assert_eq!(store.seat_state("w1", "worker-1").unwrap(), Some((SeatState::Clean, Some("def456".to_owned()))));
+
+        store.set_seat_state("w1", "worker-2", SeatState::Dirty, None).unwrap();
+        store.remove_workstream("w1").unwrap();
+        assert_eq!(store.seat_state("w1", "worker-1").unwrap(), None);
+        assert_eq!(store.seat_state("w1", "worker-2").unwrap(), None);
     }
 }

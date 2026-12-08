@@ -392,6 +392,16 @@ impl BrowserSettings {
     }
 }
 
+/// When the reviewer checks work: once at completion on the unified diff, after each worker task, or off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewCadence {
+    #[default]
+    Completion,
+    PerWorker,
+    Off,
+}
+
 /// What the person set in Settings. A field that was never stored has its value from `default`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -419,6 +429,12 @@ pub struct Settings {
     pub keep_awake: bool,
     /// Browser access through Playwright MCP, globally and per CLI.
     pub browser: BrowserSettings,
+    /// Isolate workstreams and parallel workers in per-seat git worktrees.
+    pub worktrees: bool,
+    /// Relative paths or patterns of small local ignored files (such as `.env`) copied into fresh worktrees.
+    pub copy_ignored: Vec<String>,
+    /// When the reviewer runs: once at completion, after each worker task, or off.
+    pub review_cadence: ReviewCadence,
 }
 
 impl Settings {
@@ -464,6 +480,17 @@ impl Settings {
         if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
             return Err("Those shortcuts cannot be kept.".to_owned());
         }
+        if self.copy_ignored.len() > 32
+            || self.copy_ignored.iter().any(|entry| {
+                entry.trim().is_empty()
+                    || entry.chars().count() > 120
+                    || entry.contains('\0')
+                    || entry.starts_with(['/', '\\'])
+                    || entry.split(['/', '\\']).any(|seg| seg == "..")
+            })
+        {
+            return Err("Local files to copy must be up to 32 relative paths inside the folder.".to_owned());
+        }
         Ok(())
     }
 }
@@ -485,6 +512,9 @@ impl Default for Settings {
             show_context: false,
             keep_awake: false,
             browser: BrowserSettings::default(),
+            worktrees: true,
+            copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
+            review_cadence: ReviewCadence::Completion,
         }
     }
 }

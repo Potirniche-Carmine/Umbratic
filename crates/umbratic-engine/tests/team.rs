@@ -529,8 +529,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
             "reviewer claude haiku max",
         ]
     );
-    // Restore Auto access setting to `auto` for the run below.
+    // Restore Auto access setting to `auto` for the run below, and test per-worker review gating explicitly.
     ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
+    ask(&engine, "settings.set", json!({"reviewCadence": "perWorker"})).await;
 
     // One request: the lead says what it is starting and hands out two tasks, the reviewer sends the first back once,
     // and the answer comes last.
