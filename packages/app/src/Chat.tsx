@@ -33,10 +33,13 @@ type AskedQuestion = ReturnType<typeof question>;
 export function Pulse({size = 7, color, paused = false}: {size?: number; color?: string; paused?: boolean}) {
   const {colors} = useTheme();
   const reduced = useReducedMotion();
-  const value = useRef(new Animated.Value(0.35)).current;
   const still = reduced || paused;
+  const value = useRef(new Animated.Value(still ? 0.9 : 0.35)).current;
   useEffect(() => {
-    if (still) return;
+    if (still) {
+      value.setValue(0.9);
+      return;
+    }
     value.setValue(0.35);
     const loop = Animated.loop(Animated.sequence([
       Animated.timing(value, {toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
@@ -45,7 +48,8 @@ export function Pulse({size = 7, color, paused = false}: {size?: number; color?:
     loop.start();
     return () => loop.stop();
   }, [value, still]);
-  return <Animated.View style={{opacity: still ? 0.9 : value}}>
+  // Keep `value` permanently bound to the Animated.View so toggling `paused` never detaches its native animated node.
+  return <Animated.View style={{opacity: value}}>
     <CircleDot size={size} color={color ?? colors.working} />
   </Animated.View>;
 }

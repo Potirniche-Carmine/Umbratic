@@ -115,8 +115,9 @@ function ArriveAnimated({children}: {children: ReactNode}) {
   const reduce = useReducedMotion();
   const shown = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    const arriving = Animated.timing(shown, {toValue: 1, duration: 160, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
-    arriving.start();
+    // Drive arrival in JS so a ScrollView child can never be stranded at native opacity 0 if a native driver batch drops.
+    const arriving = Animated.timing(shown, {toValue: 1, duration: 160, easing: EASE_OUT, useNativeDriver: false});
+    arriving.start(({finished}) => { if (!finished) shown.setValue(1); });
     return () => arriving.stop();
   }, [shown]);
   const rise = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [5, 0]});

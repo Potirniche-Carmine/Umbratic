@@ -8,6 +8,38 @@ export type EngineProps = {url: string; key: string; theme?: Theme};
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false};
 
+const MAX_MESSAGE_CACHE = 8;
+const MAX_STEP_CACHE = 48;
+
+export type CachedSteps = {steps: Step[]; hasMore: boolean};
+export type StepWatchTarget = {runId: string; handle: string} | null;
+
+function mergeMessages(base: Message[], extras: Message[]): Message[] {
+  if (!extras.length) return base;
+  const byId = new Map<string, Message>();
+  for (const item of base) byId.set(item.id, item);
+  let added = false;
+  for (const item of extras) {
+    if (!byId.has(item.id)) {
+      byId.set(item.id, item);
+      added = true;
+    }
+  }
+  if (!added) return base;
+  return Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function appendMessage(list: Message[], message: Message): Message[] {
+  if (list.some(item => item.id === message.id)) return list;
+  const last = list[list.length - 1];
+  if (!last || message.seq >= last.seq) return [...list, message];
+  return [...list, message].sort((a, b) => a.seq - b.seq);
+}
+
+function stepCacheKey(workstreamId: string, runId: string, handle: string): string {
+  return `${workstreamId}:${runId}:${handle}`;
+}
+
 /** The workstream to show when the one on screen is gone: the engine's `current`, else the first of the folder, else any. */
 function fallback(snapshot: Snapshot, folderId: string | null): string | null {
   const exists = (id: string | null) => !!id && snapshot.workstreams.some(item => item.id === id);
@@ -164,6 +196,49 @@ export function useEngine(props: EngineProps | undefined) {
   /** The workstream last open in each folder, which its square on the rail opens again. */
   const lastIn = useRef<Record<string, string>>({});
   const opening = useRef(0);
+  /** Recently opened workstreams kept in memory for instant switching while `workstreams.open` refreshes in the background. */
+  const messagesCacheRef = useRef<Map<string, Message[]>>(new Map());
+  /** Messages received over WebSocket while `workstreams.open` is in flight so the open response never drops live arrivals. */
+  const inFlightMessagesRef = useRef<Message[]>([]);
+  /** Bounded LRU cache of fetched agent step pages, keyed by `workstreamId:runId:handle`. */
+  const stepsCacheRef = useRef<Map<string, CachedSteps>>(new Map());
+  /** Currently watched agent step stream on this socket, re-applied across reconnects. */
+  const watchedStepRef = useRef<{workstreamId: string; runId: string; handle: string} | null>(null);
+
+  const rememberMessages = useCallback((id: string, list: Message[]) => {
+    const cache = messagesCacheRef.current;
+    cache.delete(id);
+    cache.set(id, list);
+    if (cache.size > MAX_MESSAGE_CACHE) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }, []);
+
+  const cacheSteps = useCallback((runId: string, handle: string, steps: Step[], hasMore: boolean) => {
+    const id = openRef.current;
+    if (!id) return;
+    const key = stepCacheKey(id, runId, handle);
+    const cache = stepsCacheRef.current;
+    cache.delete(key);
+    cache.set(key, {steps, hasMore});
+    if (cache.size > MAX_STEP_CACHE) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }, []);
+
+  const cachedSteps = useCallback((runId: string, handle: string): CachedSteps | null => {
+    const id = openRef.current;
+    if (!id) return null;
+    const key = stepCacheKey(id, runId, handle);
+    const hit = stepsCacheRef.current.get(key);
+    if (!hit) return null;
+    // Refresh LRU recency.
+    stepsCacheRef.current.delete(key);
+    stepsCacheRef.current.set(key, hit);
+    return hit;
+  }, []);
 
   const fail = useCallback((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)), []);
   useEffect(() => {
@@ -186,31 +261,43 @@ export function useEngine(props: EngineProps | undefined) {
     if (id) { homeRef.current = false; setHome(false); }
     const ticket = ++opening.current;
     const switching = id !== openRef.current;
-    if (switching) { setMessages([]); setActivity({}); }
+    inFlightMessagesRef.current = [];
+    const cached = id ? messagesCacheRef.current.get(id) : undefined;
+    if (switching) {
+      setMessages(cached ?? []);
+      setActivity({});
+    }
     openRef.current = id;
     setOpenId(id);
     if (!id) { setLoadingMessages(false); return; }
-    if (switching) setLoadingMessages(true);
+    if (switching) setLoadingMessages(!cached);
     const workstream = snapshotRef.current?.workstreams.find(item => item.id === id);
     if (workstream) { folderRef.current = workstream.folderId; setFolderId(workstream.folderId); lastIn.current[workstream.folderId] = id; }
-    call('workstreams.open', {id}).then(result => {
+    call('workstreams.open', {id, includeLast: false}).then(result => {
       if (ticket !== opening.current) return;
-      setMessages(result.messages);
+      const merged = mergeMessages(result.messages, inFlightMessagesRef.current);
+      inFlightMessagesRef.current = [];
+      rememberMessages(id, merged);
+      setMessages(merged);
       setActivity(Object.fromEntries(result.activity.map(item => [item.handle, item])));
       setLoadingMessages(false);
     }, cause => {
       if (ticket === opening.current) setLoadingMessages(false);
       fail(cause);
     });
-  }, [call, fail]);
+  }, [call, fail, rememberMessages]);
 
   const accept = useCallback((next: Snapshot) => {
     snapshotRef.current = next;
     setSnapshot(next);
     setLiveContexts(prev => (Object.keys(prev).length ? {} : prev));
+    const liveIds = new Set(next.workstreams.map(item => item.id));
+    for (const cachedId of Array.from(messagesCacheRef.current.keys())) {
+      if (!liveIds.has(cachedId)) messagesCacheRef.current.delete(cachedId);
+    }
     if (homeRef.current) return;
     const current = openRef.current;
-    if (current && next.workstreams.some(item => item.id === current)) return;
+    if (current && liveIds.has(current)) return;
     const folder = folderRef.current && next.folders.some(item => item.id === folderRef.current) ? folderRef.current : null;
     const target = fallback(next, folder);
     if (!target) {
@@ -235,7 +322,10 @@ export function useEngine(props: EngineProps | undefined) {
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
       const shown = openRef.current;
+      stepsCacheRef.current.clear();
       setReloads(count => count + 1);
+      // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
+      engine.call('steps.watch', watchedStepRef.current ?? {}).catch(() => undefined);
       engine.call('snapshot', {}).then(result => {
         accept(result);
         if (shown && shown === openRef.current) open(shown);
@@ -250,9 +340,22 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('snapshot', accept),
       engine.on('extensions', keepExtensions),
       engine.on('message', message => {
+        const cached = messagesCacheRef.current.get(message.workstreamId);
+        if (cached) rememberMessages(message.workstreamId, appendMessage(cached, message));
         if (message.workstreamId !== openRef.current) return;
-        setMessages(list => (list.some(item => item.id === message.id) ? list : [...list, message]));
+        inFlightMessagesRef.current.push(message);
+        setMessages(list => {
+          const next = appendMessage(list, message);
+          if (next !== list) rememberMessages(message.workstreamId, next);
+          return next;
+        });
         if (message.main && message.from !== 'user') engine.call('workstreams.read', {id: message.workstreamId}).catch(() => undefined);
+      }),
+      engine.on('step', step => {
+        const key = stepCacheKey(step.workstreamId, step.runId, step.handle);
+        const entry = stepsCacheRef.current.get(key);
+        if (!entry || entry.steps.some(item => item.id === step.id)) return;
+        stepsCacheRef.current.set(key, {steps: [...entry.steps, step], hasMore: entry.hasMore});
       }),
       engine.on('activity', item => {
         if (item.workstreamId !== openRef.current) return;
@@ -272,7 +375,7 @@ export function useEngine(props: EngineProps | undefined) {
       }),
     ];
     return () => { offs.forEach(off => off()); engine.close(); };
-  }, [engine, accept, open, fail, keepExtensions]);
+  }, [engine, accept, open, fail, keepExtensions, rememberMessages]);
 
   /** Asks for the snapshot after a change, in case the engine's own push is still on its way. */
   const refresh = useCallback(() => call('snapshot', {}).then(accept, fail), [call, accept, fail]);
@@ -313,7 +416,14 @@ export function useEngine(props: EngineProps | undefined) {
       const id = openRef.current;
       if (!id) return;
       call('send', images?.length ? {workstreamId: id, body, images} : {workstreamId: id, body}).then(message => {
-        if (openRef.current === id) setMessages(list => (list.some(item => item.id === message.id) ? list : [...list, message]));
+        if (openRef.current === id) {
+          inFlightMessagesRef.current.push(message);
+          setMessages(list => {
+            const next = appendMessage(list, message);
+            if (next !== list) rememberMessages(id, next);
+            return next;
+          });
+        }
       }, fail);
     },
     readImage(path: string): Promise<string> { return call('images.read', {path}); },
@@ -325,10 +435,28 @@ export function useEngine(props: EngineProps | undefined) {
         refresh();
       }, fail);
     },
-    /** Everything one agent did in a run of the open workstream, oldest first. */
-    loadSteps(runId: string, handle: string): Promise<Step[]> {
+    /** Everything one agent did in a run of the open workstream, oldest first (optionally paginated from the tail). */
+    loadSteps(runId: string, handle: string, options?: {limit?: number; beforeId?: number}): Promise<Step[]> {
       const id = openRef.current;
-      return id ? call('steps', {workstreamId: id, runId, handle}) : Promise.resolve([]);
+      if (!id) return Promise.resolve([]);
+      return call('steps', {
+        workstreamId: id,
+        runId,
+        handle,
+        ...(options?.limit !== undefined ? {limit: options.limit} : null),
+        ...(options?.beforeId !== undefined ? {beforeId: options.beforeId} : null),
+      });
+    },
+    cachedSteps,
+    cacheSteps,
+    /** Tells the engine which agent's live steps to stream to this socket (or none when null). */
+    watchSteps(target: StepWatchTarget) {
+      const id = openRef.current;
+      const next = target && id ? {workstreamId: id, runId: target.runId, handle: target.handle} : null;
+      const prev = watchedStepRef.current;
+      if (prev?.workstreamId === next?.workstreamId && prev?.runId === next?.runId && prev?.handle === next?.handle) return;
+      watchedStepRef.current = next;
+      if (engine) engine.call('steps.watch', next ?? {}).catch(() => undefined);
     },
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
@@ -446,7 +574,7 @@ export function useEngine(props: EngineProps | undefined) {
         setSettingsError(cause instanceof Error ? cause.message : String(cause));
       });
     },
-  }), [engine, open, call, fail, accept, refresh, keepExtensions]);
+  }), [engine, open, call, fail, accept, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps]);
 
   const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
 
