@@ -33,12 +33,36 @@ struct Door {
     key: Arc<Key>,
 }
 
+/// Enables `TCP_NODELAY` on every accepted local socket so small RPC replies and delta events never wait on Nagle + delayed ACK.
+struct NoDelayListener(TcpListener);
+
+impl axum::serve::Listener for NoDelayListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 pub async fn serve(engine: Arc<Engine>, listener: TcpListener, key: Key, web: Option<PathBuf>) -> std::io::Result<()> {
     let mut router = Router::new().route("/ws", get(open)).with_state(Door { engine, key: Arc::new(key) });
     if let Some(web) = web {
         router = router.fallback_service(ServeDir::new(web));
     }
-    axum::serve(listener, router).await
+    axum::serve(NoDelayListener(listener), router).await
 }
 
 /// A page of some website, open in a browser on this computer, is turned away before it can say anything: the

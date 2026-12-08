@@ -81,11 +81,9 @@ const Row = memo(function Row({workstream, selected, draft, open, onOpen, onMenu
  * Rename, Mark as read and Remove. Its right edge resizes it between 200 and 400 points; a double-click there puts it
  * back to 240.
  */
-export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, width, providers, current, newTip,
+export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, width, providers, newTip,
   onResizeEnd, onOpen, onCreate, onRenameFolder, onRename, onMarkRead, onRemove, onAskLimits, onOpenProvider, onMenu}: {
   folder: Folder; workstreams: Workstream[]; currentId: string | null; width: number; providers: Provider[];
-  /** The open workstream, whose team's rings show at the foot. */
-  current: Workstream | null;
   newTip: string;
   onResizeEnd: (width: number) => void;
   onOpen: (id: string) => void; onCreate: () => void; onRenameFolder: () => void;
@@ -210,7 +208,7 @@ export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, wi
         open={menu?.workstream.id === item.id} onOpen={onOpen} onMenu={openMenu} />)}
     </ScrollView>
     {providers.some(provider => provider.signedIn) ? <View style={styles.foot}>
-      <LimitRings team={current?.team} providers={providers} onAsk={onAskLimits} onOpen={onOpenProvider} />
+      <LimitRings providers={providers} onAsk={onAskLimits} onOpen={onOpenProvider} />
     </View> : null}
     <View {...grip.panHandlers} {...hoverProps(setGripHovered)} accessibilityLabel="Resize workstreams" style={[styles.grip, cursorStyle('col-resize')]}>
       <View style={[styles.gripLine, (gripHovered || resizing) && {backgroundColor: colors.faint}]} />

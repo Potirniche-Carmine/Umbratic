@@ -73,7 +73,8 @@ export class Engine {
   private workstreams: Kept[] = [];
   private current: string | null = DRAFT.workstream;
   private settings: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: false, shortcuts: {},
-    userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false, ...shown};
+    userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
+    browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true}, ...shown};
   private ids = 0;
   private stepId = 0;
   private quiet = false;
@@ -367,6 +368,7 @@ export class Engine {
       case 'workstreams.setTeam': {
         const {id, team} = params as Methods['workstreams.setTeam']['params'];
         const kept = this.find(id);
+        if (kept.working) throw new Error('Wait for the team to finish before changing the team.');
         kept.team = this.team(team, kept.team);
         this.changed();
         return this.view(kept);

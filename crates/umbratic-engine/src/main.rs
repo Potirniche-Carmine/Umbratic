@@ -128,9 +128,14 @@ async fn terminated() {
     std::future::pending().await
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let ended = run().await;
+fn main() -> ExitCode {
+    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("Failed to start Tokio runtime");
+    let ended = runtime.block_on(run());
     // Whatever the teams' CLIs were doing ends with the engine.
     providers::stop_all();
     match ended {

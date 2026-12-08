@@ -218,9 +218,10 @@ const Select = memo(function Select({label, value, options, onChange, disabled, 
   const current = options.find(option => option.id === value);
   const height = Math.min(options.length * OPTION, LIST) + 10;
   return <View ref={box} collapsable={false} style={[compact ? styles.selectCompact : styles.select, style]}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${label}: ${current?.label ?? value}`} accessibilityState={{expanded: !!anchor, disabled: !!disabled}}
-      disabled={disabled} onPress={() => { if (!disabled) measure(box).then(setAnchor); }}
-      style={({hovered, pressed}) => [styles.selectButton, !disabled && (anchor || hovered) && {backgroundColor: colors.menuSelected}, !disabled && pressed && {opacity: 0.75}, disabled && styles.disabled]}>
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${label}: ${current?.label ?? value}`}
+      accessibilityState={{expanded: !!anchor, disabled: !!disabled}} disabled={disabled}
+      onPress={() => { if (!disabled) measure(box).then(setAnchor); }}
+      style={({hovered, pressed}) => [styles.selectButton, !disabled && (anchor || hovered) && {backgroundColor: colors.menuSelected}, pressed && !disabled && {opacity: 0.75}, disabled && styles.disabled]}>
       <Text selectable={false} numberOfLines={1} style={compact ? styles.selectTextCompact : styles.selectText}>{current?.label ?? value}</Text>
       <Icon name="chevronDown" color={colors.secondary} size={12} stroke={2} />
     </Hoverable>
@@ -230,9 +231,9 @@ const Select = memo(function Select({label, value, options, onChange, disabled, 
   </View>;
 });
 
-const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, providerMenu, disabled, removable, index, onSet, onSetIndex, onRemoveIndex}: {
+const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, providerMenu, removable, disabled, index, onSet, onSetIndex, onRemoveIndex}: {
   label: string; seat: Seat; providers: Provider[]; providerOptions: Option[]; providerMenu: number;
-  disabled?: boolean; removable?: boolean; index?: number;
+  removable?: boolean; disabled?: boolean; index?: number;
   onSet?: (seat: Seat) => void;
   onSetIndex?: (index: number, seat: Seat) => void;
   onRemoveIndex?: (index: number) => void;
@@ -274,11 +275,7 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
     {efforts.length
       ? <Select label={`${label} effort`} value={activeEffort} options={effortOptions} disabled={disabled} onChange={onEffort} style={styles.effort} />
       : <View style={styles.effort} />}
-    <View style={styles.remove}>{removable && (
-      <View pointerEvents={disabled ? 'none' : 'auto'} style={disabled ? styles.disabled : undefined}>
-        <IconButton icon="close" label={`Remove ${label}`} size={14} onPress={() => { if (!disabled) onRemove(); }} style={styles.removeButton} />
-      </View>
-    )}</View>
+    <View style={styles.remove}>{removable && <IconButton icon="close" label={`Remove ${label}`} size={14} disabled={disabled} onPress={onRemove} style={styles.removeButton} />}</View>
   </View>;
 });
 
@@ -287,7 +284,8 @@ const MODES: {id: 'auto' | 'custom'; label: string}[] = [{id: 'auto', label: 'Au
 const ROLES = [{id: 'lead', role: 'lead', label: 'Lead'}, {id: 'workers', role: 'worker', label: 'Workers'}, {id: 'reviewer', role: 'reviewer', label: 'Reviewer'}] as const;
 
 type TeamEditorProps = {
-  anchor: Rect; team: Team; providers: Provider[]; working?: boolean; onChange: (team: TeamChoice) => void; onClose: () => void;
+  anchor: Rect; team: Team; providers: Provider[]; working?: boolean; error?: string | null;
+  onChange: (team: TeamChoice) => void; onClose: () => void;
 };
 
 type WorkerRowItem = {
@@ -299,15 +297,20 @@ type WorkerRowItem = {
   exiting: boolean;
 };
 
-function TeamEditorBody({anchor, team, providers, working = false, onChange, onClose}: TeamEditorProps) {
+function TeamEditorBody({anchor, team, providers, working = false, error, onChange, onClose}: TeamEditorProps) {
   const styles = useStyles();
   const choice = useMemo(() => teamChoice(team), [team]);
   const choiceRef = useRef(choice);
   choiceRef.current = choice;
+  const workingRef = useRef(working);
+  workingRef.current = working;
+  const lastAuto = useRef<Auto>(choice.auto ?? {lead: null, workers: null, reviewer: null, speed: 'balanced'});
+  if (choice.auto) lastAuto.current = choice.auto;
   const connected = useMemo(() => providers.filter(provider => provider.signedIn), [providers]);
   const update = useCallback((next: Partial<TeamChoice>) => {
-    if (!working) onChange({...choiceRef.current, ...next});
-  }, [working, onChange]);
+    if (workingRef.current) return;
+    onChange({...choiceRef.current, ...next});
+  }, [onChange]);
   const providerOptions = useMemo<Option[]>(() => providers.map(provider => ({
     id: provider.id,
     label: provider.agent,
@@ -402,6 +405,7 @@ function TeamEditorBody({anchor, team, providers, working = false, onChange, onC
     update({workers: current.map((item, at) => (at === index ? next : item))});
   }, [update]);
   const onRemoveWorker = useCallback((index: number) => {
+    if (workingRef.current) return;
     const current = choiceRef.current.workers;
     if (current.length <= 1) return;
     setWorkerRows(prev => {
@@ -419,18 +423,20 @@ function TeamEditorBody({anchor, team, providers, working = false, onChange, onC
   }, []);
 
   const auto = choice.auto;
-  const setAuto = (next: Partial<Auto>) => auto && update({auto: {...auto, ...next}});
+  const setAuto = useCallback((next: Partial<Auto>) => {
+    const current = choiceRef.current.auto;
+    if (!current) return;
+    update({auto: {...current, ...next}});
+  }, [update]);
   const mode: 'auto' | 'custom' = auto ? 'auto' : 'custom';
 
   return <PopoverSheet anchor={anchor} above width={560} offset={10} label="Team" onClose={onClose} style={styles.panel}>
-    <View pointerEvents={working ? 'none' : 'auto'} style={working ? styles.disabled : undefined}>
-      <Segmented label="Team" value={mode} options={MODES} style={styles.mode}
-        onChange={next => {
-          if (working || next === mode) return;
-          reviewerFresh.current = false;
-          update({auto: next === 'auto' ? {lead: null, workers: null, reviewer: null, speed: 'balanced'} : null});
-        }} />
-    </View>
+    <Segmented label="Team" value={mode} options={MODES} disabled={working} style={styles.mode}
+      onChange={next => {
+        if (next === mode) return;
+        reviewerFresh.current = false;
+        update({auto: next === 'auto' ? lastAuto.current : null});
+      }} />
     <AnimatedModeBody mode={mode}>
       {auto ? <>
         <View>
@@ -447,9 +453,7 @@ function TeamEditorBody({anchor, team, providers, working = false, onChange, onC
         <View>
           <View style={styles.rule} />
           <Text selectable={false} style={styles.heading}>Speed</Text>
-          <View pointerEvents={working ? 'none' : 'auto'} style={working ? styles.disabled : undefined}>
-            <Segmented label="Speed" value={auto.speed} options={SPEEDS} onChange={speed => { if (!working) setAuto({speed}); }} />
-          </View>
+          <Segmented label="Speed" value={auto.speed} options={SPEEDS} disabled={working} onChange={speed => setAuto({speed})} />
         </View>
       </> : <>
         <View>
@@ -470,9 +474,8 @@ function TeamEditorBody({anchor, team, providers, working = false, onChange, onC
         </View>
         <View>
           <View style={styles.rule} />
-          <View pointerEvents={working ? 'none' : 'auto'} style={[styles.reviewer, working && styles.disabled]}>
-            <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} onChange={on => {
-              if (working) return;
+          <View style={styles.reviewer}>
+            <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} disabled={working} onChange={on => {
               reviewerFresh.current = true;
               update({reviewer: on ? reviewerSeat() : null});
             }} />
@@ -485,9 +488,9 @@ function TeamEditorBody({anchor, team, providers, working = false, onChange, onC
     </AnimatedModeBody>
     <View style={styles.rule} />
     <Text selectable={false} style={styles.heading}>Access</Text>
-    <View pointerEvents={working ? 'none' : 'auto'} style={working ? styles.disabled : undefined}>
-      <Segmented label="Access" value={choice.access} options={ACCESS} onChange={access => update({access})} />
-    </View>
+    <Segmented label="Access" value={choice.access} options={ACCESS} disabled={working} onChange={access => update({access})} />
+    {working ? <Text selectable={false} style={styles.locked}>Available once the team finishes.</Text> : null}
+    {error ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text> : null}
   </PopoverSheet>;
 }
 
@@ -500,7 +503,7 @@ function TeamEditorPortal({store}: {store: PropsStore<TeamEditorProps>}) {
  * The team of the open workstream, above the team pill, and what it may do on this computer. On **Auto** the person
  * chooses only which of their connected CLIs leads, works and reviews, and how fast the team works: the engine
  * chooses each model, which is named beside its CLI. On **Custom** they choose the lead, the workers and the
- * reviewer, each a provider, a model and an effort. Every change is saved at once.
+ * reviewer, each a provider, a model and an effort. Every change is saved at once when nobody is working.
  */
 export const TeamEditor = memo(function TeamEditor(props: TeamEditorProps) {
   const store = useRef<PropsStore<TeamEditorProps> | null>(null);
@@ -527,9 +530,11 @@ const useStyles = themed(colors => StyleSheet.create({
   provider: {flex: 0, width: 116},
   effort: {flex: 0, width: 104},
   selectButton: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, paddingHorizontal: 8, borderRadius: 6, backgroundColor: colors.fill},
-  disabled: {opacity: 0.4},
   selectText: {flex: 1, fontSize: 12.5, color: colors.text},
   selectTextCompact: {flexShrink: 1, fontSize: 12.5, color: colors.text},
+  disabled: {opacity: 0.45},
+  locked: {marginTop: 8, fontSize: 12, color: colors.muted},
+  error: {marginTop: 8, fontSize: 12, color: colors.danger},
   options: {paddingVertical: 5, borderRadius: 10},
   optionsScroll: {maxHeight: LIST},
   option: {flexDirection: 'row', alignItems: 'center', gap: 8, height: OPTION, paddingLeft: 10, paddingRight: 8, marginHorizontal: 5, borderRadius: 6},
