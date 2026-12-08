@@ -56,6 +56,10 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str) -> Strin
              A reply with no line that starts with a handle is your answer to @{person}; start it with @{person}. They do not read what your teammates wrote, so make it complete. \
              An @ with a teammate's handle sends work, so when you only speak of a teammate, to @{person} or inside a task, write the name without it: worker-1, reviewer. \
              Answer a small request yourself, without delegating.\n\n\
+             After the reviewer accepts the workers' changes and before giving your final answer, keep the repository clean: always remove any temporary git worktrees \
+             and delete temporary per-worker branches once their work is integrated. If the completed work lives on a branch and @{person} has not already said whether \
+             to merge it into the main branch or leave it on a branch, end your final answer with a `QUESTION:` asking where they want it — list concrete choices \
+             (such as keeping the branch or merging into main) with your recommended option first marked `(recommended)`.\n\n\
              Workers will stop and ask you a question (starting with `QUESTION:`) whenever they are unsure or face a decision they should not make alone. \
              {question_routing}If you know the answer or can make the call within @{person}'s request, answer the worker yourself by delegating back to them with your decision. \
              Only if you are also unsure, or only @{person} can decide, stop and prompt @{person} directly (starting with @{person}).\n\n\
@@ -76,6 +80,7 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str) -> Strin
             "You are @{handle}, a worker on a team of coding agents in Umbratic. The team works in the folder {folder}. \
              @{LEAD} leads it and gives you tasks, which other workers may be doing beside you in the same folder: touch only what your task needs.\n\n\
              Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open. \
+             If you create a temporary git worktree or branch for your task, include its exact path and branch name in your report so @{LEAD} can integrate the changes and remove the worktree afterward. \
              {reviewed}\n\n\
              Whenever you are unsure about something, the task is ambiguous, or you face a decision you should not make on your own, do not guess: \
              stop and ask @{LEAD} directly by starting your reply with `QUESTION:` followed by what you need decided and any options or context. \
@@ -353,7 +358,9 @@ pub fn results_prompt(outcomes: &[Outcome], last_round: bool, person: &str) -> S
     let has_question = outcomes.iter().any(|outcome| matches!(outcome.checked, Checked::AskedLead));
     let next = if last_round {
         format!(
-            "That was the last round of delegation for this request. Answer @{person} now (start with @{person}), naming teammates without the @ (worker-1, reviewer)."
+            "That was the last round of delegation for this request. Before answering, remove any temporary git worktrees and integrated per-worker branches so the repository stays clean; \
+             if the work is on a branch and @{person} has not said where they want it, end with a `QUESTION:` offering concrete branch or merge choices with your recommendation first. \
+             Answer @{person} now (start with @{person}), naming teammates without the @ (worker-1, reviewer)."
         )
     } else if has_question {
         format!(
@@ -362,7 +369,9 @@ pub fn results_prompt(outcomes: &[Outcome], last_round: bool, person: &str) -> S
         )
     } else {
         format!(
-            "Delegate again if more is needed. Otherwise answer @{person} (start with @{person}), naming teammates without the @ (worker-1, reviewer): a line that starts with a teammate's @handle is always a new task."
+            "Delegate again if more is needed. Before giving your final answer, remove any temporary git worktrees and integrated per-worker branches so the repository stays clean; \
+             if the work is on a branch and @{person} has not said whether to merge or keep it there, end with a `QUESTION:` offering choices with your recommendation first. \
+             Otherwise answer @{person} (start with @{person}), naming teammates without the @ (worker-1, reviewer): a line that starts with a teammate's @handle is always a new task."
         )
     };
     format!("Results from your team:\n\n{}\n\n{next}", told.join("\n\n"))
@@ -598,5 +607,29 @@ mod tests {
         assert!(told.contains("answer them by delegating back to their @handle"), "{told}");
         assert!(told.contains("Only if you are also unsure, or only @Carmine can decide, stop and ask @Carmine"), "{told}");
         assert!(delegation(&told, &team(), LEAD).is_empty());
+    }
+
+    #[test]
+    fn briefs_and_results_instruct_git_worktree_cleanup_and_branch_question() {
+        let team = team();
+        let lead_brief = brief(&team[0], &team, "/work/project", "Carmine");
+        assert!(lead_brief.contains("temporary git worktrees"), "{lead_brief}");
+        assert!(lead_brief.contains("temporary per-worker branches"), "{lead_brief}");
+        assert!(lead_brief.contains("QUESTION:"), "{lead_brief}");
+        assert!(lead_brief.contains("(recommended)"), "{lead_brief}");
+
+        let worker_brief = brief(&team[1], &team, "/work/project", "Carmine");
+        assert!(worker_brief.contains("temporary git worktree or branch"), "{worker_brief}");
+        assert!(worker_brief.contains("exact path and branch name"), "{worker_brief}");
+
+        let outcomes = [Outcome {
+            handle: "worker-1".into(),
+            report: Ok("Done on branch tmp-worker-1.".into()),
+            checked: Checked::Reviewed(Verdict::Pass, "VERDICT: PASS".into(), 1),
+        }];
+        let told = results_prompt(&outcomes, false, "Carmine");
+        assert!(told.contains("temporary git worktrees"), "{told}");
+        assert!(told.contains("QUESTION:"), "{told}");
+        assert!(delegation(&told, &team, LEAD).is_empty());
     }
 }
