@@ -74,6 +74,11 @@ export const lightColors = {
   lineHighlightBorder: '#3b82d6',
   /** The logo is drawn in this colour. */
   logo: '#1d1d1b',
+  /** Discord-style role colours for member names in the Team panel, readable on `panel`. */
+  roleUser: '#1f6dc4',
+  roleLead: '#a85a0a',
+  roleWorker: '#237a42',
+  roleReviewer: '#8338a8',
 };
 
 export type Colors = typeof lightColors;
@@ -131,6 +136,10 @@ export const darkColors: Colors = {
   lineHighlight: '#62a8ee24',
   lineHighlightBorder: '#62a8ee',
   logo: '#ffffff',
+  roleUser: '#73b3f2',
+  roleLead: '#eab354',
+  roleWorker: '#62c983',
+  roleReviewer: '#c993f2',
 };
 
 /** What words are set in, for where it has to be named inside code. */

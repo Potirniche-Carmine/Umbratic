@@ -382,6 +382,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
           onPickFile={onPickFile} onPickFolder={onPickFolder} />}
       </View>
       {workstream && <ThreadsPanel open={panelOpen} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents} asNeeded={!!workstream.team.auto}
+        userName={settings.userName}
         providers={snapshot.providers} activity={activity} last={last}
         working={workstream.working} steps={stepsSource}
         onView={setPanelView} onResize={setPanelWidth} onResizeEnd={onResizeEnd}

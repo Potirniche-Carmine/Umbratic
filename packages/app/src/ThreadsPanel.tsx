@@ -2,7 +2,7 @@ import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 're
 import {Animated, PanResponder, Pressable, StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {Pulse} from './Chat';
-import {mono} from './colors';
+import {mono, type Colors} from './colors';
 import {AnimatedChevron, Hoverable} from './controls';
 import {useEscape} from './escape';
 import {FadingScroll} from './FadingScroll';
@@ -83,7 +83,7 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
  * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
  * user-resizable width without dimming or covering the conversation.
  */
-export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, asNeeded, providers, activity, last, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
+export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, asNeeded, userName, providers, activity, last, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
@@ -92,6 +92,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
   /** True on an automatic team, which has as many workers as Settings allows: the list of the team then names a
    * worker only once it has been given work. */
   asNeeded: boolean;
+  userName?: string;
   providers: Provider[];
   activity: Record<string, Activity>;
   /** The last tool each agent used, by handle. */
@@ -252,7 +253,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
           backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (
-        <RosterView agents={listed} activity={liveActivity} last={last} working={working} leadWait={leadWait}
+        <RosterView userName={userName} agents={listed} activity={liveActivity} last={last} working={working} leadWait={leadWait}
           paused={paused} onSelectAgent={selectAgentFromRoster} onClose={onClose} />
       )}
     </View>
@@ -260,19 +261,37 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
 });
 
 /** A face, with a Discord-style status dot cutout at its bottom-right corner. */
-function Face({provider, size, status, ring, paused}: {
-  provider?: Provider['id'] | null; size: number; status?: 'online' | 'working'; ring?: string; paused?: boolean;
+function Face({provider, userName, size, status, ring, paused}: {
+  provider?: Provider['id'] | null; userName?: string; size: number; status?: 'online' | 'working'; ring?: string; paused?: boolean;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const badge = size >= 30 ? 14 : 12;
   const inner = size >= 30 ? 8 : 7;
   return <View style={{width: size, height: size}}>
-    <Avatar provider={provider} size={size} />
+    <Avatar provider={provider} userName={userName} size={size} />
     {status === 'working' ? <View style={[styles.statusCorner, {width: badge, height: badge}]}>
       <CircleFill size={badge} fill={ring ?? colors.panel}><Pulse size={inner} paused={paused} /></CircleFill>
     </View> : status === 'online' ? <View style={[styles.statusCorner, {width: badge, height: badge}]}>
       <CircleDot size={badge} color={colors.pass} ring={ring ?? colors.panel} ringWidth={size >= 30 ? 2.5 : 2} />
     </View> : null}
+  </View>;
+}
+
+function roleColor(role: Agent['role'], colors: Colors): string {
+  if (role === 'lead') return colors.roleLead;
+  if (role === 'reviewer') return colors.roleReviewer;
+  return colors.roleWorker;
+}
+
+/** The person's own row at the top of the Team panel: face and name, no activity line or click action. */
+function RosterPerson({userName}: {userName?: string}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const trimmed = userName?.trim() || undefined;
+  return <View style={styles.member}>
+    <Face userName={trimmed} size={32} />
+    <View style={styles.memberBody}>
+      <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: colors.roleUser}]}>{trimmed ?? 'You'}</Text>
+    </View>
   </View>;
 }
 
@@ -287,7 +306,7 @@ function RosterMember({agent, active, step, paused, onSelect}: {
     {({hovered}) => <>
       <Face provider={agent.provider} size={32} status={active ? 'working' : undefined} ring={hovered ? colors.fill : colors.panel} paused={paused} />
       <View style={styles.memberBody}>
-        <Text selectable={false} numberOfLines={1} style={styles.memberName}>{roleLabel(agent.handle)}</Text>
+        <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(agent.role, colors)}]}>{roleLabel(agent.handle)}</Text>
         {active && step
           ? <View style={styles.memberActivityRow}>
             <Pulse size={6} paused={paused} />
@@ -302,15 +321,16 @@ function RosterMember({agent, active, step, paused, onSelect}: {
   </Hoverable>;
 }
 
-/** The team: one row per agent, the lead first, then the workers and the reviewer. */
-const RosterView = memo(function RosterView({agents, activity, last, working, leadWait, paused, onSelectAgent, onClose}: {
-  agents: Agent[]; activity: Record<string, Activity>; last: Record<string, Step>; working: boolean; leadWait: string | null;
+/** The team, grouped by role in Discord style: the person, the lead, the workers, and the reviewer. */
+const RosterView = memo(function RosterView({userName, agents, activity, last, working, leadWait, paused, onSelectAgent, onClose}: {
+  userName?: string; agents: Agent[]; activity: Record<string, Activity>; last: Record<string, Step>; working: boolean; leadWait: string | null;
   paused?: boolean; onSelectAgent: (handle: string) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const started = agents.some(agent => activity[agent.handle]?.working);
-  const order = (agent: Agent) => (agent.role === 'lead' ? 0 : agent.role === 'worker' ? 1 : 2);
-  const listed = [...agents].sort((a, b) => order(a) - order(b));
+  const leads = agents.filter(agent => agent.role === 'lead');
+  const workers = agents.filter(agent => agent.role === 'worker');
+  const reviewers = agents.filter(agent => agent.role === 'reviewer');
 
   const renderAgent = (agent: Agent) => {
     const waiting = agent.handle === 'lead' && !!leadWait;
@@ -318,6 +338,15 @@ const RosterView = memo(function RosterView({agents, activity, last, working, le
     const step = waiting ? leadWait : active ? (activity[agent.handle]?.note || (started ? 'Working…' : 'Thinking…')) : last[agent.handle]?.body ?? null;
     return <RosterMember key={agent.handle} agent={agent} active={active} step={step} paused={paused} onSelect={() => onSelectAgent(agent.handle)} />;
   };
+
+  const renderSection = (label: string, count: number, children: React.ReactNode, first = false) => (
+    <View key={label}>
+      <View style={[styles.sectionHeader, first && styles.sectionHeaderFirst]}>
+        <Text selectable={false} numberOfLines={1} style={styles.sectionTitle}>{`${label} \u2014 ${count}`}</Text>
+      </View>
+      {children}
+    </View>
+  );
 
   return <>
     <View style={styles.top}>
@@ -327,7 +356,10 @@ const RosterView = memo(function RosterView({agents, activity, last, working, le
       </View>
     </View>
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.rosterContent}>
-      {listed.map(renderAgent)}
+      {renderSection('YOU', 1, <RosterPerson userName={userName} />, true)}
+      {leads.length > 0 ? renderSection('LEAD', leads.length, leads.map(renderAgent)) : null}
+      {workers.length > 0 ? renderSection('WORKERS', workers.length, workers.map(renderAgent)) : null}
+      {reviewers.length > 0 ? renderSection('REVIEWER', reviewers.length, reviewers.map(renderAgent)) : null}
     </FadingScroll>
   </>;
 });
@@ -623,6 +655,9 @@ const useStyles = themed(colors => StyleSheet.create({
   topActions: {flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0, zIndex: 3},
   headerButton: {width: 28, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
   rosterContent: {paddingHorizontal: 10, paddingTop: 12, paddingBottom: 24, gap: 2},
+  sectionHeader: {paddingHorizontal: 8, paddingTop: 12, paddingBottom: 4},
+  sectionHeaderFirst: {paddingTop: 2},
+  sectionTitle: {fontSize: 11, lineHeight: 14, fontWeight: '600', letterSpacing: 0.5, color: colors.muted, textTransform: 'uppercase'},
   member: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 6, borderRadius: 8},
   memberBody: {flex: 1, minWidth: 0, justifyContent: 'center', gap: 1},
   memberName: {fontSize: 14, lineHeight: 19, fontWeight: '600', color: colors.text, flexShrink: 1},
