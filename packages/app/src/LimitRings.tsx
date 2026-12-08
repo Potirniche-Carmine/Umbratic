@@ -1,8 +1,7 @@
 import React, {memo, useEffect, useRef, useState, type RefObject} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
-import Svg, {Circle} from 'react-native-svg';
 import {themed, useTheme} from './theme';
-import {Hoverable} from './controls';
+import {Hoverable, ProgressRing} from './controls';
 import {limitTitle, percent, resetLabel, shownLimit, usedAt} from './limits';
 import {Popover, measure, type Rect} from './Menu';
 import type {Provider, ProviderId, Team} from './protocol';
@@ -31,18 +30,11 @@ const Ring = memo(function Ring({provider, now, onHover, onOpen}: {
   const limit = shownLimit(provider.limits);
   const used = limit ? usedAt(limit, now) : 0;
   const colour = ink(provider.id, colors.text);
-  const [size, stroke] = [SIZE, STROKE];
-  const radius = (size - stroke) / 2;
-  const around = 2 * Math.PI * radius;
   const label = limit ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used` : `${provider.name}: usage limit not reported`;
   return <View ref={ringRef} collapsable={false}>
     <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel={`${label}. Open its page`} onPress={onOpen}
       onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={({hovered}) => [styles.ring, hovered && {backgroundColor: colors.fill}]}>
-      <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
-        <Circle cx={size / 2} cy={size / 2} r={radius} stroke={colors.hairline} strokeWidth={stroke} fill="none" />
-        {used > 0 && <Circle cx={size / 2} cy={size / 2} r={radius} stroke={used >= NEARLY ? colors.danger : colour} strokeWidth={stroke} fill="none"
-          strokeLinecap="round" strokeDasharray={`${around * Math.min(1, used / 100)} ${around}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />}
-      </Svg>
+      <ProgressRing size={SIZE} stroke={STROKE} fraction={used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.hairline} style={StyleSheet.absoluteFill} />
       <ProviderMark provider={provider.id} size={14} color={colour} />
     </Hoverable>
   </View>;

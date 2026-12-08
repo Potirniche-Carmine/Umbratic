@@ -1,5 +1,6 @@
 import React, {forwardRef, useEffect, useRef, useState, type ReactNode} from 'react';
 import {Animated, Pressable, StyleSheet, Text, View, type LayoutChangeEvent, type PressableProps, type StyleProp, type ViewStyle} from 'react-native';
+import Svg, {Circle} from 'react-native-svg';
 import {CircleFill} from './Avatar';
 import {mono} from './colors';
 import {themed, useTheme} from './theme';
@@ -304,4 +305,43 @@ export function Tip({text, right, children, style}: {text: string; right?: boole
     {children}
     {shown && <Portal><TipBubble text={text} anchor={shown.rect} warm={shown.warm} right={right} /></Portal>}
   </View>;
+}
+
+/** A circular progress ring: a hairline track with a rounded progress arc starting at 12 o'clock. */
+export function ProgressRing({
+  size = 32,
+  stroke = size * (2.6 / 32),
+  fraction,
+  color,
+  trackColor,
+  style,
+}: {
+  size?: number;
+  stroke?: number;
+  fraction: number;
+  color: string;
+  trackColor: string;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const radius = (size - stroke) / 2;
+  const around = 2 * Math.PI * radius;
+  const arc = around * Math.max(0, Math.min(1, fraction));
+  return (
+    <Svg width={size} height={size} style={style}>
+      <Circle cx={size / 2} cy={size / 2} r={radius} stroke={trackColor} strokeWidth={stroke} fill="none" />
+      {arc > 0 && (
+        <Circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          stroke={color}
+          strokeWidth={stroke}
+          fill="none"
+          strokeLinecap="round"
+          strokeDasharray={`${arc} ${around}`}
+          transform={`rotate(-90 ${size / 2} ${size / 2})`}
+        />
+      )}
+    </Svg>
+  );
 }

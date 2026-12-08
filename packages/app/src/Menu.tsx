@@ -36,7 +36,7 @@ export function Backdrop({label, onPress, style}: {label: string; onPress: () =>
 }
 
 export type PopoverProps = {
-  anchor: Rect; width: number; above?: boolean; offset?: number; label: string; passive?: boolean;
+  anchor: Rect; width: number; above?: boolean; left?: boolean; offset?: number; label: string; passive?: boolean;
   /** A small arrow on the panel's top edge, pointing up at the middle of the anchor, as a title bar menu has. */
   notch?: boolean;
   /** Opens immediately without an entrance animation (for frequent keyboard shortcuts). */
@@ -46,23 +46,27 @@ export type PopoverProps = {
 };
 
 /** Popover chrome rendered inside an already-open Portal layer. */
-export function PopoverSheet({anchor, width, above, offset = 8, label, passive, notch, instant, onClose, style, children}: PopoverProps) {
+export function PopoverSheet({anchor, width, above, left: placeLeft, offset = 8, label, passive, notch, instant, onClose, style, children}: PopoverProps) {
   const styles = useStyles();
   const viewport = useViewport();
   useEscape(onClose, !passive);
   const ax = anchor.x - viewport.offsetX;
   const ay = anchor.y - viewport.offsetY;
   const clampedWidth = Math.min(width, Math.max(180, viewport.width - 16));
-  const left = Math.max(8, Math.min(ax, Math.max(8, viewport.width - clampedWidth - 8)));
-  const place: ViewStyle = above
-    ? {bottom: Math.max(8, Math.min(viewport.height - ay + offset, Math.max(8, viewport.height - 64))), left}
-    : {top: Math.max(8, Math.min(ay + anchor.height + offset, Math.max(8, viewport.height - 64))), left};
+  const left = placeLeft
+    ? Math.max(8, Math.min(ax - offset - clampedWidth, Math.max(8, viewport.width - clampedWidth - 8)))
+    : Math.max(8, Math.min(ax, Math.max(8, viewport.width - clampedWidth - 8)));
+  const place: ViewStyle = placeLeft
+    ? {bottom: Math.max(8, Math.min(viewport.height - (ay + anchor.height), Math.max(8, viewport.height - 64))), left}
+    : above
+      ? {bottom: Math.max(8, Math.min(viewport.height - ay + offset, Math.max(8, viewport.height - 64))), left}
+      : {top: Math.max(8, Math.min(ay + anchor.height + offset, Math.max(8, viewport.height - 64))), left};
   const originX = Math.max(12, Math.min(clampedWidth - 12, Math.round(ax + anchor.width / 2 - left)));
-  const origin = `${originX}px ${above ? '100%' : '0%'}`;
+  const origin = placeLeft ? '100% 100%' : `${originX}px ${above ? '100%' : '0%'}`;
   return <>
     {!passive && <Backdrop label="Close menu" onPress={onClose} />}
-    <Appear origin={origin} offsetY={above ? 4 : -4} instant={instant} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width: clampedWidth}, style]}>
-      {notch && !above && <View style={[styles.notch, {left: Math.max(12, Math.min(clampedWidth - 24, ax + anchor.width / 2 - left - 6))}]} />}
+    <Appear origin={origin} offsetY={placeLeft ? 0 : above ? 4 : -4} instant={instant} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width: clampedWidth}, style]}>
+      {notch && !above && !placeLeft && <View style={[styles.notch, {left: Math.max(12, Math.min(clampedWidth - 24, ax + anchor.width / 2 - left - 6))}]} />}
       {children}
     </Appear>
   </>;
@@ -70,7 +74,8 @@ export function PopoverSheet({anchor, width, above, offset = 8, label, passive, 
 
 /**
  * A panel over the window beside `anchor`, closed by a click outside it or by Escape. `above` opens it upward, as
- * from the composer. A `passive` one (the card of a usage limit) leaves clicks and keys to what is under it.
+ * from the composer; `left` opens it to the left of `anchor` with its bottom aligned to `anchor`. A `passive` one
+ * (the card of a usage limit) leaves clicks and keys to what is under it.
  */
 export function Popover(props: PopoverProps) {
   return <Portal><PopoverSheet {...props} /></Portal>;

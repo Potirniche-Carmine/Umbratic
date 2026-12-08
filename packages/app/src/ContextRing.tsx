@@ -1,18 +1,17 @@
 import React, {memo, useEffect, useRef, useState} from 'react';
 import {Animated, Easing, StyleSheet, Text, View} from 'react-native';
-import Svg, {Circle} from 'react-native-svg';
 import {cacheHitPercent, contextPercent, contextTone, formatTokens} from './context';
-import {Button, Hoverable, Tip} from './controls';
+import {Button, Hoverable, ProgressRing, Tip} from './controls';
 import {Icon} from './Icon';
 import {Popover, measure, type Rect} from './Menu';
 import {NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
+import {useViewport} from './Portal';
 import type {ContextUsage} from './protocol';
 import {themed, useTheme} from './theme';
 
 const CARD = 264;
-
-const SIZE = 32;
-const STROKE = 2.6;
+const MIN_SIZE = 26;
+const MAX_SIZE = 38;
 
 /**
  * In the chat's lower right corner, while Settings › General shows it: a radial gauge of the lead's CLI session. Updates live as turns run, and opens
@@ -30,6 +29,7 @@ export const ContextRing = memo(function ContextRing({
   onOpenChange?: (open: boolean) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const viewport = useViewport();
   const reduced = useReducedMotion();
   const ringRef = useRef<View>(null);
   const [anchor, setAnchor] = useState<Rect | null>(null);
@@ -55,11 +55,7 @@ export const ContextRing = memo(function ContextRing({
     return () => loop.stop();
   }, [active, pulse]);
 
-  const [size, stroke] = [SIZE, STROKE];
-  const radius = (size - stroke) / 2;
-  const around = 2 * Math.PI * radius;
-  const arc = context.compacting ? around * 0.28 : around * Math.min(1, pct / 100);
-  const fontSize = 9.5;
+  const size = Math.round(Math.max(MIN_SIZE, Math.min(MAX_SIZE, viewport.width / 32)));
   const canAct = context.hasSession && !working && !context.compacting;
 
   const toggle = () => {
@@ -85,22 +81,16 @@ export const ContextRing = memo(function ContextRing({
             pressed && {opacity: 0.78},
           ]}>
           <Animated.View style={[StyleSheet.absoluteFill, {opacity: active ? pulse : 1}]}>
-            <Svg width={size} height={size}>
-              <Circle cx={size / 2} cy={size / 2} r={radius} stroke={colors.hairline} strokeWidth={stroke} fill="none" />
-              {(arc > 0) && <Circle cx={size / 2} cy={size / 2} r={radius} stroke={context.compacting ? colors.secondary : ringColor}
-                strokeWidth={stroke} fill="none" strokeLinecap="round"
-                strokeDasharray={`${arc} ${around}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />}
-            </Svg>
+            <ProgressRing size={size} fraction={context.compacting ? 0.28 : pct / 100}
+              color={context.compacting ? colors.secondary : ringColor} trackColor={colors.hairline} />
           </Animated.View>
-          {context.compacting
-            ? <Spin active><Icon name="refresh" size={Math.round(size * 0.38)} color={colors.secondary} stroke={2} /></Spin>
-            : <Text selectable={false} numberOfLines={1} style={[styles.ringPct, {fontSize, color: context.used > 0 ? ringColor : colors.muted}]}>
-              {`${pct}%`}
-            </Text>}
+          {context.compacting && (
+            <Spin active><Icon name="refresh" size={Math.round(size * 0.38)} color={colors.secondary} stroke={2} /></Spin>
+          )}
         </Hoverable>
       </Tip>
     </View>
-    {anchor && <Popover anchor={anchor} width={CARD} above offset={10} label="Lead context" onClose={() => setAnchor(null)}>
+    {anchor && <Popover anchor={anchor} width={CARD} left offset={10} label="Lead context" onClose={() => setAnchor(null)}>
       <View style={styles.card}>
         <View style={styles.head}>
           <Text selectable={false} style={styles.title}>Lead context</Text>
@@ -141,7 +131,6 @@ export const ContextRing = memo(function ContextRing({
 const useStyles = themed(colors => StyleSheet.create({
   corner: {position: 'absolute', right: 18, bottom: 20, zIndex: 2},
   ring: {alignItems: 'center', justifyContent: 'center'},
-  ringPct: {fontWeight: '600', fontVariant: ['tabular-nums']},
   card: {paddingHorizontal: 14, paddingTop: 4, paddingBottom: 4, gap: 10},
   head: {flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: 8},
   title: {fontSize: 13, fontWeight: '600', color: colors.text, flexShrink: 0},
