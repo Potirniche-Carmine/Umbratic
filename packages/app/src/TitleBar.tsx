@@ -60,7 +60,7 @@ function WindowControls() {
 }
 
 /** Compact toolbar icon button used for navigation, search, and sidebar toggles. */
-function BarButton({icon, label, tip, active, disabled, size = 15, onPress}: {
+function BarButton({icon, label, tip, active, disabled, size = 16, onPress}: {
   icon: IconName; label: string; tip?: string; active?: boolean; disabled?: boolean; size?: number; onPress?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -70,10 +70,10 @@ function BarButton({icon, label, tip, active, disabled, size = 15, onPress}: {
     style={({hovered, pressed}) => [
       styles.barButton,
       !disabled && hovered && {backgroundColor: colors.fill},
-      !disabled && pressed && {opacity: 0.7},
+      !disabled && pressed && {opacity: 0.72},
     ]}>
-    {({hovered}) => <Icon name={icon} size={size} stroke={1.75}
-      color={disabled ? colors.faint : (hovered || active) ? colors.text : colors.muted} />}
+    {({hovered}) => <Icon name={icon} size={size} stroke={1.6}
+      color={disabled ? colors.faint : (hovered || active) ? colors.text : colors.secondary} />}
   </Hoverable>;
   return tip && !disabled ? <Tip text={tip}>{btn}</Tip> : btn;
 }
@@ -101,11 +101,11 @@ export const TitleBar = memo(function TitleBar({
   const hasNav = !!(onToggleSidebar || onBack || onForward || onSearch);
   return <View style={styles.bar}>
     {hasNav ? <View style={styles.leftControls}>
-      {onToggleSidebar ? <BarButton icon="panelLeft" label={sidebarOpen ? 'Hide chats' : 'Show chats'}
+      {onToggleSidebar ? <BarButton icon={sidebarOpen ? 'panelLeftOpen' : 'panelLeft'} label={sidebarOpen ? 'Hide chats' : 'Show chats'}
         tip={sidebarTip ?? (sidebarOpen ? 'Hide chats' : 'Show chats')} active={sidebarOpen} onPress={onToggleSidebar} /> : null}
       {onBack ? <BarButton icon="arrowLeft" label="Back" tip="Back" disabled={!canBack} onPress={onBack} /> : null}
       {onForward ? <BarButton icon="arrowRight" label="Forward" tip="Forward" disabled={!canForward} onPress={onForward} /> : null}
-      {onSearch ? <BarButton icon="search" label="Search chats" tip={searchTip ?? 'Search chats'} size={14} onPress={onSearch} /> : null}
+      {onSearch ? <BarButton icon="search" label="Search chats" tip={searchTip ?? 'Search chats'} onPress={onSearch} /> : null}
     </View> : null}
     {crumbs.length > 0 ? <View style={[styles.crumbs, hasNav && styles.crumbsAfterNav]}>
       {crumbs.map((crumb, index) => <React.Fragment key={index}>
@@ -123,7 +123,7 @@ export const TitleBar = memo(function TitleBar({
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Hoverable> : null}
     {onTogglePanel ? <View style={styles.rightControls}>
-      <BarButton icon="panelRight" label={panelOpen ? 'Hide the team' : 'Show the team'}
+      <BarButton icon={panelOpen ? 'panelRightOpen' : 'panelRight'} label={panelOpen ? 'Hide the team' : 'Show the team'}
         tip={panelTip ?? (panelOpen ? 'Hide the team' : 'Show the team')} active={panelOpen} onPress={onTogglePanel} />
     </View> : null}
     {windows ? <WindowControls /> : null}
@@ -131,12 +131,12 @@ export const TitleBar = memo(function TitleBar({
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: windows ? 0 : 10,
+  bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: windows ? 0 : 14,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, backgroundColor: colors.bg},
-  leftControls: {flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0},
-  barButton: {width: 28, height: 26, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
+  leftControls: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0},
+  barButton: {width: 30, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
   crumbs: {flexDirection: 'row', alignItems: 'center', minWidth: 0, flexShrink: 1},
-  crumbsAfterNav: {marginLeft: 12},
+  crumbsAfterNav: {marginLeft: 18},
   slash: {fontSize: 13.5, color: colors.faint, marginHorizontal: 6, flexShrink: 0},
   crumb: {fontSize: 13.5, fontWeight: '500', color: colors.title, maxWidth: 280, flexShrink: 1},
   crumbParent: {color: colors.secondary, fontWeight: '400'},

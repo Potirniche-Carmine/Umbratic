@@ -50,7 +50,7 @@ const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, size = 1
   const {colors} = useTheme(); const styles = useStyles();
   return <Hoverable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} hitSlop={8}
     style={({hovered, pressed}) => [styles.headerButton, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-    {({hovered}) => <Icon name={icon} color={hovered ? colors.text : colors.muted} size={size} />}
+    {({hovered}) => <Icon name={icon} color={hovered ? colors.text : colors.secondary} size={size} />}
   </Hoverable>;
 });
 

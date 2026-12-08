@@ -28,7 +28,7 @@ export const web = Platform.OS === 'web';
 export const noFocusRing: object = desktop ? {enableFocusRing: false} : {};
 
 /** Room the title bar leaves at its left: the traffic lights macOS draws there, or a margin on Windows and in a browser. */
-export const TITLE_INSET = macos ? 74 : 12;
+export const TITLE_INSET = macos ? 86 : 14;
 
 let savedDragRegion: [number, number, number, number] = [0, 0, 0, 0];
 let dragSuspended = 0;

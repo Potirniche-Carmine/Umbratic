@@ -239,7 +239,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
-  const [trayWidth, setTrayWidth] = useState(0);
+  const trayWidthRef = useRef(0);
+  const boxWidthRef = useRef(COMPOSER_WIDTH);
+  const [webBoxWidth, setWebBoxWidth] = useState(0);
+  const [wideEnoughToResizeX, setWideEnoughToResizeX] = useState(true);
   const [draft, setDraft] = useState(() => draftOf(workstream.id));
   const [height, setHeight] = useState(MIN_HEIGHT);
   const [selection, setSelection] = useState<{start: number; end: number} | undefined>(undefined);
@@ -285,10 +288,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const leadContext = context ?? workstream.context ?? null;
   const ring = !!showContext && !!leadContext && !!onCompact && !!onNewSession;
   const side = 16;
-  const trayAvailable = trayWidth || viewport.width;
-  const minBoxWidth = Math.min(MIN_COMPOSER_WIDTH, Math.max(300, trayAvailable - 2 * side));
-  const maxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(minBoxWidth, trayAvailable - 2 * side - 4));
-  const shownWidth = Math.min(maxBoxWidth, Math.max(minBoxWidth, userWidth ?? COMPOSER_WIDTH));
+  const preferredWidth = Math.max(MIN_COMPOSER_WIDTH, Math.min(MAX_COMPOSER_WIDTH, userWidth ?? COMPOSER_WIDTH));
 
   // Web <textarea> cannot auto-grow from minHeight/maxHeight alone: measure its own scrollHeight synchronously before
   // paint so line wraps expand immediately with zero mirror mismatch or frame lag. Desktop hosts (Windows/macOS)
@@ -327,7 +327,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       }
     }
     setHeight(prev => (prev === next ? prev : next));
-  }, [draft, shownWidth]);
+  }, [draft, preferredWidth, webBoxWidth]);
 
   // After a programmatic newline (Shift+Enter or list continuation) commits to macOS NSTextView, reveal the caret line.
   useEffect(() => {
@@ -339,42 +339,41 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   }, [draft]);
 
   const dragStartWidth = useRef(COMPOSER_WIDTH);
-  const shownWidthRef = useRef(shownWidth);
-  shownWidthRef.current = shownWidth;
-  const maxWidthRef = useRef(maxBoxWidth);
-  maxWidthRef.current = maxBoxWidth;
+  const preferredWidthRef = useRef(preferredWidth);
+  preferredWidthRef.current = preferredWidth;
+  const viewportWidthRef = useRef(viewport.width);
+  viewportWidthRef.current = viewport.width;
   const lastDraggedWidth = useRef<number | null>(null);
   const pendingDragWidth = useRef<number | null>(null);
   const dragRaf = useRef<number | null>(null);
-  const pendingTrayWidth = useRef<number | null>(null);
-  const trayRaf = useRef<number | null>(null);
   const onSaveWidthRef = useRef(onSaveWidth);
   onSaveWidthRef.current = onSaveWidth;
 
   const onTrayLayout = useCallback((event: {nativeEvent: {layout: {width: number}}}) => {
     const next = Math.round(event.nativeEvent.layout.width);
-    if (next <= 0 || next === pendingTrayWidth.current) return;
-    pendingTrayWidth.current = next;
-    if (trayRaf.current === null) {
-      trayRaf.current = requestAnimationFrame(() => {
-        trayRaf.current = null;
-        const measured = pendingTrayWidth.current;
-        if (measured !== null) setTrayWidth(prev => (prev === measured ? prev : measured));
-      });
-    }
+    if (next <= 0 || next === trayWidthRef.current) return;
+    trayWidthRef.current = next;
+    const canResize = Math.min(MAX_COMPOSER_WIDTH, Math.max(MIN_COMPOSER_WIDTH, next - 2 * side - 4)) > MIN_COMPOSER_WIDTH + 20;
+    setWideEnoughToResizeX(prev => (prev === canResize ? prev : canResize));
+  }, []);
+
+  const onBoxLayout = useCallback((event: {nativeEvent: {layout: {width: number}}}) => {
+    const next = Math.round(event.nativeEvent.layout.width);
+    if (next <= 0) return;
+    boxWidthRef.current = next;
+    if (web) setWebBoxWidth(prev => (prev === next ? prev : next));
   }, []);
 
   useHoverCursor('col-resize', sideHovered !== null);
   useEffect(() => () => {
     lockDragCursor(null);
     if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
-    if (trayRaf.current !== null) cancelAnimationFrame(trayRaf.current);
     dictationSessionRef.current++;
     stopDictationRef.current?.();
     stopDictationRef.current = null;
   }, []);
 
-  const makeSidePan = (side: 'left' | 'right') => {
+  const makeSidePan = (dragSide: 'left' | 'right') => {
     const flushDrag = () => {
       dragRaf.current = null;
       const target = pendingDragWidth.current;
@@ -395,16 +394,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
-        dragStartWidth.current = shownWidthRef.current;
-        lastDraggedWidth.current = shownWidthRef.current;
-        pendingDragWidth.current = shownWidthRef.current;
-        setResizingX(side);
+        const start = boxWidthRef.current > 0 ? boxWidthRef.current : preferredWidthRef.current;
+        dragStartWidth.current = start;
+        lastDraggedWidth.current = start;
+        pendingDragWidth.current = start;
+        setResizingX(dragSide);
         lockDragCursor('col-resize');
       },
       onPanResponderMove: (_, g) => {
         // The box stays centred, so it grows on both sides at once.
-        const delta = side === 'right' ? g.dx * 2 : -g.dx * 2;
-        const next = Math.round(Math.max(MIN_COMPOSER_WIDTH, Math.min(maxWidthRef.current, dragStartWidth.current + delta)));
+        const available = trayWidthRef.current || viewportWidthRef.current;
+        const maxDrag = Math.min(MAX_COMPOSER_WIDTH, Math.max(MIN_COMPOSER_WIDTH, available - 2 * side - 4));
+        const delta = dragSide === 'right' ? g.dx * 2 : -g.dx * 2;
+        const next = Math.round(Math.max(MIN_COMPOSER_WIDTH, Math.min(maxDrag, dragStartWidth.current + delta)));
         if (next === pendingDragWidth.current) return;
         pendingDragWidth.current = next;
         lastDraggedWidth.current = next;
@@ -715,10 +717,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const working = workstream.working;
   const empty = !draft.trim() && images.length === 0;
-  const wideEnoughToResizeX = maxBoxWidth > MIN_COMPOSER_WIDTH + 20;
 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
-    <View ref={box} style={[styles.box, {width: shownWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
+    <View ref={box} onLayout={onBoxLayout} style={[styles.box, {width: '100%', maxWidth: preferredWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
       {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>
         <SideGrip active={sideHovered === 'left' || resizingX === 'left'} />

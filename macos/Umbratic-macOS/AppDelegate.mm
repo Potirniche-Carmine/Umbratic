@@ -415,7 +415,7 @@ void UmbraticStopEngine(void)
 - (void)schedulePostResizeLayout
 {
   [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(finishAnimatedResize) object:nil];
-  [self performSelector:@selector(finishAnimatedResize) withObject:nil afterDelay:0.12];
+  [self performSelector:@selector(finishAnimatedResize) withObject:nil afterDelay:0.06];
 }
 
 // Always fill the full visible screen frame on Zoom/Fill instead of consulting RCTRootView's intrinsicContentSize.
