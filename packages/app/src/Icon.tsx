@@ -1,4 +1,5 @@
 import React from 'react';
+import Svg, {Path, Rect} from 'react-native-svg';
 import ArrowRightIcon from 'lucide-react-native/icons/arrow-right';
 import ArrowUpIcon from 'lucide-react-native/icons/arrow-up';
 import BookOpenIcon from 'lucide-react-native/icons/book-open';
@@ -14,8 +15,6 @@ import MoreIcon from 'lucide-react-native/icons/ellipsis';
 import ExternalIcon from 'lucide-react-native/icons/external-link';
 import FileIcon from 'lucide-react-native/icons/file';
 import FolderIcon from 'lucide-react-native/icons/folder';
-import MicIcon from 'lucide-react-native/icons/mic';
-import MicOffIcon from 'lucide-react-native/icons/mic-off';
 import PanelRightIcon from 'lucide-react-native/icons/panel-right';
 import PaperclipIcon from 'lucide-react-native/icons/paperclip';
 import PencilIcon from 'lucide-react-native/icons/pencil';
@@ -30,6 +29,22 @@ import SearchIcon from 'lucide-react-native/icons/search';
 import TrashIcon from 'lucide-react-native/icons/trash-2';
 import UsersIcon from 'lucide-react-native/icons/users';
 import CloseIcon from 'lucide-react-native/icons/x';
+
+type GlyphProps = {size?: number; color?: string; strokeWidth?: number; accessible?: boolean};
+
+function MicIcon({size = 16, color = 'currentColor', strokeWidth = 1.8, accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" accessible={accessible}>
+    <Rect x={9} y={3} width={6} height={11} rx={3} stroke={color} strokeWidth={strokeWidth} />
+    <Path d="M6 10v1a6 6 0 0 0 12 0v-1M12 17v4M9 21h6" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+  </Svg>;
+}
+
+function MicOffIcon({size = 16, color = 'currentColor', strokeWidth = 1.8, accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" accessible={accessible}>
+    <Rect x={9} y={3} width={6} height={11} rx={3} stroke={color} strokeWidth={strokeWidth} />
+    <Path d="M6 10v1a6 6 0 0 0 12 0v-1M12 17v4M9 21h6M4 4l16 16" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+  </Svg>;
+}
 
 // One import per icon keeps the rest of Lucide out of the bundle.
 const icons = {

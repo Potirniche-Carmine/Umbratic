@@ -130,12 +130,12 @@ function DictateGlyph({active, hovered, available}: {active: boolean; hovered: b
   if (active) {
     return <Animated.View style={{opacity: pulse}}>
       <CircleFill size={28} fill={colors.dangerTint}>
-        <Icon name="mic" color={colors.danger} size={16} stroke={1.75} />
+        <Icon name="mic" color={colors.danger} size={17} stroke={1.6} />
       </CircleFill>
     </Animated.View>;
   }
   return <CircleFill size={28} fill={hovered && available ? colors.fill : 'transparent'}>
-    <Icon name={available ? 'mic' : 'micOff'} color={available ? colors.muted : colors.faint} size={16} stroke={1.75} />
+    <Icon name={available ? 'mic' : 'micOff'} color={available ? colors.muted : colors.faint} size={17} stroke={1.6} />
   </CircleFill>;
 }
 

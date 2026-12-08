@@ -191,11 +191,13 @@ const SelectMenuBody = memo(function SelectMenuBody({anchor, width, above, label
  * A compact dropdown: its value with a chevron, and its options as a menu of its own under it, or over it when the
  * window has no room under. A click outside the menu or Escape closes the menu and leaves what it is in open.
  */
-const Select = memo(function Select({label, value, options, onChange, style, menu = 176}: {
+const Select = memo(function Select({label, value, options, onChange, style, menu = 176, compact = false}: {
   label: string; value: string; options: Option[]; onChange: (id: string) => void;
   style?: StyleProp<ViewStyle>;
   /** How wide the menu is, when it is wider than the dropdown. */
   menu?: number;
+  /** Hug the selected label instead of stretching to fill a fixed column. */
+  compact?: boolean;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -205,11 +207,11 @@ const Select = memo(function Select({label, value, options, onChange, style, men
   const close = useCallback(() => setAnchor(null), []);
   const current = options.find(option => option.id === value);
   const height = Math.min(options.length * OPTION, LIST) + 10;
-  return <View ref={box} collapsable={false} style={[styles.select, style]}>
+  return <View ref={box} collapsable={false} style={[compact ? styles.selectCompact : styles.select, style]}>
     <Hoverable accessibilityRole="button" accessibilityLabel={`${label}: ${current?.label ?? value}`} accessibilityState={{expanded: !!anchor}}
       onPress={() => { measure(box).then(setAnchor); }}
       style={({hovered, pressed}) => [styles.selectButton, (anchor || hovered) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
-      <Text selectable={false} numberOfLines={1} style={styles.selectText}>{current?.label ?? value}</Text>
+      <Text selectable={false} numberOfLines={1} style={compact ? styles.selectTextCompact : styles.selectText}>{current?.label ?? value}</Text>
       <Icon name="chevronDown" color={colors.secondary} size={12} stroke={2} />
     </Hoverable>
     {anchor && <Portal><SelectMenuBody anchor={anchor} width={Math.max(anchor.width, menu)}
@@ -296,6 +298,7 @@ function TeamEditorBody({anchor, team, providers, onChange, onClose}: TeamEditor
     disabled: !provider.signedIn,
     note: provider.signedIn ? undefined : 'not connected',
   })), [providers]);
+  const providerMenu = useMemo(() => (providerOptions.some(option => option.note) ? 188 : 124), [providerOptions]);
   const firstSeat = (): Seat => (connected[0] ? seatOn(connected[0]) : choiceRef.current.lead);
   /** The reviewer on another provider than the lead's when one is connected: a second opinion. */
   const reviewerSeat = (): Seat => {
@@ -417,7 +420,7 @@ function TeamEditorBody({anchor, team, providers, onChange, onClose}: TeamEditor
           return agent && <View key={id} style={styles.row}>
             <Avatar provider={agent.provider} size={20} />
             <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
-            <Select label={`${label} provider`} value={agent.provider} options={providerOptions} onChange={provider => setAuto({[id]: provider as ProviderId})} style={styles.provider} />
+            <Select compact label={`${label} provider`} value={agent.provider} options={providerOptions} menu={providerMenu} onChange={provider => setAuto({[id]: provider as ProviderId})} />
             <Text selectable={false} numberOfLines={1} style={styles.model}>{resolvedModel(agent, providers)?.label ?? ''}</Text>
           </View>;
         })}
@@ -481,7 +484,7 @@ const useStyles = themed(colors => StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: ROW_HEIGHT},
   role: {width: 86, fontSize: 13, fontWeight: '500', color: colors.text},
   mode: {marginBottom: 8},
-  model: {flex: 1, minWidth: 0, marginLeft: 4, fontSize: 13, color: colors.muted},
+  model: {flex: 1, minWidth: 0, fontSize: 13, color: colors.muted},
   remove: {width: 24, alignItems: 'center'},
   removeButton: {width: 22, height: 22},
   add: {flexDirection: 'row', marginLeft: 20, marginTop: 2},
@@ -489,10 +492,12 @@ const useStyles = themed(colors => StyleSheet.create({
   reviewer: {paddingVertical: 4},
   heading: {fontSize: 13, fontWeight: '500', color: colors.text, marginBottom: 8},
   select: {flex: 1, minWidth: 0},
+  selectCompact: {flex: 0, minWidth: 0},
   provider: {flex: 0, width: 116},
   effort: {flex: 0, width: 104},
   selectButton: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, paddingHorizontal: 8, borderRadius: 6, backgroundColor: colors.fill},
   selectText: {flex: 1, fontSize: 12.5, color: colors.text},
+  selectTextCompact: {flexShrink: 1, fontSize: 12.5, color: colors.text},
   options: {paddingVertical: 5, borderRadius: 10},
   optionsScroll: {maxHeight: LIST},
   option: {flexDirection: 'row', alignItems: 'center', gap: 8, height: OPTION, paddingLeft: 9, paddingRight: 7, marginHorizontal: 5, borderRadius: 6},
