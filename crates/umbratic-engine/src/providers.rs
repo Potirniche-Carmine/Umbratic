@@ -774,11 +774,14 @@ fn codex_limits(said: &Value) -> Option<Vec<Limit>> {
 }
 
 /// The reply of Antigravity's `agy usage --json`: groups of models, each with five-hour and weekly buckets saying
-/// what fraction remains. Keeps the most-used bucket for each window across groups.
+/// what fraction remains. Only the Gemini groups count, since Antigravity's seats run on its Gemini models: the
+/// Claude and GPT models it also offers have their own pool, which says nothing of a Gemini seat's limit. Keeps the
+/// most-used bucket for each window across the Gemini groups.
 fn antigravity_limits(said: &Value) -> Option<Vec<Limit>> {
     let groups = said["command"]["data"]["groups"].as_array()?;
+    let gemini = groups.iter().filter(|group| group["name"].as_str().is_some_and(|name| name.to_lowercase().contains("gemini")));
     let mut by_window: Vec<Limit> = Vec::new();
-    for bucket in groups.iter().filter_map(|group| group["buckets"].as_array()).flatten() {
+    for bucket in gemini.filter_map(|group| group["buckets"].as_array()).flatten() {
         let minutes = match bucket["window"].as_str() {
             Some("5h") => 300,
             Some("weekly") => 10_080,
@@ -2316,6 +2319,18 @@ mod tests {
             ]}
         ]}}});
         assert_eq!(antigravity_limits(&agy), Some(vec![limit(300, 2.4, Some(1_000_000_000)), limit(10_080, 1.1, Some(1_000_000_000))]));
+        // The Claude and GPT pool is left out even when it is the more used one.
+        let claude_used = json!({"command": {"name": "usage", "data": {"groups": [
+            {"name": "Claude and GPT models", "buckets": [
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.2, "reset_time": "2001-09-09T01:46:40Z"},
+                {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.1, "reset_time": "2001-09-09T01:46:40Z"}
+            ]},
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.989, "reset_time": "2001-09-09T01:46:40Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.976, "reset_time": "2001-09-09T01:46:40Z"}
+            ]}
+        ]}}});
+        assert_eq!(antigravity_limits(&claude_used), Some(vec![limit(300, 2.4, Some(1_000_000_000)), limit(10_080, 1.1, Some(1_000_000_000))]));
         assert_eq!(antigravity_limits(&json!({})), None);
 
         let grok = json!({"config": {"creditUsagePercent": 12.5, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2001-09-09T01:46:40Z"}}});
