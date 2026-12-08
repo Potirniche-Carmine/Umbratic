@@ -1,6 +1,71 @@
 #import <AppKit/AppKit.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <React/RCTBridgeModule.h>
 #import <React/RCTEventEmitter.h>
+
+#import "UMUpdateSupport.h"
+
+#include <unistd.h>
+
+// Process-lifetime sleep prevention state (accessed on the main queue).
+static IOPMAssertionID UmbraticSleepAssertion = kIOPMNullAssertionID;
+static id UmbraticSleepActivity = nil;
+static NSString *UmbraticLidSentinelPath = nil;
+static BOOL UmbraticLidBusy = NO;
+
+static NSString *UmbraticDataRoot(void)
+{
+  NSString *home = NSProcessInfo.processInfo.environment[@"UMBRATIC_HOME"];
+  return home.length ? home.stringByExpandingTildeInPath : UMDefaultDataRoot();
+}
+
+static NSString *UmbraticShellQuote(NSString *value)
+{
+  return [NSString stringWithFormat:@"'%@'", [value stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
+}
+
+static void UmbraticApplyKeepAwake(BOOL awake)
+{
+  if (awake) {
+    if (UmbraticSleepAssertion == kIOPMNullAssertionID) {
+      IOPMAssertionCreateWithName(
+        kIOPMAssertionTypePreventUserIdleSystemSleep,
+        kIOPMAssertionLevelOn,
+        CFSTR("Umbratic is open"),
+        &UmbraticSleepAssertion
+      );
+    }
+    if (!UmbraticSleepActivity) {
+      UmbraticSleepActivity = [NSProcessInfo.processInfo
+        beginActivityWithOptions:(NSActivityIdleSystemSleepDisabled | NSActivityAutomaticTerminationDisabled | NSActivitySuddenTerminationDisabled)
+        reason:@"Umbratic keep awake"];
+    }
+  } else {
+    if (UmbraticSleepAssertion != kIOPMNullAssertionID) {
+      IOPMAssertionRelease(UmbraticSleepAssertion);
+      UmbraticSleepAssertion = kIOPMNullAssertionID;
+    }
+    if (UmbraticSleepActivity) {
+      [NSProcessInfo.processInfo endActivity:UmbraticSleepActivity];
+      UmbraticSleepActivity = nil;
+    }
+  }
+}
+
+static void UmbraticStopLidWatchdog(void)
+{
+  if (UmbraticLidSentinelPath) {
+    [NSFileManager.defaultManager removeItemAtPath:UmbraticLidSentinelPath error:nil];
+    UmbraticLidSentinelPath = nil;
+  }
+}
+
+// Called from AppDelegate applicationWillTerminate: so sleep is always restored immediately on quit.
+void UmbraticReleaseKeepAwake(void)
+{
+  UmbraticStopLidWatchdog();
+  UmbraticApplyKeepAwake(NO);
+}
 
 // The window's own color: white in light appearance, #1C1C1E in dark. A dynamic color, so the
 // window follows the system when the appearance is "system". The app delegate uses it too.
@@ -220,6 +285,123 @@ RCT_EXPORT_METHOD(startDictation)
     if (active && IsTextResponder(active.firstResponder)) {
       [NSApp sendAction:@selector(startDictation:) to:nil from:nil];
     }
+  });
+}
+
+#pragma mark - Keep awake
+
+RCT_EXPORT_METHOD(setKeepAwake:(BOOL)awake)
+{
+  UmbraticApplyKeepAwake(awake);
+  if (!awake) {
+    UmbraticStopLidWatchdog();
+  }
+}
+
+RCT_EXPORT_METHOD(getKeepAwakeLidClosed:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  BOOL active = UmbraticLidSentinelPath != nil && [NSFileManager.defaultManager fileExistsAtPath:UmbraticLidSentinelPath];
+  if (!active && UmbraticLidSentinelPath) {
+    UmbraticLidSentinelPath = nil;
+  }
+  resolve(@(active));
+}
+
+RCT_EXPORT_METHOD(setKeepAwakeLidClosed:(BOOL)enabled resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  if (!enabled) {
+    UmbraticStopLidWatchdog();
+    resolve(@(NO));
+    return;
+  }
+  if (UmbraticLidSentinelPath && [NSFileManager.defaultManager fileExistsAtPath:UmbraticLidSentinelPath]) {
+    resolve(@(YES));
+    return;
+  }
+  if (UmbraticLidBusy) {
+    reject(@"busy", @"Already waiting for administrator permission.", nil);
+    return;
+  }
+
+  NSString *folder = UmbraticDataRoot();
+  NSError *dirError = nil;
+  if (![NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:&dirError]) {
+    reject(@"io", @"Could not prepare the Umbratic data folder.", dirError);
+    return;
+  }
+  NSString *sentinelPath = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@".awake-lid-%d", (int)getpid()]];
+  if (![@"1\n" writeToFile:sentinelPath atomically:YES encoding:NSUTF8StringEncoding error:&dirError]) {
+    reject(@"io", @"Could not create the lid-awake watchdog file.", dirError);
+    return;
+  }
+  [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:sentinelPath error:nil];
+
+  UmbraticLidBusy = YES;
+  NSString *quotedSentinel = UmbraticShellQuote(sentinelPath);
+  // Uses a detached root watchdog bound to our PID and user-owned sentinel file: deleting the sentinel (turning the
+  // switch off or quitting), crashing, or battery dropping to <=15% on battery power restores `pmset -a disablesleep 0`.
+  NSString *shellCmd = [NSString stringWithFormat:
+    @"/usr/bin/pmset -a disablesleep 1 || exit 1\n"
+    @"/usr/bin/nohup /bin/sh -c '"
+    @"pid=\"$1\"; sentinel=\"$2\"; "
+    @"cleanup() { /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1; /bin/rm -f \"$sentinel\" >/dev/null 2>&1; }; "
+    @"trap cleanup EXIT INT TERM HUP; "
+    @"while /bin/kill -0 \"$pid\" 2>/dev/null && [ -f \"$sentinel\" ]; do "
+    @"batt=$(/usr/bin/pmset -g batt 2>/dev/null); "
+    @"case \"$batt\" in *\"Battery Power\"*) "
+    @"pct=$(printf \"%%s\\n\" \"$batt\" | /usr/bin/sed -n \"s/.*[[:space:]]\\\\([0-9][0-9]*\\\\)%%.*/\\\\1/p\" | /usr/bin/head -n 1); "
+    @"if [ -n \"$pct\" ] && [ \"$pct\" -le 15 ] 2>/dev/null; then break; fi ;; "
+    @"esac; "
+    @"/bin/sleep 2; "
+    @"done' _ %d %@ >/dev/null 2>&1 </dev/null &",
+    (int)getpid(), quotedSentinel];
+
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+    task.arguments = @[
+      @"-e", @"on run argv",
+      @"-e", @"do shell script (item 1 of argv) with administrator privileges",
+      @"-e", @"end run",
+      @"--", shellCmd,
+    ];
+    NSPipe *stderrPipe = [NSPipe pipe];
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = stderrPipe;
+
+    NSError *launchError = nil;
+    BOOL launched = [task launchAndReturnError:&launchError];
+    NSString *stderrText = @"";
+    int status = -1;
+    if (launched) {
+      NSData *errData = [stderrPipe.fileHandleForReading readDataToEndOfFile];
+      [task waitUntilExit];
+      status = task.terminationStatus;
+      if (errData.length) {
+        stderrText = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] ?: @"";
+      }
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+      UmbraticLidBusy = NO;
+      if (launched && status == 0) {
+        if (UmbraticSleepAssertion == kIOPMNullAssertionID) {
+          // Keep computer awake was turned off while the permission dialog was open: restore immediately.
+          [NSFileManager.defaultManager removeItemAtPath:sentinelPath error:nil];
+          resolve(@(NO));
+          return;
+        }
+        UmbraticLidSentinelPath = sentinelPath;
+        resolve(@(YES));
+      } else {
+        [NSFileManager.defaultManager removeItemAtPath:sentinelPath error:nil];
+        if ([stderrText containsString:@"User canceled"] || [stderrText containsString:@"-128"]) {
+          reject(@"cancelled", @"Administrator permission was cancelled.", nil);
+        } else {
+          reject(@"failed", @"Could not disable lid sleep.", launchError);
+        }
+      }
+    });
   });
 }
 

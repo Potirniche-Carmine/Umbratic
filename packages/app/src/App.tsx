@@ -11,7 +11,7 @@ import {pressEscape, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {Home} from './Home';
-import {keyProps, windowReady} from './host';
+import {keyProps, setKeepAwake, windowReady} from './host';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
@@ -190,6 +190,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   useEffect(() => { setPanelView({kind: 'roster'}); }, [workstream?.id]);
   useEffect(() => { setFileRef(null); }, [folder?.id]);
   useEffect(() => { updates.setAutomatic(settings.checkUpdates); }, [settings.checkUpdates]);
+  useEffect(() => { setKeepAwake(settings.keepAwake); }, [settings.keepAwake]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
   const runs = useMemo(() => groupRuns(messages), [messages]);
   // A new source each time the window has asked for everything again: an open log then asks for its steps again too.

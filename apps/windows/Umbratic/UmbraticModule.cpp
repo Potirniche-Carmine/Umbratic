@@ -128,6 +128,12 @@ void UmbraticWindowModule::StartDictation() noexcept {
   });
 }
 
+void UmbraticWindowModule::SetKeepAwake(bool awake) noexcept {
+  context.UIDispatcher().Post([awake]() {
+    SetThreadExecutionState(awake ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) : ES_CONTINUOUS);
+  });
+}
+
 void NotifyWindowState(bool maximized) {
   if (windowContext.Handle()) {
     windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticWindowState", JSValueObject{{"maximized", maximized}});

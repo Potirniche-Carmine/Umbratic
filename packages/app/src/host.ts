@@ -8,6 +8,9 @@ type UmbraticWindow = {
   setCursor?(kind: string): void;
   windowReady?(): void;
   startDictation?(): void;
+  setKeepAwake?(awake: boolean): void;
+  setKeepAwakeLidClosed?(enabled: boolean): Promise<boolean>;
+  getKeepAwakeLidClosed?(): Promise<boolean>;
   addListener?(name: string): void;
   removeListeners?(count: number): void;
 };
@@ -268,6 +271,24 @@ export function startNativeDictation(): boolean {
   if (!desktop || typeof window_?.startDictation !== 'function') return false;
   window_.startDictation();
   return true;
+}
+
+/** Prevents or restores idle system sleep while Umbratic is open (macOS IOPMAssertion + NSProcessInfo, Windows SetThreadExecutionState). */
+export function setKeepAwake(awake: boolean) {
+  if (!desktop) return;
+  window_?.setKeepAwake?.(awake);
+}
+
+/** Checks whether the macOS closed-lid sleep watchdog is currently active in this session. */
+export function getKeepAwakeLidClosed(): Promise<boolean> {
+  if (!macos || typeof window_?.getKeepAwakeLidClosed !== 'function') return Promise.resolve(false);
+  return window_.getKeepAwakeLidClosed().then(Boolean, () => false);
+}
+
+/** Enables or disables the crash-safe macOS closed-lid sleep watchdog (asks for administrator permission when enabling). */
+export function setKeepAwakeLidClosed(enabled: boolean): Promise<boolean> {
+  if (!macos || typeof window_?.setKeepAwakeLidClosed !== 'function') return Promise.resolve(false);
+  return window_.setKeepAwakeLidClosed(enabled).then(Boolean);
 }
 
 /** Starts continuous browser speech recognition when on web; returns a stop callback or null if unsupported. */

@@ -37,6 +37,8 @@ struct UmbraticWindowModule {
   void WindowReady() noexcept;
   REACT_METHOD(StartDictation, L"startDictation")
   void StartDictation() noexcept;
+  REACT_METHOD(SetKeepAwake, L"setKeepAwake")
+  void SetKeepAwake(bool awake) noexcept;
   REACT_METHOD(AddListener, L"addListener")
   void AddListener(std::string) noexcept {}
   REACT_METHOD(RemoveListeners, L"removeListeners")

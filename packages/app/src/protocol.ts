@@ -281,6 +281,8 @@ export type Settings = {
   sidebarWidth: number | null;
   /** Show the lead's context ring in the chat's corner. */
   showContext: boolean;
+  /** Prevent idle system sleep while Umbratic is open. */
+  keepAwake: boolean;
 };
 
 export type Snapshot = {

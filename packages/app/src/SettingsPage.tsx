@@ -4,7 +4,7 @@ import {Avatar} from './Avatar';
 import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {useEscape} from './escape';
-import {copyText, noFocusRing, openLink} from './host';
+import {copyText, desktop, getKeepAwakeLidClosed, macos, noFocusRing, onReturn, openLink, setKeepAwakeLidClosed} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import type {Extensions, FileView, ProviderId, Settings, Snapshot, Theme} from './protocol';
@@ -63,11 +63,30 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
   useEffect(() => { scrollRef.current?.scrollTo({y: 0, animated: false}); }, [pageKey]);
   /** Why a change on a CLI's page did not take. */
   const [refused, setRefused] = useState<string | null>(null);
+  const [generalError, setGeneralError] = useState<string | null>(null);
+  const [lidAwake, setLidAwake] = useState(false);
+  const [lidBusy, setLidBusy] = useState(false);
   useEffect(() => {
     if (!refused) return;
     const timer = setTimeout(() => setRefused(null), 8000);
     return () => clearTimeout(timer);
   }, [refused]);
+  useEffect(() => {
+    if (!generalError) return;
+    const timer = setTimeout(() => setGeneralError(null), 6000);
+    return () => clearTimeout(timer);
+  }, [generalError]);
+  useEffect(() => {
+    if (!macos || !active || section !== 'general') return;
+    let current = true;
+    const sync = () => { getKeepAwakeLidClosed().then(on => { if (current) setLidAwake(on); }); };
+    sync();
+    const off = onReturn(sync);
+    return () => { current = false; off(); };
+  }, [active, section]);
+  useEffect(() => {
+    if (!settings.keepAwake) setLidAwake(false);
+  }, [settings.keepAwake]);
   const title = SECTION_LABELS.find(item => item.id === section)!.label;
   const choose = (next: SettingsSection) => { onRecord(null); onProvider(null); onSection(next); };
 
@@ -89,6 +108,31 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       <Row label="Show the lead’s context" caption="A ring in the corner of the chat, with Compact and New session.">
         <Switch label="Show the lead’s context" value={settings.showContext} onChange={showContext => onSet({showContext})} />
       </Row>
+      {desktop ? <Row label="Keep computer awake" caption="Prevents idle sleep while Umbratic is open.">
+        <Switch label="Keep computer awake" value={settings.keepAwake} onChange={keepAwake => {
+          onSet({keepAwake});
+          if (!keepAwake && lidAwake) {
+            setLidAwake(false);
+            void setKeepAwakeLidClosed(false).catch(() => undefined);
+          }
+        }} />
+      </Row> : null}
+      {macos && settings.keepAwake ? <Row label="Also when lid is closed"
+        caption="Asks for administrator permission for this session. Restores sleep automatically if Umbratic quits, crashes, or battery drops to 15%. Keep your Mac ventilated.">
+        <Switch label="Also when lid is closed" value={lidAwake} disabled={lidBusy} onChange={next => {
+          if (lidBusy) return;
+          setLidBusy(true);
+          setGeneralError(null);
+          setKeepAwakeLidClosed(next).then(
+            on => { setLidAwake(on); setLidBusy(false); },
+            cause => {
+              setLidAwake(false);
+              setLidBusy(false);
+              setGeneralError(cause instanceof Error ? cause.message : String(cause));
+            },
+          );
+        }} />
+      </Row> : null}
       <Row label="Max review rounds" caption="How often the reviewer may send a worker's result back before the lead gets it unchecked.">
         <Segmented label="Max review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />
       </Row>
@@ -173,7 +217,11 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
             <Icon name="chevronRight" color={colors.faint} size={18} stroke={2} />
             <Text accessibilityRole="header" numberOfLines={1} style={[styles.title, styles.here]}>{opened.name}</Text>
           </View> : <Text accessibilityRole="header" style={styles.title}>{title}</Text>}
-          {!!(error ?? (opened && refused)) && <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error ?? refused}</Text>}
+          {!!(error ?? (section === 'general' && generalError) ?? (opened && refused)) && (
+            <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>
+              {error ?? (section === 'general' ? generalError : null) ?? refused}
+            </Text>
+          )}
         </View>
         {body}
       </View>

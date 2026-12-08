@@ -379,6 +379,8 @@ pub struct Settings {
     pub sidebar_width: Option<u32>,
     /// The lead's context ring in the chat's corner.
     pub show_context: bool,
+    /// Prevent idle system sleep while Umbratic is open.
+    pub keep_awake: bool,
 }
 
 impl Settings {
@@ -443,6 +445,7 @@ impl Default for Settings {
             panel_width: None,
             sidebar_width: None,
             show_context: false,
+            keep_awake: false,
         }
     }
 }
