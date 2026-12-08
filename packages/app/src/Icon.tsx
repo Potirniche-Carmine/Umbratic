@@ -15,7 +15,6 @@ import MoreIcon from 'lucide-react-native/icons/ellipsis';
 import ExternalIcon from 'lucide-react-native/icons/external-link';
 import FileIcon from 'lucide-react-native/icons/file';
 import FolderIcon from 'lucide-react-native/icons/folder';
-import MessageSquareIcon from 'lucide-react-native/icons/message-square';
 import PaperclipIcon from 'lucide-react-native/icons/paperclip';
 import PencilIcon from 'lucide-react-native/icons/pencil';
 import PlugIcon from 'lucide-react-native/icons/plug';
@@ -93,16 +92,27 @@ function SearchGlyph({size = 16, color = 'currentColor', accessible = false}: Gl
   </Svg>;
 }
 
+function ChatDotsGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
+    <Path d="M4.25 2.75h7.5a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-2.5 2.5h-7L1.75 13.75V5.25a2.5 2.5 0 0 1 2.5-2.5Z" stroke={color} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+    <Circle cx={5} cy={7.25} r={0.85} fill={color} />
+    <Circle cx={8} cy={7.25} r={0.85} fill={color} />
+    <Circle cx={11} cy={7.25} r={0.85} fill={color} />
+  </Svg>;
+}
+
 // One import per icon keeps the rest of Lucide out of the bundle.
 const icons = {
-  arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon, chevronDown: ChevronDownIcon,
+  arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon,
+  chatDots: ChatDotsGlyph, chevronDown: ChevronDownIcon,
   chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
-  messageSquare: MessageSquareIcon, mic: MicIcon, micOff: MicOffIcon,
+  mic: MicIcon, micOff: MicOffIcon,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
   paperclip: PaperclipIcon, pencil: PencilIcon,
   plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
-  shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon, trash: TrashIcon, users: UsersIcon, close: CloseIcon,
+  shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon,
+  trash: TrashIcon, users: UsersIcon, close: CloseIcon,
 };
 
 export type IconName = keyof typeof icons;
