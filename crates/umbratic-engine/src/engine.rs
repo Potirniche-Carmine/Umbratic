@@ -721,6 +721,9 @@ impl Engine {
             }
             "workstreams.setTeam" => {
                 let id: String = given(params, "id")?;
+                if held(&self.runs).contains_key(&id) {
+                    return Err("Wait for the team to finish before changing team settings.".to_owned());
+                }
                 let mut team: TeamChoice = given(params, "team")?;
                 let kept = self.store.workstream(&id)?.team;
                 match (&kept.auto, &team.auto) {
@@ -2678,5 +2681,97 @@ mod tests {
         assert_eq!(in_folder.len(), 1);
         assert_eq!(in_folder[0]["name"], "Default");
         assert_ne!(in_folder[0]["id"], first_id);
+    }
+
+    #[tokio::test]
+    async fn set_team_refuses_active_run_and_allows_after_run_ends() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        // Mark all four CLIs signed in so Auto seating can place the reviewer on any chosen CLI.
+        for provider in held(&engine.providers).iter_mut() {
+            provider.signed_in = true;
+        }
+
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+
+        // Seed chat messages, a lead session, and a finished run the way a real chat would.
+        engine
+            .store
+            .post(crate::store::Draft {
+                workstream_id: &id,
+                run_id: "r1",
+                from: crate::model::USER,
+                to: vec![crate::model::LEAD.to_owned()],
+                kind: crate::model::MessageKind::Message,
+                main: true,
+                body: "Hello",
+                verdict: None,
+                author: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        engine
+            .store
+            .post(crate::store::Draft {
+                workstream_id: &id,
+                run_id: "r1",
+                from: crate::model::LEAD,
+                to: vec![crate::model::USER.to_owned()],
+                kind: crate::model::MessageKind::Message,
+                main: true,
+                body: "Done.",
+                verdict: None,
+                author: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-1"), "r1").unwrap();
+
+        let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
+        let next_team = json!({
+            "lead": dummy,
+            "workers": [dummy],
+            "reviewer": dummy,
+            "access": "full",
+            "auto": {"lead": null, "workers": null, "reviewer": "grok", "speed": "thorough"},
+        });
+
+        // While a run is active on the workstream, changing team settings is refused.
+        let task = tokio::spawn(async {});
+        held(&engine.runs).insert(
+            id.clone(),
+            super::Run {
+                id: "r1".to_owned(),
+                task,
+                waiting: Vec::new(),
+                steer: std::sync::Arc::new(tokio::sync::Notify::new()),
+                cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+        let err = engine.call("workstreams.setTeam", &json!({"id": id, "team": next_team})).await.unwrap_err();
+        assert!(err.contains("Wait for the team to finish"), "unexpected error: {err}");
+
+        // Once the run finishes via `finish()`, team settings can be changed again and the next snapshot reflects them.
+        assert!(engine.finish(&id).is_empty());
+        let updated = engine.call("workstreams.setTeam", &json!({"id": id, "team": next_team})).await.unwrap();
+        assert_eq!(updated["team"]["access"], "full");
+        assert_eq!(updated["team"]["auto"]["reviewer"], "grok");
+        assert_eq!(updated["team"]["auto"]["speed"], "thorough");
+
+        let after = engine.call("snapshot", &json!({})).await.unwrap();
+        let ws = after["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
+        assert_eq!(ws["working"], false);
+        assert_eq!(ws["team"]["access"], "full");
+        assert_eq!(ws["team"]["auto"]["reviewer"], "grok");
+        assert_eq!(ws["team"]["auto"]["speed"], "thorough");
+        let reviewer = ws["team"]["agents"].as_array().unwrap().iter().find(|a| a["role"] == "reviewer").unwrap();
+        assert_eq!(reviewer["provider"], "grok");
     }
 }

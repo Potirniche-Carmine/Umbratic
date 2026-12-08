@@ -1,10 +1,10 @@
 import React, {memo, useEffect, useRef, useState} from 'react';
-import {Animated, Easing, StyleSheet, Text, View} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
 import {cacheHitPercent, contextPercent, contextTone, formatTokens} from './context';
 import {Button, Hoverable, ProgressRing, Tip} from './controls';
 import {Icon} from './Icon';
 import {Popover, measure, type Rect} from './Menu';
-import {NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
+import {Spin} from './motion';
 import type {ContextUsage} from './protocol';
 import {themed, useTheme} from './theme';
 
@@ -28,7 +28,6 @@ export const ContextRing = memo(function ContextRing({
   onOpenChange?: (open: boolean) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const reduced = useReducedMotion();
   const ringRef = useRef<View>(null);
   const [anchor, setAnchor] = useState<Rect | null>(null);
 
@@ -39,20 +38,6 @@ export const ContextRing = memo(function ContextRing({
   const tone = contextTone(pct);
   const cachePct = cacheHitPercent(context.used, context.cached);
   const ringColor = tone === 'danger' ? colors.danger : tone === 'warn' ? colors.fail : context.used > 0 ? colors.text : colors.muted;
-
-  // Subtle breathing opacity on the active progress ring while a turn or compaction is running.
-  // Keep `pulse` permanently bound to the Animated.View so toggling `active` never detaches its native animated node.
-  const pulse = useRef(new Animated.Value(1)).current;
-  const active = (working || context.compacting) && !reduced;
-  useEffect(() => {
-    if (!active) { pulse.setValue(1); return; }
-    const loop = Animated.loop(Animated.sequence([
-      Animated.timing(pulse, {toValue: 0.45, duration: 750, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
-      Animated.timing(pulse, {toValue: 1, duration: 750, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
-    ]));
-    loop.start();
-    return () => loop.stop();
-  }, [active, pulse]);
 
   const fillFraction = context.compacting ? 0.28 : context.used > 0 ? Math.max(0.06, pct / 100) : 0;
   const canAct = context.hasSession && !working && !context.compacting;
@@ -75,10 +60,10 @@ export const ContextRing = memo(function ContextRing({
       (hovered || anchor) && {backgroundColor: colors.fill},
       pressed && {opacity: 0.72},
     ]}>
-    <Animated.View style={[styles.gauge, {opacity: pulse}]}>
+    <View style={styles.gauge}>
       <ProgressRing size={RING} stroke={STROKE} fraction={fillFraction}
         color={context.compacting ? colors.secondary : ringColor} trackColor={colors.inputBorder} />
-    </Animated.View>
+    </View>
     {context.compacting && (
       <View style={styles.spinCenter}>
         <Spin active><Icon name="refresh" size={9.5} color={colors.secondary} stroke={2.2} /></Spin>

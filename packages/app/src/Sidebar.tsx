@@ -1,5 +1,5 @@
 import React, {memo, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
-import {PanResponder, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
 import {CircleDot} from './Avatar';
 import {dot, outstanding, readable, type Dot} from './attention';
 import {Pulse} from './Chat';
@@ -101,57 +101,104 @@ export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, wi
   useEffect(() => () => onMenu(false), [onMenu]);
   const rename = useDoublePress(onRenameFolder);
 
-  const [dragged, setDragged] = useState<number | null>(null);
+  const clampedWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, width));
+  // Drive live drag width through an Animated.Value updated at most once per animation frame so dragging the edge
+  // never re-renders the sidebar or its workstream rows.
+  const widthAnim = useRef(new Animated.Value(clampedWidth)).current;
+  const resizingRef = useRef(false);
+  const currentWidth = useRef(clampedWidth);
+  const startWidth = useRef(clampedWidth);
+  const pendingWidth = useRef<number | null>(null);
+  const dragRaf = useRef<number | null>(null);
+  const clickedAt = useRef(0);
+  const onResizeEndRef = useRef(onResizeEnd);
+  onResizeEndRef.current = onResizeEnd;
+
+  useEffect(() => {
+    if (!resizingRef.current) {
+      currentWidth.current = clampedWidth;
+      widthAnim.setValue(clampedWidth);
+    }
+  }, [clampedWidth, widthAnim]);
+
+  const [resizing, setResizing] = useState(false);
   const [gripHovered, setGripHovered] = useState(false);
   useHoverCursor('col-resize', gripHovered);
-  useEffect(() => () => lockDragCursor(null), []);
-  const shownWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, dragged ?? width));
-  const live = useRef({start: shownWidth, last: shownWidth, width: shownWidth, onResizeEnd, clickedAt: 0});
-  live.current.width = shownWidth;
-  live.current.onResizeEnd = onResizeEnd;
+  useEffect(() => () => {
+    lockDragCursor(null);
+    if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
+  }, []);
+
   const grip = useMemo(() => {
     const clamp = (value: number) => Math.round(Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, value)));
-    const finish = (moved: boolean) => {
-      lockDragCursor(null);
-      const state = live.current;
-      if (moved) {
-        state.clickedAt = 0;
-        state.onResizeEnd(state.last);
-      } else {
-        // A double-click on the edge puts the width back.
-        const now = Date.now();
-        if (now - state.clickedAt < 400) { state.clickedAt = 0; state.last = SIDEBAR_WIDTH; setDragged(SIDEBAR_WIDTH); state.onResizeEnd(SIDEBAR_WIDTH); return; }
-        state.clickedAt = now;
+    const flushWidth = () => {
+      dragRaf.current = null;
+      const target = pendingWidth.current;
+      if (target !== null && target !== currentWidth.current) {
+        currentWidth.current = target;
+        widthAnim.setValue(target);
       }
-      setDragged(null);
+    };
+    const finish = (moved: boolean) => {
+      if (dragRaf.current !== null) {
+        cancelAnimationFrame(dragRaf.current);
+        dragRaf.current = null;
+      }
+      lockDragCursor(null);
+      resizingRef.current = false;
+      setResizing(false);
+      if (moved) {
+        clickedAt.current = 0;
+        const finalWidth = pendingWidth.current ?? currentWidth.current;
+        pendingWidth.current = null;
+        currentWidth.current = finalWidth;
+        widthAnim.setValue(finalWidth);
+        onResizeEndRef.current(finalWidth);
+        return;
+      }
+      pendingWidth.current = null;
+      // A double-click on the edge puts the width back.
+      const now = Date.now();
+      if (now - clickedAt.current < 400) {
+        clickedAt.current = 0;
+        currentWidth.current = SIDEBAR_WIDTH;
+        widthAnim.setValue(SIDEBAR_WIDTH);
+        onResizeEndRef.current(SIDEBAR_WIDTH);
+        return;
+      }
+      clickedAt.current = now;
+      currentWidth.current = startWidth.current;
+      widthAnim.setValue(startWidth.current);
     };
     return PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
-        live.current.start = live.current.width;
-        live.current.last = live.current.width;
+        startWidth.current = currentWidth.current;
+        pendingWidth.current = currentWidth.current;
+        resizingRef.current = true;
+        setResizing(true);
         lockDragCursor('col-resize');
       },
       onPanResponderMove: (_, gesture) => {
-        const next = clamp(live.current.start + gesture.dx);
-        if (next === live.current.last) return;
-        live.current.last = next;
-        setDragged(next);
+        const next = clamp(startWidth.current + gesture.dx);
+        if (next === pendingWidth.current) return;
+        pendingWidth.current = next;
+        if (dragRaf.current === null) {
+          dragRaf.current = requestAnimationFrame(flushWidth);
+        }
       },
       onPanResponderRelease: (_, gesture) => finish(Math.abs(gesture.dx) > 2),
       onPanResponderTerminate: (_, gesture) => finish(Math.abs(gesture.dx) > 2),
     });
-  }, []);
-  // Until the saved width comes back from the engine, the one dragged to stays.
-  useEffect(() => { if (dragged !== null && width === dragged) setDragged(null); }, [width, dragged]);
+  }, [widthAnim]);
 
   const openMenu = useMemo(() => (workstream: Workstream, anchor: Rect) => setMenu({workstream, anchor}), []);
   const shown = menu && workstreams.find(item => item.id === menu.workstream.id);
   const run = (action: () => void) => () => { setMenu(null); action(); };
 
-  return <View accessibilityLabel="Workstreams" style={[styles.sidebar, {width: shownWidth}]}>
+  return <Animated.View accessibilityLabel="Workstreams" style={[styles.sidebar, {width: widthAnim}]}>
     <View style={styles.head}>
       <Pressable {...noFocusRing} accessibilityRole="header" accessibilityLabel={folder.name} accessibilityHint="Double-click to rename" onPress={rename} style={styles.folder}>
         <Text selectable={false} numberOfLines={1} style={styles.folderName}>{folder.name}</Text>
@@ -166,7 +213,7 @@ export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, wi
       <LimitRings team={current?.team} providers={providers} onAsk={onAskLimits} onOpen={onOpenProvider} />
     </View> : null}
     <View {...grip.panHandlers} {...hoverProps(setGripHovered)} accessibilityLabel="Resize workstreams" style={[styles.grip, cursorStyle('col-resize')]}>
-      <View style={[styles.gripLine, (gripHovered || dragged !== null) && {backgroundColor: colors.faint}]} />
+      <View style={[styles.gripLine, (gripHovered || resizing) && {backgroundColor: colors.faint}]} />
     </View>
     {shown && menu ? <Popover anchor={{x: menu.anchor.x + menu.anchor.width - 190, y: menu.anchor.y, width: 190, height: menu.anchor.height}} width={190} offset={0}
       label={`Options for ${shown.name}`} onClose={() => setMenu(null)} style={styles.menu}>
@@ -175,7 +222,7 @@ export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, wi
       <MenuRule />
       <MenuRow label="Remove…" icon="trash" danger onPress={run(() => onRemove(shown))} />
     </Popover> : null}
-  </View>;
+  </Animated.View>;
 });
 
 const useStyles = themed(colors => StyleSheet.create({
