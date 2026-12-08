@@ -73,7 +73,8 @@ export class Engine {
   private workstreams: Kept[] = [];
   private current: string | null = DRAFT.workstream;
   private settings: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: false, shortcuts: {},
-    userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false, ...shown};
+    userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
+    browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true}, ...shown};
   private ids = 0;
   private stepId = 0;
   private quiet = false;

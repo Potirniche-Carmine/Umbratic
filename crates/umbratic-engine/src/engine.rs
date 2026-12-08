@@ -23,8 +23,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::auto;
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, ContextUsage, Extensions, FileView, ImageAttachment, Limit, Message, MessageImage,
-    MessageKind, Provider, ProviderId, Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Theme, Verdict, Workstream, DEFAULT, LEAD, USER,
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, ContextUsage, Extensions, FileView, ImageAttachment, Limit, Message,
+    MessageImage, MessageKind, Provider, ProviderId, Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Theme, Verdict, Workstream, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn, TurnUsage};
 use crate::store::{random_id, Draft, Store};
@@ -77,6 +77,7 @@ impl AsRef<str> for BroadcastEvent {
 
 pub struct Engine {
     /// The data folder: the one place Umbratic keeps anything.
+    data_dir: PathBuf,
     data_display: String,
     home: String,
     store: Store,
@@ -106,6 +107,10 @@ pub struct Engine {
     observed_windows: Mutex<HashMap<(ProviderId, String), u64>>,
     /// One-shot compaction summary to prepend to the lead's next fresh session (used when a CLI compacts by handoff).
     handoffs: Mutex<HashMap<String, String>>,
+    /// Last synchronized Playwright MCP state for CLIs without per-turn MCP flags (Antigravity, Grok).
+    browser_synced: Mutex<HashMap<ProviderId, bool>>,
+    /// Serializes Playwright MCP sync commands per CLI so rapid setting toggles apply in order.
+    browser_sync_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -207,6 +212,7 @@ struct Context {
     folder: PathBuf,
     team: Vec<Agent>,
     access: Access,
+    browser: BrowserSettings,
     /// How often the reviewer may send a worker's result back before the lead gets it as it is.
     review_rounds: usize,
     /// The person's `@`-mention handle so the lead can address them directly.
@@ -256,6 +262,7 @@ impl Engine {
         std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
         only_mine(data);
         Ok(Arc::new(Engine {
+            data_dir: data.to_path_buf(),
             data_display: data.display().to_string(),
             home: providers::home().display().to_string(),
             store: Store::open(&data.join("umbratic.sqlite"))?,
@@ -273,6 +280,8 @@ impl Engine {
             contexts: Mutex::default(),
             observed_windows: Mutex::default(),
             handoffs: Mutex::default(),
+            browser_synced: Mutex::default(),
+            browser_sync_locks: Mutex::default(),
         }))
     }
 
@@ -510,14 +519,50 @@ impl Engine {
         self.settings().map(|settings| settings.theme).unwrap_or_default()
     }
 
+    /// Synchronizes Playwright MCP for a CLI without per-turn MCP flags (Antigravity / Grok) in serialized order.
+    async fn sync_browser_provider(self: &Arc<Self>, id: ProviderId, enabled: bool) {
+        if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+            return;
+        }
+        let lock = held(&self.browser_sync_locks).entry(id).or_default().clone();
+        let _guard = lock.lock().await;
+        if held(&self.browser_synced).get(&id).copied() == Some(enabled) {
+            return;
+        }
+        let paths = self.ready().await;
+        match extensions::sync_browser(id, paths, enabled).await {
+            Ok(changed) => {
+                held(&self.browser_synced).insert(id, enabled);
+                if changed {
+                    let mut map = held(&self.extensions);
+                    let kept = map.entry(id).or_default();
+                    kept.changes += 1;
+                    kept.listed = None;
+                }
+            }
+            Err(_) => {
+                // Leave `browser_synced` unrecorded so the next turn retries once the CLI is ready.
+            }
+        }
+    }
+
     /// Changes the settings the interface names and leaves the others as they are.
-    fn set_settings(&self, changes: &Value) -> Answer<Settings> {
-        let mut merged = serde_json::to_value(self.settings()?).map_err(|error| error.to_string())?;
+    fn set_settings(self: &Arc<Self>, changes: &Value) -> Answer<Settings> {
+        let prev = self.settings()?;
+        let mut merged = serde_json::to_value(&prev).map_err(|error| error.to_string())?;
         let (Some(kept), Some(changes)) = (merged.as_object_mut(), changes.as_object()) else {
             return Err("The request is missing the settings to change.".to_owned());
         };
         for (name, value) in changes {
             if let Some(kept) = kept.get_mut(name) {
+                if name == "browser" {
+                    if let (Some(dst), Some(src)) = (kept.as_object_mut(), value.as_object()) {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                        continue;
+                    }
+                }
                 *kept = value.clone();
             }
         }
@@ -525,6 +570,16 @@ impl Engine {
         settings.check()?;
         self.store.set_setting(SETTINGS, &serde_json::to_string(&settings).map_err(|error| error.to_string())?)?;
         self.changed();
+        if settings.browser.active_for(ProviderId::Claude) {
+            let _ = providers::ensure_playwright_mcp_config(&self.data_dir);
+        }
+        for id in [ProviderId::Antigravity, ProviderId::Grok] {
+            let want = settings.browser.active_for(id);
+            if want != prev.browser.active_for(id) {
+                let engine = self.clone();
+                tokio::spawn(async move { engine.sync_browser_provider(id, want).await });
+            }
+        }
         Ok(settings)
     }
 
@@ -1291,6 +1346,7 @@ impl Engine {
                     folder: PathBuf::from(folder.path),
                     team,
                     access: stored.team.access,
+                    browser: settings.browser,
                     review_rounds,
                     person,
                 });
@@ -1718,6 +1774,19 @@ impl Engine {
         // What the agent does in this turn goes in its log after the message that is the newest now, all of it
         // together, whatever else arrives while it works.
         let after = self.store.newest(&context.workstream_id)?;
+        let browser = context.browser.active_for(agent.provider);
+        let browser_mcp_config = if browser && agent.provider == ProviderId::Claude {
+            Some(providers::ensure_playwright_mcp_config(&self.data_dir)?)
+        } else {
+            None
+        };
+        if matches!(agent.provider, ProviderId::Antigravity | ProviderId::Grok) {
+            let synced = held(&self.browser_synced).get(&agent.provider).copied().unwrap_or(false);
+            if browser != synced {
+                self.sync_browser_provider(agent.provider, browser).await;
+            }
+        }
+        let browser_mcp_ref = browser_mcp_config.as_deref();
         let attempt = |session: Option<String>| async move {
             let briefed;
             let prompt = match session {
@@ -1736,6 +1805,8 @@ impl Engine {
                 session: session.as_deref(),
                 prompt,
                 images,
+                browser,
+                browser_mcp_config: browser_mcp_ref,
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
@@ -2756,5 +2827,40 @@ mod tests {
             .unwrap();
         assert_eq!(allowed["team"]["access"], "read");
         assert_eq!(allowed["team"]["auto"]["speed"], "fast");
+    }
+
+    #[tokio::test]
+    async fn browser_settings_global_and_per_cli_persist() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        let initial = engine.call("snapshot", &json!({})).await.unwrap();
+        assert_eq!(
+            initial["settings"]["browser"],
+            json!({"enabled": false, "claude": true, "codex": true, "antigravity": true, "grok": true})
+        );
+        assert!(!data.join("playwright-mcp.json").exists());
+
+        // Enabling browser access globally writes playwright-mcp.json inside the data folder.
+        let enabled = engine.call("settings.set", &json!({"browser": {"enabled": true}})).await.unwrap();
+        assert_eq!(
+            enabled["browser"],
+            json!({"enabled": true, "claude": true, "codex": true, "antigravity": true, "grok": true})
+        );
+        assert!(data.join("playwright-mcp.json").is_file());
+
+        // Individual CLI switches persist independently and survive toggling global off and back on.
+        let partial = engine.call("settings.set", &json!({"browser": {"codex": false, "grok": false}})).await.unwrap();
+        assert_eq!(
+            partial["browser"],
+            json!({"enabled": true, "claude": true, "codex": false, "antigravity": true, "grok": false})
+        );
+        let disabled = engine.call("settings.set", &json!({"browser": {"enabled": false}})).await.unwrap();
+        assert_eq!(
+            disabled["browser"],
+            json!({"enabled": false, "claude": true, "codex": false, "antigravity": true, "grok": false})
+        );
     }
 }

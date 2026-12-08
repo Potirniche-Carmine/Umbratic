@@ -883,6 +883,44 @@ pub struct Did {
     pub detail: Option<String>,
 }
 
+/// The MCP server name Umbratic uses for managed Playwright browser access so it never collides with a user's own
+/// manually-configured `playwright` connector.
+pub const BROWSER_MCP_NAME: &str = "umbratic_browser";
+
+/// The command and arguments that start Microsoft's Playwright MCP server in headless isolated mode so parallel
+/// workers do not collide on a shared browser profile or steal desktop focus.
+pub fn playwright_mcp_command() -> (&'static str, &'static [&'static str]) {
+    #[cfg(windows)]
+    {
+        ("cmd", &["/c", "npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated"])
+    }
+    #[cfg(not(windows))]
+    {
+        ("npx", &["-y", "@playwright/mcp@latest", "--headless", "--isolated"])
+    }
+}
+
+/// Ensures the Playwright MCP config file exists inside Umbratic's own data folder (for Claude Code's `--mcp-config`)
+/// and returns its path. Nothing is ever written into a user's workspace folder.
+pub fn ensure_playwright_mcp_config(data_dir: &Path) -> Result<PathBuf, String> {
+    let path = data_dir.join("playwright-mcp.json");
+    let (command, args) = playwright_mcp_command();
+    let config = json!({
+        "mcpServers": {
+            BROWSER_MCP_NAME: {
+                "command": command,
+                "args": args,
+            }
+        }
+    });
+    let text = serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?;
+    let current = std::fs::read_to_string(&path).ok();
+    if current.as_deref() != Some(text.as_str()) {
+        std::fs::write(&path, text).map_err(|error| format!("Could not write browser config {}: {error}.", path.display()))?;
+    }
+    Ok(path)
+}
+
 /// One turn of one agent.
 pub struct Turn<'a> {
     pub provider: ProviderId,
@@ -895,6 +933,10 @@ pub struct Turn<'a> {
     pub session: Option<&'a str>,
     pub prompt: &'a str,
     pub images: &'a [MessageImage],
+    /// Whether Playwright browser access is enabled for this turn's CLI.
+    pub browser: bool,
+    /// Path to Umbratic's Playwright MCP config inside `UMBRATIC_HOME` (passed to Claude Code via `--mcp-config`).
+    pub browser_mcp_config: Option<&'a Path>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -939,6 +981,11 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if let Some(effort) = effort {
                 add(&["--effort", effort]);
             }
+            if turn.browser {
+                if let Some(config) = turn.browser_mcp_config.and_then(|path| path.to_str()) {
+                    add(&["--mcp-config", config]);
+                }
+            }
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
             }
@@ -982,6 +1029,13 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             }
             if let Some(reasoning) = &reasoning {
                 add(&["-c", reasoning]);
+            }
+            if turn.browser {
+                let (command, args) = playwright_mcp_command();
+                let args_toml = args.iter().map(|arg| format!("\"{arg}\"")).collect::<Vec<_>>().join(",");
+                let cmd_override = format!("mcp_servers.{BROWSER_MCP_NAME}.command=\"{command}\"");
+                let args_override = format!("mcp_servers.{BROWSER_MCP_NAME}.args=[{args_toml}]");
+                add(&["-c", &cmd_override, "-c", &args_override]);
             }
             // What applies to the whole run goes before `resume`; `-` reads the prompt from stdin.
             if let Some(session) = turn.session {
@@ -1875,7 +1929,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[] };
+            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = paths.command(&program);
             command.args(arguments).current_dir(folder);
@@ -1980,7 +2034,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[] };
+            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -2529,7 +2583,18 @@ mod tests {
     #[test]
     fn command_lines() {
         let folder = Path::new("/work");
-        let turn = |provider, access, session| Turn { provider, model: "m", effort: DEFAULT, access, folder, session, prompt: "Do it.", images: &[] };
+        let turn = |provider, access, session| Turn {
+            provider,
+            model: "m",
+            effort: DEFAULT,
+            access,
+            folder,
+            session,
+            prompt: "Do it.",
+            images: &[],
+            browser: false,
+            browser_mcp_config: None,
+        };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
         assert_eq!(
             line(turn(ProviderId::Claude, Access::Auto, Some("s-1"))),
@@ -2583,12 +2648,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn browser_mcp_arguments_and_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ensure_playwright_mcp_config(dir.path()).unwrap();
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let (expected_cmd, expected_args) = playwright_mcp_command();
+        assert_eq!(parsed["mcpServers"][BROWSER_MCP_NAME]["command"], expected_cmd);
+        assert_eq!(parsed["mcpServers"][BROWSER_MCP_NAME]["args"], json!(expected_args));
+
+        let folder = Path::new("/work");
+        let claude = arguments(&Turn {
+            provider: ProviderId::Claude,
+            model: "m",
+            effort: DEFAULT,
+            access: Access::Auto,
+            folder,
+            session: Some("s-1"),
+            prompt: "Browse.",
+            images: &[],
+            browser: true,
+            browser_mcp_config: Some(&cfg),
+        })
+        .unwrap()
+        .0;
+        assert!(claude.windows(2).any(|w| w == ["--mcp-config", cfg.to_str().unwrap()]));
+
+        let codex = arguments(&Turn {
+            provider: ProviderId::Codex,
+            model: "m",
+            effort: DEFAULT,
+            access: Access::Auto,
+            folder,
+            session: Some("t-1"),
+            prompt: "Browse.",
+            images: &[],
+            browser: true,
+            browser_mcp_config: None,
+        })
+        .unwrap()
+        .0;
+        let codex_joined = codex.join(" ");
+        assert!(codex_joined.contains(&format!("-c mcp_servers.{BROWSER_MCP_NAME}.command=\"{expected_cmd}\"")));
+        assert!(codex_joined.contains(&format!("-c mcp_servers.{BROWSER_MCP_NAME}.args=[")));
+        assert!(codex_joined.contains("@playwright/mcp@latest"));
+        assert!(codex_joined.contains("--headless"));
+        assert!(codex_joined.contains("--isolated"));
+        assert!(codex_joined.find("mcp_servers.").unwrap() < codex_joined.find("resume t-1").unwrap());
+    }
+
     /// All four CLIs take an effort beside the model, and a word that is not an effort's name never reaches a command line.
     #[test]
     fn efforts() {
         let folder = Path::new("/work");
-        let line =
-            |provider, effort| arguments(&Turn { provider, model: "m", effort, access: Access::Auto, folder, session: None, prompt: "Do it.", images: &[] }).unwrap().0.join(" ");
+        let line = |provider, effort| {
+            arguments(&Turn {
+                provider,
+                model: "m",
+                effort,
+                access: Access::Auto,
+                folder,
+                session: None,
+                prompt: "Do it.",
+                images: &[],
+                browser: false,
+                browser_mcp_config: None,
+            })
+            .unwrap()
+            .0
+            .join(" ")
+        };
         assert_eq!(
             line(ProviderId::Claude, "xhigh"),
             "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --effort xhigh"
@@ -2613,7 +2742,18 @@ mod tests {
         std::fs::write(&img_path, bytes).unwrap();
         let images = [MessageImage { path: img_path.display().to_string(), media_type: "image/png".into() }];
         let folder = Path::new("/work");
-        let turn = |provider, access, session, prompt| Turn { provider, model: "m", effort: DEFAULT, access, folder, session, prompt, images: &images };
+        let turn = |provider, access, session, prompt| Turn {
+            provider,
+            model: "m",
+            effort: DEFAULT,
+            access,
+            folder,
+            session,
+            prompt,
+            images: &images,
+            browser: false,
+            browser_mcp_config: None,
+        };
 
         let (claude_args, claude_stdin) = arguments(&turn(ProviderId::Claude, Access::Auto, None, "Check this")).unwrap();
         assert!(claude_args.windows(2).any(|w| w == ["--input-format", "stream-json"]));

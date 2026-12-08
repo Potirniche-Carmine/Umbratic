@@ -256,6 +256,15 @@ export type Workstream = {
 
 export type Theme = 'system' | 'light' | 'dark';
 
+/** Browser access through Playwright MCP: globally and for each CLI individually. */
+export type BrowserSettings = {
+  enabled: boolean;
+  claude: boolean;
+  codex: boolean;
+  antigravity: boolean;
+  grok: boolean;
+};
+
 /** What the person set in Settings. The engine keeps it with everything else. */
 export type Settings = {
   theme: Theme;
@@ -283,6 +292,8 @@ export type Settings = {
   showContext: boolean;
   /** Prevent idle system sleep while Umbratic is open. */
   keepAwake: boolean;
+  /** Browser access through Playwright MCP, globally and per CLI. */
+  browser: BrowserSettings;
 };
 
 export type Snapshot = {

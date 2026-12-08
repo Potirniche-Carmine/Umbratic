@@ -6,7 +6,11 @@ import type {Activity, Agent, ContextUsage, Extend, Extensions, ImageAttachment,
 export type EngineProps = {url: string; key: string; theme?: Theme};
 
 /** What an engine that has not said otherwise is taken to hold. */
-export const DEFAULT_SETTINGS: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false};
+export const DEFAULT_SETTINGS: Settings = {
+  theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true,
+  shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
+  browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
+};
 
 const MAX_MESSAGE_CACHE = 8;
 const MAX_STEP_CACHE = 48;
@@ -588,7 +592,12 @@ export function useEngine(props: EngineProps | undefined) {
     },
   }), [engine, open, call, fail, accept, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps]);
 
-  const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
+  const settings = useMemo<Settings>(() => ({
+    ...DEFAULT_SETTINGS,
+    ...snapshot?.settings,
+    ...pending.values,
+    browser: {...DEFAULT_SETTINGS.browser, ...snapshot?.settings?.browser, ...pending.values.browser},
+  }), [snapshot?.settings, pending.values]);
 
   return {engine: !!engine, status, snapshot: effectiveSnapshot, home, workstream, leadContext, folder, messages, loadingMessages, activity, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions};
 }

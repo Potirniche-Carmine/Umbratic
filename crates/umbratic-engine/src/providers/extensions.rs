@@ -1277,6 +1277,68 @@ pub async fn change(id: ProviderId, paths: &Paths, kind: ExtensionKind, action: 
     outcome(&said).map_err(|why| format!("{} could not do that: {why}", facts.name))
 }
 
+/// Command-line arguments that register Umbratic's managed Playwright MCP connector on CLIs without per-turn MCP flags.
+fn browser_add_arguments(id: ProviderId) -> Vec<String> {
+    let (command, args) = super::playwright_mcp_command();
+    let mut out: Vec<String> = match id {
+        ProviderId::Antigravity => vec!["mcp".into(), "add".into(), "-t".into(), "stdio".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
+        ProviderId::Grok => vec!["mcp".into(), "add".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
+        ProviderId::Claude | ProviderId::Codex => return Vec::new(),
+    };
+    out.push(command.to_owned());
+    out.extend(args.iter().map(|arg| (*arg).to_owned()));
+    out
+}
+
+/// Synchronizes Umbratic's managed Playwright MCP connector (`umbratic_browser`) for CLIs that lack per-turn MCP flags
+/// (Antigravity and Grok Build). Claude Code and Codex receive Playwright per-turn on their command lines and are
+/// untouched here. Returns `Ok(true)` when the CLI's connector list changed.
+pub async fn sync_browser(id: ProviderId, paths: &Paths, enabled: bool) -> Result<bool, String> {
+    if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+        return Ok(false);
+    }
+    let facts = facts(id);
+    let Some(program) = paths.find(facts.cli) else { return Ok(false) };
+    let (list, _) = connectors(id, paths, &program).await;
+    let existing = list.iter().find(|connector| connector.name == super::BROWSER_MCP_NAME);
+    if enabled {
+        if let Some(connector) = existing {
+            if connector.enabled {
+                return Ok(false);
+            }
+            if say(paths, &program, &["mcp", "enable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+                .await
+                .is_ok_and(|said| outcome(&said).is_ok())
+            {
+                return Ok(true);
+            }
+        }
+        let add = browser_add_arguments(id);
+        let args: Vec<&str> = add.iter().map(String::as_str).collect();
+        let said = say(paths, &program, &args, Some(CONNECTORS_TIMEOUT))
+            .await
+            .map_err(|why| format!("{} could not enable browser access: {why}", facts.name))?;
+        outcome(&said).map_err(|why| format!("{} could not enable browser access: {why}", facts.name))?;
+        Ok(true)
+    } else {
+        let Some(connector) = existing else { return Ok(false) };
+        if !connector.enabled {
+            return Ok(false);
+        }
+        if say(paths, &program, &["mcp", "disable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+            .await
+            .is_ok_and(|said| outcome(&said).is_ok())
+        {
+            return Ok(true);
+        }
+        let said = say(paths, &program, &["mcp", "remove", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+            .await
+            .map_err(|why| format!("{} could not disable browser access: {why}", facts.name))?;
+        outcome(&said).map_err(|why| format!("{} could not disable browser access: {why}", facts.name))?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1784,5 +1846,21 @@ mod tests {
             ("lint", true, false),
             ("vercel", false, false),
         ]);
+    }
+
+    #[test]
+    fn browser_add_arguments_for_antigravity_and_grok() {
+        let agy = browser_add_arguments(ProviderId::Antigravity);
+        assert_eq!(&agy[..6], ["mcp", "add", "-t", "stdio", super::super::BROWSER_MCP_NAME, "--"]);
+        assert!(agy.iter().any(|arg| arg == "@playwright/mcp@latest"));
+        assert!(agy.iter().any(|arg| arg == "--headless"));
+        assert!(agy.iter().any(|arg| arg == "--isolated"));
+
+        let grok = browser_add_arguments(ProviderId::Grok);
+        assert_eq!(&grok[..4], ["mcp", "add", super::super::BROWSER_MCP_NAME, "--"]);
+        assert!(grok.iter().any(|arg| arg == "@playwright/mcp@latest"));
+
+        assert!(browser_add_arguments(ProviderId::Claude).is_empty());
+        assert!(browser_add_arguments(ProviderId::Codex).is_empty());
     }
 }

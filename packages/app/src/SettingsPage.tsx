@@ -139,12 +139,34 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
         <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
       </Row>
-      <Row label="New teams start with" caption={access.means} lines={2} last>
+      <Row label="New teams start with" caption={access.means} lines={2}>
         <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
+      </Row>
+      <Row label="Browser access" caption="Let coding agents browse web pages with Playwright." last
+        below={settings.browser.enabled ? <View style={styles.browserList}>
+          {snapshot.providers.map((item, index) => (
+            <View key={item.id} style={[styles.browserRow, index === snapshot.providers.length - 1 && styles.rowLast]}>
+              <Avatar provider={item.id} size={18} />
+              <Text selectable={false} numberOfLines={1} style={styles.browserName}>{item.name}</Text>
+              <Switch label={`Browser access for ${item.name}`} value={settings.browser[item.id]}
+                onChange={on => onSet({browser: {...settings.browser, [item.id]: on}})} />
+            </View>
+          ))}
+        </View> : undefined}>
+        <Switch label="Browser access" value={settings.browser.enabled} onChange={enabled => onSet({browser: {...settings.browser, enabled}})} />
       </Row>
     </Group>;
   } else if (opened) {
+    const browserOn = settings.browser.enabled && settings.browser[opened.id];
+    const toggleProviderBrowser = (next: boolean) => {
+      if (settings.browser.enabled) {
+        onSet({browser: {...settings.browser, [opened.id]: next}});
+      } else if (next) {
+        onSet({browser: {enabled: true, claude: false, codex: false, antigravity: false, grok: false, [opened.id]: true}});
+      }
+    };
     body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
+      browserEnabled={browserOn} onToggleBrowser={toggleProviderBrowser}
       onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />;
   } else if (section === 'connections') {
     body = <>
@@ -376,6 +398,9 @@ const useStyles = themed(colors => StyleSheet.create({
   data: {marginTop: 10},
   profileRow: {flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 260},
   profileValue: {fontSize: 13.5, color: colors.secondary, flexShrink: 1},
+  browserList: {marginTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  browserRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  browserName: {flex: 1, fontSize: 13.5, color: colors.text},
   link: {flexDirection: 'row', alignItems: 'center', gap: 5},
   linkText: {fontSize: 14, color: colors.text},
   shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},

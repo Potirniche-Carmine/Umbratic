@@ -356,6 +356,40 @@ pub enum Theme {
     Dark,
 }
 
+/// Browser access through Playwright MCP: a global switch plus per-CLI switches.
+/// Defaults to off globally while keeping every CLI opted in so enabling the global switch activates all CLIs
+/// immediately without losing per-CLI choices when toggled off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserSettings {
+    pub enabled: bool,
+    pub claude: bool,
+    pub codex: bool,
+    pub antigravity: bool,
+    pub grok: bool,
+}
+
+impl Default for BrowserSettings {
+    fn default() -> Self {
+        Self { enabled: false, claude: true, codex: true, antigravity: true, grok: true }
+    }
+}
+
+impl BrowserSettings {
+    pub fn provider_enabled(&self, id: ProviderId) -> bool {
+        match id {
+            ProviderId::Claude => self.claude,
+            ProviderId::Codex => self.codex,
+            ProviderId::Antigravity => self.antigravity,
+            ProviderId::Grok => self.grok,
+        }
+    }
+
+    pub fn active_for(&self, id: ProviderId) -> bool {
+        self.enabled && self.provider_enabled(id)
+    }
+}
+
 /// What the person set in Settings. A field that was never stored has its value from `default`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -381,6 +415,8 @@ pub struct Settings {
     pub show_context: bool,
     /// Prevent idle system sleep while Umbratic is open.
     pub keep_awake: bool,
+    /// Browser access through Playwright MCP, globally and per CLI.
+    pub browser: BrowserSettings,
 }
 
 impl Settings {
@@ -446,6 +482,7 @@ impl Default for Settings {
             sidebar_width: None,
             show_context: false,
             keep_awake: false,
+            browser: BrowserSettings::default(),
         }
     }
 }
