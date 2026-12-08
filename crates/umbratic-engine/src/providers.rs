@@ -905,13 +905,14 @@ pub struct CompactReply {
     pub handoff: Option<String>,
 }
 
-/// The command line of a turn, and whether the prompt goes in on stdin.
-fn arguments(turn: &Turn) -> (Vec<String>, bool) {
+/// The command line of a turn, and what (if anything) goes in on stdin.
+fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
     let mut arguments: Vec<String> = Vec::new();
     let mut add = |words: &[&str]| arguments.extend(words.iter().map(|word| (*word).to_owned()));
     let model = (turn.model != DEFAULT && !turn.model.is_empty()).then_some(turn.model);
     let effort = (turn.effort != DEFAULT && plain(turn.effort)).then_some(turn.effort);
     let reasoning = effort.map(|effort| format!("model_reasoning_effort=\"{effort}\""));
+    let prompt_text = if turn.prompt.trim().is_empty() && !turn.images.is_empty() { "See attached image(s)." } else { turn.prompt };
     match turn.provider {
         ProviderId::Claude => {
             add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--permission-mode"]);
@@ -920,6 +921,9 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
                 Access::Auto => "auto",
                 Access::Full => "bypassPermissions",
             }]);
+            if !turn.images.is_empty() {
+                add(&["--input-format", "stream-json"]);
+            }
             if let Some(model) = model {
                 add(&["--model", model]);
             }
@@ -929,7 +933,23 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
             }
-            (arguments, true)
+            let stdin = if turn.images.is_empty() {
+                turn.prompt.to_owned()
+            } else {
+                let mut content = Vec::with_capacity(turn.images.len() + 1);
+                for image in turn.images {
+                    let data = encode_image(image)?;
+                    content.push(json!({
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": image.media_type, "data": data},
+                    }));
+                }
+                if !turn.prompt.trim().is_empty() {
+                    content.push(json!({"type": "text", "text": turn.prompt}));
+                }
+                format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": content}}))
+            };
+            Ok((arguments, Some(stdin)))
         }
         ProviderId::Codex => {
             add(&["exec", "--json", "--skip-git-repo-check", "--color", "never", "-c", "approval_policy=\"never\""]);
@@ -948,15 +968,37 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             if let Some(session) = turn.session {
                 add(&["resume", session]);
             }
+            for image in turn.images {
+                add(&["-i", &image.path]);
+            }
             add(&["-"]);
-            (arguments, true)
+            Ok((arguments, Some(prompt_text.to_owned())))
         }
         ProviderId::Antigravity => {
-            add(&["-p", turn.prompt, "--output-format", "stream-json"]);
+            let prompt = if turn.images.is_empty() {
+                turn.prompt.to_owned()
+            } else {
+                let list = turn.images.iter().map(|image| format!("- {}", image.path)).collect::<Vec<_>>().join("\n");
+                if turn.prompt.trim().is_empty() {
+                    format!("Attached image(s):\n{list}")
+                } else {
+                    format!("{}\n\nAttached image(s):\n{list}", turn.prompt)
+                }
+            };
+            add(&["-p", &prompt, "--output-format", "stream-json"]);
             match turn.access {
                 Access::Read => add(&["--mode", "plan", "--sandbox"]),
                 Access::Auto => add(&["--mode", "auto", "--sandbox"]),
                 Access::Full => add(&["--dangerously-skip-permissions"]),
+            }
+            let mut dirs = Vec::new();
+            for image in turn.images {
+                if let Some(dir) = Path::new(&image.path).parent().and_then(|parent| parent.to_str()) {
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                        add(&["--add-dir", dir]);
+                    }
+                }
             }
             if let Some(model) = model {
                 add(&["--model", model]);
@@ -967,11 +1009,23 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             if let Some(session) = turn.session {
                 add(&["--conversation", session]);
             }
-            (arguments, false)
+            Ok((arguments, None))
         }
         ProviderId::Grok => {
-            // One word with the prompt in it, so a prompt that starts with a dash is not read as an option.
-            add(&[&format!("--single={}", turn.prompt), "--output-format", "streaming-json"]);
+            if turn.images.is_empty() {
+                // One word with the prompt in it, so a prompt that starts with a dash is not read as an option.
+                add(&[&format!("--single={}", turn.prompt), "--output-format", "streaming-json"]);
+            } else {
+                let mut blocks = Vec::with_capacity(turn.images.len() + 1);
+                for image in turn.images {
+                    let data = encode_image(image)?;
+                    blocks.push(json!({"type": "image", "data": data, "mimeType": image.media_type}));
+                }
+                if !turn.prompt.trim().is_empty() {
+                    blocks.push(json!({"type": "text", "text": turn.prompt}));
+                }
+                add(&["--prompt-json", &Value::Array(blocks).to_string(), "--output-format", "streaming-json"]);
+            }
             // Headless, it refuses whatever would need a yes, so it is told to approve what its sandbox lets through.
             match turn.access {
                 Access::Read => add(&["--sandbox", "read-only"]),
@@ -988,9 +1042,14 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
             }
-            (arguments, false)
+            Ok((arguments, None))
         }
     }
+}
+
+fn encode_image(image: &MessageImage) -> Result<String, String> {
+    let bytes = std::fs::read(&image.path).map_err(|error| format!("Could not read attached image {}: {error}.", image.path))?;
+    Ok(crate::store::encode_base64(&bytes))
 }
 
 /// What a turn has said so far.
@@ -1684,10 +1743,10 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     if !turn.folder.is_dir() {
         return Err(format!("The folder {} is not there.", turn.folder.display()));
     }
-    let (arguments, prompt_on_stdin) = arguments(&turn);
+    let (arguments, stdin_payload) = arguments(&turn)?;
     let mut command = paths.command(&program);
     command.args(arguments).current_dir(turn.folder);
-    if prompt_on_stdin {
+    if stdin_payload.is_some() {
         command.stdin(Stdio::piped());
     }
     #[cfg(unix)]
@@ -1695,9 +1754,9 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let mut child = command.spawn().map_err(|error| format!("{} could not be started: {error}.", facts.name))?;
     let running = Running::of(&child);
 
-    if let Some(mut stdin) = child.stdin.take() {
+    if let (Some(mut stdin), Some(payload)) = (child.stdin.take(), stdin_payload) {
         // A CLI that exits before reading its prompt says why on its own; that is what gets reported.
-        let _ = stdin.write_all(turn.prompt.as_bytes()).await;
+        let _ = stdin.write_all(payload.as_bytes()).await;
     }
     let mut complaints = child.stderr.take().expect("stderr is piped");
     let complaints = tokio::spawn(async move {
@@ -1750,18 +1809,18 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
             let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[] };
-            let (arguments, prompt_on_stdin) = arguments(&turn);
+            let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = paths.command(&program);
             command.args(arguments).current_dir(folder);
-            if prompt_on_stdin {
+            if stdin_payload.is_some() {
                 command.stdin(Stdio::piped());
             }
             #[cfg(unix)]
             command.process_group(0);
             let mut child = command.spawn().map_err(|error| format!("{} could not start compaction: {error}.", facts.name))?;
             let running = Running::of(&child);
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(b"/compact").await;
+            if let (Some(mut stdin), Some(payload)) = (child.stdin.take(), stdin_payload) {
+                let _ = stdin.write_all(payload.as_bytes()).await;
             }
             let mut complaints = child.stderr.take().expect("stderr is piped");
             let complaints = tokio::spawn(async move {
@@ -2404,7 +2463,7 @@ mod tests {
     fn command_lines() {
         let folder = Path::new("/work");
         let turn = |provider, access, session| Turn { provider, model: "m", effort: DEFAULT, access, folder, session, prompt: "Do it.", images: &[] };
-        let line = |turn: Turn| arguments(&turn).0.join(" ");
+        let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
         assert_eq!(
             line(turn(ProviderId::Claude, Access::Auto, Some("s-1"))),
             "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --resume s-1"
@@ -2436,7 +2495,7 @@ mod tests {
     fn efforts() {
         let folder = Path::new("/work");
         let line =
-            |provider, effort| arguments(&Turn { provider, model: "m", effort, access: Access::Auto, folder, session: None, prompt: "Do it.", images: &[] }).0.join(" ");
+            |provider, effort| arguments(&Turn { provider, model: "m", effort, access: Access::Auto, folder, session: None, prompt: "Do it.", images: &[] }).unwrap().0.join(" ");
         assert_eq!(
             line(ProviderId::Claude, "xhigh"),
             "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --effort xhigh"
@@ -2451,6 +2510,47 @@ mod tests {
             "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --effort high"
         );
         assert!(!line(ProviderId::Codex, "high\" --oops").contains("oops"));
+    }
+
+    #[test]
+    fn image_inputs_for_every_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("shot.png");
+        let bytes = b"\x89PNG\r\n\x1a\ntest";
+        std::fs::write(&img_path, bytes).unwrap();
+        let images = [MessageImage { path: img_path.display().to_string(), media_type: "image/png".into() }];
+        let folder = Path::new("/work");
+        let turn = |provider, access, session, prompt| Turn { provider, model: "m", effort: DEFAULT, access, folder, session, prompt, images: &images };
+
+        let (claude_args, claude_stdin) = arguments(&turn(ProviderId::Claude, Access::Auto, None, "Check this")).unwrap();
+        assert!(claude_args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        let parsed: Value = serde_json::from_str(claude_stdin.as_deref().unwrap().trim()).unwrap();
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["content"][0]["type"], "image");
+        assert_eq!(parsed["message"]["content"][0]["source"]["media_type"], "image/png");
+        assert_eq!(parsed["message"]["content"][0]["source"]["data"], crate::store::encode_base64(bytes));
+        assert_eq!(parsed["message"]["content"][1]["text"], "Check this");
+
+        let (codex_args, codex_stdin) = arguments(&turn(ProviderId::Codex, Access::Read, Some("s-1"), "")).unwrap();
+        assert!(codex_args.windows(2).any(|w| w == ["-i", img_path.to_str().unwrap()]));
+        assert_eq!(codex_args.last().map(String::as_str), Some("-"));
+        assert_eq!(codex_stdin.as_deref(), Some("See attached image(s)."));
+
+        let (agy_args, agy_stdin) = arguments(&turn(ProviderId::Antigravity, Access::Read, None, "Look")).unwrap();
+        assert!(agy_stdin.is_none());
+        assert!(agy_args.windows(2).any(|w| w == ["--add-dir", dir.path().to_str().unwrap()]));
+        let prompt_arg = &agy_args[agy_args.iter().position(|a| a == "-p").unwrap() + 1];
+        assert!(prompt_arg.contains(img_path.to_str().unwrap()));
+
+        let (grok_args, grok_stdin) = arguments(&turn(ProviderId::Grok, Access::Auto, None, "Look")).unwrap();
+        assert!(grok_stdin.is_none());
+        let json_idx = grok_args.iter().position(|a| a == "--prompt-json").unwrap();
+        let blocks: Value = serde_json::from_str(&grok_args[json_idx + 1]).unwrap();
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["mimeType"], "image/png");
+        assert_eq!(blocks[0]["data"], crate::store::encode_base64(bytes));
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "Look");
     }
 
     #[test]
