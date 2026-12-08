@@ -474,7 +474,13 @@ pub fn context_window_for(provider: ProviderId, model: &str, catalog: &[Model]) 
         }
     }
     match provider {
-        ProviderId::Claude => 200_000,
+        ProviderId::Claude => {
+            if model.to_ascii_lowercase().contains("haiku") {
+                200_000
+            } else {
+                1_000_000
+            }
+        }
         ProviderId::Codex => 272_000,
         ProviderId::Antigravity => 1_000_000,
         ProviderId::Grok => 500_000,
@@ -1098,6 +1104,8 @@ struct Progress {
     grok_pending: Option<(String, Vec<Did>)>,
     /// The folder the turn works in. A path inside it is told from there.
     folder: PathBuf,
+    /// Requested model alias or id for this turn, used to match the main seat inside multi-model `modelUsage` maps.
+    model: String,
 }
 
 /// The most of a command's output that is kept: its end, where the result is.
@@ -1223,9 +1231,35 @@ fn u64_of(value: &Value, keys: &[&str]) -> u64 {
     keys.iter().find_map(|key| value[*key].as_u64()).unwrap_or(0)
 }
 
-/// Reads the first positive `contextWindow` reported inside a `modelUsage` object (Claude Code & Grok Build).
-fn model_usage_window(value: &Value) -> Option<u64> {
-    value.as_object()?.values().find_map(|entry| entry["contextWindow"].as_u64().filter(|&n| n > 0))
+/// Reads the primary model's `contextWindow` from a `modelUsage` object (Claude Code & Grok Build).
+/// When a CLI also invoked a smaller helper/sub-agent model (e.g. Haiku alongside Opus), matches `model_hint`
+/// first and otherwise picks the entry that consumed the most input tokens (not whichever key sorts first alphabetically).
+fn model_usage_window(value: &Value, model_hint: &str) -> Option<u64> {
+    let entries: Vec<(&str, u64, u64)> = value
+        .as_object()?
+        .iter()
+        .filter_map(|(name, entry)| {
+            let window = entry["contextWindow"].as_u64().filter(|&n| n > 0)?;
+            let tokens = u64_of(entry, &["inputTokens", "input_tokens"])
+                + u64_of(entry, &["cacheReadInputTokens", "cache_read_input_tokens"])
+                + u64_of(entry, &["cacheCreationInputTokens", "cache_creation_input_tokens"]);
+            Some((name.as_str(), window, tokens))
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let hint = model_hint.trim().to_ascii_lowercase();
+    if !hint.is_empty() && hint != DEFAULT {
+        if let Some((_, window, _)) = entries
+            .iter()
+            .filter(|(name, _, _)| name.to_ascii_lowercase().contains(&hint))
+            .max_by_key(|(_, window, tokens)| (*tokens, *window))
+        {
+            return Some(*window);
+        }
+    }
+    entries.iter().max_by_key(|(_, window, tokens)| (*tokens, *window)).map(|(_, window, _)| *window)
 }
 
 impl Progress {
@@ -1333,7 +1367,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             "result" => {
                 progress.session = text_of(&event["session_id"]).or(progress.session.take());
-                let window = model_usage_window(&event["modelUsage"]);
+                let window = model_usage_window(&event["modelUsage"], &progress.model);
                 if let Some(window) = window {
                     progress.record_window(window);
                 }
@@ -1565,7 +1599,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             "end" => {
                 progress.session = text_of(&event["sessionId"]).or(progress.session.take());
-                let window = model_usage_window(&event["modelUsage"]);
+                let window = model_usage_window(&event["modelUsage"], &progress.model);
                 if let Some(window) = window {
                     progress.record_window(window);
                 }
@@ -1783,7 +1817,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         text
     });
 
-    let mut progress = Progress { folder: turn.folder.to_owned(), ..Progress::default() };
+    let mut progress = Progress { folder: turn.folder.to_owned(), model: turn.model.to_owned(), ..Progress::default() };
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
@@ -1846,7 +1880,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
                 let _ = complaints.read_to_string(&mut text).await;
                 text
             });
-            let mut progress = Progress { folder: folder.to_owned(), ..Progress::default() };
+            let mut progress = Progress { folder: folder.to_owned(), model: model.to_owned(), ..Progress::default() };
             let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
             let drain = async {
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -2609,13 +2643,18 @@ mod tests {
                 }}),
                 json!({"type": "result", "session_id": "s-1", "result": "Done.",
                     "usage": {"input_tokens": 99_999},
-                    "modelUsage": {"claude-opus": {"contextWindow": 1_000_000}}}),
+                    "modelUsage": {
+                        "claude-haiku-4-5": {"contextWindow": 200_000, "inputTokens": 400},
+                        "claude-opus-4-6": {"contextWindow": 1_000_000, "inputTokens": 1200, "cacheReadInputTokens": 45_000}
+                    }}),
             ],
         );
         assert_eq!(
             claude.last_usage,
             Some(TurnUsage { context_tokens: 48_000, cached_tokens: 45_000, context_window: Some(1_000_000) })
         );
+        assert_eq!(context_window_for(ProviderId::Claude, "opus", &[]), 1_000_000);
+        assert_eq!(context_window_for(ProviderId::Claude, "haiku", &[]), 200_000);
 
         let (compacted, _) = feed(
             ProviderId::Claude,
@@ -2657,6 +2696,7 @@ mod tests {
         ];
         assert_eq!(context_window_for(ProviderId::Codex, "gpt-big", &catalog), 500_000);
         assert_eq!(context_window_for(ProviderId::Codex, DEFAULT, &catalog), 272_000);
-        assert_eq!(context_window_for(ProviderId::Claude, DEFAULT, &[]), 200_000);
+        assert_eq!(context_window_for(ProviderId::Claude, DEFAULT, &[]), 1_000_000);
+        assert_eq!(context_window_for(ProviderId::Claude, "haiku", &[]), 200_000);
     }
 }

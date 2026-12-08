@@ -76,6 +76,9 @@ pub struct Engine {
     extensions: Mutex<HashMap<ProviderId, Kept>>,
     /// Live context-window usage of each workstream's lead CLI session, kept in memory only.
     contexts: Mutex<HashMap<String, KeptContext>>,
+    /// Most recently observed context window per `(provider, model)` reported directly by a CLI, so new turns and
+    /// workstreams start with the true capacity instead of jumping between fallback and reported windows.
+    observed_windows: Mutex<HashMap<(ProviderId, String), u64>>,
     /// One-shot compaction summary to prepend to the lead's next fresh session (used when a CLI compacts by handoff).
     handoffs: Mutex<HashMap<String, String>>,
 }
@@ -238,6 +241,7 @@ impl Engine {
             asked: Mutex::default(),
             extensions: Mutex::default(),
             contexts: Mutex::default(),
+            observed_windows: Mutex::default(),
             handoffs: Mutex::default(),
         }))
     }
@@ -302,9 +306,18 @@ impl Engine {
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
+        if let Some(&observed) = held(&self.observed_windows).get(&(provider, model.to_owned())) {
+            return observed;
+        }
         let providers = held(&self.providers);
         let catalog = providers.iter().find(|known| known.id == provider).map(|known| known.models.as_slice()).unwrap_or_default();
         providers::context_window_for(provider, model, catalog)
+    }
+
+    fn remember_window(&self, provider: ProviderId, model: &str, window: u64) {
+        if window > 0 {
+            held(&self.observed_windows).insert((provider, model.to_owned()), window);
+        }
     }
 
     fn emit_context(&self, workstream_id: &str, context: &ContextUsage) {
@@ -318,6 +331,9 @@ impl Engine {
     }
 
     fn record_lead_usage(&self, workstream_id: &str, lead: &Agent, reported: TurnUsage) {
+        if let Some(window) = reported.context_window.filter(|w| *w > 0) {
+            self.remember_window(lead.provider, &lead.model, window);
+        }
         let fallback_window = self.context_window(lead.provider, &lead.model);
         let updated = {
             let mut map = held(&self.contexts);
@@ -356,6 +372,7 @@ impl Engine {
         let connected_list = connected(&providers);
         let handoffs = held(&self.handoffs);
         let contexts = held(&self.contexts);
+        let observed_windows = held(&self.observed_windows);
         let workstreams: Vec<Workstream> = data
             .workstreams
             .iter()
@@ -364,7 +381,10 @@ impl Engine {
                 let seated_agents = agents(&team, providers::agent_name);
                 let context = seated_agents.first().map(|lead| {
                     let catalog = providers.iter().find(|known| known.id == lead.provider).map(|known| known.models.as_slice()).unwrap_or_default();
-                    let fallback_window = providers::context_window_for(lead.provider, &lead.model, catalog);
+                    let fallback_window = observed_windows
+                        .get(&(lead.provider, lead.model.clone()))
+                        .copied()
+                        .unwrap_or_else(|| providers::context_window_for(lead.provider, &lead.model, catalog));
                     let has_session = data.lead_sessions.get(&stored.id).is_some_and(|provider| provider == lead.provider.as_str())
                         || handoffs.contains_key(&stored.id);
                     if let Some(kept) = contexts.get(&stored.id) {
@@ -397,6 +417,7 @@ impl Engine {
                 }
             })
             .collect();
+        drop(observed_windows);
         drop(contexts);
         drop(handoffs);
         let current = data.current.as_ref().filter(|id| workstreams.iter().any(|workstream| &workstream.id == *id)).cloned();

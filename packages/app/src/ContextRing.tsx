@@ -56,6 +56,8 @@ export const ContextRing = memo(function ContextRing({
   }, [active, pulse]);
 
   const size = Math.round(Math.max(MIN_SIZE, Math.min(MAX_SIZE, viewport.width / 32)));
+  const stroke = Math.max(2.6, size * (3.2 / 32));
+  const fillFraction = context.compacting ? 0.28 : context.used > 0 ? Math.max(0.05, pct / 100) : 0;
   const canAct = context.hasSession && !working && !context.compacting;
 
   const toggle = () => {
@@ -69,28 +71,28 @@ export const ContextRing = memo(function ContextRing({
       ? `Lead context · ${pct}% (${formatTokens(context.used)} / ${formatTokens(context.window)})`
       : 'Lead context · Fresh session';
 
+  const button = <Hoverable accessibilityRole="button" accessibilityLabel={tipText} accessibilityState={{expanded: !!anchor}}
+    onPress={toggle}
+    style={({hovered, pressed}) => [
+      styles.ring,
+      {width: size, height: size, borderRadius: size / 2},
+      (hovered || anchor) && {backgroundColor: colors.fill},
+      pressed && {opacity: 0.78},
+    ]}>
+    <Animated.View style={[StyleSheet.absoluteFill, {opacity: active ? pulse : 1}]}>
+      <ProgressRing size={size} stroke={stroke} fraction={fillFraction}
+        color={context.compacting ? colors.secondary : ringColor} trackColor={colors.hairline} />
+    </Animated.View>
+    {context.compacting && (
+      <Spin active><Icon name="refresh" size={Math.round(size * 0.38)} color={colors.secondary} stroke={2} /></Spin>
+    )}
+  </Hoverable>;
+
   return <View style={styles.corner}>
     <View ref={ringRef} collapsable={false}>
-      <Tip text={tipText}>
-        <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel={tipText} accessibilityState={{expanded: !!anchor}}
-          onPress={toggle}
-          style={({hovered, pressed}) => [
-            styles.ring,
-            {width: size, height: size, borderRadius: size / 2},
-            (hovered || anchor) && {backgroundColor: colors.fill},
-            pressed && {opacity: 0.78},
-          ]}>
-          <Animated.View style={[StyleSheet.absoluteFill, {opacity: active ? pulse : 1}]}>
-            <ProgressRing size={size} fraction={context.compacting ? 0.28 : pct / 100}
-              color={context.compacting ? colors.secondary : ringColor} trackColor={colors.hairline} />
-          </Animated.View>
-          {context.compacting && (
-            <Spin active><Icon name="refresh" size={Math.round(size * 0.38)} color={colors.secondary} stroke={2} /></Spin>
-          )}
-        </Hoverable>
-      </Tip>
+      {anchor ? button : <Tip text={tipText}>{button}</Tip>}
     </View>
-    {anchor && <Popover anchor={anchor} width={CARD} left offset={10} label="Lead context" onClose={() => setAnchor(null)}>
+    {anchor && <Popover anchor={anchor} width={CARD} left offset={10} instant label="Lead context" onClose={() => setAnchor(null)}>
       <View style={styles.card}>
         <View style={styles.head}>
           <Text selectable={false} style={styles.title}>Lead context</Text>

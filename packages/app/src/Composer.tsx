@@ -258,8 +258,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   }, [savedWidth, resizingX]);
   const shownHeight = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, height));
   const ring = !!showContext && !!workstream.context && !!onCompact && !!onNewSession;
-  // The ring's corner (18 from the edge, 32 wide, 16 clear of the box) is kept free on both sides, so the box stays centred.
-  const side = ring ? 18 + 32 + 16 : 16;
+  const ringSize = Math.round(Math.max(26, Math.min(38, viewport.width / 32)));
+  // The ring's corner (18 from the edge, scaled ring width, 16 clear of the box) is kept free on both sides, so the box stays centred.
+  const side = ring ? 18 + ringSize + 16 : 16;
   const trayAvailable = trayWidth || viewport.width;
   const minBoxWidth = Math.min(MIN_COMPOSER_WIDTH, Math.max(300, trayAvailable - 2 * side));
   const maxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(minBoxWidth, trayAvailable - 2 * side - 4));
