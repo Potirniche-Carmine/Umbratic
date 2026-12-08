@@ -174,9 +174,9 @@ export function release(options, dependencies = {}) {
     : unsignedEnvironment;
   if (!signed && options.publish) log(mac ? 'These Mac packages are not signed; macOS will refuse to open them on other Macs.'
     : 'These Windows packages are not signed; Windows will warn people who download them.');
-  const staging = join(root, 'build', `release-${options.version}-${Date.now()}`);
+  const staging = join(root, 'dist/.release-staging', `${options.version}-${Date.now()}`);
   mkdirSync(staging, {recursive: true});
-  const stamp = target => join(root, 'build/release-stamps', `${target}.json`);
+  const stamp = target => join(root, 'dist/.release-stamps', `${target}.json`);
   const identity = JSON.stringify({version: options.version, commit, signed});
   targets.forEach((target, index) => {
     if (options.skipBuild) {
@@ -184,7 +184,7 @@ export function release(options, dependencies = {}) {
     } else {
       log(`Building ${target}…`);
       buildTarget(target, index === 0, {root, run, staging, signing, signed});
-      mkdirSync(join(root, 'build/release-stamps'), {recursive: true});
+      mkdirSync(join(root, 'dist/.release-stamps'), {recursive: true});
       writeFileSync(stamp(target), identity);
     }
   });
