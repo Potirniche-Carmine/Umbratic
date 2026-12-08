@@ -161,8 +161,8 @@ export function onReturn(back: () => void): () => void {
 
 /** A key pressed in a view: Shift, and Mod (⌘ on a Mac, Ctrl elsewhere) as the platform reports them. */
 export type KeyInfo = {key: string; shift: boolean; mod: boolean};
-/** A key a view wants: by name, or by name with Mod held ("Mod+Enter" sends when Enter makes a new line). */
-export type WantedKey = string | {key: string; mod: true};
+/** A key a view wants: by name, or by name with Mod or Shift held ("Mod+Enter" sends when Enter makes a new line). */
+export type WantedKey = string | {key: string; mod?: true; shift?: true};
 
 type NativeKey = {nativeEvent: {key?: string; code?: string; shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean}};
 
@@ -174,7 +174,9 @@ type NativeKey = {nativeEvent: {key?: string; code?: string; shiftKey?: boolean;
 export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean): object {
   if (macos) {
     return {
-      keyDownEvents: keys.map(key => (typeof key === 'string' ? {key} : {key: key.key, metaKey: true})),
+      keyDownEvents: keys.map(key => (typeof key === 'string'
+        ? {key}
+        : {key: key.key, ...(key.mod ? {metaKey: true} : {}), ...(key.shift ? {shiftKey: true} : {})})),
       onKeyDown: (event: NativeKey) => { handler(pressedKey(event)); },
     };
   }
@@ -182,10 +184,12 @@ export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean):
     return {
       keyDownEvents: keys.map(key => (typeof key === 'string'
         ? {code: key, handledEventPhase: 1}
-        : {code: key.key, ctrlKey: true, handledEventPhase: 1})),
+        : {code: key.key, ...(key.mod ? {ctrlKey: true} : {}), ...(key.shift ? {shiftKey: true} : {}), handledEventPhase: 1})),
       onKeyDownCapture: (event: NativeKey) => {
         const info = pressedKey(event);
-        const wanted = keys.some(key => (typeof key === 'string' ? key === info.key && !info.mod && !info.shift : key.key === info.key && info.mod && !info.shift));
+        const wanted = keys.some(key => (typeof key === 'string'
+          ? key === info.key && !info.mod && !info.shift
+          : key.key === info.key && !!key.mod === info.mod && !!key.shift === info.shift));
         if (wanted) handler(info);
       },
     };
@@ -194,7 +198,9 @@ export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean):
     return {
       onKeyDown: (event: {key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; preventDefault(): void; stopPropagation(): void}) => {
         const mod = event.metaKey || event.ctrlKey;
-        const wanted = keys.some(key => (typeof key === 'string' ? key === event.key : key.key === event.key && mod));
+        const wanted = keys.some(key => (typeof key === 'string'
+          ? key === event.key
+          : key.key === event.key && (!key.mod || mod) && (!key.shift || event.shiftKey)));
         if (wanted && handler({key: event.key, shift: event.shiftKey, mod})) { event.preventDefault(); event.stopPropagation(); }
       },
     };

@@ -209,6 +209,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const caretRef = useRef(draft.length);
+  const selectionRef = useRef({start: draft.length, end: draft.length});
+  const pendingWebCursorRef = useRef<number | null>(null);
   /** Set when Enter has sent, so the newline a native field may still insert after it is dropped. */
   const sent = useRef(false);
   const stopDictationRef = useRef<(() => void) | null>(null);
@@ -234,7 +236,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // measure TextInput natively in Yoga via minHeight/maxHeight in the same layout pass.
   useLayoutEffect(() => {
     if (!web) return;
-    const node = input.current as unknown as {scrollHeight?: number; scrollTop?: number; style?: {height: string; overflowY: string}} | null;
+    const node = input.current as unknown as {
+      scrollHeight?: number; scrollTop?: number; style?: {height: string; overflowY: string};
+      selectionStart?: number; selectionEnd?: number; setSelectionRange?: (start: number, end: number) => void;
+    } | null;
     if (!node || typeof node.scrollHeight !== 'number' || !node.style) return;
     const prevScroll = node.scrollTop ?? 0;
     node.style.height = '0px';
@@ -243,6 +248,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     node.style.height = `${next}px`;
     node.style.overflowY = measured > MAX_HEIGHT ? 'auto' : 'hidden';
     if (measured > MAX_HEIGHT && typeof node.scrollTop === 'number') node.scrollTop = prevScroll;
+    if (pendingWebCursorRef.current !== null) {
+      const cursor = pendingWebCursorRef.current;
+      pendingWebCursorRef.current = null;
+      if (typeof node.setSelectionRange === 'function') node.setSelectionRange(cursor, cursor);
+      else if ('selectionStart' in node) { node.selectionStart = cursor; node.selectionEnd = cursor; }
+    }
     setHeight(prev => (prev === next ? prev : next));
   }, [draft, shownWidth]);
 
@@ -348,16 +359,34 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   const applyCursor = (cursor: number) => {
     caretRef.current = cursor;
+    selectionRef.current = {start: cursor, end: cursor};
     if (web) {
-      requestAnimationFrame(() => {
-        const node = input.current as (TextInput & {selectionStart?: number; selectionEnd?: number; setSelectionRange?: (start: number, end: number) => void}) | null;
-        if (!node) return;
-        if (typeof node.setSelectionRange === 'function') node.setSelectionRange(cursor, cursor);
-        else if ('selectionStart' in node) { node.selectionStart = cursor; node.selectionEnd = cursor; }
-      });
+      pendingWebCursorRef.current = cursor;
     } else {
       setSelection({start: cursor, end: cursor});
     }
+  };
+
+  const insertNewline = () => {
+    const prev = draftRef.current;
+    const start = Math.max(0, Math.min(prev.length, selectionRef.current.start));
+    const end = Math.max(start, Math.min(prev.length, selectionRef.current.end));
+    const nl = windows ? '\r' : '\n';
+    const base = start === end ? prev : prev.slice(0, start) + prev.slice(end);
+    const rawNext = prev.slice(0, start) + nl + prev.slice(end);
+    const edited = continueMarkdownList(base, rawNext, start);
+    const nextText = edited ? edited.text : rawNext;
+    const nextCursor = edited ? edited.cursor : start + 1;
+    if (dictating) {
+      dictationBaseRef.current = nextText;
+      dictationFinalRef.current = '';
+      dictationInterimRef.current = '';
+    }
+    draftRef.current = nextText;
+    caretRef.current = nextCursor;
+    selectionRef.current = {start: nextCursor, end: nextCursor};
+    setDraft(nextText);
+    if (nextCursor !== nextText.length || web) applyCursor(nextCursor);
   };
 
   const stopDictation = useCallback(() => {
@@ -400,6 +429,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     sent.current = true;
     draftRef.current = '';
     caretRef.current = 0;
+    selectionRef.current = {start: 0, end: 0};
+    pendingWebCursorRef.current = null;
     setSelection(undefined);
     setDraft('');
     setHeight(MIN_HEIGHT);
@@ -480,7 +511,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   /** Returns true for a key it used. */
   const onKey = ({key, shift, mod}: KeyInfo): boolean => {
-    if (key === 'Enter' && (sendWithEnter ? !shift && !mod : mod)) { send(); return true; }
+    if (key === 'Enter') {
+      if (sendWithEnter ? !shift && !mod : mod) { send(); return true; }
+      if (!mod && (sendWithEnter ? shift : true)) { insertNewline(); return true; }
+    }
     if (key === 'Escape') return pressEscape();
     return false;
   };
@@ -488,8 +522,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (desktop) return;
     if (onKey(pressedKey(event as unknown as {nativeEvent: {key: string; shiftKey?: boolean}}))) event.preventDefault();
   };
-  const enter: WantedKey = sendWithEnter ? 'Enter' : {key: 'Enter', mod: true};
-  const desktopKeys = desktop ? keyProps(['Escape', enter], onKey) : {};
+  const wantedKeys: WantedKey[] = sendWithEnter
+    ? ['Escape', 'Enter', {key: 'Enter', shift: true}]
+    : ['Escape', {key: 'Enter', mod: true}, 'Enter', {key: 'Enter', shift: true}];
+  const desktopKeys = desktop ? keyProps(wantedKeys, onKey) : {};
 
   const closeTeam = useCallback(() => setTeamAnchor(null), []);
   const closePlus = useCallback(() => setPlusAnchor(null), []);
@@ -527,7 +563,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
         accessibilityLabel="Message to the lead"
         selection={selection}
-        onSelectionChange={event => { caretRef.current = event.nativeEvent.selection.end; if (selection) setSelection(undefined); }}
+        onSelectionChange={event => {
+          selectionRef.current = event.nativeEvent.selection;
+          caretRef.current = event.nativeEvent.selection.end;
+          if (selection) setSelection(undefined);
+        }}
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         onKeyPress={onKeyPress} {...desktopKeys}
         scrollEnabled={desktop || shownHeight >= MAX_HEIGHT}
