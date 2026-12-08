@@ -27,7 +27,8 @@ const providerOf = (id: ProviderId) => PROVIDERS.find(item => item.id === id)!;
 
 function seat(id: ProviderId, strong: boolean, speed: Speed): Seat {
   const models = providerOf(id).models;
-  const wanted = strong ? [STRONGEST[id], EVERYDAY[id]] : [EVERYDAY[id], STRONGEST[id]];
+  const useStrong = strong && (id !== 'claude' || speed === 'thorough');
+  const wanted = useStrong ? [STRONGEST[id], EVERYDAY[id]] : [EVERYDAY[id], STRONGEST[id]];
   const model = wanted.map(name => models.find(item => item.id === name)).find(Boolean) ?? models[0];
   const effort = SPEED[speed].find(level => model.efforts.includes(level)) ?? model.efforts[0] ?? 'default';
   return {provider: id, model: model.id, effort};

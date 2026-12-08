@@ -17,7 +17,7 @@ function provider(id: ProviderId, name: string, agent: string, cli: string, mode
 
 export const PROVIDERS: Provider[] = [
   provider('claude', 'Claude Code', 'Claude', 'claude', [
-    model('opus', 'Opus', efforts('low', 'medium', 'high', 'xhigh', 'max')),
+    model('opus', 'Opus 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max')),
     model('fable', 'Fable', efforts('low', 'medium', 'high', 'xhigh', 'max')),
     model('sonnet', 'Sonnet', efforts('low', 'medium', 'high', 'xhigh', 'max')),
     model('haiku', 'Haiku', efforts('low', 'medium', 'high', 'xhigh', 'max')),
@@ -269,7 +269,7 @@ export type Start = {id: string; folder: string; name: string; past: Past[]; unr
 const discountCode: Script = {
   lead: {
     does: [tool('Reading src/checkout/Checkout.tsx'), tool('Searching for "discount"', 'rg -n "discount" src'), output('src/server/orders.ts:42:  // TODO: discounts')],
-    says: 'Two parts, so two workers: @worker-1 builds the field in checkout, and @worker-2 checks the code on the server so nobody can make one up. The reviewer checks both before I come back to you.',
+    says: '@You Two parts, so two workers: @worker-1 builds the field in checkout, and @worker-2 checks the code on the server so nobody can make one up. The reviewer checks both before I come back to you.',
   },
   tasks: {
     'worker-1': 'Add a discount code field to the checkout page, under the order summary. Show the new total as soon as a valid code is applied, and a short message when it is not. Call `POST /api/discounts/check`, which @worker-2 is writing: it takes `{code}` and answers `{valid, percentOff}`.',
@@ -295,7 +295,7 @@ const discountCode: Script = {
   },
   answer: {
     does: [],
-    says: 'Done. Checkout has a discount code field.\n\n- **In checkout:** the field sits under the order summary and the total changes as soon as a code applies (`src/checkout/DiscountField.tsx`).\n- **On the server:** the discount is applied again when the order is placed, so the price never comes from the browser (`src/server/discounts.ts`).\n- **Checked:** the reviewer ran all 58 tests. They pass.',
+    says: '@You Done. Checkout has a discount code field.\n\n- **In checkout:** the field sits under the order summary and the total changes as soon as a code applies (`src/checkout/DiscountField.tsx`).\n- **On the server:** the discount is applied again when the order is placed, so the price never comes from the browser (`src/server/discounts.ts`).\n- **Checked:** the reviewer ran all 58 tests. They pass.',
   },
 };
 
@@ -306,7 +306,7 @@ export const receipt: Script = {
   lead: {
     does: [tool('Reading src/server/payments/webhook.ts'), tool('Searching for "sendEmail"', 'rg -n "sendEmail" src'),
       output('src/server/email.ts:8:export async function sendEmail(to: string, subject: string, html: string) {')],
-    says: 'There is already a `sendEmail` helper, so this is two small tasks. @worker-1 designs the receipt and @worker-2 sends it when the payment comes in.',
+    says: '@You There is already a `sendEmail` helper, so this is two small tasks. @worker-1 designs the receipt and @worker-2 sends it when the payment comes in.',
   },
   tasks: {
     'worker-1': 'Create the receipt email in `emails/receipt.tsx`: the logo, the order number, each item with its quantity and price, the discount when there is one, and the total. Plain, and easy to read on a phone.',
@@ -338,7 +338,7 @@ export const receipt: Script = {
   },
   answer: {
     does: [],
-    says: 'Done. Customers get a receipt by email as soon as their payment goes through.\n\n- **The email:** `emails/receipt.tsx` lists each item, the discount and the total, in one column for phones.\n- **When it goes out:** as the payment comes in (`src/server/payments/webhook.ts`).\n- **Caught in review:** payment providers can send the same event twice, which would have sent two receipts. Worker 2 made it send once, with a test that proves it.\n\nAll 62 tests pass.',
+    says: '@You Done. Customers get a receipt by email as soon as their payment goes through.\n\n- **The email:** `emails/receipt.tsx` lists each item, the discount and the total, in one column for phones.\n- **When it goes out:** as the payment comes in (`src/server/payments/webhook.ts`).\n- **Caught in review:** payment providers can send the same event twice, which would have sent two receipts. Worker 2 made it send once, with a test that proves it.\n\nAll 62 tests pass.',
   },
 };
 
@@ -354,7 +354,7 @@ export function search(choice: string): Script {
   if (/filter/i.test(choice)) {
     return {lead: {
       does: [tool('Editing src/products/list.ts'), tool('Running npm test -- products', 'npm test -- products'), output('      Tests  9 passed (9)')],
-      says: 'A filter is small enough that I made it myself: the product list now has a box that narrows it by name as you type (`src/products/list.ts`). Nine tests pass.\n\nAt 2,140 products it takes about a third of a second per key. If that starts to feel slow, ask for full-text search and the team will swap it in.',
+      says: '@You A filter is small enough that I made it myself: the product list now has a box that narrows it by name as you type (`src/products/list.ts`). Nine tests pass.\n\nAt 2,140 products it takes about a third of a second per key. If that starts to feel slow, ask for full-text search and the team will swap it in.',
     }};
   }
   const hosted = /hosted|service/i.test(choice);
@@ -362,8 +362,8 @@ export function search(choice: string): Script {
     lead: {
       does: [tool('Reading src/layout/Header.tsx')],
       says: hosted
-        ? 'A hosted service it is. @worker-1 puts the search behind one small module, so your key is the only thing to add, and @worker-2 builds the search box.'
-        : 'SQLite full-text search it is. @worker-1 builds the index and @worker-2 the search box.',
+        ? '@You A hosted service it is. @worker-1 puts the search behind one small module, so your key is the only thing to add, and @worker-2 builds the search box.'
+        : '@You SQLite full-text search it is. @worker-1 builds the index and @worker-2 the search box.',
     },
     tasks: {
       'worker-1': hosted
@@ -391,7 +391,7 @@ export function search(choice: string): Script {
     },
     answer: {
       does: [],
-      says: `Done. The shop has search.\n\n- **In the header:** results show after two letters, with photo, name and price (\`src/search/SearchBox.tsx\`).\n- **Fast:** it finds a product among 2,140 in about 4 ms${hosted ? ', on SQLite until you add `SEARCH_API_KEY`' : ', with nothing new to run'} (\`src/search/index.ts\`).\n- **Checked:** the reviewer tried typos, a renamed product and an empty search. All 69 tests pass.`,
+      says: `@You Done. The shop has search.\n\n- **In the header:** results show after two letters, with photo, name and price (\`src/search/SearchBox.tsx\`).\n- **Fast:** it finds a product among 2,140 in about 4 ms${hosted ? ', on SQLite until you add `SEARCH_API_KEY`' : ', with nothing new to run'} (\`src/search/index.ts\`).\n- **Checked:** the reviewer tried typos, a renamed product and an empty search. All 69 tests pass.`,
     },
   };
 }
@@ -399,7 +399,7 @@ export function search(choice: string): Script {
 const cartBug: Script = {
   lead: {
     does: [tool('Reading src/cart/total.ts')],
-    says: 'Sounds like one product is counted twice. @worker-1 finds it and fixes it, with a test that would have caught it.',
+    says: '@You Sounds like one product is counted twice. @worker-1 finds it and fixes it, with a test that would have caught it.',
   },
   tasks: {'worker-1': 'The cart total is wrong when the same product is in the cart twice. Find out why in `src/cart/total.ts`, fix it, and add a test that fails on the old code.'},
   workers: {
@@ -416,21 +416,21 @@ const cartBug: Script = {
   },
   answer: {
     does: [],
-    says: 'Fixed. Adding a product that is already in the cart now raises its quantity instead of adding a second line, so the total is right (`src/cart/total.ts`).\n\nA new test in `tests/cart-total.test.ts` adds a product twice, and the reviewer checked that it fails on the old code.',
+    says: '@You Fixed. Adding a product that is already in the cart now raises its quantity instead of adding a second line, so the total is right (`src/cart/total.ts`).\n\nA new test in `tests/cart-total.test.ts` adds a product twice, and the reviewer checked that it fails on the old code.',
   },
 };
 
 const offlineQuestion: Script = {
   lead: {
     does: [tool('Reading app/maps/offline.ts'), tool('Searching for "saveTrail"', 'rg -n "saveTrail" app'), output('app/screens/TrailScreen.tsx:88:        onPress={() => saveTrail(trail)}')],
-    says: 'When someone taps **Save for offline** on a trail, `app/maps/offline.ts` downloads the map tiles that cover it, at zoom 12 to 16, and keeps them on the phone. With no signal the map draws from those.\n\nTwo gaps: nothing removes old trails, so the tiles add up, and there is no progress while it saves. Say the word and the team will take either.',
+    says: '@You When someone taps **Save for offline** on a trail, `app/maps/offline.ts` downloads the map tiles that cover it, at zoom 12 to 16, and keeps them on the phone. With no signal the map draws from those.\n\nTwo gaps: nothing removes old trails, so the tiles add up, and there is no progress while it saves. Say the word and the team will take either.',
   },
 };
 
 const onboarding: Script = {
   lead: {
     does: [tool('Reading app/App.tsx'), tool('Reading app/permissions.ts')],
-    says: 'Starting two workers: @worker-1 builds the three screens and @worker-2 asks for location after the last one, with a way on if the person says no.',
+    says: '@You Starting two workers: @worker-1 builds the three screens and @worker-2 asks for location after the last one, with a way on if the person says no.',
   },
   tasks: {
     'worker-1': 'Build the first-run screens in `app/onboarding/Welcome.tsx`: three swipes that say what the app does (find a trail, follow it, the map works with no signal), with dots and a Skip. Show them once.',
@@ -455,7 +455,7 @@ const onboarding: Script = {
   },
   answer: {
     does: [],
-    says: 'Done. New hikers see three screens (find a trail, follow it, the map works with no signal) and then a short page that asks for location (`app/onboarding/Welcome.tsx`).\n\nIf they say no, the app still works, and the trail screen offers **Turn on location** later. All 41 tests pass.',
+    says: '@You Done. New hikers see three screens (find a trail, follow it, the map works with no signal) and then a short page that asks for location (`app/onboarding/Welcome.tsx`).\n\nIf they say no, the app still works, and the trail screen offers **Turn on location** later. All 41 tests pass.',
   },
 };
 
@@ -485,22 +485,22 @@ export function anything(body: string, folder: {id: string; name: string}): Scri
   const asked = body.trim().replace(/\s+/g, ' ');
   const quoted = asked.length > 90 ? `${asked.slice(0, 87).trimEnd()}…` : asked;
   if (!asked) {
-    return {lead: {does: [], says: `I have the picture. Tell me what you would like done with it in ${folder.name}, and I will put the team on it.`}};
+    return {lead: {does: [], says: `@You I have the picture. Tell me what you would like done with it in ${folder.name}, and I will put the team on it.`}};
   }
   if (GREETING.test(asked)) {
-    return {lead: {does: [], says: `Hi! Tell me what to build or fix in ${folder.name}, and I will put the team on it.`}};
+    return {lead: {does: [], says: `@You Hi! Tell me what to build or fix in ${folder.name}, and I will put the team on it.`}};
   }
   if (ASKING.test(asked)) {
     return {lead: {
       does: [tool('Reading README.md'), tool('Searching the folder', 'rg --files | head -200')],
-      says: `A question like this I answer myself, without starting the team: I read the code and reply.\n\n*In this demo the folder is a sample, so there is nothing real to read. In Umbratic, I would answer from your own code.*`,
+      says: `@You A question like this I answer myself, without starting the team: I read the code and reply.\n\n*In this demo the folder is a sample, so there is nothing real to read. In Umbratic, I would answer from your own code.*`,
     }};
   }
   const {code, tests} = place(folder.id);
   return {
     lead: {
       does: [tool('Reading README.md'), tool(`Reading ${code}`)],
-      says: '@worker-1 makes the change and @worker-2 writes the tests for it. The reviewer checks both before I come back to you.',
+      says: '@You @worker-1 makes the change and @worker-2 writes the tests for it. The reviewer checks both before I come back to you.',
     },
     tasks: {
       'worker-1': `${asked}\n\nMake the change in \`${code}\` and whatever it touches, in the style of the code around it. Say what you changed.`,
@@ -522,7 +522,7 @@ export function anything(body: string, folder: {id: string; name: string}): Scri
     },
     answer: {
       does: [],
-      says: `Done: “${quoted}”\n\n- **The change:** \`${code}\`\n- **The tests:** \`${tests}\`, and all 54 pass.\n- **Checked:** the reviewer read the change and ran the suite.\n\n*In this demo the folder and the work are samples. In Umbratic, the team does this in your own folder, with the CLIs you are signed in to.*`,
+      says: `@You Done: “${quoted}”\n\n- **The change:** \`${code}\`\n- **The tests:** \`${tests}\`, and all 54 pass.\n- **Checked:** the reviewer read the change and ran the suite.\n\n*In this demo the folder and the work are samples. In Umbratic, the team does this in your own folder, with the CLIs you are signed in to.*`,
     },
   };
 }
