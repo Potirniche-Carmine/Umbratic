@@ -270,7 +270,7 @@ impl Engine {
             paths: tokio::sync::OnceCell::new(),
             providers: Mutex::new(Vec::new()),
             newest: Mutex::default(),
-            events: broadcast::channel(2048).0,
+            events: broadcast::channel(256).0,
             runs: Mutex::default(),
             activity: Mutex::default(),
             turns: Mutex::default(),
@@ -430,6 +430,69 @@ impl Engine {
         self.emit_context(workstream_id, &updated);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_workstream(
+        stored: &crate::store::StoredWorkstream,
+        data: &crate::store::SnapshotData,
+        providers: &[Provider],
+        connected_list: &[auto::Connected<'_>],
+        working: bool,
+        handoffs: &HashMap<String, String>,
+        contexts: &HashMap<String, KeptContext>,
+        observed_windows: &HashMap<(ProviderId, String), u64>,
+    ) -> Workstream {
+        let team = auto::seated(&stored.team, connected_list, data.settings.max_workers);
+        let seated_agents = agents(&team, providers::agent_name);
+        let context = seated_agents.first().map(|lead| {
+            let catalog = providers.iter().find(|known| known.id == lead.provider).map(|known| known.models.as_slice()).unwrap_or_default();
+            let fallback_window = observed_windows
+                .get(&(lead.provider, lead.model.clone()))
+                .copied()
+                .unwrap_or_else(|| providers::context_window_for(lead.provider, &lead.model, catalog));
+            let has_session = data.lead_sessions.get(&stored.id).is_some_and(|provider| provider == lead.provider.as_str())
+                || handoffs.contains_key(&stored.id);
+            if let Some(kept) = contexts.get(&stored.id) {
+                if kept.provider == lead.provider {
+                    let mut usage = kept.usage.clone();
+                    if usage.window == 0 || kept.model != lead.model {
+                        usage.window = fallback_window;
+                    }
+                    usage.has_session = has_session || usage.has_session;
+                    return usage;
+                }
+            }
+            ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
+        });
+        let saved = (stored.team.auto.is_some() && stored.team.customized).then(|| SavedSeats {
+            lead: stored.team.lead.clone(),
+            workers: stored.team.workers.clone(),
+            reviewer: stored.team.reviewer.clone(),
+        });
+        Workstream {
+            working,
+            team: Team { agents: seated_agents, access: team.access, auto: team.auto, saved },
+            id: stored.id.clone(),
+            folder_id: stored.folder_id.clone(),
+            name: stored.name.clone(),
+            unread: stored.unread,
+            waiting: stored.waiting,
+            replied_at: stored.replied_at,
+            context,
+        }
+    }
+
+    fn single_workstream(&self, id: &str) -> Answer<Workstream> {
+        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        let stored = data.workstreams.iter().find(|ws| ws.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())?;
+        let working = held(&self.runs).contains_key(id);
+        let providers = held(&self.providers).clone();
+        let connected_list = connected(&providers);
+        let handoffs = held(&self.handoffs);
+        let contexts = held(&self.contexts);
+        let observed_windows = held(&self.observed_windows);
+        Ok(Self::build_workstream(stored, &data, &providers, &connected_list, working, &handoffs, &contexts, &observed_windows))
+    }
+
     fn snapshot(&self) -> Answer<Snapshot> {
         let mut data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         // Guarantee every folder always has at least one workstream ("Default"), even for databases saved before this rule.
@@ -452,46 +515,7 @@ impl Engine {
         let workstreams: Vec<Workstream> = data
             .workstreams
             .iter()
-            .map(|stored| {
-                let team = auto::seated(&stored.team, &connected_list, data.settings.max_workers);
-                let seated_agents = agents(&team, providers::agent_name);
-                let context = seated_agents.first().map(|lead| {
-                    let catalog = providers.iter().find(|known| known.id == lead.provider).map(|known| known.models.as_slice()).unwrap_or_default();
-                    let fallback_window = observed_windows
-                        .get(&(lead.provider, lead.model.clone()))
-                        .copied()
-                        .unwrap_or_else(|| providers::context_window_for(lead.provider, &lead.model, catalog));
-                    let has_session = data.lead_sessions.get(&stored.id).is_some_and(|provider| provider == lead.provider.as_str())
-                        || handoffs.contains_key(&stored.id);
-                    if let Some(kept) = contexts.get(&stored.id) {
-                        if kept.provider == lead.provider {
-                            let mut usage = kept.usage.clone();
-                            if usage.window == 0 || kept.model != lead.model {
-                                usage.window = fallback_window;
-                            }
-                            usage.has_session = has_session || usage.has_session;
-                            return usage;
-                        }
-                    }
-                    ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
-                });
-                let saved = (stored.team.auto.is_some() && stored.team.customized).then(|| SavedSeats {
-                    lead: stored.team.lead.clone(),
-                    workers: stored.team.workers.clone(),
-                    reviewer: stored.team.reviewer.clone(),
-                });
-                Workstream {
-                    working: working.contains(&stored.id),
-                    team: Team { agents: seated_agents, access: team.access, auto: team.auto, saved },
-                    id: stored.id.clone(),
-                    folder_id: stored.folder_id.clone(),
-                    name: stored.name.clone(),
-                    unread: stored.unread,
-                    waiting: stored.waiting,
-                    replied_at: stored.replied_at,
-                    context,
-                }
-            })
+            .map(|stored| Self::build_workstream(stored, &data, &providers, &connected_list, working.contains(&stored.id), &handoffs, &contexts, &observed_windows))
             .collect();
         drop(observed_windows);
         drop(contexts);
@@ -568,8 +592,13 @@ impl Engine {
         }
         let settings: Settings = serde_json::from_value(merged).map_err(|_| "Those settings cannot be kept.".to_owned())?;
         settings.check()?;
-        self.store.set_setting(SETTINGS, &serde_json::to_string(&settings).map_err(|error| error.to_string())?)?;
-        self.changed();
+        self.store.set_settings(SETTINGS, &settings)?;
+        if settings.max_workers != prev.max_workers {
+            // Changing `max_workers` re-seats automatic teams across all workstreams.
+            self.changed();
+        } else {
+            self.emit("settings", &settings);
+        }
         if settings.browser.active_for(ProviderId::Claude) {
             let _ = providers::ensure_playwright_mcp_config(&self.data_dir);
         }
@@ -587,6 +616,13 @@ impl Engine {
     fn changed(&self) {
         if let Ok(snapshot) = self.snapshot() {
             self.emit("snapshot", &snapshot);
+        }
+    }
+
+    /// Pushes a lightweight single-workstream update instead of broadcasting the entire snapshot.
+    fn changed_workstream(&self, id: &str) {
+        if let Ok(workstream) = self.single_workstream(id) {
+            self.emit("workstream", &workstream);
         }
     }
 
@@ -633,8 +669,8 @@ impl Engine {
                 let id: String = given(params, "id")?;
                 let include_last = params["includeLast"].as_bool() != Some(false);
                 let opened = self.store.open_workstream(&id, CURRENT, include_last)?;
-                if opened.changed && self.paths.initialized() {
-                    self.changed();
+                if opened.unread_cleared && self.paths.initialized() {
+                    self.changed_workstream(&id);
                 }
                 let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.workstream_id == id).cloned().collect();
                 return Ok(json!({"messages": opened.messages, "activity": activity, "last": opened.last}));
@@ -752,8 +788,9 @@ impl Engine {
                 answer(workstream)
             }
             "workstreams.rename" => {
-                self.store.rename_workstream(&given::<String>(params, "id")?, &named(params, "workstream")?)?;
-                self.changed();
+                let id: String = given(params, "id")?;
+                self.store.rename_workstream(&id, &named(params, "workstream")?)?;
+                self.changed_workstream(&id);
                 Ok(Value::Null)
             }
             "workstreams.remove" => {
@@ -820,15 +857,14 @@ impl Engine {
                     return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
                 }
                 self.store.set_team(&id, &team)?;
-                let snap = self.snapshot()?;
-                self.emit("snapshot", &snap);
-                let workstream =
-                    snap.workstreams.into_iter().find(|workstream| workstream.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())?;
+                let workstream = self.single_workstream(&id)?;
+                self.emit("workstream", &workstream);
                 answer(workstream)
             }
             "workstreams.read" => {
-                self.store.mark_read(&given::<String>(params, "id")?)?;
-                self.changed();
+                let id: String = given(params, "id")?;
+                self.store.mark_read(&id)?;
+                self.changed_workstream(&id);
                 Ok(Value::Null)
             }
             "workstreams.compact" => answer(self.compact_workstream(&given::<String>(params, "id")?, paths).await?),
@@ -2592,9 +2628,15 @@ mod tests {
         });
         let updated = engine.call("workstreams.setTeam", &json!({"id": id, "team": team})).await.unwrap();
         let ev2: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
-        assert_eq!(ev2["event"], "snapshot");
-        assert!(events.try_recv().is_err(), "workstreams.setTeam should emit only one snapshot event");
-        assert!(ev2["data"]["workstreams"].as_array().unwrap().contains(&updated));
+        assert_eq!(ev2["event"], "workstream");
+        assert!(events.try_recv().is_err(), "workstreams.setTeam should emit only one workstream event");
+        assert_eq!(ev2["data"], updated);
+
+        let next_settings = engine.call("settings.set", &json!({"theme": "dark"})).await.unwrap();
+        let ev3: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(ev3["event"], "settings");
+        assert!(events.try_recv().is_err(), "settings.set should emit only one settings event");
+        assert_eq!(ev3["data"], next_settings);
     }
 
     #[tokio::test]

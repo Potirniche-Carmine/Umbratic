@@ -29,6 +29,7 @@ pub struct Store {
 }
 
 /// A workstream as stored. The engine adds what it knows live (who is working) before it reaches the interface.
+#[derive(Clone)]
 pub struct StoredWorkstream {
     pub id: String,
     pub folder_id: String,
@@ -42,6 +43,7 @@ pub struct StoredWorkstream {
 }
 
 /// Everything `Engine::snapshot` needs from SQLite, loaded under one connection lock.
+#[derive(Clone)]
 pub struct SnapshotData {
     pub settings: Settings,
     pub current: Option<String>,
@@ -55,8 +57,10 @@ pub struct SnapshotData {
 pub struct OpenedWorkstream {
     pub messages: Vec<Message>,
     pub last: Vec<Step>,
-    /// Whether opening changed `current` or cleared unread messages (and therefore warrants a snapshot broadcast).
+    /// Whether opening changed `current` or cleared unread messages in SQLite.
     pub changed: bool,
+    /// Whether opening actually cleared unread messages for this workstream (and warrants pushing a workstream update).
+    pub unread_cleared: bool,
 }
 
 /// A workstream with its unread replies, and the lead's latest reply to the person (`r`): its kind and when it was
@@ -215,15 +219,16 @@ fn map_step_row(workstream_id: &str, row: &Row) -> rusqlite::Result<Step> {
 impl Store {
     pub fn open(file: &Path) -> Result<Store> {
         let db = Connection::open(file).map_err(failed)?;
-        // Per-connection pragmas: WAL + synchronous=NORMAL + 64 MiB mmap keeps reads fast and durable without fsync stalls.
+        // Per-connection pragmas: WAL + synchronous=NORMAL + compact 4 MiB cache & 8 MiB mmap keeps reads fast and RAM lean.
         db.execute_batch(
             "pragma journal_mode = wal;
              pragma synchronous = normal;
              pragma busy_timeout = 5000;
              pragma foreign_keys = on;
              pragma temp_store = memory;
-             pragma cache_size = -32000;
-             pragma mmap_size = 67108864;",
+             pragma cache_size = -4000;
+             pragma mmap_size = 8388608;
+             pragma journal_size_limit = 8388608;",
         )
         .map_err(failed)?;
 
@@ -300,8 +305,8 @@ impl Store {
                 "pragma query_only = on;
                  pragma busy_timeout = 5000;
                  pragma temp_store = memory;
-                 pragma cache_size = -16000;
-                 pragma mmap_size = 67108864;",
+                 pragma cache_size = -2000;
+                 pragma mmap_size = 8388608;",
             )
             .map_err(failed)?;
         let images_dir = file.parent().unwrap_or_else(|| Path::new(".")).join("images");
@@ -352,7 +357,14 @@ impl Store {
     pub fn rename_folder(&self, id: &str, name: &str) -> Result<()> {
         let mut inner = self.lock();
         inner.db.prepare_cached("update folders set name = ?2 where id = ?1").map_err(failed)?.execute(params![id, name]).map_err(failed)?;
-        inner.snapshot = None;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(folder) = snap.folders.iter_mut().find(|folder| folder.id == id) {
+                folder.name = name.to_owned();
+            } else {
+                inner.snapshot = None;
+            }
+        }
         Ok(())
     }
 
@@ -491,6 +503,7 @@ impl Store {
             (read_seq, messages, prev_current, last)
         };
         let max_seq = messages.last().map_or(0, |message| message.seq);
+        let has_unread = messages.iter().any(|message| message.main && message.from != "user" && message.seq > read_seq);
         let need_current = prev_current.as_deref() != Some(id);
         let need_read_seq = max_seq > read_seq;
         let mut changed = false;
@@ -515,10 +528,20 @@ impl Store {
                 changed = true;
             }
             if changed {
-                inner.snapshot = None;
+                if let Some(cached) = inner.snapshot.as_mut() {
+                    let snap = Arc::make_mut(cached);
+                    if need_current {
+                        snap.current = Some(id.to_owned());
+                    }
+                    if need_read_seq {
+                        if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                            ws.unread = 0;
+                        }
+                    }
+                }
             }
         }
-        Ok(OpenedWorkstream { messages, last, changed })
+        Ok(OpenedWorkstream { messages, last, changed, unread_cleared: has_unread && need_read_seq })
     }
 
     /// The team of the folder's newest workstream: what a new one starts with.
@@ -550,7 +573,14 @@ impl Store {
     pub fn rename_workstream(&self, id: &str, name: &str) -> Result<()> {
         let mut inner = self.lock();
         inner.db.prepare_cached("update workstreams set name = ?2 where id = ?1").map_err(failed)?.execute(params![id, name]).map_err(failed)?;
-        inner.snapshot = None;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.name = name.to_owned();
+            } else {
+                inner.snapshot = None;
+            }
+        }
         Ok(())
     }
 
@@ -565,10 +595,17 @@ impl Store {
     }
 
     pub fn set_team(&self, id: &str, team: &TeamChoice) -> Result<()> {
-        let team = serde_json::to_string(team).map_err(|error| error.to_string())?;
+        let serialized = serde_json::to_string(team).map_err(|error| error.to_string())?;
         let mut inner = self.lock();
-        inner.db.prepare_cached("update workstreams set team = ?2 where id = ?1").map_err(failed)?.execute(params![id, team]).map_err(failed)?;
-        inner.snapshot = None;
+        inner.db.prepare_cached("update workstreams set team = ?2 where id = ?1").map_err(failed)?.execute(params![id, serialized]).map_err(failed)?;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.team = team.clone();
+            } else {
+                inner.snapshot = None;
+            }
+        }
         Ok(())
     }
 
@@ -580,7 +617,14 @@ impl Store {
             .map_err(failed)?
             .execute([id])
             .map_err(failed)?;
-        inner.snapshot = None;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.unread = 0;
+            } else {
+                inner.snapshot = None;
+            }
+        }
         Ok(())
     }
 
@@ -793,7 +837,17 @@ impl Store {
         }
         .map_err(failed)?;
         if handle == LEAD {
-            inner.snapshot = None;
+            if let Some(cached) = inner.snapshot.as_mut() {
+                let snap = Arc::make_mut(cached);
+                match session {
+                    Some(_) => {
+                        snap.lead_sessions.insert(workstream_id.to_owned(), provider.as_str().to_owned());
+                    }
+                    None => {
+                        snap.lead_sessions.remove(workstream_id);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -810,7 +864,9 @@ impl Store {
     pub fn clear_sessions(&self, workstream_id: &str) -> Result<()> {
         let mut inner = self.lock();
         inner.db.prepare_cached("delete from sessions where workstream_id = ?1").map_err(failed)?.execute([workstream_id]).map_err(failed)?;
-        inner.snapshot = None;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            Arc::make_mut(cached).lead_sessions.remove(workstream_id);
+        }
         Ok(())
     }
 
@@ -831,7 +887,29 @@ impl Store {
             .map_err(failed)?
             .execute(params![key, value])
             .map_err(failed)?;
-        inner.snapshot = None;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            if key == "current" {
+                Arc::make_mut(cached).current = Some(value.to_owned());
+            } else {
+                inner.snapshot = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists typed `Settings` and patches the cached snapshot in-place without forcing a full SQL rescan.
+    pub fn set_settings(&self, key: &str, settings: &Settings) -> Result<()> {
+        let serialized = serde_json::to_string(settings).map_err(|error| error.to_string())?;
+        let mut inner = self.lock();
+        inner
+            .db
+            .prepare_cached("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value")
+            .map_err(failed)?
+            .execute(params![key, serialized])
+            .map_err(failed)?;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            Arc::make_mut(cached).settings = settings.clone();
+        }
         Ok(())
     }
 

@@ -477,6 +477,10 @@ export type Methods = {
 
 export type Events = {
   snapshot: Snapshot;
+  /** Targeted update for a single workstream (team, name, or unread state) without re-sending the entire snapshot. */
+  workstream: Workstream;
+  /** Targeted update when settings change without altering automatic team seating. */
+  settings: Settings;
   message: Message;
   activity: Activity;
   /** Live context window usage update for a workstream's lead session. */

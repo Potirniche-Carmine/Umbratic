@@ -174,7 +174,27 @@ pub async fn list_plugins_and_skills(id: ProviderId, paths: &Paths, refresh: boo
     if refresh && listed.2.is_none() && listed.0.iter().all(|plugin| plugin.installed) && add_marketplace(id, paths, &program).await {
         listed = plugins(id, paths, &program).await;
     }
-    let (plugins, plugin_folders, plugins_error) = listed;
+    let (mut plugins, plugin_folders, plugins_error) = listed;
+    plugins.shrink_to_fit();
+    for plugin in &mut plugins {
+        plugin.id.shrink_to_fit();
+        plugin.name.shrink_to_fit();
+        if let Some(text) = &mut plugin.from {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.version {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.description {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.author {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.link {
+            text.shrink_to_fit();
+        }
+    }
     let home = home();
     let skill_folders: Vec<PathBuf> = ways.skills.iter().map(|folder| home.join(folder)).collect();
     let command_folders: Vec<PathBuf> = ways.commands.iter().map(|folder| home.join(folder)).collect();
@@ -256,12 +276,49 @@ pub fn read_skill(path: &str, allowed_paths: &[String]) -> Result<String, String
     Ok(clip_body(body, SKILL_CONTENT).unwrap_or_default())
 }
 
+/// Case-insensitive substring check that allocates zero strings for ASCII needles (the common case in plugin search).
+fn contains_ci(haystack: &str, needle_lower: &str, ascii_needle: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if ascii_needle {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let limit = hb.len() - nb.len();
+        let mut i = 0;
+        while i <= limit {
+            if hb[i].to_ascii_lowercase() == first && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..]) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn starts_with_ci(haystack: &str, needle_lower: &str, ascii_needle: bool) -> bool {
+    if ascii_needle {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        hb.len() >= nb.len() && hb[..nb.len()].eq_ignore_ascii_case(nb)
+    } else {
+        haystack.to_lowercase().starts_with(needle_lower)
+    }
+}
+
 /// The first `most` of the plugins that match what was typed, in the CLI's own order, which puts the ones most used
 /// first: those whose name starts with it, then those with it in their name, then those with it in what they are
 /// for, who made them or where they come from. Every word typed has to be there, and with nothing typed they all
 /// match.
 pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
     let query = query.trim().to_lowercase();
+    let ascii = query.is_ascii();
     let words: Vec<&str> = query.split_whitespace().collect();
     let mut found: Vec<(u8, &Plugin)> = plugins
         .iter()
@@ -269,15 +326,25 @@ pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
             if words.is_empty() {
                 return Some((0, plugin));
             }
-            let name = plugin.name.to_lowercase();
-            let rest =
-                [&plugin.from, &plugin.description, &plugin.author, &plugin.link].map(|text| text.as_deref().unwrap_or_default()).join(" ").to_lowercase();
-            if !words.iter().all(|word| name.contains(word) || rest.contains(word)) {
-                return None;
+            let in_other = |word: &str| {
+                [plugin.from.as_deref(), plugin.description.as_deref(), plugin.author.as_deref(), plugin.link.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| contains_ci(text, word, ascii))
+            };
+            let mut all_in_name = true;
+            for word in &words {
+                if contains_ci(&plugin.name, word, ascii) {
+                    continue;
+                }
+                all_in_name = false;
+                if !in_other(word) {
+                    return None;
+                }
             }
-            let rank = if name.starts_with(&query) {
+            let rank = if starts_with_ci(&plugin.name, &query, ascii) {
                 0
-            } else if words.iter().all(|word| name.contains(word)) {
+            } else if all_in_name {
                 1
             } else {
                 2
