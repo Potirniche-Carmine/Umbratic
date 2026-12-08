@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Image, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Image, PixelRatio, Pressable, StyleSheet, View} from 'react-native';
 import {Hoverable} from './controls';
 import {useEscape} from './escape';
 import {copyImage, saveImage, secondaryProps} from './host';
@@ -44,9 +44,12 @@ export function ImageContextMenu({anchor, uri, suggestedName, onOpen, onRemove, 
   </Popover>;
 }
 
+type NaturalSize = {width: number; height: number} | 'failed' | null;
+
 function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggestedName?: string; onClose: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
+  const [natural, setNatural] = useState<NaturalSize>(null);
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
@@ -58,13 +61,37 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
     if (copyTimer.current !== undefined) clearTimeout(copyTimer.current);
     if (saveTimer.current !== undefined) clearTimeout(saveTimer.current);
   }, []);
+  useEffect(() => {
+    let cancelled = false;
+    setNatural(null);
+    Image.getSize(
+      uri,
+      (width, height) => {
+        if (!cancelled) setNatural(width > 0 && height > 0 ? {width, height} : 'failed');
+      },
+      () => {
+        if (!cancelled) setNatural('failed');
+      },
+    );
+    return () => { cancelled = true; };
+  }, [uri]);
 
   const fileName = suggestedName || suggestedImageName(uri);
-  const maxW = Math.max(260, viewport.width - 96);
-  const maxH = Math.max(260, viewport.height - 96);
-  const barHeight = 40;
-  const imgW = maxW - 24;
-  const imgH = Math.max(160, maxH - barHeight - 24);
+  let imgW = 0;
+  let imgH = 0;
+  if (natural === 'failed') {
+    imgW = Math.round(viewport.width * 0.6);
+    imgH = Math.round(viewport.height * 0.6);
+  } else if (natural) {
+    const divisor = natural.width > viewport.width ? 2 : (PixelRatio.get() || 1);
+    const baseW = natural.width / divisor;
+    const baseH = natural.height / divisor;
+    const maxW = viewport.width * 0.8;
+    const maxH = viewport.height * 0.8;
+    const fit = Math.min(1, maxW / baseW, maxH / baseH);
+    imgW = Math.max(1, Math.round(baseW * fit));
+    imgH = Math.max(1, Math.round(baseH * fit));
+  }
 
   const onCopy = useCallback(() => {
     copyImage(uri).then(ok => {
@@ -90,36 +117,32 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
 
   return <>
     <Backdrop label="Close image preview" onPress={onClose} style={{backgroundColor: colors.backdrop}} />
-    <View pointerEvents="box-none" style={styles.wrap}>
-      <View style={[styles.card, {maxWidth: maxW, maxHeight: maxH}]}>
-        <View style={styles.bar}>
-          <Text selectable={false} numberOfLines={1} style={styles.fileName}>{fileName}</Text>
-          <View style={styles.actions}>
-            <Hoverable accessibilityRole="button" accessibilityLabel="Copy image" onPress={onCopy}
-              style={({hovered, pressed}) => [styles.actionBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-              <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.secondary} size={13} />
-              <Text selectable={false} style={[styles.actionLabel, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
-            </Hoverable>
-            <Hoverable accessibilityRole="button" accessibilityLabel="Save image" onPress={onSave}
-              style={({hovered, pressed}) => [styles.actionBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-              <Icon name={saved ? 'check' : 'download'} color={saved ? colors.text : colors.secondary} size={13} />
-              <Text selectable={false} style={[styles.actionLabel, saved && {color: colors.text}]}>{saved ? 'Saved' : 'Save'}</Text>
-            </Hoverable>
-            <Hoverable accessibilityRole="button" accessibilityLabel="Close image preview" onPress={onClose} hitSlop={6}
-              style={({hovered, pressed}) => [styles.closeBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-              <Icon name="close" color={colors.text} size={15} />
-            </Hoverable>
-          </View>
-        </View>
-        <View ref={imageRef} collapsable={false} style={styles.imageWrap}>
+    {natural ? <View pointerEvents="box-none" style={styles.wrap}>
+      <View pointerEvents="box-none" style={styles.stage}>
+        <View pointerEvents="none" style={styles.sideSpacer} />
+        <View ref={imageRef} collapsable={false} style={styles.imageFrame}>
           <Pressable focusable={false}
             onPress={event => { if (isControlClick(event)) openMenu(); }}
             {...secondaryProps(openMenu)}>
             <Image source={{uri}} style={{width: imgW, height: imgH}} resizeMode="contain" />
           </Pressable>
         </View>
+        <View pointerEvents="box-none" style={styles.actions}>
+          <Hoverable accessibilityRole="button" accessibilityLabel="Close image preview" onPress={onClose} hitSlop={4}
+            style={({hovered, pressed}) => [styles.iconBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+            <Icon name="close" color={colors.text} size={15} />
+          </Hoverable>
+          <Hoverable accessibilityRole="button" accessibilityLabel="Copy image" onPress={onCopy} hitSlop={4}
+            style={({hovered, pressed}) => [styles.iconBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+            <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.secondary} size={14} />
+          </Hoverable>
+          <Hoverable accessibilityRole="button" accessibilityLabel="Save image" onPress={onSave} hitSlop={4}
+            style={({hovered, pressed}) => [styles.iconBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+            <Icon name={saved ? 'check' : 'download'} color={saved ? colors.text : colors.secondary} size={14} />
+          </Hoverable>
+        </View>
       </View>
-    </View>
+    </View> : null}
     {menuAnchor ? <ImageContextMenu anchor={menuAnchor} uri={uri} suggestedName={fileName} onClose={() => setMenuAnchor(null)} /> : null}
   </>;
 }
@@ -129,16 +152,16 @@ export function ImageLightbox({uri, suggestedName, onClose}: {uri: string; sugge
   return <Portal><ImageLightboxBody uri={uri} suggestedName={suggestedName} onClose={onClose} /></Portal>;
 }
 
+const BUTTON_SIZE = 32;
+
 const useStyles = themed(colors => StyleSheet.create({
-  wrap: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', padding: 32},
-  card: {borderRadius: 12, backgroundColor: colors.menu, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
+  wrap: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
+  stage: {flexDirection: 'row', alignItems: 'flex-start', gap: 10},
+  sideSpacer: {width: BUTTON_SIZE},
+  imageFrame: {borderRadius: 10, backgroundColor: colors.menu, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
     overflow: 'hidden', shadowColor: colors.shadow, shadowOpacity: 0.25, shadowRadius: 24, shadowOffset: {width: 0, height: 10}},
-  bar: {height: 40, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12,
-    paddingLeft: 14, paddingRight: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
-  fileName: {fontSize: 12.5, fontWeight: '500', color: colors.muted, flexShrink: 1},
-  actions: {flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0},
-  actionBtn: {flexDirection: 'row', alignItems: 'center', gap: 5, height: 26, paddingHorizontal: 8, borderRadius: 6},
-  actionLabel: {fontSize: 12, fontWeight: '500', color: colors.secondary},
-  closeBtn: {width: 26, height: 26, borderRadius: 6, alignItems: 'center', justifyContent: 'center', marginLeft: 2},
-  imageWrap: {padding: 12, alignItems: 'center', justifyContent: 'center'},
+  actions: {flexDirection: 'column', gap: 8, width: BUTTON_SIZE},
+  iconBtn: {width: BUTTON_SIZE, height: BUTTON_SIZE, borderRadius: BUTTON_SIZE / 2, alignItems: 'center', justifyContent: 'center',
+    backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
+    shadowColor: colors.shadow, shadowOpacity: 0.16, shadowRadius: 8, shadowOffset: {width: 0, height: 2}},
 }));
