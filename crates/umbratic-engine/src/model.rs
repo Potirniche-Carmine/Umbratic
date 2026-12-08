@@ -399,6 +399,8 @@ pub struct Workstream {
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,6 +491,8 @@ pub struct Settings {
     pub review_cadence: ReviewCadence,
     /// How isolated workstream changes are landed when a run finishes.
     pub landing_mode: LandingMode,
+    /// Unlocks custom teams, access controls, context ring, and workspace settings.
+    pub expert: bool,
 }
 
 impl Settings {
@@ -570,6 +574,7 @@ impl Default for Settings {
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
             review_cadence: ReviewCadence::Completion,
             landing_mode: LandingMode::default(),
+            expert: false,
         }
     }
 }

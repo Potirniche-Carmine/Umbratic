@@ -799,6 +799,27 @@ impl Store {
         Ok(())
     }
 
+    /// Persists or clears a workstream's explicit worktree isolation override (`None` follows global `settings.worktrees`).
+    pub fn set_workstream_isolated(&self, id: &str, isolated: Option<bool>) -> Result<()> {
+        let raw = isolated.map(|value| if value { 1i64 } else { 0i64 });
+        let mut inner = self.lock();
+        inner
+            .db
+            .prepare_cached("update workstreams set isolated = ?2 where id = ?1")
+            .map_err(failed)?
+            .execute(params![id, raw])
+            .map_err(failed)?;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.isolated = isolated;
+            } else {
+                inner.snapshot = None;
+            }
+        }
+        Ok(())
+    }
+
     pub fn seat_state(&self, workstream_id: &str, handle: &str) -> Result<Option<(SeatState, Option<String>)>> {
         self.read_lock()
             .prepare_cached("select state, last_commit from worktree_seats where workstream_id = ?1 and handle = ?2")
@@ -1692,5 +1713,24 @@ mod tests {
         store.set_workstream_landing("w1", None).unwrap();
         assert_eq!(store.workstream("w1").unwrap().landing, None);
         assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].landing, None);
+    }
+
+    #[test]
+    fn persists_workstream_isolation_override() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let folder = store.add_folder("repo", "/tmp/repo").unwrap();
+        let ws = store.add_workstream(&folder.id, "Default", &crate::auto::first(&[], crate::model::Access::Auto)).unwrap();
+
+        assert_eq!(store.workstream(&ws).unwrap().isolated, None);
+        store.set_workstream_isolated(&ws, Some(false)).unwrap();
+        assert_eq!(store.workstream(&ws).unwrap().isolated, Some(false));
+        assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].isolated, Some(false));
+
+        store.set_workstream_isolated(&ws, Some(true)).unwrap();
+        assert_eq!(store.workstream(&ws).unwrap().isolated, Some(true));
+
+        store.set_workstream_isolated(&ws, None).unwrap();
+        assert_eq!(store.workstream(&ws).unwrap().isolated, None);
     }
 }

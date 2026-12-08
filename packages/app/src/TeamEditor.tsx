@@ -9,6 +9,7 @@ import {PopoverSheet, measure, type Rect} from './Menu';
 import {EASE_OUT, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {Auto, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
+import {isolationOverride, teamEditorCapabilities} from './settings';
 import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice} from './team';
 
 type Option = {id: string; label: string; disabled?: boolean; note?: string};
@@ -302,6 +303,7 @@ const ROLES = [{id: 'lead', role: 'lead', label: 'Lead'}, {id: 'workers', role: 
 
 type TeamEditorProps = {
   anchor: Rect; team: Team; providers: Provider[]; working?: boolean; error?: string | null;
+  expert?: boolean; isolated?: boolean; defaultIsolated?: boolean; onSetIsolation?: (isolated: boolean | null) => void;
   onChange: (team: TeamChoice) => void; onClose: () => void;
 };
 
@@ -314,7 +316,7 @@ type WorkerRowItem = {
   exiting: boolean;
 };
 
-function TeamEditorBody({anchor, team, providers, working = false, error, onChange, onClose}: TeamEditorProps) {
+function TeamEditorBody({anchor, team, providers, working = false, error, expert = false, isolated = true, defaultIsolated = true, onSetIsolation, onChange, onClose}: TeamEditorProps) {
   const styles = useStyles();
   const panelRef = useRef<View>(null);
   const choice = useMemo(() => teamChoice(team), [team]);
@@ -450,68 +452,78 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
     update({auto: {...current, ...next}});
   }, [update]);
   const mode: 'auto' | 'custom' = auto ? 'auto' : 'custom';
+  const {showModeSwitch, showAccess, showIsolation} = teamEditorCapabilities(expert, team);
+  const autoBody = auto ? <>
+    <View>
+      {ROLES.map(({id, role, label}) => {
+        const agent = team.agents.find(item => item.role === role);
+        return agent && <View key={id} style={styles.row}>
+          <Avatar provider={agent.provider} size={20} />
+          <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
+          <Select compact label={`${label} provider`} value={agent.provider} options={providerOptions} menu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onChange={provider => setAuto({[id]: provider as ProviderId})} />
+          <Text selectable={false} numberOfLines={1} style={styles.model}>{resolvedModel(agent, providers)?.label ?? ''}</Text>
+        </View>;
+      })}
+    </View>
+    <View>
+      <View style={styles.rule} />
+      <Text selectable={false} style={styles.heading}>Speed</Text>
+      <Segmented label="Speed" value={auto.speed} options={SPEEDS} disabled={working} onChange={speed => setAuto({speed})} />
+    </View>
+  </> : null;
 
   return <PopoverSheet anchor={anchor} above width={560} offset={10} label="Team" onClose={onClose} style={styles.panel}>
     <View ref={panelRef} collapsable={false}>
-    <Segmented label="Team" value={mode} options={MODES} disabled={working} style={styles.mode}
-      onChange={next => {
-        if (next === mode) return;
-        reviewerFresh.current = false;
-        update({auto: next === 'auto' ? lastAuto.current : null});
-      }} />
-    <AnimatedModeBody mode={mode}>
-      {auto ? <>
-        <View>
-          {ROLES.map(({id, role, label}) => {
-            const agent = team.agents.find(item => item.role === role);
-            return agent && <View key={id} style={styles.row}>
-              <Avatar provider={agent.provider} size={20} />
-              <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
-              <Select compact label={`${label} provider`} value={agent.provider} options={providerOptions} menu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onChange={provider => setAuto({[id]: provider as ProviderId})} />
-              <Text selectable={false} numberOfLines={1} style={styles.model}>{resolvedModel(agent, providers)?.label ?? ''}</Text>
-            </View>;
-          })}
-        </View>
-        <View>
-          <View style={styles.rule} />
-          <Text selectable={false} style={styles.heading}>Speed</Text>
-          <Segmented label="Speed" value={auto.speed} options={SPEEDS} disabled={working} onChange={speed => setAuto({speed})} />
-        </View>
-      </> : <>
-        <View>
-          <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
-          {workerRows.map(row => (
-            <CollapsibleRow key={row.id} open={!row.exiting} enterFromZero={row.fresh} onCollapsed={() => dropWorkerRow(row.id)}>
-              <SeatRow label={row.label} seat={row.seat} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu}
-                disabled={working} index={row.activeIndex} removable={!row.exiting && choice.workers.length > 1}
-                panelRef={panelRef} onCloseOuter={onClose}
-                onSetIndex={onSetWorker} onRemoveIndex={onRemoveWorker} />
-            </CollapsibleRow>
-          ))}
-          {/* At the most workers a team can have the button stays, dimmed, so the rows under it keep their place. */}
-          <View style={styles.add}>
-            <Button label="Add worker" icon="plus" quiet disabled={working || choice.workers.length >= MOST_WORKERS}
-              accessibilityLabel={choice.workers.length >= MOST_WORKERS ? `Add worker. A team has at most ${MOST_WORKERS}` : 'Add worker'}
-              onPress={() => update({workers: [...choiceRef.current.workers, choiceRef.current.workers[choiceRef.current.workers.length - 1] ?? firstSeat()]})} />
+    {showModeSwitch ? <>
+      <Segmented label="Team" value={mode} options={MODES} disabled={working} style={styles.mode}
+        onChange={next => {
+          if (next === mode) return;
+          reviewerFresh.current = false;
+          update({auto: next === 'auto' ? lastAuto.current : null});
+        }} />
+      <AnimatedModeBody mode={mode}>
+        {auto ? autoBody : <>
+          <View>
+            <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
+            {workerRows.map(row => (
+              <CollapsibleRow key={row.id} open={!row.exiting} enterFromZero={row.fresh} onCollapsed={() => dropWorkerRow(row.id)}>
+                <SeatRow label={row.label} seat={row.seat} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu}
+                  disabled={working} index={row.activeIndex} removable={!row.exiting && choice.workers.length > 1}
+                  panelRef={panelRef} onCloseOuter={onClose}
+                  onSetIndex={onSetWorker} onRemoveIndex={onRemoveWorker} />
+              </CollapsibleRow>
+            ))}
+            {/* At the most workers a team can have the button stays, dimmed, so the rows under it keep their place. */}
+            <View style={styles.add}>
+              <Button label="Add worker" icon="plus" quiet disabled={working || choice.workers.length >= MOST_WORKERS}
+                accessibilityLabel={choice.workers.length >= MOST_WORKERS ? `Add worker. A team has at most ${MOST_WORKERS}` : 'Add worker'}
+                onPress={() => update({workers: [...choiceRef.current.workers, choiceRef.current.workers[choiceRef.current.workers.length - 1] ?? firstSeat()]})} />
+            </View>
           </View>
-        </View>
-        <View>
-          <View style={styles.rule} />
-          <View style={styles.reviewer}>
-            <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} disabled={working} onChange={on => {
-              reviewerFresh.current = true;
-              update({reviewer: on ? reviewerSeat() : null});
-            }} />
+          <View>
+            <View style={styles.rule} />
+            <View style={styles.reviewer}>
+              <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} disabled={working} onChange={on => {
+                reviewerFresh.current = true;
+                update({reviewer: on ? reviewerSeat() : null});
+              }} />
+            </View>
+            {lastReviewer.current && <CollapsibleRow open={!!choice.reviewer} enterFromZero={reviewerFresh.current}>
+              <SeatRow label="Reviewer" seat={choice.reviewer ?? lastReviewer.current} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetReviewer} />
+            </CollapsibleRow>}
           </View>
-          {lastReviewer.current && <CollapsibleRow open={!!choice.reviewer} enterFromZero={reviewerFresh.current}>
-            <SeatRow label="Reviewer" seat={choice.reviewer ?? lastReviewer.current} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetReviewer} />
-          </CollapsibleRow>}
-        </View>
-      </>}
-    </AnimatedModeBody>
-    <View style={styles.rule} />
-    <Text selectable={false} style={styles.heading}>Access</Text>
-    <Segmented label="Access" value={choice.access} options={ACCESS} disabled={working} onChange={access => update({access})} />
+        </>}
+      </AnimatedModeBody>
+    </> : autoBody}
+    {showAccess ? <>
+      <View style={styles.rule} />
+      <Text selectable={false} style={styles.heading}>Access</Text>
+      <Segmented label="Access" value={choice.access} options={ACCESS} disabled={working} onChange={access => update({access})} />
+    </> : null}
+    {showIsolation && onSetIsolation ? <View style={styles.isolation}>
+      <Toggle label="Isolate workspace" value={!!isolated} disabled={working}
+        onChange={next => onSetIsolation(isolationOverride(next, !!defaultIsolated))} />
+    </View> : null}
     {working ? <Text selectable={false} style={styles.locked}>Available once the team finishes.</Text> : null}
     {error ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text> : null}
     </View>
@@ -548,6 +560,7 @@ const useStyles = themed(colors => StyleSheet.create({
   add: {flexDirection: 'row', marginLeft: 20, marginTop: 2},
   rule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 10},
   reviewer: {paddingVertical: 4},
+  isolation: {marginTop: 10},
   heading: {fontSize: 13, fontWeight: '500', color: colors.text, marginBottom: 8},
   select: {flex: 1, minWidth: 0},
   selectCompact: {flex: 0, minWidth: 0},

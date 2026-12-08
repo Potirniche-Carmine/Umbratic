@@ -274,6 +274,8 @@ export type Workstream = {
   context?: ContextUsage | null;
   /** Pending or completed end-of-task landing card for branch changes. */
   landing?: Landing | null;
+  /** Optional per-workstream worktree override (`null` follows `settings.worktrees`). */
+  isolated?: boolean | null;
 };
 
 export type Theme = 'system' | 'light' | 'dark';
@@ -326,6 +328,8 @@ export type Settings = {
   reviewCadence: ReviewCadence;
   /** How isolated workstream changes are landed when a run finishes. */
   landingMode: LandingMode;
+  /** Unlocks custom teams, access controls, context ring, and workspace settings. */
+  expert: boolean;
 };
 
 export type Snapshot = {
@@ -490,6 +494,8 @@ export type Methods = {
   'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
   /** Applies, pushes, or keeps separate a workstream's branch changes in plain English. */
   'workstreams.land': {params: {id: string; action: LandingAction}; result: Workstream};
+  /** Sets or clears a workstream's per-workstream worktree isolation override (`null` follows `settings.worktrees`). */
+  'workstreams.setIsolation': {params: {id: string; isolated: boolean | null}; result: Workstream};
   /** Saves or clears a workstream's unsent composer draft without broadcasting a snapshot. */
   'workstreams.setDraft': {params: {id: string; body: string}; result: null};
   /** Compacts the workstream lead's CLI session using its CLI's own compaction command. */

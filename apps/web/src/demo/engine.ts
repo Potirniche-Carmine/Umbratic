@@ -77,7 +77,7 @@ export class Engine {
   private settings: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: false, shortcuts: {},
     userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
     browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
-    worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask', ...shown};
+    worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask', expert: false, ...shown};
   private ids = 0;
   private stepId = 0;
   private quiet = false;
@@ -134,7 +134,7 @@ export class Engine {
 
   private view(item: Kept): Workstream {
     return {id: item.id, folderId: item.folderId, name: item.name, team: item.team, working: item.working, unread: item.unread,
-      waiting: item.waiting, repliedAt: item.repliedAt, context: null, landing: item.landing ?? null};
+      waiting: item.waiting, repliedAt: item.repliedAt, context: null, landing: item.landing ?? null, isolated: item.isolated ?? null};
   }
 
   private snapshot(): Snapshot {
@@ -165,7 +165,7 @@ export class Engine {
   }
 
   private add(id: string, folderId: string, name: string, team: Team): Kept {
-    const kept: Kept = {id, folderId, name, team, working: false, unread: 0, waiting: null, repliedAt: null, landing: null,
+    const kept: Kept = {id, folderId, name, team, working: false, unread: 0, waiting: null, repliedAt: null, landing: null, isolated: null,
       messages: [], steps: [], activity: new Map(), seq: 0, timers: [], run: null, queue: [], next: null};
     this.workstreams.push(kept);
     return kept;
@@ -392,6 +392,14 @@ export class Engine {
           kept.landing = {...kept.landing, status: nextStatus, error: null};
           this.changed();
         }
+        return this.view(kept);
+      }
+      case 'workstreams.setIsolation': {
+        const {id, isolated} = params as Methods['workstreams.setIsolation']['params'];
+        const kept = this.find(id);
+        if (kept.working) throw new Error('Wait for the team to finish before changing workspace isolation.');
+        kept.isolated = isolated;
+        this.changed();
         return this.view(kept);
       }
       case 'workstreams.setDraft': {

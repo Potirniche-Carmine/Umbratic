@@ -13,7 +13,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true,
   shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
   browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
-  worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask',
+  worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask', expert: false,
 };
 
 const MAX_MESSAGE_CACHE = 8;
@@ -203,6 +203,7 @@ function sameWorkstream(a: Workstream, b: Workstream): boolean {
     && a.unread === b.unread
     && a.waiting === b.waiting
     && a.repliedAt === b.repliedAt
+    && (a.isolated ?? null) === (b.isolated ?? null)
     && sameContext(a.context, b.context)
     && sameLanding(a.landing, b.landing)
     && sameTeam(a.team, b.team);
@@ -214,7 +215,8 @@ function sameSettings(a: Settings, b: Settings): boolean {
     || a.maxWorkers !== b.maxWorkers || a.access !== b.access || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
     || a.sidebarWidth !== b.sidebarWidth || a.showContext !== b.showContext || a.keepAwake !== b.keepAwake
-    || a.worktrees !== b.worktrees || a.reviewCadence !== b.reviewCadence || a.landingMode !== b.landingMode) {
+    || a.worktrees !== b.worktrees || a.reviewCadence !== b.reviewCadence || a.landingMode !== b.landingMode
+    || a.expert !== b.expert) {
     return false;
   }
   if (a.copyIgnored.length !== b.copyIgnored.length || a.copyIgnored.some((item, i) => item !== b.copyIgnored[i])) {
@@ -814,6 +816,12 @@ export function useEngine(props: EngineProps | undefined) {
     },
     land(id: string, action: LandingAction) {
       return call('workstreams.land', {id, action}).then(ws => { acceptWorkstream(ws); return ws; }, cause => { fail(cause); throw cause; });
+    },
+    setIsolation(id: string, isolated: boolean | null) {
+      call('workstreams.setIsolation', {id, isolated}).then(
+        updated => acceptWorkstream(updated),
+        cause => setTeamError(cause instanceof Error ? cause.message : String(cause)),
+      );
     },
     async addFolder(path: string) {
       try {

@@ -553,6 +553,7 @@ impl Engine {
             replied_at: stored.replied_at,
             context,
             landing: stored.landing.clone(),
+            isolated: stored.isolated,
         }
     }
 
@@ -674,7 +675,16 @@ impl Engine {
         let settings: Settings = serde_json::from_value(merged).map_err(|_| "Those settings cannot be kept.".to_owned())?;
         settings.check()?;
         self.store.set_settings(SETTINGS, &settings)?;
-        if settings.max_workers != prev.max_workers {
+        if settings.worktrees != prev.worktrees {
+            for ws in self.store.workstreams()? {
+                if ws.isolated.is_none() && !held(&self.runs).contains_key(&ws.id) {
+                    let _ = self.store.clear_sessions(&ws.id);
+                    held(&self.handoffs).remove(&ws.id);
+                    held(&self.contexts).remove(&ws.id);
+                }
+            }
+            self.changed();
+        } else if settings.max_workers != prev.max_workers {
             // Changing `max_workers` re-seats automatic teams across all workstreams.
             self.changed();
         } else {
@@ -721,7 +731,10 @@ impl Engine {
                 let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
                 let path: String = given(params, "path")?;
                 if let Some(ws_id) = params.get("workstreamId").and_then(Value::as_str) {
-                    if self.store.workstream(ws_id).is_ok_and(|ws| ws.folder_id == folder.id) && worktrees::team_dir(&self.data_dir, ws_id).is_dir() {
+                    let default_isolated = self.settings().map(|settings| settings.worktrees).unwrap_or(true);
+                    if self.store.workstream(ws_id).is_ok_and(|ws| ws.folder_id == folder.id && ws.isolated.unwrap_or(default_isolated))
+                        && worktrees::team_dir(&self.data_dir, ws_id).is_dir()
+                    {
                         let paths = self.ready().await;
                         if let Some(team_cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, Path::new(&folder.path), ws_id).await {
                             if let Ok(view) = read_file(&team_cwd, &path) {
@@ -989,6 +1002,32 @@ impl Engine {
                 let id: String = given(params, "id")?;
                 let action: LandingAction = given(params, "action")?;
                 answer(self.land_workstream(&id, action, paths).await?)
+            }
+            "workstreams.setIsolation" => {
+                let id: String = given(params, "id")?;
+                let isolated = match params.get("isolated") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(flag)) => Some(*flag),
+                    _ => return Err("That `isolated` value is not the right shape.".to_owned()),
+                };
+                let lock = held(&self.team_locks).entry(id.clone()).or_default().clone();
+                let _edit = lock.lock().await;
+                if held(&self.runs).contains_key(&id) {
+                    return Err("Wait for the team to finish before changing workspace isolation.".to_owned());
+                }
+                let stored = self.store.workstream(&id)?;
+                let settings = self.settings()?;
+                let prev_effective = stored.isolated.unwrap_or(settings.worktrees);
+                let next_effective = isolated.unwrap_or(settings.worktrees);
+                self.store.set_workstream_isolated(&id, isolated)?;
+                if prev_effective != next_effective {
+                    self.store.clear_sessions(&id)?;
+                    held(&self.handoffs).remove(&id);
+                    held(&self.contexts).remove(&id);
+                }
+                let workstream = self.single_workstream(&id)?;
+                self.emit("workstream", &workstream);
+                answer(workstream)
             }
             "workstreams.read" => {
                 let id: String = given(params, "id")?;
@@ -2510,9 +2549,13 @@ impl Engine {
             provider.id == lead.provider && provider.models.iter().any(|model| model.id == lead.model && model.efforts.contains(&lead.effort))
         };
         let effort = if held(&self.providers).iter().any(takes) { lead.effort.as_str() } else { DEFAULT };
-        let compact_cwd = worktrees::existing_team_cwd(paths, &self.data_dir, Path::new(&folder.path), id)
-            .await
-            .unwrap_or_else(|| PathBuf::from(&folder.path));
+        let compact_cwd = if stored.isolated.unwrap_or(settings.worktrees) {
+            worktrees::existing_team_cwd(paths, &self.data_dir, Path::new(&folder.path), id)
+                .await
+                .unwrap_or_else(|| PathBuf::from(&folder.path))
+        } else {
+            PathBuf::from(&folder.path)
+        };
         let reply = providers::compact(paths, lead.provider, &lead.model, effort, stored.team.access, &compact_cwd, &session).await?;
 
         let roster = team::roster(&lead, &team_agents, settings.review_cadence);
@@ -3870,5 +3913,96 @@ mod tests {
         let snap = reloaded.call("snapshot", &json!({})).await.unwrap();
         let entry = snap["providers"].as_array().unwrap().iter().find(|p| p["id"] == "grok").unwrap();
         assert_eq!(entry["wasConnected"], true);
+    }
+
+    #[tokio::test]
+    async fn expert_mode_preserves_behavior_and_isolation_override_works() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("note.txt"), "host copy\n").unwrap();
+
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        let snap0 = engine.call("snapshot", &json!({})).await.unwrap();
+        assert_eq!(snap0["settings"]["expert"], false);
+        assert_eq!(snap0["settings"]["worktrees"], true);
+        assert_eq!(snap0["settings"]["reviewCadence"], "completion");
+        assert_eq!(snap0["settings"]["landingMode"], "ask");
+        assert_eq!(snap0["settings"]["showContext"], false);
+
+        let folder = engine.call("folders.add", &json!({"path": repo})).await.unwrap();
+        let folder_id = folder["id"].as_str().unwrap().to_owned();
+        let ws1 = engine.call("workstreams.create", &json!({"folderId": folder_id, "name": "Inherit"})).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ws2 = engine.call("workstreams.create", &json!({"folderId": folder_id, "name": "Explicit"})).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Populate saved sessions + a dummy team/ worktree file on ws1.
+        let ws1_team = data.join("worktrees").join(&ws1).join("team");
+        std::fs::create_dir_all(&ws1_team).unwrap();
+        std::fs::write(ws1_team.join(".git"), "gitdir: /tmp/mock\n").unwrap();
+        std::fs::write(ws1_team.join("note.txt"), "worktree copy\n").unwrap();
+        engine.store.set_session(&ws1, crate::model::LEAD, ProviderId::Claude, Some("sess-ws1"), "r1").unwrap();
+        engine.store.set_session(&ws2, crate::model::LEAD, ProviderId::Claude, Some("sess-ws2"), "r1").unwrap();
+
+        // Enabling Expert mode changes zero behavior or active settings other than `expert`.
+        let enabled = engine.call("settings.set", &json!({"expert": true})).await.unwrap();
+        assert_eq!(enabled["expert"], true);
+        assert_eq!(enabled["worktrees"], true);
+        assert_eq!(enabled["reviewCadence"], "completion");
+        assert_eq!(enabled["landingMode"], "ask");
+        assert_eq!(enabled["showContext"], false);
+        assert!(engine.store.has_session(&ws1, crate::model::LEAD, ProviderId::Claude).unwrap());
+
+        // Setting explicit `isolated: Some(true)` when global `worktrees` is already `true` preserves session.
+        let keep_ws2 = engine.call("workstreams.setIsolation", &json!({"id": ws2, "isolated": true})).await.unwrap();
+        assert_eq!(keep_ws2["isolated"], true);
+        assert!(engine.store.has_session(&ws2, crate::model::LEAD, ProviderId::Claude).unwrap());
+
+        // Overriding ws1 to `false` flips effective isolation -> clears session and routes `files.read` to host folder.
+        let off_ws1 = engine.call("workstreams.setIsolation", &json!({"id": ws1, "isolated": false})).await.unwrap();
+        assert_eq!(off_ws1["isolated"], false);
+        assert!(!engine.store.has_session(&ws1, crate::model::LEAD, ProviderId::Claude).unwrap());
+        let read_host = engine
+            .call("files.read", &json!({"folderId": folder_id, "path": "note.txt", "workstreamId": ws1}))
+            .await
+            .unwrap();
+        assert_eq!(read_host["content"], "host copy\n");
+
+        // Returning ws1 to `null` (inherit global `true`) flips effective isolation back and clears any session.
+        engine.store.set_session(&ws1, crate::model::LEAD, ProviderId::Claude, Some("sess-again"), "r1").unwrap();
+        let inherit_ws1 = engine.call("workstreams.setIsolation", &json!({"id": ws1, "isolated": null})).await.unwrap();
+        assert!(inherit_ws1["isolated"].is_null());
+        assert!(!engine.store.has_session(&ws1, crate::model::LEAD, ProviderId::Claude).unwrap());
+
+        // Flipping global `worktrees` to false clears sessions for inheriting workstreams (`ws1`) but keeps explicit (`ws2`).
+        engine.store.set_session(&ws1, crate::model::LEAD, ProviderId::Claude, Some("sess-ws1-new"), "r1").unwrap();
+        let no_wt = engine.call("settings.set", &json!({"worktrees": false})).await.unwrap();
+        assert_eq!(no_wt["worktrees"], false);
+        assert!(!engine.store.has_session(&ws1, crate::model::LEAD, ProviderId::Claude).unwrap());
+        assert!(engine.store.has_session(&ws2, crate::model::LEAD, ProviderId::Claude).unwrap());
+
+        // Reject `workstreams.setIsolation` while a run is active.
+        let cancel = super::Arc::new(super::Notify::new());
+        let waiting = cancel.clone();
+        let handle = tokio::spawn(async move { waiting.notified().await });
+        held(&engine.runs).insert(
+            ws1.clone(),
+            super::Run { id: "run-iso".to_owned(), task: handle, waiting: Vec::new(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
+        );
+        let refused = engine
+            .call("workstreams.setIsolation", &json!({"id": ws1, "isolated": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, "Wait for the team to finish before changing workspace isolation.");
+        held(&engine.runs).remove(&ws1);
+        cancel.notify_waiters();
     }
 }
