@@ -83,7 +83,6 @@ export class Engine {
     this.quiet = true;
     for (const start of WORKSTREAMS) this.begin(start);
     this.quiet = false;
-    setTimeout(() => { if (this.closed) return; this.status = 'open'; this.statusListeners.forEach(listener => listener('open')); }, 0);
   }
 
   // ---- the interface's side, as `engine.ts` has it
@@ -102,8 +101,14 @@ export class Engine {
 
   onBehind(_listener: () => void): () => void { return () => undefined; }
 
+  /** The demo is connected as soon as the interface listens: opening any earlier, before it subscribes, would go unheard. */
   onStatus(listener: (status: EngineStatus) => void): () => void {
     this.statusListeners.add(listener);
+    if (this.status === 'connecting') setTimeout(() => {
+      if (this.closed || this.status === 'open') return;
+      this.status = 'open';
+      this.statusListeners.forEach(each => each('open'));
+    }, 0);
     return () => { this.statusListeners.delete(listener); };
   }
 
