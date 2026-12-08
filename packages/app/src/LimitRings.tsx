@@ -6,7 +6,6 @@ import {limitTitle, percent, resetLabel, shownLimit, usedAt} from './limits';
 import {Popover, measure, type Rect} from './Menu';
 import type {Provider, ProviderId, Team} from './protocol';
 import {ProviderMark} from './ProviderMark';
-import {teamProviders} from './team';
 
 const CARD = 236;
 /** From here on a limit is nearly used up, and its ring and bar say so in red. */
@@ -32,7 +31,7 @@ const Ring = memo(function Ring({provider, now, onHover, onOpen}: {
   const colour = ink(provider.id, colors.text);
   const label = limit ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used` : `${provider.name}: usage limit not reported`;
   return <View ref={ringRef} collapsable={false}>
-    <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel={`${label}. Open its page`} onPress={onOpen}
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${label}. Open its page`} onPress={onOpen}
       onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={({hovered}) => [styles.ring, hovered && {backgroundColor: colors.fill}]}>
       <ProgressRing size={SIZE} stroke={STROKE} fraction={used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.hairline} style={StyleSheet.absoluteFill} />
       <ProviderMark provider={provider.id} size={14} color={colour} />
@@ -72,12 +71,12 @@ function Details({provider, now}: {provider: Provider; now: number}) {
 }
 
 /**
- * At the foot of the workstreams: a ring for each CLI on the open workstream's team, as full as its five-hour limit
- * is used, or its weekly one when it has no five-hour limit. Resting the pointer on a ring shows every window of its
- * limit in a card over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
+ * At the foot of the workstreams: a ring for each connected CLI, as full as its five-hour limit is used, or its
+ * weekly one when it has no five-hour limit. Resting the pointer on a ring shows every window of its limit in a card
+ * over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
  */
-export const LimitRings = memo(function LimitRings({team, providers, onAsk, onOpen}: {
-  team: Team; providers: Provider[]; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
+export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
+  team?: Team; providers: Provider[]; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
 }) {
   const styles = useStyles();
   const over = useRef<ProviderId | null>(null);
@@ -87,7 +86,7 @@ export const LimitRings = memo(function LimitRings({team, providers, onAsk, onOp
     const tick = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(tick);
   }, []);
-  const active = teamProviders(team).map(id => providers.find(provider => provider.id === id)).filter((provider): provider is Provider => !!provider);
+  const active = providers.filter(provider => provider.signedIn);
   if (!active.length) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
   const show = (id: ProviderId, ref: RefObject<View | null>) => {

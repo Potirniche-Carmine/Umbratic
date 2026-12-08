@@ -773,7 +773,10 @@ fn codex_limits(said: &Value) -> Option<Vec<Limit>> {
         let minutes = u32::try_from(window["windowDurationMins"].as_i64()?).ok()?;
         Some(Limit { minutes, used: window["usedPercent"].as_f64()?, resets_at: window["resetsAt"].as_i64(), label: None })
     };
-    let limits = said.get("rateLimits")?;
+    let limits = said
+        .get("rateLimits")
+        .filter(|v| v.is_object())
+        .or_else(|| said["rateLimitsByLimitId"].as_object().and_then(|by_id| by_id.get("codex").or_else(|| by_id.values().next())))?;
     let mut limits: Vec<Limit> = ["primary", "secondary"].iter().filter_map(|name| window(&limits[*name])).collect();
     limits.sort_by_key(|limit| limit.minutes);
     Some(limits)
@@ -812,10 +815,10 @@ fn antigravity_limits(said: &Value) -> Option<Vec<Limit>> {
 /// The reply of Grok Build's billing request: one period, a week or a month, and how much of its allowance is used.
 fn grok_limits(said: &Value) -> Option<Vec<Limit>> {
     let config = if said["config"].is_object() { &said["config"] } else { &said["result"]["config"] };
-    let period = &config["currentPeriod"];
+    let period = if config["currentPeriod"].is_object() { &config["currentPeriod"] } else { &config["current_period"] };
     let minutes = if period["type"].as_str().is_some_and(|kind| kind.contains("MONTH")) { 43_200 } else { 10_080 };
     // A percentage of zero is left out of the reply, so a period without one has nothing used yet.
-    let used = match config["creditUsagePercent"].as_f64() {
+    let used = match config["creditUsagePercent"].as_f64().or_else(|| config["credit_usage_percent"].as_f64()) {
         Some(used) => used,
         None if period.is_object() => 0.0,
         None => return None,
