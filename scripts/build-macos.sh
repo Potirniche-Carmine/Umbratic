@@ -69,7 +69,7 @@ done
 node scripts/collect-notices.mjs "$stage_app/Contents/Resources/Notices" --target "$rust_target"
 node scripts/macos/sign-app.mjs "$stage_app"
 if [[ "$arch" == "$host_arch" ]]; then
-  rm -rf build/current build/Umbratic.app
+  rm -rf "$app" build/Umbratic.app
   mkdir -p build/current
   mv "$stage_app" "$app"
   find build -mindepth 1 -maxdepth 1 ! -name current ! -name .DS_Store -exec rm -rf {} +

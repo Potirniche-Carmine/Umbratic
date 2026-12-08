@@ -131,7 +131,7 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
   }, [extensions, id, installed, onError]);
 
   useEffect(() => {
-    if (installed && !cachedRef.current) void load(false);
+    if (installed && (!cachedRef.current || cachedRef.current.pluginsError)) void load(false);
   }, [installed, load]);
 
   useEffect(() => extensions.listen(next => { if (next.provider === id) { setListed(next); setFailed(null); } }), [extensions, id]);

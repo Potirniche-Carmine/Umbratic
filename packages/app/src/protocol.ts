@@ -61,6 +61,8 @@ export type Provider = {
   /** A newer version than the installed one, when the last look for updates found one. */
   newer: string | null;
   signedIn: boolean;
+  /** True once this CLI has ever been connected on this computer, so a disconnected CLI stays easy to spot and reconnect. */
+  wasConnected: boolean;
   /** What it can run, its default first. Empty until it is installed. */
   models: Model[];
   /** The maker's installer as a terminal command: what "providers.install" runs, shown when that did not work. */
@@ -303,6 +305,8 @@ export type Snapshot = {
   /** The workstream last opened, if it still exists. */
   current: string | null;
   settings: Settings;
+  /** Saved unsent composer drafts keyed by workstream id (only non-empty drafts). */
+  drafts: Record<string, string>;
   /** The person's home directory, where the folder browser starts. */
   home: string;
   /** The one folder Umbratic keeps its data in. */
@@ -454,13 +458,15 @@ export type Methods = {
   'workstreams.rename': {params: {id: string; name: string}; result: null};
   'workstreams.remove': {params: {id: string}; result: null};
   'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
+  /** Saves or clears a workstream's unsent composer draft without broadcasting a snapshot. */
+  'workstreams.setDraft': {params: {id: string; body: string}; result: null};
   /** Compacts the workstream lead's CLI session using its CLI's own compaction command. */
   'workstreams.compact': {params: {id: string}; result: ContextUsage};
   /** Clears saved CLI sessions for a workstream so the next message starts fresh at 0% context. */
   'workstreams.newSession': {params: {id: string}; result: ContextUsage};
-  /** Its whole chat, oldest first, what its agents are doing, and optionally the `last` tool each of them used. Makes it
-   * `current` and marks it read. */
-  'workstreams.open': {params: {id: string; includeLast?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
+  /** Its whole chat, oldest first, what its agents are doing, and optionally the `last` tool each of them used. Marks it
+   * read, and makes it `current` unless `setCurrent` is false (e.g. a secondary split pane). */
+  'workstreams.open': {params: {id: string; includeLast?: boolean; setCurrent?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
   /** Everything one agent did in a run, oldest first. Optional `limit` and `beforeId` fetch the newest page cleanly. */
   'steps': {params: {workstreamId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
   /** Subscribes this window to live `step` events for one open agent log, or `{}` to silence step traffic when none is open. */

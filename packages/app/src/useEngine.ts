@@ -1,6 +1,9 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
+import {onWillTerminate, onWindowBlur} from './host';
 import type {Activity, Agent, ContextUsage, Extend, Extensions, ImageAttachment, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
+import {reconcileSplit} from './split';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
 export type EngineProps = {url: string; key: string; theme?: Theme};
@@ -264,9 +267,12 @@ function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
   };
 }
 
+const EMPTY_MESSAGES: Message[] = [];
+const EMPTY_ACTIVITY: Record<string, Activity> = {};
+
 /**
- * The engine as the interface sees it: the latest snapshot, the open workstream's chat and what its agents are doing,
- * and every action the screens take. One instance, at the root.
+ * The engine as the interface sees it: the latest snapshot, up to two open workstreams' chats and live agent
+ * activity (for side-by-side split view), and every action the screens take. One instance, at the root.
  */
 export function useEngine(props: EngineProps | undefined) {
   const engine = useMemo(() => (props ? new Engine(props.url, props.key) : null), [props?.url, props?.key]);
@@ -275,13 +281,15 @@ export function useEngine(props: EngineProps | undefined) {
   const [reloads, setReloads] = useState(0);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  /** Optional second workstream open beside the primary pane in split view. */
+  const [secondaryId, setSecondaryId] = useState<string | null>(null);
   /** The folder on screen; it can have no workstream yet. */
   const [folderId, setFolderId] = useState<string | null>(null);
   /** Home is on screen: no workstream is open, so nothing is read by being looked at. */
   const [home, setHome] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [loadingMessages, setLoadingMessages] = useState(false);
-  const [activity, setActivity] = useState<Record<string, Activity>>({});
+  const [messagesById, setMessagesById] = useState<Record<string, Message[]>>({});
+  const [loadingById, setLoadingById] = useState<Record<string, boolean>>({});
+  const [activityById, setActivityById] = useState<Record<string, Record<string, Activity>>>({});
   /** Live context-window updates per workstream, kept separate from `snapshot` so token ticks do not re-render the app. */
   const [liveContexts, setLiveContexts] = useState<Record<string, ContextUsage>>({});
   const [error, setError] = useState<string | null>(null);
@@ -289,6 +297,8 @@ export function useEngine(props: EngineProps | undefined) {
   const [pending, setPending] = useState<{values: Partial<Settings>; tickets: Partial<Record<keyof Settings, number>>}>({values: {}, tickets: {}});
   /** Workstream teams changed on screen that the engine has not confirmed yet, keyed by workstream id. */
   const [pendingTeams, setPendingTeams] = useState<Record<string, {choice: TeamChoice; ticket: number}>>({});
+  const pendingTeamsRef = useRef<Record<string, {choice: TeamChoice; ticket: number}>>({});
+  pendingTeamsRef.current = pendingTeams;
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [teamError, setTeamError] = useState<string | null>(null);
   /** Cached plugins, connectors, and skills per provider, kept warm from the engine's staggered background preload. */
@@ -298,20 +308,24 @@ export function useEngine(props: EngineProps | undefined) {
   const teamTicket = useRef(0);
   const latestTeamTickets = useRef<Record<string, number>>({});
   const openRef = useRef<string | null>(null);
+  const secondaryRef = useRef<string | null>(null);
   const homeRef = useRef(false);
   const folderRef = useRef<string | null>(null);
   const snapshotRef = useRef<Snapshot | null>(null);
   /** The workstream last open in each folder, which its square on the rail opens again. */
   const lastIn = useRef<Record<string, string>>({});
-  const opening = useRef(0);
+  const openTicketSeq = useRef(0);
+  const openTicketByIdRef = useRef<Map<string, number>>(new Map());
   /** Recently opened workstreams kept in memory for instant switching while `workstreams.open` refreshes in the background. */
   const messagesCacheRef = useRef<Map<string, Message[]>>(new Map());
   /** Messages received over WebSocket while `workstreams.open` is in flight so the open response never drops live arrivals. */
-  const inFlightMessagesRef = useRef<Message[]>([]);
+  const inFlightByIdRef = useRef<Map<string, Message[]>>(new Map());
   /** Bounded LRU cache of fetched agent step pages, keyed by `workstreamId:runId:handle`. */
   const stepsCacheRef = useRef<Map<string, CachedSteps>>(new Map());
   /** Currently watched agent step stream on this socket, re-applied across reconnects. */
   const watchedStepRef = useRef<{workstreamId: string; runId: string; handle: string} | null>(null);
+
+  const isPaneOpen = (id: string) => id === openRef.current || id === secondaryRef.current;
 
   const rememberMessages = useCallback((id: string, list: Message[]) => {
     const cache = messagesCacheRef.current;
@@ -323,8 +337,8 @@ export function useEngine(props: EngineProps | undefined) {
     }
   }, []);
 
-  const cacheSteps = useCallback((runId: string, handle: string, steps: Step[], hasMore: boolean) => {
-    const id = openRef.current;
+  const cacheSteps = useCallback((runId: string, handle: string, steps: Step[], hasMore: boolean, workstreamId?: string) => {
+    const id = workstreamId ?? openRef.current;
     if (!id) return;
     const key = stepCacheKey(id, runId, handle);
     const cache = stepsCacheRef.current;
@@ -336,8 +350,8 @@ export function useEngine(props: EngineProps | undefined) {
     }
   }, []);
 
-  const cachedSteps = useCallback((runId: string, handle: string): CachedSteps | null => {
-    const id = openRef.current;
+  const cachedSteps = useCallback((runId: string, handle: string, workstreamId?: string): CachedSteps | null => {
+    const id = workstreamId ?? openRef.current;
     if (!id) return null;
     const key = stepCacheKey(id, runId, handle);
     const hit = stepsCacheRef.current.get(key);
@@ -365,52 +379,132 @@ export function useEngine(props: EngineProps | undefined) {
     setExtensionsByProvider(current => (current[listed.provider] === listed ? current : {...current, [listed.provider]: listed}));
   }, []);
 
-  const open = useCallback((id: string | null) => {
-    if (id) { homeRef.current = false; setHome(false); }
-    const ticket = ++opening.current;
-    const switching = id !== openRef.current;
-    inFlightMessagesRef.current = [];
-    const cached = id ? messagesCacheRef.current.get(id) : undefined;
-    if (switching) {
-      setMessages(cached ?? []);
-      setActivity(prev => (Object.keys(prev).length ? {} : prev));
+  const loadWorkstream = useCallback((id: string, setCurrent: boolean) => {
+    const ticket = ++openTicketSeq.current;
+    openTicketByIdRef.current.set(id, ticket);
+    inFlightByIdRef.current.set(id, []);
+    const cached = messagesCacheRef.current.get(id);
+    if (cached) {
+      setMessagesById(prev => (prev[id] === cached ? prev : {...prev, [id]: cached}));
+    } else {
+      setMessagesById(prev => (prev[id] ? prev : {...prev, [id]: EMPTY_MESSAGES}));
     }
-    openRef.current = id;
-    setOpenId(id);
-    if (!id) { setLoadingMessages(false); return; }
-    if (switching) setLoadingMessages(!cached);
-    const workstream = snapshotRef.current?.workstreams.find(item => item.id === id);
-    if (workstream) { folderRef.current = workstream.folderId; setFolderId(workstream.folderId); lastIn.current[workstream.folderId] = id; }
-    call('workstreams.open', {id, includeLast: false}).then(result => {
-      if (ticket !== opening.current) return;
-      const merged = mergeMessages(result.messages, inFlightMessagesRef.current);
-      inFlightMessagesRef.current = [];
-      setMessages(prev => {
-        if (sameMessageList(prev, merged)) return prev;
+    setLoadingById(prev => (prev[id] === !cached ? prev : {...prev, [id]: !cached}));
+    call('workstreams.open', {id, includeLast: false, setCurrent}).then(result => {
+      if (openTicketByIdRef.current.get(id) !== ticket) return;
+      if (!isPaneOpen(id)) return;
+      const inFlight = inFlightByIdRef.current.get(id) ?? [];
+      inFlightByIdRef.current.set(id, []);
+      const merged = mergeMessages(result.messages, inFlight);
+      setMessagesById(prev => {
+        const currentList = prev[id] ?? EMPTY_MESSAGES;
+        if (sameMessageList(currentList, merged)) return prev;
         rememberMessages(id, merged);
-        return merged;
+        return {...prev, [id]: merged};
       });
       const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
-      setActivity(prev => (sameActivityMap(prev, nextActivity) ? prev : nextActivity));
-      setLoadingMessages(false);
+      setActivityById(prev => {
+        const currentAct = prev[id] ?? EMPTY_ACTIVITY;
+        if (sameActivityMap(currentAct, nextActivity)) return prev;
+        return {...prev, [id]: nextActivity};
+      });
+      setLoadingById(prev => (!prev[id] ? prev : {...prev, [id]: false}));
     }, cause => {
-      if (ticket === opening.current) setLoadingMessages(false);
+      if (openTicketByIdRef.current.get(id) === ticket) {
+        setLoadingById(prev => (!prev[id] ? prev : {...prev, [id]: false}));
+      }
       fail(cause);
     });
   }, [call, fail, rememberMessages]);
 
+  const open = useCallback((id: string | null) => {
+    if (id) { homeRef.current = false; setHome(false); }
+    openRef.current = id;
+    setOpenId(id);
+    if (id && secondaryRef.current === id) {
+      secondaryRef.current = null;
+      setSecondaryId(null);
+    }
+    if (!id) return;
+    const workstream = snapshotRef.current?.workstreams.find(item => item.id === id);
+    if (workstream) { folderRef.current = workstream.folderId; setFolderId(workstream.folderId); lastIn.current[workstream.folderId] = id; }
+    loadWorkstream(id, true);
+  }, [loadWorkstream]);
+
+  const openSecondary = useCallback((id: string | null) => {
+    if (!id || id === openRef.current) {
+      secondaryRef.current = null;
+      setSecondaryId(null);
+      return;
+    }
+    homeRef.current = false;
+    setHome(false);
+    secondaryRef.current = id;
+    setSecondaryId(id);
+    loadWorkstream(id, false);
+  }, [loadWorkstream]);
+
+  const setSplit = useCallback((nextPrimary: string | null, nextSecondary: string | null) => {
+    const resolvedSecondary = nextSecondary && nextSecondary !== nextPrimary ? nextSecondary : null;
+    if (nextPrimary) { homeRef.current = false; setHome(false); }
+    const prevPrimary = openRef.current;
+    const prevSecondary = secondaryRef.current;
+    openRef.current = nextPrimary;
+    secondaryRef.current = resolvedSecondary;
+    setOpenId(nextPrimary);
+    setSecondaryId(resolvedSecondary);
+    if (nextPrimary) {
+      const ws = snapshotRef.current?.workstreams.find(item => item.id === nextPrimary);
+      if (ws) { folderRef.current = ws.folderId; setFolderId(ws.folderId); lastIn.current[ws.folderId] = nextPrimary; }
+      if (nextPrimary !== prevPrimary || !messagesCacheRef.current.has(nextPrimary)) {
+        loadWorkstream(nextPrimary, true);
+      }
+    }
+    if (resolvedSecondary && (resolvedSecondary !== prevSecondary || !messagesCacheRef.current.has(resolvedSecondary))) {
+      loadWorkstream(resolvedSecondary, false);
+    }
+  }, [loadWorkstream]);
+
   const accept = useCallback((incoming: Snapshot) => {
     const next = stabilizeSnapshot(snapshotRef.current, incoming);
+    const liveIds = new Set(next.workstreams.map(item => item.id));
+    hydrateDrafts(next.drafts, liveIds);
     snapshotRef.current = next;
     setSnapshot(next);
     setLiveContexts(prev => (Object.keys(prev).length ? {} : prev));
-    const liveIds = new Set(next.workstreams.map(item => item.id));
     for (const cachedId of Array.from(messagesCacheRef.current.keys())) {
       if (!liveIds.has(cachedId)) messagesCacheRef.current.delete(cachedId);
+    }
+    setMessagesById(prev => {
+      let pruned = false;
+      for (const id of Object.keys(prev)) if (!liveIds.has(id)) pruned = true;
+      if (!pruned) return prev;
+      const keep: Record<string, Message[]> = {};
+      for (const [id, list] of Object.entries(prev)) if (liveIds.has(id)) keep[id] = list;
+      return keep;
+    });
+    setActivityById(prev => {
+      let pruned = false;
+      for (const id of Object.keys(prev)) if (!liveIds.has(id)) pruned = true;
+      if (!pruned) return prev;
+      const keep: Record<string, Record<string, Activity>> = {};
+      for (const [id, act] of Object.entries(prev)) if (liveIds.has(id)) keep[id] = act;
+      return keep;
+    });
+    const reconciledSecondary = reconcileSplit(openRef.current, secondaryRef.current, liveIds);
+    if (reconciledSecondary !== secondaryRef.current) {
+      secondaryRef.current = reconciledSecondary;
+      setSecondaryId(reconciledSecondary);
     }
     if (homeRef.current) return;
     const current = openRef.current;
     if (current && liveIds.has(current)) return;
+    // If primary was deleted while split, promote the surviving secondary pane instead of jumping elsewhere.
+    const survivingSecondary = secondaryRef.current && liveIds.has(secondaryRef.current) ? secondaryRef.current : null;
+    if (survivingSecondary) {
+      setSplit(survivingSecondary, null);
+      return;
+    }
     const folder = folderRef.current && next.folders.some(item => item.id === folderRef.current) ? folderRef.current : null;
     const target = fallback(next, folder);
     if (!target) {
@@ -418,18 +512,22 @@ export function useEngine(props: EngineProps | undefined) {
       folderRef.current = keep; setFolderId(keep);
     }
     if (target !== current) open(target);
-  }, [open]);
+  }, [open, setSplit]);
 
-  const acceptWorkstream = useCallback((updated: Workstream) => {
+  const acceptWorkstream = useCallback((updated: Workstream, fromPendingTicket?: number) => {
     const current = snapshotRef.current;
     if (!current) return;
     const index = current.workstreams.findIndex(item => item.id === updated.id);
     if (index < 0) return;
     const prev = current.workstreams[index];
-    if (sameWorkstream(prev, updated)) return;
-    const merged: Workstream = sameAgents(prev.team.agents, updated.team.agents)
-      ? {...updated, team: {...updated.team, agents: prev.team.agents}}
-      : updated;
+    // Ignore stale broadcast team updates while a newer `workstreams.setTeam` RPC is still in flight.
+    const pendingTeam = pendingTeamsRef.current[updated.id];
+    const keepTeam = pendingTeam && pendingTeam.ticket !== fromPendingTicket;
+    const incoming: Workstream = keepTeam ? {...updated, team: prev.team} : updated;
+    if (sameWorkstream(prev, incoming)) return;
+    const merged: Workstream = sameAgents(prev.team.agents, incoming.team.agents)
+      ? {...incoming, team: {...incoming.team, agents: prev.team.agents}}
+      : incoming;
     const workstreams = current.workstreams.slice();
     workstreams[index] = merged;
     const next = {...current, workstreams};
@@ -458,20 +556,25 @@ export function useEngine(props: EngineProps | undefined) {
 
   useEffect(() => {
     if (!engine) return;
+    configureDraftSaver((id, body) => engine.call('workstreams.setDraft', {id, body}));
+    const offBlur = onWindowBlur(() => { void flushDrafts(); });
+    const offQuit = onWillTerminate(() => flushDrafts());
     extensionsRef.current = {};
     latestTeamTickets.current = {};
     setExtensionsByProvider({});
     setPendingTeams({});
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
-      const shown = openRef.current;
+      const shownPrimary = openRef.current;
+      const shownSecondary = secondaryRef.current;
       stepsCacheRef.current.clear();
       setReloads(count => count + 1);
       // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
       engine.call('steps.watch', watchedStepRef.current ?? {}).catch(() => undefined);
       engine.call('snapshot', {}).then(result => {
         accept(result);
-        if (shown && shown === openRef.current) open(shown);
+        if (shownPrimary && shownPrimary === openRef.current) loadWorkstream(shownPrimary, true);
+        if (shownSecondary && shownSecondary === secondaryRef.current) loadWorkstream(shownSecondary, false);
       }, fail);
     };
     const offs = [
@@ -481,20 +584,25 @@ export function useEngine(props: EngineProps | undefined) {
       }),
       engine.onBehind(reload),
       engine.on('snapshot', accept),
-      engine.on('workstream', acceptWorkstream),
+      engine.on('workstream', updated => acceptWorkstream(updated)),
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
       engine.on('message', message => {
-        const cached = messagesCacheRef.current.get(message.workstreamId);
-        if (cached) rememberMessages(message.workstreamId, appendMessage(cached, message));
-        if (message.workstreamId !== openRef.current) return;
-        inFlightMessagesRef.current.push(message);
-        setMessages(list => {
+        const wsId = message.workstreamId;
+        const cached = messagesCacheRef.current.get(wsId);
+        if (cached) rememberMessages(wsId, appendMessage(cached, message));
+        if (wsId !== openRef.current && wsId !== secondaryRef.current) return;
+        const bucket = inFlightByIdRef.current.get(wsId);
+        if (bucket) bucket.push(message);
+        else inFlightByIdRef.current.set(wsId, [message]);
+        setMessagesById(prev => {
+          const list = prev[wsId] ?? EMPTY_MESSAGES;
           const next = appendMessage(list, message);
-          if (next !== list) rememberMessages(message.workstreamId, next);
-          return next;
+          if (next === list) return prev;
+          rememberMessages(wsId, next);
+          return {...prev, [wsId]: next};
         });
-        if (message.main && message.from !== 'user') engine.call('workstreams.read', {id: message.workstreamId}).catch(() => undefined);
+        if (message.main && message.from !== 'user') engine.call('workstreams.read', {id: wsId}).catch(() => undefined);
       }),
       engine.on('step', step => {
         const key = stepCacheKey(step.workstreamId, step.runId, step.handle);
@@ -503,10 +611,13 @@ export function useEngine(props: EngineProps | undefined) {
         stepsCacheRef.current.set(key, {steps: [...entry.steps, step], hasMore: entry.hasMore});
       }),
       engine.on('activity', item => {
-        if (item.workstreamId !== openRef.current) return;
-        setActivity(map => {
-          const prev = map[item.handle];
-          return prev && prev.working === item.working ? map : {...map, [item.handle]: item};
+        const wsId = item.workstreamId;
+        if (wsId !== openRef.current && wsId !== secondaryRef.current) return;
+        setActivityById(prev => {
+          const map = prev[wsId] ?? EMPTY_ACTIVITY;
+          const existing = map[item.handle];
+          if (existing && existing.working === item.working) return prev;
+          return {...prev, [wsId]: {...map, [item.handle]: item}};
         });
       }),
       engine.on('context', ({workstreamId, context}) => {
@@ -519,8 +630,15 @@ export function useEngine(props: EngineProps | undefined) {
         });
       }),
     ];
-    return () => { offs.forEach(off => off()); engine.close(); };
-  }, [engine, accept, acceptWorkstream, acceptSettings, open, fail, keepExtensions, rememberMessages]);
+    return () => {
+      offBlur();
+      offQuit();
+      void flushDrafts();
+      configureDraftSaver(null);
+      offs.forEach(off => off());
+      engine.close();
+    };
+  }, [engine, accept, acceptWorkstream, acceptSettings, loadWorkstream, fail, keepExtensions, rememberMessages]);
 
   /** Asks for the snapshot after a change, in case the engine's own push is still on its way. */
   const refresh = useCallback(() => call('snapshot', {}).then(accept, fail), [call, accept, fail]);
@@ -538,14 +656,23 @@ export function useEngine(props: EngineProps | undefined) {
 
   const workstreams = effectiveSnapshot?.workstreams ?? [];
   const workstream: Workstream | null = workstreams.find(item => item.id === openId) ?? null;
+  const secondaryWorkstream: Workstream | null = secondaryId && secondaryId !== openId
+    ? (workstreams.find(item => item.id === secondaryId) ?? null)
+    : null;
   const leadContext: ContextUsage | null = (openId ? liveContexts[openId] : undefined) ?? workstream?.context ?? null;
   const folder = effectiveSnapshot?.folders.find(item => item.id === (workstream?.folderId ?? folderId)) ?? null;
+  const messages = openId ? (messagesById[openId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
+  const loadingMessages = openId ? !!loadingById[openId] : false;
+  const activity = openId ? (activityById[openId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;
 
   const actions = useMemo(() => ({
     open,
+    openSecondary,
+    setSplit,
     /** Shows Home, with no workstream open. */
     goHome() {
       homeRef.current = true; setHome(true);
+      secondaryRef.current = null; setSecondaryId(null);
       open(null);
     },
     openFolder(id: string) {
@@ -557,32 +684,38 @@ export function useEngine(props: EngineProps | undefined) {
     },
     /** Marks a workstream's replies read without opening it. */
     markRead(id: string) { call('workstreams.read', {id}).catch(fail); },
-    send(body: string, images?: ImageAttachment[]) {
-      const id = openRef.current;
+    send(body: string, images?: ImageAttachment[], workstreamId?: string) {
+      const id = workstreamId ?? openRef.current;
       if (!id) return;
       call('send', images?.length ? {workstreamId: id, body, images} : {workstreamId: id, body}).then(message => {
-        if (openRef.current === id) {
-          inFlightMessagesRef.current.push(message);
-          setMessages(list => {
+        if (id === openRef.current || id === secondaryRef.current) {
+          const bucket = inFlightByIdRef.current.get(id);
+          if (bucket) bucket.push(message);
+          else inFlightByIdRef.current.set(id, [message]);
+          setMessagesById(prev => {
+            const list = prev[id] ?? EMPTY_MESSAGES;
             const next = appendMessage(list, message);
-            if (next !== list) rememberMessages(id, next);
-            return next;
+            if (next === list) return prev;
+            rememberMessages(id, next);
+            return {...prev, [id]: next};
           });
         }
       }, fail);
     },
     readImage(path: string): Promise<string> { return call('images.read', {path}); },
-    stop() {
-      const id = openRef.current;
+    stop(workstreamId?: string) {
+      const id = workstreamId ?? openRef.current;
       if (!id) return;
       call('stop', {workstreamId: id}).then(() => {
-        if (openRef.current === id) setActivity({});
+        if (id === openRef.current || id === secondaryRef.current) {
+          setActivityById(prev => (prev[id] && Object.keys(prev[id]).length ? {...prev, [id]: EMPTY_ACTIVITY} : prev));
+        }
         refresh();
       }, fail);
     },
-    /** Everything one agent did in a run of the open workstream, oldest first (optionally paginated from the tail). */
-    loadSteps(runId: string, handle: string, options?: {limit?: number; beforeId?: number}): Promise<Step[]> {
-      const id = openRef.current;
+    /** Everything one agent did in a run of a workstream, oldest first (optionally paginated from the tail). */
+    loadSteps(runId: string, handle: string, options?: {limit?: number; beforeId?: number}, workstreamId?: string): Promise<Step[]> {
+      const id = workstreamId ?? openRef.current;
       if (!id) return Promise.resolve([]);
       return call('steps', {
         workstreamId: id,
@@ -595,8 +728,8 @@ export function useEngine(props: EngineProps | undefined) {
     cachedSteps,
     cacheSteps,
     /** Tells the engine which agent's live steps to stream to this socket (or none when null). */
-    watchSteps(target: StepWatchTarget) {
-      const id = openRef.current;
+    watchSteps(target: StepWatchTarget, workstreamId?: string) {
+      const id = workstreamId ?? openRef.current;
       const next = target && id ? {workstreamId: id, runId: target.runId, handle: target.handle} : null;
       const prev = watchedStepRef.current;
       if (prev?.workstreamId === next?.workstreamId && prev?.runId === next?.runId && prev?.handle === next?.handle) return;
@@ -606,8 +739,17 @@ export function useEngine(props: EngineProps | undefined) {
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
     onExtensions(heard: (listed: Extensions) => void): () => void { return engine ? engine.on('extensions', heard) : () => undefined; },
-    async createWorkstream(folder: string, name: string) {
-      try { const created = await call('workstreams.create', {folderId: folder, name}); await refresh(); open(created.id); } catch (cause) { fail(cause); }
+    async createWorkstream(folder: string, name: string, options?: {split?: boolean}) {
+      try {
+        const created = await call('workstreams.create', {folderId: folder, name});
+        await refresh();
+        if (options?.split && openRef.current) openSecondary(created.id);
+        else open(created.id);
+        return created.id;
+      } catch (cause) {
+        fail(cause);
+        return null;
+      }
     },
     renameWorkstream(id: string, name: string) { call('workstreams.rename', {id, name}).catch(fail); },
     removeWorkstream(id: string) { call('workstreams.remove', {id}).then(refresh, fail); },
@@ -619,16 +761,25 @@ export function useEngine(props: EngineProps | undefined) {
       const ticket = ++teamTicket.current;
       latestTeamTickets.current[id] = ticket;
       setTeamError(null);
-      setPendingTeams(state => ({...state, [id]: {choice: team, ticket}}));
-      const clearPending = () => setPendingTeams(state => {
-        if (state[id]?.ticket !== ticket) return state;
-        const next = {...state};
-        delete next[id];
-        return next;
-      });
+      const entry = {choice: team, ticket};
+      pendingTeamsRef.current = {...pendingTeamsRef.current, [id]: entry};
+      setPendingTeams(state => ({...state, [id]: entry}));
+      const clearPending = () => {
+        if (pendingTeamsRef.current[id]?.ticket === ticket) {
+          const next = {...pendingTeamsRef.current};
+          delete next[id];
+          pendingTeamsRef.current = next;
+        }
+        setPendingTeams(state => {
+          if (state[id]?.ticket !== ticket) return state;
+          const next = {...state};
+          delete next[id];
+          return next;
+        });
+      };
       call('workstreams.setTeam', {id, team}).then(updated => {
         if (latestTeamTickets.current[id] === ticket) {
-          acceptWorkstream(updated);
+          acceptWorkstream(updated, ticket);
         }
         clearPending();
       }, cause => {
@@ -723,7 +874,7 @@ export function useEngine(props: EngineProps | undefined) {
         setSettingsError(cause instanceof Error ? cause.message : String(cause));
       });
     },
-  }), [engine, open, call, fail, accept, acceptWorkstream, acceptSettings, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps]);
+  }), [engine, open, openSecondary, setSplit, call, fail, accept, acceptWorkstream, acceptSettings, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps]);
 
   const settings = useMemo<Settings>(() => ({
     ...DEFAULT_SETTINGS,
@@ -732,7 +883,30 @@ export function useEngine(props: EngineProps | undefined) {
     browser: {...DEFAULT_SETTINGS.browser, ...snapshot?.settings?.browser, ...pending.values.browser},
   }), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot: effectiveSnapshot, home, workstream, leadContext, folder, messages, loadingMessages, activity, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions};
+  return {
+    engine: !!engine,
+    status,
+    snapshot: effectiveSnapshot,
+    home,
+    workstream,
+    secondaryWorkstream,
+    leadContext,
+    liveContexts,
+    folder,
+    messages,
+    loadingMessages,
+    activity,
+    messagesById,
+    loadingById,
+    activityById,
+    error,
+    teamError,
+    settings,
+    settingsError,
+    reloads,
+    extensionsByProvider,
+    actions,
+  };
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;

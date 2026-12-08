@@ -87,6 +87,7 @@ export const TitleBar = memo(function TitleBar({
   sidebarOpen, onToggleSidebar, sidebarTip,
   canBack = false, canForward = false, onBack, onForward,
   onSearch, searchTip,
+  splitOpen, onToggleSplit, splitTip,
   panelOpen, onTogglePanel, panelTip,
 }: {
   crumbs: string[];
@@ -95,6 +96,7 @@ export const TitleBar = memo(function TitleBar({
   sidebarOpen?: boolean; onToggleSidebar?: () => void; sidebarTip?: string;
   canBack?: boolean; canForward?: boolean; onBack?: () => void; onForward?: () => void;
   onSearch?: () => void; searchTip?: string;
+  splitOpen?: boolean; onToggleSplit?: () => void; splitTip?: string;
   panelOpen?: boolean; onTogglePanel?: () => void; panelTip?: string;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -115,16 +117,18 @@ export const TitleBar = memo(function TitleBar({
         </Text>
       </React.Fragment>)}
     </View> : null}
-    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onToggleSidebar}/${!!onTogglePanel}/${!!onSearch}`} />
+    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onToggleSidebar}/${!!onToggleSplit}/${!!onTogglePanel}/${!!onSearch}`} />
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
     {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
       style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
       <CircleDot size={7} color={colors.unread} />
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Hoverable> : null}
-    {onTogglePanel ? <View style={styles.rightControls}>
-      <BarButton icon={panelOpen ? 'panelRightOpen' : 'panelRight'} label={panelOpen ? 'Hide the team' : 'Show the team'}
-        tip={panelTip ?? (panelOpen ? 'Hide the team' : 'Show the team')} active={panelOpen} onPress={onTogglePanel} />
+    {onToggleSplit || onTogglePanel ? <View style={styles.rightControls}>
+      {onToggleSplit ? <BarButton icon={splitOpen ? 'splitViewOpen' : 'splitView'} label={splitOpen ? 'Close split view' : 'Split view'}
+        tip={splitTip ?? (splitOpen ? 'Close split view' : 'Split view')} active={splitOpen} onPress={onToggleSplit} /> : null}
+      {onTogglePanel ? <BarButton icon={panelOpen ? 'panelRightOpen' : 'panelRight'} label={panelOpen ? 'Hide the team' : 'Show the team'}
+        tip={panelTip ?? (panelOpen ? 'Hide the team' : 'Show the team')} active={panelOpen} onPress={onTogglePanel} /> : null}
     </View> : null}
     {windows ? <WindowControls /> : null}
   </View>;

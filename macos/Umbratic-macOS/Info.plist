@@ -38,7 +38,7 @@
 	<key>NSSupportsAutomaticTermination</key>
 	<false/>
 	<key>NSSupportsSuddenTermination</key>
-	<true/>
+	<false/>
 	<key>RCTNewArchEnabled</key>
 	<false/>
 </dict>

@@ -13,21 +13,25 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 
-use super::{clip, clip_end, facts, home, strip_ansi, Paths};
+use super::{clip, clip_end, facts, home, strip_ansi, Paths, Running};
 use crate::model::{Connector, ExtensionAction, ExtensionKind, Extensions, Plugin, ProviderId, Skill};
 
 /// An install downloads the plugin.
 const CHANGE: Duration = Duration::from_secs(180);
 /// Bringing the marketplaces up to date is not waited for longer: what the CLI already has of them is shown.
 const REFRESH: Duration = Duration::from_secs(20);
-/// Listing plugins locally should never stall indefinitely on a hung CLI.
-const PLUGINS_TIMEOUT: Duration = Duration::from_secs(15);
+/// Listing plugins (including remote/curated catalogues) should never stall indefinitely on a hung CLI.
+const PLUGINS_TIMEOUT: Duration = Duration::from_secs(25);
+/// Fallback local-only plugin listing timeout when `--available` fails or times out.
+const PLUGINS_LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Listing MCP connectors can probe remote servers; cap the wait so one slow server never blocks a CLI's page.
 const CONNECTORS_TIMEOUT: Duration = Duration::from_secs(12);
 const MOST: usize = 600;
@@ -153,16 +157,22 @@ fn into_clean_string(bytes: Vec<u8>) -> String {
 }
 
 /// Runs one of the CLI's own commands to its end, in the person's home so that no folder's settings come into it.
+/// Runs in its own process group on Unix so a timeout cleans up any child git/network helpers instead of leaving locks behind.
 async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Option<Duration>) -> Result<Said, String> {
     let mut command = paths.command(program);
     command.args(arguments).current_dir(home()).env("NO_COLOR", "1").kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.spawn().map_err(|error| format!("it could not be started: {error}."))?;
+    let running = Running::of(&child);
     let output = match limit {
-        Some(limit) => match tokio::time::timeout(limit, command.output()).await {
+        Some(limit) => match tokio::time::timeout(limit, child.wait_with_output()).await {
             Err(_) => return Err("it did not answer in time.".to_owned()),
             Ok(result) => result,
         },
-        None => command.output().await,
+        None => child.wait_with_output().await,
     };
+    running.ended();
     match output {
         Err(error) => Err(format!("it could not be started: {error}.")),
         Ok(output) => Ok(Said {
@@ -393,11 +403,70 @@ async fn add_marketplace(id: ProviderId, paths: &Paths, program: &Path) -> bool 
     say(paths, program, &["plugin", "marketplace", "add", source], Some(CHANGE)).await.is_ok_and(|said| said.ok)
 }
 
+/// Lists Codex plugins and marketplaces through `codex app-server`'s `plugin/list` JSON-RPC method, which reads the
+/// bundled, runtime, and curated remote catalogues in under a second without stalling like standalone `codex plugin list`.
+async fn codex_app_server_plugins(paths: &Paths, program: &Path) -> Option<(Vec<Found>, Vec<Market>)> {
+    let mut command = paths.command(program);
+    command
+        .args(["app-server"])
+        .current_dir(std::env::temp_dir())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().ok()?;
+    let running = Running::of(&child);
+    let (mut stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
+    let client = json!({"name": "umbratic", "version": env!("CARGO_PKG_VERSION")});
+    let payload = format!(
+        "{}\n{}\n{}\n",
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": client}}),
+        json!({"jsonrpc": "2.0", "method": "initialized"}),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "plugin/list", "params": {}}),
+    );
+    let reply_line = tokio::time::timeout(PLUGINS_TIMEOUT, async {
+        stdin.write_all(payload.as_bytes()).await.ok()?;
+        stdin.flush().await.ok()?;
+        let mut lines = AsyncBufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if !line.contains("\"id\":1") && !line.contains("\"id\": 1") {
+                continue;
+            }
+            if line.contains("\"result\"") {
+                return Some(line);
+            }
+            if line.contains("\"error\"") {
+                return None;
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    drop(stdin);
+    let _ = child.start_kill();
+    drop(running);
+    let line = reply_line?;
+    tokio::task::spawn_blocking(move || codex_app_server_plugins_in_text(&line)).await.ok().flatten()
+}
+
 async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>, Vec<PluginFolder>, Option<String>) {
+    if id == ProviderId::Codex {
+        if let Some((found, app_markets)) = codex_app_server_plugins(paths, program).await {
+            let (plugins, folders) = tokio::task::spawn_blocking(move || told_with_folders(id, found, &app_markets))
+                .await
+                .unwrap_or_default();
+            return (plugins, folders, None);
+        }
+    }
     let listing = async {
         let mut why = String::new();
-        for arguments in ways(id).plugins {
-            match say(paths, program, arguments, Some(PLUGINS_TIMEOUT)).await {
+        for (index, arguments) in ways(id).plugins.iter().enumerate() {
+            let limit = if index == 0 { PLUGINS_TIMEOUT } else { PLUGINS_LOCAL_TIMEOUT };
+            match say(paths, program, arguments, Some(limit)).await {
                 Ok(said) if said.ok => {
                     let out = said.out;
                     let parsed = tokio::task::spawn_blocking(move || plugins_in_text(&out)).await.ok().flatten();
@@ -409,8 +478,10 @@ async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>,
                 Ok(said) => why = said.reason(),
                 Err(error) => {
                     why = error;
-                    // A timeout or launch failure affects the CLI itself, not just `--available`: don't double-wait.
-                    break;
+                    // Only bail early when the binary itself failed to start; on timeout, still try a local-only fallback.
+                    if why.starts_with("it could not be started:") {
+                        break;
+                    }
                 }
             }
         }
@@ -868,7 +939,7 @@ impl<'de> Deserialize<'de> for RawSource {
                 let mut out = RawSource::default();
                 while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                     match key.as_ref() {
-                        "source" => out.source = map.next_value::<LenientStr>()?.0,
+                        "source" | "type" => out.source = map.next_value::<LenientStr>()?.0,
                         "path" => out.path = map.next_value::<LenientStr>()?.0,
                         "url" => out.url = map.next_value::<LenientStr>()?.0,
                         "repo" => out.repo = map.next_value::<LenientStr>()?.0,
@@ -1064,6 +1135,7 @@ struct RawPluginEntry {
     marketplace_name: Option<String>,
     marketplace: Option<String>,
     version: Option<String>,
+    local_version: Option<String>,
     description: Option<String>,
     install_path: Option<String>,
     installation_path: Option<String>,
@@ -1094,6 +1166,7 @@ impl<'de> Deserialize<'de> for RawPluginEntry {
                         "marketplaceName" => out.marketplace_name = map.next_value::<LenientStr>()?.0,
                         "marketplace" => out.marketplace = map.next_value::<LenientStr>()?.0,
                         "version" => out.version = map.next_value::<LenientStr>()?.0,
+                        "localVersion" => out.local_version = map.next_value::<LenientStr>()?.0,
                         "description" => out.description = map.next_value::<LenientStr>()?.0,
                         "installPath" => out.install_path = map.next_value::<LenientStr>()?.0,
                         "installationPath" => out.installation_path = map.next_value::<LenientStr>()?.0,
@@ -1214,6 +1287,138 @@ struct Found {
     inside: bool,
 }
 
+/// Derives a marketplace's root directory from a `marketplace.json` path reported by `codex app-server`.
+fn marketplace_root_from_path(raw: &str) -> Option<PathBuf> {
+    let path = Path::new(raw.trim());
+    if !path.is_absolute() {
+        return None;
+    }
+    if path.file_name().and_then(|name| name.to_str()) == Some("marketplace.json") {
+        // Handles `<root>/.agents/plugins/marketplace.json` and `<root>/.claude-plugin/marketplace.json`.
+        let parent = path.parent()?;
+        if parent.file_name().and_then(|name| name.to_str()) == Some("plugins")
+            && parent.parent().and_then(|p| p.file_name()).and_then(|name| name.to_str()) == Some(".agents")
+        {
+            return parent.parent()?.parent().map(Path::to_path_buf);
+        }
+        if parent.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with('.')) {
+            return parent.parent().map(Path::to_path_buf);
+        }
+        return Some(parent.to_path_buf());
+    }
+    Some(path.to_path_buf())
+}
+
+/// Stream-parses a `codex app-server` `plugin/list` JSON-RPC reply line without allocating a `serde_json::Value` tree.
+fn codex_app_server_plugins_in_text(line: &str) -> Option<(Vec<Found>, Vec<Market>)> {
+    #[derive(Default)]
+    struct RawAppMarket {
+        name: Option<String>,
+        path: Option<String>,
+        plugins: Vec<RawPluginEntry>,
+    }
+    impl<'de> Deserialize<'de> for RawAppMarket {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawAppMarket;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("app-server marketplace") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = RawAppMarket::default();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        match key.as_ref() {
+                            "name" => out.name = map.next_value::<LenientStr>()?.0,
+                            "path" => out.path = map.next_value::<LenientStr>()?.0,
+                            "plugins" => out.plugins = map.next_value::<LenientEntryVec>()?.0,
+                            _ => { let _: IgnoredAny = map.next_value()?; }
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    #[derive(Default)]
+    struct RawAppResult {
+        has_marketplaces: bool,
+        marketplaces: Vec<RawAppMarket>,
+    }
+    impl<'de> Deserialize<'de> for RawAppResult {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawAppResult;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("app-server plugin/list result") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = RawAppResult::default();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "marketplaces" {
+                            out.has_marketplaces = true;
+                            out.marketplaces = map.next_value().unwrap_or_default();
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    #[derive(Default)]
+    struct RawAppReply {
+        result: Option<RawAppResult>,
+    }
+    impl<'de> Deserialize<'de> for RawAppReply {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawAppReply;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("app-server json-rpc reply") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = RawAppReply::default();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "result" {
+                            out.result = map.next_value().ok();
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    let reply = serde_json::from_str::<RawAppReply>(line.trim()).ok()?;
+    let result = reply.result.filter(|res| res.has_marketplaces)?;
+    let mut installed = Vec::new();
+    let mut available = Vec::new();
+    let mut markets = Vec::new();
+    for market in result.marketplaces {
+        let market_name = non_empty(market.name.as_deref()).map(str::to_owned);
+        if let Some(ref name) = market_name {
+            markets.push(Market {
+                name: name.clone(),
+                root: market.path.as_deref().and_then(marketplace_root_from_path),
+                link: None,
+            });
+        }
+        for mut entry in market.plugins {
+            if entry.marketplace_name.is_none() && entry.marketplace.is_none() {
+                entry.marketplace_name.clone_from(&market_name);
+            }
+            if entry.installed == Some(true) {
+                installed.push(entry);
+            } else if available.len() < CATALOGUE {
+                available.push(entry);
+            }
+        }
+    }
+    Some((plugins_from_raw(RawPluginList { installed, available }), markets))
+}
+
 /// Parses a CLI's plugin list directly into `Found` entries without materializing an intermediate `serde_json::Value` tree.
 fn plugins_in_text(text: &str) -> Option<Vec<Found>> {
     if let Some(slice) = json_slice(text) {
@@ -1274,10 +1479,16 @@ fn plugins_from_raw(raw: RawPluginList) -> Vec<Found> {
                 .or_else(|| non_empty(entry.marketplace.as_deref()))
                 .or(market)
                 .map(str::to_owned),
-            version: non_empty(entry.version.as_deref()).filter(|version| *version != "unknown").map(str::to_owned),
-            description: non_empty(entry.description.as_deref()).map(about),
+            version: non_empty(entry.version.as_deref())
+                .or_else(|| non_empty(entry.local_version.as_deref()))
+                .filter(|version| *version != "unknown")
+                .map(str::to_owned),
+            description: non_empty(entry.description.as_deref())
+                .or_else(|| non_empty(entry.interface.short_description.as_deref()))
+                .or_else(|| non_empty(entry.interface.long_description.as_deref()))
+                .map(about),
             author,
-            link: entry.source.repository_link(),
+            link: entry.source.repository_link().or_else(|| non_empty(entry.interface.website_url.as_deref()).and_then(link)),
             installed,
             enabled,
             // What came with the CLI or was synced from an account is not the person's to uninstall.
@@ -2545,5 +2756,74 @@ mod tests {
 
         assert!(browser_add_arguments(ProviderId::Claude).is_empty());
         assert!(browser_add_arguments(ProviderId::Codex).is_empty());
+    }
+
+    #[test]
+    fn codex_app_server_plugin_list_parses_marketplaces_and_plugins() {
+        let reply = json!({
+            "id": 1,
+            "result": {
+                "marketplaces": [
+                    {
+                        "name": "openai-bundled",
+                        "path": "/tmp/codex-bundled/.agents/plugins/marketplace.json",
+                        "plugins": [
+                            {
+                                "id": "documents@openai-bundled",
+                                "name": "documents",
+                                "version": null,
+                                "localVersion": "26.1123",
+                                "installed": true,
+                                "enabled": true,
+                                "installPolicy": "AVAILABLE",
+                                "source": {"type": "local", "path": "/tmp/codex-bundled/plugins/documents"},
+                                "interface": {
+                                    "shortDescription": "Create and edit documents",
+                                    "developerName": "OpenAI",
+                                    "websiteURL": "https://openai.com/codex"
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "name": "openai-curated-remote",
+                        "path": null,
+                        "plugins": [
+                            {
+                                "id": "figma@openai-curated-remote",
+                                "name": "figma",
+                                "version": "1.2.0",
+                                "installed": false,
+                                "enabled": false,
+                                "installPolicy": "AVAILABLE",
+                                "source": {"type": "remote"},
+                                "interface": {"shortDescription": "Inspect Figma files"}
+                            },
+                            {
+                                "id": "blocked@openai-curated-remote",
+                                "name": "blocked",
+                                "installed": false,
+                                "installPolicy": "NOT_AVAILABLE"
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let (found, markets) = codex_app_server_plugins_in_text(&reply.to_string()).unwrap();
+        assert_eq!(markets.len(), 2);
+        assert_eq!(markets[0].root.as_deref(), Some(Path::new("/tmp/codex-bundled")));
+        assert_eq!(markets[1].root, None);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].plugin.id, "documents@openai-bundled");
+        assert!(found[0].plugin.installed && found[0].plugin.enabled);
+        assert_eq!(found[0].plugin.version.as_deref(), Some("26.1123"));
+        assert_eq!(found[0].plugin.description.as_deref(), Some("Create and edit documents"));
+        assert_eq!(found[0].plugin.author.as_deref(), Some("OpenAI"));
+        assert_eq!(found[0].plugin.link.as_deref(), Some("https://openai.com/codex"));
+        assert_eq!(found[0].folder.as_deref(), Some("/tmp/codex-bundled/plugins/documents"));
+        assert_eq!(found[1].plugin.id, "figma@openai-curated-remote");
+        assert!(!found[1].plugin.installed);
+        assert_eq!(found[1].plugin.from.as_deref(), Some("openai-curated-remote"));
     }
 }

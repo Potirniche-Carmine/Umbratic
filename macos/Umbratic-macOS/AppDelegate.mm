@@ -19,9 +19,10 @@
 #define UmbraticLog(...) do {} while (0)
 #endif
 
-// native/macos/UmbraticWindow.mm: white in light appearance, #1C1C1E in dark; sleep assertion cleanup.
+// native/macos/UmbraticWindow.mm: white in light appearance, #1C1C1E in dark; sleep assertion & draft flush cleanup.
 NSColor *UmbraticWindowBackground(void);
 void UmbraticReleaseKeepAwake(void);
+void UmbraticFlushBeforeTerminate(void);
 
 // The interface draws a compact bar of this height across the top of the window;
 // the traffic lights sit in its middle, this far from the left edge.
@@ -271,6 +272,7 @@ void UmbraticStopEngine(void)
 
 - (void)applicationWillTerminate:(NSNotification *)notification
 {
+  UmbraticFlushBeforeTerminate();
   UmbraticReleaseKeepAwake();
   [self saveWindowFrame];
   [self stopEngine];

@@ -212,6 +212,7 @@ case "$1" in
         *'"initialize"'*) echo '{"id":0,"result":{"userAgent":"stand-in"}}' ;;
         *account/rateLimits/read*) echo '{"method":"account/rateLimits/updated","params":{}}'; echo '{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":63,"windowDurationMins":300,"resetsAt":1900000000},"secondary":{"usedPercent":12,"windowDurationMins":10080,"resetsAt":1900400000}}}}' ;;
         *account/read*) echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"ada@example.com","planType":"plus"},"requiresOpenaiAuth":true}}' ;;
+        *plugin/list*) echo '{"id":1,"error":{"code":-32601,"message":"Method not found"}}' ;;
       esac
     done
     exit 0 ;;

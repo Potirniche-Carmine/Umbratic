@@ -32,11 +32,14 @@ use crate::team::{self, Checked, Outcome, Task};
 
 const CURRENT: &str = "current";
 const SETTINGS: &str = "settings";
+const CONNECTED_PROVIDERS: &str = "connected_providers";
 const STILL_BUSY: &str = "Umbratic is still busy with that one.";
 /// How often the engine looks for newer versions of the CLIs while it runs, after the look as it starts.
 const LOOK_FOR_UPDATES: Duration = Duration::from_secs(10 * 60 * 60);
 /// How often the engine refreshes each CLI's plugins, connectors and skills in the background.
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60 * 60);
+/// How quickly a transient plugin listing error is retried instead of staying cached for `REFRESH_EVERY`.
+const ERROR_RETRY_EVERY: Duration = Duration::from_secs(30);
 /// Minimum interval between manual extensions refreshes for one CLI.
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(8);
 /// How long a fast extensions load waits for slow remote MCP connector probes before returning plugins and skills first.
@@ -85,6 +88,8 @@ pub struct Engine {
     /// Where the CLIs are looked for. Known once the engine has looked for them, which every request waits for.
     paths: tokio::sync::OnceCell<Paths>,
     providers: Mutex<Vec<Provider>>,
+    /// CLIs that have ever signed in on this computer, persisted in SQLite `settings` so disconnected ones remain visible to reconnect.
+    connected_providers: Mutex<HashSet<ProviderId>>,
     /// The newest version of each CLI, as its maker last said.
     newest: Mutex<HashMap<ProviderId, String>>,
     events: broadcast::Sender<BroadcastEvent>,
@@ -111,6 +116,10 @@ pub struct Engine {
     browser_synced: Mutex<HashMap<ProviderId, bool>>,
     /// Serializes Playwright MCP sync commands per CLI so rapid setting toggles apply in order.
     browser_sync_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes extension listings/refreshes per CLI so manual refreshes never collide with background preloads.
+    extension_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes `workstreams.setTeam` edits per workstream so rapid Access/Auto toggles apply strictly in order.
+    team_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -261,14 +270,20 @@ impl Engine {
     pub fn start(data: &Path, ask_shell: bool) -> Answer<Arc<Engine>> {
         std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
         only_mine(data);
+        let store = Store::open(&data.join("umbratic.sqlite"))?;
+        let connected_providers: HashSet<ProviderId> = store
+            .setting(CONNECTED_PROVIDERS)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
         Ok(Arc::new(Engine {
             data_dir: data.to_path_buf(),
             data_display: data.display().to_string(),
             home: providers::home().display().to_string(),
-            store: Store::open(&data.join("umbratic.sqlite"))?,
+            store,
             ask_shell,
             paths: tokio::sync::OnceCell::new(),
             providers: Mutex::new(Vec::new()),
+            connected_providers: Mutex::new(connected_providers),
             newest: Mutex::default(),
             events: broadcast::channel(256).0,
             runs: Mutex::default(),
@@ -282,6 +297,8 @@ impl Engine {
             handoffs: Mutex::default(),
             browser_synced: Mutex::default(),
             browser_sync_locks: Mutex::default(),
+            extension_locks: Mutex::default(),
+            team_locks: Mutex::default(),
         }))
     }
 
@@ -521,12 +538,18 @@ impl Engine {
         drop(contexts);
         drop(handoffs);
         let current = data.current.as_ref().filter(|id| workstreams.iter().any(|workstream| &workstream.id == *id)).cloned();
+        let drafts: std::collections::BTreeMap<String, String> = data
+            .workstreams
+            .iter()
+            .filter_map(|ws| ws.draft.as_ref().filter(|text| !text.trim().is_empty()).map(|text| (ws.id.clone(), text.clone())))
+            .collect();
         Ok(Snapshot {
             providers,
             folders: data.folders.clone(),
             workstreams,
             current,
             settings: data.settings.clone(),
+            drafts,
             home: self.home.clone(),
             data: self.data_display.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -668,12 +691,20 @@ impl Engine {
             "workstreams.open" => {
                 let id: String = given(params, "id")?;
                 let include_last = params["includeLast"].as_bool() != Some(false);
-                let opened = self.store.open_workstream(&id, CURRENT, include_last)?;
+                let set_current = params["setCurrent"].as_bool() != Some(false);
+                let opened = self.store.open_workstream(&id, CURRENT, include_last, set_current)?;
                 if opened.unread_cleared && self.paths.initialized() {
                     self.changed_workstream(&id);
                 }
                 let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.workstream_id == id).cloned().collect();
                 return Ok(json!({"messages": opened.messages, "activity": activity, "last": opened.last}));
+            }
+            "workstreams.setDraft" => {
+                let id: String = given(params, "id")?;
+                let body: String = given(params, "body")?;
+                let body = if body.len() > 262_144 { body.chars().take(65_536).collect::<String>() } else { body };
+                self.store.set_draft(&id, &body)?;
+                return Ok(Value::Null);
             }
             _ => {}
         }
@@ -813,11 +844,14 @@ impl Engine {
             }
             "workstreams.setTeam" => {
                 let id: String = given(params, "id")?;
+                let lock = held(&self.team_locks).entry(id.clone()).or_default().clone();
+                let _edit = lock.lock().await;
                 if held(&self.runs).contains_key(&id) {
                     return Err("Wait for the team to finish before changing the team.".to_owned());
                 }
                 let mut team: TeamChoice = given(params, "team")?;
                 let kept = self.store.workstream_team(&id)?;
+                let kept_repairable = kept.workers.is_empty() || (kept.auto.is_some() && kept.customized);
                 match (&kept.auto, &team.auto) {
                     // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
                     (Some(_), Some(_)) => {
@@ -843,9 +877,9 @@ impl Engine {
                         team.customized = true;
                     }
                 }
-                // Automatic teams and restored legacy custom seats may carry an empty or oversized backup worker list
-                // from an older database row; repair it rather than blocking Auto or Access edits.
-                if team.auto.is_some() || (kept.auto.is_some() && kept.customized) {
+                // Automatic teams and restored legacy rows (including older Custom rows saved with `workers: []`)
+                // must never block Access or mode edits; repair an empty worker list automatically.
+                if team.auto.is_some() || kept_repairable {
                     if team.workers.is_empty() {
                         let fallback = self.seated(&team, 1).workers.into_iter().next().unwrap_or_else(|| team.lead.clone());
                         team.workers.push(fallback);
@@ -942,7 +976,8 @@ impl Engine {
                 let mut map = held(&self.extensions);
                 let kept = map.entry(id).or_default();
                 if let Some(listed) = &kept.listed {
-                    let stale = kept.listed_at.is_none_or(|when| when.elapsed() >= REFRESH_EVERY);
+                    let ttl = if listed.shown.plugins_error.is_some() { ERROR_RETRY_EVERY } else { REFRESH_EVERY };
+                    let stale = kept.listed_at.is_none_or(|when| when.elapsed() >= ttl);
                     Action::Cached(listed.shown.clone(), stale)
                 } else if kept.asking {
                     Action::Wait(kept.done.clone())
@@ -969,6 +1004,8 @@ impl Engine {
                 }
                 Action::Fetch(changes) => {
                     let guard = AskingGuard { extensions: &self.extensions, id, active: true };
+                    let lock = held(&self.extension_locks).entry(id).or_default().clone();
+                    let _scan = lock.lock().await;
                     let result = self.fetch_extensions_fast(id, paths, false, changes).await;
                     let now = Instant::now();
                     return match result {
@@ -1010,18 +1047,32 @@ impl Engine {
             (kept.changes, claim)
         };
         let guard = claim_asking.then(|| AskingGuard { extensions: &self.extensions, id, active: true });
+        let lock = held(&self.extension_locks).entry(id).or_default().clone();
+        let _scan = lock.lock().await;
         let result = extensions::list(id, paths, true).await;
         let now = Instant::now();
         match result {
             Ok(listed) => {
-                let shown = listed.shown.clone();
+                let mut shown = listed.shown.clone();
                 let mut emitted = false;
                 let update = |kept: &mut Kept| {
-                    kept.refreshed = Some(now);
+                    if listed.shown.plugins_error.is_none() {
+                        kept.refreshed = Some(now);
+                    }
                     if kept.changes == changes {
-                        kept.listed = Some(listed);
-                        kept.listed_at = Some(now);
-                        emitted = true;
+                        // Never replace a previously valid plugin catalogue with an empty timeout error.
+                        let keep_prev = listed.shown.plugins_error.is_some()
+                            && listed.plugins.is_empty()
+                            && kept.listed.as_ref().is_some_and(|prev| prev.shown.plugins_error.is_none() && !prev.plugins.is_empty());
+                        if keep_prev {
+                            if let Some(prev) = kept.listed.as_ref() {
+                                shown = prev.shown.clone();
+                            }
+                        } else {
+                            kept.listed = Some(listed);
+                            kept.listed_at = Some(now);
+                            emitted = true;
+                        }
                     }
                 };
                 if let Some(guard) = guard {
@@ -1052,6 +1103,8 @@ impl Engine {
     /// then: what it lists after a change, and otherwise, for a page that nothing was listed for yet, what was
     /// listed behind it meanwhile, if anything was.
     async fn list(&self, id: ProviderId, paths: &Paths, changed: bool) -> Answer<Extensions> {
+        let lock = held(&self.extension_locks).entry(id).or_default().clone();
+        let _scan = lock.lock().await;
         let listed = extensions::list(id, paths, false).await?;
         let now = Instant::now();
         let mut kept = held(&self.extensions);
@@ -1081,10 +1134,12 @@ impl Engine {
         let (refresh, changes) = {
             let mut kept = held(&self.extensions);
             let kept = kept.entry(id).or_default();
-            if !refresh && kept.listed.is_some() && kept.listed_at.is_some_and(|when| when.elapsed() < REFRESH_EVERY) {
+            let had_error = kept.listed.as_ref().is_some_and(|listed| listed.shown.plugins_error.is_some());
+            let ttl = if had_error { ERROR_RETRY_EVERY } else { REFRESH_EVERY };
+            if !refresh && kept.listed.is_some() && kept.listed_at.is_some_and(|when| when.elapsed() < ttl) {
                 return;
             }
-            if refresh && kept.refreshed.is_some_and(|when| when.elapsed() < REFRESH_EVERY) {
+            if refresh && !had_error && kept.refreshed.is_some_and(|when| when.elapsed() < REFRESH_EVERY) {
                 return;
             }
             if std::mem::replace(&mut kept.asking, true) {
@@ -1093,6 +1148,8 @@ impl Engine {
             (refresh && kept.refreshed.is_none_or(|when| when.elapsed() >= REFRESH_EVERY), kept.changes)
         };
         let guard = AskingGuard { extensions: &self.extensions, id, active: true };
+        let lock = held(&self.extension_locks).entry(id).or_default().clone();
+        let _scan = lock.lock().await;
         let listed = if refresh {
             extensions::list(id, self.paths(), true).await
         } else {
@@ -1101,13 +1158,18 @@ impl Engine {
         let now = Instant::now();
         guard.finish(|kept| {
             let Ok(listed) = listed else { return };
-            if refresh {
+            if refresh && listed.shown.plugins_error.is_none() {
                 kept.refreshed = Some(now);
             }
             if kept.changes == changes {
-                self.emit("extensions", &listed.shown);
-                kept.listed = Some(listed);
-                kept.listed_at = Some(now);
+                let keep_prev = listed.shown.plugins_error.is_some()
+                    && listed.plugins.is_empty()
+                    && kept.listed.as_ref().is_some_and(|prev| prev.shown.plugins_error.is_none() && !prev.plugins.is_empty());
+                if !keep_prev {
+                    self.emit("extensions", &listed.shown);
+                    kept.listed = Some(listed);
+                    kept.listed_at = Some(now);
+                }
             }
         });
     }
@@ -1118,31 +1180,59 @@ impl Engine {
         Ok(auto::first(&connected(&held(&self.providers)), access))
     }
 
+    /// Records any currently signed-in CLIs in SQLite (at most once per CLI) and stamps `was_connected` on each provider.
+    fn sync_connected_history(&self, providers: &mut [Provider]) {
+        let to_save = {
+            let mut set = held(&self.connected_providers);
+            let mut added = false;
+            for provider in providers.iter_mut() {
+                if provider.signed_in && set.insert(provider.id) {
+                    added = true;
+                }
+                provider.was_connected = provider.signed_in || set.contains(&provider.id);
+            }
+            if added {
+                let mut list: Vec<ProviderId> = set.iter().copied().collect();
+                list.sort_by_key(|id| id.as_str());
+                serde_json::to_string(&list).ok()
+            } else {
+                None
+            }
+        };
+        if let Some(serialized) = to_save {
+            let _ = self.store.set_setting(CONNECTED_PROVIDERS, &serialized);
+        }
+    }
+
     async fn look_for_providers(&self, paths: &Paths) {
         let changes = held(&self.jobs).changes.clone();
         let found = join_all(ProviderId::ALL.map(|id| providers::detect(id, paths))).await;
         let jobs = held(&self.jobs);
         let newest = held(&self.newest);
         let mut known = held(&self.providers);
-        let found = found.into_iter().map(|mut found| {
-            if let Some(before) = known.iter().find(|before| before.id == found.id) {
-                // A job at work on the CLI, or one that started or ended while it was looked at, shows what it found.
-                if jobs.busy(found.id) || jobs.changes.get(&found.id) != changes.get(&found.id) {
-                    return before.clone();
+        let mut next: Vec<Provider> = found
+            .into_iter()
+            .map(|mut found| {
+                if let Some(before) = known.iter().find(|before| before.id == found.id) {
+                    // A job at work on the CLI, or one that started or ended while it was looked at, shows what it found.
+                    if jobs.busy(found.id) || jobs.changes.get(&found.id) != changes.get(&found.id) {
+                        return before.clone();
+                    }
+                    // What went wrong stays said while nothing it was about has changed.
+                    if (before.installed, before.signed_in, &before.version) == (found.installed, found.signed_in, &found.version) {
+                        found.error = before.error.clone();
+                    }
+                    if found.signed_in {
+                        found.limits = before.limits.clone();
+                        found.account = before.account.clone();
+                    }
                 }
-                // What went wrong stays said while nothing it was about has changed.
-                if (before.installed, before.signed_in, &before.version) == (found.installed, found.signed_in, &found.version) {
-                    found.error = before.error.clone();
-                }
-                if found.signed_in {
-                    found.limits = before.limits.clone();
-                    found.account = before.account.clone();
-                }
-            }
-            found.newer = newer(&found, &newest);
-            found
-        });
-        *known = found.collect();
+                found.newer = newer(&found, &newest);
+                found
+            })
+            .collect();
+        self.sync_connected_history(&mut next);
+        *known = next;
     }
 
     /// Asks each installed CLI's maker for its newest version, and shows which CLIs are behind.
@@ -1162,6 +1252,7 @@ impl Engine {
     /// Replaces what is known of one CLI and tells the windows.
     fn found(&self, mut provider: Provider) {
         provider.newer = newer(&provider, &held(&self.newest));
+        self.sync_connected_history(std::slice::from_mut(&mut provider));
         self.provider(provider.id, |known| {
             if provider.signed_in {
                 provider.limits = std::mem::take(&mut known.limits);
@@ -1276,6 +1367,7 @@ impl Engine {
         let (Some(arguments), Some(program)) = (providers::sign_in_arguments(id), self.paths().find(&known.cli)) else {
             return Err(format!("Run `{}` in a terminal to sign in to {}.", known.sign_in, known.name));
         };
+        let was_signed_in = known.signed_in;
         let mut child = self.paths().spawn(&program, arguments).map_err(|error| format!("{} could not be started: {error}.", known.name))?;
         let mut stdin = child.stdin.take();
         let (code_tx, mut code_rx) = mpsc::unbounded_channel::<String>();
@@ -1290,21 +1382,35 @@ impl Engine {
             let started = Instant::now();
             let mut signals_open = true;
             let mut codes_open = true;
-            // The CLI ends when the browser hands it the sign-in; some keep running, so it is also asked.
+            // Device-code / interactive flows and Grok Build must run until the login process itself exits after browser
+            // confirmation; polling `signed_in` early would mistake stale credentials on disk for completion and kill
+            // the sign-in process before the person finishes confirming the code.
+            let allow_early_poll = id != ProviderId::Grok && !was_signed_in;
+            let mut saw_code = false;
+            let mut child_status: Option<std::process::ExitStatus> = None;
             loop {
                 tokio::select! {
-                    _ = child.wait() => break,
+                    exited = child.wait() => {
+                        child_status = exited.ok();
+                        break;
+                    }
                     signal = signals.recv(), if signals_open => match signal {
                         Some(SignInSignal::Link(link)) => engine.provider(id, |known| known.link = Some(link)),
-                        Some(SignInSignal::DeviceCode(code)) => engine.provider(id, |known| {
-                            known.sign_in_code = Some(code);
-                            known.needs_code = false;
-                        }),
-                        Some(SignInSignal::NeedsCode) => engine.provider(id, |known| {
-                            if known.sign_in_code.is_none() {
-                                known.needs_code = true;
-                            }
-                        }),
+                        Some(SignInSignal::DeviceCode(code)) => {
+                            saw_code = true;
+                            engine.provider(id, |known| {
+                                known.sign_in_code = Some(code);
+                                known.needs_code = false;
+                            });
+                        }
+                        Some(SignInSignal::NeedsCode) => {
+                            saw_code = true;
+                            engine.provider(id, |known| {
+                                if known.sign_in_code.is_none() {
+                                    known.needs_code = true;
+                                }
+                            });
+                        }
                         None => signals_open = false,
                     },
                     code = code_rx.recv(), if codes_open => match code {
@@ -1317,7 +1423,10 @@ impl Engine {
                         None => codes_open = false,
                     },
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                        if providers::signed_in(id, engine.paths()).await || started.elapsed() > Duration::from_secs(600) {
+                        if started.elapsed() > Duration::from_secs(600) {
+                            break;
+                        }
+                        if allow_early_poll && !saw_code && providers::signed_in(id, engine.paths()).await {
                             break;
                         }
                     }
@@ -1326,7 +1435,13 @@ impl Engine {
             drop(stdin);
             drop(child);
             let mut found = providers::detect(id, engine.paths()).await;
-            if !found.signed_in {
+            let failed_exit = child_status.is_some_and(|status| !status.success());
+            if failed_exit && (!was_signed_in || id == ProviderId::Grok || saw_code) {
+                if id == ProviderId::Grok && !was_signed_in {
+                    found.signed_in = false;
+                }
+                found.error = Some(format!("The sign-in did not finish. Try again, or run `{}` in a terminal.", found.sign_in));
+            } else if !found.signed_in {
                 found.error = Some(format!("The sign-in did not finish. Try again, or run `{}` in a terminal.", found.sign_in));
             }
             held(&engine.jobs).end(id);
@@ -1500,6 +1615,30 @@ impl Engine {
     }
 
     async fn run(self: Arc<Self>, context: Arc<Context>, request: String, mut images: Vec<MessageImage>, steer: Arc<Notify>, cancel: Arc<Notify>) {
+        // Ensure the active run entry is always cleared if this task exits or unwinds unexpectedly,
+        // so the workstream can never stay permanently locked as `working: true`.
+        struct RunGuard {
+            engine: Arc<Engine>,
+            workstream_id: String,
+            run_id: String,
+        }
+        impl Drop for RunGuard {
+            fn drop(&mut self) {
+                let removed = {
+                    let mut runs = held(&self.engine.runs);
+                    if runs.get(&self.workstream_id).is_some_and(|run| run.id == self.run_id) {
+                        runs.remove(&self.workstream_id);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed {
+                    self.engine.changed();
+                }
+            }
+        }
+        let _run_guard = RunGuard { engine: self.clone(), workstream_id: context.workstream_id.clone(), run_id: context.run_id.clone() };
         let mut prompt = request;
         let mut rounds = 0;
         loop {
@@ -1880,6 +2019,19 @@ impl Engine {
             Err(error) => {
                 if let Some(summary) = pending_handoff {
                     held(&self.handoffs).insert(context.workstream_id.clone(), summary);
+                }
+                if providers::is_auth_error(&error) {
+                    let engine = self.clone();
+                    let provider_id = agent.provider;
+                    tokio::spawn(async move {
+                        if held(&engine.jobs).busy(provider_id) {
+                            return;
+                        }
+                        let found = providers::detect(provider_id, engine.paths()).await;
+                        if !held(&engine.jobs).busy(provider_id) {
+                            engine.found(found);
+                        }
+                    });
                 }
                 return Err(error);
             }
@@ -3027,5 +3179,37 @@ mod tests {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             assert!(!name.ends_with(".log"), "Unexpected log file in data folder: {name}");
         }
+    }
+
+    #[tokio::test]
+    async fn disconnected_provider_keeps_was_connected_across_restarts() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        {
+            let engine = Engine::start(&data, false).unwrap();
+            engine.ready().await;
+            let mut grok = held(&engine.providers).iter().find(|p| p.id == ProviderId::Grok).unwrap().clone();
+            grok.installed = true;
+            grok.signed_in = true;
+            engine.found(grok.clone());
+            let snap = engine.call("snapshot", &json!({})).await.unwrap();
+            let entry = snap["providers"].as_array().unwrap().iter().find(|p| p["id"] == "grok").unwrap();
+            assert_eq!(entry["signedIn"], true);
+            assert_eq!(entry["wasConnected"], true);
+
+            // Disconnecting keeps `wasConnected` true so the sidebar ring stays visible with a red dot.
+            grok.signed_in = false;
+            engine.found(grok);
+            let snap = engine.call("snapshot", &json!({})).await.unwrap();
+            let entry = snap["providers"].as_array().unwrap().iter().find(|p| p["id"] == "grok").unwrap();
+            assert_eq!(entry["signedIn"], false);
+            assert_eq!(entry["wasConnected"], true);
+        }
+        // Reloading from SQLite preserves `wasConnected` even if Grok starts disconnected.
+        let reloaded = Engine::start(&data, false).unwrap();
+        reloaded.ready().await;
+        let snap = reloaded.call("snapshot", &json!({})).await.unwrap();
+        let entry = snap["providers"].as_array().unwrap().iter().find(|p| p["id"] == "grok").unwrap();
+        assert_eq!(entry["wasConnected"], true);
     }
 }

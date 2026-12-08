@@ -36,9 +36,19 @@ export function useDrafts() {
   useSyncExternalStore(subscribeDrafts, draftsVersion);
 }
 
-const Row = memo(function Row({workstream, selected, draft, open, onOpen, onMenu}: {
-  workstream: Workstream; selected: boolean; draft: boolean; open: boolean;
+const dragPoint = (
+  event: {nativeEvent: {pageX?: number; pageY?: number}},
+  gesture: {moveX: number; moveY: number; x0: number; y0: number; dx: number; dy: number},
+) => ({
+  x: gesture.moveX || event.nativeEvent.pageX || (gesture.x0 + gesture.dx),
+  y: gesture.moveY || event.nativeEvent.pageY || (gesture.y0 + gesture.dy),
+});
+
+const Row = memo(function Row({workstream, selected, visible, draft, open, onOpen, onMenu, onDragMove, onDragEnd}: {
+  workstream: Workstream; selected: boolean; visible: boolean; draft: boolean; open: boolean;
   onOpen: (id: string) => void; onMenu: (workstream: Workstream, anchor: Rect) => void;
+  onDragMove?: (workstream: Workstream, point: {x: number; y: number}) => void;
+  onDragEnd?: (workstream: Workstream, point: {x: number; y: number} | null) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -48,16 +58,49 @@ const Row = memo(function Row({workstream, selected, draft, open, onOpen, onMenu
   useHoverCursor('pointer', overMore);
   const state = dot(workstream);
   const bold = outstanding(workstream);
+  const wsRef = useRef(workstream);
+  wsRef.current = workstream;
+  const onDragMoveRef = useRef(onDragMove);
+  onDragMoveRef.current = onDragMove;
+  const onDragEndRef = useRef(onDragEnd);
+  onDragEndRef.current = onDragEnd;
+  const draggedRef = useRef(false);
+  const drag = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponder: (_, g) => !!onDragMoveRef.current && Math.abs(g.dx) > 10 && Math.abs(g.dx) > Math.abs(g.dy) * 1.1,
+    onPanResponderTerminationRequest: () => false,
+    onPanResponderGrant: (event, g) => {
+      draggedRef.current = true;
+      onDragMoveRef.current?.(wsRef.current, dragPoint(event, g));
+    },
+    onPanResponderMove: (event, g) => {
+      onDragMoveRef.current?.(wsRef.current, dragPoint(event, g));
+    },
+    onPanResponderRelease: (event, g) => {
+      onDragEndRef.current?.(wsRef.current, dragPoint(event, g));
+      setTimeout(() => { draggedRef.current = false; }, 0);
+    },
+    onPanResponderTerminate: () => {
+      onDragEndRef.current?.(wsRef.current, null);
+      setTimeout(() => { draggedRef.current = false; }, 0);
+    },
+  }), []);
   const menu = () => { measure(ref).then(anchor => onMenu(workstream, anchor)); };
-  return <View ref={ref} collapsable={false} {...hover}>
+  const press = () => { if (!draggedRef.current) onOpen(workstream.id); };
+  return <View ref={ref} collapsable={false} {...hover} {...drag.panHandlers}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={describe(workstream, draft)} accessibilityState={{selected}}
-      onPress={() => onOpen(workstream.id)} {...secondaryProps(menu)}
-      style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
+      onPress={press} {...secondaryProps(menu)}
+      style={[
+        styles.row,
+        cursorStyle('pointer'),
+        (hovered || visible) && {backgroundColor: colors.fill},
+        selected && {backgroundColor: colors.menuSelected},
+      ]}>
       <View style={styles.icon}>
-        <Icon name="chatDots" color={selected || bold ? colors.text : hovered ? colors.secondary : colors.muted} size={16} />
+        <Icon name="chatDots" color={selected || bold ? colors.text : hovered || visible ? colors.secondary : colors.muted} size={16} />
       </View>
       <View style={styles.nameWrap}>
-        <Text selectable={false} numberOfLines={1} style={[styles.name, selected && styles.selectedName, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{workstream.name}</Text>
+        <Text selectable={false} numberOfLines={1} style={[styles.name, (selected || visible) && styles.selectedName, (hovered || selected || visible || bold) && {color: colors.text}, bold && styles.bold]}>{workstream.name}</Text>
       </View>
       <View style={[styles.status, (hovered || open) && styles.hidden]}>
         {draft ? <Icon name="pencil" color={colors.muted} size={13} /> : null}
@@ -81,16 +124,18 @@ const Row = memo(function Row({workstream, selected, draft, open, onOpen, onMenu
  * Rename, Mark as read and Remove. Its right edge resizes it between 200 and 400 points; a double-click there puts it
  * back to 240.
  */
-export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, width, providers, newTip,
-  onResizeEnd, onOpen, onCreate, onRenameFolder, onRename, onMarkRead, onRemove, onAskLimits, onOpenProvider, onMenu}: {
-  folder: Folder; workstreams: Workstream[]; currentId: string | null; width: number; providers: Provider[];
+export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, secondaryId, activeId, width, providers, newTip,
+  onResizeEnd, onOpen, onOpenSide, onCreate, onRenameFolder, onRename, onMarkRead, onRemove, onAskLimits, onOpenProvider, onMenu, onDragMove, onDragEnd}: {
+  folder: Folder; workstreams: Workstream[]; currentId: string | null; secondaryId?: string | null; activeId?: string | null; width: number; providers: Provider[];
   newTip: string;
   onResizeEnd: (width: number) => void;
-  onOpen: (id: string) => void; onCreate: () => void; onRenameFolder: () => void;
+  onOpen: (id: string) => void; onOpenSide?: (id: string) => void; onCreate: () => void; onRenameFolder: () => void;
   onRename: (workstream: Workstream) => void; onMarkRead: (workstream: Workstream) => void; onRemove: (workstream: Workstream) => void;
   onAskLimits: (id: ProviderId) => void; onOpenProvider: (id: ProviderId) => void;
   /** Told when a workstream's menu opens and closes. */
   onMenu: (open: boolean) => void;
+  onDragMove?: (workstream: Workstream, point: {x: number; y: number}) => void;
+  onDragEnd?: (workstream: Workstream, point: {x: number; y: number} | null) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   useDrafts();
@@ -204,10 +249,16 @@ export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, wi
       <Tip text={newTip}><IconButton icon="plus" label="New workstream" size={17} onPress={onCreate} /></Tip>
     </View>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
-      {workstreams.map(item => <Row key={item.id} workstream={item} selected={item.id === currentId} draft={item.id !== currentId && hasDraft(item.id)}
-        open={menu?.workstream.id === item.id} onOpen={onOpen} onMenu={openMenu} />)}
+      {workstreams.map(item => {
+        const focusedId = activeId ?? currentId;
+        const isSelected = item.id === focusedId;
+        const isVisible = !isSelected && (item.id === currentId || item.id === secondaryId);
+        const isOpenInPane = item.id === currentId || item.id === secondaryId;
+        return <Row key={item.id} workstream={item} selected={isSelected} visible={isVisible} draft={!isOpenInPane && hasDraft(item.id)}
+          open={menu?.workstream.id === item.id} onOpen={onOpen} onMenu={openMenu} onDragMove={onDragMove} onDragEnd={onDragEnd} />;
+      })}
     </ScrollView>
-    {providers.some(provider => provider.signedIn) ? <View style={styles.foot}>
+    {providers.some(provider => provider.signedIn || provider.wasConnected) ? <View style={styles.foot}>
       <LimitRings providers={providers} onAsk={onAskLimits} onOpen={onOpenProvider} />
     </View> : null}
     <View {...grip.panHandlers} {...hoverProps(setGripHovered)} accessibilityLabel="Resize workstreams" style={[styles.grip, cursorStyle('col-resize')]}>
@@ -215,6 +266,9 @@ export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, wi
     </View>
     {shown && menu ? <Popover anchor={{x: menu.anchor.x + menu.anchor.width - 190, y: menu.anchor.y, width: 190, height: menu.anchor.height}} width={190} offset={0}
       label={`Options for ${shown.name}`} onClose={() => setMenu(null)} style={styles.menu}>
+      {onOpenSide && shown.id !== currentId && shown.id !== secondaryId ? (
+        <MenuRow label="Open to the side" icon="splitView" onPress={run(() => onOpenSide(shown.id))} />
+      ) : null}
       <MenuRow label="Rename…" icon="pencil" onPress={run(() => onRename(shown))} />
       {readable(shown) ? <MenuRow label="Mark as read" icon="check" onPress={run(() => onMarkRead(shown))} /> : null}
       <MenuRule />

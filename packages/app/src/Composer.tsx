@@ -4,11 +4,11 @@ import {AvatarStack, CircleFill} from './Avatar';
 import {ContextRing} from './ContextRing';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
-import {canDictate, cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, scrollCaretIntoView, secondaryProps, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
+import {canDictate, cursorStyle, desktop, fileUri, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, scrollCaretIntoView, secondaryProps, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
-import {ImageContextMenu, ImageLightbox} from './ImageLightbox';
-import {draftOf, keepDraft} from './drafts';
+import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
+import {draftOf, flushDrafts, keepDraft, markDraftCleared} from './drafts';
 import {continueMarkdownList} from './listEdit';
 import {MenuRow, MenuRule, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
@@ -58,6 +58,8 @@ export type ComposerProps = {
   onClearTeamError?: () => void;
   /** The team editor or context menu opened or closed: while open, shortcuts are held. */
   onTeamEditor?: (open: boolean) => void;
+  /** Called when the composer input receives focus (used to activate its split pane). */
+  onFocus?: () => void;
 };
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|tiff?)$/i;
@@ -69,12 +71,6 @@ function isImagePasteFile(file: {type?: string; uri?: string}): boolean {
   return file.uri.startsWith('data:image/') || IMAGE_EXT_RE.test(file.uri);
 }
 
-function previewUri(uri: string): string {
-  if (uri.startsWith('data:') || uri.startsWith('file://') || uri.startsWith('http://') || uri.startsWith('https://')) return uri;
-  if (uri.startsWith('/')) return `file://${encodeURI(uri)}`;
-  return uri;
-}
-
 const ComposerThumb = memo(function ComposerThumb({uri, onPreview, onRemove}: {
   uri: string; onPreview: (displayUri: string) => void; onRemove: () => void;
 }) {
@@ -83,11 +79,16 @@ const ComposerThumb = memo(function ComposerThumb({uri, onPreview, onRemove}: {
   const [hovered, setHovered] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
   const thumbRef = useRef<View>(null);
-  const resolved = previewUri(uri);
-  const openMenu = useCallback(() => {
-    measure(thumbRef).then(setMenuAnchor);
-  }, []);
+  const resolved = fileUri(uri);
   const openPreview = useCallback(() => onPreview(resolved), [onPreview, resolved]);
+  const openMenu = useCallback(() => {
+    openImageContextMenu({
+      uri: resolved,
+      onOpen: openPreview,
+      onRemove,
+      onFallback: () => { measure(thumbRef).then(setMenuAnchor); },
+    });
+  }, [resolved, openPreview, onRemove]);
   return <View ref={thumbRef} collapsable={false} {...hoverProps(setHovered)} style={styles.thumbWrap}>
     <Hoverable accessibilityRole="button" accessibilityLabel="Open attached image"
       onPress={event => (isControlClick(event) ? openMenu() : openPreview())}
@@ -102,7 +103,7 @@ const ComposerThumb = memo(function ComposerThumb({uri, onPreview, onRemove}: {
       </Hoverable>
     ) : null}
     {menuAnchor ? (
-      <ImageContextMenu anchor={menuAnchor} uri={resolved} onOpen={openPreview} onRemove={onRemove} onClose={() => setMenuAnchor(null)} />
+      <ImageContextMenu anchor={menuAnchor} above uri={resolved} onOpen={openPreview} onRemove={onRemove} onClose={() => setMenuAnchor(null)} />
     ) : null}
   </View>;
 });
@@ -238,7 +239,7 @@ function PlusMenu(props: PlusMenuProps) {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   workstream, context, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, leadActions, onEnsureLeadActions, showContext, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor,
+  onPickFile, onPickFolder, leadActions, onEnsureLeadActions, showContext, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor, onFocus,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -258,6 +259,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [focused, setFocused] = useState(false);
   const [teamAnchor, setTeamAnchor] = useState<Rect | null>(null);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
+  const teamMeasureRef = useRef(0);
+  const plusMeasureRef = useRef(0);
   const [contextOpen, setContextOpen] = useState(false);
   const [previewImageUri, setPreviewImageUri] = useState<string | null>(null);
   const closeImagePreview = useCallback(() => setPreviewImageUri(null), []);
@@ -426,16 +429,30 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   // The composer is drawn afresh for each workstream (its `key`) and starts from that workstream's draft.
   useEffect(() => { keepDraft(workstream.id, draft); }, [workstream.id, draft]);
+  useEffect(() => () => { void flushDrafts(workstream.id); }, [workstream.id]);
   useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor || contextOpen || !!previewImageUri); }, [teamAnchor, plusAnchor, contextOpen, previewImageUri, onTeamEditor]);
   useEffect(() => () => onTeamEditor?.(false), [onTeamEditor]);
+  const closeTeam = useCallback(() => {
+    teamMeasureRef.current++;
+    setTeamAnchor(null);
+    onClearTeamError?.();
+  }, [onClearTeamError]);
+  const openTeam = useCallback(() => {
+    plusMeasureRef.current++;
+    setPlusAnchor(null);
+    const token = ++teamMeasureRef.current;
+    measure(pill).then(rect => {
+      if (teamMeasureRef.current === token) setTeamAnchor(rect);
+    });
+  }, []);
+  const toggleTeam = useCallback(() => {
+    if (teamAnchor) closeTeam();
+    else openTeam();
+  }, [teamAnchor, closeTeam, openTeam]);
   useImperativeHandle(ref, () => ({
     focus: () => input.current?.focus(),
-    toggleTeam: () => {
-      setPlusAnchor(null);
-      if (teamAnchor) setTeamAnchor(null);
-      else measure(pill).then(setTeamAnchor);
-    },
-  }), [teamAnchor]);
+    toggleTeam,
+  }), [toggleTeam]);
 
   useEffect(() => {
     if (!autoFocus) return;
@@ -607,6 +624,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     pendingWebCursorRef.current = null;
     imagesRef.current = [];
     setSelection(undefined);
+    markDraftCleared(workstream.id);
     setDraft('');
     setImages([]);
     setHeight(MIN_HEIGHT);
@@ -703,13 +721,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     : ['Escape', {key: 'Enter', mod: true}, 'Enter', {key: 'Enter', shift: true}];
   const desktopKeys = desktop ? keyProps(wantedKeys, onKey) : {};
 
-  const closeTeam = useCallback(() => { setTeamAnchor(null); onClearTeamError?.(); }, [onClearTeamError]);
-  const closePlus = useCallback(() => setPlusAnchor(null), []);
+  const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
   const openPlus = () => {
-    setTeamAnchor(null);
-    if (plusAnchor) { setPlusAnchor(null); return; }
+    closeTeam();
+    if (plusAnchor) { closePlus(); return; }
     onEnsureLeadActions?.();
-    measure(plus).then(setPlusAnchor);
+    const token = ++plusMeasureRef.current;
+    measure(plus).then(rect => {
+      if (plusMeasureRef.current === token) setPlusAnchor(rect);
+    });
   };
   const pickFiles = useCallback(() => onPickFile(insertPath), [onPickFile, insertPath]);
   const pickFolder = useCallback(() => (onPickFolder ?? onPickFile)(insertPath), [onPickFolder, onPickFile, insertPath]);
@@ -745,7 +765,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           caretRef.current = event.nativeEvent.selection.end;
           if (selection) setSelection(undefined);
         }}
-        onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+        onFocus={() => { setFocused(true); onFocus?.(); }} onBlur={() => setFocused(false)}
         onKeyPress={onKeyPress} {...desktopKeys}
         {...(macos ? {pastedTypes: MACOS_PASTED_TYPES, onPaste: handleNativePaste} : {})}
         scrollEnabled={desktop || shownHeight >= MAX_HEIGHT}
@@ -765,7 +785,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         <View ref={pill} collapsable={false} style={styles.teamTip}>
           <Tip text={tips.team} style={styles.teamTip}>
             <Hoverable accessibilityRole="button" accessibilityLabel={`${workstream.team.auto ? 'Auto' : 'Custom'}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
-              onPress={() => { setPlusAnchor(null); measure(pill).then(setTeamAnchor); }}
+              onPress={toggleTeam}
               style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
               <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
               <Text selectable={false} numberOfLines={1} style={styles.teamText}>{workstream.team.auto ? 'Auto' : 'Custom'}</Text>

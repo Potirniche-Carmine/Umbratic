@@ -3,9 +3,9 @@ import {Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, 
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
-import {copyText, cursorStyle, hoverProps, noFocusRing, secondaryProps, useHoverCursor, web} from './host';
+import {copyText, cursorStyle, fileUri, hoverProps, noFocusRing, secondaryProps, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
-import {ImageContextMenu, ImageLightbox, suggestedImageName} from './ImageLightbox';
+import {ImageContextMenu, ImageLightbox, openImageContextMenu, suggestedImageName} from './ImageLightbox';
 import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
@@ -196,11 +196,11 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
   image: MessageImage; onReadImage?: (path: string) => Promise<string>; onPreview?: (preview: ImagePreview) => void;
 }) {
   const styles = useStyles();
-  const [uri, setUri] = useState<string | null>(() => (web ? (getWebImage(image.path) ?? null) : `file://${encodeURI(image.path)}`));
+  const [uri, setUri] = useState<string | null>(() => (web ? (getWebImage(image.path) ?? null) : fileUri(image.path)));
   const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
   const thumbRef = useRef<View>(null);
   useEffect(() => {
-    if (!web) { setUri(`file://${encodeURI(image.path)}`); return; }
+    if (!web) { setUri(fileUri(image.path)); return; }
     const cached = getWebImage(image.path);
     if (cached) { setUri(cached); return; }
     if (!onReadImage) return;
@@ -212,8 +212,16 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
     return () => { cancelled = true; };
   }, [image.path, onReadImage]);
   const suggestedName = suggestedImageName(image.path);
-  const openMenu = useCallback(() => { measure(thumbRef).then(setMenuAnchor); }, []);
   const openPreview = useCallback(() => { if (uri) onPreview?.({uri, suggestedName}); }, [uri, suggestedName, onPreview]);
+  const openMenu = useCallback(() => {
+    if (!uri) return;
+    openImageContextMenu({
+      uri,
+      suggestedName,
+      onOpen: openPreview,
+      onFallback: () => { measure(thumbRef).then(setMenuAnchor); },
+    });
+  }, [uri, suggestedName, openPreview]);
   if (!uri) return <View style={styles.thumb} />;
   return <View ref={thumbRef} collapsable={false}>
     <Hoverable accessibilityRole="button" accessibilityLabel="View attached image"

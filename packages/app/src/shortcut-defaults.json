@@ -6,6 +6,7 @@
   {"id": "workstream.new", "label": "New workstream", "section": "Workstreams", "key": "Mod+N"},
   {"id": "workstream.jump", "label": "Go to workstream 1–9", "section": "Workstreams", "key": "Mod+1", "fixed": true},
   {"id": "workstream.remove", "label": "Remove workstream", "section": "Workstreams", "key": "Mod+Shift+Backspace"},
+  {"id": "chat.split", "label": "Split view", "section": "Workstreams", "key": "Mod+\\"},
   {"id": "folder.add", "label": "Add folder", "section": "Workstreams", "key": "Mod+O"},
   {"id": "threads.toggle", "label": "Show or hide the team", "section": "Team", "key": "Mod+Shift+T"},
   {"id": "team.edit", "label": "Edit team", "section": "Team", "key": "Mod+Shift+E"},

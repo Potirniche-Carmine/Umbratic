@@ -14,12 +14,13 @@ test('the registry has unique ids and chords, and every rebindable default holds
   assert.equal(new Set(chords).size, chords.length);
   for (const item of shortcuts) assert.match(item.key, /(^|\+)(Mod|Alt)\+/, item.id);
   for (const id of ['home.open', 'workstream.switch', 'waiting.next', 'waiting.previous', 'workstream.new', 'workstream.jump', 'workstream.remove',
-    'folder.add', 'threads.toggle', 'team.edit', 'composer.focus', 'run.stop', 'settings.open', 'shortcuts.open']) assert.ok(ids.includes(id), id);
+    'chat.split', 'folder.add', 'threads.toggle', 'team.edit', 'composer.focus', 'run.stop', 'settings.open', 'shortcuts.open']) assert.ok(ids.includes(id), id);
   assert.equal(binding('home.open', {}), 'Mod+Shift+H');
   assert.equal(binding('waiting.next', {}), 'Alt+Shift+ArrowDown');
   assert.equal(binding('waiting.previous', {}), 'Alt+Shift+ArrowUp');
   assert.equal(binding('workstream.new', {}), 'Mod+N');
   assert.equal(binding('workstream.remove', {}), 'Mod+Shift+Backspace');
+  assert.equal(binding('chat.split', {}), 'Mod+\\');
   assert.equal(binding('nonsense', {}), null);
 });
 
@@ -57,6 +58,8 @@ test('names key presses as the Mac host does', () => {
   assert.equal(chordOf(press('Escape', 'Escape'), true), 'Escape');
   assert.equal(chordOf(press('Tab', 'Tab', {metaKey: true}), true), null);
   assert.equal(chordOf(press('1', 'Digit1', {metaKey: true}), true), 'Mod+1');
+  assert.equal(chordOf(press('\\', 'Backslash', {metaKey: true}), true), 'Mod+\\');
+  assert.equal(chordOf(press('\\', 'Backslash', {ctrlKey: true}), false), 'Mod+\\');
 });
 
 test('draws chords as keycaps and in a line, for a Mac and for the rest', () => {

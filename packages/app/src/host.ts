@@ -1,5 +1,9 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useLayoutEffect, useState} from 'react';
 import {AppState, Clipboard, Linking, NativeEventEmitter, NativeModules, Platform, type ViewStyle} from 'react-native';
+
+export type ContextMenuItem =
+  | {separator: true}
+  | {id: string; label: string; destructive?: boolean; disabled?: boolean};
 
 /** What the desktop host (macOS or Windows) adds to React Native. In a browser it is absent and each call does nothing. */
 type UmbraticWindow = {
@@ -11,6 +15,8 @@ type UmbraticWindow = {
   scrollCaretIntoView?(): void;
   copyImage?(uriOrPath: string): Promise<boolean>;
   saveImage?(uriOrPath: string, suggestedName: string): Promise<boolean>;
+  showContextMenu?(items: ContextMenuItem[]): Promise<string | null>;
+  ackTerminate?(): void;
   setKeepAwake?(awake: boolean): void;
   setKeepAwakeLidClosed?(enabled: boolean): Promise<boolean>;
   getKeepAwakeLidClosed?(): Promise<boolean>;
@@ -44,7 +50,7 @@ export function setDragRegion(x: number, y: number, width: number, height: numbe
  * sits over the window, so controls near the top edge receive clicks instead of being swallowed by the drag band.
  */
 export function useSuspendDragRegion(active: boolean) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active || !desktop) return;
     if (dragSuspended++ === 0) window_?.setDragRegion(0, 0, 0, 0);
     return () => {
@@ -154,10 +160,34 @@ export function scrollCaretIntoView() {
   if (macos) window_?.scrollCaretIntoView?.();
 }
 
+/** Encodes a local filesystem path into a valid `file://` URI, escaping `#`, `?`, `%`, and spaces cleanly. */
+export function fileUri(pathOrUri: string): string {
+  if (!pathOrUri) return '';
+  if (pathOrUri.startsWith('data:') || pathOrUri.startsWith('http://') || pathOrUri.startsWith('https://')) return pathOrUri;
+  if (pathOrUri.startsWith('file://')) return pathOrUri;
+  const normalized = pathOrUri.replace(/\\/g, '/');
+  const encoded = normalized
+    .split('/')
+    .map((segment, index) => (index === 0 && /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment)))
+    .join('/');
+  return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+/** True when the desktop host can display an OS-native popup context menu (`NSMenu` on macOS, Win32 popup on Windows). */
+export function canShowNativeContextMenu(): boolean {
+  return desktop && typeof window_?.showContextMenu === 'function';
+}
+
+/** Shows a native OS context menu at the current pointer position, resolving to the chosen item id or null if dismissed. */
+export async function showNativeContextMenu(items: ContextMenuItem[]): Promise<string | null> {
+  if (!desktop || typeof window_?.showContextMenu !== 'function') return null;
+  return window_.showContextMenu(items).then(result => (typeof result === 'string' && result ? result : null), () => null);
+}
+
 /** Copies an image (file path, file:// URI, or data: URL) to the system clipboard as image data. */
 export async function copyImage(uriOrPath: string): Promise<boolean> {
   if (!uriOrPath) return false;
-  if (macos && typeof window_?.copyImage === 'function') {
+  if (desktop && typeof window_?.copyImage === 'function') {
     return window_.copyImage(uriOrPath).then(Boolean, () => false);
   }
   if (web && typeof globalThis.fetch === 'function') {
@@ -191,10 +221,10 @@ export async function copyImage(uriOrPath: string): Promise<boolean> {
   return false;
 }
 
-/** Prompts to save an image to disk (native macOS Save sheet, or browser download on web). */
+/** Prompts to save an image to disk (native Save dialog on desktop, or browser download on web). */
 export async function saveImage(uriOrPath: string, suggestedName = ''): Promise<boolean> {
   if (!uriOrPath) return false;
-  if (macos && typeof window_?.saveImage === 'function') {
+  if (desktop && typeof window_?.saveImage === 'function') {
     return window_.saveImage(uriOrPath, suggestedName).then(Boolean, () => false);
   }
   if (web && typeof document !== 'undefined') {
@@ -221,13 +251,56 @@ export function openLink(url: string) {
 /** Calls `back` each time the person comes back to Umbratic from another app, a terminal for one. Returns what stops it. */
 export function onReturn(back: () => void): () => void {
   const listening = AppState.addEventListener('change', state => { if (state === 'active') back(); });
-  const win = windows && window_
+  const win = desktop && window_
     ? new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
       'UmbraticWindowState',
       (event: {active?: boolean}) => { if (event?.active) back(); },
     )
     : null;
   return () => { listening.remove(); win?.remove(); };
+}
+
+/** Calls `blur` whenever the Umbratic window loses focus or the app moves to the background. */
+export function onWindowBlur(blur: () => void): () => void {
+  const listening = AppState.addEventListener('change', state => { if (state !== 'active') blur(); });
+  const win = desktop && window_
+    ? new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
+      'UmbraticWindowState',
+      (event: {active?: boolean}) => { if (event?.active === false) blur(); },
+    )
+    : null;
+  const onDomBlur = () => blur();
+  const onVisibility = () => { if (typeof document !== 'undefined' && document.visibilityState === 'hidden') blur(); };
+  if (web && typeof window !== 'undefined') {
+    window.addEventListener('blur', onDomBlur);
+    window.addEventListener('pagehide', onDomBlur);
+  }
+  if (web && typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibility);
+  }
+  return () => {
+    listening.remove();
+    win?.remove();
+    if (web && typeof window !== 'undefined') {
+      window.removeEventListener('blur', onDomBlur);
+      window.removeEventListener('pagehide', onDomBlur);
+    }
+    if (web && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
+  };
+}
+
+/** Runs `flush` before the native host terminates the app, acknowledging once flushed so quit waits only as needed. */
+export function onWillTerminate(flush: () => Promise<void> | void): () => void {
+  if (!desktop || !window_) return () => undefined;
+  const sub = new NativeEventEmitter(NativeModules.UmbraticWindow).addListener('UmbraticWillTerminate', () => {
+    Promise.resolve()
+      .then(() => flush())
+      .catch(() => undefined)
+      .finally(() => { window_?.ackTerminate?.(); });
+  });
+  return () => sub.remove();
 }
 
 /** A key pressed in a view: Shift, and Mod (⌘ on a Mac, Ctrl elsewhere) as the platform reports them. */

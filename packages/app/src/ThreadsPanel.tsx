@@ -208,15 +208,12 @@ const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth
  * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
  * user-resizable width without dimming or covering the conversation.
  */
-export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, asNeeded, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
+export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
   runs: Run[];
   agents: Agent[];
-  /** True on an automatic team, which has as many workers as Settings allows: the list of the team then names a
-   * worker only once it has been given work. */
-  asNeeded: boolean;
   userName?: string;
   providers: Provider[];
   activity: Record<string, Activity>;
@@ -259,17 +256,6 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
   const needsLeadWait = view.kind === 'roster' || (view.kind === 'agent' && view.handle === 'lead');
   const leadWait = needsLeadWait ? leadWaitNote(agents, liveActivity, working) : null;
 
-  const listed = useMemo(() => {
-    if (view.kind !== 'roster') return agents;
-    if (!asNeeded) return agents;
-    const given = new Set<string>();
-    for (let i = 0; i < runs.length; i++) {
-      const subs = subAgents(runs[i]);
-      for (let j = 0; j < subs.length; j++) given.add(subs[j]);
-    }
-    return agents.filter(agent => agent.role !== 'worker' || given.has(agent.handle) || liveActivity[agent.handle]?.working);
-  }, [view.kind, asNeeded, runs, agents, liveActivity]);
-
   if (!open) return null;
 
   let agentDoingLabel: string | undefined;
@@ -295,7 +281,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
           backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (
-        <RosterView userName={userName} agents={listed} providers={providers} latestMessages={latestRun?.messages ?? EMPTY_MESSAGES} activity={liveActivity} working={working} leadWait={leadWait}
+        <RosterView userName={userName} agents={agents} providers={providers} latestMessages={latestRun?.messages ?? EMPTY_MESSAGES} activity={liveActivity} working={working} leadWait={leadWait}
           paused={paused} onSelectAgent={selectAgentFromRoster} onClose={onClose} />
       )}
     </View>

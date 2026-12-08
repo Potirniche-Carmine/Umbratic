@@ -1,5 +1,6 @@
 import React, {memo, useEffect, useRef, useState, type RefObject} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
+import {CircleDot} from './Avatar';
 import {brandColors} from './colors';
 import {themed, useTheme} from './theme';
 import {Hoverable, ProgressRing} from './controls';
@@ -19,23 +20,36 @@ function ink(provider: ProviderId, text: string): string {
   return provider === 'claude' ? brandColors.claude : provider === 'antigravity' ? brandColors.antigravityRing : text;
 }
 
-/** One CLI's mark inside a ring that is as full as its limit is used. An empty ring when the CLI has not said.
- * Pointing at it shows the rest, and pressing it opens the CLI's page in Settings. */
+/** One CLI's mark inside a ring that is as full as its limit is used. An empty ring when the CLI has not said,
+ * and a red dot when a previously connected CLI is disconnected. Pointing at it shows the rest, and pressing it opens
+ * the CLI's page in Settings. */
 const Ring = memo(function Ring({provider, now, onHover, onOpen}: {
   provider: Provider; now: number;
   onHover: (hovered: boolean, ref: RefObject<View | null>) => void; onOpen: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ringRef = useRef<View>(null);
-  const limit = shownLimit(provider.limits);
+  const disconnected = !provider.signedIn;
+  const limit = disconnected ? null : shownLimit(provider.limits);
   const used = limit ? usedAt(limit, now) : 0;
   const colour = ink(provider.id, colors.text);
-  const label = limit ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used` : `${provider.name}: usage limit not reported`;
+  const label = disconnected
+    ? `${provider.name}: disconnected. Open its page to reconnect`
+    : limit
+      ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used. Open its page`
+      : `${provider.name}: usage limit not reported. Open its page`;
   return <View ref={ringRef} collapsable={false}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${label}. Open its page`} onPress={onOpen}
+    <Hoverable accessibilityRole="button" accessibilityLabel={label} onPress={onOpen}
       onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={({hovered}) => [styles.ring, hovered && {backgroundColor: colors.fill}]}>
-      <ProgressRing size={SIZE} stroke={STROKE} fraction={used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.hairline} style={StyleSheet.absoluteFill} />
-      <ProviderMark provider={provider.id} size={14} color={colour} />
+      <ProgressRing size={SIZE} stroke={STROKE} fraction={disconnected ? 0 : used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.hairline} style={StyleSheet.absoluteFill} />
+      <View style={disconnected ? styles.markDisconnected : undefined}>
+        <ProviderMark provider={provider.id} size={14} color={disconnected ? colors.muted : colour} />
+      </View>
+      {disconnected ? (
+        <View pointerEvents="none" style={[styles.disconnectedBadge, {backgroundColor: colors.panel}]}>
+          <CircleDot size={7} color={colors.danger} />
+        </View>
+      ) : null}
     </Hoverable>
   </View>;
 });
@@ -62,7 +76,16 @@ export function LimitBars({provider, now}: {provider: Provider; now: number}) {
 
 /** The card over the rings: the CLI's name over its limits, or why there are none to show. */
 function Details({provider, now}: {provider: Provider; now: number}) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
+  if (!provider.signedIn) {
+    return <View style={styles.details}>
+      <View style={styles.nameRow}>
+        <Text selectable={false} style={styles.name}>{provider.name}</Text>
+        <CircleDot size={7} color={colors.danger} />
+      </View>
+      <Text selectable={false} style={styles.none}>Disconnected. Click to reconnect.</Text>
+    </View>;
+  }
   return <View style={styles.details}>
     <Text selectable={false} style={styles.name}>{provider.name}</Text>
     {provider.limits.length ? <LimitBars provider={provider} now={now} /> : <Text selectable={false} style={styles.none}>
@@ -72,9 +95,9 @@ function Details({provider, now}: {provider: Provider; now: number}) {
 }
 
 /**
- * At the foot of the workstreams: a ring for each connected CLI, as full as its five-hour limit is used, or its
- * weekly one when it has no five-hour limit. Resting the pointer on a ring shows every window of its limit in a card
- * over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
+ * At the foot of the workstreams: a ring for each connected CLI (plus any previously connected CLI that is now
+ * disconnected, marked with a red dot so it is easy to reconnect). Resting the pointer on a ring shows every window
+ * of its limit in a card over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
  */
 export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
   providers: Provider[]; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
@@ -83,8 +106,8 @@ export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
   const over = useRef<ProviderId | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
-  const active = providers.filter(provider => provider.signedIn);
-  const hasTimedLimits = active.some(provider => provider.limits.some(limit => limit.resetsAt !== null));
+  const active = providers.filter(provider => provider.signedIn || provider.wasConnected);
+  const hasTimedLimits = active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
   useEffect(() => {
     if (!hasTimedLimits) return;
     const tick = setInterval(() => setNow(Date.now()), 30000);
@@ -92,17 +115,17 @@ export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
   }, [hasTimedLimits]);
   if (!active.length) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
-  const show = (id: ProviderId, ref: RefObject<View | null>) => {
+  const show = (provider: Provider, ref: RefObject<View | null>) => {
     setNow(Date.now());
-    onAsk(id);
+    if (provider.signedIn) onAsk(provider.id);
     // Measuring takes a moment: a pointer that has left the ring by then opens nothing.
-    measure(ref).then(anchor => { if (over.current === id) setShown({id, anchor}); });
+    measure(ref).then(anchor => { if (over.current === provider.id) setShown({id: provider.id, anchor}); });
   };
   return <View style={styles.row}>
     {active.map(provider => <Ring key={provider.id} provider={provider} now={now} onOpen={() => { setShown(null); onOpen(provider.id); }}
       onHover={(hovered, ref) => {
         over.current = hovered ? provider.id : over.current === provider.id ? null : over.current;
-        if (hovered) show(provider.id, ref); else setShown(current => (current?.id === provider.id ? null : current));
+        if (hovered) show(provider, ref); else setShown(current => (current?.id === provider.id ? null : current));
       }} />)}
     {shown && detailed && <Popover key={detailed.id} anchor={shown.anchor} width={CARD} above offset={10} label={`${detailed.name} usage limits`}
       passive onClose={() => setShown(null)}>
@@ -114,7 +137,10 @@ export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
 const useStyles = themed(colors => StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8},
   ring: {width: SIZE, height: SIZE, borderRadius: SIZE / 2, alignItems: 'center', justifyContent: 'center'},
+  markDisconnected: {opacity: 0.55},
+  disconnectedBadge: {position: 'absolute', top: -1, right: -1, width: 11, height: 11, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
   details: {paddingHorizontal: 14, paddingTop: 4, paddingBottom: 2, gap: 10},
+  nameRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
   windows: {gap: 10},
   name: {fontSize: 13, fontWeight: '600', color: colors.text},
   window: {gap: 5},

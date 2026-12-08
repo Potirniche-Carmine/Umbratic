@@ -92,6 +92,8 @@ pub struct Provider {
     /// A newer version than the installed one, when the last look for updates found one.
     pub newer: Option<String>,
     pub signed_in: bool,
+    /// True once this CLI has ever been connected on this computer, so a disconnected CLI stays easy to spot and reconnect.
+    pub was_connected: bool,
     pub models: Vec<Model>,
     pub install: String,
     pub sign_in: String,
@@ -494,6 +496,7 @@ pub struct Snapshot {
     pub workstreams: Vec<Workstream>,
     pub current: Option<String>,
     pub settings: Settings,
+    pub drafts: BTreeMap<String, String>,
     pub home: String,
     pub data: String,
     pub version: String,
