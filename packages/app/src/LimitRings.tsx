@@ -4,7 +4,7 @@ import {themed, useTheme} from './theme';
 import {Hoverable, ProgressRing} from './controls';
 import {limitTitle, percent, resetLabel, shownLimit, usedAt} from './limits';
 import {Popover, measure, type Rect} from './Menu';
-import type {Provider, ProviderId, Team} from './protocol';
+import type {Provider, ProviderId} from './protocol';
 import {ProviderMark} from './ProviderMark';
 
 const CARD = 236;
@@ -76,17 +76,19 @@ function Details({provider, now}: {provider: Provider; now: number}) {
  * over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
  */
 export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
-  team?: Team; providers: Provider[]; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
+  providers: Provider[]; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
 }) {
   const styles = useStyles();
   const over = useRef<ProviderId | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
+  const active = providers.filter(provider => provider.signedIn);
+  const hasTimedLimits = active.some(provider => provider.limits.some(limit => limit.resetsAt !== null));
   useEffect(() => {
+    if (!hasTimedLimits) return;
     const tick = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(tick);
-  }, []);
-  const active = providers.filter(provider => provider.signedIn);
+  }, [hasTimedLimits]);
   if (!active.length) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
   const show = (id: ProviderId, ref: RefObject<View | null>) => {

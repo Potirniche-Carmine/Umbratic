@@ -364,9 +364,16 @@ const MAX_SECTIONS_CACHE = 256;
 
 function sectionsOf(body: string): Section[] {
   const cached = SECTIONS_CACHE.get(body);
-  if (cached) return cached;
+  if (cached) {
+    SECTIONS_CACHE.delete(body);
+    SECTIONS_CACHE.set(body, cached);
+    return cached;
+  }
   const sections = groupSections(parseBlocks(body));
-  if (SECTIONS_CACHE.size >= MAX_SECTIONS_CACHE) SECTIONS_CACHE.clear();
+  if (SECTIONS_CACHE.size >= MAX_SECTIONS_CACHE) {
+    const oldest = SECTIONS_CACHE.keys().next().value;
+    if (oldest !== undefined) SECTIONS_CACHE.delete(oldest);
+  }
   SECTIONS_CACHE.set(body, sections);
   return sections;
 }

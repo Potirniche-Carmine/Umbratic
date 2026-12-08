@@ -237,15 +237,19 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
 
   const atHome = !!snapshot && !connect && (homeChosen || !folder);
   const inMain = !!snapshot && !connect && !atHome;
+  const hasSnapshot = !!snapshot;
+  const allWorkstreams = snapshot?.workstreams;
+  const folderId = folder?.id ?? null;
+  const workstreamId = workstream?.id ?? null;
   const folderWorkstreams = useMemo(
-    () => (snapshot && folder ? snapshot.workstreams.filter(item => item.folderId === folder.id) : []),
-    [snapshot, folder],
+    () => (allWorkstreams && folderId ? allWorkstreams.filter(item => item.folderId === folderId) : []),
+    [allWorkstreams, folderId],
   );
 
   // Track visited Home/workstream destinations for Back / Forward toolbar navigation and prune removed workstreams.
   useEffect(() => {
-    if (!snapshot || connect) return;
-    const liveIds = new Set(snapshot.workstreams.map(item => item.id));
+    if (!allWorkstreams || connect) return;
+    const liveIds = new Set(allWorkstreams.map(item => item.id));
     setNav(state => {
       const pruned: NavEntry[] = [];
       let nextIndex = -1;
@@ -260,11 +264,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       if (pruned.length === state.entries.length && nextIndex === state.index) return state;
       return {entries: pruned, index: Math.max(-1, Math.min(pruned.length - 1, nextIndex))};
     });
-  }, [snapshot, connect]);
+  }, [allWorkstreams, connect]);
 
   useEffect(() => {
-    if (!snapshot || connect) return;
-    const entry: NavEntry | null = atHome ? {kind: 'home'} : workstream ? {kind: 'workstream', id: workstream.id} : null;
+    if (!hasSnapshot || connect) return;
+    const entry: NavEntry | null = atHome ? {kind: 'home'} : workstreamId ? {kind: 'workstream', id: workstreamId} : null;
     if (!entry) return;
     if (navSkipRef.current) {
       navSkipRef.current = false;
@@ -277,7 +281,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       const trimmed = head.length > MAX_NAV_HISTORY ? head.slice(head.length - MAX_NAV_HISTORY) : head;
       return {entries: trimmed, index: trimmed.length - 1};
     });
-  }, [snapshot, connect, atHome, workstream?.id]);
+  }, [hasSnapshot, connect, atHome, workstreamId]);
 
   const navRef = useRef(nav);
   navRef.current = nav;
@@ -389,7 +393,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   );
   const onTeamEditor = useCallback((open: boolean) => setTeamOpen(open), []);
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
-  const workstreamId = workstream?.id ?? null;
   const onSetTeam = useCallback((team: TeamChoice) => { if (workstreamId) actions.setTeam(workstreamId, team); }, [actions, workstreamId]);
   const onCompact = useCallback(() => { if (workstreamId) actions.compactSession(workstreamId); }, [actions, workstreamId]);
   const onNewSession = useCallback(() => { if (workstreamId) actions.newSession(workstreamId); }, [actions, workstreamId]);
@@ -415,13 +418,14 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }), [settings.sendWithEnter, overrides, mac]);
   const leadProvider = workstream?.team.agents.find(agent => agent.role === 'lead')?.provider;
   const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
+  const extensionsByProviderRef = useRef(extensionsByProvider);
+  extensionsByProviderRef.current = extensionsByProvider;
   const onEnsureLeadActions = useCallback(() => {
-    if (leadProvider && !extensionsByProvider[leadProvider]) {
+    if (leadProvider && !extensionsByProviderRef.current[leadProvider]) {
       actions.extensions(leadProvider).catch(() => undefined);
     }
-  }, [leadProvider, extensionsByProvider, actions]);
-  const anyWorking = useMemo(() => !!snapshot?.workstreams.some(item => item.working), [snapshot?.workstreams]);
-  const allWorkstreams = snapshot?.workstreams;
+  }, [leadProvider, actions]);
+  const anyWorking = useMemo(() => !!allWorkstreams?.some(item => item.working), [allWorkstreams]);
   const homeDot = useMemo(() => summary(allWorkstreams ?? []), [allWorkstreams]);
   const homeCount = useMemo(() => (allWorkstreams ?? []).filter(outstanding).length, [allWorkstreams]);
   const onOpenFolder = useCallback((id: string) => { onCloseSettings(); actions.openFolder(id); }, [onCloseSettings, actions]);
@@ -447,13 +451,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   } else if (folder) {
     body = <View style={styles.workspace}>
       {sidebarOpen && <Sidebar folder={folder} workstreams={folderWorkstreams} currentId={workstream?.id ?? null} width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
-        providers={snapshot.providers} current={workstream} newTip={tip('New workstream', 'workstream.new')}
+        providers={snapshot.providers} newTip={tip('New workstream', 'workstream.new')}
         onResizeEnd={onSidebarWidth} onOpen={onOpenWorkstream} onCreate={onNewWorkstream} onRenameFolder={onRenameOpenFolder}
         onRename={onRenameWorkstream} onMarkRead={onMarkRead} onRemove={onRemoveWorkstream}
         onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onMenu={setMenuOpen} />}
       <View style={styles.chatPane}>
         {workstream
-          ? <Chat workstream={workstream} messages={messages} runs={runs} providers={snapshot.providers} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
+          ? <Chat workstreamId={workstream.id} working={workstream.working} agents={workstream.team.agents} messages={messages} runs={runs} providers={snapshot.providers} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
             onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={actions.readImage} />
           : <View style={styles.centered}>
             <Text style={styles.quiet}>No workstreams yet.</Text>
@@ -492,9 +496,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     ? {opacity: settingsProgress}
     : {opacity: settingsProgress, transform: [{scale: settingsScale}, {translateY: settingsTranslateY}]};
 
+  const folderName = folder?.name ?? null;
+  const workstreamName = workstream?.name ?? null;
   const crumbs = useMemo(
-    () => (settingsAt ? ['Settings'] : inMain && folder ? [folder.name, ...(workstream ? [workstream.name] : [])] : atHome ? ['Home'] : []),
-    [settingsAt, inMain, folder, workstream, atHome],
+    () => (settingsAt ? ['Settings'] : inMain && folderName ? [folderName, ...(workstreamName ? [workstreamName] : [])] : atHome ? ['Home'] : []),
+    [settingsAt, inMain, folderName, workstreamName, atHome],
   );
   const railShown = !!snapshot && !connect;
 
@@ -535,7 +541,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onOpenSkillFile={onOpenSkillFile}
             settings={settings}
             error={settingsError}
-            snapshot={snapshot}
+            providerList={snapshot.providers}
+            version={snapshot.version}
+            dataPath={snapshot.data}
             working={anyWorking}
             recording={recording}
             onRecord={onRecord}

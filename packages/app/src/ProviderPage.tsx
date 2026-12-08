@@ -141,10 +141,12 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
     if (needsLimits) onAskLimits(id);
   }, [needsLimits, onAskLimits, id]);
 
+  const hasLimitReset = provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null);
   useEffect(() => {
+    if (!hasLimitReset) return;
     const tick = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(tick);
-  }, []);
+  }, [hasLimitReset]);
 
   useEffect(() => () => onError(null), [onError]);
 

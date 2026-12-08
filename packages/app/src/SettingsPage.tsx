@@ -7,7 +7,7 @@ import {useEscape} from './escape';
 import {copyText, desktop, getKeepAwakeLidClosed, macos, noFocusRing, onReturn, openLink, setKeepAwakeLidClosed} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
-import type {Extensions, FileView, ProviderId, Settings, Snapshot, Theme} from './protocol';
+import type {Extensions, FileView, Provider, ProviderId, Settings, Theme} from './protocol';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {ACCESS, MOST_WORKERS} from './team';
@@ -34,11 +34,12 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export function SettingsPage({section, onSection, provider, onProvider, settings, error, snapshot, working, recording, onRecord, onSet, providers, extensions, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, providers, extensions, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
-  settings: Settings; error: string | null; snapshot: Snapshot;
+  settings: Settings; error: string | null;
+  providerList: Provider[]; version: string; dataPath: string;
   /** A team is at work somewhere: a restart to update asks first. */
   working: boolean;
   recording: Recording | null; onRecord: (id: string | null) => void;
@@ -57,7 +58,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
   const {colors} = useTheme(); const styles = useStyles();
   const scrollRef = useRef<ScrollView>(null);
   useEscape(onClose, active);
-  const opened = section === 'connections' ? snapshot.providers.find(item => item.id === provider) ?? null : null;
+  const opened = section === 'connections' ? providerList.find(item => item.id === provider) ?? null : null;
   useEscape(() => onProvider(null), active && !!opened);
   const pageKey = opened ? opened.id : section;
   useEffect(() => { scrollRef.current?.scrollTo({y: 0, animated: false}); }, [pageKey]);
@@ -144,8 +145,8 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       </Row>
       <Row label="Browser access" caption="Let coding agents browse web pages with Playwright." last
         below={settings.browser.enabled ? <View style={styles.browserList}>
-          {snapshot.providers.map((item, index) => (
-            <View key={item.id} style={[styles.browserRow, index === snapshot.providers.length - 1 && styles.rowLast]}>
+          {providerList.map((item, index) => (
+            <View key={item.id} style={[styles.browserRow, index === providerList.length - 1 && styles.rowLast]}>
               <Avatar provider={item.id} size={18} />
               <Text selectable={false} numberOfLines={1} style={styles.browserName}>{item.name}</Text>
               <Switch label={`Browser access for ${item.name}`} value={settings.browser[item.id]}
@@ -171,7 +172,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
   } else if (section === 'connections') {
     body = <>
       <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
-      <ProviderList providers={snapshot.providers} {...providers} onOpen={onProvider} />
+      <ProviderList providers={providerList} {...providers} onOpen={onProvider} />
       <View style={[styles.footer, styles.afterList]}>
         <RefreshButton onRefresh={() => providers.onRefresh(true)} accessibilityLabel="Refresh coding agents and their updates" style={styles.look} />
       </View>
@@ -186,7 +187,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
     body = <Keyboard settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} />;
   } else if (section === 'updates') {
     body = <>
-      <Group><View style={styles.padded}><UpdateSettings version={snapshot.version} working={working} /></View></Group>
+      <Group><View style={styles.padded}><UpdateSettings version={version} working={working} /></View></Group>
       <Group>
         <Row label="Check for updates automatically" caption="Umbratic looks for a new version of itself and of the coding agents when it opens, then every five hours." last>
           <Switch label="Check for updates automatically" value={settings.checkUpdates} onChange={checkUpdates => onSet({checkUpdates})} />
@@ -198,11 +199,11 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       <View style={styles.about}>
         <Logo style={styles.logo} />
         <Text style={styles.appName}>Umbratic</Text>
-        <Text selectable {...noFocusRing} style={styles.version}>Version {snapshot.version}</Text>
+        <Text selectable {...noFocusRing} style={styles.version}>Version {version}</Text>
       </View>
       <Group>
         <Row label="Data" caption="Everything Umbratic keeps (folders, workstreams, chats and settings) is in this one folder."
-          below={<View style={styles.data}><CommandBox command={snapshot.data} onCopy={() => copyText(snapshot.data)} label="the data folder's path" /></View>} />
+          below={<View style={styles.data}><CommandBox command={dataPath} onCopy={() => copyText(dataPath)} label="the data folder's path" /></View>} />
         <Row label="Releases" last>
           <Hoverable accessibilityRole="link" accessibilityLabel="Open Umbratic's releases on GitHub" onPress={() => openLink(RELEASES)}
             style={({hovered}) => [styles.link, hovered && {opacity: 0.7}]}>
@@ -249,7 +250,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       </View>
     </ScrollView>
   </View>;
-}
+});
 
 /** Rows in a rounded frame. */
 function Group({children}: {children: ReactNode}) {

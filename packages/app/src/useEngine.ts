@@ -68,6 +68,23 @@ function seatsFromAgents(agents: Agent[]): SavedSeats {
   };
 }
 
+function sameAgents(a: Agent[], b: Agent[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index++) {
+    const left = a[index], right = b[index];
+    if (left.handle !== right.handle
+      || left.role !== right.role
+      || left.name !== right.name
+      || left.provider !== right.provider
+      || left.model !== right.model
+      || left.effort !== right.effort) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Builds an immediate optimistic team preview before the engine confirms `workstreams.setTeam`. */
 function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: Provider[]): Team {
   const providerOf = (id: ProviderId) => providers.find(item => item.id === id);
@@ -85,22 +102,25 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
     const seats: SavedSeats = workstream.team.auto
       ? (workstream.team.saved ?? {lead: choice.lead, workers: choice.workers.slice(0, 1), reviewer: choice.reviewer})
       : {lead: choice.lead, workers: choice.workers, reviewer: choice.reviewer};
+    const nextAgents = [
+      seatAgent('lead', 'lead', seats.lead),
+      ...seats.workers.map((worker, index) => seatAgent(`worker-${index + 1}`, 'worker', worker)),
+      ...(seats.reviewer ? [seatAgent('reviewer', 'reviewer', seats.reviewer)] : []),
+    ];
     return {
-      agents: [
-        seatAgent('lead', 'lead', seats.lead),
-        ...seats.workers.map((worker, index) => seatAgent(`worker-${index + 1}`, 'worker', worker)),
-        ...(seats.reviewer ? [seatAgent('reviewer', 'reviewer', seats.reviewer)] : []),
-      ],
+      agents: sameAgents(workstream.team.agents, nextAgents) ? workstream.team.agents : nextAgents,
       access: choice.access,
       auto: null,
     };
   }
   const auto = choice.auto;
+  let changed = false;
   let agents = workstream.team.agents.map(agent => {
     const chosen = agent.role === 'lead' ? auto.lead
       : agent.role === 'worker' ? auto.workers
       : auto.reviewer;
     if (!chosen || chosen === agent.provider) return agent;
+    changed = true;
     const provider = providerOf(chosen);
     return {
       ...agent,
@@ -110,6 +130,7 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
     };
   });
   if (!agents.some(agent => agent.role === 'reviewer')) {
+    changed = true;
     const leadProvider = agents.find(agent => agent.role === 'lead')?.provider;
     const reviewerId = auto.reviewer
       ?? providers.find(item => item.signedIn && item.id !== leadProvider)?.id
@@ -127,7 +148,7 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
     }];
   }
   const saved = workstream.team.auto ? (workstream.team.saved ?? undefined) : seatsFromAgents(workstream.team.agents);
-  return {agents, access: choice.access, auto, ...(saved ? {saved} : null)};
+  return {agents: changed ? agents : workstream.team.agents, access: choice.access, auto, ...(saved ? {saved} : null)};
 }
 
 function sameSeat(a: Seat | null | undefined, b: Seat | null | undefined): boolean {
@@ -149,16 +170,7 @@ function sameTeam(a: Team, b: Team): boolean {
     return false;
   }
   if (!sameSaved(a.saved, b.saved)) return false;
-  if (a.agents.length !== b.agents.length) return false;
-  return a.agents.every((agent, index) => {
-    const other = b.agents[index];
-    return agent.handle === other.handle
-      && agent.role === other.role
-      && agent.name === other.name
-      && agent.provider === other.provider
-      && agent.model === other.model
-      && agent.effort === other.effort;
-  });
+  return sameAgents(a.agents, b.agents);
 }
 
 function sameContext(a: ContextUsage | null | undefined, b: ContextUsage | null | undefined): boolean {
@@ -356,9 +368,13 @@ export function useEngine(props: EngineProps | undefined) {
     if (!current) return;
     const index = current.workstreams.findIndex(item => item.id === updated.id);
     if (index < 0) return;
-    if (sameWorkstream(current.workstreams[index], updated)) return;
+    const prev = current.workstreams[index];
+    if (sameWorkstream(prev, updated)) return;
+    const merged: Workstream = sameAgents(prev.team.agents, updated.team.agents)
+      ? {...updated, team: {...updated.team, agents: prev.team.agents}}
+      : updated;
     const workstreams = current.workstreams.slice();
-    workstreams[index] = updated;
+    workstreams[index] = merged;
     const next = {...current, workstreams};
     snapshotRef.current = next;
     setSnapshot(next);

@@ -2,7 +2,7 @@ import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 're
 import {Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
-import {Hoverable} from './controls';
+import {Button, Hoverable} from './controls';
 import {copyText, cursorStyle, hoverProps, noFocusRing, secondaryProps, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, suggestedImageName} from './ImageLightbox';
@@ -10,7 +10,7 @@ import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import {isControlClick, measure, type Rect} from './Menu';
-import type {Activity, Agent, Message, MessageImage, Provider, Workstream} from './protocol';
+import type {Activity, Agent, Message, MessageImage, Provider} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment, type Run} from './runs';
 import {authorModelName, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
@@ -25,9 +25,31 @@ const GUTTER = FACE + 10;
 /** Above a message inside a thread, and between one thread and the next. */
 const ROW = 16;
 const THREAD = 40;
+/** Long chats open with the newest threads mounted and reveal earlier ones on demand to keep DOM & RAM lean. */
+const INITIAL_THREADS = 10;
+const OLDER_THREADS_STEP = 12;
 
 type Step = Extract<Moment, {type: 'step'}>;
 type AskedQuestion = ReturnType<typeof question>;
+
+const QUESTION_CACHE = new Map<string, AskedQuestion>();
+const MAX_QUESTION_CACHE = 256;
+
+function cachedQuestion(body: string): AskedQuestion {
+  const hit = QUESTION_CACHE.get(body);
+  if (hit !== undefined) {
+    QUESTION_CACHE.delete(body);
+    QUESTION_CACHE.set(body, hit);
+    return hit;
+  }
+  const parsed = question(body);
+  if (QUESTION_CACHE.size >= MAX_QUESTION_CACHE) {
+    const oldest = QUESTION_CACHE.keys().next().value;
+    if (oldest !== undefined) QUESTION_CACHE.delete(oldest);
+  }
+  QUESTION_CACHE.set(body, parsed);
+  return parsed;
+}
 
 /** A dot that breathes while the team works. */
 export function Pulse({size = 7, color, paused = false}: {size?: number; color?: string; paused?: boolean}) {
@@ -137,7 +159,36 @@ function MessageCopyButton({body, onKeepVisible, floating}: {
  * have not yet.
  */
 const webImageCache = new Map<string, string>();
-const MAX_WEB_IMAGE_CACHE = 64;
+let webImageCacheChars = 0;
+const MAX_WEB_IMAGE_CACHE = 48;
+const MAX_WEB_IMAGE_CHARS = 16 * 1024 * 1024;
+
+function getWebImage(path: string): string | undefined {
+  const hit = webImageCache.get(path);
+  if (hit !== undefined) {
+    webImageCache.delete(path);
+    webImageCache.set(path, hit);
+  }
+  return hit;
+}
+
+function setWebImage(path: string, dataUrl: string) {
+  const prev = webImageCache.get(path);
+  if (prev !== undefined) {
+    webImageCacheChars -= prev.length;
+    webImageCache.delete(path);
+  }
+  if (dataUrl.length > MAX_WEB_IMAGE_CHARS) return;
+  while (webImageCache.size >= MAX_WEB_IMAGE_CACHE || webImageCacheChars + dataUrl.length > MAX_WEB_IMAGE_CHARS) {
+    const oldest = webImageCache.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = webImageCache.get(oldest);
+    if (evicted) webImageCacheChars -= evicted.length;
+    webImageCache.delete(oldest);
+  }
+  webImageCache.set(path, dataUrl);
+  webImageCacheChars += dataUrl.length;
+}
 
 type ImagePreview = {uri: string; suggestedName: string};
 
@@ -145,18 +196,17 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
   image: MessageImage; onReadImage?: (path: string) => Promise<string>; onPreview?: (preview: ImagePreview) => void;
 }) {
   const styles = useStyles();
-  const [uri, setUri] = useState<string | null>(() => (web ? (webImageCache.get(image.path) ?? null) : `file://${encodeURI(image.path)}`));
+  const [uri, setUri] = useState<string | null>(() => (web ? (getWebImage(image.path) ?? null) : `file://${encodeURI(image.path)}`));
   const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
   const thumbRef = useRef<View>(null);
   useEffect(() => {
     if (!web) { setUri(`file://${encodeURI(image.path)}`); return; }
-    const cached = webImageCache.get(image.path);
+    const cached = getWebImage(image.path);
     if (cached) { setUri(cached); return; }
     if (!onReadImage) return;
     let cancelled = false;
     onReadImage(image.path).then(dataUrl => {
-      if (webImageCache.size >= MAX_WEB_IMAGE_CACHE) webImageCache.clear();
-      webImageCache.set(image.path, dataUrl);
+      setWebImage(image.path, dataUrl);
       if (!cancelled) setUri(dataUrl);
     }, () => {});
     return () => { cancelled = true; };
@@ -178,20 +228,20 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
   </View>;
 });
 
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, person, agents, providers, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
-  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; person: string; agents: Agent[]; providers: Provider[]; asked: AskedQuestion; answer: string | null;
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
+  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
   onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (preview: ImagePreview) => void;
 }) {
   const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const [keepCopy, setKeepCopy] = useState(false);
+  const hover = useMemo(() => hoverProps(setHovered), []);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
-  const sender = author ? authorModelName(author, message.from, agents, providers) : person;
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!message.body && (hovered || keepCopy);
-  return <View {...hoverProps(setHovered)} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
+  return <View {...hover} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
     {head && !first ? <View style={[styles.rail, {top: 0, height: above - 3}]} /> : null}
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}
     {head ? <View style={styles.face}><Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} size={FACE} /></View> : null}
@@ -276,8 +326,8 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstream, messages, runs: precomputedRuns, providers, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
-  workstream: Workstream | null; messages: Message[]; runs?: Run[]; providers: Provider[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
+export const Chat = memo(function Chat({workstreamId, working, agents, messages, runs: precomputedRuns, providers, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
+  workstreamId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; providers: Provider[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
 }) {
@@ -287,9 +337,17 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
   const atBottom = useRef(true);
   const [preview, setPreview] = useState<ImagePreview | null>(null);
   const closePreview = useCallback(() => setPreview(null), []);
-  const agents = workstream?.team.agents ?? [];
-  const working = !!workstream?.working;
+  const [shownThreads, setShownThreads] = useState(INITIAL_THREADS);
   const person = userName?.trim() || 'You';
+
+  useEffect(() => {
+    setShownThreads(INITIAL_THREADS);
+  }, [workstreamId]);
+
+  const showEarlier = useCallback(() => {
+    atBottom.current = false;
+    setShownThreads(count => count + OLDER_THREADS_STEP);
+  }, []);
 
   const threads = useMemo(() => {
     const runs = precomputedRuns ?? groupRuns(messages);
@@ -309,7 +367,7 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
         const last = blocks[blocks.length - 1];
         if (moment.type === 'message') {
           if (before && last === before && moment.message.from === 'user') before.answer = moment.message.body;
-          const parsedQuestion = moment.message.author && moment.message.kind === 'message' ? question(moment.message.body) : null;
+          const parsedQuestion = moment.message.author && moment.message.kind === 'message' ? cachedQuestion(moment.message.body) : null;
           before = {type: 'message', key: moment.message.id, message: moment.message, runId: run.id, asked: parsedQuestion, answer: null,
             head: !(last?.type === 'message' && last.message.from === moment.message.from)};
           blocks.push(before);
@@ -328,8 +386,8 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
 
   // What was here when the workstream opened is drawn in place with zero animation wrapper overhead; what comes
   // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
-  const seen = useRef<{id: string | undefined; keys: Set<string> | null; arrived: Set<string>}>({id: undefined, keys: null, arrived: new Set()});
-  if (seen.current.id !== workstream?.id) seen.current = {id: workstream?.id, keys: null, arrived: new Set()};
+  const seen = useRef<{id: string | null; keys: Set<string> | null; arrived: Set<string>}>({id: null, keys: null, arrived: new Set()});
+  if (seen.current.id !== workstreamId) seen.current = {id: workstreamId, keys: null, arrived: new Set()};
   const shouldArrive = (key: string) => {
     if (seen.current.arrived.has(key)) return true;
     if (seen.current.keys && !seen.current.keys.has(key)) {
@@ -345,7 +403,7 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
   }, [threads]);
 
   const lastY = useRef(0);
-  useEffect(() => { atBottom.current = true; lastY.current = 0; }, [workstream?.id]);
+  useEffect(() => { atBottom.current = true; lastY.current = 0; }, [workstreamId]);
   // Only scrolling up lets go of the end. The scroll that follows a message arrives after the scroll to the end and
   // can find the next message already there, a little short of the end it measures by then: that is still the end.
   const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -363,17 +421,25 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
       <Text style={styles.emptyText}>Tell the team what to do.</Text>
     </View>;
   }
+  const hiddenCount = Math.max(0, threads.length - shownThreads);
+  const visibleThreads = hiddenCount > 0 ? threads.slice(hiddenCount) : threads;
   const ending = threads[threads.length - 1].blocks;
   const newest = ending[ending.length - 1];
   return <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
     onScroll={onScroll} scrollEventThrottle={32}
     onContentSizeChange={() => { if (atBottom.current) scroll.current?.scrollToEnd({animated: false}); }}>
     <View style={styles.column}>
-      {threads.map((thread, at) => <View key={thread.key} style={at > 0 && styles.thread}>
+      {hiddenCount > 0 ? (
+        <View style={styles.earlier}>
+          <Button label="Show earlier messages" quiet onPress={showEarlier} />
+        </View>
+      ) : null}
+      {visibleThreads.map((thread, at) => <View key={thread.key} style={at > 0 && styles.thread}>
         {thread.blocks.map((block, index) => {
           if (block.type === 'message') {
+            const sender = block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person;
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} person={person} agents={agents} providers={providers} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              userName={userName} sender={sender} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
               onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
@@ -396,6 +462,7 @@ const useStyles = themed(colors => StyleSheet.create({
   scroll: {flex: 1},
   scrollContent: {flexGrow: 1, justifyContent: 'flex-end', paddingTop: 20, paddingBottom: 26},
   column: {width: '100%', maxWidth: CHAT_WIDTH, paddingHorizontal: 28, alignSelf: 'center'},
+  earlier: {alignItems: 'center', marginBottom: 20},
   thread: {marginTop: THREAD},
   message: {flexDirection: 'row', width: '100%', maxWidth: TEXT_WIDTH},
   // The thread's line, down the middle of the faces: from one face to the next, and through the steps between.
