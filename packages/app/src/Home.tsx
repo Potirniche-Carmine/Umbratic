@@ -23,7 +23,10 @@ const Row = memo(function Row({workstream, folder, now, onOpen, onMarkRead}: {
     <Hoverable accessibilityRole="button" accessibilityLabel={`${describe(workstream, draft)}, in ${folder?.name ?? ''}`} onPress={() => onOpen(workstream.id)}
       style={({pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.85}]}>
       <View style={styles.tile}><Text selectable={false} style={styles.initials}>{folderInitials(folder?.name ?? '')}</Text></View>
-      <Text selectable={false} numberOfLines={1} style={styles.name}>{workstream.name}</Text>
+      <View style={styles.nameWrap}>
+        <Text selectable={false} style={styles.hash}>#</Text>
+        <Text selectable={false} numberOfLines={1} style={styles.name}>{workstream.name}</Text>
+      </View>
       <Text selectable={false} numberOfLines={1} style={styles.folder}>{folder?.name ?? ''}</Text>
       <View style={[styles.status, hovered && clears && styles.hidden]}>
         {draft ? <Icon name="pencil" color={colors.muted} size={13} /> : null}
@@ -93,6 +96,8 @@ const useStyles = themed(colors => StyleSheet.create({
   row: {height: 42, flexDirection: 'row', alignItems: 'center', gap: 10, paddingLeft: 9, paddingRight: 12, borderRadius: 9},
   tile: {width: 24, height: 24, borderRadius: 7, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
   initials: {fontSize: 10, fontWeight: '600', color: colors.secondary},
+  nameWrap: {flexShrink: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 3},
+  hash: {fontSize: 14, fontWeight: '500', color: colors.muted, flexShrink: 0},
   name: {flexShrink: 1, minWidth: 0, fontSize: 14, fontWeight: '600', color: colors.text},
   folder: {flex: 1, minWidth: 0, fontSize: 13, color: colors.muted},
   status: {flexDirection: 'row', alignItems: 'center', gap: 10, flexShrink: 0},

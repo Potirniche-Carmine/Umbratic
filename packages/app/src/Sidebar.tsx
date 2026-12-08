@@ -53,7 +53,10 @@ const Row = memo(function Row({workstream, selected, draft, open, onOpen, onMenu
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={describe(workstream, draft)} accessibilityState={{selected}}
       onPress={() => onOpen(workstream.id)} {...secondaryProps(menu)}
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
-      <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{workstream.name}</Text>
+      <View style={styles.nameWrap}>
+        <Text selectable={false} style={styles.hash}>#</Text>
+        <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{workstream.name}</Text>
+      </View>
       <View style={[styles.status, (hovered || open) && styles.hidden]}>
         {draft ? <Icon name="pencil" color={colors.muted} size={13} /> : null}
         {state ? <StatusDot state={state} /> : null}
@@ -181,7 +184,9 @@ const useStyles = themed(colors => StyleSheet.create({
   scroll: {flex: 1},
   list: {paddingHorizontal: 8, paddingBottom: 12, gap: 1},
   row: {height: 32, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, borderRadius: 8},
-  name: {flex: 1, minWidth: 0, fontSize: 14, color: colors.secondary},
+  nameWrap: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 3},
+  hash: {fontSize: 14, color: colors.muted, flexShrink: 0},
+  name: {flexShrink: 1, minWidth: 0, fontSize: 14, color: colors.secondary},
   bold: {fontWeight: '600'},
   status: {flexDirection: 'row', alignItems: 'center', gap: 7},
   hidden: {opacity: 0},

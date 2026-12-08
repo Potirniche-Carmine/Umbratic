@@ -85,7 +85,10 @@ export function TitleBar({crumbs, dot = null, count = 0, home = false, notice, h
     <HomeButton dot={dot} count={count} on={home} tip={homeTip} onPress={onHome} />
     {crumbs.map((crumb, index) => <React.Fragment key={index}>
       <Text selectable={false} style={styles.slash}>/</Text>
-      <Text selectable={false} numberOfLines={1} style={styles.crumb}>{crumb}</Text>
+      {index === 1 ? <View style={styles.workstreamCrumb}>
+        <Text selectable={false} style={styles.hash}>#</Text>
+        <Text selectable={false} numberOfLines={1} style={styles.crumb}>{crumb}</Text>
+      </View> : <Text selectable={false} numberOfLines={1} style={styles.crumb}>{crumb}</Text>}
     </React.Fragment>)}
     <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onTogglePanel}/${dot}`} />
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
@@ -111,6 +114,8 @@ const useStyles = themed(colors => StyleSheet.create({
   logo: {width: 15, height: 19},
   homeDot: {position: 'absolute', top: 2, right: 6},
   slash: {fontSize: 17, color: colors.faint, marginHorizontal: 6},
+  workstreamCrumb: {flexDirection: 'row', alignItems: 'center', gap: 2, maxWidth: 300, flexShrink: 1},
+  hash: {fontSize: 15, color: colors.muted, flexShrink: 0},
   crumb: {fontSize: 15, color: colors.title, maxWidth: 300, flexShrink: 1},
   dragSpace: {flex: 1, alignSelf: 'stretch', minWidth: 24},
   notice: {fontSize: 12, color: colors.muted},
