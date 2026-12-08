@@ -241,11 +241,11 @@ export function ProviderList({providers, onRefresh: _onRefresh, onOpen, ...actio
 }
 
 /** The logo, drawn in the theme's ink as crisp vector SVG across macOS, Windows, and web. */
-export function Logo({style}: {style?: StyleProp<ViewStyle>}) {
+export function Logo({style, color}: {style?: StyleProp<ViewStyle>; color?: string}) {
   const {colors} = useTheme();
   return <View style={style} accessibilityLabel="Umbratic" accessibilityRole="image">
     <Svg width="100%" height="100%" viewBox="0 0 813 1024">
-      <Path d={LOGO_PATH} fill={colors.logo} fillRule="evenodd" />
+      <Path d={LOGO_PATH} fill={color ?? colors.logo} fillRule="evenodd" />
     </Svg>
   </View>;
 }

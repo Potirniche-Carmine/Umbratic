@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -38,6 +39,8 @@ const LOOK_FOR_UPDATES: Duration = Duration::from_secs(10 * 60 * 60);
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60 * 60);
 /// Minimum interval between manual extensions refreshes for one CLI.
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(8);
+/// How long a fast extensions load waits for slow remote MCP connector probes before returning plugins and skills first.
+const CONNECTORS_GRACE: Duration = Duration::from_millis(250);
 /// The least time between two askings of one CLI for its limits.
 const ASK_LIMITS: Duration = Duration::from_secs(60);
 
@@ -48,6 +51,28 @@ struct KeptContext {
     provider: ProviderId,
     model: String,
     usage: ContextUsage,
+}
+
+/// One serialized event broadcast to connected windows, with cheap metadata for per-socket step filtering.
+#[derive(Clone, Debug)]
+pub struct BroadcastEvent {
+    pub line: Arc<String>,
+    /// Present only for `"step"` events: `(workstream_id, run_id, handle)`.
+    pub step: Option<(String, String, String)>,
+}
+
+impl Deref for BroadcastEvent {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.line.as_str()
+    }
+}
+
+impl AsRef<str> for BroadcastEvent {
+    fn as_ref(&self) -> &str {
+        self.line.as_str()
+    }
 }
 
 pub struct Engine {
@@ -61,7 +86,7 @@ pub struct Engine {
     providers: Mutex<Vec<Provider>>,
     /// The newest version of each CLI, as its maker last said.
     newest: Mutex<HashMap<ProviderId, String>>,
-    events: broadcast::Sender<String>,
+    events: broadcast::Sender<BroadcastEvent>,
     /// The run of each workstream whose team is at work.
     runs: Mutex<HashMap<String, Run>>,
     /// What each working agent is doing.
@@ -263,17 +288,17 @@ impl Engine {
             }
             self.ask_limits(id);
         }
-        // Let the window settle before starting background extension preloading.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Let the window settle briefly before starting background extension preloading.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let mut last_updates: Option<Instant> = None;
         let mut first_pass = true;
         loop {
             let look = self.settings().is_ok_and(|settings| settings.check_updates);
-            // Pass 1 on startup reads each CLI's local list one at a time (no network marketplace update yet) so
-            // Connections pages open immediately without stalling the machine.
+            // Pass 1 on startup reads each CLI's local list one at a time (without blocking on slow remote MCP
+            // health checks) so every Connections page opens immediately right after startup.
             for id in ProviderId::ALL {
                 self.renew_one(id, !first_pass && look).await;
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                tokio::time::sleep(Duration::from_millis(if first_pass { 300 } else { 1500 })).await;
             }
             if look && last_updates.is_none_or(|when| when.elapsed() >= LOOK_FOR_UPDATES) {
                 self.look_for_updates(paths).await;
@@ -309,11 +334,11 @@ impl Engine {
         self.paths.get().expect("every request waits for `ready`")
     }
 
-    pub fn events(&self) -> broadcast::Receiver<String> {
+    pub fn events(&self) -> broadcast::Receiver<BroadcastEvent> {
         self.events.subscribe()
     }
 
-    fn emit<T: Serialize>(&self, event: &str, data: &T) {
+    fn emit_tagged<T: Serialize>(&self, event: &str, data: &T, step: Option<(String, String, String)>) {
         // Nobody listening is not an error: the windows may all be closed while a team works.
         if self.events.receiver_count() == 0 {
             return;
@@ -324,8 +349,16 @@ impl Engine {
             data: &'a T,
         }
         if let Ok(line) = serde_json::to_string(&Envelope { event, data }) {
-            let _ = self.events.send(line);
+            let _ = self.events.send(BroadcastEvent { line: Arc::new(line), step });
         }
+    }
+
+    fn emit<T: Serialize>(&self, event: &str, data: &T) {
+        self.emit_tagged(event, data, None);
+    }
+
+    fn emit_step(&self, step: &crate::model::Step) {
+        self.emit_tagged("step", step, Some((step.workstream_id.clone(), step.run_id.clone(), step.handle.clone())));
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
@@ -389,7 +422,18 @@ impl Engine {
     }
 
     fn snapshot(&self) -> Answer<Snapshot> {
-        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        let mut data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        // Guarantee every folder always has at least one workstream ("Default"), even for databases saved before this rule.
+        let mut repaired = false;
+        for folder in &data.folders {
+            if !data.workstreams.iter().any(|workstream| workstream.folder_id == folder.id) {
+                self.store.add_workstream(&folder.id, "Default", &self.first_team()?)?;
+                repaired = true;
+            }
+        }
+        if repaired {
+            data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        }
         let working: HashSet<String> = held(&self.runs).keys().cloned().collect();
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
@@ -519,11 +563,21 @@ impl Engine {
                 return answer(body);
             }
             "steps" => {
-                return answer(self.store.steps(&given::<String>(params, "workstreamId")?, &given::<String>(params, "runId")?, &given::<String>(params, "handle")?)?);
+                let limit = params["limit"].as_u64().map(|n| n as usize);
+                let before_id = params["beforeId"].as_i64();
+                return answer(self.store.steps_page(
+                    &given::<String>(params, "workstreamId")?,
+                    &given::<String>(params, "runId")?,
+                    &given::<String>(params, "handle")?,
+                    limit,
+                    before_id,
+                )?);
             }
+            "steps.watch" => return Ok(Value::Null),
             "workstreams.open" => {
                 let id: String = given(params, "id")?;
-                let opened = self.store.open_workstream(&id, CURRENT)?;
+                let include_last = params["includeLast"].as_bool() != Some(false);
+                let opened = self.store.open_workstream(&id, CURRENT, include_last)?;
                 if opened.changed && self.paths.initialized() {
                     self.changed();
                 }
@@ -608,7 +662,7 @@ impl Engine {
                     _ => place.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone()),
                 };
                 let folder = self.store.add_folder(&name, &path)?;
-                self.store.add_workstream(&folder.id, "Overview", &self.first_team()?)?;
+                self.store.add_workstream(&folder.id, "Default", &self.first_team()?)?;
                 self.changed();
                 answer(folder)
             }
@@ -649,10 +703,19 @@ impl Engine {
             }
             "workstreams.remove" => {
                 let id: String = given(params, "id")?;
+                let removed = self.store.workstream(&id).ok();
                 self.stop(&id, false).await;
                 held(&self.contexts).remove(&id);
                 held(&self.handoffs).remove(&id);
                 self.store.remove_workstream(&id)?;
+                // Always keep at least one workstream in a folder: if the last one was removed, recreate "Default".
+                if let Some(removed) = removed {
+                    let remaining = self.store.workstreams()?.into_iter().any(|item| item.folder_id == removed.folder_id);
+                    if !remaining && self.store.folder(&removed.folder_id).is_ok() {
+                        let fallback_id = self.store.add_workstream(&removed.folder_id, "Default", &self.first_team()?)?;
+                        let _ = self.store.set_setting(CURRENT, &fallback_id);
+                    }
+                }
                 self.changed();
                 Ok(Value::Null)
             }
@@ -720,6 +783,47 @@ impl Engine {
 
     // ---- The CLIs
 
+    /// Fetches plugins and skills first while running connector health probes concurrently; if connectors finish
+    /// within `CONNECTORS_GRACE`, returns everything together, otherwise returns plugins/skills immediately and
+    /// streams connectors into the cache and UI as soon as the probe completes.
+    async fn fetch_extensions_fast(self: &Arc<Self>, id: ProviderId, paths: &Paths, refresh: bool, changes: u64) -> Answer<extensions::Listed> {
+        let engine_for_conn = self.clone();
+        let mut conn_task = tokio::spawn(async move { extensions::list_connectors(id, engine_for_conn.paths()).await });
+        let mut listed = extensions::list_plugins_and_skills(id, paths, refresh).await?;
+        if let Ok(joined) = tokio::time::timeout(CONNECTORS_GRACE, &mut conn_task).await {
+            if let Ok(Ok((connectors, connectors_error))) = joined {
+                listed.shown.connectors = connectors;
+                listed.shown.connectors_error = connectors_error;
+            }
+            return Ok(listed);
+        }
+        // Preserve previously known connectors while the slow MCP health check completes in the background.
+        if let Some(prev) = held(&self.extensions).get(&id).and_then(|kept| kept.listed.as_ref()) {
+            listed.shown.connectors = prev.shown.connectors.clone();
+            listed.shown.connectors_error = prev.shown.connectors_error.clone();
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let Ok(Ok((connectors, connectors_error))) = conn_task.await else { return };
+            let updated = {
+                let mut map = held(&engine.extensions);
+                let Some(kept) = map.get_mut(&id) else { return };
+                if kept.changes != changes {
+                    return;
+                }
+                let Some(listed) = kept.listed.as_mut() else { return };
+                if listed.shown.connectors == connectors && listed.shown.connectors_error == connectors_error {
+                    return;
+                }
+                listed.shown.connectors = connectors;
+                listed.shown.connectors_error = connectors_error;
+                listed.shown.clone()
+            };
+            engine.emit("extensions", &updated);
+        });
+        Ok(listed)
+    }
+
     /// Returns cached extensions immediately when fresh, coalesces onto an in-flight startup preload,
     /// or lists once while holding `asking = true` so concurrent callers never spawn duplicate CLI scans.
     async fn extensions_cached(self: &Arc<Self>, id: ProviderId, paths: &Paths) -> Answer<Extensions> {
@@ -761,7 +865,7 @@ impl Engine {
                 }
                 Action::Fetch(changes) => {
                     let guard = AskingGuard { extensions: &self.extensions, id, active: true };
-                    let result = extensions::list(id, paths, false).await;
+                    let result = self.fetch_extensions_fast(id, paths, false, changes).await;
                     let now = Instant::now();
                     return match result {
                         Ok(listed) => guard.finish(|kept| {
@@ -866,7 +970,7 @@ impl Engine {
     /// Asks one CLI behind the windows sequentially, one asking at a time, and emits an `extensions` event.
     /// With `refresh`, the CLI first brings its marketplaces up to date when it last did at least `REFRESH_EVERY`
     /// ago. What it lists is dropped when a change was made meanwhile: that change was listed after it.
-    async fn renew_one(&self, id: ProviderId, refresh: bool) {
+    async fn renew_one(self: &Arc<Self>, id: ProviderId, refresh: bool) {
         if !held(&self.providers).iter().any(|known| known.id == id && known.installed) {
             return;
         }
@@ -885,7 +989,11 @@ impl Engine {
             (refresh && kept.refreshed.is_none_or(|when| when.elapsed() >= REFRESH_EVERY), kept.changes)
         };
         let guard = AskingGuard { extensions: &self.extensions, id, active: true };
-        let listed = extensions::list(id, self.paths(), refresh).await;
+        let listed = if refresh {
+            extensions::list(id, self.paths(), true).await
+        } else {
+            self.fetch_extensions_fast(id, self.paths(), false, changes).await
+        };
         let now = Instant::now();
         guard.finish(|kept| {
             let Ok(listed) = listed else { return };
@@ -1272,12 +1380,14 @@ impl Engine {
                 // With no task in it the reply is the answer; with tasks, what comes before them is for the person.
                 let said = if tasks.is_empty() { reply } else { team::opening(&reply, &context.team, LEAD) };
                 if !said.is_empty() {
-                    self.say(context, LEAD, &[USER], MessageKind::Message, true, &said, None);
+                    // When the lead is giving its final answer (`tasks.is_empty()`), let `run` emit one snapshot
+                    // right after `finish` clears `working` instead of broadcasting `working: true` then `false`.
+                    self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &said, None, !tasks.is_empty());
                 }
                 tasks
             }
             Err(error) => {
-                self.say(context, LEAD, &[USER], MessageKind::Error, true, &error, None);
+                self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
                 Vec::new()
             }
         };
@@ -1297,6 +1407,7 @@ impl Engine {
                 if waiting.is_empty() {
                     return self.changed();
                 }
+                self.changed();
                 let (bodies, next_images) = split_waiting(waiting);
                 (prompt, images, rounds) = (team::followup_prompt(&bodies), next_images, 0);
                 continue;
@@ -1332,7 +1443,9 @@ impl Engine {
                         in_flight.shutdown().await;
                         return;
                     };
-                    if !steer_tasks.is_empty() {
+                    if steer_tasks.is_empty() {
+                        self.changed();
+                    } else {
                         rounds += 1;
                         spawn_tasks(steer_tasks, &mut in_flight, &mut active_handles);
                     }
@@ -1601,11 +1714,13 @@ impl Engine {
                     &briefed
                 }
             };
+            // Read the latest access so a running team picks up changes made in the team panel on its next turn.
+            let access = self.store.workstream(&context.workstream_id).map(|workstream| workstream.team.access).unwrap_or(context.access);
             let turn = Turn {
                 provider: agent.provider,
                 model: &agent.model,
                 effort,
-                access: context.access,
+                access,
                 folder: &context.folder,
                 session: session.as_deref(),
                 prompt,
@@ -1617,7 +1732,7 @@ impl Engine {
                     // A workstream removed while its team worked has nowhere to keep this.
                     let kept = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, after, did.kind, &did.body, did.detail.as_deref());
                     if let Ok(step) = kept {
-                        self.emit("step", &step);
+                        self.emit_step(&step);
                     }
                 }
                 Heard::Limits(limits) => {
@@ -1694,6 +1809,21 @@ impl Engine {
     /// Keeps a message and shows it. A reply to the person also changes the workstream's unread count.
     #[allow(clippy::too_many_arguments)]
     fn say(&self, context: &Context, from: &str, to: &[&str], kind: MessageKind, main: bool, body: &str, verdict: Option<Verdict>) {
+        self.say_with_snapshot(context, from, to, kind, main, body, verdict, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn say_with_snapshot(
+        &self,
+        context: &Context,
+        from: &str,
+        to: &[&str],
+        kind: MessageKind,
+        main: bool,
+        body: &str,
+        verdict: Option<Verdict>,
+        broadcast_snapshot: bool,
+    ) {
         let draft = Draft {
             workstream_id: &context.workstream_id,
             run_id: &context.run_id,
@@ -1709,7 +1839,7 @@ impl Engine {
         // A workstream removed while its team worked has nowhere to keep this.
         if let Ok(message) = self.store.post(draft) {
             self.emit("message", &message);
-            if main {
+            if main && broadcast_snapshot {
                 self.changed();
             }
         }
@@ -2524,5 +2654,29 @@ mod tests {
         assert_eq!(engine.initial_theme(), crate::model::Theme::System);
         engine.call("settings.set", &json!({"theme": "dark"})).await.unwrap();
         assert_eq!(engine.initial_theme(), crate::model::Theme::Dark);
+    }
+
+    #[tokio::test]
+    async fn removing_last_workstream_recreates_default() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        let folder = engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let folder_id = folder["id"].as_str().unwrap().to_owned();
+        let snap1 = engine.call("snapshot", &json!({})).await.unwrap();
+        let first_id = snap1["workstreams"][0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(snap1["workstreams"][0]["name"], "Default");
+
+        // Remove the only workstream: a fresh "Default" workstream is created immediately so the folder is never empty.
+        engine.call("workstreams.remove", &json!({"id": first_id})).await.unwrap();
+        let snap2 = engine.call("snapshot", &json!({})).await.unwrap();
+        let in_folder: Vec<&Value> = snap2["workstreams"].as_array().unwrap().iter().filter(|w| w["folderId"] == folder_id).collect();
+        assert_eq!(in_folder.len(), 1);
+        assert_eq!(in_folder[0]["name"], "Default");
+        assert_ne!(in_folder[0]["id"], first_id);
     }
 }

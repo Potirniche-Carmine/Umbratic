@@ -105,7 +105,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
         <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
       </Row>
-      <Row label="Show the lead’s context" caption="A ring in the corner of the chat, with Compact and New session.">
+      <Row label="Show the lead’s context" caption="A compact ring next to the microphone, with Compact and New session.">
         <Switch label="Show the lead’s context" value={settings.showContext} onChange={showContext => onSet({showContext})} />
       </Row>
       {desktop ? <Row label="Keep computer awake" caption="Prevents idle sleep while Umbratic is open.">

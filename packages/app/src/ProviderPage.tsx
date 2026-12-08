@@ -28,7 +28,9 @@ export type ExtensionActions = {
 };
 
 /** How many plugins a search shows, and how many **Show more** adds. */
-const MORE = 40;
+const MORE = 30;
+/** Rows painted on the first frame when opening a provider page or tab; remaining rows follow on the next animation frame. */
+const FIRST_FRAME_ROWS = 16;
 
 /** 3878 as 3,878. */
 const counted = (count: number) => String(count).replace(/\B(?=(\d{3})+$)/g, ',');
@@ -90,6 +92,7 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
   const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [expanded, setExpanded] = useState(false);
   /** The last thing asked of the CLI: an answer to anything asked before it is out of date. */
   const asked = useRef(0);
   const cachedRef = useRef(cached);
@@ -98,6 +101,12 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
   listedRef.current = listed;
   const changingRef = useRef(changing);
   changingRef.current = changing;
+
+  useEffect(() => {
+    setExpanded(false);
+    const frame = requestAnimationFrame(() => setExpanded(true));
+    return () => cancelAnimationFrame(frame);
+  }, [id, tab]);
 
   useEffect(() => {
     if (!installed) { setListed(null); return; }
@@ -248,6 +257,8 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
     if (!rows.length) rows.push(<Note key="none">No skills yet.</Note>);
   }
 
+  const visibleRows = !expanded && rows.length > FIRST_FRAME_ROWS ? rows.slice(0, FIRST_FRAME_ROWS) : rows;
+
   const activePlugin = selectedPlugin
     ? (listed?.plugins.find(plugin => plugin.id === selectedPlugin.id)
       ?? found?.plugins.find(plugin => plugin.id === selectedPlugin.id)
@@ -277,7 +288,7 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
           <RefreshButton onRefresh={refresh} disabled={!!changing} accessibilityLabel={`Refresh ${provider.name}'s plugins, connectors, skills and limits`} />
         </View>
       </View>
-      <View style={styles.list}>{rows}</View>
+      <View style={styles.list}>{visibleRows}</View>
     </> : null}
     {adding && <AddConnector provider={provider.name} onClose={closeAdding} onAdd={addConnector} />}
     {activePlugin && <PluginDetailDialog plugin={activePlugin} switches={!!listed?.switchesPlugins} changing={changing}

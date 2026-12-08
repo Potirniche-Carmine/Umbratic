@@ -116,8 +116,12 @@ RCT_EXPORT_MODULE(UmbraticWindow)
 RCT_EXPORT_METHOD(setDragRegion:(double)x y:(double)y width:(double)width height:(double)height)
 {
   _dragRegion = NSMakeRect(x, y, MAX(0, width), MAX(0, height));
-  [self removeDragMonitor];
-  if (width <= 0 || height <= 0) return;
+  if (width <= 0 || height <= 0) {
+    [self removeDragMonitor];
+    return;
+  }
+  // Keep a single persistent monitor and update _dragRegion in place so resize/layout never churns NSEvent monitors.
+  if (_dragMonitor) return;
   __weak UmbraticWindow *weakSelf = self;
   _dragMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *event) {
     UmbraticWindow *strongSelf = weakSelf;
@@ -129,9 +133,12 @@ RCT_EXPORT_METHOD(setDragRegion:(double)x y:(double)y width:(double)width height
     if (!NSPointInRect(point, strongSelf->_dragRegion)) return event;
     if (event.clickCount == 2) {
       NSString *action = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
-      if ([action isEqualToString:@"Minimize"]) [window miniaturize:nil];
-      else if (![action isEqualToString:@"None"]) [window zoom:nil];
-    } else {
+      // Run zoom/minimize on the next main-queue turn so AppKit finishes mouse-down delivery before animating the window.
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if ([action isEqualToString:@"Minimize"]) [window miniaturize:nil];
+        else if (![action isEqualToString:@"None"]) [window zoom:nil];
+      });
+    } else if (event.clickCount == 1) {
       [window performWindowDragWithEvent:event];
     }
     return nil;
@@ -286,6 +293,174 @@ RCT_EXPORT_METHOD(startDictation)
       [NSApp sendAction:@selector(startDictation:) to:nil from:nil];
     }
   });
+}
+
+#pragma mark - Text Editing
+
+static void UmbraticScrollTextViewCaret(NSTextView *textView)
+{
+  if (!textView) return;
+  NSLayoutManager *lm = textView.layoutManager;
+  NSTextContainer *tc = textView.textContainer;
+  if (lm && tc) {
+    [lm ensureLayoutForTextContainer:tc];
+  }
+  if (textView.enclosingScrollView) {
+    [textView.enclosingScrollView layoutSubtreeIfNeeded];
+  }
+  NSRange sel = textView.selectedRange;
+  NSUInteger len = textView.string.length;
+  if (sel.location == NSNotFound || sel.location > len) {
+    sel = NSMakeRange(len, 0);
+  }
+  // When the caret sits right after a trailing newline, AppKit's extra empty line sits in extraLineFragmentRect
+  // and scrollRangeToVisible: on the zero-length range at `len` can leave it scrolled just out of sight.
+  if (lm && tc && sel.location == len && len > 0 && [textView.string characterAtIndex:len - 1] == '\n') {
+    NSRect extra = lm.extraLineFragmentRect;
+    if (!NSIsEmptyRect(extra)) {
+      NSPoint origin = textView.textContainerOrigin;
+      extra.origin.x += origin.x;
+      extra.origin.y += origin.y;
+      extra.size.height += 4;
+      [textView scrollRectToVisible:extra];
+      return;
+    }
+  }
+  if (lm && tc && len > 0) {
+    NSUInteger charIdx = sel.location < len ? sel.location : len - 1;
+    NSRange glyphRange = [lm glyphRangeForCharacterRange:NSMakeRange(charIdx, 1) actualCharacterRange:nil];
+    if (glyphRange.length > 0) {
+      NSRect rect = [lm boundingRectForGlyphRange:glyphRange inTextContainer:tc];
+      NSPoint origin = textView.textContainerOrigin;
+      rect.origin.x += origin.x;
+      rect.origin.y += origin.y;
+      rect.size.height += 4;
+      [textView scrollRectToVisible:rect];
+      return;
+    }
+  }
+  [textView scrollRangeToVisible:sel];
+}
+
+RCT_EXPORT_METHOD(scrollCaretIntoView)
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSWindow *window = NSApp.keyWindow ?: NSApp.mainWindow;
+    if (!window || ![window.firstResponder isKindOfClass:NSTextView.class]) return;
+    NSTextView *textView = (NSTextView *)window.firstResponder;
+    UmbraticScrollTextViewCaret(textView);
+    // Re-check once after Yoga finishes committing any multiline TextInput height growth.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+      NSWindow *active = NSApp.keyWindow ?: NSApp.mainWindow;
+      if (!active || active.firstResponder != textView) return;
+      UmbraticScrollTextViewCaret(textView);
+    });
+  });
+}
+
+#pragma mark - Images
+
+static NSData *UmbraticReadImageSource(NSString *uriOrPath, NSString **outExt)
+{
+  if (!uriOrPath.length) return nil;
+  if ([uriOrPath hasPrefix:@"data:"]) {
+    NSRange comma = [uriOrPath rangeOfString:@","];
+    if (comma.location == NSNotFound) return nil;
+    NSString *header = [uriOrPath substringToIndex:comma.location].lowercaseString;
+    NSString *payload = [uriOrPath substringFromIndex:comma.location + 1];
+    if (outExt) {
+      if ([header containsString:@"image/jpeg"] || [header containsString:@"image/jpg"]) *outExt = @"jpg";
+      else if ([header containsString:@"image/webp"]) *outExt = @"webp";
+      else if ([header containsString:@"image/gif"]) *outExt = @"gif";
+      else *outExt = @"png";
+    }
+    if ([header containsString:@";base64"]) {
+      return [[NSData alloc] initWithBase64EncodedString:payload options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    }
+    NSString *decoded = [payload stringByRemovingPercentEncoding];
+    return [decoded dataUsingEncoding:NSUTF8StringEncoding];
+  }
+  NSString *path = uriOrPath;
+  if ([uriOrPath hasPrefix:@"file://"]) {
+    NSURL *url = [NSURL URLWithString:uriOrPath];
+    if (url.isFileURL && url.path.length) {
+      path = url.path;
+    } else {
+      path = [[uriOrPath substringFromIndex:7] stringByRemovingPercentEncoding] ?: [uriOrPath substringFromIndex:7];
+    }
+  }
+  if (outExt) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    *outExt = ext.length ? ext : @"png";
+  }
+  return [NSData dataWithContentsOfFile:path];
+}
+
+RCT_EXPORT_METHOD(copyImage:(NSString *)uriOrPath resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  NSString *ext = nil;
+  NSData *data = UmbraticReadImageSource(uriOrPath, &ext);
+  if (!data.length) {
+    reject(@"not_found", @"Could not read the image.", nil);
+    return;
+  }
+  NSImage *image = [[NSImage alloc] initWithData:data];
+  if (!image) {
+    reject(@"invalid_image", @"Could not decode the image.", nil);
+    return;
+  }
+  NSData *pngData = [ext isEqualToString:@"png"] ? data : nil;
+  NSData *tiffData = image.TIFFRepresentation;
+  if (!pngData && tiffData.length) {
+    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+  }
+  NSPasteboard *pb = NSPasteboard.generalPasteboard;
+  [pb clearContents];
+  NSPasteboardItem *item = [NSPasteboardItem new];
+  if (pngData.length) [item setData:pngData forType:NSPasteboardTypePNG];
+  if (tiffData.length) [item setData:tiffData forType:NSPasteboardTypeTIFF];
+  BOOL ok = [pb writeObjects:@[item]];
+  if (!ok) {
+    ok = [pb writeObjects:@[image]];
+  }
+  resolve(@(ok));
+}
+
+RCT_EXPORT_METHOD(saveImage:(NSString *)uriOrPath suggestedName:(NSString *)suggestedName resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  NSString *ext = @"png";
+  NSData *data = UmbraticReadImageSource(uriOrPath, &ext);
+  if (!data.length) {
+    reject(@"not_found", @"Could not read the image.", nil);
+    return;
+  }
+  NSSavePanel *panel = [NSSavePanel savePanel];
+  panel.canCreateDirectories = YES;
+  NSString *trimmed = [suggestedName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  if (trimmed.length) {
+    panel.nameFieldStringValue = trimmed.pathExtension.length ? trimmed : [trimmed stringByAppendingPathExtension:ext ?: @"png"];
+  } else {
+    panel.nameFieldStringValue = [@"image" stringByAppendingPathExtension:ext ?: @"png"];
+  }
+  void (^finish)(NSModalResponse) = ^(NSModalResponse response) {
+    if (response != NSModalResponseOK || !panel.URL) {
+      resolve(@(NO));
+      return;
+    }
+    NSError *err = nil;
+    if ([data writeToURL:panel.URL options:NSDataWritingAtomic error:&err]) {
+      resolve(@(YES));
+    } else {
+      reject(@"io", err.localizedDescription ?: @"Could not save the image.", err);
+    }
+  };
+  NSWindow *window = NSApp.keyWindow ?: NSApp.mainWindow;
+  if (window) {
+    [panel beginSheetModalForWindow:window completionHandler:finish];
+  } else {
+    [panel beginWithCompletionHandler:finish];
+  }
 }
 
 #pragma mark - Keep awake

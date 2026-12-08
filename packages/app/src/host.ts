@@ -8,6 +8,9 @@ type UmbraticWindow = {
   setCursor?(kind: string): void;
   windowReady?(): void;
   startDictation?(): void;
+  scrollCaretIntoView?(): void;
+  copyImage?(uriOrPath: string): Promise<boolean>;
+  saveImage?(uriOrPath: string, suggestedName: string): Promise<boolean>;
   setKeepAwake?(awake: boolean): void;
   setKeepAwakeLidClosed?(enabled: boolean): Promise<boolean>;
   getKeepAwakeLidClosed?(): Promise<boolean>;
@@ -25,7 +28,7 @@ export const web = Platform.OS === 'web';
 export const noFocusRing: object = desktop ? {enableFocusRing: false} : {};
 
 /** Room the title bar leaves at its left: the traffic lights macOS draws there, or a margin on Windows and in a browser. */
-export const TITLE_INSET = macos ? 78 : 14;
+export const TITLE_INSET = macos ? 86 : 14;
 
 let savedDragRegion: [number, number, number, number] = [0, 0, 0, 0];
 let dragSuspended = 0;
@@ -144,6 +147,71 @@ export function useWindowMaximized(): boolean {
 
 export function copyText(text: string) {
   Clipboard.setString(text);
+}
+
+/** Scrolls the active multiline text view on macOS so a programmatically inserted newline stays visible. */
+export function scrollCaretIntoView() {
+  if (macos) window_?.scrollCaretIntoView?.();
+}
+
+/** Copies an image (file path, file:// URI, or data: URL) to the system clipboard as image data. */
+export async function copyImage(uriOrPath: string): Promise<boolean> {
+  if (!uriOrPath) return false;
+  if (macos && typeof window_?.copyImage === 'function') {
+    return window_.copyImage(uriOrPath).then(Boolean, () => false);
+  }
+  if (web && typeof globalThis.fetch === 'function') {
+    try {
+      const response = await globalThis.fetch(uriOrPath);
+      const blob = await response.blob();
+      let pngBlob = blob;
+      if (blob.type !== 'image/png' && typeof document !== 'undefined' && typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0);
+          const converted = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
+          if (converted) pngBlob = converted;
+        }
+        bitmap.close?.();
+      }
+      const nav = globalThis.navigator as {clipboard?: {write?: (items: unknown[]) => Promise<void>}} | undefined;
+      const ClipboardItemCtor = (globalThis as {ClipboardItem?: new (items: Record<string, Blob>) => unknown}).ClipboardItem;
+      if (nav?.clipboard?.write && ClipboardItemCtor) {
+        await nav.clipboard.write([new ClipboardItemCtor({'image/png': pngBlob})]);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** Prompts to save an image to disk (native macOS Save sheet, or browser download on web). */
+export async function saveImage(uriOrPath: string, suggestedName = ''): Promise<boolean> {
+  if (!uriOrPath) return false;
+  if (macos && typeof window_?.saveImage === 'function') {
+    return window_.saveImage(uriOrPath, suggestedName).then(Boolean, () => false);
+  }
+  if (web && typeof document !== 'undefined') {
+    try {
+      const link = document.createElement('a');
+      link.href = uriOrPath;
+      link.download = suggestedName || 'image.png';
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function openLink(url: string) {

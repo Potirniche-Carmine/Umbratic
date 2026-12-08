@@ -1,26 +1,37 @@
 import React, {memo, useEffect, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {CircleDot} from './Avatar';
-import {themed, useTheme} from './theme';
-import {setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
-import {Logo} from './Connect';
 import {Hoverable, Tip} from './controls';
-import {Icon} from './Icon';
+import {setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
+import {Icon, type IconName} from './Icon';
 import {useViewport} from './Portal';
+import {themed, useTheme} from './theme';
 import type {UpdateNotice} from './updateHost';
 
 const UPDATE = {available: 'Update available', ready: 'Update ready'};
 
-export const TITLE_HEIGHT = 58;
+export const TITLE_HEIGHT = 40;
 
 /** The empty stretch of the title bar. The native host treats it as the title bar: drag to move, double-click to zoom. */
 export function WindowDragSpace({layoutKey}: {layoutKey?: unknown}) {
   const styles = useStyles();
   const space = useRef<View>(null);
+  const lastRect = useRef<string>('');
   const {width, height} = useViewport();
-  const report = () => space.current?.measureInWindow((x, y, measuredWidth, measuredHeight) => setDragRegion(x, y, measuredWidth, measuredHeight));
+  const report = () => {
+    space.current?.measureInWindow((x, y, measuredWidth, measuredHeight) => {
+      const rx = Math.round(x);
+      const ry = Math.round(y);
+      const rw = Math.round(measuredWidth);
+      const rh = Math.round(measuredHeight);
+      const sig = `${rx},${ry},${rw},${rh}`;
+      if (sig === lastRect.current) return;
+      lastRect.current = sig;
+      setDragRegion(rx, ry, rw, rh);
+    });
+  };
   useEffect(() => { const frame = requestAnimationFrame(report); return () => cancelAnimationFrame(frame); }, [width, height, layoutKey]);
-  useEffect(() => () => setDragRegion(0, 0, 0, 0), []);
+  useEffect(() => () => { lastRect.current = ''; setDragRegion(0, 0, 0, 0); }, []);
   return <View ref={space} collapsable={false} style={styles.dragSpace} onLayout={report} />;
 }
 
@@ -48,49 +59,63 @@ function WindowControls() {
   </View>;
 }
 
-/** The logo, which opens Home, with a dot while anything waits on the person (yellow) or is unread (blue). */
-function HomeButton({dot, count, on, tip, onPress}: {
-  dot: 'waiting' | 'unread' | null; count: number; on: boolean; tip: string; onPress?: () => void;
+/** Compact toolbar icon button used for navigation, search, and sidebar toggles. */
+function BarButton({icon, label, tip, active, disabled, size = 16, onPress}: {
+  icon: IconName; label: string; tip?: string; active?: boolean; disabled?: boolean; size?: number; onPress?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const mark = <>
-    <Logo style={styles.logo} />
-    {dot ? <CircleDot size={12} ring={colors.bg} ringWidth={2} color={dot === 'waiting' ? colors.waiting : colors.unread} style={styles.homeDot} /> : null}
-  </>;
-  if (!onPress) return <View style={styles.home}>{mark}</View>;
-  return <Tip text={tip}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`Home${count ? `, ${count} waiting` : ''}`} accessibilityState={{selected: on}} onPress={onPress}
-      style={({hovered, pressed}) => [styles.home, (hovered || on) && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
-      {mark}
-    </Hoverable>
-  </Tip>;
+  const btn = <Hoverable accessibilityRole="button" accessibilityLabel={label}
+    accessibilityState={{disabled: !!disabled, selected: !!active}}
+    disabled={disabled} hitSlop={4} onPress={onPress}
+    style={({hovered, pressed}) => [
+      styles.barButton,
+      !disabled && hovered && {backgroundColor: colors.fill},
+      !disabled && pressed && {opacity: 0.72},
+    ]}>
+    {({hovered}) => <Icon name={icon} size={size} stroke={1.6}
+      color={disabled ? colors.faint : (hovered || active) ? colors.text : colors.secondary} />}
+  </Hoverable>;
+  return tip && !disabled ? <Tip text={tip}>{btn}</Tip> : btn;
 }
 
 /**
- * The logo, which opens Home, then where the window is: Settings, Home, or the folder and the workstream. The rest
- * drags the window. At the right end: notices, and the button that shows the team panel while it is hidden.
+ * Compact top bar: left sidebar toggle, back/forward history, quick search, clean `Project / Chat` breadcrumb,
+ * draggable empty span, notices, and the right team-sidebar toggle.
  */
-export const TitleBar = memo(function TitleBar({crumbs, dot = null, count = 0, home = false, notice, homeTip = 'Home', panelTip, update, onUpdate, onHome, onTogglePanel}: {
-  crumbs: string[]; dot?: 'waiting' | 'unread' | null;
-  /** How many workstreams wait on the person or have a reply they have not read. */
-  count?: number;
-  /** Home is on screen. */
-  home?: boolean;
-  notice?: string | null; homeTip?: string; panelTip?: string;
+export const TitleBar = memo(function TitleBar({
+  crumbs, notice, update, onUpdate,
+  sidebarOpen, onToggleSidebar, sidebarTip,
+  canBack = false, canForward = false, onBack, onForward,
+  onSearch, searchTip,
+  panelOpen, onTogglePanel, panelTip,
+}: {
+  crumbs: string[];
+  notice?: string | null;
   update?: UpdateNotice; onUpdate?: () => void;
-  onHome?: () => void; onTogglePanel?: () => void;
+  sidebarOpen?: boolean; onToggleSidebar?: () => void; sidebarTip?: string;
+  canBack?: boolean; canForward?: boolean; onBack?: () => void; onForward?: () => void;
+  onSearch?: () => void; searchTip?: string;
+  panelOpen?: boolean; onTogglePanel?: () => void; panelTip?: string;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const hasNav = !!(onToggleSidebar || onBack || onForward || onSearch);
   return <View style={styles.bar}>
-    <HomeButton dot={dot} count={count} on={home} tip={homeTip} onPress={onHome} />
-    {crumbs.map((crumb, index) => <React.Fragment key={index}>
-      <Text selectable={false} style={styles.slash}>/</Text>
-      {index === 1 ? <View style={styles.workstreamCrumb}>
-        <Text selectable={false} style={styles.hash}>#</Text>
-        <Text selectable={false} numberOfLines={1} style={styles.crumb}>{crumb}</Text>
-      </View> : <Text selectable={false} numberOfLines={1} style={styles.crumb}>{crumb}</Text>}
-    </React.Fragment>)}
-    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onTogglePanel}/${dot}`} />
+    {hasNav ? <View style={styles.leftControls}>
+      {onToggleSidebar ? <BarButton icon={sidebarOpen ? 'panelLeftOpen' : 'panelLeft'} label={sidebarOpen ? 'Hide chats' : 'Show chats'}
+        tip={sidebarTip ?? (sidebarOpen ? 'Hide chats' : 'Show chats')} active={sidebarOpen} onPress={onToggleSidebar} /> : null}
+      {onBack ? <BarButton icon="arrowLeft" label="Back" tip="Back" disabled={!canBack} onPress={onBack} /> : null}
+      {onForward ? <BarButton icon="arrowRight" label="Forward" tip="Forward" disabled={!canForward} onPress={onForward} /> : null}
+      {onSearch ? <BarButton icon="search" label="Search chats" tip={searchTip ?? 'Search chats'} onPress={onSearch} /> : null}
+    </View> : null}
+    {crumbs.length > 0 ? <View style={[styles.crumbs, hasNav && styles.crumbsAfterNav]}>
+      {crumbs.map((crumb, index) => <React.Fragment key={index}>
+        {index > 0 ? <Text selectable={false} style={styles.slash}>/</Text> : null}
+        <Text selectable={false} numberOfLines={1} style={[styles.crumb, index < crumbs.length - 1 && styles.crumbParent]}>
+          {crumb}
+        </Text>
+      </React.Fragment>)}
+    </View> : null}
+    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onToggleSidebar}/${!!onTogglePanel}/${!!onSearch}`} />
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
     {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
       style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
@@ -98,12 +123,8 @@ export const TitleBar = memo(function TitleBar({crumbs, dot = null, count = 0, h
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Hoverable> : null}
     {onTogglePanel ? <View style={styles.rightControls}>
-      <Tip text={panelTip ?? 'Show the team'}>
-        <Hoverable accessibilityRole="button" accessibilityLabel="Show the team" hitSlop={8} onPress={onTogglePanel}
-          style={({hovered, pressed}) => [styles.panelButton, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-          {({hovered}) => <Icon name="panelRight" color={hovered ? colors.text : colors.muted} size={16} />}
-        </Hoverable>
-      </Tip>
+      <BarButton icon={panelOpen ? 'panelRightOpen' : 'panelRight'} label={panelOpen ? 'Hide the team' : 'Show the team'}
+        tip={panelTip ?? (panelOpen ? 'Hide the team' : 'Show the team')} active={panelOpen} onPress={onTogglePanel} />
     </View> : null}
     {windows ? <WindowControls /> : null}
   </View>;
@@ -112,21 +133,19 @@ export const TitleBar = memo(function TitleBar({crumbs, dot = null, count = 0, h
 const useStyles = themed(colors => StyleSheet.create({
   bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: windows ? 0 : 14,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, backgroundColor: colors.bg},
-  // On a Mac the logo sits after the window's buttons; elsewhere it is over the folders' rail.
-  home: {width: 40, height: 32, borderRadius: 8, alignItems: 'center', justifyContent: 'center', marginLeft: TITLE_INSET > 20 ? 6 : -2},
-  logo: {width: 15, height: 19},
-  homeDot: {position: 'absolute', top: 2, right: 6},
-  slash: {fontSize: 17, color: colors.faint, marginHorizontal: 6},
-  workstreamCrumb: {flexDirection: 'row', alignItems: 'center', gap: 2, maxWidth: 300, flexShrink: 1},
-  hash: {fontSize: 15, color: colors.muted, flexShrink: 0},
-  crumb: {fontSize: 15, color: colors.title, maxWidth: 300, flexShrink: 1},
+  leftControls: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0},
+  barButton: {width: 30, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
+  crumbs: {flexDirection: 'row', alignItems: 'center', minWidth: 0, flexShrink: 1},
+  crumbsAfterNav: {marginLeft: 18},
+  slash: {fontSize: 13.5, color: colors.faint, marginHorizontal: 6, flexShrink: 0},
+  crumb: {fontSize: 13.5, fontWeight: '500', color: colors.title, maxWidth: 280, flexShrink: 1},
+  crumbParent: {color: colors.secondary, fontWeight: '400'},
   dragSpace: {flex: 1, alignSelf: 'stretch', minWidth: 24},
   notice: {fontSize: 12, color: colors.muted},
-  update: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 26, paddingHorizontal: 10, marginLeft: 10, borderRadius: 13,
+  update: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 24, paddingHorizontal: 9, marginLeft: 8, borderRadius: 12,
     backgroundColor: colors.fill},
-  updateText: {fontSize: 12.5, fontWeight: '500', color: colors.text},
-  rightControls: {flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 10, marginRight: windows ? 6 : 0},
-  panelButton: {width: 32, height: 32, borderRadius: 8, alignItems: 'center', justifyContent: 'center'},
+  updateText: {fontSize: 12, fontWeight: '500', color: colors.text},
+  rightControls: {flexDirection: 'row', alignItems: 'center', gap: 4, marginLeft: 8, marginRight: windows ? 6 : 0},
   captionGroup: {flexDirection: 'row', alignItems: 'stretch', height: TITLE_HEIGHT},
   captionButton: {width: 44, height: TITLE_HEIGHT, alignItems: 'center', justifyContent: 'center'},
   closeHover: {backgroundColor: '#c42b1c'},

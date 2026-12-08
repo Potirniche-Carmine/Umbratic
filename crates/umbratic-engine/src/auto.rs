@@ -2,9 +2,10 @@
 //!
 //! This is the one place that says which CLI, and which of its models, is the best for a seat now: change it here
 //! when that changes. The person may choose the CLI of the lead, of the workers and of the reviewer; the model is
-//! never theirs to choose here. The lead and the reviewer sit on a CLI's strongest model, and the workers on its
-//! everyday one. A model is named by its id as its CLI lists it, or by words of its name for the ones that come
-//! after it, and a CLI that lists none of them gives the first model it lists.
+//! never theirs to choose here. The lead and the reviewer sit on a CLI's strongest model (on Claude Code, only at
+//! Thorough speed, and otherwise on Opus), and the workers on its everyday one. A model is named by its id as its
+//! CLI lists it, or by words of its name for the ones that come after it, and a CLI that lists none of them gives
+//! the first model it lists.
 
 use crate::model::ProviderId::{Antigravity, Claude, Codex, Grok};
 use crate::model::{Access, Auto, Limit, Model, ProviderId, Seat, Speed, TeamChoice, DEFAULT};
@@ -66,14 +67,16 @@ fn effort(efforts: &[String], speed: Speed) -> String {
 }
 
 /// A seat on a CLI, at the effort the speed means: on its strongest model the account has when the seat is a
-/// `strong` one, and on its everyday one when it is not. A CLI that lists neither kind gives the other.
+/// `strong` one (for Claude Code, only at `Speed::Thorough`), and on its everyday one otherwise. A CLI that
+/// lists neither kind gives the other.
 fn seat(connected: Connected, strong: bool, speed: Speed) -> Seat {
     let named = |name: &&str| {
         let has = |model: &&Model| [&model.id, &model.label].iter().any(|said| said.to_lowercase().contains(*name));
         let models = || connected.models.iter().filter(|model| included(connected, model));
         models().find(|model| model.id == *name).or_else(|| models().find(has))
     };
-    let (wanted, then) = if strong { (strongest(connected.id), everyday(connected.id)) } else { (everyday(connected.id), strongest(connected.id)) };
+    let use_strong = strong && (connected.id != Claude || speed == Speed::Thorough);
+    let (wanted, then) = if use_strong { (strongest(connected.id), everyday(connected.id)) } else { (everyday(connected.id), strongest(connected.id)) };
     match wanted.iter().chain(then).find_map(named).or(connected.models.first()) {
         Some(model) => Seat { provider: connected.id, model: model.id.clone(), effort: effort(&model.efforts, speed) },
         None => Seat { provider: connected.id, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
@@ -156,11 +159,11 @@ mod tests {
         let seats = |team: &TeamChoice| (on(&team.lead), team.workers.iter().map(on).collect::<Vec<_>>().join(", "), on(team.reviewer.as_ref().unwrap()));
         let said = |lead: &str, workers: &str, reviewer: &str| (lead.to_owned(), [workers; 3].join(", "), reviewer.to_owned());
 
-        // Everything signed in: the lead on Claude's strongest, the workers on Antigravity's everyday model, and
-        // the reviewer on the strongest of the best CLI that is not the lead's. Antigravity's Neon has no medium
-        // effort, so balanced is its high.
+        // Everything signed in: the lead on Claude's everyday model at Balanced speed, the workers on Antigravity's
+        // everyday model, and the reviewer on the strongest of the best CLI that is not the lead's. Antigravity's
+        // Neon has no medium effort, so balanced is its high.
         let everything = team(&[claude, codex, antigravity, grok], unchosen(Speed::Balanced));
-        assert_eq!(seats(&everything), said("claude fable medium", "antigravity gemini-4-hydrogen medium", "antigravity gemini-4-neon high"));
+        assert_eq!(seats(&everything), said("claude opus medium", "antigravity gemini-4-hydrogen medium", "antigravity gemini-4-neon high"));
         assert_eq!((everything.access, &everything.auto), (Access::Read, &Some(Auto::default())));
         // Without Antigravity the workers are on Claude's everyday model and the reviewer on Codex's strongest.
         assert_eq!(seats(&team(&[codex, claude], unchosen(Speed::Thorough))), said("claude fable high", "claude opus high", "codex gpt-6.2-astra high"));
@@ -189,7 +192,7 @@ mod tests {
         assert_eq!(seats(&team(&[claude, codex, antigravity], same)).2, "codex gpt-6.2-astra medium");
         // A CLI they chose that is not signed in gives its role to the best one that is, and keeps the choice.
         let away = team(&[claude, grok], chosen.clone());
-        assert_eq!(seats(&away), said("claude fable medium", "claude opus medium", "grok grok-4.7 medium"));
+        assert_eq!(seats(&away), said("claude opus medium", "claude opus medium", "grok grok-4.7 medium"));
         assert_eq!(away.auto, Some(chosen));
 
         // With no CLI signed in an automatic team has the seats it keeps, and a team of the person's own is never
@@ -198,9 +201,33 @@ mod tests {
         assert_eq!(seated(&kept, &[], 6), kept);
         assert_eq!(
             (on(&kept.lead), kept.workers.iter().map(on).collect::<Vec<_>>(), on(kept.reviewer.as_ref().unwrap())),
-            ("claude fable medium".to_owned(), vec!["claude opus medium".to_owned()], "codex gpt-6.2-astra medium".to_owned())
+            ("claude opus medium".to_owned(), vec!["claude opus medium".to_owned()], "codex gpt-6.2-astra medium".to_owned())
         );
         let own = TeamChoice { auto: None, ..kept };
         assert_eq!(seated(&own, &[grok], 6), own);
+    }
+
+    #[test]
+    fn claude_strong_seats_use_fable_only_when_thorough() {
+        let all = ["low", "medium", "high", "xhigh", "max"];
+        let listed = models(&[("opus", "Opus", &all), ("fable", "Fable", &all), ("sonnet", "Sonnet", &all)]);
+        let limit = |label: Option<&str>| Limit { minutes: 10_080, used: 1.0, resets_at: None, label: label.map(str::to_owned) };
+        let fable = [limit(None), limit(Some("Fable weekly limit"))];
+        let weekly = [limit(None), limit(Some("Opus weekly limit"))];
+        let claude = Connected { id: Claude, models: &listed, limits: &fable };
+        let plain = Connected { id: Claude, models: &listed, limits: &weekly };
+        let seat_for = |connected: Connected, speed| seated(&TeamChoice { auto: Some(Auto { speed, ..Auto::default() }), ..first(&[], Access::Read) }, &[connected], 1);
+
+        let fast = seat_for(claude, Speed::Fast);
+        assert_eq!((on(&fast.lead), on(&fast.workers[0]), on(fast.reviewer.as_ref().unwrap())), ("claude opus low".to_owned(), "claude opus low".to_owned(), "claude opus low".to_owned()));
+
+        let balanced = seat_for(claude, Speed::Balanced);
+        assert_eq!((on(&balanced.lead), on(&balanced.workers[0]), on(balanced.reviewer.as_ref().unwrap())), ("claude opus medium".to_owned(), "claude opus medium".to_owned(), "claude opus medium".to_owned()));
+
+        let thorough = seat_for(claude, Speed::Thorough);
+        assert_eq!((on(&thorough.lead), on(&thorough.workers[0]), on(thorough.reviewer.as_ref().unwrap())), ("claude fable high".to_owned(), "claude opus high".to_owned(), "claude fable high".to_owned()));
+
+        let thorough_plain = seat_for(plain, Speed::Thorough);
+        assert_eq!((on(&thorough_plain.lead), on(&thorough_plain.workers[0]), on(thorough_plain.reviewer.as_ref().unwrap())), ("claude opus high".to_owned(), "claude opus high".to_owned(), "claude opus high".to_owned()));
     }
 }

@@ -73,7 +73,6 @@ function JumpBody({folders, workstreams, onOpen, onClose}: JumpProps) {
               style={({hovered, pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, row === at && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.85}]}>
               <View style={styles.tile}><Text selectable={false} style={styles.initials}>{folderInitials(name(item.folderId))}</Text></View>
               <View style={styles.nameWrap}>
-                <Text selectable={false} style={styles.hash}>#</Text>
                 <Text selectable={false} numberOfLines={1} style={[styles.name, outstanding(item) && styles.bold]}>{item.name}</Text>
               </View>
               <Text selectable={false} numberOfLines={1} style={styles.folder}>{name(item.folderId)}</Text>
@@ -105,8 +104,7 @@ const useStyles = themed(colors => StyleSheet.create({
   row: {height: ROW, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 12, borderRadius: 7},
   tile: {width: 24, height: 24, borderRadius: 7, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
   initials: {fontSize: 10, fontWeight: '600', color: colors.secondary},
-  nameWrap: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 3},
-  hash: {fontSize: 14, color: colors.muted, flexShrink: 0},
+  nameWrap: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center'},
   name: {flexShrink: 1, minWidth: 0, fontSize: 14, color: colors.text},
   bold: {fontWeight: '600'},
   folder: {flexShrink: 0, maxWidth: 180, fontSize: 12.5, color: colors.muted},

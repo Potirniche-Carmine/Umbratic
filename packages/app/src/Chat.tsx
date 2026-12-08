@@ -3,16 +3,16 @@ import {Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, 
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
-import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor, web} from './host';
+import {copyText, cursorStyle, hoverProps, noFocusRing, secondaryProps, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
+import {ImageContextMenu, ImageLightbox, suggestedImageName} from './ImageLightbox';
 import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
-import {Portal, useViewport} from './Portal';
-import {useEscape} from './escape';
-import {Backdrop} from './Menu';
-import type {Activity, Agent, Message, MessageImage, Workstream} from './protocol';
+import {useViewport} from './Portal';
+import {isControlClick, measure, type Rect} from './Menu';
+import type {Activity, Agent, Message, MessageImage, Provider, Workstream} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment, type Run} from './runs';
-import {roleLabel} from './team';
+import {authorModelName, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
@@ -33,10 +33,13 @@ type AskedQuestion = ReturnType<typeof question>;
 export function Pulse({size = 7, color, paused = false}: {size?: number; color?: string; paused?: boolean}) {
   const {colors} = useTheme();
   const reduced = useReducedMotion();
-  const value = useRef(new Animated.Value(0.35)).current;
   const still = reduced || paused;
+  const value = useRef(new Animated.Value(still ? 0.9 : 0.35)).current;
   useEffect(() => {
-    if (still) return;
+    if (still) {
+      value.setValue(0.9);
+      return;
+    }
     value.setValue(0.35);
     const loop = Animated.loop(Animated.sequence([
       Animated.timing(value, {toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
@@ -45,7 +48,8 @@ export function Pulse({size = 7, color, paused = false}: {size?: number; color?:
     loop.start();
     return () => loop.stop();
   }, [value, still]);
-  return <Animated.View style={{opacity: still ? 0.9 : value}}>
+  // Keep `value` permanently bound to the Animated.View so toggling `paused` never detaches its native animated node.
+  return <Animated.View style={{opacity: value}}>
     <CircleDot size={size} color={color ?? colors.working} />
   </Animated.View>;
 }
@@ -135,31 +139,15 @@ function MessageCopyButton({body, onKeepVisible, floating}: {
 const webImageCache = new Map<string, string>();
 const MAX_WEB_IMAGE_CACHE = 64;
 
-function ImageLightboxBody({uri, onClose}: {uri: string; onClose: () => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const viewport = useViewport();
-  useEscape(onClose, true);
-  const maxW = Math.max(240, viewport.width - 96);
-  const maxH = Math.max(240, viewport.height - 96);
-  return <>
-    <Backdrop label="Close image preview" onPress={onClose} style={{backgroundColor: colors.backdrop}} />
-    <View pointerEvents="box-none" style={styles.lightboxWrap}>
-      <View style={[styles.lightboxCard, {maxWidth: maxW, maxHeight: maxH}]}>
-        <Image source={{uri}} style={{width: maxW - 24, height: maxH - 24}} resizeMode="contain" />
-        <Hoverable accessibilityRole="button" accessibilityLabel="Close image preview" onPress={onClose} hitSlop={8}
-          style={({hovered, pressed}) => [styles.lightboxClose, {backgroundColor: colors.raised}, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-          <Icon name="close" color={colors.text} size={15} />
-        </Hoverable>
-      </View>
-    </View>
-  </>;
-}
+type ImagePreview = {uri: string; suggestedName: string};
 
 const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}: {
-  image: MessageImage; onReadImage?: (path: string) => Promise<string>; onPreview?: (uri: string) => void;
+  image: MessageImage; onReadImage?: (path: string) => Promise<string>; onPreview?: (preview: ImagePreview) => void;
 }) {
   const styles = useStyles();
   const [uri, setUri] = useState<string | null>(() => (web ? (webImageCache.get(image.path) ?? null) : `file://${encodeURI(image.path)}`));
+  const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
+  const thumbRef = useRef<View>(null);
   useEffect(() => {
     if (!web) { setUri(`file://${encodeURI(image.path)}`); return; }
     const cached = webImageCache.get(image.path);
@@ -173,24 +161,34 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
     }, () => {});
     return () => { cancelled = true; };
   }, [image.path, onReadImage]);
+  const suggestedName = suggestedImageName(image.path);
+  const openMenu = useCallback(() => { measure(thumbRef).then(setMenuAnchor); }, []);
+  const openPreview = useCallback(() => { if (uri) onPreview?.({uri, suggestedName}); }, [uri, suggestedName, onPreview]);
   if (!uri) return <View style={styles.thumb} />;
-  return <Hoverable accessibilityRole="button" accessibilityLabel="View attached image" onPress={() => onPreview?.(uri)}
-    style={({pressed}) => [styles.thumbPress, pressed && {opacity: 0.8}]}>
-    <Image source={{uri}} style={styles.thumb} resizeMode="cover" />
-  </Hoverable>;
+  return <View ref={thumbRef} collapsable={false}>
+    <Hoverable accessibilityRole="button" accessibilityLabel="View attached image"
+      onPress={event => (isControlClick(event) ? openMenu() : openPreview())}
+      {...secondaryProps(openMenu)}
+      style={({pressed}) => [styles.thumbPress, pressed && {opacity: 0.8}]}>
+      <Image source={{uri}} style={styles.thumb} resizeMode="cover" />
+    </Hoverable>
+    {menuAnchor ? (
+      <ImageContextMenu anchor={menuAnchor} uri={uri} suggestedName={suggestedName} onOpen={openPreview} onClose={() => setMenuAnchor(null)} />
+    ) : null}
+  </View>;
 });
 
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, person, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
-  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; person: string; asked: AskedQuestion; answer: string | null;
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, person, agents, providers, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
+  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; person: string; agents: Agent[]; providers: Provider[]; asked: AskedQuestion; answer: string | null;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
-  onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (uri: string) => void;
+  onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (preview: ImagePreview) => void;
 }) {
   const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const [keepCopy, setKeepCopy] = useState(false);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
-  const sender = author?.name ?? person;
+  const sender = author ? authorModelName(author, message.from, agents, providers) : person;
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!message.body && (hovered || keepCopy);
   return <View {...hoverProps(setHovered)} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
@@ -278,8 +276,8 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstream, messages, runs: precomputedRuns, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
-  workstream: Workstream | null; messages: Message[]; runs?: Run[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
+export const Chat = memo(function Chat({workstream, messages, runs: precomputedRuns, providers, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
+  workstream: Workstream | null; messages: Message[]; runs?: Run[]; providers: Provider[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
 }) {
@@ -287,8 +285,8 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
   const viewport = useViewport();
   const scroll = useRef<ScrollView>(null);
   const atBottom = useRef(true);
-  const [previewUri, setPreviewUri] = useState<string | null>(null);
-  const closePreview = useCallback(() => setPreviewUri(null), []);
+  const [preview, setPreview] = useState<ImagePreview | null>(null);
+  const closePreview = useCallback(() => setPreview(null), []);
   const agents = workstream?.team.agents ?? [];
   const working = !!workstream?.working;
   const person = userName?.trim() || 'You';
@@ -375,8 +373,8 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
         {thread.blocks.map((block, index) => {
           if (block.type === 'message') {
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} person={person} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
-              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreviewUri} />;
+              userName={userName} person={person} agents={agents} providers={providers} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
           return <View key={block.key} style={styles.steps}>
@@ -390,7 +388,7 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
         })}
       </View>)}
     </View>
-    {previewUri ? <Portal><ImageLightboxBody uri={previewUri} onClose={closePreview} /></Portal> : null}
+    {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} onClose={closePreview} /> : null}
   </ScrollView>;
 });
 
@@ -416,11 +414,6 @@ const useStyles = themed(colors => StyleSheet.create({
   thumbsAfter: {marginTop: 8},
   thumbPress: {borderRadius: 8},
   thumb: {width: 80, height: 80, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
-  lightboxWrap: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', padding: 32},
-  lightboxCard: {position: 'relative', borderRadius: 12, padding: 12, backgroundColor: colors.menu, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
-    shadowColor: colors.shadow, shadowOpacity: 0.25, shadowRadius: 24, shadowOffset: {width: 0, height: 10}},
-  lightboxClose: {position: 'absolute', top: 10, right: 10, width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center',
-    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
   askAfter: {marginTop: 14},
   choices: {width: '100%', maxWidth: 620, marginTop: 10, borderRadius: 12, overflow: 'hidden',

@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 
 use crate::model::{Author, Folder, ImageAttachment, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 struct Inner {
     db: Connection,
@@ -22,6 +22,9 @@ struct Inner {
 
 pub struct Store {
     inner: Mutex<Inner>,
+    /// Dedicated read-only SQLite connection in WAL mode so concurrent `add_step` / `post` writes from parallel
+    /// workers never block UI reads (`open_workstream`, `steps_page`, `snapshot_data`).
+    reader: Mutex<Connection>,
     images_dir: PathBuf,
 }
 
@@ -212,13 +215,15 @@ fn map_step_row(workstream_id: &str, row: &Row) -> rusqlite::Result<Step> {
 impl Store {
     pub fn open(file: &Path) -> Result<Store> {
         let db = Connection::open(file).map_err(failed)?;
-        // Per-connection pragmas: WAL + synchronous=NORMAL is SQLite's recommended durable mode without per-write fsync stalls.
+        // Per-connection pragmas: WAL + synchronous=NORMAL + 64 MiB mmap keeps reads fast and durable without fsync stalls.
         db.execute_batch(
-            "pragma synchronous = normal;
+            "pragma journal_mode = wal;
+             pragma synchronous = normal;
              pragma busy_timeout = 5000;
              pragma foreign_keys = on;
              pragma temp_store = memory;
-             pragma cache_size = -16000;",
+             pragma cache_size = -32000;
+             pragma mmap_size = 67108864;",
         )
         .map_err(failed)?;
 
@@ -226,8 +231,7 @@ impl Store {
         if version < SCHEMA_VERSION {
             if version < 1 {
                 db.execute_batch(
-                    "pragma journal_mode = wal;
-                     create table if not exists folders (id text primary key, name text not null, path text not null, created_at integer not null);
+                    "create table if not exists folders (id text primary key, name text not null, path text not null, created_at integer not null);
                      create table if not exists workstreams (id text primary key, folder_id text not null references folders(id) on delete cascade,
                        name text not null, team text not null, read_seq integer not null default 0, created_at integer not null);
                      create table if not exists messages (id text primary key, workstream_id text not null references workstreams(id) on delete cascade,
@@ -282,13 +286,34 @@ impl Store {
                 }
                 db.execute_batch("pragma user_version = 3;").map_err(failed)?;
             }
+            if version < 4 {
+                db.execute_batch(
+                    "create index if not exists messages_user_main on messages (workstream_id, seq) where main = 1 and sender = 'user';
+                     pragma user_version = 4;",
+                )
+                .map_err(failed)?;
+            }
         }
+        let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
+        reader
+            .execute_batch(
+                "pragma query_only = on;
+                 pragma busy_timeout = 5000;
+                 pragma temp_store = memory;
+                 pragma cache_size = -16000;
+                 pragma mmap_size = 67108864;",
+            )
+            .map_err(failed)?;
         let images_dir = file.parent().unwrap_or_else(|| Path::new(".")).join("images");
-        Ok(Store { inner: Mutex::new(Inner { db, snapshot: None }), images_dir })
+        Ok(Store { inner: Mutex::new(Inner { db, snapshot: None }), reader: Mutex::new(reader), images_dir })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn read_lock(&self) -> MutexGuard<'_, Connection> {
+        self.reader.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn folders_in(db: &Connection) -> Result<Vec<Folder>> {
@@ -298,12 +323,12 @@ impl Store {
     }
 
     pub fn folders(&self) -> Result<Vec<Folder>> {
-        Self::folders_in(&self.lock().db)
+        Self::folders_in(&self.read_lock())
     }
 
     pub fn folder(&self, id: &str) -> Result<Folder> {
-        let inner = self.lock();
-        let mut query = inner.db.prepare_cached("select id, name, path from folders where id = ?1").map_err(failed)?;
+        let db = self.read_lock();
+        let mut query = db.prepare_cached("select id, name, path from folders where id = ?1").map_err(failed)?;
         query
             .query_row([id], |row| Ok(Folder { id: row.get(0)?, name: row.get(1)?, path: row.get(2)? }))
             .optional()
@@ -378,12 +403,12 @@ impl Store {
     }
 
     pub fn workstreams(&self) -> Result<Vec<StoredWorkstream>> {
-        Self::workstreams_in(&self.lock().db)
+        Self::workstreams_in(&self.read_lock())
     }
 
     pub fn workstream(&self, id: &str) -> Result<StoredWorkstream> {
-        let inner = self.lock();
-        let mut query = inner.db.prepare_cached(Self::WORKSTREAM_ONE).map_err(failed)?;
+        let db = self.read_lock();
+        let mut query = db.prepare_cached(Self::WORKSTREAM_ONE).map_err(failed)?;
         let row = query
             .query_row([id], Self::workstream_row)
             .optional()
@@ -430,58 +455,63 @@ impl Store {
         Ok(data)
     }
 
-    /// Loads messages and latest tool steps for a workstream, updating `current` and `read_seq` only when changed.
-    pub fn open_workstream(&self, id: &str, current_key: &str) -> Result<OpenedWorkstream> {
-        let mut inner = self.lock();
-        let read_seq: i64 = inner
-            .db
-            .prepare_cached("select read_seq from workstreams where id = ?1")
-            .map_err(failed)?
-            .query_row([id], |row| row.get(0))
-            .optional()
-            .map_err(failed)?
-            .ok_or_else(|| "That workstream no longer exists.".to_owned())?;
-        let messages = Self::messages_in(&inner.db, id)?;
+    /// Loads messages (and optionally latest tool steps) for a workstream on the WAL reader connection so concurrent
+    /// worker writes never stall UI opens; acquires the writer lock only if `current` or `read_seq` actually changes.
+    pub fn open_workstream(&self, id: &str, current_key: &str, include_last: bool) -> Result<OpenedWorkstream> {
+        let (read_seq, messages, prev_current, last) = {
+            let db = self.read_lock();
+            let read_seq: i64 = db
+                .prepare_cached("select read_seq from workstreams where id = ?1")
+                .map_err(failed)?
+                .query_row([id], |row| row.get(0))
+                .optional()
+                .map_err(failed)?
+                .ok_or_else(|| "That workstream no longer exists.".to_owned())?;
+            let messages = Self::messages_in(&db, id)?;
+            let prev_current: Option<String> = db
+                .prepare_cached("select value from settings where key = ?1")
+                .map_err(failed)?
+                .query_row([current_key], |row| row.get(0))
+                .optional()
+                .map_err(failed)?;
+            let last = if include_last { Self::last_steps_in(&db, id)? } else { Vec::new() };
+            (read_seq, messages, prev_current, last)
+        };
         let max_seq = messages.last().map_or(0, |message| message.seq);
-
+        let need_current = prev_current.as_deref() != Some(id);
+        let need_read_seq = max_seq > read_seq;
         let mut changed = false;
-        let prev_current: Option<String> = inner
-            .db
-            .prepare_cached("select value from settings where key = ?1")
-            .map_err(failed)?
-            .query_row([current_key], |row| row.get(0))
-            .optional()
-            .map_err(failed)?;
-        if prev_current.as_deref() != Some(id) {
-            inner
-                .db
-                .prepare_cached("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value")
-                .map_err(failed)?
-                .execute(params![current_key, id])
-                .map_err(failed)?;
-            changed = true;
+        if need_current || need_read_seq {
+            let mut inner = self.lock();
+            if need_current {
+                inner
+                    .db
+                    .prepare_cached("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value")
+                    .map_err(failed)?
+                    .execute(params![current_key, id])
+                    .map_err(failed)?;
+                changed = true;
+            }
+            if need_read_seq {
+                inner
+                    .db
+                    .prepare_cached("update workstreams set read_seq = max(read_seq, ?2) where id = ?1")
+                    .map_err(failed)?
+                    .execute(params![id, max_seq])
+                    .map_err(failed)?;
+                changed = true;
+            }
+            if changed {
+                inner.snapshot = None;
+            }
         }
-        if max_seq > read_seq {
-            inner
-                .db
-                .prepare_cached("update workstreams set read_seq = ?2 where id = ?1")
-                .map_err(failed)?
-                .execute(params![id, max_seq])
-                .map_err(failed)?;
-            changed = true;
-        }
-        if changed {
-            inner.snapshot = None;
-        }
-        let last = Self::last_steps_in(&inner.db, id)?;
         Ok(OpenedWorkstream { messages, last, changed })
     }
 
     /// The team of the folder's newest workstream: what a new one starts with.
     pub fn newest_team(&self, folder_id: &str) -> Result<Option<TeamChoice>> {
         let team: Option<String> = self
-            .lock()
-            .db
+            .read_lock()
             .prepare_cached("select team from workstreams where folder_id = ?1 order by created_at desc, rowid desc limit 1")
             .map_err(failed)?
             .query_row([folder_id], |row| row.get(0))
@@ -597,8 +627,7 @@ impl Store {
 
     /// The `seq` of a workstream's newest message: 0 before its first.
     pub fn newest(&self, workstream_id: &str) -> Result<i64> {
-        self.lock()
-            .db
+        self.read_lock()
             .prepare_cached("select coalesce(max(seq), 0) from messages where workstream_id = ?1")
             .map_err(failed)?
             .query_row([workstream_id], |row| row.get(0))
@@ -631,13 +660,44 @@ impl Store {
 
     /// Everything one agent did in a run, oldest first.
     pub fn steps(&self, workstream_id: &str, run_id: &str, handle: &str) -> Result<Vec<Step>> {
-        let inner = self.lock();
-        let mut query = inner
-            .db
-            .prepare_cached("select id, run_id, handle, after_seq, kind, body, detail, at from steps where workstream_id = ?1 and run_id = ?2 and handle = ?3 order by id")
-            .map_err(failed)?;
-        let rows = query.query_map(params![workstream_id, run_id, handle], |row| map_step_row(workstream_id, row)).map_err(failed)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+        self.steps_page(workstream_id, run_id, handle, None, None)
+    }
+
+    /// Paginated step history for one agent in a run, always returned oldest-first. When `limit` is set, fetches the
+    /// newest `limit` steps (or those strictly before `before_id`) via a reverse index seek on `steps_by_agent`.
+    pub fn steps_page(&self, workstream_id: &str, run_id: &str, handle: &str, limit: Option<usize>, before_id: Option<i64>) -> Result<Vec<Step>> {
+        let db = self.read_lock();
+        let Some(limit) = limit else {
+            let mut query = db
+                .prepare_cached("select id, run_id, handle, after_seq, kind, body, detail, at from steps where workstream_id = ?1 and run_id = ?2 and handle = ?3 order by id")
+                .map_err(failed)?;
+            let rows = query.query_map(params![workstream_id, run_id, handle], |row| map_step_row(workstream_id, row)).map_err(failed)?;
+            return rows.collect::<rusqlite::Result<_>>().map_err(failed);
+        };
+        let capped = limit.clamp(1, 500) as i64;
+        let mut out: Vec<Step> = if let Some(before) = before_id {
+            let mut query = db
+                .prepare_cached(
+                    "select id, run_id, handle, after_seq, kind, body, detail, at from steps
+                     where workstream_id = ?1 and run_id = ?2 and handle = ?3 and id < ?4
+                     order by id desc limit ?5",
+                )
+                .map_err(failed)?;
+            let rows = query.query_map(params![workstream_id, run_id, handle, before, capped], |row| map_step_row(workstream_id, row)).map_err(failed)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(failed)?
+        } else {
+            let mut query = db
+                .prepare_cached(
+                    "select id, run_id, handle, after_seq, kind, body, detail, at from steps
+                     where workstream_id = ?1 and run_id = ?2 and handle = ?3
+                     order by id desc limit ?4",
+                )
+                .map_err(failed)?;
+            let rows = query.query_map(params![workstream_id, run_id, handle, capped], |row| map_step_row(workstream_id, row)).map_err(failed)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(failed)?
+        };
+        out.reverse();
+        Ok(out)
     }
 
     fn last_steps_in(db: &Connection, workstream_id: &str) -> Result<Vec<Step>> {
@@ -655,7 +715,7 @@ impl Store {
 
     /// The last tool each agent of a workstream used, in any run.
     pub fn last_steps(&self, workstream_id: &str) -> Result<Vec<Step>> {
-        Self::last_steps_in(&self.lock().db, workstream_id)
+        Self::last_steps_in(&self.read_lock(), workstream_id)
     }
 
     fn messages_in(db: &Connection, workstream_id: &str) -> Result<Vec<Message>> {
@@ -691,14 +751,13 @@ impl Store {
     }
 
     pub fn messages(&self, workstream_id: &str) -> Result<Vec<Message>> {
-        Self::messages_in(&self.lock().db, workstream_id)
+        Self::messages_in(&self.read_lock(), workstream_id)
     }
 
     /// The CLI session an agent of a workstream continues, when it was started by the same provider, and what the
     /// agent was last told of its teammates (`team::roster`), when that is known.
     pub fn session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<Option<(String, Option<String>)>> {
-        self.lock()
-            .db
+        self.read_lock()
             .prepare_cached("select session, roster from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3")
             .map_err(failed)?
             .query_row(params![workstream_id, handle, provider.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -727,8 +786,7 @@ impl Store {
     }
 
     pub fn has_session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<bool> {
-        self.lock()
-            .db
+        self.read_lock()
             .prepare_cached("select exists(select 1 from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3)")
             .map_err(failed)?
             .query_row(params![workstream_id, handle, provider.as_str()], |row| row.get(0))
@@ -744,8 +802,7 @@ impl Store {
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
-        self.lock()
-            .db
+        self.read_lock()
             .prepare_cached("select value from settings where key = ?1")
             .map_err(failed)?
             .query_row([key], |row| row.get(0))
@@ -1067,5 +1124,49 @@ mod tests {
         store.remove_workstream(&ws).unwrap();
         assert!(!Path::new(&saved[0].path).exists());
         assert!(!data.path().join("images").join(&ws).exists());
+    }
+
+    #[test]
+    fn steps_page_fetches_tail_and_earlier_pages_in_order_via_index() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let folder = store.add_folder("repo", "/tmp/repo").unwrap();
+        let team = TeamChoice {
+            lead: crate::model::Seat { provider: ProviderId::Claude, model: "m".into(), effort: "default".into() },
+            workers: vec![],
+            reviewer: None,
+            access: crate::model::Access::Read,
+            auto: None,
+            customized: false,
+        };
+        let ws = store.add_workstream(&folder.id, "Default", &team).unwrap();
+        let mut ids = Vec::new();
+        for i in 1..=12 {
+            let step = store.add_step(&ws, "r1", "worker-1", 1, StepKind::Tool, &format!("step {i}"), None).unwrap();
+            ids.push(step.id);
+        }
+        // Reader connection sees WAL writes immediately and returns pages oldest-first.
+        let all = store.steps(&ws, "r1", "worker-1").unwrap();
+        assert_eq!(all.iter().map(|s| s.id).collect::<Vec<_>>(), ids);
+
+        let tail = store.steps_page(&ws, "r1", "worker-1", Some(5), None).unwrap();
+        assert_eq!(tail.iter().map(|s| s.id).collect::<Vec<_>>(), ids[7..12]);
+
+        let earlier = store.steps_page(&ws, "r1", "worker-1", Some(5), Some(tail[0].id)).unwrap();
+        assert_eq!(earlier.iter().map(|s| s.id).collect::<Vec<_>>(), ids[2..7]);
+
+        let oldest = store.steps_page(&ws, "r1", "worker-1", Some(5), Some(earlier[0].id)).unwrap();
+        assert_eq!(oldest.iter().map(|s| s.id).collect::<Vec<_>>(), ids[0..2]);
+
+        // Verify hot queries use covering/partial indexes instead of scanning messages or steps.
+        let reader = store.read_lock();
+        let plan = |sql: &str| -> Vec<String> {
+            let mut stmt = reader.prepare(&format!("explain query plan {sql}")).unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        let step_plan = plan("select id, run_id, handle, after_seq, kind, body, detail, at from steps where workstream_id = 'w' and run_id = 'r' and handle = 'h' and id < 99 order by id desc limit 40");
+        assert!(step_plan.iter().any(|line| line.contains("steps_by_agent")), "{step_plan:?}");
+        let msg_plan = plan("select 1 from messages where workstream_id = 'w' and main = 1 and sender = 'user' and seq > 1");
+        assert!(msg_plan.iter().any(|line| line.contains("messages_user_main")), "{msg_plan:?}");
     }
 }

@@ -319,7 +319,7 @@ export class Engine {
         const id = this.folders.some(item => item.id === base) ? this.id(base) : base;
         const folder: Folder = {id, name: name ?? base.replace(/[-_]+/g, ' ').replace(/^\p{Ll}/u, letter => letter.toUpperCase()), path};
         this.folders.push(folder);
-        this.add(this.id('workstream'), id, 'Overview', this.automatic('codex'));
+        this.add(this.id('workstream'), id, 'Default', this.automatic('codex'));
         this.changed();
         return folder;
       }
@@ -353,9 +353,14 @@ export class Engine {
       }
       case 'workstreams.remove': {
         const {id} = params as Methods['workstreams.remove']['params'];
-        this.find(id).timers.forEach(clearTimeout);
+        const removed = this.find(id);
+        removed.timers.forEach(clearTimeout);
         this.workstreams = this.workstreams.filter(item => item.id !== id);
         if (this.current === id) this.current = null;
+        if (!this.workstreams.some(item => item.folderId === removed.folderId)) {
+          const fallback = this.add(this.id('workstream'), removed.folderId, 'Default', this.automatic('codex'));
+          this.current = fallback.id;
+        }
         this.changed();
         return null;
       }
@@ -379,9 +384,14 @@ export class Engine {
         return {messages: [...kept.messages], activity: [...kept.activity.values()].filter(item => item.working), last: [...last.values()]};
       }
       case 'steps': {
-        const {workstreamId, runId, handle} = params as Methods['steps']['params'];
-        return this.find(workstreamId).steps.filter(step => step.runId === runId && step.handle === handle);
+        const {workstreamId, runId, handle, limit, beforeId} = params as Methods['steps']['params'];
+        const matched = this.find(workstreamId).steps.filter(
+          step => step.runId === runId && step.handle === handle && (beforeId == null || step.id < beforeId),
+        );
+        return limit != null && matched.length > limit ? matched.slice(matched.length - limit) : matched;
       }
+      case 'steps.watch':
+        return null;
       case 'workstreams.read': {
         const {id} = params as Methods['workstreams.read']['params'];
         const kept = this.find(id);

@@ -5,6 +5,7 @@
 #import <React/RCTBundleURLProvider.h>
 #import <React/RCTHTTPRequestHandler.h>
 #import <React/RCTRootView.h>
+#import <React/RCTUIManager.h>
 #import <ReactAppDependencyProvider/RCTAppDependencyProvider.h>
 
 #import "../../native/macos/UMUpdateSupport.h"
@@ -22,10 +23,10 @@
 NSColor *UmbraticWindowBackground(void);
 void UmbraticReleaseKeepAwake(void);
 
-// The interface draws a bar of this height across the top of the window (logo, breadcrumb);
+// The interface draws a compact bar of this height across the top of the window;
 // the traffic lights sit in its middle, this far from the left edge.
-static const CGFloat UmbraticTitleBarHeight = 58;
-static const CGFloat UmbraticTrafficLightInset = 20;
+static const CGFloat UmbraticTitleBarHeight = 40;
+static const CGFloat UmbraticTrafficLightInset = 16;
 static const NSSize UmbraticWindowSize = {1028, 636};
 static const NSSize UmbraticWindowMinimumSize = {720, 480};
 // How long the engine has to print its address.
@@ -120,6 +121,7 @@ static NSRect UmbraticSavedFrame(void)
   // Signalled when the engine's process ends.
   dispatch_semaphore_t _engineEnded;
   NSRect _savedFrame;
+  NSSize _lastTrafficLightSize;
 }
 
 static __weak AppDelegate *UmbraticDelegate;
@@ -333,10 +335,16 @@ void UmbraticStopEngine(void)
   if ([data writeToFile:UmbraticWindowFile() options:NSDataWritingAtomic error:nil]) _savedFrame = frame;
 }
 
+- (void)scheduleSaveWindowFrame
+{
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(saveWindowFrame) object:nil];
+  [self performSelector:@selector(saveWindowFrame) withObject:nil afterDelay:0.4];
+}
+
 // AppKit puts the traffic lights in a 28pt title bar. Stretch the title bar's container to the interface's
-// bar and centre the buttons in it, 20pt from the left. AppKit lays the title bar out again whenever it likes
-// (a resize, leaving full screen, a change of appearance), so this runs after every update of the window and
-// changes nothing when everything is already in place.
+// bar and centre the buttons in it, 16pt from the left. AppKit lays the title bar out again whenever it likes
+// (a resize, leaving full screen, a change of appearance), so this runs when geometry changes and skips work
+// while the window is simply being dragged across the screen.
 - (void)positionTrafficLights
 {
   NSWindow *window = self.window;
@@ -358,11 +366,13 @@ void UmbraticStopEngine(void)
     NSPoint origin = NSMakePoint(UmbraticTrafficLightInset + index * spacing, round((UmbraticTitleBarHeight - NSHeight(button.frame)) / 2));
     if (!NSEqualPoints(button.frame.origin, origin)) [button setFrameOrigin:origin];
   }
+  _lastTrafficLightSize = window.frame.size;
 }
 
 // React lays out against the size its content view last reported. AppKit resizes the
-// root view with the window but does not always ask it to lay out again, so a zoom or
-// a full screen change could leave React at the old size in a corner of the window.
+// root view with the window but does not always ask it to lay out again (especially on
+// double-click zoom/fill where inLiveResize is NO), so ensure the content view stretches
+// with the root and force a settled Yoga layout pass after animated resizes finish.
 - (void)fitReactContentToWindow
 {
   NSView *root = self.window.contentViewController.view;
@@ -371,39 +381,102 @@ void UmbraticStopEngine(void)
   // The content view is replaced whenever the JavaScript bundle loads again.
   for (NSView *view in root.subviews) {
     if (![NSStringFromClass(view.class) isEqualToString:@"RCTRootContentView"]) continue;
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     if (!NSEqualRects(view.frame, root.bounds)) view.frame = root.bounds;
     view.needsLayout = YES;
   }
   [root layoutSubtreeIfNeeded];
 }
 
+// Runs once after an animated non-live resize (such as double-click Fill/Zoom or macOS tiling) finishes,
+// guaranteeing every React Native flex child receives the final window dimensions even if an earlier
+// mid-animation bridge batch raced with setAvailableSize:.
+- (void)finishAnimatedResize
+{
+  [self positionTrafficLights];
+  [self fitReactContentToWindow];
+  NSView *root = self.window.contentViewController.view;
+  if (![root isKindOfClass:RCTRootView.class]) return;
+  RCTRootView *rootView = (RCTRootView *)root;
+  RCTUIView *contentView = rootView.contentView;
+  RCTUIManager *uiManager = rootView.bridge.uiManager;
+  if (!contentView || !uiManager) return;
+  CGSize size = root.bounds.size;
+  if (size.width <= 1 || size.height <= 1) return;
+  if (!NSEqualRects(contentView.frame, root.bounds)) {
+    contentView.frame = root.bounds;
+  }
+  // Nudge availableSize by 1pt on both axes and immediately restore so RCTUIManager does not short-circuit
+  // on CGSizeEqualToSize and Yoga flushes fresh frames to every horizontal and vertical flex child.
+  [uiManager setAvailableSize:CGSizeMake(size.width - 1, size.height - 1) forRootView:contentView];
+  [uiManager setAvailableSize:size forRootView:contentView];
+}
+
+- (void)schedulePostResizeLayout
+{
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(finishAnimatedResize) object:nil];
+  [self performSelector:@selector(finishAnimatedResize) withObject:nil afterDelay:0.06];
+}
+
+// Always fill the full visible screen frame on Zoom/Fill instead of consulting RCTRootView's intrinsicContentSize.
+- (NSRect)windowWillUseStandardFrame:(NSWindow *)window defaultFrame:(NSRect)newFrame
+{
+  return newFrame;
+}
+
 - (void)windowDidResize:(NSNotification *)notification
 {
   [self positionTrafficLights];
   [self fitReactContentToWindow];
-  // A zoom or a tiling resizes without a live resize; a drag is saved once it ends.
-  if (!self.window.inLiveResize) [self saveWindowFrame];
+  // Debounce disk writes and schedule a clean post-zoom Yoga pass when resizing outside live corner drag.
+  if (!self.window.inLiveResize) {
+    [self schedulePostResizeLayout];
+    [self scheduleSaveWindowFrame];
+  }
 }
 - (void)windowDidEndLiveResize:(NSNotification *)notification
 {
   [self fitReactContentToWindow];
+  [self schedulePostResizeLayout];
   [self saveWindowFrame];
 }
 // A drag reports every step of the move: the frame is written once it has rested for a moment.
 - (void)windowDidMove:(NSNotification *)notification
 {
-  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(saveWindowFrame) object:nil];
-  [self performSelector:@selector(saveWindowFrame) withObject:nil afterDelay:0.5];
+  [self scheduleSaveWindowFrame];
 }
-- (void)windowDidUpdate:(NSNotification *)notification { [self positionTrafficLights]; }
-- (void)windowWillClose:(NSNotification *)notification { [self saveWindowFrame]; }
-- (void)windowDidEnterFullScreen:(NSNotification *)notification { [self fitReactContentToWindow]; }
+- (void)windowDidUpdate:(NSNotification *)notification
+{
+  NSWindow *window = self.window;
+  if (!window || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
+  if (!NSEqualSizes(window.frame.size, _lastTrafficLightSize)) {
+    [self positionTrafficLights];
+  }
+}
+- (void)windowWillClose:(NSNotification *)notification
+{
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(saveWindowFrame) object:nil];
+  [self saveWindowFrame];
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)notification
+{
+  [self fitReactContentToWindow];
+  [self schedulePostResizeLayout];
+}
 - (void)windowDidExitFullScreen:(NSNotification *)notification
 {
+  _lastTrafficLightSize = NSZeroSize;
   [self positionTrafficLights];
   [self fitReactContentToWindow];
+  [self schedulePostResizeLayout];
 }
-- (void)windowDidChangeScreen:(NSNotification *)notification { [self fitReactContentToWindow]; }
+- (void)windowDidChangeScreen:(NSNotification *)notification
+{
+  _lastTrafficLightSize = NSZeroSize;
+  [self positionTrafficLights];
+  [self fitReactContentToWindow];
+  [self schedulePostResizeLayout];
+}
 
 #pragma mark - Staying alive
 

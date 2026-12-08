@@ -433,7 +433,7 @@ export type Methods = {
   'files.read': {params: {folderId: string; path: string}; result: FileView};
   /** Reads the markdown body of a single skill or command file on demand. */
   'skills.read': {params: {path: string}; result: string};
-  /** Adds a folder on disk to the list, with a first workstream named "Overview". `name` defaults to the folder's own. */
+  /** Adds a folder on disk to the list, with a first workstream named "Default". `name` defaults to the folder's own. */
   'folders.add': {params: {path: string; name?: string}; result: Folder};
   'folders.rename': {params: {id: string; name: string}; result: null};
   /** Takes it off the list with its workstreams. Nothing on disk is touched. */
@@ -447,11 +447,13 @@ export type Methods = {
   'workstreams.compact': {params: {id: string}; result: ContextUsage};
   /** Clears saved CLI sessions for a workstream so the next message starts fresh at 0% context. */
   'workstreams.newSession': {params: {id: string}; result: ContextUsage};
-  /** Its whole chat, oldest first, what its agents are doing, and the `last` tool each of them used. Makes it
+  /** Its whole chat, oldest first, what its agents are doing, and optionally the `last` tool each of them used. Makes it
    * `current` and marks it read. */
-  'workstreams.open': {params: {id: string}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
-  /** Everything one agent did in a run, oldest first. */
-  'steps': {params: {workstreamId: string; runId: string; handle: string}; result: Step[]};
+  'workstreams.open': {params: {id: string; includeLast?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
+  /** Everything one agent did in a run, oldest first. Optional `limit` and `beforeId` fetch the newest page cleanly. */
+  'steps': {params: {workstreamId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
+  /** Subscribes this window to live `step` events for one open agent log, or `{}` to silence step traffic when none is open. */
+  'steps.watch': {params: {workstreamId?: string; runId?: string; handle?: string}; result: null};
   /** Marks it read, for replies that arrive while it is on screen. */
   'workstreams.read': {params: {id: string}; result: null};
   /** The person writes in a workstream: to its lead, whoever the message names. */

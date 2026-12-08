@@ -182,19 +182,22 @@ const FileLinkInner = memo(function FileLinkInner({code, onPress, style, styles}
   code: string; onPress: (path: string) => void; style?: StyleProp<TextStyle>; styles: InlineStyles;
 }) {
   const [bits, setBits] = useState(0);
-  const hovered = (bits & 1) !== 0;
+  const hovered = web && (bits & 1) !== 0;
   const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered);
   const onHover = useCallback((next: boolean) => {
     setBits(b => (next ? (b | 1) : 0));
   }, []);
+  // RCTVirtualTextView / RCTTextView on react-native-macos do not implement setOnMouseEnter:/setOnMouseLeave:;
+  // cursorStyle('pointer') already sets the native pointer cursor on macOS without attaching View hover handlers.
+  const webHover: object = web ? hoverProps(onHover) : {};
   const webPress: object = web
     ? {onPointerDown: () => setBits(b => b | 2), onPointerUp: () => setBits(b => b & ~2), onPointerCancel: () => setBits(b => b & ~2)}
     : {};
   const textStyle = !hovered && !pressed
     ? (style ? [styles.fileCursor, style] : styles.fileCursor)
     : [styles.fileCursor, style, hovered && styles.fileHovered, pressed && styles.filePressed];
-  return <Text {...hoverProps(onHover)} {...webPress} onPress={() => { if (!hasWebSelection()) onPress(code); }}
+  return <Text {...webHover} {...webPress} onPress={() => { if (!hasWebSelection()) onPress(code); }}
     onPressIn={() => setBits(b => b | 2)} onPressOut={() => setBits(b => b & ~2)}
     accessibilityRole="link" accessibilityLabel={`Open ${code}`}
     style={textStyle}>
@@ -213,19 +216,20 @@ const MentionLink = memo(function MentionLink({label, handle, onPress, styles}: 
   label: string; handle: string; onPress: (handle: string) => void; styles: InlineStyles;
 }) {
   const [bits, setBits] = useState(0);
-  const hovered = (bits & 1) !== 0;
+  const hovered = web && (bits & 1) !== 0;
   const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered);
   const onHover = useCallback((next: boolean) => {
     setBits(b => (next ? (b | 1) : 0));
   }, []);
+  const webHover: object = web ? hoverProps(onHover) : {};
   const webPress: object = web
     ? {onPointerDown: () => setBits(b => b | 2), onPointerUp: () => setBits(b => b & ~2), onPointerCancel: () => setBits(b => b & ~2)}
     : {};
   const textStyle = !hovered && !pressed
     ? styles.mentionCursor
     : [styles.mentionCursor, hovered && styles.mentionHovered, pressed && styles.filePressed];
-  return <Text {...hoverProps(onHover)} {...webPress} onPress={() => { if (!hasWebSelection()) onPress(handle); }}
+  return <Text {...webHover} {...webPress} onPress={() => { if (!hasWebSelection()) onPress(handle); }}
     onPressIn={() => setBits(b => b | 2)} onPressOut={() => setBits(b => b & ~2)}
     accessibilityRole="button" accessibilityLabel={`Inspect ${handle}`}
     style={textStyle}>

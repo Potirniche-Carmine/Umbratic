@@ -12,7 +12,7 @@ import {FileLink, Markdown, namesFile} from './Markdown';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
 import {agentLog, caption, outputEnd, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
-import {agentStatus, agentSummary, agentWorkingLabel, leadWaitNote, roleLabel} from './team';
+import {agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 
 export const MIN_PANEL_WIDTH = 260;
@@ -21,8 +21,8 @@ export const MAX_PANEL_WIDTH = 540;
 /** The lines of a command, and of what it printed, that show before the rest is asked for. */
 const GIVEN_LINES = 4;
 const OUTPUT_LINES = 8;
-/** Steps shown per page when the optional activity log is expanded, keeping large runs responsive. */
-const STEP_PAGE = 30;
+/** Steps fetched per page from the tail of an agent's run, keeping long runs instant on open. */
+const STEP_PAGE = 40;
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_STEPS: Step[] = [];
 
@@ -32,8 +32,14 @@ export type PanelView =
   | {kind: 'threads'; runId: string}
   | {kind: 'agent'; handle: string; runId?: string; backToThreads?: boolean};
 
-/** Where an agent's steps come from: those kept so far, and each one as it happens. */
-export type StepsSource = {load: (runId: string, handle: string) => Promise<Step[]>; listen: (heard: (step: Step) => void) => () => void};
+/** Where an agent's steps come from: tail-paginated SQLite reads, LRU cache, and scoped live stream. */
+export type StepsSource = {
+  load: (runId: string, handle: string, options?: {limit?: number; beforeId?: number}) => Promise<Step[]>;
+  listen: (heard: (step: Step) => void) => () => void;
+  cached?: (runId: string, handle: string) => {steps: Step[]; hasMore: boolean} | null;
+  cache?: (runId: string, handle: string, steps: Step[], hasMore: boolean) => void;
+  watch?: (target: {runId: string; handle: string} | null) => void;
+};
 
 const NOBODY: Record<string, Activity> = {};
 
@@ -44,14 +50,22 @@ const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, size = 1
   const {colors} = useTheme(); const styles = useStyles();
   return <Hoverable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} hitSlop={8}
     style={({hovered, pressed}) => [styles.headerButton, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-    {({hovered}) => <Icon name={icon} color={hovered ? colors.text : colors.muted} size={size} />}
+    {({hovered}) => <Icon name={icon} color={hovered ? colors.text : colors.secondary} size={size} />}
   </Hoverable>;
 });
 
-/** Full activity log for the lead, including main messages and tool steps in order. */
+/** Full activity log for the lead, including tool steps and delegations in order while hiding the final answer already shown in chat. */
 function leadLog(run: Run, steps: Step[]): LogItem[] {
   const did = steps.filter(step => step.runId === run.id && step.handle === 'lead').sort((a, b) => a.id - b.id);
   const relevant = run.messages.filter(message => message.from === 'lead' || message.to.includes('lead'));
+  let lastLeadReplyIndex = -1;
+  for (let i = relevant.length - 1; i >= 0; i--) {
+    const msg = relevant[i];
+    if (msg.from === 'lead' && msg.main && msg.kind === 'message') {
+      lastLeadReplyIndex = i;
+      break;
+    }
+  }
   const items: LogItem[] = [];
   let next = 0;
   let last = 'start';
@@ -60,8 +74,13 @@ function leadLog(run: Run, steps: Step[]): LogItem[] {
     while (next < did.length && did[next].after < before) next++;
     if (next > from) items.push({type: 'work', key: `after-${last}`, steps: did.slice(from, next)});
   };
-  for (const message of relevant) {
+  for (let i = 0; i < relevant.length; i++) {
+    const message = relevant[i];
     work(message.seq);
+    if (i === lastLeadReplyIndex) {
+      last = message.id;
+      continue;
+    }
     items.push({type: 'message', message});
     last = message.id;
   }
@@ -247,7 +266,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
     </View>
     <View style={styles.panelBody} pointerEvents={resizing ? 'none' : 'auto'}>
       {view.kind === 'threads' && threadsRun ? (
-        <ThreadsView run={threadsRun} agents={agents} activity={working && threadsRun === latestRun ? activity : NOBODY}
+        <ThreadsView run={threadsRun} agents={agents} providers={providers} activity={working && threadsRun === latestRun ? activity : NOBODY}
           paused={paused} onBack={goRoster} onSelectAgent={selectAgentFromThreads}
           onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : view.kind === 'agent' ? (
@@ -256,7 +275,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
           backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (
-        <RosterView userName={userName} agents={listed} latestMessages={latestRun?.messages ?? EMPTY_MESSAGES} activity={liveActivity} working={working} leadWait={leadWait}
+        <RosterView userName={userName} agents={listed} providers={providers} latestMessages={latestRun?.messages ?? EMPTY_MESSAGES} activity={liveActivity} working={working} leadWait={leadWait}
           paused={paused} onSelectAgent={selectAgentFromRoster} onClose={onClose} />
       )}
     </View>
@@ -298,20 +317,23 @@ function RosterPerson({userName}: {userName?: string}) {
   </View>;
 }
 
-/** One agent's row in the panel: its face, its seat, and under it its abstracted workflow state or CLI. */
-const RosterMember = memo(function RosterMember({agent, active, statusText, paused, onSelect}: {
-  agent: Agent; active: boolean; statusText: string; paused?: boolean; onSelect: (handle: string) => void;
+/** One agent's row in the panel: its face, its model name, an optional worker index tag, and its live workflow state. */
+const RosterMember = memo(function RosterMember({agent, displayName, seatBadge, active, statusText, paused, onSelect}: {
+  agent: Agent; displayName: string; seatBadge?: string; active: boolean; statusText: string; paused?: boolean; onSelect: (handle: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const handlePress = useCallback(() => onSelect(agent.handle), [onSelect, agent.handle]);
-  return <Hoverable accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}, ${agent.name}`}
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}, ${displayName}`}
     onPress={handlePress}
     style={({hovered, pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
     {({hovered}) => <>
       <Face provider={agent.provider} size={32} status={active ? 'working' : undefined} ring={hovered ? colors.fill : colors.panel} paused={paused} />
       <View style={styles.memberBody}>
-        <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(agent.role, colors)}]}>{roleLabel(agent.handle)}</Text>
-        <Text selectable={false} numberOfLines={1} style={active ? styles.memberActivityActive : styles.memberActivity}>{statusText}</Text>
+        <View style={styles.memberNameRow}>
+          <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(agent.role, colors)}]}>{displayName}</Text>
+          {seatBadge ? <Text selectable={false} style={styles.memberSeat}>{seatBadge}</Text> : null}
+        </View>
+        {statusText ? <Text selectable={false} numberOfLines={1} style={active ? styles.memberActivityActive : styles.memberActivity}>{statusText}</Text> : null}
       </View>
       <View style={styles.chevronSlot}>
         {hovered ? <AnimatedChevron hovered color={colors.faint} activeColor={colors.text} size={14} /> : null}
@@ -321,18 +343,22 @@ const RosterMember = memo(function RosterMember({agent, active, statusText, paus
 });
 
 /** The team, grouped by role in Discord style: the person, the lead, the workers, and the reviewer. */
-const RosterView = memo(function RosterView({userName, agents, latestMessages, activity, working, leadWait, paused, onSelectAgent, onClose}: {
-  userName?: string; agents: Agent[]; latestMessages: Message[]; activity: Record<string, Activity>; working: boolean; leadWait: string | null;
+const RosterView = memo(function RosterView({userName, agents, providers, latestMessages, activity, working, leadWait, paused, onSelectAgent, onClose}: {
+  userName?: string; agents: Agent[]; providers: Provider[]; latestMessages: Message[]; activity: Record<string, Activity>; working: boolean; leadWait: string | null;
   paused?: boolean; onSelectAgent: (handle: string) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const leads = agents.filter(agent => agent.role === 'lead');
   const workers = agents.filter(agent => agent.role === 'worker');
   const reviewers = agents.filter(agent => agent.role === 'reviewer');
+  const multiWorkers = workers.length > 1;
 
   const renderAgent = (agent: Agent) => {
     const status = agentStatus(agent, latestMessages, activity, working, leadWait);
-    return <RosterMember key={agent.handle} agent={agent} active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
+    const displayName = agentModelName(agent, providers);
+    const workerMatch = multiWorkers && agent.role === 'worker' ? /^worker-(\d+)$/.exec(agent.handle) : null;
+    const seatBadge = workerMatch ? `#${workerMatch[1]}` : undefined;
+    return <RosterMember key={agent.handle} agent={agent} displayName={displayName} seatBadge={seatBadge} active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
   };
 
   const renderSection = (label: string, count: number, children: React.ReactNode, first = false) => (
@@ -381,29 +407,39 @@ const SubAgentCard = memo(function SubAgentCard({handle, runId, provider, name, 
       </>}
     </Hoverable>
     <View style={styles.agentCardBody}>
-      {messages.map((message, index) => <View key={message.id} style={index > 0 ? styles.entryDivider : undefined}>
-        <Entry message={message} reader={handle} onOpenFile={onOpenFile} />
-      </View>)}
+      {messages.map((message, index) => {
+        const isReview = message.kind === 'review';
+        const reviewBorder = isReview ? (message.verdict === 'pass' ? colors.pass : colors.fail) : undefined;
+        return <View key={message.id} style={[
+          index > 0 && styles.entryDivider,
+          isReview && [styles.threadReviewBox, {borderLeftColor: reviewBorder}],
+        ]}>
+          <Entry message={message} reader={handle} onOpenFile={onOpenFile} />
+        </View>;
+      })}
     </View>
   </View>;
 });
 
 /** Every sub-agent's thread for one delegated run, each in its own card. */
-const ThreadsView = memo(function ThreadsView({run, agents, activity, paused, onBack, onSelectAgent, onOpenFile, onDismiss}: {
-  run: Run; agents: Agent[]; activity: Record<string, Activity>; paused?: boolean;
+const ThreadsView = memo(function ThreadsView({run, agents, providers, activity, paused, onBack, onSelectAgent, onOpenFile, onDismiss}: {
+  run: Run; agents: Agent[]; providers: Provider[]; activity: Record<string, Activity>; paused?: boolean;
   onBack: () => void; onSelectAgent: (handle: string, runId: string) => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const cards = useMemo(() => subAgents(run).map(handle => {
     const written = run.messages.find(message => message.from === handle)?.author;
     const agent = agents.find(item => item.handle === handle);
+    const name = written
+      ? authorModelName(written, handle, agents, providers)
+      : (agent ? agentModelName(agent, providers) : roleLabel(handle));
     return {
       handle,
       provider: written?.provider ?? agent?.provider ?? null,
-      name: written?.name ?? agent?.name ?? roleLabel(handle),
+      name,
       messages: thread(run, handle),
     };
-  }), [run, agents]);
+  }), [run, agents, providers]);
   return <>
     <View style={styles.top}>
       <View style={styles.backTitle}>
@@ -424,7 +460,7 @@ const ThreadsView = memo(function ThreadsView({run, agents, activity, paused, on
   </>;
 });
 
-/** One agent: its name, role, full model/effort summary, and high-level messages (with optional activity log). */
+/** One agent: its model name, role tag, effort, and full interleaved thread + tool activity log. */
 const AgentView = memo(function AgentView({handle, run, agents, providers, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
   handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; doingLabel?: string; steps: StepsSource;
   paused?: boolean; backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
@@ -433,8 +469,10 @@ const AgentView = memo(function AgentView({handle, run, agents, providers, doing
   const agent = agents.find(item => item.handle === handle);
   const written = run?.messages.find(message => message.from === handle)?.author;
   const provider = written?.provider ?? agent?.provider ?? null;
-  const displayName = agent?.name ?? written?.name ?? roleLabel(handle);
-  const summary = agent ? agentSummary(agent, providers) : (written?.name ?? roleLabel(handle));
+  const displayName = written
+    ? authorModelName(written, handle, agents, providers)
+    : (agent ? agentModelName(agent, providers) : roleLabel(handle));
+  const effort = agent ? agentEffortLabel(agent, providers) : null;
 
   return <>
     <View style={styles.top}>
@@ -446,7 +484,7 @@ const AgentView = memo(function AgentView({handle, run, agents, providers, doing
             <Text selectable={false} numberOfLines={1} style={styles.title}>{displayName}</Text>
             <View style={styles.roleTag}><Text selectable={false} style={styles.roleTagText}>{roleLabel(handle)}</Text></View>
           </View>
-          <Text selectable={false} numberOfLines={1} style={styles.agentHeaderSub}>{summary}</Text>
+          {effort ? <Text selectable={false} numberOfLines={1} style={styles.agentHeaderSub}>{effort}</Text> : null}
         </View>
       </View>
       <View style={styles.topActions}>
@@ -489,141 +527,201 @@ function EntryCopyButton({body, label, onKeepVisible}: {body: string; label: str
   </Pressable>;
 }
 
-/** One message of a thread: a line saying what it is, with the reviewer's verdict marked, and under it what was written. */
+/** One message of a thread: a line saying what it is, with reviews highlighted by a distinct badge and verdict pill. */
 const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Message; reader: string; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const [keepCopy, setKeepCopy] = useState(false);
   const said = caption(message, reader);
   const body = threadBody(message);
+  const isReview = message.kind === 'review';
+  const passed = message.verdict === 'pass';
   const failed = said.tone === 'error';
   const showCopy = !!body && (hovered || keepCopy);
+  const reviewTarget = isReview && reader === 'reviewer' && message.to[0] ? ` · ${roleLabel(message.to[0])}` : '';
   return <View {...hoverProps(setHovered)} style={styles.entry}>
     <View style={styles.entryHead}>
-      <View style={styles.entryHeadTitle}>
-        {said.tone === 'plain' ? null
-          : <Icon name={said.tone === 'pass' ? 'circleCheck' : 'circleAlert'} size={13} stroke={2}
-            color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
-        <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
-      </View>
+      {isReview ? (
+        <View style={styles.entryHeadTitle}>
+          <Icon name={passed ? 'shieldCheck' : 'circleAlert'} size={14} stroke={2} color={passed ? colors.pass : colors.fail} />
+          <Text selectable={false} numberOfLines={1} style={styles.reviewHeading}>{`Review${reviewTarget}`}</Text>
+          <View style={[styles.verdictPill, {backgroundColor: passed ? colors.passTint : colors.failTint}]}>
+            <Text selectable={false} style={[styles.verdictPillText, {color: passed ? colors.pass : colors.fail}]}>
+              {passed ? 'Passed' : 'Sent back'}
+            </Text>
+          </View>
+        </View>
+      ) : (
+        <View style={styles.entryHeadTitle}>
+          {said.tone === 'plain' ? null
+            : <Icon name={said.tone === 'pass' ? 'circleCheck' : 'circleAlert'} size={13} stroke={2}
+              color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
+          <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
+        </View>
+      )}
       {showCopy ? <EntryCopyButton body={body} label={said.text} onKeepVisible={setKeepCopy} /> : null}
     </View>
     {body ? <Markdown body={body} style={failed ? styles.bodyFailed : styles.body} onFilePress={onOpenFile} /> : null}
   </View>;
 });
 
-/**
- * Loads one agent's low-level tool steps ONLY when `enabled` is true (opt-in activity log), batching incoming
- * live steps every 250ms so bursts never thrash layout or freeze the UI.
- */
-function useSteps(source: StepsSource, runId: string, handle: string, enabled: boolean): {steps: Step[]; loading: boolean} {
-  const [steps, setSteps] = useState<Step[]>(EMPTY_STEPS);
-  const [loading, setLoading] = useState(false);
-  useEffect(() => {
-    if (!enabled) {
-      setSteps(EMPTY_STEPS);
-      setLoading(false);
-      return;
+function mergeSteps(existing: Step[], incoming: Step[]): Step[] {
+  if (!incoming.length) return existing;
+  if (!existing.length) return incoming;
+  const byId = new Map<number, Step>();
+  for (let i = 0; i < existing.length; i++) byId.set(existing[i].id, existing[i]);
+  let changed = false;
+  for (let i = 0; i < incoming.length; i++) {
+    const step = incoming[i];
+    if (!byId.has(step.id)) {
+      byId.set(step.id, step);
+      changed = true;
     }
+  }
+  if (!changed) return existing;
+  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+}
+
+/**
+ * Loads an agent's tool steps by default from the tail (`STEP_PAGE` at a time), hydrating instantly from the client
+ * LRU cache, subscribing to the scoped live stream on the engine socket, and loading earlier pages on demand.
+ */
+function useSteps(source: StepsSource, runId: string, handle: string): {
+  steps: Step[]; loading: boolean; hasMore: boolean; loadingEarlier: boolean; loadEarlier: () => void;
+} {
+  const initial = source.cached?.(runId, handle) ?? null;
+  const [steps, setSteps] = useState<Step[]>(() => initial?.steps ?? EMPTY_STEPS);
+  const [hasMore, setHasMore] = useState<boolean>(() => initial?.hasMore ?? false);
+  const [loading, setLoading] = useState<boolean>(() => !initial);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const stepsRef = useRef(steps);
+  stepsRef.current = steps;
+  const hasMoreRef = useRef(hasMore);
+  hasMoreRef.current = hasMore;
+
+  useEffect(() => {
     let wanted = true;
+    const hit = source.cached?.(runId, handle) ?? null;
+    if (hit) {
+      stepsRef.current = hit.steps;
+      hasMoreRef.current = hit.hasMore;
+      setSteps(hit.steps);
+      setHasMore(hit.hasMore);
+      setLoading(false);
+    } else {
+      stepsRef.current = EMPTY_STEPS;
+      hasMoreRef.current = false;
+      setSteps(EMPTY_STEPS);
+      setHasMore(false);
+      setLoading(true);
+    }
+    setLoadingEarlier(false);
+
+    source.watch?.({runId, handle});
+
     const queued: Step[] = [];
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
-    const add = (more: Step[]) => {
-      if (!more.length) return;
-      setSteps(have => {
-        if (!have.length) return more;
-        if (more.length === 1) {
-          const id = more[0].id;
-          for (let i = have.length - 1; i >= 0; i--) if (have[i].id === id) return have;
-          return [...have, more[0]];
-        }
-        const seen = new Set<number>();
-        for (let i = 0; i < have.length; i++) seen.add(have[i].id);
-        let fresh: Step[] | null = null;
-        for (let i = 0; i < more.length; i++) {
-          const step = more[i];
-          if (seen.has(step.id)) continue;
-          seen.add(step.id);
-          if (!fresh) fresh = [];
-          fresh.push(step);
-        }
-        return fresh ? [...have, ...fresh] : have;
-      });
+    const apply = (next: Step[], nextHasMore: boolean) => {
+      stepsRef.current = next;
+      hasMoreRef.current = nextHasMore;
+      setSteps(next);
+      setHasMore(nextHasMore);
+      source.cache?.(runId, handle, next, nextHasMore);
     };
     const flush = () => {
       flushTimer = null;
       if (!wanted || !queued.length) return;
       const batch = queued.splice(0, queued.length);
-      add(batch);
+      const next = mergeSteps(stepsRef.current, batch);
+      if (next !== stepsRef.current) apply(next, hasMoreRef.current);
     };
     const off = source.listen(step => {
       if (step.runId !== runId || step.handle !== handle) return;
       queued.push(step);
-      if (flushTimer === null) flushTimer = setTimeout(flush, 250);
+      if (flushTimer === null) flushTimer = setTimeout(flush, 150);
     });
-    setLoading(true);
-    source.load(runId, handle).then(kept => {
+
+    source.load(runId, handle, {limit: STEP_PAGE + 1}).then(raw => {
       if (!wanted) return;
-      add(kept);
+      const fetchedHasMore = raw.length > STEP_PAGE;
+      const page = fetchedHasMore ? raw.slice(raw.length - STEP_PAGE) : raw;
+      const existing = stepsRef.current;
+      // If more than a full page arrived while this agent wasn't open, reset to the contiguous tail so there is never a gap.
+      const gapped = existing.length > 0 && page.length > 0 && fetchedHasMore && existing[existing.length - 1].id < page[0].id;
+      const base = gapped ? page : mergeSteps(existing, page);
+      const liveBatch = queued.splice(0, queued.length);
+      const merged = mergeSteps(base, liveBatch);
+      const nextHasMore = gapped ? fetchedHasMore : (hasMoreRef.current || fetchedHasMore);
+      apply(merged, nextHasMore);
       setLoading(false);
     }, () => {
       if (wanted) setLoading(false);
     });
+
     return () => {
       wanted = false;
       off();
+      source.watch?.(null);
       if (flushTimer !== null) clearTimeout(flushTimer);
     };
-  }, [source, runId, handle, enabled]);
-  return {steps, loading};
+  }, [source, runId, handle]);
+
+  const loadEarlier = useCallback(() => {
+    const oldest = stepsRef.current[0]?.id;
+    if (loadingEarlier || oldest === undefined) return;
+    setLoadingEarlier(true);
+    source.load(runId, handle, {limit: STEP_PAGE + 1, beforeId: oldest}).then(raw => {
+      const olderHasMore = raw.length > STEP_PAGE;
+      const page = olderHasMore ? raw.slice(raw.length - STEP_PAGE) : raw;
+      const next = mergeSteps(stepsRef.current, page);
+      stepsRef.current = next;
+      hasMoreRef.current = olderHasMore;
+      setSteps(next);
+      setHasMore(olderHasMore);
+      source.cache?.(runId, handle, next, olderHasMore);
+      setLoadingEarlier(false);
+    }, () => {
+      setLoadingEarlier(false);
+    });
+  }, [source, runId, handle, loadingEarlier]);
+
+  return {steps, loading, hasMore, loadingEarlier, loadEarlier};
 }
 
 /**
- * One agent's summary in a run: opens immediately from its high-level messages (tasks, reports, reviews) without
- * fetching or mounting hundreds of raw tool steps. Low-level tool steps are loaded lazily on demand, paginated.
+ * One agent's full details in a run: its messages (tasks, reports, reviews) interleaved with its tool activity log
+ * by default, hydrated from cache and tail-paginated so opening any agent stays fast.
  */
 const AgentLog = memo(function AgentLog({run, handle, doingLabel, steps: source, paused, onOpenFile}: {
   run: Run; handle: string; doingLabel?: string; steps: StepsSource; paused?: boolean; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [showSteps, setShowSteps] = useState(false);
-  const [visibleSteps, setVisibleSteps] = useState(STEP_PAGE);
-  const {steps, loading: loadingSteps} = useSteps(source, run.id, handle, showSteps);
-  const hiddenCount = showSteps && steps.length > visibleSteps ? steps.length - visibleSteps : 0;
-  const displayedSteps = useMemo(
-    () => (showSteps ? (hiddenCount > 0 ? steps.slice(hiddenCount) : steps) : EMPTY_STEPS),
-    [showSteps, steps, hiddenCount],
-  );
+  const {steps, loading, hasMore, loadingEarlier, loadEarlier} = useSteps(source, run.id, handle);
   const items = useMemo(
-    () => (handle === 'lead' ? leadLog(run, displayedSteps) : agentLog(run, handle, displayedSteps)),
-    [run, handle, displayedSteps],
+    () => (handle === 'lead' ? leadLog(run, steps) : agentLog(run, handle, steps)),
+    [run, handle, steps],
   );
-  const toggleSteps = useCallback(() => {
-    setShowSteps(open => {
-      if (!open) setVisibleSteps(STEP_PAGE);
-      return !open;
-    });
-  }, []);
-  const showEarlier = useCallback(() => setVisibleSteps(count => count + STEP_PAGE), []);
 
-  if (!items.length && !doingLabel && !showSteps) {
+  if (!items.length && !doingLabel && !loading) {
     return <View style={styles.emptyAgent}>
       <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this run.</Text>
-      <Hoverable accessibilityRole="button" accessibilityLabel="Show activity log" onPress={toggleSteps}
-        style={({hovered, pressed}) => [styles.logToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-        <Text selectable={false} style={styles.logToggleText}>Show activity log</Text>
-      </Hoverable>
     </View>;
   }
-  return <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" follow={!!doingLabel} contentContainerStyle={[styles.content, styles.log]}>
-    {hiddenCount > 0 ? (
-      <Hoverable accessibilityRole="button" accessibilityLabel={`Show earlier steps, ${hiddenCount} more`} onPress={showEarlier}
+  return <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" startAtEnd follow={!!doingLabel} contentContainerStyle={[styles.content, styles.log]}>
+    {hasMore ? (
+      <Hoverable accessibilityRole="button" accessibilityLabel="Show earlier steps" disabled={loadingEarlier} onPress={loadEarlier}
         style={({hovered, pressed}) => [styles.logToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-        <Text selectable={false} style={styles.logToggleText}>{`Show earlier steps (${hiddenCount} more)`}</Text>
+        <Text selectable={false} style={styles.logToggleText}>{loadingEarlier ? 'Loading earlier steps…' : 'Show earlier steps'}</Text>
       </Hoverable>
     ) : null}
     {items.map(item => (item.type === 'message'
-      ? <View key={item.message.id} style={styles.logEntryCard}>
+      ? <View key={item.message.id} style={[
+        styles.logEntryCard,
+        item.message.kind === 'review' && [
+          styles.reviewEntryCard,
+          {borderLeftColor: item.message.verdict === 'pass' ? colors.pass : colors.fail},
+        ],
+      ]}>
         <Entry message={item.message} reader={handle} onOpenFile={onOpenFile} />
       </View>
       : <View key={item.key} style={styles.work}>
@@ -633,16 +731,6 @@ const AgentLog = memo(function AgentLog({run, handle, doingLabel, steps: source,
       <Pulse paused={paused} />
       <Text selectable={false} numberOfLines={1} style={styles.nowText}>{doingLabel}</Text>
     </View> : null}
-    <View style={styles.logFooter}>
-      <Hoverable accessibilityRole="button" accessibilityLabel={showSteps ? 'Hide activity log' : 'Show activity log'} onPress={toggleSteps}
-        style={({hovered, pressed}) => [styles.logToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-        <Text selectable={false} style={styles.logToggleText}>
-          {showSteps ? 'Hide activity log' : 'Show activity log'}
-        </Text>
-      </Hoverable>
-      {showSteps && loadingSteps && !steps.length ? <Text selectable={false} style={styles.logFooterHint}>Loading…</Text> : null}
-      {showSteps && !loadingSteps && !steps.length ? <Text selectable={false} style={styles.logFooterHint}>No tool steps recorded.</Text> : null}
-    </View>
   </FadingScroll>;
 });
 
@@ -733,7 +821,9 @@ const useStyles = themed(colors => StyleSheet.create({
   sectionTitle: {fontSize: 11, lineHeight: 14, fontWeight: '600', letterSpacing: 0.5, color: colors.muted, textTransform: 'uppercase'},
   member: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 6, borderRadius: 8},
   memberBody: {flex: 1, minWidth: 0, justifyContent: 'center', gap: 1},
+  memberNameRow: {flexDirection: 'row', alignItems: 'baseline', gap: 5, minWidth: 0},
   memberName: {fontSize: 14, lineHeight: 19, fontWeight: '600', color: colors.text, flexShrink: 1},
+  memberSeat: {fontSize: 11.5, lineHeight: 16, fontWeight: '500', color: colors.faint, flexShrink: 0},
   memberActivityRow: {flexDirection: 'row', alignItems: 'center', gap: 5, minWidth: 0},
   memberActivityActive: {fontSize: 12, lineHeight: 16, color: colors.secondary, flexShrink: 1},
   memberActivity: {fontSize: 12, lineHeight: 16, color: colors.muted, flexShrink: 1},
@@ -760,12 +850,17 @@ const useStyles = themed(colors => StyleSheet.create({
   entryCopy: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 6, height: 20, borderRadius: 5, flexShrink: 0},
   entryCopyText: {fontSize: 11, fontWeight: '500', color: colors.muted},
   caption: {fontSize: 12, lineHeight: 16, color: colors.muted, flexShrink: 1},
+  reviewHeading: {fontSize: 12.5, lineHeight: 17, fontWeight: '600', color: colors.text, flexShrink: 1},
+  verdictPill: {borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1.5, flexShrink: 0},
+  verdictPillText: {fontSize: 11, lineHeight: 14, fontWeight: '600'},
+  threadReviewBox: {borderLeftWidth: 3, paddingLeft: 10, paddingVertical: 2},
   body: {fontSize: 13.5, lineHeight: 20},
   bodyFailed: {fontSize: 13.5, lineHeight: 20, color: colors.danger},
   content: {paddingHorizontal: 12, paddingTop: 12, paddingBottom: 30, gap: 12},
   log: {gap: 12},
   logEntryCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 11, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline,
     paddingHorizontal: 12, paddingVertical: 10, overflow: 'hidden'},
+  reviewEntryCard: {borderLeftWidth: 3, borderColor: colors.inputBorder},
   work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
   tool: {gap: 3, minWidth: 0, maxWidth: '100%'},
   node: {position: 'absolute', left: -20.5, top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
