@@ -1016,15 +1016,33 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 // One word with the prompt in it, so a prompt that starts with a dash is not read as an option.
                 add(&[&format!("--single={}", turn.prompt), "--output-format", "streaming-json"]);
             } else {
+                // Avoid exceeding OS command-line argument limits (ARG_MAX) when multi-megabyte screenshots are attached.
                 let mut blocks = Vec::with_capacity(turn.images.len() + 1);
+                let mut encoded_bytes = 0usize;
+                let mut too_large = false;
                 for image in turn.images {
                     let data = encode_image(image)?;
+                    encoded_bytes += data.len();
+                    if encoded_bytes > 180_000 {
+                        too_large = true;
+                        break;
+                    }
                     blocks.push(json!({"type": "image", "data": data, "mimeType": image.media_type}));
                 }
-                if !turn.prompt.trim().is_empty() {
-                    blocks.push(json!({"type": "text", "text": turn.prompt}));
+                if too_large {
+                    let list = turn.images.iter().map(|image| format!("- {}", image.path)).collect::<Vec<_>>().join("\n");
+                    let prompt = if turn.prompt.trim().is_empty() {
+                        format!("Attached image(s):\n{list}")
+                    } else {
+                        format!("{}\n\nAttached image(s):\n{list}", turn.prompt)
+                    };
+                    add(&[&format!("--single={prompt}"), "--output-format", "streaming-json"]);
+                } else {
+                    if !turn.prompt.trim().is_empty() {
+                        blocks.push(json!({"type": "text", "text": turn.prompt}));
+                    }
+                    add(&["--prompt-json", &Value::Array(blocks).to_string(), "--output-format", "streaming-json"]);
                 }
-                add(&["--prompt-json", &Value::Array(blocks).to_string(), "--output-format", "streaming-json"]);
             }
             // Headless, it refuses whatever would need a yes, so it is told to approve what its sandbox lets through.
             match turn.access {

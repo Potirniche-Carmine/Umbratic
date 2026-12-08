@@ -362,7 +362,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
       <View style={styles.chatPane}>
         {workstream
           ? <Chat workstream={workstream} messages={messages} runs={runs} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
-            onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} />
+            onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={actions.readImage} />
           : <View style={styles.centered}>
             <Text style={styles.quiet}>No workstreams yet.</Text>
             <Button label="New workstream" primary onPress={onNewWorkstream} style={styles.firstButton} />

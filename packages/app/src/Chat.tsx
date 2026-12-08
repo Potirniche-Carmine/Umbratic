@@ -1,14 +1,16 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Hoverable} from './controls';
-import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
+import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
-import {useViewport} from './Portal';
-import type {Activity, Agent, Message, Workstream} from './protocol';
+import {Portal, useViewport} from './Portal';
+import {useEscape} from './escape';
+import {Backdrop} from './Menu';
+import type {Activity, Agent, Message, MessageImage, Workstream} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment, type Run} from './runs';
 import {roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
@@ -130,9 +132,58 @@ function MessageCopyButton({body, onKeepVisible, floating}: {
  * `last` say where the thread's line begins and ends. `answer` is what the person wrote back next, or null when they
  * have not yet.
  */
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, person, asked, answer, onChoose, onOpenAgent, onOpenFile}: {
+const webImageCache = new Map<string, string>();
+const MAX_WEB_IMAGE_CACHE = 64;
+
+function ImageLightboxBody({uri, onClose}: {uri: string; onClose: () => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const viewport = useViewport();
+  useEscape(onClose, true);
+  const maxW = Math.max(240, viewport.width - 96);
+  const maxH = Math.max(240, viewport.height - 96);
+  return <>
+    <Backdrop label="Close image preview" onPress={onClose} style={{backgroundColor: colors.backdrop}} />
+    <View pointerEvents="box-none" style={styles.lightboxWrap}>
+      <View style={[styles.lightboxCard, {maxWidth: maxW, maxHeight: maxH}]}>
+        <Image source={{uri}} style={{width: maxW - 24, height: maxH - 24}} resizeMode="contain" />
+        <Hoverable accessibilityRole="button" accessibilityLabel="Close image preview" onPress={onClose} hitSlop={8}
+          style={({hovered, pressed}) => [styles.lightboxClose, {backgroundColor: colors.raised}, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          <Icon name="close" color={colors.text} size={15} />
+        </Hoverable>
+      </View>
+    </View>
+  </>;
+}
+
+const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}: {
+  image: MessageImage; onReadImage?: (path: string) => Promise<string>; onPreview?: (uri: string) => void;
+}) {
+  const styles = useStyles();
+  const [uri, setUri] = useState<string | null>(() => (web ? (webImageCache.get(image.path) ?? null) : `file://${encodeURI(image.path)}`));
+  useEffect(() => {
+    if (!web) { setUri(`file://${encodeURI(image.path)}`); return; }
+    const cached = webImageCache.get(image.path);
+    if (cached) { setUri(cached); return; }
+    if (!onReadImage) return;
+    let cancelled = false;
+    onReadImage(image.path).then(dataUrl => {
+      if (webImageCache.size >= MAX_WEB_IMAGE_CACHE) webImageCache.clear();
+      webImageCache.set(image.path, dataUrl);
+      if (!cancelled) setUri(dataUrl);
+    }, () => {});
+    return () => { cancelled = true; };
+  }, [image.path, onReadImage]);
+  if (!uri) return <View style={styles.thumb} />;
+  return <Hoverable accessibilityRole="button" accessibilityLabel="View attached image" onPress={() => onPreview?.(uri)}
+    style={({pressed}) => [styles.thumbPress, pressed && {opacity: 0.8}]}>
+    <Image source={{uri}} style={styles.thumb} resizeMode="cover" />
+  </Hoverable>;
+});
+
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, person, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
   message: Message; head: boolean; first: boolean; last: boolean; userName?: string; person: string; asked: AskedQuestion; answer: string | null;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
+  onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (uri: string) => void;
 }) {
   const styles = useStyles();
   const [hovered, setHovered] = useState(false);
@@ -159,7 +210,12 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
       </> : (message.kind === 'error'
         ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
-        : <Markdown body={message.body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />)}
+        : (message.body ? <Markdown body={message.body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null))}
+      {message.images?.length ? (
+        <View style={[styles.thumbs, !!message.body && styles.thumbsAfter]}>
+          {message.images.map((image, index) => <MessageThumb key={`${image.path}-${index}`} image={image} onReadImage={onReadImage} onPreview={onPreviewImage} />)}
+        </View>
+      ) : null}
     </View>
   </View>;
 });
@@ -221,15 +277,17 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstream, messages, runs: precomputedRuns, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile}: {
+export const Chat = memo(function Chat({workstream, messages, runs: precomputedRuns, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
   workstream: Workstream | null; messages: Message[]; runs?: Run[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
 }) {
   const styles = useStyles();
   const viewport = useViewport();
   const scroll = useRef<ScrollView>(null);
   const atBottom = useRef(true);
+  const [previewUri, setPreviewUri] = useState<string | null>(null);
+  const closePreview = useCallback(() => setPreviewUri(null), []);
   const agents = workstream?.team.agents ?? [];
   const working = !!workstream?.working;
   const person = userName?.trim() || 'You';
@@ -311,7 +369,7 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
           if (block.type === 'message') {
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
               userName={userName} person={person} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
-              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />;
+              onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreviewUri} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
           return <View key={block.key} style={styles.steps}>
@@ -325,6 +383,7 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
         })}
       </View>)}
     </View>
+    {previewUri ? <Portal><ImageLightboxBody uri={previewUri} onClose={closePreview} /></Portal> : null}
   </ScrollView>;
 });
 
@@ -346,6 +405,15 @@ const useStyles = themed(colors => StyleSheet.create({
   floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
+  thumbs: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
+  thumbsAfter: {marginTop: 8},
+  thumbPress: {borderRadius: 8},
+  thumb: {width: 80, height: 80, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
+  lightboxWrap: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', padding: 32},
+  lightboxCard: {position: 'relative', borderRadius: 12, padding: 12, backgroundColor: colors.menu, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
+    shadowColor: colors.shadow, shadowOpacity: 0.25, shadowRadius: 24, shadowOffset: {width: 0, height: 10}},
+  lightboxClose: {position: 'absolute', top: 10, right: 10, width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
   askAfter: {marginTop: 14},
   choices: {width: '100%', maxWidth: 620, marginTop: 10, borderRadius: 12, overflow: 'hidden',

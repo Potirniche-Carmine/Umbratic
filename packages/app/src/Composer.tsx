@@ -1,5 +1,5 @@
 import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
+import {Animated, Easing, Image, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {AvatarStack, CircleFill} from './Avatar';
 import {ContextRing} from './ContextRing';
 import {themed, useTheme} from './theme';
@@ -12,7 +12,7 @@ import {continueMarkdownList} from './listEdit';
 import {MenuRow, MenuRule, PopoverSheet, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
-import type {Provider, Skill, TeamChoice, Workstream} from './protocol';
+import type {ImageAttachment, Provider, Skill, TeamChoice, Workstream} from './protocol';
 import {teamPillProviders} from './team';
 import {TeamEditor} from './TeamEditor';
 
@@ -33,7 +33,7 @@ export type ComposerProps = {
   autoFocus?: boolean;
   /** Tooltips, with the shortcuts as they are now. */
   tips: {send: string; stop: string; team: string};
-  onSend: (body: string) => void; onStop: () => void; onSetTeam: (team: TeamChoice) => void;
+  onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void; onSetTeam: (team: TeamChoice) => void;
   /** Opens the folder browser on files; `insert` puts the chosen path in the draft. */
   onPickFile: (insert: (relative: string) => void) => void;
   /** Opens the folder browser on folders; `insert` puts the chosen path in the draft. */
@@ -53,6 +53,36 @@ export type ComposerProps = {
   /** The team editor or context menu opened or closed: while open, shortcuts are held. */
   onTeamEditor?: (open: boolean) => void;
 };
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|tiff?)$/i;
+const MACOS_PASTED_TYPES: ('image' | 'fileUrl' | 'string')[] = ['image', 'fileUrl', 'string'];
+
+function isImagePasteFile(file: {type?: string; uri?: string}): boolean {
+  if (file.type?.startsWith('image/')) return true;
+  if (!file.uri) return false;
+  return file.uri.startsWith('data:image/') || IMAGE_EXT_RE.test(file.uri);
+}
+
+function previewUri(uri: string): string {
+  if (uri.startsWith('data:') || uri.startsWith('file://') || uri.startsWith('http://') || uri.startsWith('https://')) return uri;
+  if (uri.startsWith('/')) return `file://${encodeURI(uri)}`;
+  return uri;
+}
+
+const ComposerThumb = memo(function ComposerThumb({uri, onRemove}: {uri: string; onRemove: () => void}) {
+  const {colors} = useTheme();
+  const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  return <View {...hoverProps(setHovered)} style={styles.thumbWrap}>
+    <Image source={{uri: previewUri(uri)}} style={styles.thumb} resizeMode="cover" />
+    {hovered ? (
+      <Hoverable accessibilityRole="button" accessibilityLabel="Remove image" hitSlop={4} onPress={onRemove}
+        style={({pressed}) => [styles.thumbRemove, {backgroundColor: colors.ink}, pressed && {opacity: 0.75}]}>
+        <Icon name="close" color={colors.onInk} size={11} stroke={2.4} />
+      </Hoverable>
+    ) : null}
+  </View>;
+});
 
 function joinSpeech(base: string, spoken: string): string {
   if (!spoken) return base;
@@ -202,6 +232,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [teamAnchor, setTeamAnchor] = useState<Rect | null>(null);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
   const [contextOpen, setContextOpen] = useState(false);
+  const [images, setImages] = useState<(ImageAttachment & {id: number})[]>([]);
+  const nextImageId = useRef(0);
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
   const input = useRef<TextInput>(null);
   const box = useRef<View>(null);
   const plus = useRef<View>(null);
@@ -410,31 +444,117 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       dictationFinalRef.current = '';
       dictationInterimRef.current = '';
     }
-    const edited = continueMarkdownList(draftRef.current, text, caretRef.current);
+    const prev = draftRef.current;
+    const edited = continueMarkdownList(prev, text, caretRef.current);
     if (edited) {
       draftRef.current = edited.text;
+      caretRef.current = edited.cursor;
+      selectionRef.current = {start: edited.cursor, end: edited.cursor};
       setDraft(edited.text);
       if (edited.cursor !== edited.text.length) applyCursor(edited.cursor);
-      else caretRef.current = edited.cursor;
       return;
     }
     draftRef.current = text;
+    // Keep caret/selection refs synchronized immediately during fast typing so an immediate Shift+Enter splits at the true caret.
+    const sel = selectionRef.current;
+    if (sel.start === sel.end) {
+      const delta = text.length - prev.length;
+      if (sel.start === prev.length && delta >= 0 && text.startsWith(prev)) {
+        const end = text.length;
+        caretRef.current = end;
+        selectionRef.current = {start: end, end};
+      } else {
+        const nextPos = Math.max(0, Math.min(text.length, sel.start + delta));
+        caretRef.current = nextPos;
+        selectionRef.current = {start: nextPos, end: nextPos};
+      }
+    } else if (text.length < sel.end) {
+      const clamped = Math.min(text.length, sel.start);
+      caretRef.current = clamped;
+      selectionRef.current = {start: clamped, end: clamped};
+    }
     setDraft(text);
   };
 
+  const appendImages = useCallback((added: ImageAttachment[]) => {
+    if (!added.length) return;
+    setImages(prev => [...prev, ...added.map(img => ({...img, id: ++nextImageId.current}))]);
+  }, []);
+
+  const removeImage = useCallback((id: number) => {
+    setImages(prev => prev.filter(item => item.id !== id));
+  }, []);
+
+  const handleNativePaste = useCallback((event: {nativeEvent: {dataTransfer: {files: {type: string; uri: string}[]}}}) => {
+    const files = event.nativeEvent?.dataTransfer?.files ?? [];
+    const pasted = files.filter(isImagePasteFile).map(file => ({
+      uri: file.uri,
+      mediaType: file.type?.startsWith('image/') ? file.type : undefined,
+    }));
+    if (pasted.length) appendImages(pasted);
+  }, [appendImages]);
+
+  useEffect(() => {
+    if (!web) return;
+    const node = input.current as unknown as {
+      addEventListener?: (type: string, listener: (e: Event) => void) => void;
+      removeEventListener?: (type: string, listener: (e: Event) => void) => void;
+    } | null;
+    if (!node?.addEventListener || !node?.removeEventListener) return;
+    const onDomPaste = (raw: Event) => {
+      const event = raw as unknown as {
+        clipboardData?: {items?: ArrayLike<{kind?: string; type?: string; getAsFile?: () => File | null}>; files?: ArrayLike<File>};
+        preventDefault?: () => void;
+      };
+      const data = event.clipboardData;
+      if (!data) return;
+      const files: File[] = [];
+      if (data.items) {
+        for (let i = 0; i < data.items.length; i++) {
+          const item = data.items[i];
+          if (item?.kind === 'file' && item.type?.startsWith('image/')) {
+            const file = item.getAsFile?.();
+            if (file) files.push(file);
+          }
+        }
+      } else if (data.files) {
+        for (let i = 0; i < data.files.length; i++) {
+          const file = data.files[i];
+          if (file?.type?.startsWith('image/')) files.push(file);
+        }
+      }
+      if (!files.length) return;
+      event.preventDefault?.();
+      files.forEach(file => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') {
+            appendImages([{uri: reader.result, mediaType: file.type || undefined}]);
+          }
+        };
+        reader.readAsDataURL(file);
+      });
+    };
+    node.addEventListener('paste', onDomPaste);
+    return () => node.removeEventListener?.('paste', onDomPaste);
+  }, [appendImages]);
+
   const send = () => {
     const body = draftRef.current.replace(/\r\n?/g, '\n').trim();
-    if (!body) return;
+    const attached = imagesRef.current.map(({uri, mediaType}) => (mediaType ? {uri, mediaType} : {uri}));
+    if (!body && attached.length === 0) return;
     stopDictation();
     sent.current = true;
     draftRef.current = '';
     caretRef.current = 0;
     selectionRef.current = {start: 0, end: 0};
     pendingWebCursorRef.current = null;
+    imagesRef.current = [];
     setSelection(undefined);
     setDraft('');
+    setImages([]);
     setHeight(MIN_HEIGHT);
-    onSend(body);
+    onSend(body, attached.length ? attached : undefined);
     setTimeout(() => { sent.current = false; }, 100);
   };
 
@@ -546,7 +666,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const dictateAvailable = canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const working = workstream.working;
-  const empty = !draft.trim();
+  const empty = !draft.trim() && images.length === 0;
   const wideEnoughToResizeX = maxBoxWidth > MIN_COMPOSER_WIDTH + 20;
 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
@@ -559,6 +679,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight, cursorStyle('col-resize')]}>
         <SideGrip active={sideHovered === 'right' || resizingX === 'right'} />
       </View>}
+      {images.length > 0 && (
+        <View style={styles.thumbs}>
+          {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onRemove={() => removeImage(item.id)} />)}
+        </View>
+      )}
       <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder="Message the lead…"
         placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
         accessibilityLabel="Message to the lead"
@@ -570,6 +695,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         }}
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         onKeyPress={onKeyPress} {...desktopKeys}
+        {...(macos ? {pastedTypes: MACOS_PASTED_TYPES, onPaste: handleNativePaste} : {})}
         scrollEnabled={desktop || shownHeight >= MAX_HEIGHT}
         style={[styles.text, styles.input, desktop ? styles.inputDesktop : {height: shownHeight}]} />
       <View style={styles.row}>
@@ -640,6 +766,10 @@ const useStyles = themed(colors => StyleSheet.create({
   sideRight: {right: -5},
   sideGrip: {width: 3, height: 24, borderRadius: 1.5, backgroundColor: colors.muted},
   text: {fontSize: 15, lineHeight: LINE, color: colors.text},
+  thumbs: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginHorizontal: 12, marginBottom: 8},
+  thumbWrap: {width: 56, height: 56, position: 'relative'},
+  thumb: {width: 56, height: 56, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
+  thumbRemove: {position: 'absolute', top: -5, right: -5, width: 18, height: 18, borderRadius: 9, alignItems: 'center', justifyContent: 'center', zIndex: 2},
   input: {marginTop: 0, marginHorizontal: 12, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
     backgroundColor: 'transparent', borderWidth: 0},
   inputDesktop: {minHeight: MIN_HEIGHT, maxHeight: MAX_HEIGHT},

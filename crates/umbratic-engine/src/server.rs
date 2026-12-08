@@ -22,8 +22,8 @@ use tower_http::services::ServeDir;
 use crate::engine::Engine;
 use crate::link::Key;
 
-/// The longest frame the interface may send: a message with what the person pasted into it.
-const LONGEST_FRAME: usize = 8 << 20;
+/// The longest frame the interface may send: a message with pasted screenshots or large text.
+const LONGEST_FRAME: usize = 64 << 20;
 /// How long a new connection has to say its opening line.
 const OPENING: Duration = Duration::from_secs(10);
 

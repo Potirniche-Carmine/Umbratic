@@ -774,12 +774,18 @@ impl Store {
         std::fs::create_dir_all(&dir).map_err(|error| format!("Could not store image: {error}."))?;
         let mut saved = Vec::with_capacity(attachments.len());
         for attachment in attachments {
-            let (bytes, media_type) = decode_attachment(attachment)?;
+            let (mut bytes, mut media_type) = decode_attachment(attachment)?;
             if bytes.is_empty() {
                 return Err("An attached image was empty.".to_owned());
             }
             if bytes.len() > 20 << 20 {
                 return Err("An attached image is too large.".to_owned());
+            }
+            if matches!(media_type.as_str(), "image/tiff" | "image/bmp") {
+                if let Some(png) = convert_to_png(&dir, &bytes) {
+                    bytes = png;
+                    media_type = "image/png".to_owned();
+                }
             }
             let ext = extension_for_media_type(&media_type);
             let target = dir.join(format!("{}.{ext}", random_id(8)));
@@ -883,9 +889,40 @@ fn media_type_from_bytes(bytes: &[u8]) -> Option<&'static str> {
         Some("image/gif")
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         Some("image/webp")
+    } else if bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a") {
+        Some("image/tiff")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
     } else {
         None
     }
+}
+
+/// Converts macOS pasteboard TIFF/BMP screenshots to PNG using built-in `sips` so every CLI and image view accepts them.
+#[cfg(target_os = "macos")]
+fn convert_to_png(dir: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
+    let stamp = random_id(6);
+    let src = dir.join(format!(".tmp-{stamp}.img"));
+    let dst = dir.join(format!(".tmp-{stamp}.png"));
+    std::fs::write(&src, bytes).ok()?;
+    let ok = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "png"])
+        .arg(&src)
+        .arg("--out")
+        .arg(&dst)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let png = if ok { std::fs::read(&dst).ok() } else { None };
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&dst);
+    png.filter(|out| !out.is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn convert_to_png(_dir: &Path, _bytes: &[u8]) -> Option<Vec<u8>> {
+    None
 }
 
 fn extension_for_media_type(media_type: &str) -> &'static str {
