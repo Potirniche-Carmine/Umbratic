@@ -212,6 +212,58 @@ function sameSettings(a: Settings, b: Settings): boolean {
   return true;
 }
 
+function sameMessageList(a: Message[], b: Message[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].body !== b[i].body || a[i].verdict !== b[i].verdict) return false;
+  }
+  return true;
+}
+
+function sameActivityMap(a: Record<string, Activity>, b: Record<string, Activity>): boolean {
+  const ak = Object.keys(a), bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const key = ak[i];
+    if (!b[key] || a[key].working !== b[key].working || a[key].workstreamId !== b[key].workstreamId) return false;
+  }
+  return true;
+}
+
+function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
+  if (!prev) return next;
+  let sameList = prev.workstreams.length === next.workstreams.length;
+  const byId = new Map<string, Workstream>();
+  for (const ws of prev.workstreams) byId.set(ws.id, ws);
+  let reusedAny = false;
+  const workstreams = next.workstreams.map((ws, index) => {
+    const old = byId.get(ws.id);
+    if (!old) {
+      sameList = false;
+      return ws;
+    }
+    if (sameWorkstream(old, ws)) {
+      reusedAny = true;
+      if (prev.workstreams[index] !== old) sameList = false;
+      return old;
+    }
+    sameList = false;
+    if (sameAgents(old.team.agents, ws.team.agents)) {
+      reusedAny = true;
+      return {...ws, team: {...ws.team, agents: old.team.agents}};
+    }
+    return ws;
+  });
+  const settings = sameSettings(prev.settings, next.settings) ? prev.settings : next.settings;
+  if (!sameList && !reusedAny && settings === next.settings) return next;
+  return {
+    ...next,
+    workstreams: sameList ? prev.workstreams : workstreams,
+    settings,
+  };
+}
+
 /**
  * The engine as the interface sees it: the latest snapshot, the open workstream's chat and what its agents are doing,
  * and every action the screens take. One instance, at the root.
@@ -321,7 +373,7 @@ export function useEngine(props: EngineProps | undefined) {
     const cached = id ? messagesCacheRef.current.get(id) : undefined;
     if (switching) {
       setMessages(cached ?? []);
-      setActivity({});
+      setActivity(prev => (Object.keys(prev).length ? {} : prev));
     }
     openRef.current = id;
     setOpenId(id);
@@ -333,9 +385,13 @@ export function useEngine(props: EngineProps | undefined) {
       if (ticket !== opening.current) return;
       const merged = mergeMessages(result.messages, inFlightMessagesRef.current);
       inFlightMessagesRef.current = [];
-      rememberMessages(id, merged);
-      setMessages(merged);
-      setActivity(Object.fromEntries(result.activity.map(item => [item.handle, item])));
+      setMessages(prev => {
+        if (sameMessageList(prev, merged)) return prev;
+        rememberMessages(id, merged);
+        return merged;
+      });
+      const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
+      setActivity(prev => (sameActivityMap(prev, nextActivity) ? prev : nextActivity));
       setLoadingMessages(false);
     }, cause => {
       if (ticket === opening.current) setLoadingMessages(false);
@@ -343,7 +399,8 @@ export function useEngine(props: EngineProps | undefined) {
     });
   }, [call, fail, rememberMessages]);
 
-  const accept = useCallback((next: Snapshot) => {
+  const accept = useCallback((incoming: Snapshot) => {
+    const next = stabilizeSnapshot(snapshotRef.current, incoming);
     snapshotRef.current = next;
     setSnapshot(next);
     setLiveContexts(prev => (Object.keys(prev).length ? {} : prev));
