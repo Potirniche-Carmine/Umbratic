@@ -106,6 +106,8 @@ pub struct Provider {
     pub link: Option<String>,
     /// True while `signingIn` when the CLI asks for an authentication code pasted from the browser.
     pub needs_code: bool,
+    /// A verification code the CLI showed during sign-in for the person to confirm or enter in their browser.
+    pub sign_in_code: Option<String>,
     pub error: Option<String>,
     /// The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has.
     pub limits: Vec<Limit>,

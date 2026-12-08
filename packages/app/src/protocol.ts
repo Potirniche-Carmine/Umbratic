@@ -81,6 +81,8 @@ export type Provider = {
   link: string | null;
   /** True while `signingIn` when the CLI asks for an authentication code pasted from the browser. */
   needsCode: boolean;
+  /** A verification code the CLI showed during sign-in for the person to confirm or enter in their browser. */
+  signInCode: string | null;
   error: string | null;
   /** The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has. */
   limits: Limit[];
@@ -381,7 +383,7 @@ export type Methods = {
   'providers.install': {params: {provider: ProviderId}; result: null};
   /** Runs the CLI's own update. Progress arrives in snapshots (`busy`, then `version` or `error`). */
   'providers.update': {params: {provider: ProviderId}; result: null};
-  /** Starts the CLI's own sign-in. Progress arrives in snapshots (`busy`, `link`, `needsCode`, `signedIn`, `error`). */
+  /** Starts the CLI's own sign-in. Progress arrives in snapshots (`busy`, `link`, `needsCode`, `signInCode`, `signedIn`, `error`). */
   'providers.signIn': {params: {provider: ProviderId}; result: null};
   /** Sends an authentication code from the browser to a CLI waiting for it during sign-in. */
   'providers.submitCode': {params: {provider: ProviderId; code: string}; result: null};
