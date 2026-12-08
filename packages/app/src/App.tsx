@@ -113,7 +113,7 @@ function Main({engine}: {engine: EngineProps}) {
 
 function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const {status, snapshot, home: homeChosen, workstream, folder, messages, loadingMessages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
+  const {status, snapshot, home: homeChosen, workstream, leadContext, folder, messages, loadingMessages, activity, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
   const [connecting, setConnecting] = useState(false);
   /** A folder's or a workstream's menu is open. */
   const [menuOpen, setMenuOpen] = useState(false);
@@ -216,7 +216,10 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
 
   const atHome = !!snapshot && !connect && (homeChosen || !folder);
   const inMain = !!snapshot && !connect && !atHome;
-  const folderWorkstreams = snapshot && folder ? snapshot.workstreams.filter(item => item.folderId === folder.id) : [];
+  const folderWorkstreams = useMemo(
+    () => (snapshot && folder ? snapshot.workstreams.filter(item => item.folderId === folder.id) : []),
+    [snapshot, folder],
+  );
 
   // What the shortcuts do. Read through a ref, so the host's listener is set once and always sees the latest state.
   const run = (event: ShortcutEvent) => {
@@ -319,7 +322,9 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   }, [folderPath]);
   const onResizeEnd = useCallback((nextWidth: number) => actions.setSettings({panelWidth: nextWidth}), [actions]);
   const onEditProfile = useCallback(() => setDialog({kind: 'profile'}), []);
+  const onOpenPanel = useCallback(() => setPanelOpen(true), []);
   const onClosePanel = useCallback(() => setPanelOpen(false), []);
+  const onOpenUpdates = useCallback(() => openSettings('updates'), [openSettings]);
   const onRecord = useCallback((id: string | null) => setRecording(id ? {id, refusal: null} : null), []);
   const composerTips = useMemo(() => ({
     send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`,
@@ -371,7 +376,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
         {error && <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
           <Text accessibilityRole="alert" style={styles.error} onPress={actions.dismissError}>{error}</Text>
         </View></View>}
-        {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
+        {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} context={leadContext} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
           autoFocus={!held && !settingsAt}
           savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
           tips={composerTips}
@@ -383,7 +388,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
       </View>
       {workstream && <ThreadsPanel open={panelOpen} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents} asNeeded={!!workstream.team.auto}
         userName={settings.userName}
-        providers={snapshot.providers} activity={activity} last={last}
+        providers={snapshot.providers} activity={activity}
         working={workstream.working} steps={stepsSource}
         onView={setPanelView} onResize={setPanelWidth} onResizeEnd={onResizeEnd}
         onOpenFile={openFile}
@@ -398,15 +403,18 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     ? {opacity: settingsProgress}
     : {opacity: settingsProgress, transform: [{scale: settingsScale}, {translateY: settingsTranslateY}]};
 
-  const crumbs = settingsAt ? ['Settings'] : inMain && folder ? [folder.name, ...(workstream ? [workstream.name] : [])] : atHome ? ['Home'] : [];
+  const crumbs = useMemo(
+    () => (settingsAt ? ['Settings'] : inMain && folder ? [folder.name, ...(workstream ? [workstream.name] : [])] : atHome ? ['Home'] : []),
+    [settingsAt, inMain, folder, workstream, atHome],
+  );
   const railShown = !!snapshot && !connect;
 
   return <View style={styles.root}>
     <TitleBar crumbs={crumbs} dot={homeDot} count={homeCount} notice={notice} home={atHome && !settingsAt}
       homeTip={tip('Home', 'home.open')} onHome={railShown ? onHome : undefined}
       panelTip={tip('Show the team', 'threads.toggle')}
-      update={update} onUpdate={() => openSettings('updates')}
-      onTogglePanel={inMain && !settingsAt && workstream && !panelOpen ? () => setPanelOpen(true) : undefined} />
+      update={update} onUpdate={onOpenUpdates}
+      onTogglePanel={inMain && !settingsAt && workstream && !panelOpen ? onOpenPanel : undefined} />
     <View style={styles.body}>
       {railShown && <Rail folders={snapshot.folders} workstreams={snapshot.workstreams} currentId={settingsAt || atHome ? null : folder?.id ?? null}
         settingsOpen={!!settingsAt} userName={settings.userName} addTip={tip('Add folder', 'folder.add')} settingsTip={tip('Settings', 'settings.open')}

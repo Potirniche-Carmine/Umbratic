@@ -12,7 +12,7 @@ import {FileLink, Markdown, namesFile} from './Markdown';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
 import {agentLog, caption, outputEnd, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
-import {agentSummary, leadWaitNote, roleLabel} from './team';
+import {agentStatus, agentSummary, agentWorkingLabel, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 
 export const MIN_PANEL_WIDTH = 260;
@@ -21,6 +21,10 @@ export const MAX_PANEL_WIDTH = 540;
 /** The lines of a command, and of what it printed, that show before the rest is asked for. */
 const GIVEN_LINES = 4;
 const OUTPUT_LINES = 8;
+/** Steps shown per page when the optional activity log is expanded, keeping large runs responsive. */
+const STEP_PAGE = 30;
+const EMPTY_MESSAGES: Message[] = [];
+const EMPTY_STEPS: Step[] = [];
 
 /** What the right-hand side panel is currently showing. */
 export type PanelView =
@@ -83,7 +87,7 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
  * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
  * user-resizable width without dimming or covering the conversation.
  */
-export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, asNeeded, userName, providers, activity, last, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
+export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, asNeeded, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
@@ -95,8 +99,6 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
   userName?: string;
   providers: Provider[];
   activity: Record<string, Activity>;
-  /** The last tool each agent used, by handle. */
-  last: Record<string, Step>;
   working: boolean;
   steps: StepsSource;
   paused?: boolean;
@@ -230,11 +232,12 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
 
   if (!open) return null;
 
-  let agentDoing: Activity | undefined;
+  let agentDoingLabel: string | undefined;
   if (view.kind === 'agent' && working && (!agentRun || agentRun === latestRun)) {
-    agentDoing = liveActivity[view.handle];
-    if (!agentDoing?.working && view.handle === 'lead' && leadWait) {
-      agentDoing = {workstreamId: '', handle: 'lead', working: true, note: leadWait};
+    const started = Object.values(liveActivity).some(item => item.working);
+    const activeHere = started ? !!liveActivity[view.handle]?.working : view.handle === 'lead';
+    if (activeHere || (view.handle === 'lead' && !!leadWait)) {
+      agentDoingLabel = agentWorkingLabel(view.handle, leadWait);
     }
   }
 
@@ -249,11 +252,11 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
           onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : view.kind === 'agent' ? (
         <AgentView handle={view.handle} run={agentRun} agents={agents} providers={providers}
-          doing={agentDoing} steps={steps} paused={paused}
+          doingLabel={agentDoingLabel} steps={steps} paused={paused}
           backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (
-        <RosterView userName={userName} agents={listed} activity={liveActivity} last={last} working={working} leadWait={leadWait}
+        <RosterView userName={userName} agents={listed} latestMessages={latestRun?.messages ?? EMPTY_MESSAGES} activity={liveActivity} working={working} leadWait={leadWait}
           paused={paused} onSelectAgent={selectAgentFromRoster} onClose={onClose} />
       )}
     </View>
@@ -295,48 +298,41 @@ function RosterPerson({userName}: {userName?: string}) {
   </View>;
 }
 
-/** One agent's row in the panel: its face, its seat, and under it what it is doing now, what it did last, or its CLI. */
-function RosterMember({agent, active, step, paused, onSelect}: {
-  agent: Agent; active: boolean; step: string | null; paused?: boolean; onSelect: () => void;
+/** One agent's row in the panel: its face, its seat, and under it its abstracted workflow state or CLI. */
+const RosterMember = memo(function RosterMember({agent, active, statusText, paused, onSelect}: {
+  agent: Agent; active: boolean; statusText: string; paused?: boolean; onSelect: (handle: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const handlePress = useCallback(() => onSelect(agent.handle), [onSelect, agent.handle]);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}, ${agent.name}`}
-    onPress={onSelect}
+    onPress={handlePress}
     style={({hovered, pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
     {({hovered}) => <>
       <Face provider={agent.provider} size={32} status={active ? 'working' : undefined} ring={hovered ? colors.fill : colors.panel} paused={paused} />
       <View style={styles.memberBody}>
         <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(agent.role, colors)}]}>{roleLabel(agent.handle)}</Text>
-        {active && step
-          ? <View style={styles.memberActivityRow}>
-            <Pulse size={6} paused={paused} />
-            <Text selectable={false} numberOfLines={1} style={styles.memberActivityActive}>{step}</Text>
-          </View>
-          : <Text selectable={false} numberOfLines={1} style={styles.memberActivity}>{step ?? agent.name}</Text>}
+        <Text selectable={false} numberOfLines={1} style={active ? styles.memberActivityActive : styles.memberActivity}>{statusText}</Text>
       </View>
       <View style={styles.chevronSlot}>
         {hovered ? <AnimatedChevron hovered color={colors.faint} activeColor={colors.text} size={14} /> : null}
       </View>
     </>}
   </Hoverable>;
-}
+});
 
 /** The team, grouped by role in Discord style: the person, the lead, the workers, and the reviewer. */
-const RosterView = memo(function RosterView({userName, agents, activity, last, working, leadWait, paused, onSelectAgent, onClose}: {
-  userName?: string; agents: Agent[]; activity: Record<string, Activity>; last: Record<string, Step>; working: boolean; leadWait: string | null;
+const RosterView = memo(function RosterView({userName, agents, latestMessages, activity, working, leadWait, paused, onSelectAgent, onClose}: {
+  userName?: string; agents: Agent[]; latestMessages: Message[]; activity: Record<string, Activity>; working: boolean; leadWait: string | null;
   paused?: boolean; onSelectAgent: (handle: string) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const started = agents.some(agent => activity[agent.handle]?.working);
   const leads = agents.filter(agent => agent.role === 'lead');
   const workers = agents.filter(agent => agent.role === 'worker');
   const reviewers = agents.filter(agent => agent.role === 'reviewer');
 
   const renderAgent = (agent: Agent) => {
-    const waiting = agent.handle === 'lead' && !!leadWait;
-    const active = waiting || (working && (started ? !!activity[agent.handle]?.working : agent.handle === 'lead'));
-    const step = waiting ? leadWait : active ? (activity[agent.handle]?.note || (started ? 'Working…' : 'Thinking…')) : last[agent.handle]?.body ?? null;
-    return <RosterMember key={agent.handle} agent={agent} active={active} step={step} paused={paused} onSelect={() => onSelectAgent(agent.handle)} />;
+    const status = agentStatus(agent, latestMessages, activity, working, leadWait);
+    return <RosterMember key={agent.handle} agent={agent} active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
   };
 
   const renderSection = (label: string, count: number, children: React.ReactNode, first = false) => (
@@ -365,13 +361,15 @@ const RosterView = memo(function RosterView({userName, agents, activity, last, w
 });
 
 /** One sub-agent's card in the Sub-agent threads view: who it is, which opens everything it did, and its thread. */
-const SubAgentCard = memo(function SubAgentCard({handle, provider, name, messages, working, paused, onSelect, onOpenFile}: {
-  handle: string; provider: Provider['id'] | null; name: string; messages: Message[]; working: boolean; paused?: boolean; onSelect: () => void; onOpenFile?: (path: string) => void;
+const SubAgentCard = memo(function SubAgentCard({handle, runId, provider, name, messages, working, paused, onSelect, onOpenFile}: {
+  handle: string; runId: string; provider: Provider['id'] | null; name: string; messages: Message[]; working: boolean; paused?: boolean;
+  onSelect: (handle: string, runId: string) => void; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const handlePress = useCallback(() => onSelect(handle, runId), [onSelect, handle, runId]);
   return <View style={styles.agentCard}>
     <Hoverable accessibilityRole="button" accessibilityLabel={`Everything ${roleLabel(handle)} did`}
-      onPress={onSelect}
+      onPress={handlePress}
       style={({hovered, pressed}) => [styles.agentCardHead, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
       {({hovered}) => <>
         <Face provider={provider} size={26} status={working ? 'working' : undefined} ring={hovered ? colors.fill : colors.raised} paused={paused} />
@@ -396,11 +394,16 @@ const ThreadsView = memo(function ThreadsView({run, agents, activity, paused, on
   onBack: () => void; onSelectAgent: (handle: string, runId: string) => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const who = (handle: string) => {
+  const cards = useMemo(() => subAgents(run).map(handle => {
     const written = run.messages.find(message => message.from === handle)?.author;
     const agent = agents.find(item => item.handle === handle);
-    return {provider: written?.provider ?? agent?.provider ?? null, name: written?.name ?? agent?.name ?? roleLabel(handle)};
-  };
+    return {
+      handle,
+      provider: written?.provider ?? agent?.provider ?? null,
+      name: written?.name ?? agent?.name ?? roleLabel(handle),
+      messages: thread(run, handle),
+    };
+  }), [run, agents]);
   return <>
     <View style={styles.top}>
       <View style={styles.backTitle}>
@@ -412,19 +415,18 @@ const ThreadsView = memo(function ThreadsView({run, agents, activity, paused, on
       </View>
     </View>
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.threadsContent}>
-      {subAgents(run).map(handle => {
-        const {provider, name} = who(handle);
-        return <SubAgentCard key={handle} handle={handle} provider={provider} name={name}
-          messages={thread(run, handle)} working={!!activity[handle]?.working} paused={paused}
-          onSelect={() => onSelectAgent(handle, run.id)} onOpenFile={onOpenFile} />;
-      })}
+      {cards.map(card => (
+        <SubAgentCard key={card.handle} handle={card.handle} runId={run.id} provider={card.provider} name={card.name}
+          messages={card.messages} working={!!activity[card.handle]?.working} paused={paused}
+          onSelect={onSelectAgent} onOpenFile={onOpenFile} />
+      ))}
     </FadingScroll>
   </>;
 });
 
-/** One agent: its name, role, full model/effort summary, and full turn-by-turn log. */
-const AgentView = memo(function AgentView({handle, run, agents, providers, doing, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
-  handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; doing?: Activity; steps: StepsSource;
+/** One agent: its name, role, full model/effort summary, and high-level messages (with optional activity log). */
+const AgentView = memo(function AgentView({handle, run, agents, providers, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
+  handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; doingLabel?: string; steps: StepsSource;
   paused?: boolean; backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const styles = useStyles();
@@ -438,7 +440,7 @@ const AgentView = memo(function AgentView({handle, run, agents, providers, doing
     <View style={styles.top}>
       <View style={styles.backTitle}>
         <PanelHeaderButton icon="chevronLeft" label={backLabel} size={17} onPress={onBack} />
-        <Face provider={provider} size={26} status={doing?.working ? 'working' : 'online'} paused={paused} />
+        <Face provider={provider} size={26} status={doingLabel ? 'working' : 'online'} paused={paused} />
         <View style={styles.agentTitleCopy}>
           <View style={styles.agentTitleLine}>
             <Text selectable={false} numberOfLines={1} style={styles.title}>{displayName}</Text>
@@ -452,10 +454,10 @@ const AgentView = memo(function AgentView({handle, run, agents, providers, doing
       </View>
     </View>
     {run
-      ? <AgentLog key={`${run.id}:${handle}`} run={run} handle={handle} doing={doing} steps={steps} paused={paused} onOpenFile={onOpenFile} />
+      ? <AgentLog key={`${run.id}:${handle}`} run={run} handle={handle} doingLabel={doingLabel} steps={steps} paused={paused} onOpenFile={onOpenFile} />
       : <View style={styles.emptyAgent}>
-        {doing?.working
-          ? <View style={styles.now}><Pulse paused={paused} /><Text selectable={false} style={styles.nowText}>{doing.note || 'Thinking…'}</Text></View>
+        {doingLabel
+          ? <View style={styles.now}><Pulse paused={paused} /><Text selectable={false} style={styles.nowText}>{doingLabel}</Text></View>
           : <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this workstream.</Text>}
       </View>}
   </>;
@@ -510,12 +512,22 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
   </View>;
 });
 
-/** What one agent did in a run: asked for, then added to as the agent works, and asked for again when `source`
- * changes, which it does when the window may have missed some. */
-function useSteps(source: StepsSource, runId: string, handle: string): Step[] {
-  const [steps, setSteps] = useState<Step[]>([]);
+/**
+ * Loads one agent's low-level tool steps ONLY when `enabled` is true (opt-in activity log), batching incoming
+ * live steps every 250ms so bursts never thrash layout or freeze the UI.
+ */
+function useSteps(source: StepsSource, runId: string, handle: string, enabled: boolean): {steps: Step[]; loading: boolean} {
+  const [steps, setSteps] = useState<Step[]>(EMPTY_STEPS);
+  const [loading, setLoading] = useState(false);
   useEffect(() => {
+    if (!enabled) {
+      setSteps(EMPTY_STEPS);
+      setLoading(false);
+      return;
+    }
     let wanted = true;
+    const queued: Step[] = [];
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
     const add = (more: Step[]) => {
       if (!more.length) return;
       setSteps(have => {
@@ -538,27 +550,78 @@ function useSteps(source: StepsSource, runId: string, handle: string): Step[] {
         return fresh ? [...have, ...fresh] : have;
       });
     };
-    const off = source.listen(step => { if (step.runId === runId && step.handle === handle) add([step]); });
-    source.load(runId, handle).then(kept => { if (wanted) add(kept); }, () => undefined);
-    return () => { wanted = false; off(); };
-  }, [source, runId, handle]);
-  return steps;
+    const flush = () => {
+      flushTimer = null;
+      if (!wanted || !queued.length) return;
+      const batch = queued.splice(0, queued.length);
+      add(batch);
+    };
+    const off = source.listen(step => {
+      if (step.runId !== runId || step.handle !== handle) return;
+      queued.push(step);
+      if (flushTimer === null) flushTimer = setTimeout(flush, 250);
+    });
+    setLoading(true);
+    source.load(runId, handle).then(kept => {
+      if (!wanted) return;
+      add(kept);
+      setLoading(false);
+    }, () => {
+      if (wanted) setLoading(false);
+    });
+    return () => {
+      wanted = false;
+      off();
+      if (flushTimer !== null) clearTimeout(flushTimer);
+    };
+  }, [source, runId, handle, enabled]);
+  return {steps, loading};
 }
 
-/** One agent's whole log: its thread, and between the messages every tool it used and what its commands printed.
- * It follows the agent while it works, as long as the person stays at the end. */
-const AgentLog = memo(function AgentLog({run, handle, doing, steps: source, paused, onOpenFile}: {
-  run: Run; handle: string; doing?: Activity; steps: StepsSource; paused?: boolean; onOpenFile?: (path: string) => void;
+/**
+ * One agent's summary in a run: opens immediately from its high-level messages (tasks, reports, reviews) without
+ * fetching or mounting hundreds of raw tool steps. Low-level tool steps are loaded lazily on demand, paginated.
+ */
+const AgentLog = memo(function AgentLog({run, handle, doingLabel, steps: source, paused, onOpenFile}: {
+  run: Run; handle: string; doingLabel?: string; steps: StepsSource; paused?: boolean; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const steps = useSteps(source, run.id, handle);
-  const items = useMemo(() => (handle === 'lead' ? leadLog(run, steps) : agentLog(run, handle, steps)), [run, handle, steps]);
-  if (!items.length && !doing?.working) {
+  const [showSteps, setShowSteps] = useState(false);
+  const [visibleSteps, setVisibleSteps] = useState(STEP_PAGE);
+  const {steps, loading: loadingSteps} = useSteps(source, run.id, handle, showSteps);
+  const hiddenCount = showSteps && steps.length > visibleSteps ? steps.length - visibleSteps : 0;
+  const displayedSteps = useMemo(
+    () => (showSteps ? (hiddenCount > 0 ? steps.slice(hiddenCount) : steps) : EMPTY_STEPS),
+    [showSteps, steps, hiddenCount],
+  );
+  const items = useMemo(
+    () => (handle === 'lead' ? leadLog(run, displayedSteps) : agentLog(run, handle, displayedSteps)),
+    [run, handle, displayedSteps],
+  );
+  const toggleSteps = useCallback(() => {
+    setShowSteps(open => {
+      if (!open) setVisibleSteps(STEP_PAGE);
+      return !open;
+    });
+  }, []);
+  const showEarlier = useCallback(() => setVisibleSteps(count => count + STEP_PAGE), []);
+
+  if (!items.length && !doingLabel && !showSteps) {
     return <View style={styles.emptyAgent}>
       <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this run.</Text>
+      <Hoverable accessibilityRole="button" accessibilityLabel="Show activity log" onPress={toggleSteps}
+        style={({hovered, pressed}) => [styles.logToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+        <Text selectable={false} style={styles.logToggleText}>Show activity log</Text>
+      </Hoverable>
     </View>;
   }
-  return <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" follow={!!doing?.working} contentContainerStyle={[styles.content, styles.log]}>
+  return <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" follow={!!doingLabel} contentContainerStyle={[styles.content, styles.log]}>
+    {hiddenCount > 0 ? (
+      <Hoverable accessibilityRole="button" accessibilityLabel={`Show earlier steps, ${hiddenCount} more`} onPress={showEarlier}
+        style={({hovered, pressed}) => [styles.logToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+        <Text selectable={false} style={styles.logToggleText}>{`Show earlier steps (${hiddenCount} more)`}</Text>
+      </Hoverable>
+    ) : null}
     {items.map(item => (item.type === 'message'
       ? <View key={item.message.id} style={styles.logEntryCard}>
         <Entry message={item.message} reader={handle} onOpenFile={onOpenFile} />
@@ -566,10 +629,20 @@ const AgentLog = memo(function AgentLog({run, handle, doing, steps: source, paus
       : <View key={item.key} style={styles.work}>
         {item.steps.map(step => <Did key={step.id} step={step} onOpenFile={onOpenFile} />)}
       </View>))}
-    {doing?.working ? <View style={styles.now}>
+    {doingLabel ? <View style={styles.now}>
       <Pulse paused={paused} />
-      <Text selectable={false} numberOfLines={1} style={styles.nowText}>{doing.note || 'Working'}</Text>
+      <Text selectable={false} numberOfLines={1} style={styles.nowText}>{doingLabel}</Text>
     </View> : null}
+    <View style={styles.logFooter}>
+      <Hoverable accessibilityRole="button" accessibilityLabel={showSteps ? 'Hide activity log' : 'Show activity log'} onPress={toggleSteps}
+        style={({hovered, pressed}) => [styles.logToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+        <Text selectable={false} style={styles.logToggleText}>
+          {showSteps ? 'Hide activity log' : 'Show activity log'}
+        </Text>
+      </Hoverable>
+      {showSteps && loadingSteps && !steps.length ? <Text selectable={false} style={styles.logFooterHint}>Loading…</Text> : null}
+      {showSteps && !loadingSteps && !steps.length ? <Text selectable={false} style={styles.logFooterHint}>No tool steps recorded.</Text> : null}
+    </View>
   </FadingScroll>;
 });
 
@@ -583,7 +656,7 @@ const Did = memo(function Did({step, onOpenFile}: {step: Step; onOpenFile?: (pat
   const bodyMatch = !detailFiles && onOpenFile ? /^(Reading|Editing|Writing)\s+(.+)$/.exec(step.body.trim()) : null;
   const bodyFile = bodyMatch && namesFile(bodyMatch[2]) ? {verb: bodyMatch[1], path: bodyMatch[2]} : null;
   return <View style={styles.tool}>
-    <View style={styles.node}><CircleFill size={8} fill={colors.panel} stroke={colors.faint} strokeWidth={1.5} /></View>
+    <View style={styles.node}><View style={styles.nodeDot} /></View>
     {bodyFile && onOpenFile
       ? <Text selectable {...noFocusRing} style={styles.toolText}>
         {`${bodyFile.verb} `}
@@ -593,7 +666,7 @@ const Did = memo(function Did({step, onOpenFile}: {step: Step; onOpenFile?: (pat
     {step.detail ? (detailFiles && onOpenFile
       ? <View style={styles.detailFiles}>
         {detailFiles.map((file, index) => (
-          <Hoverable key={index} press={0.985} accessibilityRole="link" accessibilityLabel={`Open ${file}`}
+          <Hoverable key={index} accessibilityRole="link" accessibilityLabel={`Open ${file}`}
             onPress={() => onOpenFile(file)}
             style={({hovered, pressed}) => [styles.detailFileRow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             <Icon name="file" color={colors.link} size={12} />
@@ -666,8 +739,12 @@ const useStyles = themed(colors => StyleSheet.create({
   memberActivity: {fontSize: 12, lineHeight: 16, color: colors.muted, flexShrink: 1},
   chevronSlot: {width: 14, height: 14, alignItems: 'center', justifyContent: 'center'},
   statusCorner: {position: 'absolute', right: -2, bottom: -2, alignItems: 'center', justifyContent: 'center'},
-  emptyAgent: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
+  emptyAgent: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 10},
   emptyAgentText: {fontSize: 13.5, color: colors.muted, textAlign: 'center'},
+  logFooter: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingTop: 2},
+  logToggle: {alignSelf: 'flex-start', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  logToggleText: {fontSize: 12, fontWeight: '500', color: colors.muted},
+  logFooterHint: {fontSize: 12, color: colors.faint},
   threadsContent: {paddingHorizontal: 12, paddingTop: 12, paddingBottom: 30, gap: 14},
   agentCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, overflow: 'hidden'},
   agentCardHead: {flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 11, paddingVertical: 10,
@@ -692,6 +769,7 @@ const useStyles = themed(colors => StyleSheet.create({
   work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
   tool: {gap: 3, minWidth: 0, maxWidth: '100%'},
   node: {position: 'absolute', left: -20.5, top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
+  nodeDot: {width: 7, height: 7, borderRadius: 3.5, borderWidth: 1.5, borderColor: colors.faint, backgroundColor: colors.panel},
   toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary, flexShrink: 1},
   toolFile: {lineHeight: 19},
   detailFiles: {gap: 2, alignItems: 'flex-start', minWidth: 0, maxWidth: '100%'},

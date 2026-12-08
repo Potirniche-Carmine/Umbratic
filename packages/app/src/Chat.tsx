@@ -249,17 +249,18 @@ const StepLine = memo(function StepLine({step, runId, onOpenThreads, onOpenAgent
   return <Line text={step.text} onPress={onPress} />;
 });
 
-/** Who is at work now and on what, as the last line of the newest run. It keeps its place and its height while the
- * agents start, change what they do and finish. */
-const LiveLine = memo(function LiveLine({activity, agents, paused, onOpenAgent, onOpenThreads}: {
-  activity: Record<string, Activity>; agents: Agent[]; paused?: boolean; onOpenAgent: (handle: string) => void; onOpenThreads: () => void;
+/** Who is at work now, abstracted to a quiet status line as the last line of the newest run. */
+const LiveLine = memo(function LiveLine({runId, activity, agents, paused, onOpenAgent, onOpenThreads}: {
+  runId: string; activity: Record<string, Activity>; agents: Agent[]; paused?: boolean;
+  onOpenAgent: (handle: string, runId?: string) => void; onOpenThreads: (runId: string) => void;
 }) {
   const busy = agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle);
-  // Before the engine has said who is at work, the lead is reading the message.
-  const text = busy.length > 1 ? `${names(busy)} are working`
-    : busy.length ? `${roleLabel(busy[0])} · ${activity[busy[0]]?.note || 'Working'}`
-      : 'Lead · Thinking';
-  const onPress = useCallback(() => (busy.length > 1 ? onOpenThreads() : onOpenAgent(busy[0] ?? 'lead')), [busy, onOpenThreads, onOpenAgent]);
+  const text = busy.length > 1 ? `${names(busy)} are working…`
+    : busy.length ? (busy[0] === 'reviewer' ? 'Reviewer is reviewing…' : `${roleLabel(busy[0])} is working…`)
+      : 'Lead is working…';
+  const busyFirst = busy[0] ?? 'lead';
+  const many = busy.length > 1;
+  const onPress = useCallback(() => (many ? onOpenThreads(runId) : onOpenAgent(busyFirst, runId)), [many, busyFirst, runId, onOpenThreads, onOpenAgent]);
   return <Line live paused={paused} text={text} onPress={onPress} />;
 });
 
@@ -377,8 +378,8 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
               const stepEl = <StepLine key={step.key} step={step} runId={block.runId} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
               return shouldArrive(step.key) ? <Arrive key={step.key} fresh>{stepEl}</Arrive> : stepEl;
             })}
-            {block.live ? <LiveLine activity={activity} agents={agents} paused={paused}
-              onOpenAgent={handle => onOpenAgent(handle, block.runId)} onOpenThreads={() => onOpenThreads(block.runId)} /> : null}
+            {block.live ? <LiveLine runId={block.runId} activity={activity} agents={agents} paused={paused}
+              onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} /> : null}
           </View>;
         })}
       </View>)}

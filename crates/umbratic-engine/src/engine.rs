@@ -233,7 +233,7 @@ impl Engine {
             paths: tokio::sync::OnceCell::new(),
             providers: Mutex::new(Vec::new()),
             newest: Mutex::default(),
-            events: broadcast::channel(256).0,
+            events: broadcast::channel(2048).0,
             runs: Mutex::default(),
             activity: Mutex::default(),
             turns: Mutex::default(),

@@ -1,10 +1,10 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {memo, useEffect, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {CircleDot} from './Avatar';
 import {themed, useTheme} from './theme';
 import {setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
 import {Logo} from './Connect';
-import {Hoverable, IconButton, Tip} from './controls';
+import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {useViewport} from './Portal';
 import type {UpdateNotice} from './updateHost';
@@ -70,7 +70,7 @@ function HomeButton({dot, count, on, tip, onPress}: {
  * The logo, which opens Home, then where the window is: Settings, Home, or the folder and the workstream. The rest
  * drags the window. At the right end: notices, and the button that shows the team panel while it is hidden.
  */
-export function TitleBar({crumbs, dot = null, count = 0, home = false, notice, homeTip = 'Home', panelTip, update, onUpdate, onHome, onTogglePanel}: {
+export const TitleBar = memo(function TitleBar({crumbs, dot = null, count = 0, home = false, notice, homeTip = 'Home', panelTip, update, onUpdate, onHome, onTogglePanel}: {
   crumbs: string[]; dot?: 'waiting' | 'unread' | null;
   /** How many workstreams wait on the person or have a reply they have not read. */
   count?: number;
@@ -99,12 +99,15 @@ export function TitleBar({crumbs, dot = null, count = 0, home = false, notice, h
     </Hoverable> : null}
     {onTogglePanel ? <View style={styles.rightControls}>
       <Tip text={panelTip ?? 'Show the team'}>
-        <IconButton icon="panelRight" label="Show the team" size={16} onPress={onTogglePanel} style={styles.panelButton} />
+        <Hoverable accessibilityRole="button" accessibilityLabel="Show the team" hitSlop={8} onPress={onTogglePanel}
+          style={({hovered, pressed}) => [styles.panelButton, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          {({hovered}) => <Icon name="panelRight" color={hovered ? colors.text : colors.muted} size={16} />}
+        </Hoverable>
       </Tip>
     </View> : null}
     {windows ? <WindowControls /> : null}
   </View>;
-}
+});
 
 const useStyles = themed(colors => StyleSheet.create({
   bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: windows ? 0 : 14,
@@ -123,7 +126,7 @@ const useStyles = themed(colors => StyleSheet.create({
     backgroundColor: colors.fill},
   updateText: {fontSize: 12.5, fontWeight: '500', color: colors.text},
   rightControls: {flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 10, marginRight: windows ? 6 : 0},
-  panelButton: {width: 32, height: 32, borderRadius: 8},
+  panelButton: {width: 32, height: 32, borderRadius: 8, alignItems: 'center', justifyContent: 'center'},
   captionGroup: {flexDirection: 'row', alignItems: 'stretch', height: TITLE_HEIGHT},
   captionButton: {width: 44, height: TITLE_HEIGHT, alignItems: 'center', justifyContent: 'center'},
   closeHover: {backgroundColor: '#c42b1c'},

@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Engine, type EngineStatus} from './engine';
-import type {Activity, Agent, Extend, Extensions, ImageAttachment, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
+import type {Activity, Agent, ContextUsage, Extend, Extensions, ImageAttachment, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
 export type EngineProps = {url: string; key: string; theme?: Theme};
@@ -143,8 +143,8 @@ export function useEngine(props: EngineProps | undefined) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [activity, setActivity] = useState<Record<string, Activity>>({});
-  /** The last tool each agent of the open workstream used, by handle. */
-  const [last, setLast] = useState<Record<string, Step>>({});
+  /** Live context-window updates per workstream, kept separate from `snapshot` so token ticks do not re-render the app. */
+  const [liveContexts, setLiveContexts] = useState<Record<string, ContextUsage>>({});
   const [error, setError] = useState<string | null>(null);
   /** Settings changed on screen that the engine has not confirmed yet, each with the change that set it. */
   const [pending, setPending] = useState<{values: Partial<Settings>; tickets: Partial<Record<keyof Settings, number>>}>({values: {}, tickets: {}});
@@ -196,7 +196,7 @@ export function useEngine(props: EngineProps | undefined) {
     if (id) { homeRef.current = false; setHome(false); }
     const ticket = ++opening.current;
     const switching = id !== openRef.current;
-    if (switching) { setMessages([]); setActivity({}); setLast({}); }
+    if (switching) { setMessages([]); setActivity({}); }
     openRef.current = id;
     setOpenId(id);
     if (!id) { setLoadingMessages(false); return; }
@@ -207,7 +207,6 @@ export function useEngine(props: EngineProps | undefined) {
       if (ticket !== opening.current) return;
       setMessages(result.messages);
       setActivity(Object.fromEntries(result.activity.map(item => [item.handle, item])));
-      setLast(Object.fromEntries(result.last.map(step => [step.handle, step])));
       setLoadingMessages(false);
     }, cause => {
       if (ticket === opening.current) setLoadingMessages(false);
@@ -218,6 +217,7 @@ export function useEngine(props: EngineProps | undefined) {
   const accept = useCallback((next: Snapshot) => {
     snapshotRef.current = next;
     setSnapshot(next);
+    setLiveContexts(prev => (Object.keys(prev).length ? {} : prev));
     warmExtensions(next.providers);
     if (homeRef.current) return;
     const current = openRef.current;
@@ -270,23 +270,17 @@ export function useEngine(props: EngineProps | undefined) {
         if (item.workstreamId !== openRef.current) return;
         setActivity(map => {
           const prev = map[item.handle];
-          return prev && prev.working === item.working && prev.note === item.note ? map : {...map, [item.handle]: item};
+          return prev && prev.working === item.working ? map : {...map, [item.handle]: item};
         });
       }),
-      engine.on('step', step => {
-        if (step.workstreamId === openRef.current && step.kind === 'tool') {
-          setLast(map => (map[step.handle]?.id === step.id ? map : {...map, [step.handle]: step}));
-        }
-      }),
       engine.on('context', ({workstreamId, context}) => {
-        const current = snapshotRef.current;
-        if (!current) return;
-        const next = {
-          ...current,
-          workstreams: current.workstreams.map(item => (item.id === workstreamId ? {...item, context} : item)),
-        };
-        snapshotRef.current = next;
-        setSnapshot(next);
+        setLiveContexts(map => {
+          const prev = map[workstreamId];
+          if (prev && prev.used === context.used && prev.window === context.window && prev.cached === context.cached && prev.compacting === context.compacting && prev.hasSession === context.hasSession) {
+            return map;
+          }
+          return {...map, [workstreamId]: context};
+        });
       }),
     ];
     return () => { offs.forEach(off => off()); engine.close(); };
@@ -308,6 +302,7 @@ export function useEngine(props: EngineProps | undefined) {
 
   const workstreams = effectiveSnapshot?.workstreams ?? [];
   const workstream: Workstream | null = workstreams.find(item => item.id === openId) ?? null;
+  const leadContext: ContextUsage | null = (openId ? liveContexts[openId] : undefined) ?? workstream?.context ?? null;
   const folder = effectiveSnapshot?.folders.find(item => item.id === (workstream?.folderId ?? folderId)) ?? null;
 
   const actions = useMemo(() => ({
@@ -458,7 +453,7 @@ export function useEngine(props: EngineProps | undefined) {
 
   const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot: effectiveSnapshot, home, workstream, folder, messages, loadingMessages, activity, last, error, settings, settingsError, reloads, extensionsByProvider, actions};
+  return {engine: !!engine, status, snapshot: effectiveSnapshot, home, workstream, leadContext, folder, messages, loadingMessages, activity, error, settings, settingsError, reloads, extensionsByProvider, actions};
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;

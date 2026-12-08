@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentSummary, effortLabel, effortsOf, leadWaitNote, seatOn, teamChoice, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentStatus, agentSummary, agentWorkingLabel, effortLabel, effortsOf, leadWaitNote, seatOn, teamChoice, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
@@ -53,4 +53,39 @@ test('leadWaitNote describes who the lead is waiting on during delegation', () =
   assert.equal(leadWaitNote(team.agents, {reviewer: active('reviewer')}, true), 'Waiting on reviewer');
   assert.equal(leadWaitNote(team.agents, {'worker-1': active('worker-1'), reviewer: active('reviewer')}, true), 'Waiting on workers and reviewer');
   assert.equal(leadWaitNote(singleWorkerAgents, {'worker-1': active('worker-1'), reviewer: active('reviewer')}, true), 'Waiting on worker and reviewer');
+});
+
+test('agentStatus abstracts raw tool notes into clean workflow states', () => {
+  const lead = {...team.agents[0], name: 'Claude'};
+  const worker = {...team.agents[1], name: 'Antigravity'};
+  const reviewer = {...team.agents[3], name: 'Antigravity'};
+  const active = (handle, note) => ({workstreamId: 'w1', handle, working: true, note});
+  const msg = (from, to, kind, body = '', extras = {}) => ({
+    id: `${from}-${kind}`, seq: 1, workstreamId: 'w1', runId: 'r1', from, to, kind, body, main: false, createdAt: 0, ...extras,
+  });
+
+  // Idle with no messages falls back to the CLI name.
+  assert.deepEqual(agentStatus(lead, [], {}, false, null), {text: 'Claude', active: false});
+  assert.deepEqual(agentStatus(worker, [], {}, false, null), {text: 'Antigravity', active: false});
+
+  // Active turns never expose raw shell commands or tool names.
+  assert.deepEqual(agentStatus(worker, [], {'worker-1': active('worker-1', 'Running grok --prompt-json ...')}, true, null), {text: 'Working…', active: true});
+  assert.deepEqual(agentStatus(reviewer, [], {reviewer: active('reviewer', 'Using read_file')}, true, null), {text: 'Reviewing…', active: true});
+  assert.deepEqual(agentStatus(lead, [], {'worker-1': active('worker-1', 'Using edit_file')}, true, 'Waiting on workers'), {text: 'Waiting on workers', active: true});
+  assert.equal(agentWorkingLabel('lead', 'Waiting on reviewer'), 'Waiting on reviewer');
+  assert.equal(agentWorkingLabel('reviewer'), 'Reviewing…');
+  assert.equal(agentWorkingLabel('worker-1'), 'Working…');
+
+  // Workflow transitions from run messages.
+  assert.deepEqual(agentStatus(worker, [msg('lead', ['worker-1'], 'task', 'Do it')], {}, true, null), {text: 'Waiting…', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('worker-1', ['reviewer'], 'report', 'Ready')], {}, true, null), {text: 'Sent to review', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('reviewer', ['worker-1'], 'review', 'Looks good', {verdict: 'pass'})], {}, true, null), {text: 'Done', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('reviewer', ['worker-1'], 'review', 'Fix it', {verdict: 'fail'})], {}, true, null), {text: 'Reworking…', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('reviewer', ['worker-1'], 'review', 'Fix it', {verdict: 'fail'})], {}, false, null), {text: 'Sent back', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('worker-1', ['lead'], 'report', 'QUESTION: Which one?')], {}, true, null), {text: 'Asked lead', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('worker-1', ['lead'], 'report', 'BLOCKED: Need API key')], {}, true, null), {text: 'Needs lead', active: false});
+  assert.deepEqual(agentStatus(reviewer, [msg('worker-1', ['reviewer'], 'report', 'Ready')], {}, true, null), {text: 'Waiting…', active: false});
+  assert.deepEqual(agentStatus(reviewer, [msg('reviewer', ['worker-1'], 'review', 'Good', {verdict: 'pass'})], {}, false, null), {text: 'Done', active: false});
+  assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'message', 'All done', {main: true})], {}, false, null), {text: 'Done', active: false});
+  assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'error', 'Stopped.', {main: true})], {}, false, null), {text: 'Stopped', active: false});
 });

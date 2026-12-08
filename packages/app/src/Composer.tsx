@@ -12,7 +12,7 @@ import {continueMarkdownList} from './listEdit';
 import {MenuRow, MenuRule, PopoverSheet, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
-import type {ImageAttachment, Provider, Skill, TeamChoice, Workstream} from './protocol';
+import type {ContextUsage, ImageAttachment, Provider, Skill, TeamChoice, Workstream} from './protocol';
 import {teamPillProviders} from './team';
 import {TeamEditor} from './TeamEditor';
 
@@ -28,7 +28,7 @@ const MAX_HEIGHT = LINE * MAX_LINES + 4;
 export type ComposerHandle = {focus: () => void; toggleTeam: () => void};
 
 export type ComposerProps = {
-  workstream: Workstream; providers: Provider[]; sendWithEnter: boolean;
+  workstream: Workstream; context?: ContextUsage | null; providers: Provider[]; sendWithEnter: boolean;
   /** Focus the message field when this workstream opens. */
   autoFocus?: boolean;
   /** Tooltips, with the shortcuts as they are now. */
@@ -213,7 +213,7 @@ function PlusMenu(props: PlusMenuProps) {
  * exactly their modifiers, so the others stay the field's own.
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
-  workstream, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
+  workstream, context, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
   onPickFile, onPickFolder, leadActions, showContext, onCompact, onNewSession, savedWidth, onSaveWidth, onTeamEditor,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -257,7 +257,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (!resizingX && savedWidth !== undefined) setUserWidth(savedWidth);
   }, [savedWidth, resizingX]);
   const shownHeight = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, height));
-  const ring = !!showContext && !!workstream.context && !!onCompact && !!onNewSession;
+  const leadContext = context ?? workstream.context ?? null;
+  const ring = !!showContext && !!leadContext && !!onCompact && !!onNewSession;
   const ringSize = Math.round(Math.max(26, Math.min(38, viewport.width / 32)));
   // The ring's corner (18 from the edge, scaled ring width, 16 clear of the box) is kept free on both sides, so the box stays centred.
   const side = ring ? 18 + ringSize + 16 : 16;
@@ -702,7 +703,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       <View style={styles.row}>
         <View ref={plus} collapsable={false}>
           <Tip text="Add files, folder, or actions">
-            <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel="Add files, folder, or actions" accessibilityState={{expanded: !!plusAnchor}}
+            <Hoverable accessibilityRole="button" accessibilityLabel="Add files, folder, or actions" accessibilityState={{expanded: !!plusAnchor}}
               hitSlop={6} onPress={openPlus} onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
               style={({pressed}) => [styles.plus, pressed && {opacity: 0.65}]}>
               <CircleFill size={28} fill={plusHovered || plusAnchor ? colors.fill : 'transparent'}>
@@ -713,7 +714,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         </View>
         <View ref={pill} collapsable={false} style={styles.teamTip}>
           <Tip text={tips.team} style={styles.teamTip}>
-            <Hoverable press={0.97} accessibilityRole="button" accessibilityLabel={`${workstream.team.auto ? 'Auto' : 'Custom'}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
+            <Hoverable accessibilityRole="button" accessibilityLabel={`${workstream.team.auto ? 'Auto' : 'Custom'}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
               onPress={() => { setPlusAnchor(null); measure(pill).then(setTeamAnchor); }}
               style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
               <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
@@ -724,7 +725,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         </View>
         <View style={styles.spacer} />
         <Tip text={micTip}>
-          <Hoverable press={0.94} accessibilityRole="button"
+          <Hoverable accessibilityRole="button"
             accessibilityLabel={dictating ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
             accessibilityState={{disabled: !dictateAvailable, selected: dictating}} disabled={!dictateAvailable} hitSlop={6}
             onPress={toggleDictation} onHoverIn={() => setMicHovered(true)} onHoverOut={() => setMicHovered(false)}
@@ -733,13 +734,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           </Hoverable>
         </Tip>
         {working
-          ? <Tip text={tips.stop}><Hoverable press={0.94} accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
+          ? <Tip text={tips.stop}><Hoverable accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
             style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
             <CircleFill size={28} fill={colors.ink}>
               <View style={styles.stopSquare} />
             </CircleFill>
           </Hoverable></Tip>
-          : <Tip text={tips.send}><Hoverable press={0.94} accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
+          : <Tip text={tips.send}><Hoverable accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
             style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.88}, pressed && !empty && {opacity: 0.72}]}>
             <CircleFill size={28} fill={colors.ink}>
               <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
@@ -747,8 +748,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           </Hoverable></Tip>}
       </View>
     </View>
-    {ring && workstream.context && onCompact && onNewSession && (
-      <ContextRing context={workstream.context} leadName={leadName} modelLabel={leadModelLabel} working={working}
+    {ring && leadContext && onCompact && onNewSession && (
+      <ContextRing context={leadContext} leadName={leadName} modelLabel={leadModelLabel} working={working}
         onCompact={onCompact} onNewSession={onNewSession} onOpenChange={setContextOpen} />
     )}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}

@@ -1,4 +1,4 @@
-import type {Access, Activity, Agent, Author, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice} from './protocol';
+import type {Access, Activity, Agent, Author, Message, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice} from './protocol';
 
 /** What a team may do on this computer: the choices of the team editor and of Settings, where `means` explains one. */
 export const ACCESS: {id: Access; label: string; means: string}[] = [
@@ -152,4 +152,87 @@ export function leadWaitNote(agents: Agent[], activity: Record<string, Activity>
   if (activeReviewer) return 'Waiting on reviewer';
   if (activeWorkers.length > 1) return 'Waiting on workers';
   return workers.length > 1 ? `Waiting on ${roleLabel(activeWorkers[0].handle)}` : 'Waiting on worker';
+}
+
+const WORKER_QUESTION_RE = /^(?:[*_`#>\s]*)(?:@lead(?:[*_`#>:,—–\-\s]+))?QUESTION[*_` ]*:/i;
+const WORKER_BLOCKED_RE = /^\s*[*_`#>]*\s*BLOCKED\b/i;
+
+/** High-level live verb for an agent while it is actively taking a turn or waiting on teammates. */
+export function agentWorkingLabel(handle: string, leadWait?: string | null): string {
+  if (handle === 'lead') return leadWait || 'Working…';
+  if (handle === 'reviewer') return 'Reviewing…';
+  return 'Working…';
+}
+
+/**
+ * Clean high-level status for one agent in the Team panel: abstracts away raw CLI tools and commands into simple
+ * workflow states ("Working…", "Reviewing…", "Waiting…", "Sent to review", "Done", etc.).
+ */
+export function agentStatus(
+  agent: Agent,
+  messages: Message[],
+  activity: Record<string, Activity>,
+  working: boolean,
+  leadWait: string | null,
+): {text: string; active: boolean} {
+  let started = false;
+  for (const key in activity) {
+    if (activity[key]?.working) { started = true; break; }
+  }
+  const busy = working && (started ? !!activity[agent.handle]?.working : agent.handle === 'lead');
+
+  if (agent.role === 'lead') {
+    if (working && leadWait) return {text: leadWait, active: true};
+    if (busy || working) return {text: 'Working…', active: true};
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (msg.from === 'lead' && msg.main) {
+        if (msg.kind === 'error') return {text: msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish', active: false};
+        return {text: 'Done', active: false};
+      }
+    }
+    return {text: agent.name, active: false};
+  }
+
+  if (agent.role === 'reviewer') {
+    if (busy) return {text: 'Reviewing…', active: true};
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (msg.main) continue;
+      if (msg.from === 'reviewer') {
+        if (msg.kind === 'error') return {text: msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish', active: false};
+        return {text: 'Done', active: false};
+      }
+      if (msg.to.includes('reviewer')) {
+        return {text: working ? 'Waiting…' : agent.name, active: false};
+      }
+    }
+    return {text: agent.name, active: false};
+  }
+
+  if (busy) return {text: 'Working…', active: true};
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.main) continue;
+    if (msg.from !== agent.handle && !msg.to.includes(agent.handle)) continue;
+    switch (msg.kind) {
+      case 'task':
+        return {text: working ? 'Waiting…' : agent.name, active: false};
+      case 'report':
+        if (msg.to.includes('reviewer')) return {text: 'Sent to review', active: false};
+        if (msg.to.includes('lead')) {
+          if (WORKER_QUESTION_RE.test(msg.body)) return {text: 'Asked lead', active: false};
+          if (WORKER_BLOCKED_RE.test(msg.body)) return {text: 'Needs lead', active: false};
+        }
+        return {text: 'Done', active: false};
+      case 'review':
+        if (msg.verdict === 'pass') return {text: 'Done', active: false};
+        return {text: working ? 'Reworking…' : 'Sent back', active: false};
+      case 'error':
+        return {text: msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish', active: false};
+      default:
+        break;
+    }
+  }
+  return {text: agent.name, active: false};
 }
