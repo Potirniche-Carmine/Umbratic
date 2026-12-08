@@ -39,6 +39,8 @@ const LOOK_FOR_UPDATES: Duration = Duration::from_secs(10 * 60 * 60);
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60 * 60);
 /// Minimum interval between manual extensions refreshes for one CLI.
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(8);
+/// How long a fast extensions load waits for slow remote MCP connector probes before returning plugins and skills first.
+const CONNECTORS_GRACE: Duration = Duration::from_millis(250);
 /// The least time between two askings of one CLI for its limits.
 const ASK_LIMITS: Duration = Duration::from_secs(60);
 
@@ -286,17 +288,17 @@ impl Engine {
             }
             self.ask_limits(id);
         }
-        // Let the window settle before starting background extension preloading.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Let the window settle briefly before starting background extension preloading.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let mut last_updates: Option<Instant> = None;
         let mut first_pass = true;
         loop {
             let look = self.settings().is_ok_and(|settings| settings.check_updates);
-            // Pass 1 on startup reads each CLI's local list one at a time (no network marketplace update yet) so
-            // Connections pages open immediately without stalling the machine.
+            // Pass 1 on startup reads each CLI's local list one at a time (without blocking on slow remote MCP
+            // health checks) so every Connections page opens immediately right after startup.
             for id in ProviderId::ALL {
                 self.renew_one(id, !first_pass && look).await;
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                tokio::time::sleep(Duration::from_millis(if first_pass { 300 } else { 1500 })).await;
             }
             if look && last_updates.is_none_or(|when| when.elapsed() >= LOOK_FOR_UPDATES) {
                 self.look_for_updates(paths).await;
@@ -761,6 +763,47 @@ impl Engine {
 
     // ---- The CLIs
 
+    /// Fetches plugins and skills first while running connector health probes concurrently; if connectors finish
+    /// within `CONNECTORS_GRACE`, returns everything together, otherwise returns plugins/skills immediately and
+    /// streams connectors into the cache and UI as soon as the probe completes.
+    async fn fetch_extensions_fast(self: &Arc<Self>, id: ProviderId, paths: &Paths, refresh: bool, changes: u64) -> Answer<extensions::Listed> {
+        let engine_for_conn = self.clone();
+        let mut conn_task = tokio::spawn(async move { extensions::list_connectors(id, engine_for_conn.paths()).await });
+        let mut listed = extensions::list_plugins_and_skills(id, paths, refresh).await?;
+        if let Ok(joined) = tokio::time::timeout(CONNECTORS_GRACE, &mut conn_task).await {
+            if let Ok(Ok((connectors, connectors_error))) = joined {
+                listed.shown.connectors = connectors;
+                listed.shown.connectors_error = connectors_error;
+            }
+            return Ok(listed);
+        }
+        // Preserve previously known connectors while the slow MCP health check completes in the background.
+        if let Some(prev) = held(&self.extensions).get(&id).and_then(|kept| kept.listed.as_ref()) {
+            listed.shown.connectors = prev.shown.connectors.clone();
+            listed.shown.connectors_error = prev.shown.connectors_error.clone();
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let Ok(Ok((connectors, connectors_error))) = conn_task.await else { return };
+            let updated = {
+                let mut map = held(&engine.extensions);
+                let Some(kept) = map.get_mut(&id) else { return };
+                if kept.changes != changes {
+                    return;
+                }
+                let Some(listed) = kept.listed.as_mut() else { return };
+                if listed.shown.connectors == connectors && listed.shown.connectors_error == connectors_error {
+                    return;
+                }
+                listed.shown.connectors = connectors;
+                listed.shown.connectors_error = connectors_error;
+                listed.shown.clone()
+            };
+            engine.emit("extensions", &updated);
+        });
+        Ok(listed)
+    }
+
     /// Returns cached extensions immediately when fresh, coalesces onto an in-flight startup preload,
     /// or lists once while holding `asking = true` so concurrent callers never spawn duplicate CLI scans.
     async fn extensions_cached(self: &Arc<Self>, id: ProviderId, paths: &Paths) -> Answer<Extensions> {
@@ -802,7 +845,7 @@ impl Engine {
                 }
                 Action::Fetch(changes) => {
                     let guard = AskingGuard { extensions: &self.extensions, id, active: true };
-                    let result = extensions::list(id, paths, false).await;
+                    let result = self.fetch_extensions_fast(id, paths, false, changes).await;
                     let now = Instant::now();
                     return match result {
                         Ok(listed) => guard.finish(|kept| {
@@ -907,7 +950,7 @@ impl Engine {
     /// Asks one CLI behind the windows sequentially, one asking at a time, and emits an `extensions` event.
     /// With `refresh`, the CLI first brings its marketplaces up to date when it last did at least `REFRESH_EVERY`
     /// ago. What it lists is dropped when a change was made meanwhile: that change was listed after it.
-    async fn renew_one(&self, id: ProviderId, refresh: bool) {
+    async fn renew_one(self: &Arc<Self>, id: ProviderId, refresh: bool) {
         if !held(&self.providers).iter().any(|known| known.id == id && known.installed) {
             return;
         }
@@ -926,7 +969,11 @@ impl Engine {
             (refresh && kept.refreshed.is_none_or(|when| when.elapsed() >= REFRESH_EVERY), kept.changes)
         };
         let guard = AskingGuard { extensions: &self.extensions, id, active: true };
-        let listed = extensions::list(id, self.paths(), refresh).await;
+        let listed = if refresh {
+            extensions::list(id, self.paths(), true).await
+        } else {
+            self.fetch_extensions_fast(id, self.paths(), false, changes).await
+        };
         let now = Instant::now();
         guard.finish(|kept| {
             let Ok(listed) = listed else { return };

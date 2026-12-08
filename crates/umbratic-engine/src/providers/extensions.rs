@@ -28,14 +28,14 @@ const CONNECTORS_TIMEOUT: Duration = Duration::from_secs(12);
 const MOST: usize = 600;
 const WORDS: usize = 300;
 /// How many of the plugins a CLI's marketplaces offer its page starts with. A marketplace can offer thousands.
-const FIRST: usize = 40;
+const FIRST: usize = 25;
 const CATALOGUE: usize = 20_000;
 /// What a plugin is for is kept whole, to a length no description reaches.
 const ABOUT: usize = 2_000;
 /// Maximum characters retained from a skill or command markdown body.
 const SKILL_CONTENT: usize = 24_000;
-/// How many plugins' own manifests one listing opens.
-const MANIFESTS: usize = 2_000;
+/// How many plugins' own manifests one listing opens on disk (installed plugins plus the first offered page).
+const MANIFESTS: usize = 200;
 
 struct Ways {
     /// The arguments that list the plugins as JSON: with the ones a marketplace offers first, then without.
@@ -161,39 +161,28 @@ pub struct Listed {
     pub plugins: Vec<Plugin>,
 }
 
-/// Everything the CLI lists, asked for at once. With `refresh`, the CLI first brings its copy of its marketplaces up
-/// to date, and one whose marketplaces then offer nothing because it knows none yet is given its maker's own: both
-/// are what the CLI does for itself when it is open in a terminal, which a CLI that only works in a team never is.
-pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed, String> {
+/// Lists plugins and local skills/commands without waiting on potentially slow remote MCP connector probes.
+pub async fn list_plugins_and_skills(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed, String> {
     let facts = facts(id);
     let ways = ways(id);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed.", facts.name))?;
-    let offered = async {
-        if let Some(arguments) = ways.refresh.filter(|_| refresh) {
-            // Offline, or a marketplace that is gone: what the CLI has is listed all the same.
-            let _ = say(paths, &program, arguments, Some(REFRESH)).await;
-        }
-        let mut listed = plugins(id, paths, &program).await;
-        if refresh && listed.2.is_none() && listed.0.iter().all(|plugin| plugin.installed) && add_marketplace(id, paths, &program).await {
-            listed = plugins(id, paths, &program).await;
-        }
-        listed
-    };
-    let ((plugins, plugin_folders, plugins_error), (connectors, connectors_error)) = tokio::join!(offered, connectors(id, paths, &program));
+    if let Some(arguments) = ways.refresh.filter(|_| refresh) {
+        // Offline, or a marketplace that is gone: what the CLI has is listed all the same.
+        let _ = say(paths, &program, arguments, Some(REFRESH)).await;
+    }
+    let mut listed = plugins(id, paths, &program).await;
+    if refresh && listed.2.is_none() && listed.0.iter().all(|plugin| plugin.installed) && add_marketplace(id, paths, &program).await {
+        listed = plugins(id, paths, &program).await;
+    }
+    let (plugins, plugin_folders, plugins_error) = listed;
     let home = home();
     let skill_folders: Vec<PathBuf> = ways.skills.iter().map(|folder| home.join(folder)).collect();
     let command_folders: Vec<PathBuf> = ways.commands.iter().map(|folder| home.join(folder)).collect();
-    // Run directory traversal off Tokio's async worker threads, and omit bulky markdown bodies from the list payload
-    // (individual skill bodies are loaded lazily via `read_skill` only when a person inspects one).
-    let skills = tokio::task::spawn_blocking(move || {
-        let mut found = discover_skills(&skill_folders, &command_folders, &plugin_folders);
-        for skill in &mut found {
-            skill.content = None;
-        }
-        found
-    })
-    .await
-    .unwrap_or_default();
+    // Run directory traversal off Tokio's async worker threads, skipping markdown body copies (individual skill bodies
+    // are loaded lazily via `read_skill` only when a person inspects one).
+    let skills = tokio::task::spawn_blocking(move || discover_skills_inner(&skill_folders, &command_folders, &plugin_folders, false))
+        .await
+        .unwrap_or_default();
     // The installed ones lead the list.
     let offered = plugins.iter().filter(|plugin| !plugin.installed).count();
     let shown = plugins[..plugins.len() - offered + offered.min(FIRST)].to_vec();
@@ -203,14 +192,35 @@ pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed
             plugins: shown,
             offered,
             plugins_error,
-            connectors,
-            connectors_error,
+            connectors: Vec::new(),
+            connectors_error: None,
             skills,
             switches_plugins: ways.switches_plugins,
             switches_connectors: ways.switches_connectors,
         },
         plugins,
     })
+}
+
+/// Lists MCP connectors for one CLI. Can be run in parallel with `list_plugins_and_skills` so slow remote MCP health
+/// checks (such as `claude mcp list`) never delay showing plugins and skills.
+pub async fn list_connectors(id: ProviderId, paths: &Paths) -> Result<(Vec<Connector>, Option<String>), String> {
+    let facts = facts(id);
+    let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed.", facts.name))?;
+    Ok(connectors(id, paths, &program).await)
+}
+
+/// Everything the CLI lists, asked for at once. With `refresh`, the CLI first brings its copy of its marketplaces up
+/// to date, and one whose marketplaces then offer nothing because it knows none yet is given its maker's own: both
+/// are what the CLI does for itself when it is open in a terminal, which a CLI that only works in a team never is.
+pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed, String> {
+    let (listed, conn) = tokio::join!(list_plugins_and_skills(id, paths, refresh), list_connectors(id, paths));
+    let mut listed = listed?;
+    if let Ok((connectors, connectors_error)) = conn {
+        listed.shown.connectors = connectors;
+        listed.shown.connectors_error = connectors_error;
+    }
+    Ok(listed)
 }
 
 /// Reads the markdown body of one skill or command file on demand, validating that it sits inside a known CLI
@@ -476,18 +486,27 @@ fn told_with_folders(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> (
         }
     }
     let mut opened = 0;
+    let mut offered_seen = 0;
     let mut enabled_folders = Vec::new();
     let plugins = found
         .into_iter()
         .map(|Found { mut plugin, folder, inside }| {
             let market = markets.iter().find(|market| plugin.from.as_deref() == Some(market.name.as_str()));
             let mut says = listed.remove(&plugin.id).unwrap_or_default();
+            if !plugin.installed {
+                offered_seen += 1;
+            }
+            // Only read per-plugin manifests on disk for installed plugins and the first visible offered page;
+            // marketplace catalogue entries above already cover offered plugins without thousands of file opens.
+            let should_open_manifest = plugin.installed || offered_seen <= FIRST;
             let folder = folder.and_then(|named| folder_of(&named, market)).or_else(|| plugin.installed.then(|| kept(id, &plugin)).flatten());
-            if let Some(ref folder) = folder {
-                if opened < MANIFESTS && (plugin.description.is_none() || says.author.is_none()) {
-                    opened += 1;
-                    if let Some(own) = ways.manifests.iter().find_map(|name| json_at(&folder.join(name), 1 << 20)).map(|manifest| told(&manifest)) {
-                        says = Told { description: says.description.or(own.description), author: own.author.or(says.author), link: says.link.or(own.link) };
+            if should_open_manifest {
+                if let Some(ref folder) = folder {
+                    if opened < MANIFESTS && (plugin.description.is_none() || says.author.is_none()) {
+                        opened += 1;
+                        if let Some(own) = ways.manifests.iter().find_map(|name| json_at(&folder.join(name), 1 << 20)).map(|manifest| told(&manifest)) {
+                            says = Told { description: says.description.or(own.description), author: own.author.or(says.author), link: says.link.or(own.link) };
+                        }
                     }
                 }
             }
@@ -549,7 +568,13 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
         if !plugin_id(id) || id.ends_with("@inline") || id.ends_with("@skills-dir") {
             continue;
         }
-        let installed = entry["installed"].as_bool().unwrap_or(there);
+        let status_str = text_at(entry, &["status"]).map(|s| s.to_ascii_lowercase());
+        // Grok Build prints a flat array whose items carry `"status": "available" | "installed" | "enabled" | "disabled"`.
+        let installed = entry["installed"].as_bool().unwrap_or_else(|| match status_str.as_deref() {
+            Some("available" | "not_installed" | "notinstalled" | "uninstalled") => false,
+            Some("installed" | "enabled" | "disabled") => true,
+            _ => there,
+        });
         // Codex also lists what a marketplace names and does not let anyone install.
         if !installed && text_at(entry, &["installPolicy"]).is_some_and(|policy| policy.to_lowercase().replace(['_', '-', ' '], "") == "notavailable") {
             continue;
@@ -562,6 +587,10 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
             .as_str()
             .filter(|path| path.starts_with("./") || path.starts_with('/'))
             .or_else(|| source["path"].as_str().filter(|_| source["source"] == "local"));
+        let enabled = installed
+            && entry["enabled"]
+                .as_bool()
+                .unwrap_or_else(|| status_str.as_deref() != Some("disabled"));
         let plugin = Plugin {
             id: id.to_owned(),
             name: text_at(entry, &["name"]).unwrap_or(short).to_owned(),
@@ -571,7 +600,7 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
             author: told(entry).author,
             link: repository(source),
             installed,
-            enabled: installed && entry["enabled"].as_bool().unwrap_or(true),
+            enabled,
             // What came with the CLI or was synced from an account is not the person's to uninstall.
             removable: installed && !matches!(market, Some("builtin" | "synced")),
         };
@@ -796,6 +825,15 @@ fn git_remote_link(start: &Path) -> Option<String> {
     None
 }
 
+fn git_remote_link_cached(start: &Path, cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
+    if let Some(found) = cache.get(start) {
+        return found.clone();
+    }
+    let found = git_remote_link(start);
+    cache.insert(start.to_path_buf(), found.clone());
+    found
+}
+
 /// Splits optional `---` YAML frontmatter from the remaining markdown body.
 fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -834,26 +872,40 @@ fn clip_body(text: &str, limit: usize) -> Option<String> {
 }
 
 /// Discovers skills and commands from user folders and installed, enabled plugin folders, deduplicated by `(kind, name)`.
+#[cfg(test)]
 fn discover_skills(skill_folders: &[PathBuf], command_folders: &[PathBuf], plugin_folders: &[PluginFolder]) -> Vec<Skill> {
+    discover_skills_inner(skill_folders, command_folders, plugin_folders, true)
+}
+
+fn discover_skills_inner(skill_folders: &[PathBuf], command_folders: &[PathBuf], plugin_folders: &[PluginFolder], include_content: bool) -> Vec<Skill> {
     let mut skills = Vec::new();
     let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut git_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
 
     for folder in skill_folders {
-        gather_skills(folder, 1, None, &mut skills, &mut seen);
+        gather_skills(folder, 1, None, include_content, &mut git_cache, &mut skills, &mut seen);
     }
     for folder in command_folders {
-        gather_commands(folder, 1, "", None, &mut skills, &mut seen);
+        gather_commands(folder, 1, "", None, include_content, &mut git_cache, &mut skills, &mut seen);
     }
     for plugin in plugin_folders {
-        gather_skills(&plugin.folder.join("skills"), 1, Some(plugin), &mut skills, &mut seen);
-        gather_commands(&plugin.folder.join("commands"), 1, "", Some(plugin), &mut skills, &mut seen);
+        gather_skills(&plugin.folder.join("skills"), 1, Some(plugin), include_content, &mut git_cache, &mut skills, &mut seen);
+        gather_commands(&plugin.folder.join("commands"), 1, "", Some(plugin), include_content, &mut git_cache, &mut skills, &mut seen);
     }
 
     skills.sort_by(|a, b| (a.name.to_lowercase(), a.kind.as_deref()).cmp(&(b.name.to_lowercase(), b.kind.as_deref())));
     skills
 }
 
-fn gather_skills(folder: &Path, deeper: usize, plugin: Option<&PluginFolder>, skills: &mut Vec<Skill>, seen: &mut HashSet<(Option<String>, String)>) {
+fn gather_skills(
+    folder: &Path,
+    deeper: usize,
+    plugin: Option<&PluginFolder>,
+    include_content: bool,
+    git_cache: &mut HashMap<PathBuf, Option<String>>,
+    skills: &mut Vec<Skill>,
+    seen: &mut HashSet<(Option<String>, String)>,
+) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(|entry| entry.file_name());
@@ -873,7 +925,7 @@ fn gather_skills(folder: &Path, deeper: usize, plugin: Option<&PluginFolder>, sk
         if let Ok(meta) = std::fs::metadata(&skill_file) {
             if meta.is_file() && meta.len() <= (1 << 20) {
                 if let Ok(text) = std::fs::read_to_string(&skill_file) {
-                    let mut skill = skill_in(&text, &dir_name, Some(&skill_file));
+                    let mut skill = skill_in_inner(&text, &dir_name, Some(&skill_file), include_content, Some(git_cache));
                     if let Some(plugin) = plugin {
                         skill.from = Some(plugin.name.clone());
                         skill.author = skill.author.or_else(|| plugin.author.clone());
@@ -889,16 +941,19 @@ fn gather_skills(folder: &Path, deeper: usize, plugin: Option<&PluginFolder>, sk
         }
         // A folder of skills in the folder: the ones a CLI brings, or the ones synced from an account.
         if deeper > 0 {
-            gather_skills(&path, deeper - 1, plugin, skills, seen);
+            gather_skills(&path, deeper - 1, plugin, include_content, git_cache, skills, seen);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gather_commands(
     folder: &Path,
     deeper: usize,
     prefix: &str,
     plugin: Option<&PluginFolder>,
+    include_content: bool,
+    git_cache: &mut HashMap<PathBuf, Option<String>>,
     skills: &mut Vec<Skill>,
     seen: &mut HashSet<(Option<String>, String)>,
 ) {
@@ -917,7 +972,7 @@ fn gather_commands(
         if path.is_dir() {
             if deeper > 0 {
                 let next_prefix = if prefix.is_empty() { file_name } else { format!("{prefix}:{file_name}") };
-                gather_commands(&path, deeper - 1, &next_prefix, plugin, skills, seen);
+                gather_commands(&path, deeper - 1, &next_prefix, plugin, include_content, git_cache, skills, seen);
             }
             continue;
         }
@@ -931,7 +986,7 @@ fn gather_commands(
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(&file_name);
         let fallback = if prefix.is_empty() { stem.to_owned() } else { format!("{prefix}:{stem}") };
-        let mut skill = skill_in(&text, &fallback, Some(&path));
+        let mut skill = skill_in_inner(&text, &fallback, Some(&path), include_content, Some(git_cache));
         skill.kind = Some("command".to_owned());
         if let Some(plugin) = plugin {
             skill.from = Some(plugin.name.clone());
@@ -951,7 +1006,18 @@ fn skills_in(folders: &[PathBuf]) -> Vec<Skill> {
 }
 
 /// A skill from the head of its `SKILL.md` (frontmatter and markdown body) with git remote fallback.
+#[cfg(test)]
 fn skill_in(text: &str, folder: &str, path: Option<&Path>) -> Skill {
+    skill_in_inner(text, folder, path, true, None)
+}
+
+fn skill_in_inner(
+    text: &str,
+    folder: &str,
+    path: Option<&Path>,
+    include_content: bool,
+    git_cache: Option<&mut HashMap<PathBuf, Option<String>>>,
+) -> Skill {
     let (head, body) = split_frontmatter(text);
     let mut name = None;
     let mut description = None;
@@ -1045,14 +1111,20 @@ fn skill_in(text: &str, folder: &str, path: Option<&Path>) -> Skill {
     }
 
     let author = author_fields.into_iter().flatten().next();
-    let link = link_fields.into_iter().flatten().next().or_else(|| path.and_then(|p| p.parent()).and_then(git_remote_link));
+    let link = link_fields.into_iter().flatten().next().or_else(|| {
+        let dir = path?.parent()?;
+        match git_cache {
+            Some(cache) => git_remote_link_cached(dir, cache),
+            None => git_remote_link(dir),
+        }
+    });
     Skill {
         name: name.unwrap_or_else(|| clip(folder, 80)),
         description,
         author,
         link,
         path: path.map(|p| p.display().to_string()),
-        content: clip_body(body, SKILL_CONTENT),
+        content: if include_content { clip_body(body, SKILL_CONTENT) } else { None },
         from: None,
         kind: Some("skill".to_owned()),
     }
@@ -1693,5 +1765,20 @@ mod tests {
         std::fs::write(&secret, "nope").unwrap();
         let secret_str = secret.display().to_string();
         assert!(read_skill(&secret_str, std::slice::from_ref(&secret_str)).is_err());
+    }
+
+    #[test]
+    fn grok_flat_plugin_array_respects_status_field() {
+        let grok = json!([
+            {"status": "available", "name": "vercel", "marketplace": "xAI Official", "description": "Vercel integration"},
+            {"status": "installed", "name": "git-tools", "marketplace": "xAI Official", "version": "1.0.0"},
+            {"status": "disabled", "name": "lint", "marketplace": "xAI Official", "version": "0.2.0"},
+        ]);
+        let plugins = read(&grok);
+        assert_eq!(plugins.iter().map(|p| (p.name.as_str(), p.installed, p.enabled)).collect::<Vec<_>>(), [
+            ("git-tools", true, true),
+            ("lint", true, false),
+            ("vercel", false, false),
+        ]);
     }
 }

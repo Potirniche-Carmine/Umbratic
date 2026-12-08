@@ -49,11 +49,14 @@ export function spring(value: Animated.Value, toValue: number, response = 0.24, 
   return Animated.spring(value, {toValue, stiffness, damping: 2 * Math.sqrt(stiffness), mass: 1, useNativeDriver: native});
 }
 
-/** A value that follows `target` on that spring: a control's answer to the pointer. */
+/** A value that follows `target` on that spring: a control's answer to the pointer. Skips running a no-op spring on mount. */
 export function useSpring(target: number, response = 0.24, native = NATIVE_DRIVER): Animated.Value {
   const reduce = useReducedMotion();
   const value = useRef(new Animated.Value(target)).current;
+  const lastTarget = useRef(target);
   useEffect(() => {
+    if (lastTarget.current === target) return;
+    lastTarget.current = target;
     if (reduce) { value.setValue(target); return; }
     const moving = spring(value, target, response, native);
     moving.start();
