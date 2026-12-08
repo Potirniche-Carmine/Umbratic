@@ -825,7 +825,8 @@ const useStyles = themed(colors => StyleSheet.create({
   sectionHeader: {paddingHorizontal: 8, paddingTop: 12, paddingBottom: 4},
   sectionHeaderFirst: {paddingTop: 2},
   sectionTitle: {fontSize: 11, lineHeight: 14, fontWeight: '600', letterSpacing: 0.5, color: colors.muted, textTransform: 'uppercase'},
-  member: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 6, borderRadius: 8},
+  // Fixed row height so appearing or clearing an agent's status line ("Working…", "Done") never shifts rows below.
+  member: {flexDirection: 'row', alignItems: 'center', gap: 10, height: 48, paddingHorizontal: 8, borderRadius: 8},
   memberBody: {flex: 1, minWidth: 0, justifyContent: 'center', gap: 1},
   memberNameRow: {flexDirection: 'row', alignItems: 'baseline', gap: 5, minWidth: 0},
   memberName: {fontSize: 14, lineHeight: 19, fontWeight: '600', color: colors.text, flexShrink: 1},
