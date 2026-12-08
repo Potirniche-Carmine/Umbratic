@@ -116,8 +116,12 @@ RCT_EXPORT_MODULE(UmbraticWindow)
 RCT_EXPORT_METHOD(setDragRegion:(double)x y:(double)y width:(double)width height:(double)height)
 {
   _dragRegion = NSMakeRect(x, y, MAX(0, width), MAX(0, height));
-  [self removeDragMonitor];
-  if (width <= 0 || height <= 0) return;
+  if (width <= 0 || height <= 0) {
+    [self removeDragMonitor];
+    return;
+  }
+  // Keep a single persistent monitor and update _dragRegion in place so resize/layout never churns NSEvent monitors.
+  if (_dragMonitor) return;
   __weak UmbraticWindow *weakSelf = self;
   _dragMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *event) {
     UmbraticWindow *strongSelf = weakSelf;
@@ -129,9 +133,12 @@ RCT_EXPORT_METHOD(setDragRegion:(double)x y:(double)y width:(double)width height
     if (!NSPointInRect(point, strongSelf->_dragRegion)) return event;
     if (event.clickCount == 2) {
       NSString *action = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
-      if ([action isEqualToString:@"Minimize"]) [window miniaturize:nil];
-      else if (![action isEqualToString:@"None"]) [window zoom:nil];
-    } else {
+      // Run zoom/minimize on the next main-queue turn so AppKit finishes mouse-down delivery before animating the window.
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if ([action isEqualToString:@"Minimize"]) [window miniaturize:nil];
+        else if (![action isEqualToString:@"None"]) [window zoom:nil];
+      });
+    } else if (event.clickCount == 1) {
       [window performWindowDragWithEvent:event];
     }
     return nil;

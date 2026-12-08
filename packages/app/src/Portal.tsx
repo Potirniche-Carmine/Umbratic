@@ -1,5 +1,6 @@
 import React, {createContext, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {StyleSheet, View, useWindowDimensions} from 'react-native';
+import {windows} from './host';
 
 export type Viewport = {width: number; height: number; offsetX: number; offsetY: number};
 
@@ -49,11 +50,14 @@ export function PortalHost({children}: {children: ReactNode}) {
     if (width > 0 && height > 0) {
       setMeasured(prev => (prev.width === width && prev.height === height ? prev : {width, height}));
     }
-    root.current?.measureInWindow((x, y) => {
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        setOffset(prev => (prev.x === x && prev.y === y ? prev : {x, y}));
-      }
-    });
+    // Only Windows has a top resize-band offset; on macOS and web the root view is always at (0, 0).
+    if (windows) {
+      root.current?.measureInWindow((x, y) => {
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          setOffset(prev => (prev.x === x && prev.y === y ? prev : {x, y}));
+        }
+      });
+    }
   };
 
   return <ViewportContext.Provider value={viewport}>
