@@ -378,9 +378,14 @@ export class Engine {
         return {messages: [...kept.messages], activity: [...kept.activity.values()].filter(item => item.working), last: [...last.values()]};
       }
       case 'steps': {
-        const {workstreamId, runId, handle} = params as Methods['steps']['params'];
-        return this.find(workstreamId).steps.filter(step => step.runId === runId && step.handle === handle);
+        const {workstreamId, runId, handle, limit, beforeId} = params as Methods['steps']['params'];
+        const matched = this.find(workstreamId).steps.filter(
+          step => step.runId === runId && step.handle === handle && (beforeId == null || step.id < beforeId),
+        );
+        return limit != null && matched.length > limit ? matched.slice(matched.length - limit) : matched;
       }
+      case 'steps.watch':
+        return null;
       case 'workstreams.read': {
         const {id} = params as Methods['workstreams.read']['params'];
         const kept = this.find(id);

@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -50,6 +51,28 @@ struct KeptContext {
     usage: ContextUsage,
 }
 
+/// One serialized event broadcast to connected windows, with cheap metadata for per-socket step filtering.
+#[derive(Clone, Debug)]
+pub struct BroadcastEvent {
+    pub line: Arc<String>,
+    /// Present only for `"step"` events: `(workstream_id, run_id, handle)`.
+    pub step: Option<(String, String, String)>,
+}
+
+impl Deref for BroadcastEvent {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.line.as_str()
+    }
+}
+
+impl AsRef<str> for BroadcastEvent {
+    fn as_ref(&self) -> &str {
+        self.line.as_str()
+    }
+}
+
 pub struct Engine {
     /// The data folder: the one place Umbratic keeps anything.
     data_display: String,
@@ -61,7 +84,7 @@ pub struct Engine {
     providers: Mutex<Vec<Provider>>,
     /// The newest version of each CLI, as its maker last said.
     newest: Mutex<HashMap<ProviderId, String>>,
-    events: broadcast::Sender<String>,
+    events: broadcast::Sender<BroadcastEvent>,
     /// The run of each workstream whose team is at work.
     runs: Mutex<HashMap<String, Run>>,
     /// What each working agent is doing.
@@ -309,11 +332,11 @@ impl Engine {
         self.paths.get().expect("every request waits for `ready`")
     }
 
-    pub fn events(&self) -> broadcast::Receiver<String> {
+    pub fn events(&self) -> broadcast::Receiver<BroadcastEvent> {
         self.events.subscribe()
     }
 
-    fn emit<T: Serialize>(&self, event: &str, data: &T) {
+    fn emit_tagged<T: Serialize>(&self, event: &str, data: &T, step: Option<(String, String, String)>) {
         // Nobody listening is not an error: the windows may all be closed while a team works.
         if self.events.receiver_count() == 0 {
             return;
@@ -324,8 +347,16 @@ impl Engine {
             data: &'a T,
         }
         if let Ok(line) = serde_json::to_string(&Envelope { event, data }) {
-            let _ = self.events.send(line);
+            let _ = self.events.send(BroadcastEvent { line: Arc::new(line), step });
         }
+    }
+
+    fn emit<T: Serialize>(&self, event: &str, data: &T) {
+        self.emit_tagged(event, data, None);
+    }
+
+    fn emit_step(&self, step: &crate::model::Step) {
+        self.emit_tagged("step", step, Some((step.workstream_id.clone(), step.run_id.clone(), step.handle.clone())));
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
@@ -519,11 +550,21 @@ impl Engine {
                 return answer(body);
             }
             "steps" => {
-                return answer(self.store.steps(&given::<String>(params, "workstreamId")?, &given::<String>(params, "runId")?, &given::<String>(params, "handle")?)?);
+                let limit = params["limit"].as_u64().map(|n| n as usize);
+                let before_id = params["beforeId"].as_i64();
+                return answer(self.store.steps_page(
+                    &given::<String>(params, "workstreamId")?,
+                    &given::<String>(params, "runId")?,
+                    &given::<String>(params, "handle")?,
+                    limit,
+                    before_id,
+                )?);
             }
+            "steps.watch" => return Ok(Value::Null),
             "workstreams.open" => {
                 let id: String = given(params, "id")?;
-                let opened = self.store.open_workstream(&id, CURRENT)?;
+                let include_last = params["includeLast"].as_bool() != Some(false);
+                let opened = self.store.open_workstream(&id, CURRENT, include_last)?;
                 if opened.changed && self.paths.initialized() {
                     self.changed();
                 }
@@ -1272,12 +1313,14 @@ impl Engine {
                 // With no task in it the reply is the answer; with tasks, what comes before them is for the person.
                 let said = if tasks.is_empty() { reply } else { team::opening(&reply, &context.team, LEAD) };
                 if !said.is_empty() {
-                    self.say(context, LEAD, &[USER], MessageKind::Message, true, &said, None);
+                    // When the lead is giving its final answer (`tasks.is_empty()`), let `run` emit one snapshot
+                    // right after `finish` clears `working` instead of broadcasting `working: true` then `false`.
+                    self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &said, None, !tasks.is_empty());
                 }
                 tasks
             }
             Err(error) => {
-                self.say(context, LEAD, &[USER], MessageKind::Error, true, &error, None);
+                self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
                 Vec::new()
             }
         };
@@ -1297,6 +1340,7 @@ impl Engine {
                 if waiting.is_empty() {
                     return self.changed();
                 }
+                self.changed();
                 let (bodies, next_images) = split_waiting(waiting);
                 (prompt, images, rounds) = (team::followup_prompt(&bodies), next_images, 0);
                 continue;
@@ -1332,7 +1376,9 @@ impl Engine {
                         in_flight.shutdown().await;
                         return;
                     };
-                    if !steer_tasks.is_empty() {
+                    if steer_tasks.is_empty() {
+                        self.changed();
+                    } else {
                         rounds += 1;
                         spawn_tasks(steer_tasks, &mut in_flight, &mut active_handles);
                     }
@@ -1619,7 +1665,7 @@ impl Engine {
                     // A workstream removed while its team worked has nowhere to keep this.
                     let kept = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, after, did.kind, &did.body, did.detail.as_deref());
                     if let Ok(step) = kept {
-                        self.emit("step", &step);
+                        self.emit_step(&step);
                     }
                 }
                 Heard::Limits(limits) => {
@@ -1696,6 +1742,21 @@ impl Engine {
     /// Keeps a message and shows it. A reply to the person also changes the workstream's unread count.
     #[allow(clippy::too_many_arguments)]
     fn say(&self, context: &Context, from: &str, to: &[&str], kind: MessageKind, main: bool, body: &str, verdict: Option<Verdict>) {
+        self.say_with_snapshot(context, from, to, kind, main, body, verdict, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn say_with_snapshot(
+        &self,
+        context: &Context,
+        from: &str,
+        to: &[&str],
+        kind: MessageKind,
+        main: bool,
+        body: &str,
+        verdict: Option<Verdict>,
+        broadcast_snapshot: bool,
+    ) {
         let draft = Draft {
             workstream_id: &context.workstream_id,
             run_id: &context.run_id,
@@ -1711,7 +1772,7 @@ impl Engine {
         // A workstream removed while its team worked has nowhere to keep this.
         if let Ok(message) = self.store.post(draft) {
             self.emit("message", &message);
-            if main {
+            if main && broadcast_snapshot {
                 self.changed();
             }
         }

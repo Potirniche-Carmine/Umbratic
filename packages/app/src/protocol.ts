@@ -447,11 +447,13 @@ export type Methods = {
   'workstreams.compact': {params: {id: string}; result: ContextUsage};
   /** Clears saved CLI sessions for a workstream so the next message starts fresh at 0% context. */
   'workstreams.newSession': {params: {id: string}; result: ContextUsage};
-  /** Its whole chat, oldest first, what its agents are doing, and the `last` tool each of them used. Makes it
+  /** Its whole chat, oldest first, what its agents are doing, and optionally the `last` tool each of them used. Makes it
    * `current` and marks it read. */
-  'workstreams.open': {params: {id: string}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
-  /** Everything one agent did in a run, oldest first. */
-  'steps': {params: {workstreamId: string; runId: string; handle: string}; result: Step[]};
+  'workstreams.open': {params: {id: string; includeLast?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
+  /** Everything one agent did in a run, oldest first. Optional `limit` and `beforeId` fetch the newest page cleanly. */
+  'steps': {params: {workstreamId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
+  /** Subscribes this window to live `step` events for one open agent log, or `{}` to silence step traffic when none is open. */
+  'steps.watch': {params: {workstreamId?: string; runId?: string; handle?: string}; result: null};
   /** Marks it read, for replies that arrive while it is on screen. */
   'workstreams.read': {params: {id: string}; result: null};
   /** The person writes in a workstream: to its lead, whoever the message names. */

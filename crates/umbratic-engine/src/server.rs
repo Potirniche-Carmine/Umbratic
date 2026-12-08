@@ -19,7 +19,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tower_http::services::ServeDir;
 
-use crate::engine::Engine;
+use crate::engine::{BroadcastEvent, Engine};
 use crate::link::Key;
 
 /// The longest frame the interface may send: a message with pasted screenshots or large text.
@@ -67,7 +67,10 @@ async fn talk(door: Door, socket: WebSocket) {
 
     let engine = door.engine;
     // Events are for a window that has shown it holds the key: it starts hearing them with its first request.
-    let mut events = None;
+    let mut events: Option<tokio::sync::broadcast::Receiver<BroadcastEvent>> = None;
+    // Per-connection step filter set by `steps.watch`: `None` forwards all steps (default for legacy callers/tests),
+    // `Some(None)` drops step frames while no agent log is open, `Some(Some(target))` forwards only matching steps.
+    let mut step_filter: Option<Option<(String, String, String)>> = None;
     let (answered, mut answers) = mpsc::unbounded_channel::<String>();
     loop {
         let heard = async {
@@ -78,7 +81,16 @@ async fn talk(door: Door, socket: WebSocket) {
         };
         let line = tokio::select! {
             event = heard => match event {
-                Ok(event) => event,
+                Ok(event) => {
+                    if let Some(ref target) = event.step {
+                        match &step_filter {
+                            Some(None) => continue,
+                            Some(Some(wanted)) if wanted != target => continue,
+                            _ => {}
+                        }
+                    }
+                    event.line.as_ref().clone()
+                }
                 // A window that fell behind gets told to ask for everything again.
                 Err(RecvError::Lagged(_)) => json!({"event": "behind", "data": null}).to_string(),
                 Err(RecvError::Closed) => break,
@@ -90,6 +102,21 @@ async fn talk(door: Door, socket: WebSocket) {
                     let Some(request) = opener.open(frame.as_str()) else { break };
                     let request: Value = serde_json::from_slice(&request).unwrap_or_default();
                     events.get_or_insert_with(|| engine.events());
+                    let method = request["method"].as_str().unwrap_or_default();
+                    if method == "steps.watch" {
+                        let params = &request["params"];
+                        let target = params["workstreamId"]
+                            .as_str()
+                            .zip(params["runId"].as_str())
+                            .zip(params["handle"].as_str())
+                            .map(|((ws, run), handle)| (ws.to_owned(), run.to_owned(), handle.to_owned()));
+                        step_filter = Some(target);
+                        let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
+                        if out.send(Message::Text(sealer.seal(&reply).into())).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let (engine, answered) = (engine.clone(), answered.clone());
                     tokio::spawn(async move {
                         let answer = match engine.call(request["method"].as_str().unwrap_or_default(), &request["params"]).await {
