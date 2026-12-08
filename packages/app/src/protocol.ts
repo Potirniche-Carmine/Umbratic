@@ -235,6 +235,24 @@ export type ContextUsage = {
   hasSession: boolean;
 };
 
+export type LandingStatus = 'ready' | 'appliedLocal' | 'appliedPushed' | 'keptSeparate' | 'branchPushed' | 'conflict' | 'pushBlocked';
+
+export type LandingAction = 'apply' | 'applyAndPush' | 'push' | 'keep' | 'pushBranch' | 'resolveConflicts';
+
+export type LandingMode = 'ask' | 'applyLocal' | 'applyAndPush';
+
+export type Landing = {
+  status: LandingStatus;
+  runId: string;
+  branch: string;
+  baseBranch: string;
+  remoteLabel: string | null;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  error: string | null;
+};
+
 /** A channel inside a folder: one chat with one team. */
 export type Workstream = {
   id: string;
@@ -254,6 +272,8 @@ export type Workstream = {
   repliedAt: number | null;
   /** Live context usage of the lead's CLI session, kept in memory. */
   context?: ContextUsage | null;
+  /** Pending or completed end-of-task landing card for branch changes. */
+  landing?: Landing | null;
 };
 
 export type Theme = 'system' | 'light' | 'dark';
@@ -304,6 +324,8 @@ export type Settings = {
   copyIgnored: string[];
   /** When the reviewer runs: once at completion, after each worker task, or off. */
   reviewCadence: ReviewCadence;
+  /** How isolated workstream changes are landed when a run finishes. */
+  landingMode: LandingMode;
 };
 
 export type Snapshot = {
@@ -466,6 +488,8 @@ export type Methods = {
   'workstreams.rename': {params: {id: string; name: string}; result: null};
   'workstreams.remove': {params: {id: string}; result: null};
   'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
+  /** Applies, pushes, or keeps separate a workstream's branch changes in plain English. */
+  'workstreams.land': {params: {id: string; action: LandingAction}; result: Workstream};
   /** Saves or clears a workstream's unsent composer draft without broadcasting a snapshot. */
   'workstreams.setDraft': {params: {id: string; body: string}; result: null};
   /** Compacts the workstream lead's CLI session using its CLI's own compaction command. */

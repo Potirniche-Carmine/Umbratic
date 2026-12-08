@@ -18,7 +18,7 @@ import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {measure} from './Menu';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
 import {Portal, PortalHost} from './Portal';
-import type {Activity, ContextUsage, Extensions, FileView, Folder, ImageAttachment, Message, Provider, ProviderId, Settings, TeamChoice, Workstream} from './protocol';
+import type {Activity, ContextUsage, Extensions, FileView, Folder, ImageAttachment, LandingAction, Message, Provider, ProviderId, Settings, TeamChoice, Workstream} from './protocol';
 import {groupRuns, subAgents, type Run} from './runs';
 import {Rail} from './Rail';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
@@ -160,6 +160,7 @@ type ChatPaneProps = {
   onClosePane: (pane: Pane) => void;
   onSend: (workstreamId: string, body: string, images?: ImageAttachment[]) => void;
   onStop: (workstreamId: string) => void;
+  onLand: (workstreamId: string, action: LandingAction) => Promise<unknown>;
   onSetTeam: (workstreamId: string, team: TeamChoice) => void;
   onCompact: (workstreamId: string) => void;
   onNewSession: (workstreamId: string) => void;
@@ -180,7 +181,7 @@ type ChatPaneProps = {
 const ChatPane = memo(function ChatPane({
   pane, flex = 1, split, active, workstream, folder, folderPrefix, messages, runs, loading, activity, context,
   providers, settings, paused, autoFocus, tips, extensionsByProvider, error, teamError, composerRef,
-  onActivate, onClosePane, onSend, onStop, onSetTeam, onCompact, onNewSession,
+  onActivate, onClosePane, onSend, onStop, onLand, onSetTeam, onCompact, onNewSession,
   onOpenThreads, onOpenAgent, onOpenFile, onReadImage, onPickFile, onPickFolder,
   onEnsureLeadActions, onSaveWidth, onTeamEditor, onClearTeamError, onDismissError,
 }: ChatPaneProps) {
@@ -196,6 +197,7 @@ const ChatPane = memo(function ChatPane({
   const closePane = useCallback(() => onClosePane(pane), [onClosePane, pane]);
   const send = useCallback((body: string, images?: ImageAttachment[]) => onSend(wsId, body, images), [onSend, wsId]);
   const stop = useCallback(() => onStop(wsId), [onStop, wsId]);
+  const land = useCallback((action: LandingAction) => onLand(wsId, action), [onLand, wsId]);
   const setTeam = useCallback((team: TeamChoice) => onSetTeam(wsId, team), [onSetTeam, wsId]);
   const compact = useCallback(() => onCompact(wsId), [onCompact, wsId]);
   const newSession = useCallback(() => onNewSession(wsId), [onNewSession, wsId]);
@@ -227,8 +229,8 @@ const ChatPane = memo(function ChatPane({
       </Hoverable>
     </View> : null}
     <Chat workstreamId={wsId} working={workstream.working} agents={workstream.team.agents} messages={messages} runs={runs}
-      providers={providers} activity={activity} userName={settings.userName} paused={paused} loading={loading}
-      onSend={send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={onReadImage} />
+      landing={workstream.landing} providers={providers} activity={activity} userName={settings.userName} paused={paused} loading={loading}
+      onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={onReadImage} />
     {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
     {active && error ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
       <Text accessibilityRole="alert" style={styles.error} onPress={onDismissError}>{error}</Text>
@@ -689,6 +691,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
   const onSendInPane = useCallback((wsId: string, body: string, images?: ImageAttachment[]) => actions.send(body, images, wsId), [actions]);
   const onStopInPane = useCallback((wsId: string) => actions.stop(wsId), [actions]);
+  const onLandInPane = useCallback((wsId: string, action: LandingAction) => actions.land(wsId, action), [actions]);
   const onSetTeamInPane = useCallback((wsId: string, team: TeamChoice) => actions.setTeam(wsId, team), [actions]);
   const onCompactInPane = useCallback((wsId: string) => actions.compactSession(wsId), [actions]);
   const onNewSessionInPane = useCallback((wsId: string) => actions.newSession(wsId), [actions]);
@@ -781,6 +784,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onClosePane={onCloseSplitPane}
             onSend={onSendInPane}
             onStop={onStopInPane}
+            onLand={onLandInPane}
             onSetTeam={onSetTeamInPane}
             onCompact={onCompactInPane}
             onNewSession={onNewSessionInPane}
@@ -824,6 +828,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
               onClosePane={onCloseSplitPane}
               onSend={onSendInPane}
               onStop={onStopInPane}
+              onLand={onLandInPane}
               onSetTeam={onSetTeamInPane}
               onCompact={onCompactInPane}
               onNewSession={onNewSessionInPane}

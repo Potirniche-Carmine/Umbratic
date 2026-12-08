@@ -2,7 +2,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
 import {onWillTerminate, onWindowBlur} from './host';
-import type {Activity, Agent, ContextUsage, Extend, Extensions, ImageAttachment, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
+import type {Activity, Agent, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
 import {reconcileSplit} from './split';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -13,7 +13,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true,
   shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
   browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
-  worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion',
+  worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask',
 };
 
 const MAX_MESSAGE_CACHE = 8;
@@ -182,6 +182,19 @@ function sameContext(a: ContextUsage | null | undefined, b: ContextUsage | null 
   return a.used === b.used && a.window === b.window && a.cached === b.cached && a.compacting === b.compacting && a.hasSession === b.hasSession;
 }
 
+function sameLanding(a: Landing | null | undefined, b: Landing | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return a.status === b.status
+    && a.runId === b.runId
+    && a.branch === b.branch
+    && a.baseBranch === b.baseBranch
+    && a.remoteLabel === b.remoteLabel
+    && a.filesChanged === b.filesChanged
+    && a.insertions === b.insertions
+    && a.deletions === b.deletions
+    && a.error === b.error;
+}
+
 function sameWorkstream(a: Workstream, b: Workstream): boolean {
   return a.id === b.id
     && a.folderId === b.folderId
@@ -191,6 +204,7 @@ function sameWorkstream(a: Workstream, b: Workstream): boolean {
     && a.waiting === b.waiting
     && a.repliedAt === b.repliedAt
     && sameContext(a.context, b.context)
+    && sameLanding(a.landing, b.landing)
     && sameTeam(a.team, b.team);
 }
 
@@ -200,7 +214,7 @@ function sameSettings(a: Settings, b: Settings): boolean {
     || a.maxWorkers !== b.maxWorkers || a.access !== b.access || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
     || a.sidebarWidth !== b.sidebarWidth || a.showContext !== b.showContext || a.keepAwake !== b.keepAwake
-    || a.worktrees !== b.worktrees || a.reviewCadence !== b.reviewCadence) {
+    || a.worktrees !== b.worktrees || a.reviewCadence !== b.reviewCadence || a.landingMode !== b.landingMode) {
     return false;
   }
   if (a.copyIgnored.length !== b.copyIgnored.length || a.copyIgnored.some((item, i) => item !== b.copyIgnored[i])) {
@@ -797,6 +811,9 @@ export function useEngine(props: EngineProps | undefined) {
     },
     newSession(id: string) {
       call('workstreams.newSession', {id}).catch(fail);
+    },
+    land(id: string, action: LandingAction) {
+      return call('workstreams.land', {id, action}).then(ws => { acceptWorkstream(ws); return ws; }, cause => { fail(cause); throw cause; });
     },
     async addFolder(path: string) {
       try {

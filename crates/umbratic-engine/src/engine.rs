@@ -23,9 +23,9 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::auto;
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, ContextUsage, Extensions, FileView, ImageAttachment, Limit, Message,
-    MessageImage, MessageKind, Provider, ProviderId, ReviewCadence, Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Theme, Verdict, Workstream,
-    DEFAULT, LEAD, USER,
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, ContextUsage, Extensions, FileView, ImageAttachment, Landing,
+    LandingAction, LandingMode, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, ReviewCadence, Role, SavedSeats, Settings,
+    Snapshot, Team, TeamChoice, Theme, Verdict, Workstream, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn, TurnUsage};
 use crate::store::{random_id, Draft, SeatState, Store};
@@ -236,6 +236,7 @@ struct Context {
     /// How often the reviewer may send a worker's result back before the lead gets it as it is.
     review_rounds: usize,
     review_cadence: ReviewCadence,
+    landing_mode: LandingMode,
     copy_ignored: Vec<String>,
     want_worktrees: bool,
     workstream_name: String,
@@ -551,6 +552,7 @@ impl Engine {
             waiting: stored.waiting,
             replied_at: stored.replied_at,
             context,
+            landing: stored.landing.clone(),
         }
     }
 
@@ -982,6 +984,11 @@ impl Engine {
                 let workstream = self.single_workstream(&id)?;
                 self.emit("workstream", &workstream);
                 answer(workstream)
+            }
+            "workstreams.land" => {
+                let id: String = given(params, "id")?;
+                let action: LandingAction = given(params, "action")?;
+                answer(self.land_workstream(&id, action, paths).await?)
             }
             "workstreams.read" => {
                 let id: String = given(params, "id")?;
@@ -1591,6 +1598,7 @@ impl Engine {
                     browser: settings.browser,
                     review_rounds,
                     review_cadence: settings.review_cadence,
+                    landing_mode: settings.landing_mode,
                     copy_ignored: settings.copy_ignored,
                     want_worktrees: stored.isolated.unwrap_or(settings.worktrees),
                     workstream_name: stored.name,
@@ -1675,6 +1683,194 @@ impl Engine {
             runs.remove(workstream_id);
         }
         waiting
+    }
+
+    fn has_waiting(&self, workstream_id: &str) -> bool {
+        held(&self.runs).get(workstream_id).is_some_and(|run| !run.waiting.is_empty())
+    }
+
+    async fn finalize_run_landing(&self, context: &Context, wt: &ActiveWorktree) {
+        let changed = worktrees::diff_since(self.paths(), &wt.team_dir, &wt.run_base_commit).await.ok().flatten().is_some();
+        if !changed {
+            return;
+        }
+        let Ok(summary) =
+            worktrees::landing_summary(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit, &context.run_id).await
+        else {
+            return;
+        };
+        let Some(landing) = summary else {
+            let _ = self.store.set_workstream_landing(&context.workstream_id, None);
+            return;
+        };
+        let final_landing = match context.landing_mode {
+            LandingMode::Ask => landing,
+            LandingMode::ApplyLocal | LandingMode::ApplyAndPush => {
+                let merge_lock = self.merge_lock(&context.workstream_id);
+                let _merge = merge_lock.lock().await;
+                let repo_lock = self.repo_lock(&wt.repo_root);
+                let _repo = repo_lock.lock().await;
+                match worktrees::apply_to_base(
+                    self.paths(),
+                    &wt.repo_root,
+                    &wt.team_dir,
+                    &context.workstream_name,
+                    &landing.branch,
+                    &landing.base_branch,
+                    &context.copy_ignored,
+                    landing.clone(),
+                )
+                .await
+                {
+                    Ok(applied) => {
+                        if context.landing_mode == LandingMode::ApplyAndPush
+                            && applied.status == LandingStatus::AppliedLocal
+                            && applied.remote_label.is_some()
+                        {
+                            let refspec = format!("refs/heads/{}", applied.base_branch);
+                            let base_branch = applied.base_branch.clone();
+                            worktrees::push_branch_to_remote(
+                                self.paths(),
+                                &wt.repo_root,
+                                &base_branch,
+                                &refspec,
+                                &base_branch,
+                                false,
+                                applied.clone(),
+                            )
+                            .await
+                            .unwrap_or(applied)
+                        } else {
+                            applied
+                        }
+                    }
+                    Err(error) => Landing { status: LandingStatus::Conflict, error: Some(error), ..landing },
+                }
+            }
+        };
+        let _ = self.store.set_workstream_landing(&context.workstream_id, Some(&final_landing));
+    }
+
+    async fn land_workstream(self: &Arc<Self>, id: &str, action: LandingAction, paths: &Paths) -> Answer<Workstream> {
+        if held(&self.runs).contains_key(id) {
+            return Err("Wait for the team to finish before applying changes.".to_owned());
+        }
+        let stored = self.store.workstream(id)?;
+        let folder = self.store.folder(&stored.folder_id)?;
+        let settings = self.settings()?;
+        let folder_path = PathBuf::from(&folder.path);
+        let team_dir = worktrees::team_dir(&self.data_dir, id);
+        let repo_root = worktrees::inspect_repo(paths, &folder_path).await?.map(|info| info.root).unwrap_or_else(|| folder_path.clone());
+
+        let resolved = match stored.landing {
+            Some(landing) => Some(landing),
+            None => match (stored.branch.as_deref(), stored.base_branch.as_deref(), stored.base_commit.as_deref()) {
+                (Some(branch), Some(base_branch), Some(base_commit)) => {
+                    worktrees::landing_summary(paths, &repo_root, branch, base_branch, base_commit, "").await?
+                }
+                _ => None,
+            },
+        };
+        let Some(mut landing) = resolved else {
+            return Err("There are no changes to apply for this workstream.".to_owned());
+        };
+
+        let prep: Answer<Option<(Vec<String>, String)>> = {
+            let merge_lock = self.merge_lock(id);
+            let _merge = merge_lock.lock().await;
+            if held(&self.runs).contains_key(id) {
+                return Err("Wait for the team to finish before applying changes.".to_owned());
+            }
+            let repo_lock = self.repo_lock(&repo_root);
+            let _repo = repo_lock.lock().await;
+
+            match action {
+                LandingAction::Keep => {
+                    landing.status = if landing.status == LandingStatus::PushBlocked {
+                        LandingStatus::AppliedLocal
+                    } else {
+                        LandingStatus::KeptSeparate
+                    };
+                    landing.error = None;
+                    Ok(None)
+                }
+                LandingAction::Apply => {
+                    let branch = landing.branch.clone();
+                    let base_branch = landing.base_branch.clone();
+                    landing =
+                        worktrees::apply_to_base(paths, &repo_root, &team_dir, &stored.name, &branch, &base_branch, &settings.copy_ignored, landing).await?;
+                    Ok(None)
+                }
+                LandingAction::Push => {
+                    let base_branch = landing.base_branch.clone();
+                    let refspec = format!("refs/heads/{base_branch}");
+                    landing = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &refspec, &base_branch, false, landing).await?;
+                    Ok(None)
+                }
+                LandingAction::ApplyAndPush => {
+                    let branch = landing.branch.clone();
+                    let base_branch = landing.base_branch.clone();
+                    let applied =
+                        worktrees::apply_to_base(paths, &repo_root, &team_dir, &stored.name, &branch, &base_branch, &settings.copy_ignored, landing).await?;
+                    if applied.status == LandingStatus::AppliedLocal && applied.remote_label.is_some() {
+                        let refspec = format!("refs/heads/{base_branch}");
+                        landing = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &refspec, &base_branch, false, applied).await?;
+                    } else {
+                        landing = applied;
+                    }
+                    Ok(None)
+                }
+                LandingAction::PushBranch => {
+                    if team_dir.is_dir() && paths.git(&team_dir, &["rev-parse", "--is-inside-work-tree"]).await.is_ok_and(|out| out.success) {
+                        worktrees::snapshot_seat(paths, &team_dir, None, "umbratic: final edits", &settings.copy_ignored).await?;
+                    }
+                    let branch = landing.branch.clone();
+                    let base_branch = landing.base_branch.clone();
+                    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+                    landing = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &refspec, &branch, true, landing).await?;
+                    Ok(None)
+                }
+                LandingAction::ResolveConflicts => {
+                    match worktrees::prepare_conflict_resolution(paths, &team_dir, &repo_root, &landing.base_branch, &settings.copy_ignored).await? {
+                        worktrees::ConflictPrep::Clean => {
+                            let branch = landing.branch.clone();
+                            let base_branch = landing.base_branch.clone();
+                            landing = worktrees::apply_to_base(
+                                paths,
+                                &repo_root,
+                                &team_dir,
+                                &stored.name,
+                                &branch,
+                                &base_branch,
+                                &settings.copy_ignored,
+                                landing,
+                            )
+                            .await?;
+                            Ok(None)
+                        }
+                        worktrees::ConflictPrep::NeedsTeam { files } => Ok(Some((files, landing.base_branch.clone()))),
+                    }
+                }
+            }
+        };
+
+        if let Some((files, base_branch)) = prep? {
+            self.store.set_workstream_landing(id, None)?;
+            self.changed_workstream(id);
+            let list = files.join(", ");
+            let prompt = format!(
+                "Applying our changes to `{base_branch}` hit merge conflicts in: {list}.\n\n\
+                 `{base_branch}` has already been merged into this workspace with conflict markers in place. \
+                 Resolve every conflict cleanly in your workspace, verify tests or checks pass, and do not switch branches."
+            );
+            let _ = self.send(id, &prompt, &[])?;
+            return self.single_workstream(id);
+        }
+
+        self.store.set_workstream_landing(id, Some(&landing))?;
+        let workstream = self.single_workstream(id)?;
+        self.emit("workstream", &workstream);
+        Ok(workstream)
     }
 
     /// Snapshots uncommitted changes made directly by `@lead` in `team/` under `merge_lock` -> `turns[(ws_id, lead)]`.
@@ -1873,10 +2069,16 @@ impl Engine {
                             }
                         }
                     }
+                    let answer_waits = team::waiting(MessageKind::Message, &answer).is_some();
                     if !answer.is_empty() {
                         // When the lead gives its final answer, let `self.changed()` right after `finish` emit one
                         // snapshot with `working: false` instead of broadcasting `working: true` then `false`.
                         self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Message, true, &answer, None, false);
+                    }
+                    if !answer_waits && !self.has_waiting(&context.workstream_id) {
+                        if let Some(wt) = &context.worktree {
+                            self.finalize_run_landing(&context, wt).await;
+                        }
                     }
                     let waiting = self.finish(&context.workstream_id);
                     if waiting.is_empty() {

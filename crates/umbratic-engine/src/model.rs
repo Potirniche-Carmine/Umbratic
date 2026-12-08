@@ -332,6 +332,56 @@ pub enum Waiting {
     Stopped,
 }
 
+/// End-of-task landing card status when changes remain isolated on a workstream branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LandingStatus {
+    Ready,
+    AppliedLocal,
+    AppliedPushed,
+    KeptSeparate,
+    BranchPushed,
+    Conflict,
+    PushBlocked,
+}
+
+/// User-triggered or automatic landing actions for a workstream's branch changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LandingAction {
+    Apply,
+    ApplyAndPush,
+    Push,
+    Keep,
+    PushBranch,
+    ResolveConflicts,
+}
+
+/// How changes on a workstream's isolated branch are handled at the end of a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LandingMode {
+    #[default]
+    Ask,
+    ApplyLocal,
+    ApplyAndPush,
+}
+
+/// End-of-task landing summary and current integration status for a workstream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Landing {
+    pub status: LandingStatus,
+    pub run_id: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub remote_label: Option<String>,
+    pub files_changed: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workstream {
@@ -347,6 +397,8 @@ pub struct Workstream {
     pub replied_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<Landing>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +487,8 @@ pub struct Settings {
     pub copy_ignored: Vec<String>,
     /// When the reviewer runs: once at completion, after each worker task, or off.
     pub review_cadence: ReviewCadence,
+    /// How isolated workstream changes are landed when a run finishes.
+    pub landing_mode: LandingMode,
 }
 
 impl Settings {
@@ -515,6 +569,7 @@ impl Default for Settings {
             worktrees: true,
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
             review_cadence: ReviewCadence::Completion,
+            landing_mode: LandingMode::default(),
         }
     }
 }

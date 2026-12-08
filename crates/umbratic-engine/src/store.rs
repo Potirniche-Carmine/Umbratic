@@ -8,10 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 
-use crate::model::{Author, Folder, ImageAttachment, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
+use crate::model::{Author, Folder, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatState {
@@ -72,6 +72,8 @@ pub struct StoredWorkstream {
     pub base_commit: Option<String>,
     /// Optional per-workstream worktree override: `None` follows `settings.worktrees`.
     pub isolated: Option<bool>,
+    /// Pending or completed end-of-task landing summary.
+    pub landing: Option<Landing>,
 }
 
 /// Everything `Engine::snapshot` needs from SQLite, loaded under one connection lock.
@@ -104,7 +106,7 @@ macro_rules! workstream_select {
            r.kind, r.at,
            case when exists (select 1 from messages u where u.workstream_id = w.id and u.main = 1 and u.sender = 'user' and u.seq > r.seq)
              then null else r.body end,
-           w.draft, w.branch, w.base_branch, w.base_commit, w.isolated
+           w.draft, w.branch, w.base_branch, w.base_commit, w.isolated, w.landing
          from workstreams w left join messages r on r.rowid =
            (select m.rowid from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' order by m.seq desc limit 1)"
     };
@@ -126,6 +128,7 @@ struct WorkstreamRow {
     base_branch: Option<String>,
     base_commit: Option<String>,
     isolated: Option<i64>,
+    landing: Option<String>,
 }
 
 /// A message about to be stored: the store gives it its id, place and time.
@@ -373,6 +376,21 @@ impl Store {
                 )
                 .map_err(failed)?;
             }
+            if version < 7 {
+                let existing_cols: HashSet<String> = {
+                    let mut stmt = db.prepare("select name from pragma_table_info('workstreams')").map_err(failed)?;
+                    let cols = stmt
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(failed)?
+                        .collect::<rusqlite::Result<HashSet<String>>>()
+                        .map_err(failed)?;
+                    cols
+                };
+                if !existing_cols.contains("landing") {
+                    db.execute_batch("alter table workstreams add column landing text").map_err(failed)?;
+                }
+                db.execute_batch("pragma user_version = 7;").map_err(failed)?;
+            }
         }
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
         reader
@@ -477,11 +495,13 @@ impl Store {
             base_branch: row.get(10)?,
             base_commit: row.get(11)?,
             isolated: row.get(12)?,
+            landing: row.get(13)?,
         })
     }
 
     fn workstream_from(row: WorkstreamRow) -> Result<StoredWorkstream> {
-        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, isolated } = row;
+        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, isolated, landing } =
+            row;
         let team = serde_json::from_str(&team).map_err(|_| format!("The team of the workstream {name} could not be read."))?;
         // Written back to, a reply waits on nobody: then its words are not read.
         let waiting = reply_kind.zip(unanswered).and_then(|(kind, body)| team::waiting(message_kind_from_str(&kind), &body));
@@ -498,6 +518,7 @@ impl Store {
             base_branch,
             base_commit,
             isolated: isolated.map(|v| v != 0),
+            landing: landing.and_then(|raw| serde_json::from_str(&raw).ok()),
         })
     }
 
@@ -747,6 +768,30 @@ impl Store {
                 ws.branch = Some(branch.to_owned());
                 ws.base_branch = Some(base_branch.to_owned());
                 ws.base_commit = Some(base_commit.to_owned());
+            } else {
+                inner.snapshot = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists or clears the workstream's end-of-task landing card state.
+    pub fn set_workstream_landing(&self, id: &str, landing: Option<&Landing>) -> Result<()> {
+        let raw = match landing {
+            Some(value) => Some(serde_json::to_string(value).map_err(|error| error.to_string())?),
+            None => None,
+        };
+        let mut inner = self.lock();
+        inner
+            .db
+            .prepare_cached("update workstreams set landing = ?2 where id = ?1")
+            .map_err(failed)?
+            .execute(params![id, raw])
+            .map_err(failed)?;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.landing = landing.cloned();
             } else {
                 inner.snapshot = None;
             }
@@ -1590,5 +1635,62 @@ mod tests {
         store.remove_workstream("w1").unwrap();
         assert_eq!(store.seat_state("w1", "worker-1").unwrap(), None);
         assert_eq!(store.seat_state("w1", "worker-2").unwrap(), None);
+    }
+
+    #[test]
+    fn migrates_v6_to_v7_and_persists_landing() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "pragma foreign_keys = on;
+                 create table folders (id text primary key, name text not null, path text not null, created_at integer not null);
+                 create table workstreams (id text primary key, folder_id text not null references folders(id) on delete cascade,
+                   name text not null, team text not null, read_seq integer not null default 0, created_at integer not null, draft text,
+                   branch text, base_branch text, base_commit text, isolated integer);
+                 create table messages (id text primary key, workstream_id text not null references workstreams(id) on delete cascade,
+                   run_id text not null, seq integer not null, sender text not null, recipients text not null, kind text not null,
+                   main integer not null, body text not null, verdict text, author text, at integer not null, images text);
+                 create table sessions (workstream_id text not null references workstreams(id) on delete cascade,
+                   handle text not null, provider text not null, session text not null, roster text, primary key (workstream_id, handle));
+                 create table worktree_seats (workstream_id text not null references workstreams(id) on delete cascade,
+                   handle text not null, state text not null, last_commit text, primary key (workstream_id, handle));
+                 create table steps (id integer primary key autoincrement,
+                   workstream_id text not null references workstreams(id) on delete cascade, run_id text not null, handle text not null,
+                   after_seq integer not null, kind text not null, body text not null, detail text, at integer not null);
+                 create table settings (key text primary key, value text not null);
+                 insert into folders values ('f1', 'repo', '/tmp/repo', 1);
+                 insert into workstreams values ('w1', 'f1', 'Default',
+                   '{\"lead\":{\"provider\":\"claude\",\"model\":\"m\",\"effort\":\"default\"},\"workers\":[],\"reviewer\":null,\"access\":\"auto\"}',
+                   0, 1, null, 'umbratic/default', 'main', 'abc123', null);
+                 pragma user_version = 6;",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(store.workstream("w1").unwrap().landing, None);
+
+        let landing = crate::model::Landing {
+            status: crate::model::LandingStatus::Ready,
+            run_id: "run-1".to_owned(),
+            branch: "umbratic/default".to_owned(),
+            base_branch: "main".to_owned(),
+            remote_label: Some("GitHub".to_owned()),
+            files_changed: 3,
+            insertions: 42,
+            deletions: 7,
+            error: None,
+        };
+        store.set_workstream_landing("w1", Some(&landing)).unwrap();
+        assert_eq!(store.workstream("w1").unwrap().landing.as_ref(), Some(&landing));
+        assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].landing.as_ref(), Some(&landing));
+
+        store.set_workstream_landing("w1", None).unwrap();
+        assert_eq!(store.workstream("w1").unwrap().landing, None);
+        assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].landing, None);
     }
 }
