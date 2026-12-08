@@ -22,8 +22,8 @@ use tokio::task::JoinHandle;
 
 use crate::auto;
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, ContextUsage, Extensions, FileView, Limit, Message, MessageKind, Provider, ProviderId,
-    Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Theme, Verdict, Workstream, DEFAULT, LEAD, USER,
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, Busy, ContextUsage, Extensions, FileView, ImageAttachment, Limit, Message, MessageImage,
+    MessageKind, Provider, ProviderId, Role, SavedSeats, Settings, Snapshot, Team, TeamChoice, Theme, Verdict, Workstream, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn, TurnUsage};
 use crate::store::{random_id, Draft, Store};
@@ -164,7 +164,7 @@ struct Run {
     id: String,
     task: JoinHandle<()>,
     /// What the person wrote while the team was at work: the lead reads it at its next turn.
-    waiting: Vec<String>,
+    waiting: Vec<(String, Vec<MessageImage>)>,
 }
 
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
@@ -646,7 +646,14 @@ impl Engine {
             }
             "workstreams.compact" => answer(self.compact_workstream(&given::<String>(params, "id")?, paths).await?),
             "workstreams.newSession" => answer(self.new_session(&given::<String>(params, "id")?)?),
-            "send" => answer(self.send(&given::<String>(params, "workstreamId")?, &given::<String>(params, "body")?)?),
+            "send" => {
+                let images: Vec<ImageAttachment> = match params.get("images") {
+                    Some(value) if !value.is_null() => serde_json::from_value(value.clone()).map_err(|_| "That `images` value is not the right shape.".to_owned())?,
+                    _ => Vec::new(),
+                };
+                answer(self.send(&given::<String>(params, "workstreamId")?, &given::<String>(params, "body")?, &images)?)
+            }
+            "images.read" => answer(self.store.read_image(&given::<String>(params, "path")?)?),
             "stop" => {
                 self.stop(&given::<String>(params, "workstreamId")?, true).await;
                 Ok(Value::Null)
@@ -1065,9 +1072,9 @@ impl Engine {
     // ---- A run
 
     /// The person writes in a workstream.
-    fn send(self: &Arc<Self>, workstream_id: &str, body: &str) -> Answer<Message> {
+    fn send(self: &Arc<Self>, workstream_id: &str, body: &str, attachments: &[ImageAttachment]) -> Answer<Message> {
         let body = body.trim();
-        if body.is_empty() {
+        if body.is_empty() && attachments.is_empty() {
             return Err("There is nothing to send.".to_owned());
         }
         let stored = self.store.workstream(workstream_id)?;
@@ -1076,18 +1083,19 @@ impl Engine {
         let team = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
         let review_rounds = settings.review_rounds;
         let person = team::user_handle(&settings.user_name);
+        let images = self.store.save_images(workstream_id, attachments)?;
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(workstream_id) {
             // The team is at work: the lead reads this at its next turn.
             Some(run) => {
-                let message = self.store.post(written(workstream_id, &run.id, body))?;
-                run.waiting.push(body.to_owned());
+                let message = self.store.post(written(workstream_id, &run.id, body, images.clone()))?;
+                run.waiting.push((body.to_owned(), images));
                 message
             }
             None => {
                 let run_id = random_id(8);
-                let message = self.store.post(written(workstream_id, &run_id, body))?;
+                let message = self.store.post(written(workstream_id, &run_id, body, images.clone()))?;
                 let context = Context {
                     workstream_id: workstream_id.to_owned(),
                     run_id: run_id.clone(),
@@ -1097,7 +1105,7 @@ impl Engine {
                     review_rounds,
                     person,
                 };
-                let task = tokio::spawn(self.clone().run(context, body.to_owned()));
+                let task = tokio::spawn(self.clone().run(context, body.to_owned(), images));
                 runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new() });
                 message
             }
@@ -1124,6 +1132,7 @@ impl Engine {
                 kind: MessageKind::Error,
                 main: true,
                 body: team::STOPPED,
+                images: Vec::new(),
                 verdict: None,
                 author: Some(Author::from(&lead)),
             };
@@ -1135,7 +1144,7 @@ impl Engine {
     }
 
     /// Ends a run, unless the person wrote meanwhile: then that is what the lead reads next.
-    fn finish(&self, workstream_id: &str) -> Vec<String> {
+    fn finish(&self, workstream_id: &str) -> Vec<(String, Vec<MessageImage>)> {
         let mut runs = held(&self.runs);
         let waiting = runs.get_mut(workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
         if waiting.is_empty() {
@@ -1144,11 +1153,12 @@ impl Engine {
         waiting
     }
 
-    async fn run(self: Arc<Self>, context: Context, request: String) {
+    async fn run(self: Arc<Self>, context: Context, request: String, mut images: Vec<MessageImage>) {
         let mut prompt = request;
         let mut rounds = 0;
         loop {
-            let tasks = match self.turn(&context, &context.team[0], &prompt).await {
+            let lead_images = std::mem::take(&mut images);
+            let tasks = match self.turn(&context, &context.team[0], &prompt, &lead_images).await {
                 Ok(reply) => {
                     let tasks = if rounds < team::DELEGATION_ROUNDS { team::delegation(&reply, &context.team, LEAD) } else { Vec::new() };
                     // With no task in it the reply is the answer; with tasks, what comes before them is for the person.
@@ -1168,7 +1178,8 @@ impl Engine {
                 if waiting.is_empty() {
                     return self.changed();
                 }
-                (prompt, rounds) = (team::followup_prompt(&waiting), 0);
+                let (bodies, next_images) = split_waiting(waiting);
+                (prompt, images, rounds) = (team::followup_prompt(&bodies), next_images, 0);
                 continue;
             }
             rounds += 1;
@@ -1176,7 +1187,9 @@ impl Engine {
             prompt = team::results_prompt(&outcomes, rounds >= team::DELEGATION_ROUNDS, &context.person);
             let waiting = held(&self.runs).get_mut(&context.workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
             if !waiting.is_empty() {
-                prompt = format!("{prompt}\n\n{}", team::followup_prompt(&waiting));
+                let (bodies, next_images) = split_waiting(waiting);
+                prompt = format!("{prompt}\n\n{}", team::followup_prompt(&bodies));
+                images = next_images;
             }
         }
     }
@@ -1195,7 +1208,7 @@ impl Engine {
         let mut round = 1;
         let mut sent_back: Option<String> = None;
         loop {
-            let report = match self.turn(context, agent, &prompt).await {
+            let report = match self.turn(context, agent, &prompt, &[]).await {
                 Ok(report) => report,
                 Err(error) => {
                     self.say(context, &handle, &[from], MessageKind::Error, false, &error, None);
@@ -1222,7 +1235,7 @@ impl Engine {
                 return Outcome { handle, report: Ok(report), checked };
             }
             self.say(context, &handle, &[reviewer.handle.as_str()], MessageKind::Report, false, &report, None);
-            let review = match self.turn(context, reviewer, &team::review_prompt(&handle, &task.body, &report, round)).await {
+            let review = match self.turn(context, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[]).await {
                 Ok(review) => review,
                 Err(error) => {
                     self.say(context, &reviewer.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
@@ -1368,7 +1381,7 @@ impl Engine {
     }
 
     /// One turn of one agent: its CLI continues the agent's session, or starts one with the agent's brief.
-    async fn turn(self: &Arc<Self>, context: &Context, agent: &Agent, prompt: &str) -> Answer<String> {
+    async fn turn(self: &Arc<Self>, context: &Context, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<String> {
         let key = (context.workstream_id.clone(), agent.handle.clone());
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
@@ -1415,6 +1428,7 @@ impl Engine {
                 folder: &context.folder,
                 session: session.as_deref(),
                 prompt,
+                images,
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
@@ -1507,6 +1521,7 @@ impl Engine {
             kind,
             main,
             body,
+            images: Vec::new(),
             verdict,
             author: context.agent(from).map(Author::from),
         };
@@ -1529,8 +1544,23 @@ fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<St
 }
 
 /// What the person wrote, ready to be kept. It is the lead they write to.
-fn written<'a>(workstream_id: &'a str, run_id: &'a str, body: &'a str) -> Draft<'a> {
-    Draft { workstream_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, verdict: None, author: None }
+fn written<'a>(workstream_id: &'a str, run_id: &'a str, body: &'a str, images: Vec<MessageImage>) -> Draft<'a> {
+    Draft { workstream_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, images, verdict: None, author: None }
+}
+
+fn split_waiting(waiting: Vec<(String, Vec<MessageImage>)>) -> (Vec<String>, Vec<MessageImage>) {
+    let mut bodies = Vec::with_capacity(waiting.len());
+    let mut images = Vec::new();
+    for (body, mut imgs) in waiting {
+        if !body.is_empty() {
+            bodies.push(body);
+        }
+        images.append(&mut imgs);
+    }
+    if bodies.is_empty() && !images.is_empty() {
+        bodies.push("See attached image(s).".to_owned());
+    }
+    (bodies, images)
 }
 
 /// An agent shown as working for as long as its turn lasts, however the turn ends.

@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Engine, type EngineStatus} from './engine';
-import type {Activity, Agent, Extend, Extensions, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
+import type {Activity, Agent, Extend, Extensions, ImageAttachment, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
 export type EngineProps = {url: string; key: string; theme?: Theme};
@@ -326,13 +326,14 @@ export function useEngine(props: EngineProps | undefined) {
     },
     /** Marks a workstream's replies read without opening it. */
     markRead(id: string) { call('workstreams.read', {id}).then(refresh, fail); },
-    send(body: string) {
+    send(body: string, images?: ImageAttachment[]) {
       const id = openRef.current;
       if (!id) return;
-      call('send', {workstreamId: id, body}).then(message => {
+      call('send', images?.length ? {workstreamId: id, body, images} : {workstreamId: id, body}).then(message => {
         if (openRef.current === id) setMessages(list => (list.some(item => item.id === message.id) ? list : [...list, message]));
       }, fail);
     },
+    readImage(path: string): Promise<string> { return call('images.read', {path}); },
     stop() { if (openRef.current) call('stop', {workstreamId: openRef.current}).catch(fail); },
     /** Everything one agent did in a run of the open workstream, oldest first. */
     loadSteps(runId: string, handle: string): Promise<Step[]> {

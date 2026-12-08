@@ -311,6 +311,18 @@ export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error';
 /** Who wrote a message, kept with it because a team can change later. */
 export type Author = {name: string; role: Role; provider: ProviderId; model: string};
 
+/** An image attached to a message being sent: a `data:` URL or `file://` URL. */
+export type ImageAttachment = {
+  uri: string;
+  mediaType?: string;
+};
+
+/** An image stored with a message in Umbratic's data folder. */
+export type MessageImage = {
+  path: string;
+  mediaType: string;
+};
+
 export type Message = {
   id: string;
   workstreamId: string;
@@ -326,6 +338,8 @@ export type Message = {
   /** Shown in the main chat. The rest is the sub-agent threads of its run. */
   main: boolean;
   body: string;
+  /** Images attached to the message, kept in Umbratic's data folder. */
+  images?: MessageImage[];
   verdict: 'pass' | 'fail' | null;
   /** Null when `from` is "user". */
   author: Author | null;
@@ -437,7 +451,9 @@ export type Methods = {
   /** Marks it read, for replies that arrive while it is on screen. */
   'workstreams.read': {params: {id: string}; result: null};
   /** The person writes in a workstream: to its lead, whoever the message names. */
-  'send': {params: {workstreamId: string; body: string}; result: Message};
+  'send': {params: {workstreamId: string; body: string; images?: ImageAttachment[]}; result: Message};
+  /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
+  'images.read': {params: {path: string}; result: string};
   /** Stops the team's work in a workstream. */
   'stop': {params: {workstreamId: string}; result: null};
 };

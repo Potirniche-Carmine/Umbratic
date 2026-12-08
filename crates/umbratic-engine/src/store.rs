@@ -2,16 +2,16 @@
 //! in its turns, and each agent's CLI session. One SQLite file in the data folder.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use crate::model::{Author, Folder, Message, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
+use crate::model::{Author, Folder, ImageAttachment, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 struct Inner {
     db: Connection,
@@ -22,6 +22,7 @@ struct Inner {
 
 pub struct Store {
     inner: Mutex<Inner>,
+    images_dir: PathBuf,
 }
 
 /// A workstream as stored. The engine adds what it knows live (who is working) before it reaches the interface.
@@ -91,6 +92,7 @@ pub struct Draft<'a> {
     pub kind: MessageKind,
     pub main: bool,
     pub body: &'a str,
+    pub images: Vec<MessageImage>,
     pub verdict: Option<Verdict>,
     pub author: Option<Author>,
 }
@@ -272,8 +274,17 @@ impl Store {
                  pragma user_version = 2;",
             )
             .map_err(failed)?;
+            if version < 3 {
+                let has_images: bool =
+                    db.query_row("select count(*) from pragma_table_info('messages') where name = 'images'", [], |row| row.get(0)).map_err(failed)?;
+                if !has_images {
+                    db.execute_batch("alter table messages add column images text").map_err(failed)?;
+                }
+                db.execute_batch("pragma user_version = 3;").map_err(failed)?;
+            }
         }
-        Ok(Store { inner: Mutex::new(Inner { db, snapshot: None }) })
+        let images_dir = file.parent().unwrap_or_else(|| Path::new(".")).join("images");
+        Ok(Store { inner: Mutex::new(Inner { db, snapshot: None }), images_dir })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -321,9 +332,18 @@ impl Store {
     }
 
     pub fn remove_folder(&self, id: &str) -> Result<()> {
-        let mut inner = self.lock();
-        inner.db.prepare_cached("delete from folders where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
-        inner.snapshot = None;
+        let workstream_ids: Vec<String> = {
+            let mut inner = self.lock();
+            let mut query = inner.db.prepare_cached("select id from workstreams where folder_id = ?1").map_err(failed)?;
+            let ids = query.query_map([id], |row| row.get(0)).map_err(failed)?.collect::<rusqlite::Result<Vec<String>>>().map_err(failed)?;
+            drop(query);
+            inner.db.prepare_cached("delete from folders where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
+            inner.snapshot = None;
+            ids
+        };
+        for workstream_id in workstream_ids {
+            let _ = std::fs::remove_dir_all(self.images_dir.join(workstream_id));
+        }
         Ok(())
     }
 
@@ -492,9 +512,12 @@ impl Store {
     }
 
     pub fn remove_workstream(&self, id: &str) -> Result<()> {
-        let mut inner = self.lock();
-        inner.db.prepare_cached("delete from workstreams where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
-        inner.snapshot = None;
+        {
+            let mut inner = self.lock();
+            inner.db.prepare_cached("delete from workstreams where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
+            inner.snapshot = None;
+        }
+        let _ = std::fs::remove_dir_all(self.images_dir.join(id));
         Ok(())
     }
 
@@ -536,15 +559,17 @@ impl Store {
             kind: draft.kind,
             main: draft.main,
             body: draft.body.to_owned(),
+            images: draft.images,
             verdict: draft.verdict,
             author: draft.author,
             at: now(),
         };
+        let images_json = (!message.images.is_empty()).then(|| serde_json::to_string(&message.images).ok()).flatten();
         inner
             .db
             .prepare_cached(
-                "insert into messages (id, workstream_id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at)
-                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "insert into messages (id, workstream_id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )
             .map_err(failed)?
             .execute(params![
@@ -560,6 +585,7 @@ impl Store {
                 message.verdict.map(verdict_str),
                 message.author.as_ref().and_then(|author| serde_json::to_string(author).ok()),
                 message.at,
+                images_json,
             ])
             .map_err(failed)?;
         // A reply changes the unread count and what waits on the person; the person's own message clears that.
@@ -634,7 +660,7 @@ impl Store {
 
     fn messages_in(db: &Connection, workstream_id: &str) -> Result<Vec<Message>> {
         let mut query = db
-            .prepare_cached("select id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at from messages where workstream_id = ?1 order by seq")
+            .prepare_cached("select id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images from messages where workstream_id = ?1 order by seq")
             .map_err(failed)?;
         let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
         let mut rows = query.query([workstream_id]).map_err(failed)?;
@@ -644,6 +670,7 @@ impl Store {
             let kind: String = row.get(5).map_err(failed)?;
             let verdict: Option<String> = row.get(8).map_err(failed)?;
             let author: Option<String> = row.get(9).map_err(failed)?;
+            let images: Option<String> = row.get(11).map_err(failed)?;
             out.push(Message {
                 id: row.get(0).map_err(failed)?,
                 workstream_id: workstream_id.to_owned(),
@@ -654,6 +681,7 @@ impl Store {
                 kind: message_kind_from_str(&kind),
                 main: row.get(6).map_err(failed)?,
                 body: row.get(7).map_err(failed)?,
+                images: images.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
                 verdict: verdict.as_deref().and_then(verdict_from_str),
                 author: parse_author_cached(author, &mut author_cache),
                 at: row.get(10).map_err(failed)?,
@@ -736,6 +764,182 @@ impl Store {
         inner.snapshot = None;
         Ok(())
     }
+
+    /// Saves attached images inside Umbratic's own data folder under `images/<workstream_id>/`.
+    pub fn save_images(&self, workstream_id: &str, attachments: &[ImageAttachment]) -> Result<Vec<MessageImage>> {
+        if attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = self.images_dir.join(workstream_id);
+        std::fs::create_dir_all(&dir).map_err(|error| format!("Could not store image: {error}."))?;
+        let mut saved = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            let (bytes, media_type) = decode_attachment(attachment)?;
+            if bytes.is_empty() {
+                return Err("An attached image was empty.".to_owned());
+            }
+            if bytes.len() > 20 << 20 {
+                return Err("An attached image is too large.".to_owned());
+            }
+            let ext = extension_for_media_type(&media_type);
+            let target = dir.join(format!("{}.{ext}", random_id(8)));
+            std::fs::write(&target, &bytes).map_err(|error| format!("Could not write image: {error}."))?;
+            saved.push(MessageImage { path: target.display().to_string(), media_type });
+        }
+        Ok(saved)
+    }
+
+    /// Reads a stored image inside Umbratic's `images/` folder and returns a `data:` URL.
+    pub fn read_image(&self, path: &str) -> Result<String> {
+        let root = std::fs::canonicalize(&self.images_dir).map_err(|error| format!("Could not open image: {error}."))?;
+        let target = std::fs::canonicalize(path).map_err(|error| format!("Could not open image: {error}."))?;
+        if !target.starts_with(&root) {
+            return Err("That image is outside Umbratic's data folder.".to_owned());
+        }
+        let bytes = std::fs::read(&target).map_err(|error| format!("Could not read image: {error}."))?;
+        let media_type = media_type_from_path(&target).unwrap_or("image/png");
+        Ok(format!("data:{media_type};base64,{}", encode_base64(&bytes)))
+    }
+}
+
+fn decode_attachment(attachment: &ImageAttachment) -> Result<(Vec<u8>, String)> {
+    let uri = attachment.uri.trim();
+    if let Some(rest) = uri.strip_prefix("data:") {
+        let (header, payload) = rest.split_once(',').ok_or_else(|| "The pasted image data URL is malformed.".to_owned())?;
+        let media = header
+            .split(';')
+            .next()
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .or_else(|| attachment.media_type.clone())
+            .unwrap_or_else(|| "image/png".to_owned());
+        let bytes = decode_base64(payload)?;
+        return Ok((bytes, media));
+    }
+    let path = if let Some(rest) = uri.strip_prefix("file://localhost") {
+        percent_decode(rest)
+    } else if let Some(rest) = uri.strip_prefix("file://") {
+        percent_decode(rest)
+    } else {
+        uri.to_owned()
+    };
+    let bytes = std::fs::read(&path).map_err(|error| format!("Could not read image file {path}: {error}."))?;
+    let media_type = attachment
+        .media_type
+        .as_deref()
+        .filter(|m| m.starts_with("image/"))
+        .or_else(|| media_type_from_path(Path::new(&path)))
+        .or_else(|| media_type_from_bytes(&bytes))
+        .unwrap_or("image/png")
+        .to_owned();
+    Ok((bytes, media_type))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn media_type_from_path(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        _ => None,
+    }
+}
+
+fn media_type_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn extension_for_media_type(media_type: &str) -> &'static str {
+    match media_type.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "image/tiff" => "tiff",
+        _ => "png",
+    }
+}
+
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() || byte == b'=' {
+            continue;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("The pasted image data is not valid base64.".to_owned()),
+        };
+        buf = (buf << 6) | val as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -760,8 +964,8 @@ mod tests {
                      '{"orchestrator":{"provider":"claude","model":"fable","effort":"high"},"workers":[{"provider":"claude","model":"fable","effort":"low"}],"qa":{"provider":"codex","model":"gpt","effort":"high"},"access":"auto"}', 1);
                    insert into workstreams (id, folder_id, name, team, created_at) values ('alone', 'f', 'Alone',
                      '{"orchestrator":{"provider":"claude","model":"fable","effort":"high"},"workers":[],"qa":null,"access":"read"}', 2);
-                   insert into messages values ('m1', 'w', 'r', 1, 'user', '["orchestrator"]', 'message', 1, 'Ask @qa.', null, null, 1);
-                   insert into messages values ('m2', 'w', 'r', 2, 'qa', '["worker-1"]', 'review', 0, 'VERDICT: PASS', 'pass',
+                   insert into messages (id, workstream_id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at) values ('m1', 'w', 'r', 1, 'user', '["orchestrator"]', 'message', 1, 'Ask @qa.', null, null, 1);
+                   insert into messages (id, workstream_id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at) values ('m2', 'w', 'r', 2, 'qa', '["worker-1"]', 'review', 0, 'VERDICT: PASS', 'pass',
                      '{"name":"Codex","role":"qa","provider":"codex","model":"gpt"}', 2);
                    insert into sessions (workstream_id, handle, provider, session) values ('w', 'orchestrator', 'claude', 's1'), ('w', 'worker-1', 'claude', 's2');
                    insert into steps (workstream_id, run_id, handle, after_seq, kind, body, at) values ('w', 'r', 'qa', 1, 'text', 'Reading.', 1);
@@ -781,5 +985,50 @@ mod tests {
         assert_eq!(store.session("w", LEAD, ProviderId::Claude).unwrap(), None);
         assert_eq!(store.session("w", "worker-1", ProviderId::Claude).unwrap(), None);
         assert_eq!(store.setting("settings").unwrap().as_deref(), Some(r#"{"reviewRounds":2}"#));
+    }
+
+    #[test]
+    fn saves_reads_and_deletes_workstream_images_in_data_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let folder = store.add_folder("repo", "/tmp/repo").unwrap();
+        let team = TeamChoice {
+            lead: crate::model::Seat { provider: ProviderId::Claude, model: "m".into(), effort: "default".into() },
+            workers: vec![],
+            reviewer: None,
+            access: crate::model::Access::Read,
+            auto: None,
+            customized: false,
+        };
+        let ws = store.add_workstream(&folder.id, "Shot", &team).unwrap();
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nhello";
+        let data_url = format!("data:image/png;base64,{}", encode_base64(png_bytes));
+        let saved = store.save_images(&ws, &[ImageAttachment { uri: data_url.clone(), media_type: None }]).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(Path::new(&saved[0].path).starts_with(data.path().join("images").join(&ws)));
+        assert_eq!(std::fs::read(&saved[0].path).unwrap(), png_bytes);
+        assert_eq!(store.read_image(&saved[0].path).unwrap(), data_url);
+
+        let msg = store
+            .post(Draft {
+                workstream_id: &ws,
+                run_id: "r1",
+                from: "user",
+                to: vec![LEAD.to_owned()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "",
+                images: saved.clone(),
+                verdict: None,
+                author: None,
+            })
+            .unwrap();
+        assert_eq!(msg.images, saved);
+        assert_eq!(store.messages(&ws).unwrap()[0].images, saved);
+
+        store.remove_workstream(&ws).unwrap();
+        assert!(!Path::new(&saved[0].path).exists());
+        assert!(!data.path().join("images").join(&ws).exists());
     }
 }

@@ -490,6 +490,21 @@ impl From<&Agent> for Author {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachment {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageImage {
+    pub path: String,
+    pub media_type: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -502,6 +517,8 @@ pub struct Message {
     pub kind: MessageKind,
     pub main: bool,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<MessageImage>,
     pub verdict: Option<Verdict>,
     pub author: Option<Author>,
     pub at: i64,

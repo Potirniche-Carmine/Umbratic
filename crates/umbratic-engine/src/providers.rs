@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::model::{Access, Account, Limit, Model, Provider, ProviderId, StepKind, DEFAULT};
+use crate::model::{Access, Account, Limit, MessageImage, Model, Provider, ProviderId, StepKind, DEFAULT};
 
 pub mod extensions;
 
@@ -885,6 +885,7 @@ pub struct Turn<'a> {
     /// The CLI session to continue, or none to start one.
     pub session: Option<&'a str>,
     pub prompt: &'a str,
+    pub images: &'a [MessageImage],
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1748,7 +1749,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact" };
+            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[] };
             let (arguments, prompt_on_stdin) = arguments(&turn);
             let mut command = paths.command(&program);
             command.args(arguments).current_dir(folder);
@@ -1853,7 +1854,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt };
+            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[] };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -2402,7 +2403,7 @@ mod tests {
     #[test]
     fn command_lines() {
         let folder = Path::new("/work");
-        let turn = |provider, access, session| Turn { provider, model: "m", effort: DEFAULT, access, folder, session, prompt: "Do it." };
+        let turn = |provider, access, session| Turn { provider, model: "m", effort: DEFAULT, access, folder, session, prompt: "Do it.", images: &[] };
         let line = |turn: Turn| arguments(&turn).0.join(" ");
         assert_eq!(
             line(turn(ProviderId::Claude, Access::Auto, Some("s-1"))),
@@ -2435,7 +2436,7 @@ mod tests {
     fn efforts() {
         let folder = Path::new("/work");
         let line =
-            |provider, effort| arguments(&Turn { provider, model: "m", effort, access: Access::Auto, folder, session: None, prompt: "Do it." }).0.join(" ");
+            |provider, effort| arguments(&Turn { provider, model: "m", effort, access: Access::Auto, folder, session: None, prompt: "Do it.", images: &[] }).0.join(" ");
         assert_eq!(
             line(ProviderId::Claude, "xhigh"),
             "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --effort xhigh"
