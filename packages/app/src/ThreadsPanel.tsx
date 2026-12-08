@@ -54,10 +54,15 @@ const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, size = 1
   </Hoverable>;
 });
 
-/** Full activity log for the lead, including tool steps and delegations in order while hiding the final answer already shown in chat. */
+/** Full activity log for the lead, including tool steps and incoming reports in order while hiding the user prompt,
+ * delegated tasks/reviewer handoffs (shown in those agents' own views), and the final answer already shown in chat. */
 function leadLog(run: Run, steps: Step[]): LogItem[] {
   const did = steps.filter(step => step.runId === run.id && step.handle === 'lead').sort((a, b) => a.id - b.id);
-  const relevant = run.messages.filter(message => message.from === 'lead' || message.to.includes('lead'));
+  const relevant = run.messages.filter(message => {
+    if (message.from === 'user') return false;
+    if (message.from === 'lead' && !message.main && (message.kind === 'task' || message.to.includes('reviewer'))) return false;
+    return message.from === 'lead' || message.to.includes('lead');
+  });
   let lastLeadReplyIndex = -1;
   for (let i = relevant.length - 1; i >= 0; i--) {
     const msg = relevant[i];
@@ -101,41 +106,16 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
   return working && runs.length ? runs[runs.length - 1] : null;
 }
 
-/**
- * The docked right-hand sidebar: shows everyone in the chat with live status, drills into any agent clicked from the
- * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
- * user-resizable width without dimming or covering the conversation.
- */
-export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, asNeeded, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
-  open: boolean;
-  view: PanelView;
-  width: number;
-  runs: Run[];
-  agents: Agent[];
-  /** True on an automatic team, which has as many workers as Settings allows: the list of the team then names a
-   * worker only once it has been given work. */
-  asNeeded: boolean;
-  userName?: string;
-  providers: Provider[];
-  activity: Record<string, Activity>;
-  working: boolean;
-  steps: StepsSource;
-  paused?: boolean;
-  onView: (next: PanelView) => void;
+/** Draggable left-edge resize handle for ThreadsPanel, isolated so hover/drag state never re-renders panel contents. */
+const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth, maxWidth, onResize, onResizeEnd}: {
+  widthAnim: Animated.Value;
+  clampedPropWidth: number;
+  minWidth: number;
+  maxWidth: number;
   onResize?: (width: number) => void;
   onResizeEnd?: (width: number) => void;
-  onOpenFile?: (path: string) => void;
-  onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const viewport = useViewport();
-  const maxWidth = Math.max(220, Math.min(MAX_PANEL_WIDTH, Math.round(viewport.width * 0.48)));
-  const minWidth = Math.min(MIN_PANEL_WIDTH, maxWidth);
-  const clampedPropWidth = Math.max(minWidth, Math.min(maxWidth, width));
-
-  // Drive live drag width through an Animated.Value updated at most once per animation frame so dragging the sash
-  // never triggers React reconciliation of the sidebar's messages, logs, or scroll views.
-  const widthAnim = useRef(new Animated.Value(clampedPropWidth)).current;
   const resizingRef = useRef(false);
   const currentWidth = useRef(clampedPropWidth);
   const pendingWidth = useRef<number | null>(null);
@@ -218,6 +198,47 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
     });
   }, [widthAnim]);
 
+  return <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={[styles.sash, cursorStyle('col-resize')]}>
+    <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
+  </View>;
+});
+
+/**
+ * The docked right-hand sidebar: shows everyone in the chat with live status, drills into any agent clicked from the
+ * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
+ * user-resizable width without dimming or covering the conversation.
+ */
+export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, asNeeded, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
+  open: boolean;
+  view: PanelView;
+  width: number;
+  runs: Run[];
+  agents: Agent[];
+  /** True on an automatic team, which has as many workers as Settings allows: the list of the team then names a
+   * worker only once it has been given work. */
+  asNeeded: boolean;
+  userName?: string;
+  providers: Provider[];
+  activity: Record<string, Activity>;
+  working: boolean;
+  steps: StepsSource;
+  paused?: boolean;
+  onView: (next: PanelView) => void;
+  onResize?: (width: number) => void;
+  onResizeEnd?: (width: number) => void;
+  onOpenFile?: (path: string) => void;
+  onClose: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const viewport = useViewport();
+  const maxWidth = Math.max(220, Math.min(MAX_PANEL_WIDTH, Math.round(viewport.width * 0.48)));
+  const minWidth = Math.min(MIN_PANEL_WIDTH, maxWidth);
+  const clampedPropWidth = Math.max(minWidth, Math.min(maxWidth, width));
+
+  // Drive live drag width through an Animated.Value updated at most once per animation frame so dragging the sash
+  // never triggers React reconciliation of the sidebar's messages, logs, or scroll views.
+  const widthAnim = useRef(new Animated.Value(clampedPropWidth)).current;
+
   const canGoBack = view.kind !== 'roster';
   const goRoster = useCallback(() => onView({kind: 'roster'}), [onView]);
   const goBack = useCallback(() => {
@@ -261,10 +282,9 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
   }
 
   return <Animated.View accessibilityLabel="Team panel" style={[styles.docked, {width: widthAnim}]}>
-    <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={[styles.sash, cursorStyle('col-resize')]}>
-      <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
-    </View>
-    <View style={styles.panelBody} pointerEvents={resizing ? 'none' : 'auto'}>
+    <PanelSash widthAnim={widthAnim} clampedPropWidth={clampedPropWidth} minWidth={minWidth} maxWidth={maxWidth}
+      onResize={onResize} onResizeEnd={onResizeEnd} />
+    <View style={styles.panelBody}>
       {view.kind === 'threads' && threadsRun ? (
         <ThreadsView run={threadsRun} agents={agents} providers={providers} activity={working && threadsRun === latestRun ? activity : NOBODY}
           paused={paused} onBack={goRoster} onSelectAgent={selectAgentFromThreads}
@@ -327,7 +347,7 @@ const RosterMember = memo(function RosterMember({agent, displayName, seatBadge, 
     onPress={handlePress}
     style={({hovered, pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
     {({hovered}) => <>
-      <Face provider={agent.provider} size={32} status={active ? 'working' : undefined} ring={hovered ? colors.fill : colors.panel} paused={paused} />
+      <Face provider={agent.provider} size={32} status={active ? 'working' : statusText === 'Waiting…' ? undefined : 'online'} ring={hovered ? colors.fill : colors.panel} paused={paused} />
       <View style={styles.memberBody}>
         <View style={styles.memberNameRow}>
           <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(agent.role, colors)}]}>{displayName}</Text>
@@ -815,7 +835,7 @@ const useStyles = themed(colors => StyleSheet.create({
   title: {fontSize: 14, fontWeight: '600', color: colors.text, flexShrink: 1},
   topActions: {flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0, zIndex: 3},
   headerButton: {width: 28, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
-  rosterContent: {paddingHorizontal: 10, paddingTop: 12, paddingBottom: 24, gap: 2},
+  rosterContent: {paddingLeft: 10, paddingRight: 16, paddingTop: 12, paddingBottom: 24, gap: 2},
   sectionHeader: {paddingHorizontal: 8, paddingTop: 12, paddingBottom: 4},
   sectionHeaderFirst: {paddingTop: 2},
   sectionTitle: {fontSize: 11, lineHeight: 14, fontWeight: '600', letterSpacing: 0.5, color: colors.muted, textTransform: 'uppercase'},
@@ -835,7 +855,7 @@ const useStyles = themed(colors => StyleSheet.create({
   logToggle: {alignSelf: 'flex-start', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   logToggleText: {fontSize: 12, fontWeight: '500', color: colors.muted},
   logFooterHint: {fontSize: 12, color: colors.faint},
-  threadsContent: {paddingHorizontal: 12, paddingTop: 12, paddingBottom: 30, gap: 14},
+  threadsContent: {paddingLeft: 12, paddingRight: 19, paddingTop: 12, paddingBottom: 30, gap: 14},
   agentCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, overflow: 'hidden'},
   agentCardHead: {flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 11, paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
@@ -856,7 +876,7 @@ const useStyles = themed(colors => StyleSheet.create({
   threadReviewBox: {borderLeftWidth: 3, paddingLeft: 10, paddingVertical: 2},
   body: {fontSize: 13.5, lineHeight: 20},
   bodyFailed: {fontSize: 13.5, lineHeight: 20, color: colors.danger},
-  content: {paddingHorizontal: 12, paddingTop: 12, paddingBottom: 30, gap: 12},
+  content: {paddingLeft: 12, paddingRight: 19, paddingTop: 12, paddingBottom: 30, gap: 12},
   log: {gap: 12},
   logEntryCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 11, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline,
     paddingHorizontal: 12, paddingVertical: 10, overflow: 'hidden'},
