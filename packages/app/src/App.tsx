@@ -75,8 +75,11 @@ function LoadingSpinner({label}: {label: string}) {
   </View>;
 }
 
-/** The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the engine. */
-export default function App(props: {engine?: EngineProps}) {
+/**
+ * The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the
+ * engine. `settings` is false only in the website's demo, which has no Settings to open.
+ */
+export default function App(props: {engine?: EngineProps; settings?: boolean}) {
   // Uncloak the Windows host window once the initial themed React frame has committed to XAML.
   useEffect(() => {
     let second = 0;
@@ -94,7 +97,7 @@ export default function App(props: {engine?: EngineProps}) {
       <Centered>The Umbratic engine did not start.</Centered>
     </Frame></ThemeProvider>;
   }
-  return <Main engine={props.engine} />;
+  return <Main engine={props.engine} hasSettings={props.settings !== false} />;
 }
 
 /** The window's background, where Escape lands when nothing else has the focus, and the layer menus draw in. */
@@ -105,13 +108,13 @@ function Frame({children}: {children: React.ReactNode}) {
   </View>;
 }
 
-function Main({engine}: {engine: EngineProps}) {
+function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   const api = useEngine(engine);
   const theme = api.snapshot ? api.settings.theme : (engine.theme ?? api.settings.theme);
-  return <ThemeProvider theme={theme} syncNative={!!api.snapshot || !!engine.theme}><Frame><Screens api={api} /></Frame></ThemeProvider>;
+  return <ThemeProvider theme={theme} syncNative={!!api.snapshot || !!engine.theme}><Frame><Screens api={api} hasSettings={hasSettings} /></Frame></ThemeProvider>;
 }
 
-function Screens({api}: {api: ReturnType<typeof useEngine>}) {
+function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSettings: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
   const {status, snapshot, home: homeChosen, workstream, leadContext, folder, messages, loadingMessages, activity, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
   const [connecting, setConnecting] = useState(false);
@@ -228,6 +231,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     if (event.chord === 'Escape') { pressEscape(); return; }
     const action = shortcutAction(event, overrides);
     if (!action) return;
+    if (!hasSettings && ALWAYS.includes(action.id)) return;
     if (action.id === 'settings.open') { openSettings(settingsAt ?? 'general', settingsAt ? providerAt : null); return; }
     if (action.id === 'shortcuts.open') { openSettings('keyboard'); return; }
     if (!atHome && !inMain) return;
@@ -314,7 +318,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const onSetTeam = useCallback((team: TeamChoice) => { if (workstreamId) actions.setTeam(workstreamId, team); }, [actions, workstreamId]);
   const onCompact = useCallback(() => { if (workstreamId) actions.compactSession(workstreamId); }, [actions, workstreamId]);
   const onNewSession = useCallback(() => { if (workstreamId) actions.newSession(workstreamId); }, [actions, workstreamId]);
-  const onOpenProvider = useCallback((id: ProviderId) => openSettings('connections', id), [openSettings]);
+  const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
   const folderPath = folder?.path ?? null;
   const onPickFile = useCallback((insert: (relative: string) => void) => {
     if (!folderPath) return;
@@ -428,7 +432,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     <View style={styles.body}>
       {railShown && <Rail folders={snapshot.folders} workstreams={snapshot.workstreams} currentId={settingsAt || atHome ? null : folder?.id ?? null}
         settingsOpen={!!settingsAt} userName={settings.userName} addTip={tip('Add folder', 'folder.add')} settingsTip={tip('Settings', 'settings.open')}
-        onOpen={onOpenFolder} onAdd={browseFolders} onSettings={onToggleSettings} onProfile={onEditProfile}
+        onOpen={onOpenFolder} onAdd={browseFolders} onSettings={hasSettings ? onToggleSettings : undefined} onProfile={onEditProfile}
         onRename={onRenameFolder} onMarkRead={onMarkAllRead} onRemove={onRemoveFolder} onMenu={setMenuOpen} />}
       <View style={styles.main}>
       {body}

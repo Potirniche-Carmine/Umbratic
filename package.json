@@ -18,6 +18,7 @@
     "app:install": "node scripts/desktop.mjs install",
     "package": "node scripts/desktop.mjs package",
     "build:web": "node apps/web/build.mjs",
+    "build:demo": "node apps/web/build.mjs --demo",
     "build:macos": "bash scripts/build-macos.sh",
     "install:macos": "bash scripts/install-macos.sh",
     "package:macos": "bash scripts/package-macos.sh",

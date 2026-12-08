@@ -346,10 +346,16 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
     for (const thread of threads) for (const block of thread.blocks) { keys.add(block.key); if (block.type === 'steps') for (const step of block.steps) keys.add(step.key); }
   }, [threads]);
 
-  useEffect(() => { atBottom.current = true; }, [workstream?.id]);
+  const lastY = useRef(0);
+  useEffect(() => { atBottom.current = true; lastY.current = 0; }, [workstream?.id]);
+  // Only scrolling up lets go of the end. The scroll that follows a message arrives after the scroll to the end and
+  // can find the next message already there, a little short of the end it measures by then: that is still the end.
   const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const {contentOffset, layoutMeasurement, contentSize} = event.nativeEvent;
-    atBottom.current = contentOffset.y + layoutMeasurement.height >= contentSize.height - 40;
+    const y = contentOffset.y;
+    if (y + layoutMeasurement.height >= contentSize.height - 40) atBottom.current = true;
+    else if (y < lastY.current) atBottom.current = false;
+    lastY.current = y;
   };
 
   if (!threads.length) {
