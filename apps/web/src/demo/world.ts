@@ -1,0 +1,525 @@
+// The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
+// and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
+import type {Model, Provider, ProviderId} from '../../../../packages/app/src/protocol';
+import {output, text, tool, type Script} from './script';
+
+export const HOME = '/Users/you';
+
+const efforts = (...names: string[]) => names;
+const model = (id: string, label: string, takes: string[]): Model => ({id, label, efforts: takes});
+
+const hours = (count: number) => Math.round(Date.now() / 1000) + count * 3600;
+
+function provider(id: ProviderId, name: string, agent: string, cli: string, models: Model[], limits: Provider['limits']): Provider {
+  return {id, name, agent, cli, installed: true, version: null, newer: null, signedIn: true, models, install: '', signIn: '', canSignIn: true,
+    canSignOut: true, account: null, planLink: null, busy: null, link: null, needsCode: false, error: null, limits, tellsLimits: true};
+}
+
+export const PROVIDERS: Provider[] = [
+  provider('claude', 'Claude Code', 'Claude', 'claude', [
+    model('opus', 'Opus', efforts('low', 'medium', 'high', 'xhigh', 'max')),
+    model('fable', 'Fable', efforts('low', 'medium', 'high', 'xhigh', 'max')),
+    model('sonnet', 'Sonnet', efforts('low', 'medium', 'high', 'xhigh', 'max')),
+    model('haiku', 'Haiku', efforts('low', 'medium', 'high', 'xhigh', 'max')),
+  ], [{minutes: 300, used: 22, resetsAt: hours(3)}, {minutes: 10080, used: 38, resetsAt: hours(70)},
+    {minutes: 10080, used: 17, resetsAt: hours(70), label: 'Fable weekly limit'}]),
+  provider('codex', 'Codex', 'Codex', 'codex', [
+    model('gpt-6.2-sol', 'GPT-6.2 Sol', efforts('low', 'medium', 'high', 'xhigh')),
+    model('gpt-6.2-astra', 'GPT-6.2 Astra', efforts('low', 'medium', 'high', 'xhigh')),
+  ], [{minutes: 300, used: 9, resetsAt: hours(4)}, {minutes: 10080, used: 26, resetsAt: hours(110)}]),
+  provider('antigravity', 'Antigravity', 'Antigravity', 'agy', [
+    model('gemini-4-hydrogen', 'Gemini 4 Hydrogen', efforts('low', 'medium', 'high')),
+    model('gemini-4-neon', 'Gemini 4 Neon', efforts('low', 'high', 'xhigh')),
+  ], [{minutes: 300, used: 31, resetsAt: hours(2)}]),
+  provider('grok', 'Grok Build', 'Grok', 'grok', [
+    model('grok-4.7', 'grok-4.7', efforts('low', 'medium', 'high')),
+    model('grok-4.7-fast', 'grok-4.7-fast', efforts('low', 'medium', 'high')),
+  ], [{minutes: 10080, used: 12, resetsAt: hours(130)}]),
+];
+
+/** The folders the folder browser shows, and the files in them that a chat names. */
+export const DISK: Record<string, string[]> = {
+  [HOME]: ['Desktop/', 'Documents/', 'Projects/'],
+  [`${HOME}/Desktop`]: [],
+  [`${HOME}/Documents`]: [],
+  [`${HOME}/Projects`]: ['storefront/', 'trail-app/', 'portfolio/', 'recipe-box/', 'invoice-api/'],
+  [`${HOME}/Projects/storefront`]: ['db/', 'emails/', 'src/', 'tests/', 'package.json', 'README.md'],
+  [`${HOME}/Projects/trail-app`]: ['app/', 'tests/', 'package.json', 'README.md'],
+  [`${HOME}/Projects/portfolio`]: ['src/', 'public/', 'package.json', 'README.md'],
+  [`${HOME}/Projects/recipe-box`]: ['src/', 'tests/', 'package.json', 'README.md'],
+  [`${HOME}/Projects/invoice-api`]: ['src/', 'tests/', 'Cargo.toml', 'README.md'],
+};
+
+/** For a request the demo has no script for: the file a worker changes and the one its tests go in, by folder. */
+export const PLACES: Record<string, {code: string; tests: string}> = {
+  storefront: {code: 'src/layout/Header.tsx', tests: 'tests/header.test.ts'},
+  'trail-app': {code: 'app/screens/TrailScreen.tsx', tests: 'tests/trail-screen.test.ts'},
+  'invoice-api': {code: 'src/invoices.rs', tests: 'tests/invoices.rs'},
+};
+export const place = (folder: string) => PLACES[folder] ?? {code: 'src/index.ts', tests: 'tests/index.test.ts'};
+
+const file = (lines: string[]) => lines.join('\n') + '\n';
+
+/** What the file viewer shows for a file a chat names, by folder and path. Any other file gets a line saying it is a sample. */
+export const FILES: Record<string, Record<string, string>> = {
+  storefront: {
+    'README.md': file([
+      '# Storefront',
+      '',
+      'The shop: product pages, cart and checkout, on a small Node server with SQLite.',
+      '',
+      '```sh',
+      'npm install',
+      'npm run dev     # http://localhost:3000',
+      'npm test',
+      '```',
+    ]),
+    'src/checkout/DiscountField.tsx': file([
+      "import {useState} from 'react';",
+      "import {formatPrice} from '../money';",
+      '',
+      'type Props = {total: number; onApplied: (percentOff: number) => void};',
+      '',
+      '/** Under the order summary: a code, Apply, and the new total as soon as the server says the code is good. */',
+      'export function DiscountField({total, onApplied}: Props) {',
+      "  const [code, setCode] = useState('');",
+      '  const [percentOff, setPercentOff] = useState<number | null>(null);',
+      '  const [failed, setFailed] = useState(false);',
+      '',
+      '  async function apply() {',
+      "    const response = await fetch('/api/discounts/check', {method: 'POST', body: JSON.stringify({code})});",
+      '    const result: {valid: boolean; percentOff: number} = await response.json();',
+      '    setFailed(!result.valid);',
+      '    setPercentOff(result.valid ? result.percentOff : null);',
+      '    if (result.valid) onApplied(result.percentOff);',
+      '  }',
+      '',
+      '  return (',
+      '    <div className="discount">',
+      '      <input value={code} onChange={event => setCode(event.target.value)} placeholder="Discount code" />',
+      '      <button onClick={apply} disabled={!code.trim()}>Apply</button>',
+      "      {failed && <p className=\"discount-error\">That code didn't work.</p>}",
+      '      {percentOff !== null && <p>New total: {formatPrice(total * (1 - percentOff / 100))}</p>}',
+      '    </div>',
+      '  );',
+      '}',
+    ]),
+    'src/server/discounts.ts': file([
+      "import {db} from './db';",
+      '',
+      'export type Discount = {code: string; percentOff: number; expiresAt: string | null; usesLeft: number | null};',
+      '',
+      '/** A code as the customer typed it, if it is one we have and it can still be used. */',
+      'export function findDiscount(code: string): Discount | null {',
+      "  const row = db.prepare('select * from discounts where code = ? collate nocase').get(code.trim()) as Discount | undefined;",
+      '  if (!row) return null;',
+      '  if (row.expiresAt && new Date(row.expiresAt) < new Date()) return null;',
+      '  if (row.usesLeft !== null && row.usesLeft <= 0) return null;',
+      '  return row;',
+      '}',
+      '',
+      '/** POST /api/discounts/check: only says whether a code is good. The price is worked out again when the order is placed. */',
+      'export function checkDiscount(body: {code: string}) {',
+      '  const discount = findDiscount(body.code);',
+      '  return {valid: !!discount, percentOff: discount?.percentOff ?? 0};',
+      '}',
+    ]),
+    'src/server/payments/webhook.ts': file([
+      "import {db} from '../db';",
+      "import {sendEmail} from '../email';",
+      "import {renderReceipt} from '../../../emails/receipt';",
+      '',
+      '/** The payment provider tells us an order was paid. It may tell us more than once. */',
+      'export async function onPaymentEvent(event: {type: string; orderId: string}) {',
+      "  if (event.type !== 'payment.succeeded') return;",
+      "  const order = db.prepare('select * from orders where id = ?').get(event.orderId) as Order;",
+      "  db.prepare(\"update orders set status = 'paid' where id = ?\").run(order.id);",
+      '',
+      '  // Providers retry: send the receipt once.',
+      '  if (order.receiptSentAt) return;',
+      "  await sendEmail(order.email, `Your receipt for order ${order.number}`, renderReceipt(order));",
+      "  db.prepare(\"update orders set receipt_sent_at = datetime('now') where id = ?\").run(order.id);",
+      '}',
+    ]),
+    'emails/receipt.tsx': file([
+      "import {formatPrice} from '../src/money';",
+      '',
+      '/** One column, so it reads on a phone: the logo, the order, each item, the discount and the total. */',
+      'export function renderReceipt(order: Order): string {',
+      '  const items = order.items.map(item =>',
+      '    `<tr><td>${item.name} × ${item.quantity}</td><td align="right">${formatPrice(item.price * item.quantity)}</td></tr>`).join(\'\');',
+      '  return `',
+      '    <img src="https://shop.example/logo.png" alt="Storefront" width="120">',
+      '    <h1>Thanks for your order</h1>',
+      '    <p>Order ${order.number}</p>',
+      '    <table width="100%">${items}</table>',
+      "    ${order.discount ? `<p>Discount: −${formatPrice(order.discount)}</p>` : ''}",
+      '    <p><strong>Total: ${formatPrice(order.total)}</strong></p>`;',
+      '}',
+    ]),
+    'db/migrations/0013_receipt_sent_at.sql': file([
+      '-- When the receipt went out, so a repeated payment event does not send it twice.',
+      'alter table orders add column receipt_sent_at text;',
+    ]),
+    'src/cart/total.ts': file([
+      'export type Line = {productId: string; name: string; price: number; quantity: number};',
+      '',
+      '/** Adds a product: one more of a line the cart has, or a new line. */',
+      'export function addItem(lines: Line[], item: Omit<Line, \'quantity\'>): Line[] {',
+      '  const existing = lines.find(line => line.productId === item.productId);',
+      '  if (existing) return lines.map(line => (line === existing ? {...line, quantity: line.quantity + 1} : line));',
+      '  return [...lines, {...item, quantity: 1}];',
+      '}',
+      '',
+      'export function cartTotal(lines: Line[]): number {',
+      '  return lines.reduce((sum, line) => sum + line.price * line.quantity, 0);',
+      '}',
+    ]),
+    'tests/cart-total.test.ts': file([
+      "import {describe, expect, it} from 'vitest';",
+      "import {addItem, cartTotal} from '../src/cart/total';",
+      '',
+      "const mug = {productId: 'mug', name: 'Mug', price: 20};",
+      '',
+      "describe('cart total', () => {",
+      "  it('counts a product added twice once per add', () => {",
+      '    const lines = addItem(addItem([], mug), mug);',
+      '    expect(lines).toHaveLength(1);',
+      '    expect(cartTotal(lines)).toBe(40);',
+      '  });',
+      '});',
+    ]),
+    'src/search/SearchBox.tsx': file([
+      "import {useEffect, useState} from 'react';",
+      '',
+      '/** In the header: results under the box after two letters, 150 ms after the last key. */',
+      'export function SearchBox() {',
+      "  const [query, setQuery] = useState('');",
+      '  const [results, setResults] = useState<Product[]>([]);',
+      '  useEffect(() => {',
+      '    if (query.trim().length < 2) { setResults([]); return; }',
+      '    const timer = setTimeout(async () => {',
+      '      const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`);',
+      '      setResults(await response.json());',
+      '    }, 150);',
+      '    return () => clearTimeout(timer);',
+      '  }, [query]);',
+      '  return <Search query={query} onQuery={setQuery} results={results} />;',
+      '}',
+    ]),
+    'src/search/index.ts': file([
+      "import {db} from '../server/db';",
+      '',
+      '/** GET /api/search?q=: the 20 best matches by name, tags and description. */',
+      'export function search(query: string) {',
+      "  const terms = query.trim().split(/\\s+/).map(term => `\"${term.replace(/\"/g, '')}\"*`).join(' ');",
+      '  return db.prepare(`',
+      '    select products.id, products.name, products.price, products.photo',
+      '    from products_fts join products on products.id = products_fts.rowid',
+      '    where products_fts match ? order by rank limit 20`).all(terms);',
+      '}',
+    ]),
+    'db/migrations/0014_products_fts.sql': file([
+      'create virtual table products_fts using fts5(name, tags, description, content = products, content_rowid = id);',
+      "insert into products_fts(products_fts) values ('rebuild');",
+      '',
+      'create trigger products_ai after insert on products begin',
+      '  insert into products_fts(rowid, name, tags, description) values (new.id, new.name, new.tags, new.description);',
+      'end;',
+    ]),
+  },
+  'trail-app': {
+    'README.md': file(['# Trail', '', 'A hiking app: find a trail, follow it, and keep its map for when there is no signal.']),
+    'app/maps/offline.ts': file([
+      "import * as FileSystem from './files';",
+      '',
+      '/** Saves the tiles that cover a trail, at the zoom levels people hike at, so the map works with no signal. */',
+      'export async function saveTrail(trail: Trail) {',
+      '  const tiles = tilesFor(trail.bounds, {minZoom: 12, maxZoom: 16});',
+      '  for (const tile of tiles) await FileSystem.save(`tiles/${tile.z}/${tile.x}/${tile.y}.png`, await fetchTile(tile));',
+      '}',
+    ]),
+    'app/onboarding/Welcome.tsx': file([
+      "import {Pager} from '../ui/Pager';",
+      '',
+      '/** The first screen: what the app does in three swipes, then the request for location. */',
+      'export function Welcome({onDone}: {onDone: () => void}) {',
+      '  return (',
+      '    <Pager onDone={onDone}>',
+      '      <Page title="Find a trail" image="find" />',
+      '      <Page title="Follow it, step by step" image="follow" />',
+      '      <Page title="No signal? Your map still works" image="offline" />',
+      '    </Pager>',
+      '  );',
+      '}',
+    ]),
+  },
+};
+
+const ago = (minutes: number) => Date.now() - minutes * 60_000;
+
+/** What happened before the visitor came: a request, the script it set off, and when. */
+export type Past = {body: string; script: Script; at: number};
+
+/** A workstream as the demo starts with it. */
+export type Start = {id: string; folder: string; name: string; past: Past[]; unread?: number; reviewer?: ProviderId;
+  /** A run that is under way as the page opens, started this many milliseconds before. */
+  live?: {body: string; script: Script; started: number}};
+
+const discountCode: Script = {
+  lead: {
+    does: [tool('Reading src/checkout/Checkout.tsx'), tool('Searching for "discount"', 'rg -n "discount" src'), output('src/server/orders.ts:42:  // TODO: discounts')],
+    says: 'Two parts, so two workers: @worker-1 builds the field in checkout, and @worker-2 checks the code on the server so nobody can make one up. The reviewer checks both before I come back to you.',
+  },
+  tasks: {
+    'worker-1': 'Add a discount code field to the checkout page, under the order summary. Show the new total as soon as a valid code is applied, and a short message when it is not. Call `POST /api/discounts/check`, which @worker-2 is writing: it takes `{code}` and answers `{valid, percentOff}`.',
+    'worker-2': 'Add `POST /api/discounts/check`: it takes `{code}` and answers `{valid, percentOff}` from the `discounts` table. Apply the discount again when the order is placed, so the price the customer pays never comes from the browser. Add tests.',
+  },
+  workers: {
+    'worker-1': [{
+      does: [tool('Reading src/checkout/Checkout.tsx'), tool('Writing src/checkout/DiscountField.tsx'), tool('Editing src/checkout/Checkout.tsx'),
+        tool('Running npm run typecheck', 'npm run typecheck'), output('> tsc --noEmit\n\nNo errors.')],
+      says: 'Added `src/checkout/DiscountField.tsx` under the order summary in `src/checkout/Checkout.tsx`. Apply calls `POST /api/discounts/check`, the new total shows at once, and a code that does not work says **That code didn\'t work.** Typecheck passes.',
+    }],
+    'worker-2': [{
+      does: [tool('Reading src/server/orders.ts'), tool('Writing src/server/discounts.ts'), tool('Editing src/server/orders.ts'), tool('Writing tests/discounts.test.ts'),
+        tool('Running npm test -- discounts', 'npm test -- discounts'), output(' ✓ tests/discounts.test.ts (6 tests) 41ms\n\n Test Files  1 passed (1)\n      Tests  6 passed (6)')],
+      says: 'Added `src/server/discounts.ts` with `POST /api/discounts/check`, and `src/server/orders.ts` applies the code again when the order is placed. Six tests cover a valid, an expired, an unknown and a used-up code. All pass.',
+    }],
+  },
+  reviews: {
+    'worker-1': [{pass: true, does: [tool('Reading src/checkout/DiscountField.tsx'), tool('Running npm run typecheck', 'npm run typecheck'), output('No errors.')],
+      says: 'The field is where the task says, the total updates on Apply, and a bad code gets a message. Minor: Apply could be disabled while the check runs. Not blocking.\n\nVERDICT: PASS'}],
+    'worker-2': [{pass: true, does: [tool('Reading src/server/discounts.ts'), tool('Running npm test', 'npm test'), output(' Test Files  14 passed (14)\n      Tests  58 passed (58)')],
+      says: 'The price is worked out on the server when the order is placed, so a code cannot be faked from the browser. The tests cover what matters and the whole suite passes.\n\nVERDICT: PASS'}],
+  },
+  answer: {
+    does: [],
+    says: 'Done. Checkout has a discount code field.\n\n- **In checkout:** the field sits under the order summary and the total changes as soon as a code applies (`src/checkout/DiscountField.tsx`).\n- **On the server:** the discount is applied again when the order is placed, so the price never comes from the browser (`src/server/discounts.ts`).\n- **Checked:** the reviewer ran all 58 tests. They pass.',
+  },
+};
+
+/** What the composer of Checkout holds as the page opens: the visitor only has to send it. */
+export const DRAFT = {workstream: 'checkout', body: 'Email the customer a receipt when their order is paid.'};
+
+export const receipt: Script = {
+  lead: {
+    does: [tool('Reading src/server/payments/webhook.ts'), tool('Searching for "sendEmail"', 'rg -n "sendEmail" src'),
+      output('src/server/email.ts:8:export async function sendEmail(to: string, subject: string, html: string) {')],
+    says: 'There is already a `sendEmail` helper, so this is two small tasks. @worker-1 designs the receipt and @worker-2 sends it when the payment comes in.',
+  },
+  tasks: {
+    'worker-1': 'Create the receipt email in `emails/receipt.tsx`: the logo, the order number, each item with its quantity and price, the discount when there is one, and the total. Plain, and easy to read on a phone.',
+    'worker-2': 'When `src/server/payments/webhook.ts` hears that an order is paid, send the customer the receipt from `emails/receipt.tsx` with `sendEmail`. Add a test.',
+  },
+  workers: {
+    'worker-1': [{
+      does: [tool('Reading emails/welcome.tsx'), tool('Writing emails/receipt.tsx'), tool('Running npm run email:preview -- receipt', 'npm run email:preview -- receipt'),
+        output('Rendered receipt.html (14.2 kB)')],
+      says: 'Added `emails/receipt.tsx`: the logo, the order number, each item with its quantity and price, a discount line when there is one, and the total. One column, so it reads well on a phone.',
+    }],
+    'worker-2': [{
+      does: [tool('Reading src/server/payments/webhook.ts'), tool('Editing src/server/payments/webhook.ts'), tool('Writing tests/receipt.test.ts'),
+        tool('Running npm test -- receipt', 'npm test -- receipt'), output(' ✓ tests/receipt.test.ts (3 tests) 22ms\n\n      Tests  3 passed (3)')],
+      says: 'The webhook sends the receipt when an order is paid. Three tests pass.',
+    }, {
+      does: [tool('Writing db/migrations/0013_receipt_sent_at.sql'), tool('Editing src/server/payments/webhook.ts'), tool('Editing tests/receipt.test.ts'),
+        tool('Running npm test -- receipt', 'npm test -- receipt'), output(' ✓ tests/receipt.test.ts (4 tests) 25ms\n\n      Tests  4 passed (4)')],
+      says: 'Orders now keep `receipt_sent_at` (`db/migrations/0013_receipt_sent_at.sql`), and the webhook sends the receipt only while it is empty. A new test sends the same event twice and checks that one email goes out. Four tests pass.',
+    }],
+  },
+  reviews: {
+    'worker-1': [{pass: true, does: [tool('Reading emails/receipt.tsx')],
+      says: 'Clear, the numbers add up, and it reads well at phone width.\n\nVERDICT: PASS'}],
+    'worker-2': [{pass: false, does: [tool('Reading src/server/payments/webhook.ts'), text('Payment providers retry a webhook until it answers in time, so the same event can come twice.')],
+      says: 'Payment providers retry webhooks, so the same "paid" event can arrive twice and the customer would get two receipts. Record when the receipt was sent, skip it when that is already set, and add a test that sends the event twice.\n\nVERDICT: FAIL'},
+    {pass: true, does: [tool('Reading src/server/payments/webhook.ts'), tool('Running npm test', 'npm test'), output(' Test Files  15 passed (15)\n      Tests  62 passed (62)')],
+      says: 'One receipt even when the event repeats, and the new test proves it. The whole suite passes.\n\nVERDICT: PASS'}],
+  },
+  answer: {
+    does: [],
+    says: 'Done. Customers get a receipt by email as soon as their payment goes through.\n\n- **The email:** `emails/receipt.tsx` lists each item, the discount and the total, in one column for phones.\n- **When it goes out:** as the payment comes in (`src/server/payments/webhook.ts`).\n- **Caught in review:** payment providers can send the same event twice, which would have sent two receipts. Worker 2 made it send once, with a test that proves it.\n\nAll 62 tests pass.',
+  },
+};
+
+const searchQuestion: Script = {
+  lead: {
+    does: [tool('Reading src/products/list.ts'), tool('Running sqlite3 db/shop.db "select count(*) from products"', 'sqlite3 db/shop.db "select count(*) from products"'), output('2140')],
+    says: '@You One choice before the team starts: the shop has 2,140 products and runs on SQLite.\n\nQUESTION: Which search should I build?\n- **SQLite full-text search (recommended):** fast at this size, nothing new to run or pay for\n- **A hosted search service:** forgives typos and ranks well, but it is one more account and bill\n- **A simple filter:** no index at all, fine under a few hundred products and slow at yours',
+  },
+};
+
+/** The rest of Search, once the visitor has chosen. */
+export function search(choice: string): Script {
+  if (/filter/i.test(choice)) {
+    return {lead: {
+      does: [tool('Editing src/products/list.ts'), tool('Running npm test -- products', 'npm test -- products'), output('      Tests  9 passed (9)')],
+      says: 'A filter is small enough that I made it myself: the product list now has a box that narrows it by name as you type (`src/products/list.ts`). Nine tests pass.\n\nAt 2,140 products it takes about a third of a second per key. If that starts to feel slow, ask for full-text search and the team will swap it in.',
+    }};
+  }
+  const hosted = /hosted|service/i.test(choice);
+  return {
+    lead: {
+      does: [tool('Reading src/layout/Header.tsx')],
+      says: hosted
+        ? 'A hosted service it is. @worker-1 puts the search behind one small module, so your key is the only thing to add, and @worker-2 builds the search box.'
+        : 'SQLite full-text search it is. @worker-1 builds the index and @worker-2 the search box.',
+    },
+    tasks: {
+      'worker-1': hosted
+        ? 'Put product search behind `src/search/index.ts` with one function, `search(query)`, that calls the hosted service when `SEARCH_API_KEY` is set and SQLite full-text search until then. Add `GET /api/search?q=` that returns the 20 best matches. Add tests.'
+        : 'Add a full-text index over product names, tags and descriptions in `db/migrations/0014_products_fts.sql`, keep it current when products change, and add `GET /api/search?q=` that returns the 20 best matches. Add tests.',
+      'worker-2': 'Add a search box to the header in `src/search/SearchBox.tsx`. Show results as the customer types, after two letters, with the photo, name and price. Use `GET /api/search?q=` from @worker-1.',
+    },
+    workers: {
+      'worker-1': [{
+        does: [tool('Reading db/migrations/0012_products.sql'), tool('Writing db/migrations/0014_products_fts.sql'), tool('Writing src/search/index.ts'), tool('Writing tests/search.test.ts'),
+          tool('Running npm test -- search', 'npm test -- search'), output(' ✓ tests/search.test.ts (7 tests) 63ms\n\n      Tests  7 passed (7)')],
+        says: 'Added the index (`db/migrations/0014_products_fts.sql`) and `GET /api/search?q=` in `src/search/index.ts`. It returns the 20 best matches in about 4 ms across all 2,140 products. Seven tests pass, one of them for a product renamed after it was indexed.',
+      }],
+      'worker-2': [{
+        does: [tool('Reading src/layout/Header.tsx'), tool('Writing src/search/SearchBox.tsx'), tool('Editing src/layout/Header.tsx'),
+          tool('Running npm run typecheck', 'npm run typecheck'), output('No errors.')],
+        says: 'The search box is in the header (`src/search/SearchBox.tsx`). Results show after two letters, 150 ms after the last key, with the photo, name and price. The arrow keys and Enter work.',
+      }],
+    },
+    reviews: {
+      'worker-1': [{pass: true, does: [tool('Running npm test -- search', 'npm test -- search'), output('      Tests  7 passed (7)'), text('Tried a typo, a renamed product and an empty search.')],
+        says: 'Fast, ranked, and it stays current when products change. An empty search returns nothing instead of everything, which is right here.\n\nVERDICT: PASS'}],
+      'worker-2': [{pass: true, does: [tool('Reading src/search/SearchBox.tsx')],
+        says: 'Matches the task, waits for two letters, and does not ask the server on every key.\n\nVERDICT: PASS'}],
+    },
+    answer: {
+      does: [],
+      says: `Done. The shop has search.\n\n- **In the header:** results show after two letters, with photo, name and price (\`src/search/SearchBox.tsx\`).\n- **Fast:** it finds a product among 2,140 in about 4 ms${hosted ? ', on SQLite until you add `SEARCH_API_KEY`' : ', with nothing new to run'} (\`src/search/index.ts\`).\n- **Checked:** the reviewer tried typos, a renamed product and an empty search. All 69 tests pass.`,
+    },
+  };
+}
+
+const cartBug: Script = {
+  lead: {
+    does: [tool('Reading src/cart/total.ts')],
+    says: 'Sounds like one product is counted twice. @worker-1 finds it and fixes it, with a test that would have caught it.',
+  },
+  tasks: {'worker-1': 'The cart total is wrong when the same product is in the cart twice. Find out why in `src/cart/total.ts`, fix it, and add a test that fails on the old code.'},
+  workers: {
+    'worker-1': [{
+      does: [tool('Reading src/cart/total.ts'), tool('Writing tests/cart-total.test.ts'), tool('Running npm test -- cart-total', 'npm test -- cart-total'),
+        output(' ✗ cart total > counts a product added twice once per add\n   expected 40, received 60'), tool('Editing src/cart/total.ts'),
+        tool('Running npm test -- cart-total', 'npm test -- cart-total'), output(' ✓ tests/cart-total.test.ts (5 tests) 9ms\n\n      Tests  5 passed (5)')],
+      says: 'Found it: adding a product the cart already had added a second line *and* raised the first line\'s quantity, so it counted three times for two. `addItem` in `src/cart/total.ts` now only raises the quantity. The new test fails on the old code and passes now.',
+    }],
+  },
+  reviews: {
+    'worker-1': [{pass: true, does: [tool('Running npm test', 'npm test'), output('      Tests  58 passed (58)')],
+      says: 'Ran the new test on the old code: it fails, as it should. The fix changes nothing else.\n\nVERDICT: PASS'}],
+  },
+  answer: {
+    does: [],
+    says: 'Fixed. Adding a product that is already in the cart now raises its quantity instead of adding a second line, so the total is right (`src/cart/total.ts`).\n\nA new test in `tests/cart-total.test.ts` adds a product twice, and the reviewer checked that it fails on the old code.',
+  },
+};
+
+const offlineQuestion: Script = {
+  lead: {
+    does: [tool('Reading app/maps/offline.ts'), tool('Searching for "saveTrail"', 'rg -n "saveTrail" app'), output('app/screens/TrailScreen.tsx:88:        onPress={() => saveTrail(trail)}')],
+    says: 'When someone taps **Save for offline** on a trail, `app/maps/offline.ts` downloads the map tiles that cover it, at zoom 12 to 16, and keeps them on the phone. With no signal the map draws from those.\n\nTwo gaps: nothing removes old trails, so the tiles add up, and there is no progress while it saves. Say the word and the team will take either.',
+  },
+};
+
+const onboarding: Script = {
+  lead: {
+    does: [tool('Reading app/App.tsx'), tool('Reading app/permissions.ts')],
+    says: 'Starting two workers: @worker-1 builds the three screens and @worker-2 asks for location after the last one, with a way on if the person says no.',
+  },
+  tasks: {
+    'worker-1': 'Build the first-run screens in `app/onboarding/Welcome.tsx`: three swipes that say what the app does (find a trail, follow it, the map works with no signal), with dots and a Skip. Show them once.',
+    'worker-2': 'After the last onboarding screen, explain why the app wants location and then ask for it. If the person says no, the app still works and the trail screen offers to ask again.',
+  },
+  workers: {
+    'worker-1': [{
+      does: [tool('Reading app/ui/Pager.tsx'), tool('Writing app/onboarding/Welcome.tsx'), tool('Editing app/App.tsx'), tool('Running npm test -- onboarding', 'npm test -- onboarding'),
+        output('      Tests  4 passed (4)')],
+      says: 'Added `app/onboarding/Welcome.tsx`: three screens with dots and Skip, shown once on first launch. Four tests pass.',
+    }],
+    'worker-2': [{
+      does: [tool('Reading app/permissions.ts'), tool('Writing app/onboarding/Location.tsx'), tool('Editing app/screens/TrailScreen.tsx'),
+        tool('Running npm test -- location', 'npm test -- location'), output('      Tests  3 passed (3)')],
+      says: 'After the last screen, a short page says the app uses location to show where you are on the trail, then asks. Saying no is fine: the trail screen shows **Turn on location** to ask again.',
+    }],
+  },
+  reviews: {
+    'worker-1': [{pass: true, does: [tool('Reading app/onboarding/Welcome.tsx')], says: 'Three screens, Skip works, and it shows only once.\n\nVERDICT: PASS'}],
+    'worker-2': [{pass: true, does: [tool('Reading app/onboarding/Location.tsx'), tool('Running npm test', 'npm test'), output('      Tests  41 passed (41)')],
+      says: 'Asks after explaining, and the app works when the answer is no.\n\nVERDICT: PASS'}],
+  },
+  answer: {
+    does: [],
+    says: 'Done. New hikers see three screens (find a trail, follow it, the map works with no signal) and then a short page that asks for location (`app/onboarding/Welcome.tsx`).\n\nIf they say no, the app still works, and the trail screen offers **Turn on location** later. All 41 tests pass.',
+  },
+};
+
+export const FOLDERS = [
+  {id: 'storefront', name: 'Storefront', path: `${HOME}/Projects/storefront`},
+  {id: 'trail-app', name: 'Trail app', path: `${HOME}/Projects/trail-app`},
+];
+
+export const WORKSTREAMS: Start[] = [
+  {id: 'checkout', folder: 'storefront', name: 'Checkout', reviewer: 'codex',
+    past: [{body: 'Add a discount code field to checkout.', script: discountCode, at: ago(140)}]},
+  {id: 'search', folder: 'storefront', name: 'Search', reviewer: 'codex',
+    past: [{body: 'Add search to the shop.', script: searchQuestion, at: ago(24)}]},
+  {id: 'cart', folder: 'storefront', name: 'Cart total', reviewer: 'codex', unread: 1,
+    past: [{body: 'The cart total is wrong when the same product is in the cart twice.', script: cartBug, at: ago(7)}]},
+  {id: 'onboarding', folder: 'trail-app', name: 'Onboarding', reviewer: 'codex', past: [],
+    live: {body: 'Make the first screen explain the app in three swipes, then ask for location.', script: onboarding, started: 3000}},
+  {id: 'offline', folder: 'trail-app', name: 'Offline maps', reviewer: 'codex',
+    past: [{body: 'How do offline maps work in this app right now?', script: offlineQuestion, at: ago(60 * 26)}]},
+];
+
+const GREETING = /^\s*(hi|hello|hey|yo|thanks|thank you|thx|ok|okay|cool|nice|great)\b[\s!.]*$/i;
+const ASKING = /\?\s*$|^\s*(what|how|why|where|when|who|which|can|could|does|do|is|are|should|explain|tell me)\b/i;
+
+/** A request the demo has no script for. A greeting or a question the lead answers itself; anything else the team does. */
+export function anything(body: string, folder: {id: string; name: string}): Script {
+  const asked = body.trim().replace(/\s+/g, ' ');
+  const quoted = asked.length > 90 ? `${asked.slice(0, 87).trimEnd()}…` : asked;
+  if (GREETING.test(asked)) {
+    return {lead: {does: [], says: `Hi! Tell me what to build or fix in ${folder.name}, and I will put the team on it.`}};
+  }
+  if (ASKING.test(asked)) {
+    return {lead: {
+      does: [tool('Reading README.md'), tool('Searching the folder', 'rg --files | head -200')],
+      says: `A question like this I answer myself, without starting the team: I read the code and reply.\n\n*In this demo the folder is a sample, so there is nothing real to read. In Umbratic, I would answer from your own code.*`,
+    }};
+  }
+  const {code, tests} = place(folder.id);
+  return {
+    lead: {
+      does: [tool('Reading README.md'), tool(`Reading ${code}`)],
+      says: '@worker-1 makes the change and @worker-2 writes the tests for it. The reviewer checks both before I come back to you.',
+    },
+    tasks: {
+      'worker-1': `${asked}\n\nMake the change in \`${code}\` and whatever it touches, in the style of the code around it. Say what you changed.`,
+      'worker-2': `Write tests for this change: ${asked}\n\nPut them in \`${tests}\`, run the whole suite and report the result.`,
+    },
+    workers: {
+      'worker-1': [{
+        does: [tool(`Reading ${code}`), tool(`Editing ${code}`), tool('Running npm run typecheck', 'npm run typecheck'), output('No errors.')],
+        says: `Made the change in \`${code}\`. Typecheck passes.`,
+      }],
+      'worker-2': [{
+        does: [tool(`Writing ${tests}`), tool('Running npm test', 'npm test'), output('      Tests  54 passed (54)')],
+        says: `Added tests in \`${tests}\`. All 54 tests pass.`,
+      }],
+    },
+    reviews: {
+      'worker-1': [{pass: true, does: [tool(`Reading ${code}`)], says: 'Does what was asked and nothing more.\n\nVERDICT: PASS'}],
+      'worker-2': [{pass: true, does: [tool('Running npm test', 'npm test'), output('      Tests  54 passed (54)')], says: 'The tests cover the change and pass.\n\nVERDICT: PASS'}],
+    },
+    answer: {
+      does: [],
+      says: `Done: “${quoted}”\n\n- **The change:** \`${code}\`\n- **The tests:** \`${tests}\`, and all 54 pass.\n- **Checked:** the reviewer read the change and ran the suite.\n\n*In this demo the folder and the work are samples. In Umbratic, the team does this in your own folder, with the CLIs you are signed in to.*`,
+    },
+  };
+}

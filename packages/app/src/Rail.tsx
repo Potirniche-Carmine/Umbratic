@@ -46,7 +46,9 @@ export const Rail = memo(function Rail({folders, workstreams, currentId, setting
   /** The open folder, if one is on screen. */
   currentId: string | null;
   settingsOpen: boolean; userName: string; addTip: string; settingsTip: string;
-  onOpen: (id: string) => void; onAdd: () => void; onSettings: () => void; onProfile: () => void;
+  onOpen: (id: string) => void; onAdd: () => void;
+  /** Absent where there is no Settings to open: the website's demo. */
+  onSettings?: () => void; onProfile: () => void;
   onRename: (folder: Folder) => void; onMarkRead: (workstreams: Workstream[]) => void; onRemove: (folder: Folder) => void;
   /** Told when a folder's menu opens and closes. */
   onMenu: (open: boolean) => void;
@@ -83,7 +85,7 @@ export const Rail = memo(function Rail({folders, workstreams, currentId, setting
       <Tile label="Add folder" tip={addTip} ghost icon="plus" onPress={onAdd} />
     </ScrollView>
     <View style={styles.foot}>
-      <Tile label="Settings" tip={settingsTip} ghost icon="settings" open={settingsOpen} onPress={onSettings} />
+      {onSettings ? <Tile label="Settings" tip={settingsTip} ghost icon="settings" open={settingsOpen} onPress={onSettings} /> : null}
       <Tip text={person} right>
         <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel={userName.trim() ? `Your name: ${person}` : 'Set your name'} onPress={onProfile}
           style={({pressed}) => [styles.face, pressed && {opacity: 0.8}]}>
