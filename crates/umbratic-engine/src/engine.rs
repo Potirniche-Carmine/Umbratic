@@ -2692,11 +2692,16 @@ mod tests {
         let engine = Engine::start(&data, false).unwrap();
         engine.ready().await;
 
+        // Mark all four CLIs signed in so Auto seating can place the reviewer on any chosen CLI.
+        for provider in held(&engine.providers).iter_mut() {
+            provider.signed_in = true;
+        }
+
         engine.call("folders.add", &json!({"path": project})).await.unwrap();
         let snap = engine.call("snapshot", &json!({})).await.unwrap();
         let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
 
-        // Seed a chat message so the workstream already has history.
+        // Seed chat messages, a lead session, and a finished run the way a real chat would.
         engine
             .store
             .post(crate::store::Draft {
@@ -2712,6 +2717,22 @@ mod tests {
                 images: Vec::new(),
             })
             .unwrap();
+        engine
+            .store
+            .post(crate::store::Draft {
+                workstream_id: &id,
+                run_id: "r1",
+                from: crate::model::LEAD,
+                to: vec![crate::model::USER.to_owned()],
+                kind: crate::model::MessageKind::Message,
+                main: true,
+                body: "Done.",
+                verdict: None,
+                author: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-1"), "r1").unwrap();
 
         let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
         let next_team = json!({
@@ -2719,7 +2740,7 @@ mod tests {
             "workers": [dummy],
             "reviewer": dummy,
             "access": "full",
-            "auto": {"lead": "codex", "workers": null, "reviewer": null, "speed": "thorough"},
+            "auto": {"lead": null, "workers": null, "reviewer": "grok", "speed": "thorough"},
         });
 
         // While a run is active on the workstream, changing team settings is refused.
@@ -2737,11 +2758,20 @@ mod tests {
         let err = engine.call("workstreams.setTeam", &json!({"id": id, "team": next_team})).await.unwrap_err();
         assert!(err.contains("Wait for the team to finish"), "unexpected error: {err}");
 
-        // Once the run ends, team settings can be changed again even with existing chat messages.
-        held(&engine.runs).remove(&id);
+        // Once the run finishes via `finish()`, team settings can be changed again and the next snapshot reflects them.
+        assert!(engine.finish(&id).is_empty());
         let updated = engine.call("workstreams.setTeam", &json!({"id": id, "team": next_team})).await.unwrap();
         assert_eq!(updated["team"]["access"], "full");
-        assert_eq!(updated["team"]["auto"]["lead"], "codex");
+        assert_eq!(updated["team"]["auto"]["reviewer"], "grok");
         assert_eq!(updated["team"]["auto"]["speed"], "thorough");
+
+        let after = engine.call("snapshot", &json!({})).await.unwrap();
+        let ws = after["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
+        assert_eq!(ws["working"], false);
+        assert_eq!(ws["team"]["access"], "full");
+        assert_eq!(ws["team"]["auto"]["reviewer"], "grok");
+        assert_eq!(ws["team"]["auto"]["speed"], "thorough");
+        let reviewer = ws["team"]["agents"].as_array().unwrap().iter().find(|a| a["role"] == "reviewer").unwrap();
+        assert_eq!(reviewer["provider"], "grok");
     }
 }
