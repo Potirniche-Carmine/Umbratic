@@ -2,6 +2,7 @@ import React, {memo, useEffect, useRef, useState, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot} from './Avatar';
 import {folderInitials, readable, summary} from './attention';
+import {Logo} from './Connect';
 import {Hoverable, Tip} from './controls';
 import {noFocusRing, secondaryProps} from './host';
 import {Icon, type IconName} from './Icon';
@@ -13,9 +14,9 @@ export const RAIL_WIDTH = 64;
 
 const WORDS = {waiting: 'needs you', unread: 'unread'};
 
-/** A square of the rail: a folder's initials, or an icon on a `ghost` one. Dark while its folder is open. */
-function Tile({label, tip, selected, open, ghost, icon, initials, dot, onPress, onSecondary}: {
-  label: string; tip: string; selected?: boolean; open?: boolean; ghost?: boolean; icon?: IconName; initials?: string;
+/** A square of the rail: the Umbratic dashboard logo, a folder's initials, or an icon on a `ghost` one. */
+function Tile({label, tip, selected, open, ghost, icon, logo, initials, dot, onPress, onSecondary}: {
+  label: string; tip: string; selected?: boolean; open?: boolean; ghost?: boolean; icon?: IconName; logo?: boolean; initials?: string;
   dot?: 'waiting' | 'unread' | null; onPress: () => void; onSecondary?: (anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -27,6 +28,7 @@ function Tile({label, tip, selected, open, ghost, icon, initials, dot, onPress, 
         (hovered || open) && {backgroundColor: ghost ? colors.fill : colors.menuSelected},
         selected && {backgroundColor: colors.ink}, pressed && {opacity: 0.8}]}>
       {({hovered}) => <>
+        {logo ? <Logo style={styles.logo} color={selected ? colors.onInk : hovered || open ? colors.text : colors.logo} /> : null}
         {icon ? <Icon name={icon} color={hovered || open ? colors.text : colors.muted} size={icon === 'settings' ? 19 : 18} /> : null}
         {initials ? <Text selectable={false} style={[styles.initials, (hovered || open) && {color: colors.text}, selected && {color: colors.onInk}]}>{initials}</Text> : null}
         {dot ? <CircleDot size={16} ringWidth={2.5} ring={colors.panel} color={dot === 'waiting' ? colors.waiting : colors.unread} style={styles.dot} /> : null}
@@ -36,16 +38,22 @@ function Tile({label, tip, selected, open, ghost, icon, initials, dot, onPress, 
 }
 
 /**
- * Down the left edge: a square for each folder with its initials, dark for the open one, and a dot when one of its
- * workstreams waits on the person (yellow) or has a reply they have not read (blue). Add folder below the folders,
- * Settings and the person's face at the foot. A secondary click on a folder opens Rename, Mark all read and Remove.
+ * Down the left edge: the Umbratic Dashboard tile at the top with its overall status dot, followed by a divider and
+ * a square for each folder with its initials, dark for the open one, and a dot when one of its workstreams waits on
+ * the person (yellow) or has a reply they have not read (blue). Add folder below the folders, Settings and the
+ * person's face at the foot. A secondary click on a folder opens Rename, Mark all read and Remove.
  */
-export const Rail = memo(function Rail({folders, workstreams, currentId, settingsOpen, userName, addTip, settingsTip,
-  onOpen, onAdd, onSettings, onProfile, onRename, onMarkRead, onRemove, onMenu}: {
+export const Rail = memo(function Rail({folders, workstreams, currentId, homeOpen, homeDot = null, homeCount = 0, homeTip = 'Umbratic', settingsOpen, userName, addTip, settingsTip,
+  onHome, onOpen, onAdd, onSettings, onProfile, onRename, onMarkRead, onRemove, onMenu}: {
   folders: Folder[]; workstreams: Workstream[];
   /** The open folder, if one is on screen. */
   currentId: string | null;
+  homeOpen: boolean;
+  homeDot?: 'waiting' | 'unread' | null;
+  homeCount?: number;
+  homeTip?: string;
   settingsOpen: boolean; userName: string; addTip: string; settingsTip: string;
+  onHome: () => void;
   onOpen: (id: string) => void; onAdd: () => void;
   /** Absent where there is no Settings to open: the website's demo. */
   onSettings?: () => void; onProfile: () => void;
@@ -76,6 +84,9 @@ export const Rail = memo(function Rail({folders, workstreams, currentId, setting
 
   return <View accessibilityRole="menubar" accessibilityLabel="Folders" style={styles.rail}>
     <ScrollView {...noFocusRing} style={styles.folders} contentContainerStyle={styles.list} showsVerticalScrollIndicator={false}>
+      <Tile label={`Umbratic dashboard${homeCount ? `, ${homeCount} waiting` : ''}`} tip={homeTip}
+        logo dot={homeDot} selected={homeOpen} onPress={onHome} />
+      <View style={styles.divider} />
       {folders.map(folder => {
         const dot = summary(workstreams.filter(item => item.folderId === folder.id));
         return <Tile key={folder.id} label={`${folder.name}${dot ? `, ${WORDS[dot]}` : ''}`} tip={folder.name}
@@ -104,6 +115,8 @@ const useStyles = themed(colors => StyleSheet.create({
   foot: {alignItems: 'center', gap: 10, paddingTop: 10, paddingBottom: 12},
   tile: {width: 40, height: 40, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
   ghost: {backgroundColor: 'transparent'},
+  logo: {width: 17, height: 21},
+  divider: {width: 24, height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 2},
   initials: {fontSize: 13.5, fontWeight: '600', color: colors.secondary},
   dot: {position: 'absolute', top: -5.5, right: -5.5},
   face: {width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center'},

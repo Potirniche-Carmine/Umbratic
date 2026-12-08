@@ -114,6 +114,14 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
   return <ThemeProvider theme={theme} syncNative={!!api.snapshot || !!engine.theme}><Frame><Screens api={api} hasSettings={hasSettings} /></Frame></ThemeProvider>;
 }
 
+type NavEntry = {kind: 'home'} | {kind: 'workstream'; id: string};
+const MAX_NAV_HISTORY = 50;
+
+function sameNav(a: NavEntry | undefined, b: NavEntry): boolean {
+  if (!a || a.kind !== b.kind) return false;
+  return a.kind === 'home' || (b.kind === 'workstream' && a.id === b.id);
+}
+
 function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSettings: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
   const {status, snapshot, home: homeChosen, workstream, leadContext, folder, messages, loadingMessages, activity, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
@@ -121,8 +129,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   /** A folder's or a workstream's menu is open. */
   const [menuOpen, setMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   // The team sidebar stays open as a normal docked pane unless the person closes it themselves.
   const [panelOpen, setPanelOpen] = useState(true);
+  const [nav, setNav] = useState<{entries: NavEntry[]; index: number}>({entries: [], index: -1});
+  const navSkipRef = useRef(false);
   const [panelWidth, setPanelWidth] = useState(() => settings.panelWidth ?? DEFAULT_PANEL_WIDTH);
   useEffect(() => {
     if (settings.panelWidth != null) setPanelWidth(settings.panelWidth);
@@ -231,6 +242,64 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     [snapshot, folder],
   );
 
+  // Track visited Home/workstream destinations for Back / Forward toolbar navigation and prune removed workstreams.
+  useEffect(() => {
+    if (!snapshot || connect) return;
+    const liveIds = new Set(snapshot.workstreams.map(item => item.id));
+    setNav(state => {
+      const pruned: NavEntry[] = [];
+      let nextIndex = -1;
+      for (let i = 0; i < state.entries.length; i++) {
+        const entry = state.entries[i];
+        if (entry.kind === 'workstream' && !liveIds.has(entry.id)) continue;
+        if (!sameNav(pruned[pruned.length - 1], entry)) {
+          pruned.push(entry);
+        }
+        if (i <= state.index) nextIndex = pruned.length - 1;
+      }
+      if (pruned.length === state.entries.length && nextIndex === state.index) return state;
+      return {entries: pruned, index: Math.max(-1, Math.min(pruned.length - 1, nextIndex))};
+    });
+  }, [snapshot, connect]);
+
+  useEffect(() => {
+    if (!snapshot || connect) return;
+    const entry: NavEntry | null = atHome ? {kind: 'home'} : workstream ? {kind: 'workstream', id: workstream.id} : null;
+    if (!entry) return;
+    if (navSkipRef.current) {
+      navSkipRef.current = false;
+      return;
+    }
+    setNav(state => {
+      if (sameNav(state.entries[state.index], entry)) return state;
+      const head = state.entries.slice(0, state.index + 1);
+      head.push(entry);
+      const trimmed = head.length > MAX_NAV_HISTORY ? head.slice(head.length - MAX_NAV_HISTORY) : head;
+      return {entries: trimmed, index: trimmed.length - 1};
+    });
+  }, [snapshot, connect, atHome, workstream?.id]);
+
+  const navRef = useRef(nav);
+  navRef.current = nav;
+  const canBack = nav.index > 0;
+  const canForward = nav.index >= 0 && nav.index < nav.entries.length - 1;
+  const navigateHistory = useCallback((delta: -1 | 1) => {
+    const state = navRef.current;
+    const targetIndex = state.index + delta;
+    if (targetIndex < 0 || targetIndex >= state.entries.length) return;
+    const target = state.entries[targetIndex];
+    navSkipRef.current = true;
+    setNav({...state, index: targetIndex});
+    onCloseSettings();
+    if (target.kind === 'home') actions.goHome();
+    else actions.open(target.id);
+  }, [onCloseSettings, actions]);
+  const onBack = useCallback(() => navigateHistory(-1), [navigateHistory]);
+  const onForward = useCallback(() => navigateHistory(1), [navigateHistory]);
+  const onSearch = useCallback(() => { onCloseSettings(); setDialog({kind: 'jump'}); }, [onCloseSettings]);
+  const onToggleSidebar = useCallback(() => setSidebarOpen(open => !open), []);
+  const onTogglePanel = useCallback(() => setPanelOpen(open => !open), []);
+
   // What the shortcuts do. Read through a ref, so the host's listener is set once and always sees the latest state.
   const run = (event: ShortcutEvent) => {
     if (recording) { record(event.chord); return; }
@@ -336,7 +405,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }, [folderPath]);
   const onResizeEnd = useCallback((nextWidth: number) => actions.setSettings({panelWidth: nextWidth}), [actions]);
   const onEditProfile = useCallback(() => setDialog({kind: 'profile'}), []);
-  const onOpenPanel = useCallback(() => setPanelOpen(true), []);
   const onClosePanel = useCallback(() => setPanelOpen(false), []);
   const onOpenUpdates = useCallback(() => openSettings('updates'), [openSettings]);
   const onRecord = useCallback((id: string | null) => setRecording(id ? {id, refusal: null} : null), []);
@@ -378,11 +446,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     body = <Home folders={snapshot.folders} workstreams={snapshot.workstreams} onOpen={onOpenWorkstream} onMarkRead={onMarkAllRead} onAddFolder={browseFolders} />;
   } else if (folder) {
     body = <View style={styles.workspace}>
-      <Sidebar folder={folder} workstreams={folderWorkstreams} currentId={workstream?.id ?? null} width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
+      {sidebarOpen && <Sidebar folder={folder} workstreams={folderWorkstreams} currentId={workstream?.id ?? null} width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
         providers={snapshot.providers} current={workstream} newTip={tip('New workstream', 'workstream.new')}
         onResizeEnd={onSidebarWidth} onOpen={onOpenWorkstream} onCreate={onNewWorkstream} onRenameFolder={onRenameOpenFolder}
         onRename={onRenameWorkstream} onMarkRead={onMarkRead} onRemove={onRemoveWorkstream}
-        onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onMenu={setMenuOpen} />
+        onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onMenu={setMenuOpen} />}
       <View style={styles.chatPane}>
         {workstream
           ? <Chat workstream={workstream} messages={messages} runs={runs} providers={snapshot.providers} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
@@ -430,15 +498,23 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const railShown = !!snapshot && !connect;
 
   return <View style={styles.root}>
-    <TitleBar crumbs={crumbs} dot={homeDot} count={homeCount} notice={notice} home={atHome && !settingsAt}
-      homeTip={tip('Home', 'home.open')} onHome={railShown ? onHome : undefined}
-      panelTip={tip('Show the team', 'threads.toggle')}
+    <TitleBar crumbs={crumbs} notice={notice}
+      sidebarOpen={sidebarOpen}
+      onToggleSidebar={inMain && !settingsAt && folder ? onToggleSidebar : undefined}
+      canBack={canBack} canForward={canForward}
+      onBack={railShown ? onBack : undefined}
+      onForward={railShown ? onForward : undefined}
+      onSearch={railShown ? onSearch : undefined}
+      searchTip={tip('Search chats', 'workstream.switch')}
+      panelOpen={panelOpen}
+      panelTip={tip(panelOpen ? 'Hide the team' : 'Show the team', 'threads.toggle')}
       update={update} onUpdate={onOpenUpdates}
-      onTogglePanel={inMain && !settingsAt && workstream && !panelOpen ? onOpenPanel : undefined} />
+      onTogglePanel={inMain && !settingsAt && workstream ? onTogglePanel : undefined} />
     <View style={styles.body}>
       {railShown && <Rail folders={snapshot.folders} workstreams={snapshot.workstreams} currentId={settingsAt || atHome ? null : folder?.id ?? null}
+        homeOpen={atHome && !settingsAt} homeDot={homeDot} homeCount={homeCount} homeTip={tip('Umbratic', 'home.open')}
         settingsOpen={!!settingsAt} userName={settings.userName} addTip={tip('Add folder', 'folder.add')} settingsTip={tip('Settings', 'settings.open')}
-        onOpen={onOpenFolder} onAdd={browseFolders} onSettings={hasSettings ? onToggleSettings : undefined} onProfile={onEditProfile}
+        onHome={onHome} onOpen={onOpenFolder} onAdd={browseFolders} onSettings={hasSettings ? onToggleSettings : undefined} onProfile={onEditProfile}
         onRename={onRenameFolder} onMarkRead={onMarkAllRead} onRemove={onRemoveFolder} onMenu={setMenuOpen} />}
       <View style={styles.main}>
       {body}

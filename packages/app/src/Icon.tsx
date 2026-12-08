@@ -1,5 +1,6 @@
 import React from 'react';
 import Svg, {Path, Rect} from 'react-native-svg';
+import ArrowLeftIcon from 'lucide-react-native/icons/arrow-left';
 import ArrowRightIcon from 'lucide-react-native/icons/arrow-right';
 import ArrowUpIcon from 'lucide-react-native/icons/arrow-up';
 import BookOpenIcon from 'lucide-react-native/icons/book-open';
@@ -16,6 +17,8 @@ import MoreIcon from 'lucide-react-native/icons/ellipsis';
 import ExternalIcon from 'lucide-react-native/icons/external-link';
 import FileIcon from 'lucide-react-native/icons/file';
 import FolderIcon from 'lucide-react-native/icons/folder';
+import MessageSquareIcon from 'lucide-react-native/icons/message-square';
+import PanelLeftIcon from 'lucide-react-native/icons/panel-left';
 import PanelRightIcon from 'lucide-react-native/icons/panel-right';
 import PaperclipIcon from 'lucide-react-native/icons/paperclip';
 import PencilIcon from 'lucide-react-native/icons/pencil';
@@ -49,10 +52,10 @@ function MicOffIcon({size = 16, color = 'currentColor', strokeWidth = 1.8, acces
 
 // One import per icon keeps the rest of Lucide out of the bundle.
 const icons = {
-  arrowRight: ArrowRightIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon, chevronDown: ChevronDownIcon,
+  arrowLeft: ArrowLeftIcon, arrowRight: ArrowRightIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon, chevronDown: ChevronDownIcon,
   chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
-  mic: MicIcon, micOff: MicOffIcon, panelRight: PanelRightIcon, paperclip: PaperclipIcon, pencil: PencilIcon,
+  messageSquare: MessageSquareIcon, mic: MicIcon, micOff: MicOffIcon, panelLeft: PanelLeftIcon, panelRight: PanelRightIcon, paperclip: PaperclipIcon, pencil: PencilIcon,
   plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
   shieldCheck: ShieldCheckIcon, search: SearchIcon, slash: SlashIcon, trash: TrashIcon, users: UsersIcon, close: CloseIcon,
 };

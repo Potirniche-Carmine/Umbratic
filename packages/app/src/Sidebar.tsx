@@ -54,8 +54,8 @@ const Row = memo(function Row({workstream, selected, draft, open, onOpen, onMenu
       onPress={() => onOpen(workstream.id)} {...secondaryProps(menu)}
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
       <View style={styles.nameWrap}>
-        <Text selectable={false} style={styles.hash}>#</Text>
-        <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{workstream.name}</Text>
+        <Icon name="messageSquare" color={selected || bold ? colors.text : hovered ? colors.secondary : colors.muted} size={14} stroke={1.7} />
+        <Text selectable={false} numberOfLines={1} style={[styles.name, selected && styles.selectedName, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{workstream.name}</Text>
       </View>
       <View style={[styles.status, (hovered || open) && styles.hidden]}>
         {draft ? <Icon name="pencil" color={colors.muted} size={13} /> : null}
@@ -178,19 +178,19 @@ export const Sidebar = memo(function Sidebar({folder, workstreams, currentId, wi
 
 const useStyles = themed(colors => StyleSheet.create({
   sidebar: {zIndex: 1, backgroundColor: colors.panel, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
-  head: {height: 50, flexDirection: 'row', alignItems: 'center', gap: 2, paddingLeft: 18, paddingRight: 8},
-  folder: {flex: 1, minWidth: 0, height: 30, justifyContent: 'center'},
-  folderName: {fontSize: 15, fontWeight: '600', color: colors.text},
+  head: {height: 44, flexDirection: 'row', alignItems: 'center', gap: 2, paddingLeft: 14, paddingRight: 8},
+  folder: {flex: 1, minWidth: 0, height: 28, justifyContent: 'center'},
+  folderName: {fontSize: 14, fontWeight: '600', color: colors.text},
   scroll: {flex: 1},
-  list: {paddingHorizontal: 8, paddingBottom: 12, gap: 1},
-  row: {height: 32, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, borderRadius: 8},
-  nameWrap: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 3},
-  hash: {fontSize: 14, color: colors.muted, flexShrink: 0},
-  name: {flexShrink: 1, minWidth: 0, fontSize: 14, color: colors.secondary},
+  list: {paddingHorizontal: 8, paddingBottom: 12, gap: 2},
+  row: {height: 34, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, borderRadius: 8},
+  nameWrap: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8},
+  name: {flexShrink: 1, minWidth: 0, fontSize: 13.5, color: colors.secondary},
+  selectedName: {fontWeight: '500'},
   bold: {fontWeight: '600'},
   status: {flexDirection: 'row', alignItems: 'center', gap: 7},
   hidden: {opacity: 0},
-  more: {position: 'absolute', top: 5, right: 5},
+  more: {position: 'absolute', top: 6, right: 5},
   moreButton: {width: 24, height: 22, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
   foot: {flexDirection: 'row', justifyContent: 'center', paddingTop: 10, paddingHorizontal: 14, paddingBottom: 14},
   grip: {position: 'absolute', top: 0, bottom: 0, right: -4, width: 8, zIndex: 6},
