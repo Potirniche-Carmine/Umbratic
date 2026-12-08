@@ -151,10 +151,9 @@ export function useEngine(props: EngineProps | undefined) {
   /** Workstream teams changed on screen that the engine has not confirmed yet, keyed by workstream id. */
   const [pendingTeams, setPendingTeams] = useState<Record<string, {choice: TeamChoice; ticket: number}>>({});
   const [settingsError, setSettingsError] = useState<string | null>(null);
-  /** Cached plugins, connectors, and skills per provider, kept warm from engine events and pre-fetched once per session. */
+  /** Cached plugins, connectors, and skills per provider, kept warm from the engine's staggered background preload. */
   const [extensionsByProvider, setExtensionsByProvider] = useState<Partial<Record<ProviderId, Extensions>>>({});
   const extensionsRef = useRef<Partial<Record<ProviderId, Extensions>>>({});
-  const prewarmedProviders = useRef(new Set<ProviderId>());
   const settingTicket = useRef(0);
   const teamTicket = useRef(0);
   const latestTeamTickets = useRef<Record<string, number>>({});
@@ -183,15 +182,6 @@ export function useEngine(props: EngineProps | undefined) {
     setExtensionsByProvider(current => (current[listed.provider] === listed ? current : {...current, [listed.provider]: listed}));
   }, []);
 
-  const warmExtensions = useCallback((providers: Provider[]) => {
-    for (const provider of providers) {
-      if (!provider.installed) continue;
-      if (extensionsRef.current[provider.id] || prewarmedProviders.current.has(provider.id)) continue;
-      prewarmedProviders.current.add(provider.id);
-      call('providers.extensions', {provider: provider.id}).then(keepExtensions, () => undefined);
-    }
-  }, [call, keepExtensions]);
-
   const open = useCallback((id: string | null) => {
     if (id) { homeRef.current = false; setHome(false); }
     const ticket = ++opening.current;
@@ -218,7 +208,6 @@ export function useEngine(props: EngineProps | undefined) {
     snapshotRef.current = next;
     setSnapshot(next);
     setLiveContexts(prev => (Object.keys(prev).length ? {} : prev));
-    warmExtensions(next.providers);
     if (homeRef.current) return;
     const current = openRef.current;
     if (current && next.workstreams.some(item => item.id === current)) return;
@@ -229,7 +218,7 @@ export function useEngine(props: EngineProps | undefined) {
       folderRef.current = keep; setFolderId(keep);
     }
     if (target !== current) open(target);
-  }, [open, warmExtensions]);
+  }, [open]);
 
   useEffect(() => {
     if (!settingsError) return;
@@ -240,7 +229,6 @@ export function useEngine(props: EngineProps | undefined) {
   useEffect(() => {
     if (!engine) return;
     extensionsRef.current = {};
-    prewarmedProviders.current.clear();
     latestTeamTickets.current = {};
     setExtensionsByProvider({});
     setPendingTeams({});
@@ -428,6 +416,8 @@ export function useEngine(props: EngineProps | undefined) {
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
     /** Reads a file inside one of the workspace folders for the in-app file viewer. */
     readFile(folderId: string, path: string) { return call('files.read', {folderId, path}); },
+    /** Reads the markdown body of a single skill or command on demand. */
+    readSkill(path: string) { return call('skills.read', {path}); },
     dismissError() { setError(null); },
     /**
      * Shows the change at once and saves it. When the engine refuses, the change is taken back and the reason shown

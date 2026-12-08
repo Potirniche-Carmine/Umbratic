@@ -429,6 +429,8 @@ export type Methods = {
   'browse': {params: {path?: string; files?: boolean}; result: Browse};
   /** Reads a file inside one of the workspace folders for the in-app file viewer. */
   'files.read': {params: {folderId: string; path: string}; result: FileView};
+  /** Reads the markdown body of a single skill or command file on demand. */
+  'skills.read': {params: {path: string}; result: string};
   /** Adds a folder on disk to the list, with a first workstream named "Overview". `name` defaults to the folder's own. */
   'folders.add': {params: {path: string; name?: string}; result: Folder};
   'folders.rename': {params: {id: string; name: string}; result: null};

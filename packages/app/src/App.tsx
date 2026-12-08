@@ -303,7 +303,10 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
     onSubmitCode: actions.submitCode,
     onCancel: actions.cancel,
   }), [actions]);
-  const extensions = useMemo(() => ({load: actions.extensions, listen: actions.onExtensions, search: actions.plugins, change: actions.extend}), [actions]);
+  const extensions = useMemo(
+    () => ({load: actions.extensions, listen: actions.onExtensions, search: actions.plugins, change: actions.extend, readSkill: actions.readSkill}),
+    [actions],
+  );
   const onTeamEditor = useCallback((open: boolean) => setTeamOpen(open), []);
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
   const workstreamId = workstream?.id ?? null;
@@ -333,6 +336,11 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   }), [settings.sendWithEnter, overrides, mac]);
   const leadProvider = workstream?.team.agents.find(agent => agent.role === 'lead')?.provider;
   const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
+  const onEnsureLeadActions = useCallback(() => {
+    if (leadProvider && !extensionsByProvider[leadProvider]) {
+      actions.extensions(leadProvider).catch(() => undefined);
+    }
+  }, [leadProvider, extensionsByProvider, actions]);
   const anyWorking = useMemo(() => !!snapshot?.workstreams.some(item => item.working), [snapshot?.workstreams]);
   const allWorkstreams = snapshot?.workstreams;
   const homeDot = useMemo(() => summary(allWorkstreams ?? []), [allWorkstreams]);
@@ -381,6 +389,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
           savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
           tips={composerTips}
           leadActions={leadActions}
+          onEnsureLeadActions={onEnsureLeadActions}
           onSend={actions.send} onStop={actions.stop} onSetTeam={onSetTeam} onTeamEditor={onTeamEditor}
           showContext={settings.showContext}
           onCompact={onCompact} onNewSession={onNewSession}

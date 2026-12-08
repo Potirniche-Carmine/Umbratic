@@ -21,6 +21,10 @@ use crate::model::{Connector, ExtensionAction, ExtensionKind, Extensions, Plugin
 const CHANGE: Duration = Duration::from_secs(180);
 /// Bringing the marketplaces up to date is not waited for longer: what the CLI already has of them is shown.
 const REFRESH: Duration = Duration::from_secs(20);
+/// Listing plugins locally should never stall indefinitely on a hung CLI.
+const PLUGINS_TIMEOUT: Duration = Duration::from_secs(20);
+/// Listing MCP connectors can probe remote servers; cap the wait so one slow server never blocks a CLI's page.
+const CONNECTORS_TIMEOUT: Duration = Duration::from_secs(12);
 const MOST: usize = 600;
 const WORDS: usize = 300;
 /// How many of the plugins a CLI's marketplaces offer its page starts with. A marketplace can offer thousands.
@@ -179,6 +183,17 @@ pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed
     let home = home();
     let skill_folders: Vec<PathBuf> = ways.skills.iter().map(|folder| home.join(folder)).collect();
     let command_folders: Vec<PathBuf> = ways.commands.iter().map(|folder| home.join(folder)).collect();
+    // Run directory traversal off Tokio's async worker threads, and omit bulky markdown bodies from the list payload
+    // (individual skill bodies are loaded lazily via `read_skill` only when a person inspects one).
+    let skills = tokio::task::spawn_blocking(move || {
+        let mut found = discover_skills(&skill_folders, &command_folders, &plugin_folders);
+        for skill in &mut found {
+            skill.content = None;
+        }
+        found
+    })
+    .await
+    .unwrap_or_default();
     // The installed ones lead the list.
     let offered = plugins.iter().filter(|plugin| !plugin.installed).count();
     let shown = plugins[..plugins.len() - offered + offered.min(FIRST)].to_vec();
@@ -190,12 +205,45 @@ pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed
             plugins_error,
             connectors,
             connectors_error,
-            skills: discover_skills(&skill_folders, &command_folders, &plugin_folders),
+            skills,
             switches_plugins: ways.switches_plugins,
             switches_connectors: ways.switches_connectors,
         },
         plugins,
     })
+}
+
+/// Reads the markdown body of one skill or command file on demand, validating that it sits inside a known CLI
+/// skill/command/plugin directory or matches a path discovered in the cached extensions list.
+pub fn read_skill(path: &str, allowed_paths: &[String]) -> Result<String, String> {
+    let target = Path::new(path.trim());
+    if !target.is_absolute() {
+        return Err("Skill path must be absolute.".to_owned());
+    }
+    let canonical = std::fs::canonicalize(target).map_err(|_| "That skill file could not be found.".to_owned())?;
+    let meta = std::fs::metadata(&canonical).map_err(|_| "That skill file could not be read.".to_owned())?;
+    if !meta.is_file() || meta.len() > (1 << 20) {
+        return Err("That file cannot be opened as a skill.".to_owned());
+    }
+    if !canonical.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+        return Err("Only Markdown skill files can be opened.".to_owned());
+    }
+    let home_dir = home();
+    let known_roots = [".claude", ".codex", ".agents", ".gemini", ".grok"];
+    let under_known_root = known_roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(home_dir.join(root)).ok())
+        .any(|root| canonical.starts_with(&root));
+    let listed_match = allowed_paths
+        .iter()
+        .filter_map(|known| std::fs::canonicalize(known).ok())
+        .any(|known| known == canonical);
+    if !under_known_root && !listed_match {
+        return Err("That file is outside the CLI skill folders.".to_owned());
+    }
+    let text = std::fs::read_to_string(&canonical).map_err(|error| format!("Could not read skill file: {error}."))?;
+    let (_, body) = split_frontmatter(&text);
+    Ok(clip_body(body, SKILL_CONTENT).unwrap_or_default())
 }
 
 /// The first `most` of the plugins that match what was typed, in the CLI's own order, which puts the ones most used
@@ -234,7 +282,11 @@ pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
 /// Adds the maker's marketplace to a CLI that knows none. True when it was added.
 async fn add_marketplace(id: ProviderId, paths: &Paths, program: &Path) -> bool {
     let Some(source) = ways(id).marketplace else { return false };
-    let known = say(paths, program, &["plugin", "marketplace", "list", "--json"], None).await.ok().filter(|said| said.ok).and_then(|said| json_in(&said.out));
+    let known = say(paths, program, &["plugin", "marketplace", "list", "--json"], Some(PLUGINS_TIMEOUT))
+        .await
+        .ok()
+        .filter(|said| said.ok)
+        .and_then(|said| json_in(&said.out));
     if !known.is_some_and(|known| known.as_array().is_some_and(Vec::is_empty)) {
         return false;
     }
@@ -245,7 +297,7 @@ async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>,
     let listing = async {
         let mut why = String::new();
         for arguments in ways(id).plugins {
-            match say(paths, program, arguments, None).await {
+            match say(paths, program, arguments, Some(PLUGINS_TIMEOUT)).await {
                 Ok(said) if said.ok => match json_in(&said.out) {
                     Some(listed) => return Ok(plugins_in(&listed)),
                     // "No plugins installed." is a list too.
@@ -260,7 +312,10 @@ async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>,
     };
     match tokio::join!(listing, markets(id, paths, program)) {
         (Ok(found), markets) => {
-            let (plugins, folders) = told_with_folders(id, found, &markets);
+            // Manifest and marketplace catalogue JSONs can be large: parse them off the async runtime threads.
+            let (plugins, folders) = tokio::task::spawn_blocking(move || told_with_folders(id, found, &markets))
+                .await
+                .unwrap_or_default();
             (plugins, folders, None)
         }
         (Err(why), _) => (Vec::new(), Vec::new(), Some(why)),
@@ -280,7 +335,7 @@ async fn markets(id: ProviderId, paths: &Paths, program: &Path) -> Vec<Market> {
     if ways(id).catalogues.is_empty() {
         return Vec::new();
     }
-    let said = say(paths, program, &["plugin", "marketplace", "list", "--json"], None).await;
+    let said = say(paths, program, &["plugin", "marketplace", "list", "--json"], Some(PLUGINS_TIMEOUT)).await;
     said.ok().filter(|said| said.ok).and_then(|said| json_in(&said.out)).map(|listed| markets_in(&listed)).unwrap_or_default()
 }
 
@@ -543,18 +598,20 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
 async fn connectors(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Connector>, Option<String>) {
     // Antigravity's list is for a person to read and its form is not written down; its file is.
     if id == ProviderId::Antigravity {
-        return match std::fs::read_to_string(home().join(".gemini/config/mcp_config.json")) {
+        return tokio::task::spawn_blocking(|| match std::fs::read_to_string(home().join(".gemini/config/mcp_config.json")) {
             Err(_) => (Vec::new(), None),
             Ok(text) if text.trim().is_empty() => (Vec::new(), None),
             Ok(text) => match serde_json::from_str::<Value>(&text) {
                 Ok(listed) => (connectors_in(&listed), None),
                 Err(_) => (Vec::new(), Some("its mcp_config.json could not be read.".to_owned())),
             },
-        };
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), None));
     }
     let json = id != ProviderId::Claude;
     let arguments: &[&str] = if json { &["mcp", "list", "--json"] } else { &["mcp", "list"] };
-    match say(paths, program, arguments, None).await {
+    match say(paths, program, arguments, Some(CONNECTORS_TIMEOUT)).await {
         Ok(said) if said.ok && !json => (connectors_said(&said.out), None),
         Ok(said) if said.ok => match json_in(&said.out) {
             Some(listed) => (connectors_in(&listed), None),
@@ -1618,5 +1675,23 @@ mod tests {
         assert_eq!(outcome(&said(false, failed, "")).unwrap_err(), "Plugin \"nope\" not found in any marketplace");
         assert_eq!(outcome(&said(false, "", "error: no such server\n")).unwrap_err(), "error: no such server");
         assert!(outcome(&said(true, "Added.\n", "")).is_ok());
+    }
+
+    #[test]
+    fn read_skill_reads_allowed_markdown_and_rejects_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("SKILL.md");
+        std::fs::write(&skill, "---\nname: demo\n---\n# Demo\n\nBody text.\n").unwrap();
+        let skill_str = skill.display().to_string();
+
+        // Rejected when neither under a CLI home folder nor in the allowed skill list.
+        assert!(read_skill(&skill_str, &[]).is_err());
+        // Allowed when listed in the cached extensions paths.
+        assert_eq!(read_skill(&skill_str, std::slice::from_ref(&skill_str)).unwrap(), "# Demo\n\nBody text.");
+        // Non-markdown files are always rejected even if listed.
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "nope").unwrap();
+        let secret_str = secret.display().to_string();
+        assert!(read_skill(&secret_str, std::slice::from_ref(&secret_str)).is_err());
     }
 }

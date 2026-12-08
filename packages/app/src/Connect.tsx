@@ -80,7 +80,7 @@ export function RefreshButton({onRefresh, disabled, quiet, label = 'Refresh', ac
 
   const isDisabled = !!disabled || refreshing || cooldown > 0;
   const text = refreshing ? 'Refreshing…' : cooldown > 0 ? `${label} (${cooldown}s)` : label;
-  return <Hoverable press={0.97} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? text}
+  return <Hoverable accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? text}
     accessibilityState={{disabled: isDisabled}} disabled={isDisabled} onPress={press}
     style={({hovered, pressed}) => [
       styles.refreshBtn,

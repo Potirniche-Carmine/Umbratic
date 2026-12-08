@@ -251,26 +251,44 @@ impl Engine {
         }))
     }
 
-    /// Preloads each CLI's extensions and looks for newer versions as the engine starts, then refreshes extensions
-    /// every five hours and checks CLI versions every ten hours when enabled.
+    /// Gently preloads each CLI's extensions and looks for newer versions in the background without competing with
+    /// initial app interactivity: staggers limit checks, waits briefly after launch, preloads local extension lists
+    /// one CLI at a time, and runs marketplace updates later at low priority.
     pub async fn keep_looking_for_updates(self: Arc<Self>) {
         let paths = self.ready().await;
-        // Each CLI is asked for its limits once as the engine starts, then as it takes turns.
-        for id in ProviderId::ALL {
+        // Stagger initial limit checks slightly so launching multiple CLI daemons does not spike CPU on frame 1.
+        for (index, id) in ProviderId::ALL.into_iter().enumerate() {
+            if index > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             self.ask_limits(id);
         }
+        // Let the window settle before starting background extension preloading.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         let mut last_updates: Option<Instant> = None;
+        let mut first_pass = true;
         loop {
             let look = self.settings().is_ok_and(|settings| settings.check_updates);
-            // What each CLI has beyond its own tools is asked for now, behind the windows: a CLI takes a while to
-            // list it, and its page is not to wait for that. A CLI brings its marketplaces up to date for it, which
-            // is looking for what is new as well.
+            // Pass 1 on startup reads each CLI's local list one at a time (no network marketplace update yet) so
+            // Connections pages open immediately without stalling the machine.
             for id in ProviderId::ALL {
-                self.renew(id, look);
+                self.renew_one(id, !first_pass && look).await;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
             }
             if look && last_updates.is_none_or(|when| when.elapsed() >= LOOK_FOR_UPDATES) {
                 self.look_for_updates(paths).await;
                 last_updates = Some(Instant::now());
+            }
+            if first_pass {
+                first_pass = false;
+                if look {
+                    // Bring marketplaces up to date in a calm second pass after startup has settled.
+                    tokio::time::sleep(Duration::from_secs(25)).await;
+                    for id in ProviderId::ALL {
+                        self.renew_one(id, true).await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                }
             }
             tokio::time::sleep(REFRESH_EVERY).await;
         }
@@ -487,6 +505,18 @@ impl Engine {
                 let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
                 let path: String = given(params, "path")?;
                 return answer(read_file(Path::new(&folder.path), &path)?);
+            }
+            "skills.read" => {
+                let path: String = given(params, "path")?;
+                let allowed: Vec<String> = held(&self.extensions)
+                    .values()
+                    .filter_map(|kept| kept.listed.as_ref())
+                    .flat_map(|listed| listed.shown.skills.iter().filter_map(|skill| skill.path.clone()))
+                    .collect();
+                let body = tokio::task::spawn_blocking(move || extensions::read_skill(&path, &allowed))
+                    .await
+                    .map_err(|_| "Skill reader stopped unexpectedly.".to_owned())??;
+                return answer(body);
             }
             "steps" => {
                 return answer(self.store.steps(&given::<String>(params, "workstreamId")?, &given::<String>(params, "runId")?, &given::<String>(params, "handle")?)?);
@@ -825,37 +855,48 @@ impl Engine {
         Ok(kept.listed.as_ref().expect("just inserted").shown.clone())
     }
 
-    /// Asks a CLI again behind the windows, one asking at a time, and says what it lists as an `extensions` event.
+    /// Spawns a single background refresh for `id` when serving a stale cache entry.
+    fn renew(self: &Arc<Self>, id: ProviderId, refresh: bool) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine.renew_one(id, refresh).await;
+        });
+    }
+
+    /// Asks one CLI behind the windows sequentially, one asking at a time, and emits an `extensions` event.
     /// With `refresh`, the CLI first brings its marketplaces up to date when it last did at least `REFRESH_EVERY`
     /// ago. What it lists is dropped when a change was made meanwhile: that change was listed after it.
-    fn renew(self: &Arc<Self>, id: ProviderId, refresh: bool) {
+    async fn renew_one(&self, id: ProviderId, refresh: bool) {
         if !held(&self.providers).iter().any(|known| known.id == id && known.installed) {
             return;
         }
         let (refresh, changes) = {
             let mut kept = held(&self.extensions);
             let kept = kept.entry(id).or_default();
+            if !refresh && kept.listed.is_some() && kept.listed_at.is_some_and(|when| when.elapsed() < REFRESH_EVERY) {
+                return;
+            }
+            if refresh && kept.refreshed.is_some_and(|when| when.elapsed() < REFRESH_EVERY) {
+                return;
+            }
             if std::mem::replace(&mut kept.asking, true) {
                 return;
             }
             (refresh && kept.refreshed.is_none_or(|when| when.elapsed() >= REFRESH_EVERY), kept.changes)
         };
-        let engine = self.clone();
-        tokio::spawn(async move {
-            let guard = AskingGuard { extensions: &engine.extensions, id, active: true };
-            let listed = extensions::list(id, engine.paths(), refresh).await;
-            let now = Instant::now();
-            guard.finish(|kept| {
-                let Ok(listed) = listed else { return };
-                if refresh {
-                    kept.refreshed = Some(now);
-                }
-                if kept.changes == changes {
-                    engine.emit("extensions", &listed.shown);
-                    kept.listed = Some(listed);
-                    kept.listed_at = Some(now);
-                }
-            });
+        let guard = AskingGuard { extensions: &self.extensions, id, active: true };
+        let listed = extensions::list(id, self.paths(), refresh).await;
+        let now = Instant::now();
+        guard.finish(|kept| {
+            let Ok(listed) = listed else { return };
+            if refresh {
+                kept.refreshed = Some(now);
+            }
+            if kept.changes == changes {
+                self.emit("extensions", &listed.shown);
+                kept.listed = Some(listed);
+                kept.listed_at = Some(now);
+            }
         });
     }
 

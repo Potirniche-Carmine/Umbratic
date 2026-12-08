@@ -23,6 +23,8 @@ export type ExtensionActions = {
   /** The first `most` matches among everything the CLI's marketplaces offer, which can be thousands. */
   search: (provider: ProviderId, query: string, most: number) => Promise<Plugin[]>;
   change: (change: Extend) => Promise<Extensions>;
+  /** Loads a skill or command's full markdown body on demand when inspected. */
+  readSkill?: (path: string) => Promise<string>;
 };
 
 /** How many plugins a search shows, and how many **Show more** adds. */
@@ -42,9 +44,9 @@ function skillWhose(skill: Skill): string | null {
   return skill.author ?? skill.from ?? null;
 }
 
-function skillFileView(skill: Skill): FileView {
+function skillFileView(skill: Skill, loadedContent?: string | null): FileView {
   const path = skill.path!;
-  const content = skill.content || skill.description || '';
+  const content = loadedContent || skill.content || skill.description || '';
   const name = path.split(/[/\\]/).pop() || path;
   const lines = content ? content.split('\n').length : 0;
   const size = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(content).length : content.length;
@@ -59,7 +61,7 @@ function skillFileView(skill: Skill): FileView {
  * The plugins on offer are whatever the CLI's marketplaces say: the page starts with the first of them, shows more
  * when asked, and the search looks through them all.
  */
-export function ProviderPage({provider, cached, actions, extensions, onAskLimits, onOpenFile, onError}: {
+export const ProviderPage = memo(function ProviderPage({provider, cached, actions, extensions, onAskLimits, onOpenFile, onError}: {
   provider: Provider;
   cached?: Extensions | null;
   actions: ProviderActions;
@@ -280,14 +282,14 @@ export function ProviderPage({provider, cached, actions, extensions, onAskLimits
     {adding && <AddConnector provider={provider.name} onClose={closeAdding} onAdd={addConnector} />}
     {activePlugin && <PluginDetailDialog plugin={activePlugin} switches={!!listed?.switchesPlugins} changing={changing}
       onInstall={onInstallPlugin} onRemove={onRemovePlugin} onSwitch={onSwitchPlugin} onClose={closePlugin} />}
-    {selectedSkill && <SkillDetailDialog skill={selectedSkill} onOpenFile={onOpenFile} onClose={closeSkill} />}
+    {selectedSkill && <SkillDetailDialog skill={selectedSkill} onReadSkill={extensions.readSkill} onOpenFile={onOpenFile} onClose={closeSkill} />}
     {signingOut && <ConfirmDialog title={`Sign out of ${provider.name}?`} confirm="Sign out" onClose={() => setSigningOut(false)}
       body={`Agents on ${provider.agent} cannot work until you sign in again.`} onConfirm={() => actions.onSignOut(id)} />}
     {removing && <ConfirmDialog title={`Remove ${removing.name}?`} confirm="Remove" onClose={() => setRemoving(null)}
       body={`${provider.name} forgets where it is and what it signed in with.`}
       onConfirm={() => act(`remove:${removing.name}`, {kind: 'connector', action: 'remove', name: removing.name})} />}
   </>;
-}
+});
 
 /** A line in place of rows: the CLI is being asked, has nothing, or could not say. */
 function Note({children, danger}: {children: string; danger?: boolean}) {
@@ -422,17 +424,30 @@ function PluginDetailDialog(props: Parameters<typeof PluginDetailDialogBody>[0])
   return <Portal><PluginDetailDialogBody {...props} /></Portal>;
 }
 
-function SkillDetailDialogBody({skill, onOpenFile, onClose}: {
-  skill: Skill; onOpenFile?: (file: FileView) => void; onClose: () => void;
+function SkillDetailDialogBody({skill, onReadSkill, onOpenFile, onClose}: {
+  skill: Skill; onReadSkill?: (path: string) => Promise<string>; onOpenFile?: (file: FileView) => void; onClose: () => void;
 }) {
   const styles = useStyles();
+  const [content, setContent] = useState<string | null>(skill.content ?? null);
+  const [loading, setLoading] = useState(() => !skill.content && !!skill.path && !!onReadSkill);
+  useEffect(() => {
+    if (skill.content) { setContent(skill.content); setLoading(false); return; }
+    if (!skill.path || !onReadSkill) { setContent(null); setLoading(false); return; }
+    let current = true;
+    setLoading(true);
+    onReadSkill(skill.path).then(
+      text => { if (current) { setContent(text || null); setLoading(false); } },
+      () => { if (current) setLoading(false); },
+    );
+    return () => { current = false; };
+  }, [skill.content, skill.path, onReadSkill]);
   const link = skill.link?.startsWith('https://') ? skill.link : null;
   const linkLabel = link ? (link.includes('github.com') ? 'Open on GitHub' : 'Open link') : null;
-  const canOpenFile = !!(skill.path && (skill.content || skill.description) && onOpenFile);
+  const canOpenFile = !!(skill.path && (content || skill.description) && onOpenFile);
   const actions = <>
     {link && linkLabel ? <Button label={linkLabel} icon="external" quiet onPress={() => openLink(link)} style={styles.footerLink} /> : null}
     {link ? <View style={styles.spring} /> : null}
-    {canOpenFile ? <Button label="Open file" icon="bookOpen" onPress={() => { onClose(); onOpenFile!(skillFileView(skill)); }} /> : null}
+    {canOpenFile ? <Button label="Open file" icon="bookOpen" onPress={() => { onClose(); onOpenFile!(skillFileView(skill, content)); }} /> : null}
     <Button label="Close" primary onPress={onClose} />
   </>;
   return <DialogSheet title={skill.name} onClose={onClose} style={styles.skillDialog} actions={actions}>
@@ -444,8 +459,9 @@ function SkillDetailDialogBody({skill, onOpenFile, onClose}: {
     {skill.path ? <Text selectable {...noFocusRing} style={styles.detailPath}>{skill.path}</Text> : null}
     <ScrollView {...noFocusRing} style={styles.skillScroll} contentContainerStyle={styles.detailScrollContent}>
       {skill.description ? <Text selectable {...noFocusRing} style={styles.detailLead}>{skill.description}</Text> : null}
-      {skill.content ? <Markdown body={skill.content} /> : null}
-      {!skill.description && !skill.content ? <Text style={styles.detailEmpty}>No details available.</Text> : null}
+      {loading && !content ? <Text style={styles.detailEmpty}>Loading…</Text> : null}
+      {content ? <Markdown body={content} /> : null}
+      {!loading && !skill.description && !content ? <Text style={styles.detailEmpty}>No details available.</Text> : null}
     </ScrollView>
   </DialogSheet>;
 }

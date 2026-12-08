@@ -40,6 +40,8 @@ export type ComposerProps = {
   onPickFolder?: (insert: (relative: string) => void) => void;
   /** Enabled skills and slash commands of the team's lead provider, shown under `+ -> Actions`. */
   leadActions?: Skill[];
+  /** Lazily loads lead actions if background preloading has not cached the lead CLI yet. */
+  onEnsureLeadActions?: () => void;
   /** Show the lead's context ring in the chat's lower right corner (Settings › General). */
   showContext?: boolean;
   /** Compacts the lead's saved CLI session for this workstream. */
@@ -214,7 +216,7 @@ function PlusMenu(props: PlusMenuProps) {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   workstream, context, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, leadActions, showContext, onCompact, onNewSession, savedWidth, onSaveWidth, onTeamEditor,
+  onPickFile, onPickFolder, leadActions, onEnsureLeadActions, showContext, onCompact, onNewSession, savedWidth, onSaveWidth, onTeamEditor,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -654,6 +656,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const openPlus = () => {
     setTeamAnchor(null);
     if (plusAnchor) { setPlusAnchor(null); return; }
+    onEnsureLeadActions?.();
     measure(plus).then(setPlusAnchor);
   };
   const pickFiles = useCallback(() => onPickFile(insertPath), [onPickFile, insertPath]);
