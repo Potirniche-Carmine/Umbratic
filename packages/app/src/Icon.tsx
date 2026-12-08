@@ -11,6 +11,7 @@ import CircleAlertIcon from 'lucide-react-native/icons/circle-alert';
 import CircleCheckIcon from 'lucide-react-native/icons/circle-check';
 import CopyIcon from 'lucide-react-native/icons/copy';
 import UpIcon from 'lucide-react-native/icons/corner-left-up';
+import DownloadIcon from 'lucide-react-native/icons/download';
 import MoreIcon from 'lucide-react-native/icons/ellipsis';
 import ExternalIcon from 'lucide-react-native/icons/external-link';
 import FileIcon from 'lucide-react-native/icons/file';
@@ -50,7 +51,7 @@ function MicOffIcon({size = 16, color = 'currentColor', strokeWidth = 1.8, acces
 const icons = {
   arrowRight: ArrowRightIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon, chevronDown: ChevronDownIcon,
   chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon,
-  copy: CopyIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
+  copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
   mic: MicIcon, micOff: MicOffIcon, panelRight: PanelRightIcon, paperclip: PaperclipIcon, pencil: PencilIcon,
   plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
   shieldCheck: ShieldCheckIcon, search: SearchIcon, slash: SlashIcon, trash: TrashIcon, users: UsersIcon, close: CloseIcon,

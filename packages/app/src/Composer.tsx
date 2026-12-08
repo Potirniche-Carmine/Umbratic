@@ -4,16 +4,17 @@ import {AvatarStack, CircleFill} from './Avatar';
 import {ContextRing} from './ContextRing';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
-import {canDictate, cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
+import {canDictate, cursorStyle, desktop, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, scrollCaretIntoView, secondaryProps, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
+import {ImageContextMenu, ImageLightbox} from './ImageLightbox';
 import {draftOf, keepDraft} from './drafts';
 import {continueMarkdownList} from './listEdit';
-import {MenuRow, MenuRule, PopoverSheet, measure, type Rect} from './Menu';
+import {MenuRow, MenuRule, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {ContextUsage, ImageAttachment, Provider, Skill, TeamChoice, Workstream} from './protocol';
-import {teamPillProviders} from './team';
+import {agentModelName, teamPillProviders} from './team';
 import {TeamEditor} from './TeamEditor';
 
 export const COMPOSER_WIDTH = 860;
@@ -71,17 +72,34 @@ function previewUri(uri: string): string {
   return uri;
 }
 
-const ComposerThumb = memo(function ComposerThumb({uri, onRemove}: {uri: string; onRemove: () => void}) {
+const ComposerThumb = memo(function ComposerThumb({uri, onPreview, onRemove}: {
+  uri: string; onPreview: (displayUri: string) => void; onRemove: () => void;
+}) {
   const {colors} = useTheme();
   const styles = useStyles();
   const [hovered, setHovered] = useState(false);
-  return <View {...hoverProps(setHovered)} style={styles.thumbWrap}>
-    <Image source={{uri: previewUri(uri)}} style={styles.thumb} resizeMode="cover" />
+  const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
+  const thumbRef = useRef<View>(null);
+  const resolved = previewUri(uri);
+  const openMenu = useCallback(() => {
+    measure(thumbRef).then(setMenuAnchor);
+  }, []);
+  const openPreview = useCallback(() => onPreview(resolved), [onPreview, resolved]);
+  return <View ref={thumbRef} collapsable={false} {...hoverProps(setHovered)} style={styles.thumbWrap}>
+    <Hoverable accessibilityRole="button" accessibilityLabel="Open attached image"
+      onPress={event => (isControlClick(event) ? openMenu() : openPreview())}
+      {...secondaryProps(openMenu)}
+      style={({pressed}) => [styles.thumbPress, pressed && {opacity: 0.8}]}>
+      <Image source={{uri: resolved}} style={styles.thumb} resizeMode="cover" />
+    </Hoverable>
     {hovered ? (
       <Hoverable accessibilityRole="button" accessibilityLabel="Remove image" hitSlop={4} onPress={onRemove}
         style={({pressed}) => [styles.thumbRemove, {backgroundColor: colors.ink}, pressed && {opacity: 0.75}]}>
         <Icon name="close" color={colors.onInk} size={11} stroke={2.4} />
       </Hoverable>
+    ) : null}
+    {menuAnchor ? (
+      <ImageContextMenu anchor={menuAnchor} uri={resolved} onOpen={openPreview} onRemove={onRemove} onClose={() => setMenuAnchor(null)} />
     ) : null}
   </View>;
 });
@@ -127,16 +145,17 @@ function DictateGlyph({active, hovered, available}: {active: boolean; hovered: b
     loop.start();
     return () => loop.stop();
   }, [active, reduce, pulse]);
-  if (active) {
-    return <Animated.View style={{opacity: pulse}}>
+  return <Animated.View style={{opacity: pulse}}>
+    {active ? (
       <CircleFill size={28} fill={colors.dangerTint}>
         <Icon name="mic" color={colors.danger} size={17} stroke={1.6} />
       </CircleFill>
-    </Animated.View>;
-  }
-  return <CircleFill size={28} fill={hovered && available ? colors.fill : 'transparent'}>
-    <Icon name={available ? 'mic' : 'micOff'} color={available ? colors.muted : colors.faint} size={17} stroke={1.6} />
-  </CircleFill>;
+    ) : (
+      <CircleFill size={28} fill={hovered && available ? colors.fill : 'transparent'}>
+        <Icon name={available ? 'mic' : 'micOff'} color={available ? colors.muted : colors.faint} size={17} stroke={1.6} />
+      </CircleFill>
+    )}
+  </Animated.View>;
 }
 
 type PlusMenuProps = {
@@ -234,6 +253,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [teamAnchor, setTeamAnchor] = useState<Rect | null>(null);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
   const [contextOpen, setContextOpen] = useState(false);
+  const [previewImageUri, setPreviewImageUri] = useState<string | null>(null);
+  const closeImagePreview = useCallback(() => setPreviewImageUri(null), []);
   const [images, setImages] = useState<(ImageAttachment & {id: number})[]>([]);
   const nextImageId = useRef(0);
   const imagesRef = useRef(images);
@@ -247,6 +268,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const caretRef = useRef(draft.length);
   const selectionRef = useRef({start: draft.length, end: draft.length});
   const pendingWebCursorRef = useRef<number | null>(null);
+  const pendingWebScrollRef = useRef(false);
+  const pendingCaretScrollRef = useRef(false);
   /** Set when Enter has sent, so the newline a native field may still insert after it is dropped. */
   const sent = useRef(false);
   const stopDictationRef = useRef<(() => void) | null>(null);
@@ -261,9 +284,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const shownHeight = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, height));
   const leadContext = context ?? workstream.context ?? null;
   const ring = !!showContext && !!leadContext && !!onCompact && !!onNewSession;
-  const ringSize = Math.round(Math.max(26, Math.min(38, viewport.width / 32)));
-  // The ring's corner (18 from the edge, scaled ring width, 16 clear of the box) is kept free on both sides, so the box stays centred.
-  const side = ring ? 18 + ringSize + 16 : 16;
+  const side = 16;
   const trayAvailable = trayWidth || viewport.width;
   const minBoxWidth = Math.min(MIN_COMPOSER_WIDTH, Math.max(300, trayAvailable - 2 * side));
   const maxBoxWidth = Math.min(MAX_COMPOSER_WIDTH, Math.max(minBoxWidth, trayAvailable - 2 * side - 4));
@@ -291,9 +312,31 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       pendingWebCursorRef.current = null;
       if (typeof node.setSelectionRange === 'function') node.setSelectionRange(cursor, cursor);
       else if ('selectionStart' in node) { node.selectionStart = cursor; node.selectionEnd = cursor; }
+      if (pendingWebScrollRef.current) {
+        pendingWebScrollRef.current = false;
+        if (measured > MAX_HEIGHT && typeof node.scrollTop === 'number') {
+          if (cursor >= draft.length) {
+            node.scrollTop = node.scrollHeight;
+          } else {
+            const linesBefore = draft.slice(0, cursor).split('\n').length;
+            const caretBottom = linesBefore * LINE + 4;
+            if (caretBottom > node.scrollTop + MAX_HEIGHT) node.scrollTop = caretBottom - MAX_HEIGHT;
+            else if (caretBottom - LINE < node.scrollTop) node.scrollTop = Math.max(0, caretBottom - LINE);
+          }
+        }
+      }
     }
     setHeight(prev => (prev === next ? prev : next));
   }, [draft, shownWidth]);
+
+  // After a programmatic newline (Shift+Enter or list continuation) commits to macOS NSTextView, reveal the caret line.
+  useEffect(() => {
+    if (!pendingCaretScrollRef.current) return;
+    pendingCaretScrollRef.current = false;
+    if (!macos) return;
+    const frame = requestAnimationFrame(() => scrollCaretIntoView());
+    return () => cancelAnimationFrame(frame);
+  }, [draft]);
 
   const dragStartWidth = useRef(COMPOSER_WIDTH);
   const shownWidthRef = useRef(shownWidth);
@@ -378,7 +421,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   // The composer is drawn afresh for each workstream (its `key`) and starts from that workstream's draft.
   useEffect(() => { keepDraft(workstream.id, draft); }, [workstream.id, draft]);
-  useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor || contextOpen); }, [teamAnchor, plusAnchor, contextOpen, onTeamEditor]);
+  useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor || contextOpen || !!previewImageUri); }, [teamAnchor, plusAnchor, contextOpen, previewImageUri, onTeamEditor]);
   useEffect(() => () => onTeamEditor?.(false), [onTeamEditor]);
   useImperativeHandle(ref, () => ({
     focus: () => input.current?.focus(),
@@ -423,6 +466,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     draftRef.current = nextText;
     caretRef.current = nextCursor;
     selectionRef.current = {start: nextCursor, end: nextCursor};
+    pendingCaretScrollRef.current = true;
+    if (web) pendingWebScrollRef.current = true;
     setDraft(nextText);
     if (nextCursor !== nextText.length || web) applyCursor(nextCursor);
   };
@@ -454,8 +499,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       draftRef.current = edited.text;
       caretRef.current = edited.cursor;
       selectionRef.current = {start: edited.cursor, end: edited.cursor};
+      pendingCaretScrollRef.current = true;
+      if (web) pendingWebScrollRef.current = true;
       setDraft(edited.text);
-      if (edited.cursor !== edited.text.length) applyCursor(edited.cursor);
+      if (edited.cursor !== edited.text.length || web) applyCursor(edited.cursor);
       return;
     }
     draftRef.current = text;
@@ -663,11 +710,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const pickFolder = useCallback(() => (onPickFolder ?? onPickFile)(insertPath), [onPickFolder, onPickFile, insertPath]);
 
   const leadAgent = workstream.team.agents.find(agent => agent.role === 'lead') ?? workstream.team.agents[0];
-  const leadProvider = leadAgent ? providers.find(provider => provider.id === leadAgent.provider) : undefined;
-  const leadName = leadProvider?.agent ?? leadAgent?.name ?? 'Lead';
-  const leadModelLabel = leadAgent?.model && leadAgent.model !== 'default'
-    ? (leadProvider?.models.find(model => model.id === leadAgent.model)?.label ?? leadAgent.model)
-    : undefined;
+  const leadName = leadAgent ? agentModelName(leadAgent, providers) : 'Lead';
   const dictateAvailable = canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const working = workstream.working;
@@ -686,7 +729,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       </View>}
       {images.length > 0 && (
         <View style={styles.thumbs}>
-          {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onRemove={() => removeImage(item.id)} />)}
+          {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onPreview={setPreviewImageUri} onRemove={() => removeImage(item.id)} />)}
         </View>
       )}
       <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder="Message the lead…"
@@ -727,6 +770,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           </Tip>
         </View>
         <View style={styles.spacer} />
+        {ring && leadContext && onCompact && onNewSession && (
+          <ContextRing context={leadContext} leadName={leadName} working={working}
+            onCompact={onCompact} onNewSession={onNewSession} onOpenChange={setContextOpen} />
+        )}
         <Tip text={micTip}>
           <Hoverable accessibilityRole="button"
             accessibilityLabel={dictating ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
@@ -778,10 +825,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         )}
       </View>
     </View>
-    {ring && leadContext && onCompact && onNewSession && (
-      <ContextRing context={leadContext} leadName={leadName} modelLabel={leadModelLabel} working={working}
-        onCompact={onCompact} onNewSession={onNewSession} onOpenChange={setContextOpen} />
-    )}
+    {previewImageUri && <ImageLightbox uri={previewImageUri} onClose={closeImagePreview} />}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
     {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} onChange={onSetTeam} onClose={closeTeam} />}
@@ -800,6 +844,7 @@ const useStyles = themed(colors => StyleSheet.create({
   text: {fontSize: 15, lineHeight: LINE, color: colors.text},
   thumbs: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginHorizontal: 12, marginBottom: 8},
   thumbWrap: {width: 56, height: 56, position: 'relative'},
+  thumbPress: {borderRadius: 8},
   thumb: {width: 56, height: 56, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
   thumbRemove: {position: 'absolute', top: -5, right: -5, width: 18, height: 18, borderRadius: 9, alignItems: 'center', justifyContent: 'center', zIndex: 2},
   input: {marginTop: 0, marginHorizontal: 12, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
