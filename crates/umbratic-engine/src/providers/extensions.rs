@@ -22,7 +22,7 @@ const CHANGE: Duration = Duration::from_secs(180);
 /// Bringing the marketplaces up to date is not waited for longer: what the CLI already has of them is shown.
 const REFRESH: Duration = Duration::from_secs(20);
 /// Listing plugins locally should never stall indefinitely on a hung CLI.
-const PLUGINS_TIMEOUT: Duration = Duration::from_secs(20);
+const PLUGINS_TIMEOUT: Duration = Duration::from_secs(15);
 /// Listing MCP connectors can probe remote servers; cap the wait so one slow server never blocks a CLI's page.
 const CONNECTORS_TIMEOUT: Duration = Duration::from_secs(12);
 const MOST: usize = 600;
@@ -137,7 +137,7 @@ impl Said {
 /// Runs one of the CLI's own commands to its end, in the person's home so that no folder's settings come into it.
 async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Option<Duration>) -> Result<Said, String> {
     let mut command = paths.command(program);
-    command.args(arguments).current_dir(home()).env("NO_COLOR", "1");
+    command.args(arguments).current_dir(home()).env("NO_COLOR", "1").kill_on_drop(true);
     let output = match limit {
         Some(limit) => match tokio::time::timeout(limit, command.output()).await {
             Err(_) => return Err("it did not answer in time.".to_owned()),
@@ -315,7 +315,11 @@ async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>,
                     None => why = "it listed them in a form Umbratic does not read.".to_owned(),
                 },
                 Ok(said) => why = said.reason(),
-                Err(error) => why = error,
+                Err(error) => {
+                    why = error;
+                    // A timeout or launch failure affects the CLI itself, not just `--available`: don't double-wait.
+                    break;
+                }
             }
         }
         Err(why)
