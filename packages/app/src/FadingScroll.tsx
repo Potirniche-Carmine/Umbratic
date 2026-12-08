@@ -32,13 +32,15 @@ const Fade = React.memo(function Fade({colour, width, height, up}: {colour: stri
  * "end". With `follow` it keeps to the end as content arrives, as long as the person is there. All of it lies over
  * the content and moves nothing.
  */
-export function FadingScroll({surface, onward, label, follow, contentContainerStyle, children}: {
-  surface: string; onward: 'page' | 'end'; label: string; follow?: boolean; contentContainerStyle?: StyleProp<ViewStyle>; children: ReactNode;
+export function FadingScroll({surface, onward, label, follow, startAtEnd, contentContainerStyle, children}: {
+  surface: string; onward: 'page' | 'end'; label: string; follow?: boolean; startAtEnd?: boolean; contentContainerStyle?: StyleProp<ViewStyle>; children: ReactNode;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const reduced = useReducedMotion();
   const scroll = useRef<ScrollView>(null);
   const at = useRef({y: 0, height: 0, content: 0});
+  const pinned = useRef(!!startAtEnd);
+  const lastY = useRef(0);
   // Keep fade SVG width bucketed (560px covers the entire right-sidebar range) and clipped by `overflow: 'hidden'`
   // so resizing the panel never re-renders FadingScroll or reallocates Direct2D SVG surfaces on Windows.
   const [fadeWidth, setFadeWidth] = useState(560);
@@ -67,8 +69,12 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
     return () => anim.stop();
   }, [below, more.below]);
   const on = () => {
-    if (onward === 'end') scroll.current?.scrollToEnd({animated: !reduced});
-    else scroll.current?.scrollTo({y: at.current.y + Math.max(120, at.current.height - BELOW - 24), animated: !reduced});
+    if (onward === 'end') {
+      pinned.current = true;
+      scroll.current?.scrollToEnd({animated: !reduced});
+    } else {
+      scroll.current?.scrollTo({y: at.current.y + Math.max(120, at.current.height - BELOW - 24), animated: !reduced});
+    }
   };
   return <View style={styles.frame} onLayout={event => {
     const w = event.nativeEvent.layout.width;
@@ -78,12 +84,28 @@ export function FadingScroll({surface, onward, label, follow, contentContainerSt
   }}>
     <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll}
       contentContainerStyle={[styles.inner, contentContainerStyle]} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
-      onScroll={event => { at.current.y = event.nativeEvent.contentOffset.y; look(); }}
-      onLayout={event => { at.current.height = event.nativeEvent.layout.height; look(); }}
+      onScroll={event => {
+        const y = event.nativeEvent.contentOffset.y;
+        const {height, content} = at.current;
+        if (content - height - y <= 28) pinned.current = true;
+        else if (y < lastY.current - 2) pinned.current = false;
+        lastY.current = y;
+        at.current.y = y;
+        look();
+      }}
+      onLayout={event => {
+        at.current.height = event.nativeEvent.layout.height;
+        if (startAtEnd && pinned.current && at.current.content > at.current.height) {
+          scroll.current?.scrollToEnd({animated: false});
+        }
+        look();
+      }}
       onContentSizeChange={(_, content) => {
         const {y, height, content: before} = at.current;
         at.current.content = content;
-        if (follow && content > before && before - height - y <= 24) scroll.current?.scrollToEnd({animated: false});
+        if ((startAtEnd && pinned.current && content > height) || (follow && content > before && before - height - y <= 24)) {
+          scroll.current?.scrollToEnd({animated: false});
+        }
         look();
       }}>
       {children}

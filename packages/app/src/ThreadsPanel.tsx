@@ -54,10 +54,18 @@ const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, size = 1
   </Hoverable>;
 });
 
-/** Full activity log for the lead, including main messages and tool steps in order. */
+/** Full activity log for the lead, including tool steps and delegations in order while hiding the final answer already shown in chat. */
 function leadLog(run: Run, steps: Step[]): LogItem[] {
   const did = steps.filter(step => step.runId === run.id && step.handle === 'lead').sort((a, b) => a.id - b.id);
   const relevant = run.messages.filter(message => message.from === 'lead' || message.to.includes('lead'));
+  let lastLeadReplyIndex = -1;
+  for (let i = relevant.length - 1; i >= 0; i--) {
+    const msg = relevant[i];
+    if (msg.from === 'lead' && msg.main && msg.kind === 'message') {
+      lastLeadReplyIndex = i;
+      break;
+    }
+  }
   const items: LogItem[] = [];
   let next = 0;
   let last = 'start';
@@ -66,8 +74,13 @@ function leadLog(run: Run, steps: Step[]): LogItem[] {
     while (next < did.length && did[next].after < before) next++;
     if (next > from) items.push({type: 'work', key: `after-${last}`, steps: did.slice(from, next)});
   };
-  for (const message of relevant) {
+  for (let i = 0; i < relevant.length; i++) {
+    const message = relevant[i];
     work(message.seq);
+    if (i === lastLeadReplyIndex) {
+      last = message.id;
+      continue;
+    }
     items.push({type: 'message', message});
     last = message.id;
   }
@@ -394,9 +407,16 @@ const SubAgentCard = memo(function SubAgentCard({handle, runId, provider, name, 
       </>}
     </Hoverable>
     <View style={styles.agentCardBody}>
-      {messages.map((message, index) => <View key={message.id} style={index > 0 ? styles.entryDivider : undefined}>
-        <Entry message={message} reader={handle} onOpenFile={onOpenFile} />
-      </View>)}
+      {messages.map((message, index) => {
+        const isReview = message.kind === 'review';
+        const reviewBorder = isReview ? (message.verdict === 'pass' ? colors.pass : colors.fail) : undefined;
+        return <View key={message.id} style={[
+          index > 0 && styles.entryDivider,
+          isReview && [styles.threadReviewBox, {borderLeftColor: reviewBorder}],
+        ]}>
+          <Entry message={message} reader={handle} onOpenFile={onOpenFile} />
+        </View>;
+      })}
     </View>
   </View>;
 });
@@ -507,23 +527,38 @@ function EntryCopyButton({body, label, onKeepVisible}: {body: string; label: str
   </Pressable>;
 }
 
-/** One message of a thread: a line saying what it is, with the reviewer's verdict marked, and under it what was written. */
+/** One message of a thread: a line saying what it is, with reviews highlighted by a distinct badge and verdict pill. */
 const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Message; reader: string; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const [keepCopy, setKeepCopy] = useState(false);
   const said = caption(message, reader);
   const body = threadBody(message);
+  const isReview = message.kind === 'review';
+  const passed = message.verdict === 'pass';
   const failed = said.tone === 'error';
   const showCopy = !!body && (hovered || keepCopy);
+  const reviewTarget = isReview && reader === 'reviewer' && message.to[0] ? ` · ${roleLabel(message.to[0])}` : '';
   return <View {...hoverProps(setHovered)} style={styles.entry}>
     <View style={styles.entryHead}>
-      <View style={styles.entryHeadTitle}>
-        {said.tone === 'plain' ? null
-          : <Icon name={said.tone === 'pass' ? 'circleCheck' : 'circleAlert'} size={13} stroke={2}
-            color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
-        <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
-      </View>
+      {isReview ? (
+        <View style={styles.entryHeadTitle}>
+          <Icon name={passed ? 'shieldCheck' : 'circleAlert'} size={14} stroke={2} color={passed ? colors.pass : colors.fail} />
+          <Text selectable={false} numberOfLines={1} style={styles.reviewHeading}>{`Review${reviewTarget}`}</Text>
+          <View style={[styles.verdictPill, {backgroundColor: passed ? colors.passTint : colors.failTint}]}>
+            <Text selectable={false} style={[styles.verdictPillText, {color: passed ? colors.pass : colors.fail}]}>
+              {passed ? 'Passed' : 'Sent back'}
+            </Text>
+          </View>
+        </View>
+      ) : (
+        <View style={styles.entryHeadTitle}>
+          {said.tone === 'plain' ? null
+            : <Icon name={said.tone === 'pass' ? 'circleCheck' : 'circleAlert'} size={13} stroke={2}
+              color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
+          <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
+        </View>
+      )}
       {showCopy ? <EntryCopyButton body={body} label={said.text} onKeepVisible={setKeepCopy} /> : null}
     </View>
     {body ? <Markdown body={body} style={failed ? styles.bodyFailed : styles.body} onFilePress={onOpenFile} /> : null}
@@ -672,7 +707,7 @@ const AgentLog = memo(function AgentLog({run, handle, doingLabel, steps: source,
       <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this run.</Text>
     </View>;
   }
-  return <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" follow={!!doingLabel} contentContainerStyle={[styles.content, styles.log]}>
+  return <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" startAtEnd follow={!!doingLabel} contentContainerStyle={[styles.content, styles.log]}>
     {hasMore ? (
       <Hoverable accessibilityRole="button" accessibilityLabel="Show earlier steps" disabled={loadingEarlier} onPress={loadEarlier}
         style={({hovered, pressed}) => [styles.logToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
@@ -680,7 +715,13 @@ const AgentLog = memo(function AgentLog({run, handle, doingLabel, steps: source,
       </Hoverable>
     ) : null}
     {items.map(item => (item.type === 'message'
-      ? <View key={item.message.id} style={styles.logEntryCard}>
+      ? <View key={item.message.id} style={[
+        styles.logEntryCard,
+        item.message.kind === 'review' && [
+          styles.reviewEntryCard,
+          {borderLeftColor: item.message.verdict === 'pass' ? colors.pass : colors.fail},
+        ],
+      ]}>
         <Entry message={item.message} reader={handle} onOpenFile={onOpenFile} />
       </View>
       : <View key={item.key} style={styles.work}>
@@ -809,12 +850,17 @@ const useStyles = themed(colors => StyleSheet.create({
   entryCopy: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 6, height: 20, borderRadius: 5, flexShrink: 0},
   entryCopyText: {fontSize: 11, fontWeight: '500', color: colors.muted},
   caption: {fontSize: 12, lineHeight: 16, color: colors.muted, flexShrink: 1},
+  reviewHeading: {fontSize: 12.5, lineHeight: 17, fontWeight: '600', color: colors.text, flexShrink: 1},
+  verdictPill: {borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1.5, flexShrink: 0},
+  verdictPillText: {fontSize: 11, lineHeight: 14, fontWeight: '600'},
+  threadReviewBox: {borderLeftWidth: 3, paddingLeft: 10, paddingVertical: 2},
   body: {fontSize: 13.5, lineHeight: 20},
   bodyFailed: {fontSize: 13.5, lineHeight: 20, color: colors.danger},
   content: {paddingHorizontal: 12, paddingTop: 12, paddingBottom: 30, gap: 12},
   log: {gap: 12},
   logEntryCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 11, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline,
     paddingHorizontal: 12, paddingVertical: 10, overflow: 'hidden'},
+  reviewEntryCard: {borderLeftWidth: 3, borderColor: colors.inputBorder},
   work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
   tool: {gap: 3, minWidth: 0, maxWidth: '100%'},
   node: {position: 'absolute', left: -20.5, top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
