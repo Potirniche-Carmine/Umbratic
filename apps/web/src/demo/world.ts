@@ -484,6 +484,9 @@ const ASKING = /\?\s*$|^\s*(what|how|why|where|when|who|which|can|could|does|do|
 export function anything(body: string, folder: {id: string; name: string}): Script {
   const asked = body.trim().replace(/\s+/g, ' ');
   const quoted = asked.length > 90 ? `${asked.slice(0, 87).trimEnd()}…` : asked;
+  if (!asked) {
+    return {lead: {does: [], says: `I have the picture. Tell me what you would like done with it in ${folder.name}, and I will put the team on it.`}};
+  }
   if (GREETING.test(asked)) {
     return {lead: {does: [], says: `Hi! Tell me what to build or fix in ${folder.name}, and I will put the team on it.`}};
   }

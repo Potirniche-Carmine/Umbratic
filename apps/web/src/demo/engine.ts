@@ -203,10 +203,11 @@ export class Engine {
     this.changed();
   }
 
-  private say(kept: Kept, runId: string, from: string, to: string[], kind: MessageKind, main: boolean, body: string, verdict: Message['verdict'], at: number): Message {
+  private say(kept: Kept, runId: string, from: string, to: string[], kind: MessageKind, main: boolean, body: string, verdict: Message['verdict'], at: number,
+    images?: Message['images']): Message {
     const agent = kept.team.agents.find(item => item.handle === from);
     const message: Message = {id: this.id('message'), workstreamId: kept.id, runId, seq: ++kept.seq, from, to, kind, main, body, verdict,
-      author: agent ? {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model} : null, at};
+      author: agent ? {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model} : null, at, ...(images?.length ? {images} : {})};
     kept.messages.push(message);
     const replied = main && from === 'lead';
     if (replied) {
@@ -388,11 +389,13 @@ export class Engine {
         return null;
       }
       case 'send': {
-        const {workstreamId, body} = params as Methods['send']['params'];
+        const {workstreamId, body, images} = params as Methods['send']['params'];
         const kept = this.find(workstreamId);
         const runId = this.id('run');
         if (kept.waiting) { kept.waiting = null; this.changed(); }
-        const message = this.say(kept, runId, 'user', ['lead'], 'message', true, body, null, Date.now());
+        // A pasted or chosen image stays in the page: its `data:` address is its path, and `images.read` gives it back.
+        const pictures = images?.map(image => ({path: image.uri, mediaType: image.mediaType ?? 'image/png'}));
+        const message = this.say(kept, runId, 'user', ['lead'], 'message', true, body, null, Date.now(), pictures);
         if (kept.working) kept.queue.push({body, runId});
         else this.start(kept, runId, body);
         return message;
