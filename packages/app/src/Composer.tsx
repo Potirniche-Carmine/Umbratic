@@ -733,19 +733,46 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             <DictateGlyph active={dictating} hovered={micHovered} available={dictateAvailable} />
           </Hoverable>
         </Tip>
-        {working
-          ? <Tip text={tips.stop}><Hoverable accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
-            style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
-            <CircleFill size={28} fill={colors.ink}>
-              <View style={styles.stopSquare} />
-            </CircleFill>
-          </Hoverable></Tip>
-          : <Tip text={tips.send}><Hoverable accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
-            style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.88}, pressed && !empty && {opacity: 0.72}]}>
-            <CircleFill size={28} fill={colors.ink}>
-              <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
-            </CircleFill>
-          </Hoverable></Tip>}
+        {working ? (
+          empty ? (
+            <Tip text={tips.stop}>
+              <Hoverable accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
+                style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
+                <CircleFill size={28} fill={colors.ink}>
+                  <View style={styles.stopSquare} />
+                </CircleFill>
+              </Hoverable>
+            </Tip>
+          ) : (
+            <>
+              <Tip text={tips.stop}>
+                <Hoverable accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
+                  style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
+                  <CircleFill size={28} fill={colors.fill}>
+                    <View style={styles.stopSquareMuted} />
+                  </CircleFill>
+                </Hoverable>
+              </Tip>
+              <Tip text={tips.send}>
+                <Hoverable accessibilityRole="button" accessibilityLabel="Send to lead" hitSlop={6} onPress={send}
+                  style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
+                  <CircleFill size={28} fill={colors.ink}>
+                    <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
+                  </CircleFill>
+                </Hoverable>
+              </Tip>
+            </>
+          )
+        ) : (
+          <Tip text={tips.send}>
+            <Hoverable accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={send}
+              style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.88}, pressed && !empty && {opacity: 0.72}]}>
+              <CircleFill size={28} fill={colors.ink}>
+                <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
+              </CircleFill>
+            </Hoverable>
+          </Tip>
+        )}
       </View>
     </View>
     {ring && leadContext && onCompact && onNewSession && (
@@ -786,6 +813,7 @@ const useStyles = themed(colors => StyleSheet.create({
   send: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   sendDisabled: {opacity: 0.35},
   stopSquare: {width: 9, height: 9, borderRadius: 2, backgroundColor: colors.onInk},
+  stopSquareMuted: {width: 9, height: 9, borderRadius: 2, backgroundColor: colors.text},
   plusMenu: {paddingVertical: 6},
   menuRight: {flexDirection: 'row', alignItems: 'center', gap: 4},
   menuCount: {fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums']},

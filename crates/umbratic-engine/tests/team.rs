@@ -23,10 +23,13 @@ case "$prompt" in
     esac ;;
   *'Results from your team:'*'JSON or CSV'*) reply='@worker-1 Use JSON for part five.' ;;
   *'Results from your team:'*'prod or staging'*) reply='@You We need your call before continuing.\n\nQUESTION: Should part six target prod or staging?\n- Staging (recommended): safe to test first\n- Production: deploy live immediately' ;;
+  *'Results from your team:'*'Steered worker finished'*) reply='@You All finished after steering.' ;;
   *'Results from your team:'*'Built part five with JSON'*) reply='@You Part five is done with JSON.' ;;
   *'Results from your team:'*) reply='All done: both parts are verified.' ;;
+  *'While your team was working'*'Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
   *'sent it back'*'cannot work'*) reply='BLOCKED: the task has to change before this can pass.' ;;
   *'sent it back'*) reply='Did part one again, with tests. Fixed.' ;;
+  *'Task from'*'gated slow task'*) : > "$UMBRATIC_STAND_IN/gated.started"; while [ ! -f "$UMBRATIC_STAND_IN/gated.go" ]; do sleep 0.05; done; reply='Steered worker finished.' ;;
   *'Task from'*'Use JSON for part five'*) reply='Built part five with JSON.' ;;
   *'Task from'*'part five'*) reply='QUESTION: Should part five use JSON or CSV?' ;;
   *'Task from'*'part six'*) reply='QUESTION: Should part six target prod or staging?' ;;
@@ -35,6 +38,7 @@ case "$prompt" in
   *'Task from'*'part three'*) reply='Did part three.' ;;
   *'Task from'*'part four'*) echo "error: model gpt-stand-in is overloaded" >&2; exit 1 ;;
   *'Take your time'*) echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
+  *'Run gated task'*) reply='Starting worker-1.\n\n@worker-1 Do the gated slow task.' ;;
   *'Ship part three'*) reply='@worker-1 Do part three.' ;;
   *'Ship part four'*) reply='@worker-1 Do part four.' ;;
   *'Ship part five'*) reply='@worker-1 Do part five.' ;;
@@ -803,6 +807,40 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!alive(process), "the stopped turn's CLI is still running");
+
+    // Writing while workers are running wakes the lead immediately without waiting for the workers to finish,
+    // and the workers still complete and report back afterwards.
+    let gated_started = state.join("gated.started");
+    let gated_go = state.join("gated.go");
+    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Run gated task"})).await;
+    for _ in 0..100 {
+        if gated_started.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(gated_started.exists(), "gated worker did not start");
+    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Steer check"})).await;
+    let mut steered = false;
+    for _ in 0..100 {
+        let msgs = chat(&engine, &workstream).await;
+        if msgs.iter().any(|m| m["body"].as_str() == Some("@You Heard you while worker-1 is still running.")) {
+            steered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(steered, "lead did not answer steering message while worker was still running");
+    assert_eq!(ask(&engine, "snapshot", json!({})).await["workstreams"][0]["working"], json!(true));
+    std::fs::write(&gated_go, "go").unwrap();
+    for _ in 0..100 {
+        if ask(&engine, "snapshot", json!({})).await["workstreams"][0]["working"] == json!(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let messages = chat(&engine, &workstream).await;
+    assert_eq!(messages.last().unwrap()["body"].as_str(), Some("@You All finished after steering."));
 
     // A CLI's plugins, connectors and skills are its own: its own commands list and change them, for the person
     // and not for a folder. Which plugins there are is what its marketplaces say. An initial non-refresh ask lists

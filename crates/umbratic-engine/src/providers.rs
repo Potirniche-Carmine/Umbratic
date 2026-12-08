@@ -1725,7 +1725,8 @@ fn process_parents() -> Vec<(u32, u32)> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn process_parents() -> Vec<(u32, u32)> {
-    let Ok(output) = std::process::Command::new("ps").args(["-eo", "pid=,ppid="]).output() else { return Vec::new() };
+    let bin = if Path::new("/bin/ps").exists() { "/bin/ps" } else { "ps" };
+    let Ok(output) = std::process::Command::new(bin).args(["-eo", "pid=,ppid="]).output() else { return Vec::new() };
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
@@ -1762,6 +1763,7 @@ fn stop_groups(roots: &[u32]) {
             }
             for &id in roots {
                 libc::killpg(id as libc::pid_t, libc::SIGKILL);
+                libc::kill(id as libc::pid_t, libc::SIGKILL);
             }
         }
     }

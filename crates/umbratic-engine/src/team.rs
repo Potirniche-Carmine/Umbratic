@@ -373,6 +373,35 @@ pub fn followup_prompt(messages: &[String]) -> String {
     format!("While the team was working, the person wrote:\n\n{}", messages.join("\n\n"))
 }
 
+/// What the lead is told when the person writes while teammates are still working, so the lead can answer
+/// immediately or delegate additional work without waiting for the running round to finish.
+pub fn steering_prompt(still_working: &[String], finished: &[Outcome], messages: &[String], last_round: bool, person: &str) -> String {
+    let mut parts = Vec::new();
+    if !finished.is_empty() {
+        let told: Vec<String> = finished.iter().map(Outcome::told).collect();
+        parts.push(format!("Results received so far:\n\n{}", told.join("\n\n")));
+    }
+    let status = if still_working.is_empty() {
+        String::new()
+    } else {
+        format!("Still working in the background: {}. ", still_working.join(", "))
+    };
+    let next = if last_round {
+        format!(
+            "{status}Answer @{person} now (start with @{person}), naming teammates without the @ (worker-1, reviewer). \
+             Any teammates still working will finish and report back to you once done."
+        )
+    } else {
+        format!(
+            "{status}Reply to @{person} right away (start with @{person}), or delegate a new task on a line starting with a teammate's @handle if needed. \
+             When only mentioning a teammate, write their handle without the @ (worker-1, reviewer). \
+             Any teammates still working will keep running and report back to you once done."
+        )
+    };
+    parts.push(format!("While your team was working, @{person} wrote:\n\n{}\n\n{next}", messages.join("\n\n")));
+    parts.join("\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,6 +470,7 @@ mod tests {
             rework_prompt("The tests are missing.\nVERDICT: FAIL"),
             results_prompt(&outcomes, false, "Carmine"),
             followup_prompt(&["Also the docs.".into()]),
+            steering_prompt(&["worker-1".into()], &outcomes[..1], &["Keep the old flag.".into()], false, "Carmine"),
         ]);
         read.extend(team.iter().map(|agent| roster(agent, &team)));
         let names: Vec<String> =

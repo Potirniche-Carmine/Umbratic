@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Notify};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::auto;
 use crate::model::{
@@ -166,8 +166,13 @@ type Seat = (String, String);
 struct Run {
     id: String,
     task: JoinHandle<()>,
-    /// What the person wrote while the team was at work: the lead reads it at its next turn.
+    /// What the person wrote while the team was at work: wakes the lead immediately while waiting on workers,
+    /// or feeds into the lead's next turn if the lead is already mid-turn.
     waiting: Vec<(String, Vec<MessageImage>)>,
+    /// Wakes the run loop immediately when the person sends a steering message while workers are running.
+    steer: Arc<Notify>,
+    /// Signals deterministic cancellation so Stop interrupts active turns and worker JoinSets promptly.
+    cancel: Arc<Notify>,
 }
 
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
@@ -1108,16 +1113,17 @@ impl Engine {
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(workstream_id) {
-            // The team is at work: the lead reads this at its next turn.
+            // The team is at work: wake the lead immediately if it is waiting on teammates, else feed its next turn.
             Some(run) => {
                 let message = self.store.post(written(workstream_id, &run.id, body, images.clone()))?;
                 run.waiting.push((body.to_owned(), images));
+                run.steer.notify_one();
                 message
             }
             None => {
                 let run_id = random_id(8);
                 let message = self.store.post(written(workstream_id, &run_id, body, images.clone()))?;
-                let context = Context {
+                let context = Arc::new(Context {
                     workstream_id: workstream_id.to_owned(),
                     run_id: run_id.clone(),
                     folder: PathBuf::from(folder.path),
@@ -1125,9 +1131,11 @@ impl Engine {
                     access: stored.team.access,
                     review_rounds,
                     person,
-                };
-                let task = tokio::spawn(self.clone().run(context, body.to_owned(), images));
-                runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new() });
+                });
+                let steer = Arc::new(Notify::new());
+                let cancel = Arc::new(Notify::new());
+                let task = tokio::spawn(self.clone().run(context, body.to_owned(), images, steer.clone(), cancel.clone()));
+                runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new(), steer, cancel });
                 message
             }
         };
@@ -1140,9 +1148,32 @@ impl Engine {
     /// Stops a workstream's team. `say` leaves a line in the chat where the work was cut off.
     async fn stop(&self, workstream_id: &str, say: bool) {
         let Some(run) = held(&self.runs).remove(workstream_id) else { return };
+        run.cancel.notify_waiters();
         run.task.abort();
-        // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle.
-        let _ = run.task.await;
+        // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle. Bound the wait so Stop
+        // can never hang the interface even if a subprocess takes a moment to unwind.
+        let _ = tokio::time::timeout(Duration::from_secs(3), run.task).await;
+        let cleared: Vec<Activity> = {
+            let mut activity = held(&self.activity);
+            let mut removed = Vec::new();
+            activity.retain(|item| {
+                if item.workstream_id == workstream_id {
+                    removed.push(Activity {
+                        workstream_id: item.workstream_id.clone(),
+                        handle: item.handle.clone(),
+                        working: false,
+                        note: String::new(),
+                    });
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        for idle in cleared {
+            self.emit("activity", &idle);
+        }
         if let (true, Ok(stored)) = (say, self.store.workstream(workstream_id)) {
             let lead = agents(&self.seated(&stored.team, 1), providers::agent_name).remove(0);
             let draft = Draft {
@@ -1164,6 +1195,11 @@ impl Engine {
         self.changed();
     }
 
+    /// Takes any messages the person wrote while the team was at work without ending the run.
+    fn take_waiting(&self, workstream_id: &str) -> Vec<(String, Vec<MessageImage>)> {
+        held(&self.runs).get_mut(workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default()
+    }
+
     /// Ends a run, unless the person wrote meanwhile: then that is what the lead reads next.
     fn finish(&self, workstream_id: &str) -> Vec<(String, Vec<MessageImage>)> {
         let mut runs = held(&self.runs);
@@ -1174,25 +1210,46 @@ impl Engine {
         waiting
     }
 
-    async fn run(self: Arc<Self>, context: Context, request: String, mut images: Vec<MessageImage>) {
+    /// Runs one lead turn, returning any delegated tasks and posting the lead's message/opening or error to the chat.
+    /// Returns `None` if cancelled by Stop.
+    async fn lead_turn(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+        prompt: &str,
+        images: &[MessageImage],
+        rounds: usize,
+        cancel: &Notify,
+    ) -> Option<Vec<Task>> {
+        let result = tokio::select! {
+            biased;
+            _ = cancel.notified() => return None,
+            result = self.turn(context, &context.team[0], prompt, images) => result,
+        };
+        let tasks = match result {
+            Ok(reply) => {
+                let tasks = if rounds < team::DELEGATION_ROUNDS { team::delegation(&reply, &context.team, LEAD) } else { Vec::new() };
+                // With no task in it the reply is the answer; with tasks, what comes before them is for the person.
+                let said = if tasks.is_empty() { reply } else { team::opening(&reply, &context.team, LEAD) };
+                if !said.is_empty() {
+                    self.say(context, LEAD, &[USER], MessageKind::Message, true, &said, None);
+                }
+                tasks
+            }
+            Err(error) => {
+                self.say(context, LEAD, &[USER], MessageKind::Error, true, &error, None);
+                Vec::new()
+            }
+        };
+        Some(tasks)
+    }
+
+    async fn run(self: Arc<Self>, context: Arc<Context>, request: String, mut images: Vec<MessageImage>, steer: Arc<Notify>, cancel: Arc<Notify>) {
         let mut prompt = request;
         let mut rounds = 0;
         loop {
             let lead_images = std::mem::take(&mut images);
-            let tasks = match self.turn(&context, &context.team[0], &prompt, &lead_images).await {
-                Ok(reply) => {
-                    let tasks = if rounds < team::DELEGATION_ROUNDS { team::delegation(&reply, &context.team, LEAD) } else { Vec::new() };
-                    // With no task in it the reply is the answer; with tasks, what comes before them is for the person.
-                    let said = if tasks.is_empty() { reply } else { team::opening(&reply, &context.team, LEAD) };
-                    if !said.is_empty() {
-                        self.say(&context, LEAD, &[USER], MessageKind::Message, true, &said, None);
-                    }
-                    tasks
-                }
-                Err(error) => {
-                    self.say(&context, LEAD, &[USER], MessageKind::Error, true, &error, None);
-                    Vec::new()
-                }
+            let Some(tasks) = self.lead_turn(&context, &prompt, &lead_images, rounds, &cancel).await else {
+                return;
             };
             if tasks.is_empty() {
                 let waiting = self.finish(&context.workstream_id);
@@ -1204,9 +1261,72 @@ impl Engine {
                 continue;
             }
             rounds += 1;
-            let outcomes = join_all(tasks.into_iter().map(|task| self.task(&context, task))).await;
-            prompt = team::results_prompt(&outcomes, rounds >= team::DELEGATION_ROUNDS, &context.person);
-            let waiting = held(&self.runs).get_mut(&context.workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
+            let mut in_flight: JoinSet<Outcome> = JoinSet::new();
+            let mut active_handles: Vec<String> = Vec::new();
+            let mut completed: Vec<Outcome> = Vec::new();
+            let spawn_tasks = |tasks: Vec<Task>, in_flight: &mut JoinSet<Outcome>, active_handles: &mut Vec<String>| {
+                for task in tasks {
+                    if context.agent(&task.to).is_some() {
+                        self.say(&context, LEAD, &[task.to.as_str()], MessageKind::Task, false, &task.body, None);
+                    }
+                    active_handles.push(task.to.clone());
+                    let engine = self.clone();
+                    let ctx = context.clone();
+                    in_flight.spawn(async move { engine.task(&ctx, task).await });
+                }
+            };
+            spawn_tasks(tasks, &mut in_flight, &mut active_handles);
+
+            // Wait for workers to finish, while waking the lead immediately if the person sends a steering message.
+            while !in_flight.is_empty() {
+                // Check if a steering message arrived while the lead was mid-turn before entering select.
+                let arrived = self.take_waiting(&context.workstream_id);
+                if !arrived.is_empty() {
+                    let (bodies, steer_images) = split_waiting(arrived);
+                    let mut finished_now = std::mem::take(&mut completed);
+                    finished_now.sort_by_key(|o| context.team.iter().position(|a| a.handle == o.handle));
+                    let still = unique_in_team_order(&active_handles, &context.team);
+                    let steer_prompt = team::steering_prompt(&still, &finished_now, &bodies, rounds >= team::DELEGATION_ROUNDS, &context.person);
+                    let Some(steer_tasks) = self.lead_turn(&context, &steer_prompt, &steer_images, rounds, &cancel).await else {
+                        in_flight.shutdown().await;
+                        return;
+                    };
+                    if !steer_tasks.is_empty() {
+                        rounds += 1;
+                        spawn_tasks(steer_tasks, &mut in_flight, &mut active_handles);
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.notified() => {
+                        in_flight.shutdown().await;
+                        return;
+                    }
+                    Some(joined) = in_flight.join_next() => {
+                        if let Ok(outcome) = joined {
+                            if let Some(pos) = active_handles.iter().position(|handle| handle == &outcome.handle) {
+                                active_handles.remove(pos);
+                            }
+                            completed.push(outcome);
+                        }
+                    }
+                    _ = steer.notified() => {}
+                }
+            }
+
+            if completed.is_empty() {
+                let waiting = self.finish(&context.workstream_id);
+                if waiting.is_empty() {
+                    return self.changed();
+                }
+                let (bodies, next_images) = split_waiting(waiting);
+                (prompt, images, rounds) = (team::followup_prompt(&bodies), next_images, 0);
+                continue;
+            }
+            completed.sort_by_key(|o| context.team.iter().position(|a| a.handle == o.handle));
+            prompt = team::results_prompt(&completed, rounds >= team::DELEGATION_ROUNDS, &context.person);
+            let waiting = self.take_waiting(&context.workstream_id);
             if !waiting.is_empty() {
                 let (bodies, next_images) = split_waiting(waiting);
                 prompt = format!("{prompt}\n\n{}", team::followup_prompt(&bodies));
@@ -1216,14 +1336,13 @@ impl Engine {
     }
 
     /// One task of the lead's from start to end: the agent does it, and a worker's result goes to the reviewer until
-    /// the reviewer passes it.
+    /// the reviewer passes it. The task message itself is posted before spawning so parallel tasks keep team order.
     async fn task(self: &Arc<Self>, context: &Context, task: Task) -> Outcome {
         let from = LEAD;
         let handle = task.to.clone();
         let Some(agent) = context.agent(&handle) else {
             return Outcome { handle, report: Err("That teammate is not on the team.".to_owned()), checked: Checked::NotAsked };
         };
-        self.say(context, from, &[handle.as_str()], MessageKind::Task, false, &task.body, None);
         let reviewer = context.team.iter().find(|other| other.role == Role::Reviewer).filter(|_| agent.role == Role::Worker);
         let mut prompt = team::task_prompt(&task.body);
         let mut round = 1;
@@ -1567,6 +1686,21 @@ fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<St
 /// What the person wrote, ready to be kept. It is the lead they write to.
 fn written<'a>(workstream_id: &'a str, run_id: &'a str, body: &'a str, images: Vec<MessageImage>) -> Draft<'a> {
     Draft { workstream_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, images, verdict: None, author: None }
+}
+
+fn unique_in_team_order(handles: &[String], team: &[Agent]) -> Vec<String> {
+    let mut out = Vec::new();
+    for agent in team {
+        if handles.iter().any(|handle| handle == &agent.handle) && !out.contains(&agent.handle) {
+            out.push(agent.handle.clone());
+        }
+    }
+    for handle in handles {
+        if !out.contains(handle) {
+            out.push(handle.clone());
+        }
+    }
+    out
 }
 
 fn split_waiting(waiting: Vec<(String, Vec<MessageImage>)>) -> (Vec<String>, Vec<MessageImage>) {

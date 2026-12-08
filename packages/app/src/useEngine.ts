@@ -329,7 +329,14 @@ export function useEngine(props: EngineProps | undefined) {
       }, fail);
     },
     readImage(path: string): Promise<string> { return call('images.read', {path}); },
-    stop() { if (openRef.current) call('stop', {workstreamId: openRef.current}).catch(fail); },
+    stop() {
+      const id = openRef.current;
+      if (!id) return;
+      call('stop', {workstreamId: id}).then(() => {
+        if (openRef.current === id) setActivity({});
+        refresh();
+      }, fail);
+    },
     /** Everything one agent did in a run of the open workstream, oldest first. */
     loadSteps(runId: string, handle: string): Promise<Step[]> {
       const id = openRef.current;
