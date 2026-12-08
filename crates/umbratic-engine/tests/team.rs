@@ -460,14 +460,15 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     // It stays said when the window looks again and nothing about the CLI has changed.
     assert_eq!(ask(&engine, "providers.refresh", json!({})).await["providers"][1]["error"], failed["error"]);
 
-    // A folder comes with a first workstream; its team is put on three of the CLIs.
+    // A folder comes with a first workstream named "Default"; its team is put on three of the CLIs.
     ask(&engine, "folders.add", json!({"path": project})).await;
     let snapshot = ask(&engine, "snapshot", json!({})).await;
+    assert_eq!(snapshot["workstreams"][0]["name"], "Default");
     let workstream = snapshot["workstreams"][0]["id"].as_str().unwrap().to_owned();
     std::fs::write(state.join("folder"), snapshot["folders"][0]["path"].as_str().unwrap()).unwrap();
-    // That team is automatic: the lead on the best CLI that is signed in, on Fable because the account reports a
-    // limit for it, as many workers as Settings allows, which is three, on the best CLI for them, and the reviewer
-    // on another CLI than the lead's.
+    // That team is automatic: the lead on the best CLI that is signed in (on Opus at balanced speed), as many
+    // workers as Settings allows, which is three, on the best CLI for them, and the reviewer on another CLI than
+    // the lead's.
     let seats = |team: &Value| {
         let seat = |agent: &Value| ["handle", "provider", "model", "effort"].map(|field| agent[field].as_str().unwrap().to_owned()).join(" ");
         team["agents"].as_array().unwrap().iter().map(seat).collect::<Vec<_>>()
@@ -475,7 +476,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     let automatic = &snapshot["workstreams"][0]["team"];
     assert_eq!(automatic["auto"], json!({"lead": null, "workers": null, "reviewer": null, "speed": "balanced"}));
     let seated = seats(automatic);
-    assert_eq!((seated.len(), seated[0].as_str(), seated[4].as_str()), (5, "lead claude fable medium", "reviewer antigravity stand-in-pro default"));
+    assert_eq!((seated.len(), seated[0].as_str(), seated[4].as_str()), (5, "lead claude opus medium", "reviewer antigravity stand-in-pro default"));
     assert!(seated[1..4].iter().enumerate().all(|(index, seat)| *seat == format!("worker-{} antigravity stand-in-pro default", index + 1)), "{seated:?}");
     // Settings has the most workers of an automatic team.
     ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;

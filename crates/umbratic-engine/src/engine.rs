@@ -608,7 +608,7 @@ impl Engine {
                     _ => place.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone()),
                 };
                 let folder = self.store.add_folder(&name, &path)?;
-                self.store.add_workstream(&folder.id, "Overview", &self.first_team()?)?;
+                self.store.add_workstream(&folder.id, "Default", &self.first_team()?)?;
                 self.changed();
                 answer(folder)
             }

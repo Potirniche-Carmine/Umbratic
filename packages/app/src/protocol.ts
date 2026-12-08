@@ -433,7 +433,7 @@ export type Methods = {
   'files.read': {params: {folderId: string; path: string}; result: FileView};
   /** Reads the markdown body of a single skill or command file on demand. */
   'skills.read': {params: {path: string}; result: string};
-  /** Adds a folder on disk to the list, with a first workstream named "Overview". `name` defaults to the folder's own. */
+  /** Adds a folder on disk to the list, with a first workstream named "Default". `name` defaults to the folder's own. */
   'folders.add': {params: {path: string; name?: string}; result: Folder};
   'folders.rename': {params: {id: string; name: string}; result: null};
   /** Takes it off the list with its workstreams. Nothing on disk is touched. */

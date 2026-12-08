@@ -318,7 +318,7 @@ export class Engine {
         const id = this.folders.some(item => item.id === base) ? this.id(base) : base;
         const folder: Folder = {id, name: name ?? base.replace(/[-_]+/g, ' ').replace(/^\p{Ll}/u, letter => letter.toUpperCase()), path};
         this.folders.push(folder);
-        this.add(this.id('workstream'), id, 'Overview', this.automatic('codex'));
+        this.add(this.id('workstream'), id, 'Default', this.automatic('codex'));
         this.changed();
         return folder;
       }
