@@ -125,16 +125,71 @@ export function effortLabel(effort: string): string {
   return EFFORTS[effort] ?? effort.charAt(0).toUpperCase() + effort.slice(1);
 }
 
-/** Clean human summary of an agent's provider, model and effort, e.g. "Claude Fable Extra" or "Grok 4.7 Medium". */
+const SLUG_EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max|ultra)$/i;
+
+/** Turns a raw CLI model slug like "grok-4.7" or "gemini-4-hydrogen-high" into a clean display name. */
+function formatModelSlug(slug: string): string {
+  const trimmed = slug.trim();
+  if (!trimmed || trimmed === DEFAULT) return '';
+  if (trimmed.includes(' ')) return trimmed;
+  if (/^gpt-/i.test(trimmed)) return `GPT-${trimmed.slice(4)}`;
+  if (/^grok-/i.test(trimmed)) {
+    const rest = trimmed.slice(5).replace(/-/g, ' ');
+    return `Grok ${rest.replace(/\b([a-z])/g, (_, ch: string) => ch.toUpperCase())}`;
+  }
+  if (/^gemini-/i.test(trimmed)) {
+    const base = trimmed.replace(SLUG_EFFORT_SUFFIX, '');
+    return base.split('-').map(part => (/^[a-z]/.test(part) ? part.charAt(0).toUpperCase() + part.slice(1) : part)).join(' ');
+  }
+  return trimmed;
+}
+
+/**
+ * Clean model-first display name for an agent, without doubling its role or saying "Antigravity":
+ * e.g. "Claude Opus", "Gemini 4 Hydrogen", "GPT-5.4", "Grok 4.7".
+ */
+export function agentModelName(agent: Pick<Agent, 'provider' | 'model' | 'name'>, providers: Provider[]): string {
+  const model = resolvedModel(agent, providers);
+  const rawLabel = model?.label?.trim() || (agent.model && agent.model !== DEFAULT ? agent.model.trim() : '');
+  const formatted = rawLabel ? formatModelSlug(rawLabel) : '';
+  if (formatted) {
+    if (agent.provider === 'claude') {
+      return formatted.toLowerCase().startsWith('claude') ? formatted : `Claude ${formatted}`;
+    }
+    return formatted;
+  }
+  if (agent.provider === 'antigravity') return 'Gemini';
+  return agent.name;
+}
+
+/** Display name for a chat message's author, matching the team seat when possible to show the model name. */
+export function authorModelName(author: Author, handle: string, agents: Agent[], providers: Provider[]): string {
+  const seat = agents.find(agent => agent.handle === handle && agent.provider === author.provider)
+    ?? agents.find(agent => agent.role === author.role && agent.provider === author.provider);
+  if (seat) return agentModelName(seat, providers);
+  const firstModel = providers.find(provider => provider.id === author.provider)?.models[0];
+  if (firstModel) return agentModelName({provider: author.provider, model: firstModel.id, name: author.name}, providers);
+  if (author.provider === 'antigravity') return 'Gemini';
+  return author.name;
+}
+
+/** Resolved effort word for an agent's seat (e.g. "High", "Extra high"), or null when the model has no effort setting. */
+export function agentEffortLabel(agent: Agent, providers: Provider[]): string | null {
+  const model = resolvedModel(agent, providers);
+  const effortId = agent.effort && agent.effort !== DEFAULT && (!model || model.efforts.includes(agent.effort))
+    ? agent.effort
+    : (model?.efforts.length ? preferredEffort(model.efforts) : '');
+  return effortId && effortId !== DEFAULT ? effortLabel(effortId) : null;
+}
+
+/** Clean human summary of an agent's model and effort, e.g. "Claude Fable Extra" or "Gemini 4 Neon Extra". */
 export function agentSummary(agent: Agent, providers: Provider[]): string {
   const model = resolvedModel(agent, providers);
-  const modelLabel = model?.label ?? (agent.model && agent.model !== DEFAULT ? agent.model : '');
   const effortId = agent.effort && agent.effort !== DEFAULT && (!model || model.efforts.includes(agent.effort))
     ? agent.effort
     : (model?.efforts.length ? preferredEffort(model.efforts) : '');
   const effortWord = effortId && effortId !== DEFAULT ? (SHORT_EFFORTS[effortId] ?? effortLabel(effortId)) : '';
-  const lead = modelLabel && modelLabel.toLowerCase().startsWith(agent.name.toLowerCase()) ? modelLabel : [agent.name, modelLabel].filter(Boolean).join(' ');
-  return [lead, effortWord].filter(Boolean).join(' ');
+  return [agentModelName(agent, providers), effortWord].filter(Boolean).join(' ');
 }
 
 /** While a workstream is running and the lead is waiting on sub-agents rather than taking its own turn, names who it waits on. */
@@ -191,7 +246,7 @@ export function agentStatus(
         return {text: 'Done', active: false};
       }
     }
-    return {text: agent.name, active: false};
+    return {text: '', active: false};
   }
 
   if (agent.role === 'reviewer') {
@@ -204,10 +259,10 @@ export function agentStatus(
         return {text: 'Done', active: false};
       }
       if (msg.to.includes('reviewer')) {
-        return {text: working ? 'Waiting…' : agent.name, active: false};
+        return {text: working ? 'Waiting…' : '', active: false};
       }
     }
-    return {text: agent.name, active: false};
+    return {text: '', active: false};
   }
 
   if (busy) return {text: 'Working…', active: true};
@@ -217,7 +272,7 @@ export function agentStatus(
     if (msg.from !== agent.handle && !msg.to.includes(agent.handle)) continue;
     switch (msg.kind) {
       case 'task':
-        return {text: working ? 'Waiting…' : agent.name, active: false};
+        return {text: working ? 'Waiting…' : '', active: false};
       case 'report':
         if (msg.to.includes('reviewer')) return {text: 'Sent to review', active: false};
         if (msg.to.includes('lead')) {
@@ -234,5 +289,5 @@ export function agentStatus(
         break;
     }
   }
-  return {text: agent.name, active: false};
+  return {text: '', active: false};
 }

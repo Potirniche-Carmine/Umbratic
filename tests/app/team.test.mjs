@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentStatus, agentSummary, agentWorkingLabel, effortLabel, effortsOf, leadWaitNote, seatOn, teamChoice, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, seatOn, teamChoice, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
 const providers = [
-  provider('claude', [{id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
-  provider('antigravity', [{id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-plain', label: 'Gemini 4 Plain', efforts: []}]),
+  provider('claude', [{id: 'opus', label: 'Opus', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
+  provider('antigravity', [{id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-plain', label: 'Gemini 4 Plain', efforts: []}]),
+  provider('codex', [{id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: ['medium', 'high']}]),
+  provider('grok', [{id: 'grok-4.7', label: 'grok-4.7', efforts: ['low', 'medium', 'high']}]),
 ];
 const agent = (handle, role, provider, model, effort) => ({handle, role, name: provider, provider, model, effort});
 const team = {access: 'auto', auto: null, agents: [
@@ -34,8 +36,18 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.deepEqual(effortsOf({provider: 'claude', model: 'haiku', effort: 'high'}, providers), ['low', 'high']);
   assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'}, providers), []);
   assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt', effort: 'default'}, providers), []);
-  assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'fable', effort: 'medium'});
+  assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'opus', effort: 'medium'});
+  assert.equal(agentModelName({...agent('lead', 'lead', 'claude', 'opus', 'xhigh'), name: 'Claude'}, providers), 'Claude Opus');
+  assert.equal(agentModelName({...agent('worker-1', 'worker', 'antigravity', 'gemini-4-hydrogen', 'high'), name: 'Antigravity'}, providers), 'Gemini 4 Hydrogen');
+  assert.equal(agentModelName({...agent('worker-2', 'worker', 'antigravity', 'default', 'default'), name: 'Antigravity'}, []), 'Gemini');
+  assert.equal(agentModelName({...agent('worker-3', 'worker', 'codex', 'gpt-6.2-sol', 'high'), name: 'Codex'}, providers), 'GPT-6.2 Sol');
+  assert.equal(agentModelName({...agent('reviewer', 'reviewer', 'grok', 'grok-4.7', 'medium'), name: 'Grok'}, providers), 'Grok 4.7');
+  assert.equal(authorModelName({role: 'lead', name: 'Claude', provider: 'claude'}, 'lead', team.agents, providers), 'Claude Fable');
+  assert.equal(authorModelName({role: 'worker', name: 'Antigravity', provider: 'antigravity'}, 'worker-2', team.agents, providers), 'Gemini 4 Neon');
+  assert.equal(agentEffortLabel({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Extra high');
+  assert.equal(agentEffortLabel({...agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), name: 'Antigravity'}, providers), null);
   assert.equal(agentSummary({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Claude Fable Extra');
+  assert.equal(agentSummary({...agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon', 'xhigh'), name: 'Antigravity'}, providers), 'Gemini 4 Neon Extra');
 });
 
 test('efforts read as words, also one a CLI adds later', () => {
@@ -64,9 +76,9 @@ test('agentStatus abstracts raw tool notes into clean workflow states', () => {
     id: `${from}-${kind}`, seq: 1, workstreamId: 'w1', runId: 'r1', from, to, kind, body, main: false, createdAt: 0, ...extras,
   });
 
-  // Idle with no messages falls back to the CLI name.
-  assert.deepEqual(agentStatus(lead, [], {}, false, null), {text: 'Claude', active: false});
-  assert.deepEqual(agentStatus(worker, [], {}, false, null), {text: 'Antigravity', active: false});
+  // Idle with no messages shows no redundant provider/CLI subtitle under the model name.
+  assert.deepEqual(agentStatus(lead, [], {}, false, null), {text: '', active: false});
+  assert.deepEqual(agentStatus(worker, [], {}, false, null), {text: '', active: false});
 
   // Active turns never expose raw shell commands or tool names.
   assert.deepEqual(agentStatus(worker, [], {'worker-1': active('worker-1', 'Running grok --prompt-json ...')}, true, null), {text: 'Working…', active: true});

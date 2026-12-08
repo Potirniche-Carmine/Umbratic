@@ -197,7 +197,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
   const runs = useMemo(() => groupRuns(messages), [messages]);
   // A new source each time the window has asked for everything again: an open log then asks for its steps again too.
-  const stepsSource = useMemo(() => ({load: actions.loadSteps, listen: actions.onStep}), [actions, reloads]);
+  const stepsSource = useMemo(() => ({
+    load: actions.loadSteps,
+    listen: actions.onStep,
+    cached: actions.cachedSteps,
+    cache: actions.cacheSteps,
+    watch: actions.watchSteps,
+  }), [actions, reloads]);
 
   const notice = status === 'reconnecting' ? 'Reconnecting…' : null;
   const close = useCallback(() => setDialog(null), []);
@@ -379,7 +385,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onMenu={setMenuOpen} />
       <View style={styles.chatPane}>
         {workstream
-          ? <Chat workstream={workstream} messages={messages} runs={runs} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
+          ? <Chat workstream={workstream} messages={messages} runs={runs} providers={snapshot.providers} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
             onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={actions.readImage} />
           : <View style={styles.centered}>
             <Text style={styles.quiet}>No workstreams yet.</Text>

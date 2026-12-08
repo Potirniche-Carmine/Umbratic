@@ -10,9 +10,9 @@ import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import {useEscape} from './escape';
 import {Backdrop} from './Menu';
-import type {Activity, Agent, Message, MessageImage, Workstream} from './protocol';
+import type {Activity, Agent, Message, MessageImage, Provider, Workstream} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment, type Run} from './runs';
-import {roleLabel} from './team';
+import {authorModelName, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
@@ -184,8 +184,8 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
   </Hoverable>;
 });
 
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, person, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
-  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; person: string; asked: AskedQuestion; answer: string | null;
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, person, agents, providers, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
+  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; person: string; agents: Agent[]; providers: Provider[]; asked: AskedQuestion; answer: string | null;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
   onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (uri: string) => void;
 }) {
@@ -194,7 +194,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const [keepCopy, setKeepCopy] = useState(false);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
-  const sender = author?.name ?? person;
+  const sender = author ? authorModelName(author, message.from, agents, providers) : person;
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!message.body && (hovered || keepCopy);
   return <View {...hoverProps(setHovered)} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
@@ -282,8 +282,8 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstream, messages, runs: precomputedRuns, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
-  workstream: Workstream | null; messages: Message[]; runs?: Run[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
+export const Chat = memo(function Chat({workstream, messages, runs: precomputedRuns, providers, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
+  workstream: Workstream | null; messages: Message[]; runs?: Run[]; providers: Provider[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
 }) {
@@ -379,7 +379,7 @@ export const Chat = memo(function Chat({workstream, messages, runs: precomputedR
         {thread.blocks.map((block, index) => {
           if (block.type === 'message') {
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} person={person} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              userName={userName} person={person} agents={agents} providers={providers} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
               onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreviewUri} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
