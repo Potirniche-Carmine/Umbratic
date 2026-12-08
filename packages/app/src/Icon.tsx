@@ -15,7 +15,6 @@ import MoreIcon from 'lucide-react-native/icons/ellipsis';
 import ExternalIcon from 'lucide-react-native/icons/external-link';
 import FileIcon from 'lucide-react-native/icons/file';
 import FolderIcon from 'lucide-react-native/icons/folder';
-import MessageSquareIcon from 'lucide-react-native/icons/message-square';
 import PaperclipIcon from 'lucide-react-native/icons/paperclip';
 import PencilIcon from 'lucide-react-native/icons/pencil';
 import PlugIcon from 'lucide-react-native/icons/plug';
@@ -93,16 +92,50 @@ function SearchGlyph({size = 16, color = 'currentColor', accessible = false}: Gl
   </Svg>;
 }
 
+function ChatDotsGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
+    <Path d="M4.25 2.75h7.5a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-2.5 2.5h-7L1.75 13.75V5.25a2.5 2.5 0 0 1 2.5-2.5Z" stroke={color} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+    <Circle cx={5} cy={7.25} r={0.85} fill={color} />
+    <Circle cx={8} cy={7.25} r={0.85} fill={color} />
+    <Circle cx={11} cy={7.25} r={0.85} fill={color} />
+  </Svg>;
+}
+
+function ChatPairGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
+    <Path d="M10.25 4.25v-.5a2 2 0 0 0-2-2h-4.5a2 2 0 0 0-2 2v6.5l2.5-2h.25" stroke={color} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+    <Path d="M7.75 5.75h4.5a2 2 0 0 1 2 2v6.5l-2.5-2h-4a2 2 0 0 1-2-2v-2.5a2 2 0 0 1 2-2Z" stroke={color} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+  </Svg>;
+}
+
+function StreamGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
+    <Circle cx={4.25} cy={3.75} r={1.75} stroke={color} strokeWidth={1.5} />
+    <Circle cx={4.25} cy={12.25} r={1.75} stroke={color} strokeWidth={1.5} />
+    <Circle cx={11.75} cy={5.25} r={1.75} stroke={color} strokeWidth={1.5} />
+    <Path d="M4.25 5.5v5M11.75 7v.25a2.5 2.5 0 0 1-2.5 2.5h-5" stroke={color} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+  </Svg>;
+}
+
+function ThreadGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
+    <Rect x={1.75} y={1.75} width={12.5} height={12.5} rx={2.5} stroke={color} strokeWidth={1.5} />
+    <Path d="M4.75 4.75h6.5M4.75 7.75h6.5M4.75 10.75h4" stroke={color} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+  </Svg>;
+}
+
 // One import per icon keeps the rest of Lucide out of the bundle.
 const icons = {
-  arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon, chevronDown: ChevronDownIcon,
+  arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon,
+  chatDots: ChatDotsGlyph, chatPair: ChatPairGlyph, chevronDown: ChevronDownIcon,
   chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
-  messageSquare: MessageSquareIcon, mic: MicIcon, micOff: MicOffIcon,
+  mic: MicIcon, micOff: MicOffIcon,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
   paperclip: PaperclipIcon, pencil: PencilIcon,
   plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
-  shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon, trash: TrashIcon, users: UsersIcon, close: CloseIcon,
+  shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon, stream: StreamGlyph, thread: ThreadGlyph,
+  trash: TrashIcon, users: UsersIcon, close: CloseIcon,
 };
 
 export type IconName = keyof typeof icons;

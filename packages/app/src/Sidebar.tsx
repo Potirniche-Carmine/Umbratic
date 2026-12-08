@@ -53,8 +53,10 @@ const Row = memo(function Row({workstream, selected, draft, open, onOpen, onMenu
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={describe(workstream, draft)} accessibilityState={{selected}}
       onPress={() => onOpen(workstream.id)} {...secondaryProps(menu)}
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
+      <View style={styles.icon}>
+        <Icon name="chatDots" color={selected || bold ? colors.text : hovered ? colors.secondary : colors.muted} size={16} />
+      </View>
       <View style={styles.nameWrap}>
-        <Icon name="messageSquare" color={selected || bold ? colors.text : hovered ? colors.secondary : colors.muted} size={14} stroke={1.7} />
         <Text selectable={false} numberOfLines={1} style={[styles.name, selected && styles.selectedName, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{workstream.name}</Text>
       </View>
       <View style={[styles.status, (hovered || open) && styles.hidden]}>
@@ -184,7 +186,8 @@ const useStyles = themed(colors => StyleSheet.create({
   scroll: {flex: 1},
   list: {paddingHorizontal: 8, paddingBottom: 12, gap: 2},
   row: {height: 34, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, borderRadius: 8},
-  nameWrap: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8},
+  icon: {width: 16, height: 16},
+  nameWrap: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center'},
   name: {flexShrink: 1, minWidth: 0, fontSize: 13.5, color: colors.secondary},
   selectedName: {fontWeight: '500'},
   bold: {fontWeight: '600'},
