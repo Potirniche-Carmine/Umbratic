@@ -8,7 +8,9 @@ import {
   checkArchitecture,
   checkContractParity,
   checkEngineAndHostInvariants,
+  checkMarkdownHygiene,
   checkReleaseDocs,
+  checkSettingsSync,
   repositoryRoot,
 } from '../../scripts/ci/check-architecture.mjs';
 
@@ -47,6 +49,19 @@ test('contract parity catches drift between model.rs, protocol.ts, and engine.rs
     writeFileSync(protoPath, readFileSync(protoPath, 'utf8').replace("'stop':", "'phantom.op': {params: {}; result: null};\n  'stop':"));
     const methodErrors = checkContractParity(dir);
     assert.ok(methodErrors.some(msg => msg.includes('phantom.op')), methodErrors.join('\n'));
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('settings sync catches omitted Settings fields in useEngine.ts sameSettings', () => {
+  const dir = copySubset(['packages/app/src/protocol.ts', 'packages/app/src/useEngine.ts']);
+  try {
+    assert.deepEqual(checkSettingsSync(dir), []);
+    const useEnginePath = join(dir, 'packages/app/src/useEngine.ts');
+    writeFileSync(useEnginePath, readFileSync(useEnginePath, 'utf8').replace(' || a.keepAwake !== b.keepAwake', ''));
+    const errors = checkSettingsSync(dir);
+    assert.ok(errors.some(msg => msg.includes('Settings.keepAwake')), errors.join('\n'));
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }
@@ -107,13 +122,29 @@ test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leaka
   }
 });
 
-test('release doc check enforces CHANGELOG and docs/releases/<version>.md lockstep', () => {
+test('release doc check enforces CHANGELOG and docs/releases/<version>.md heading and bullet lockstep', () => {
   const dir = copySubset(['package.json', 'CHANGELOG.md', 'docs/releases']);
   try {
     assert.deepEqual(checkReleaseDocs(dir), []);
+    writeFileSync(join(dir, 'CHANGELOG.md'), readFileSync(join(dir, 'CHANGELOG.md'), 'utf8') + '\n- Extra unmatched bullet.\n');
+    const driftErrors = checkReleaseDocs(dir);
+    assert.ok(driftErrors.some(msg => msg.includes('out of lockstep')), driftErrors.join('\n'));
+
     writeFileSync(join(dir, 'CHANGELOG.md'), '# Changelog\n');
-    const errors = checkReleaseDocs(dir);
-    assert.ok(errors.some(msg => msg.includes('CHANGELOG.md')), errors.join('\n'));
+    const missingErrors = checkReleaseDocs(dir);
+    assert.ok(missingErrors.some(msg => msg.includes('CHANGELOG.md')), missingErrors.join('\n'));
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('markdown hygiene rejects stray planning, analysis, or extra doc files', () => {
+  const dir = copySubset(['README.md', 'AGENTS.md', 'CHANGELOG.md', 'docs/releases']);
+  try {
+    assert.deepEqual(checkMarkdownHygiene(dir), []);
+    writeFileSync(join(dir, 'PLAN.md'), '# Temporary plan\n');
+    const errors = checkMarkdownHygiene(dir);
+    assert.ok(errors.some(msg => msg.includes('PLAN.md')), errors.join('\n'));
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }

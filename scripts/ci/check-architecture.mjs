@@ -476,18 +476,96 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
   return errors;
 }
 
+export function checkSettingsSync(root = repositoryRoot) {
+  const errors = [];
+  const proto = parseTsProtocol(read(root, 'packages/app/src/protocol.ts'));
+  const settingsFields = proto.structs.get('Settings') ?? [];
+  const browserFields = proto.structs.get('BrowserSettings') ?? [];
+  const useEngineSource = read(root, 'packages/app/src/useEngine.ts');
+  const sf = ts.createSourceFile('useEngine.ts', useEngineSource, ts.ScriptTarget.Latest, true);
+
+  let sameSettingsBody = null;
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'sameSettings' && stmt.body) {
+      sameSettingsBody = stmt.body;
+      break;
+    }
+  }
+  if (!sameSettingsBody) {
+    errors.push('Could not find `function sameSettings` in packages/app/src/useEngine.ts.');
+    return errors;
+  }
+
+  const referencedProps = new Set();
+  function visit(node) {
+    if (ts.isPropertyAccessExpression(node)) referencedProps.add(node.name.text);
+    ts.forEachChild(node, visit);
+  }
+  visit(sameSettingsBody);
+
+  for (const field of settingsFields) {
+    if (!referencedProps.has(field)) {
+      errors.push(`packages/app/src/useEngine.ts: sameSettings does not compare Settings.${field}.`);
+    }
+  }
+  for (const field of browserFields) {
+    if (!referencedProps.has(field)) {
+      errors.push(`packages/app/src/useEngine.ts: sameSettings does not compare BrowserSettings.${field}.`);
+    }
+  }
+  return errors;
+}
+
 export function checkReleaseDocs(root = repositoryRoot) {
   const errors = [];
   const pkg = JSON.parse(read(root, 'package.json'));
   const version = pkg.version;
   const notesRel = `docs/releases/${version}.md`;
-  if (!existsSync(join(root, notesRel)) || !read(root, notesRel).trim()) {
+  let notesText = '';
+  if (!existsSync(join(root, notesRel)) || !(notesText = read(root, notesRel)).trim()) {
     errors.push(`Missing or empty release notes: ${notesRel}`);
   }
   const changelog = read(root, 'CHANGELOG.md');
   const expectedHeading = `## [${version}](${notesRel})`;
-  if (!changelog.includes(expectedHeading)) {
+  const headingIdx = changelog.indexOf(expectedHeading);
+  if (headingIdx < 0) {
     errors.push(`CHANGELOG.md must include heading \`${expectedHeading}\`.`);
+  } else if (notesText) {
+    const afterHeading = changelog.slice(headingIdx + expectedHeading.length);
+    const nextSection = afterHeading.search(/^##\s+/m);
+    const currentSection = nextSection >= 0 ? afterHeading.slice(0, nextSection) : afterHeading;
+    const changelogBullets = currentSection.split('\n').filter(line => line.startsWith('- ')).length;
+    const releaseBullets = notesText.split('\n').filter(line => line.startsWith('- ')).length;
+    if (changelogBullets !== releaseBullets) {
+      errors.push(`CHANGELOG.md (${changelogBullets} bullets) and ${notesRel} (${releaseBullets} bullets) are out of lockstep for ${version}.`);
+    }
+  }
+  return errors;
+}
+
+const ALLOWED_MARKDOWN = new Set(['README.md', 'AGENTS.md', 'CHANGELOG.md']);
+const ALLOWED_RELEASE_NOTE = /^docs\/releases\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.md$/;
+const IGNORED_DIRS = new Set(['.git', 'node_modules', 'target', 'build', 'dist', 'Pods']);
+
+function listMarkdownFiles(dir, root) {
+  const out = [];
+  for (const entry of readdirSync(dir, {withFileTypes: true})) {
+    if (entry.isDirectory()) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      out.push(...listMarkdownFiles(join(dir, entry.name), root));
+    } else if (entry.name.toLowerCase().endsWith('.md')) {
+      out.push(relative(root, join(dir, entry.name)).replace(/\\/g, '/'));
+    }
+  }
+  return out.sort();
+}
+
+export function checkMarkdownHygiene(root = repositoryRoot) {
+  const errors = [];
+  for (const rel of listMarkdownFiles(root, root)) {
+    if (!ALLOWED_MARKDOWN.has(rel) && !ALLOWED_RELEASE_NOTE.test(rel)) {
+      errors.push(`Unexpected markdown document \`${rel}\`: keep non-obvious rationale in code comments and product docs in README.md.`);
+    }
   }
   return errors;
 }
@@ -495,9 +573,11 @@ export function checkReleaseDocs(root = repositoryRoot) {
 export function checkArchitecture(root = repositoryRoot) {
   return [
     ...checkContractParity(root),
+    ...checkSettingsSync(root),
     ...checkAppBoundaries(root),
     ...checkEngineAndHostInvariants(root),
     ...checkReleaseDocs(root),
+    ...checkMarkdownHygiene(root),
   ];
 }
 
@@ -508,5 +588,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     for (const err of errors) console.error(`- ${err}`);
     process.exit(1);
   }
-  console.log('Architecture invariants OK (contract parity, colors, app boundaries, link/storage/CLI isolation, release repo & docs).');
+  console.log('Architecture invariants OK (contract parity, settings sync, colors, app boundaries, link/storage/CLI isolation, release repo/docs, markdown hygiene).');
 }
