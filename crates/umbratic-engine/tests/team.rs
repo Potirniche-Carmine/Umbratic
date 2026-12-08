@@ -766,7 +766,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     );
     request(&engine, &workstream, "Hello once more").await;
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
-    for expected in ["grok --output-format streaming-json --sandbox read-only --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
+    for expected in ["grok --output-format streaming-json --permission-mode plan --sandbox read-only --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
     }
     assert_eq!(limits(&engine, 3).await, json!([{"minutes": 10080, "used": 88.5, "resetsAt": 1900000000}]));

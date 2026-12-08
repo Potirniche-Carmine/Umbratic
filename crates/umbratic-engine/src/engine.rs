@@ -1601,11 +1601,13 @@ impl Engine {
                     &briefed
                 }
             };
+            // Read the latest access so a running team picks up changes made in the team panel on its next turn.
+            let access = self.store.workstream(&context.workstream_id).map(|workstream| workstream.team.access).unwrap_or(context.access);
             let turn = Turn {
                 provider: agent.provider,
                 model: &agent.model,
                 effort,
-                access: context.access,
+                access,
                 folder: &context.folder,
                 session: session.as_deref(),
                 prompt,

@@ -926,7 +926,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
         ProviderId::Claude => {
             add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--permission-mode"]);
             add(&[match turn.access {
-                Access::Read => "manual",
+                Access::Read => "plan",
                 Access::Auto => "auto",
                 Access::Full => "bypassPermissions",
             }]);
@@ -1054,11 +1054,11 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 }
             }
             // Headless, it refuses whatever would need a yes, so it is told to approve what its sandbox lets through.
+            // Both --permission-mode and --sandbox are named on every turn so a resumed session does not keep prior settings.
             match turn.access {
-                Access::Read => add(&["--sandbox", "read-only"]),
-                Access::Auto => add(&["--always-approve", "--sandbox", "workspace"]),
-                // Named, because a continued session otherwise keeps the sandbox it was started with.
-                Access::Full => add(&["--always-approve", "--sandbox", "off"]),
+                Access::Read => add(&["--permission-mode", "plan", "--sandbox", "read-only"]),
+                Access::Auto => add(&["--permission-mode", "auto", "--always-approve", "--sandbox", "workspace"]),
+                Access::Full => add(&["--permission-mode", "bypassPermissions", "--always-approve", "--sandbox", "off"]),
             }
             if let Some(model) = model {
                 add(&["--model", model]);
@@ -2539,12 +2539,34 @@ mod tests {
         );
         assert_eq!(
             line(turn(ProviderId::Grok, Access::Auto, Some("g-1"))),
-            "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --resume g-1"
+            "--single=Do it. --output-format streaming-json --permission-mode auto --always-approve --sandbox workspace --model m --resume g-1"
         );
-        assert_eq!(line(turn(ProviderId::Grok, Access::Read, None)), "--single=Do it. --output-format streaming-json --sandbox read-only --model m");
-        assert_eq!(line(turn(ProviderId::Grok, Access::Full, None)), "--single=Do it. --output-format streaming-json --always-approve --sandbox off --model m");
+        assert_eq!(
+            line(turn(ProviderId::Grok, Access::Read, None)),
+            "--single=Do it. --output-format streaming-json --permission-mode plan --sandbox read-only --model m"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Grok, Access::Full, None)),
+            "--single=Do it. --output-format streaming-json --permission-mode bypassPermissions --always-approve --sandbox off --model m"
+        );
         let default = Turn { model: DEFAULT, ..turn(ProviderId::Claude, Access::Read, None) };
-        assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode manual");
+        assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode plan");
+        assert_eq!(
+            line(turn(ProviderId::Claude, Access::Full, None)),
+            "-p --output-format stream-json --verbose --permission-prompts none --permission-mode bypassPermissions --model m"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Codex, Access::Full, Some("t-2"))),
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --dangerously-bypass-approvals-and-sandbox --model m resume t-2 -"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Antigravity, Access::Read, None)),
+            "-p Do it. --output-format stream-json --mode plan --sandbox --model m"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Antigravity, Access::Auto, None)),
+            "-p Do it. --output-format stream-json --mode auto --sandbox --model m"
+        );
     }
 
     /// All four CLIs take an effort beside the model, and a word that is not an effort's name never reaches a command line.
@@ -2564,7 +2586,7 @@ mod tests {
         assert_eq!(line(ProviderId::Antigravity, "high"), "-p Do it. --output-format stream-json --mode auto --sandbox --model m --effort high");
         assert_eq!(
             line(ProviderId::Grok, "high"),
-            "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --effort high"
+            "--single=Do it. --output-format streaming-json --permission-mode auto --always-approve --sandbox workspace --model m --effort high"
         );
         assert!(!line(ProviderId::Codex, "high\" --oops").contains("oops"));
     }
