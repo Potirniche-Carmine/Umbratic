@@ -2,10 +2,34 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <React/RCTBridgeModule.h>
 #import <React/RCTEventEmitter.h>
+#import <React/RCTView.h>
 
 #import "UMUpdateSupport.h"
 
 #include <unistd.h>
+
+@interface RCTView (UmbraticMouseIsolation)
+@end
+
+@implementation RCTView (UmbraticMouseIsolation)
+
+// React Native handles clicks on RCTView (and non-selectable text / SVG children inside it) through RCTTouchHandler
+// rather than NSResponder. Leaving NSView's default mouseDown:/rightMouseDown: in place lets AppKit forward unhandled
+// clicks through overlapping sibling views (such as a Portal popover or backdrop) into an obscured NSTextView (the
+// composer) or selectable RCTTextView (chat messages), whose modal tracking loop consumes mouseUp and forces
+// RCTTouchHandler to cancel the press. Native inputs (RCTUITextView, RCTUITextField), selectable text (RCTTextView),
+// and scrollbars (NSScroller) do not inherit from RCTView and continue to handle their own mouse events directly.
+- (void)mouseDown:(NSEvent *)event
+{
+  (void)event;
+}
+
+- (void)rightMouseDown:(NSEvent *)event
+{
+  (void)event;
+}
+
+@end
 
 // Process-lifetime sleep prevention state (accessed on the main queue).
 static IOPMAssertionID UmbraticSleepAssertion = kIOPMNullAssertionID;
