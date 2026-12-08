@@ -183,7 +183,7 @@ impl Paths {
 
     /// Runs a short command to its end: whether it succeeded, and what it printed.
     async fn output(&self, program: &Path, arguments: &[&str], limit: Duration) -> Option<(bool, String)> {
-        let run = self.command(program).args(arguments).stderr(Stdio::null()).output();
+        let run = self.command(program).args(arguments).env("NO_COLOR", "1").stderr(Stdio::null()).output();
         let output = tokio::time::timeout(limit, run).await.ok()?.ok()?;
         Some((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
     }
@@ -265,6 +265,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         version: None,
         newer: None,
         signed_in: false,
+        was_connected: false,
         models: Vec::new(),
         install: facts.install.to_owned(),
         sign_in: facts.sign_in.to_owned(),
@@ -457,8 +458,14 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             (succeeded && !listed.is_empty()).then_some(listed)
         }
         // It prints who it is signed in as before it asks for its models, so what it printed counts even when the
-        // asking failed.
-        ProviderId::Grok => grok_models(&paths.output(program, &["models"], QUICK).await?.1),
+        // asking failed. Retry once if the first call timed out (for example right after waking from sleep).
+        ProviderId::Grok => {
+            let output = match paths.output(program, &["models"], QUICK).await {
+                Some(output) => Some(output),
+                None => paths.output(program, &["models"], QUICK).await,
+            };
+            grok_models(&output?.1)
+        }
     }
 }
 
@@ -487,16 +494,45 @@ pub fn context_window_for(provider: ProviderId, model: &str, catalog: &[Model]) 
     }
 }
 
+/// True when an agent error or status line says the CLI is no longer authenticated.
+pub fn is_auth_error(text: &str) -> bool {
+    let lower = strip_ansi(text).to_ascii_lowercase();
+    [
+        "not authenticated",
+        "not logged in",
+        "session expired",
+        "token expired",
+        "authentication expired",
+        "authentication required",
+        "please log in",
+        "run `grok login`",
+        "run grok login",
+        "invalid_grant",
+        "unauthorized",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// What `grok models` prints: a line on how it is signed in, then its models, each after a `-`, or after a `*` for
 /// its default, which comes first here. None when it is not signed in. It does not say which efforts a model takes;
 /// these are the ones every Grok model has.
 fn grok_models(text: &str) -> Option<Vec<Model>> {
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    if lines.next()? == "You are not authenticated." {
+    let clean = strip_ansi(text);
+    let lines: Vec<&str> = clean.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() || lines.iter().any(|line| is_auth_error(line)) {
         return None;
     }
+    let confirmed_auth = lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("you are logged in") || lower.starts_with("you are using ")
+    });
     let named = |line: &'_ str, mark: &str| line.strip_prefix(mark)?.split_whitespace().next().map(str::to_owned);
-    let mut listed: Vec<(bool, String)> = lines.filter_map(|line| named(line, "* ").map(|id| (false, id)).or(named(line, "- ").map(|id| (true, id)))).collect();
+    let mut listed: Vec<(bool, String)> =
+        lines.iter().skip(1).filter_map(|line| named(line, "* ").map(|id| (false, id)).or(named(line, "- ").map(|id| (true, id)))).collect();
+    if !confirmed_auth && listed.is_empty() {
+        return None;
+    }
     listed.sort_by_key(|(after, _)| *after);
     Some(
         listed
@@ -1022,7 +1058,12 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                         add(&["-c", "sandbox_mode=\"workspace-write\""]);
                     }
                 }
-                Access::Full => add(&["--dangerously-bypass-approvals-and-sandbox"]),
+                Access::Full => {
+                    add(&["--dangerously-bypass-approvals-and-sandbox"]);
+                    if turn.session.is_some() {
+                        add(&["-c", "sandbox_mode=\"danger-full-access\""]);
+                    }
+                }
             }
             if let Some(model) = model {
                 add(&["--model", model]);
@@ -1062,7 +1103,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             match turn.access {
                 Access::Read => add(&["--mode", "plan", "--sandbox"]),
                 Access::Auto => add(&["--mode", "auto", "--sandbox"]),
-                Access::Full => add(&["--dangerously-skip-permissions"]),
+                Access::Full => add(&["--mode", "auto", "--dangerously-skip-permissions"]),
             }
             let mut dirs = Vec::new();
             for image in turn.images {
@@ -2576,8 +2617,14 @@ mod tests {
         assert_eq!(listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["grok-4.7", "grok-4.7-fast", "grok-4.6"]);
         // Signed in with a key, and its models could not be asked for: still signed in.
         assert_eq!(grok_models("You are using XAI_API_KEY.\n\n"), Some(Vec::new()));
+        // ANSI escapes are stripped cleanly and expired/unauthenticated outputs are rejected.
+        assert!(grok_models("\x1b[32mYou are logged in with grok.com.\x1b[0m\n  * grok-4.7 (default)\n").is_some());
         assert_eq!(grok_models("You are not authenticated.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n"), None);
+        assert_eq!(grok_models("Error: Session expired. Please run `grok login`.\n"), None);
+        assert_eq!(grok_models("Something unexpected happened.\n"), None);
         assert_eq!(grok_models(""), None);
+        assert!(is_auth_error("HTTP 401 Unauthorized: token expired"));
+        assert!(!is_auth_error("Connection reset by peer"));
     }
 
     #[test]
@@ -2614,7 +2661,7 @@ mod tests {
         );
         assert_eq!(
             line(turn(ProviderId::Antigravity, Access::Full, Some("c-1"))),
-            "-p Do it. --output-format stream-json --dangerously-skip-permissions --model m --conversation c-1"
+            "-p Do it. --output-format stream-json --mode auto --dangerously-skip-permissions --model m --conversation c-1"
         );
         assert_eq!(
             line(turn(ProviderId::Grok, Access::Auto, Some("g-1"))),
@@ -2636,7 +2683,7 @@ mod tests {
         );
         assert_eq!(
             line(turn(ProviderId::Codex, Access::Full, Some("t-2"))),
-            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --dangerously-bypass-approvals-and-sandbox --model m resume t-2 -"
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --dangerously-bypass-approvals-and-sandbox -c sandbox_mode=\"danger-full-access\" --model m resume t-2 -"
         );
         assert_eq!(
             line(turn(ProviderId::Antigravity, Access::Read, None)),

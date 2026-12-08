@@ -73,6 +73,7 @@ export class Engine {
   private folders: Folder[] = FOLDERS.map(folder => ({...folder}));
   private workstreams: Kept[] = [];
   private current: string | null = DRAFT.workstream;
+  private drafts: Record<string, string> = {[DRAFT.workstream]: DRAFT.body};
   private settings: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: false, shortcuts: {},
     userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
     browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true}, ...shown};
@@ -137,7 +138,7 @@ export class Engine {
 
   private snapshot(): Snapshot {
     return {providers: PROVIDERS, folders: [...this.folders], workstreams: this.workstreams.map(item => this.view(item)), current: this.current,
-      settings: {...this.settings}, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.1.0'};
+      settings: {...this.settings}, drafts: {...this.drafts}, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.1.0'};
   }
 
   private find(id: string): Kept {
@@ -333,7 +334,10 @@ export class Engine {
       }
       case 'folders.remove': {
         const {id} = params as Methods['folders.remove']['params'];
-        this.workstreams.filter(item => item.folderId === id).forEach(item => item.timers.forEach(clearTimeout));
+        this.workstreams.filter(item => item.folderId === id).forEach(item => {
+          item.timers.forEach(clearTimeout);
+          delete this.drafts[item.id];
+        });
         this.workstreams = this.workstreams.filter(item => item.folderId !== id);
         this.folders = this.folders.filter(item => item.id !== id);
         if (this.current && !this.workstreams.some(item => item.id === this.current)) this.current = null;
@@ -357,6 +361,7 @@ export class Engine {
         const {id} = params as Methods['workstreams.remove']['params'];
         const removed = this.find(id);
         removed.timers.forEach(clearTimeout);
+        delete this.drafts[id];
         this.workstreams = this.workstreams.filter(item => item.id !== id);
         if (this.current === id) this.current = null;
         if (!this.workstreams.some(item => item.folderId === removed.folderId)) {
@@ -374,12 +379,18 @@ export class Engine {
         this.changed();
         return this.view(kept);
       }
+      case 'workstreams.setDraft': {
+        const {id, body} = params as Methods['workstreams.setDraft']['params'];
+        if (body.trim()) this.drafts[id] = body;
+        else delete this.drafts[id];
+        return null;
+      }
       case 'workstreams.compact': case 'workstreams.newSession':
         return {used: 0, window: 200_000, cached: 0, compacting: false, hasSession: false};
       case 'workstreams.open': {
-        const {id} = params as Methods['workstreams.open']['params'];
+        const {id, setCurrent} = params as Methods['workstreams.open']['params'];
         const kept = this.find(id);
-        this.current = id;
+        if (setCurrent !== false) this.current = id;
         kept.unread = 0;
         this.changed();
         const last = new Map<string, Step>();
@@ -404,6 +415,7 @@ export class Engine {
       case 'send': {
         const {workstreamId, body, images} = params as Methods['send']['params'];
         const kept = this.find(workstreamId);
+        delete this.drafts[workstreamId];
         const runId = this.id('run');
         if (kept.waiting) { kept.waiting = null; this.changed(); }
         // A pasted or chosen image stays in the page: its `data:` address is its path, and `images.read` gives it back.

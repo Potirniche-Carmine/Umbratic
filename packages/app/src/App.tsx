@@ -1,27 +1,30 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, StyleSheet, Text, View} from 'react-native';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Animated, PanResponder, StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
-import {inFolderOrder, nextWaiting, outstanding, summary} from './attention';
+import {dot, inFolderOrder, nextWaiting, outstanding, summary} from './attention';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
 import {Connect} from './Connect';
-import {Button} from './controls';
+import {Button, Hoverable} from './controls';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pressEscape, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {Home} from './Home';
-import {keyProps, setKeepAwake, windowReady} from './host';
+import {cursorStyle, hoverProps, keyProps, lockDragCursor, setKeepAwake, useHoverCursor, windowReady} from './host';
+import {Icon} from './Icon';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
+import {measure} from './Menu';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
-import {PortalHost} from './Portal';
-import type {FileView, Folder, ProviderId, TeamChoice, Workstream} from './protocol';
-import {groupRuns, subAgents} from './runs';
+import {Portal, PortalHost} from './Portal';
+import type {Activity, ContextUsage, Extensions, FileView, Folder, ImageAttachment, Message, Provider, ProviderId, Settings, TeamChoice, Workstream} from './protocol';
+import {groupRuns, subAgents, type Run} from './runs';
 import {Rail} from './Rail';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksWhileTyping, type ShortcutEvent} from './shortcuts';
-import {Sidebar, SIDEBAR_WIDTH} from './Sidebar';
+import {Sidebar, SIDEBAR_WIDTH, StatusDot} from './Sidebar';
+import {applyDropToSplit, clampSplitRatio, closeSplitPane, DEFAULT_SPLIT_RATIO, dropSideForPoint, pickSplitTarget, type Pane, type SplitRect, type SplitSide} from './split';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
 import {TitleBar} from './TitleBar';
@@ -29,7 +32,7 @@ import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type EngineProps} from './useEngine';
 
 type DialogState =
-  | {kind: 'newWorkstream'}
+  | {kind: 'newWorkstream'; split?: boolean}
   | {kind: 'renameWorkstream' | 'removeWorkstream'; workstream: Workstream}
   | {kind: 'renameFolder' | 'removeFolder'; folder: Folder}
   | {kind: 'profile'}
@@ -47,6 +50,8 @@ const SPINNER_SIZE = 24;
 const SPINNER_STROKE = 2.25;
 const SPINNER_RADIUS = (SPINNER_SIZE - SPINNER_STROKE) / 2;
 const SPINNER_AROUND = 2 * Math.PI * SPINNER_RADIUS;
+const EMPTY_MESSAGES: Message[] = [];
+const EMPTY_ACTIVITY: Record<string, Activity> = {};
 
 function Centered({children}: {children: string}) {
   const styles = useStyles();
@@ -74,6 +79,170 @@ function LoadingSpinner({label}: {label: string}) {
     </Animated.View>
   </View>;
 }
+
+/** Draggable divider between two split chat panes; double-click resets to 50/50. */
+const SplitDivider = memo(function SplitDivider({ratio, containerWidthRef, onChange}: {
+  ratio: number; containerWidthRef: React.RefObject<number>; onChange: (next: number) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [hovered, setHovered] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const ratioRef = useRef(ratio);
+  ratioRef.current = ratio;
+  const startRatio = useRef(ratio);
+  const clickedAt = useRef(0);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  useHoverCursor('col-resize', hovered);
+  useEffect(() => () => lockDragCursor(null), []);
+
+  const pan = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderTerminationRequest: () => false,
+    onPanResponderGrant: () => {
+      startRatio.current = ratioRef.current;
+      setDragging(true);
+      lockDragCursor('col-resize');
+    },
+    onPanResponderMove: (_, g) => {
+      const width = containerWidthRef.current || 0;
+      if (width <= 0) return;
+      onChangeRef.current(clampSplitRatio(startRatio.current + g.dx / width));
+    },
+    onPanResponderRelease: (_, g) => {
+      setDragging(false);
+      lockDragCursor(null);
+      if (Math.abs(g.dx) > 2) { clickedAt.current = 0; return; }
+      const now = Date.now();
+      if (now - clickedAt.current < 400) {
+        clickedAt.current = 0;
+        onChangeRef.current(DEFAULT_SPLIT_RATIO);
+      } else {
+        clickedAt.current = now;
+      }
+    },
+    onPanResponderTerminate: () => {
+      setDragging(false);
+      lockDragCursor(null);
+    },
+  }), [containerWidthRef]);
+
+  return <View style={[styles.splitDividerWrap, cursorStyle('col-resize')]} {...pan.panHandlers} {...hoverProps(setHovered)}
+    accessibilityLabel="Resize split panes">
+    <View style={[styles.splitDividerLine, (hovered || dragging) && {backgroundColor: colors.faint, width: 2}]} />
+  </View>;
+});
+
+type ChatPaneProps = {
+  pane: Pane;
+  flex?: number;
+  split: boolean;
+  active: boolean;
+  workstream: Workstream;
+  folder: Folder | null;
+  folderPrefix: string | null;
+  messages: Message[];
+  runs: Run[];
+  loading: boolean;
+  activity: Record<string, Activity>;
+  context: ContextUsage | null;
+  providers: Provider[];
+  settings: Settings;
+  paused: boolean;
+  autoFocus: boolean;
+  tips: {send: string; stop: string; team: string};
+  extensionsByProvider: Partial<Record<ProviderId, Extensions>>;
+  error: string | null;
+  teamError: string | null;
+  composerRef: React.RefObject<ComposerHandle | null>;
+  onActivate: (pane: Pane) => void;
+  onClosePane: (pane: Pane) => void;
+  onSend: (workstreamId: string, body: string, images?: ImageAttachment[]) => void;
+  onStop: (workstreamId: string) => void;
+  onSetTeam: (workstreamId: string, team: TeamChoice) => void;
+  onCompact: (workstreamId: string) => void;
+  onNewSession: (workstreamId: string) => void;
+  onOpenThreads: (pane: Pane, runId: string) => void;
+  onOpenAgent: (pane: Pane, handle: string, runId?: string) => void;
+  onOpenFile: (folderId: string, path: string) => void;
+  onReadImage: (path: string) => Promise<string>;
+  onPickFile: (folderPath: string, insert: (relative: string) => void) => void;
+  onPickFolder: (folderPath: string, insert: (relative: string) => void) => void;
+  onEnsureLeadActions: (provider: ProviderId) => void;
+  onSaveWidth: (width: number) => void;
+  onTeamEditor: (pane: Pane, open: boolean) => void;
+  onClearTeamError: () => void;
+  onDismissError: () => void;
+};
+
+/** One chat + composer pane. In single view it renders with zero header chrome; in split view it adds a quiet header bar. */
+const ChatPane = memo(function ChatPane({
+  pane, flex = 1, split, active, workstream, folder, folderPrefix, messages, runs, loading, activity, context,
+  providers, settings, paused, autoFocus, tips, extensionsByProvider, error, teamError, composerRef,
+  onActivate, onClosePane, onSend, onStop, onSetTeam, onCompact, onNewSession,
+  onOpenThreads, onOpenAgent, onOpenFile, onReadImage, onPickFile, onPickFolder,
+  onEnsureLeadActions, onSaveWidth, onTeamEditor, onClearTeamError, onDismissError,
+}: ChatPaneProps) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const wsId = workstream.id;
+  const folderId = folder?.id ?? workstream.folderId;
+  const folderPath = folder?.path ?? null;
+  const leadProvider = workstream.team.agents.find(agent => agent.role === 'lead')?.provider;
+  const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
+  const stateDot = dot(workstream);
+
+  const activate = useCallback(() => onActivate(pane), [onActivate, pane]);
+  const closePane = useCallback(() => onClosePane(pane), [onClosePane, pane]);
+  const send = useCallback((body: string, images?: ImageAttachment[]) => onSend(wsId, body, images), [onSend, wsId]);
+  const stop = useCallback(() => onStop(wsId), [onStop, wsId]);
+  const setTeam = useCallback((team: TeamChoice) => onSetTeam(wsId, team), [onSetTeam, wsId]);
+  const compact = useCallback(() => onCompact(wsId), [onCompact, wsId]);
+  const newSession = useCallback(() => onNewSession(wsId), [onNewSession, wsId]);
+  const openThreads = useCallback((runId: string) => onOpenThreads(pane, runId), [onOpenThreads, pane]);
+  const openAgent = useCallback((handle: string, runId?: string) => onOpenAgent(pane, handle, runId), [onOpenAgent, pane]);
+  const openFile = useCallback((path: string) => onOpenFile(folderId, path), [onOpenFile, folderId]);
+  const pickFile = useCallback((insert: (relative: string) => void) => {
+    if (folderPath) onPickFile(folderPath, insert);
+  }, [folderPath, onPickFile]);
+  const pickFolder = useCallback((insert: (relative: string) => void) => {
+    if (folderPath) onPickFolder(folderPath, insert);
+  }, [folderPath, onPickFolder]);
+  const ensureLeadActions = useCallback(() => {
+    if (leadProvider) onEnsureLeadActions(leadProvider);
+  }, [leadProvider, onEnsureLeadActions]);
+  const teamEditor = useCallback((open: boolean) => onTeamEditor(pane, open), [onTeamEditor, pane]);
+
+  return <View style={[styles.chatPane, {flex}]}
+    onStartShouldSetResponderCapture={() => { if (!active) onActivate(pane); return false; }}>
+    {split ? <View style={[styles.paneHeader, active && styles.paneHeaderActive]}>
+      <View style={styles.paneTitleWrap}>
+        {folderPrefix ? <Text selectable={false} numberOfLines={1} style={styles.paneFolder}>{`${folderPrefix} / `}</Text> : null}
+        <Text selectable={false} numberOfLines={1} style={[styles.paneTitle, active && styles.paneTitleActive]}>{workstream.name}</Text>
+        {stateDot ? <StatusDot state={stateDot} size={7} /> : null}
+      </View>
+      <Hoverable accessibilityRole="button" accessibilityLabel={`Close ${workstream.name}`} onPress={closePane} hitSlop={4}
+        style={({hovered, pressed}) => [styles.paneClose, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+        {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.muted} size={13} stroke={1.8} />}
+      </Hoverable>
+    </View> : null}
+    <Chat workstreamId={wsId} working={workstream.working} agents={workstream.team.agents} messages={messages} runs={runs}
+      providers={providers} activity={activity} userName={settings.userName} paused={paused} loading={loading}
+      onSend={send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={onReadImage} />
+    {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
+    {active && error ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
+      <Text accessibilityRole="alert" style={styles.error} onPress={onDismissError}>{error}</Text>
+    </View></View> : null}
+    <Composer ref={composerRef} key={wsId} workstream={workstream} context={context} providers={providers}
+      sendWithEnter={settings.sendWithEnter} autoFocus={autoFocus}
+      savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
+      tips={tips} leadActions={leadActions} onEnsureLeadActions={ensureLeadActions}
+      onSend={send} onStop={stop} onSetTeam={setTeam} onTeamEditor={teamEditor} onFocus={activate}
+      teamError={active ? teamError : null} onClearTeamError={onClearTeamError}
+      showContext={settings.showContext} onCompact={compact} onNewSession={newSession}
+      onPickFile={pickFile} onPickFolder={pickFolder} />
+  </View>;
+});
 
 /**
  * The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the
@@ -124,7 +293,10 @@ function sameNav(a: NavEntry | undefined, b: NavEntry): boolean {
 
 function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSettings: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const {status, snapshot, home: homeChosen, workstream, leadContext, folder, messages, loadingMessages, activity, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions} = api;
+  const {
+    status, snapshot, home: homeChosen, workstream, secondaryWorkstream, liveContexts, folder,
+    messagesById, loadingById, activityById, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions,
+  } = api;
   const [connecting, setConnecting] = useState(false);
   /** A folder's or a workstream's menu is open. */
   const [menuOpen, setMenuOpen] = useState(false);
@@ -132,6 +304,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const [sidebarOpen, setSidebarOpen] = useState(true);
   // The team sidebar stays open as a normal docked pane unless the person closes it themselves.
   const [panelOpen, setPanelOpen] = useState(true);
+  const [activePane, setActivePane] = useState<Pane>('primary');
+  const [splitRatio, setSplitRatio] = useState(DEFAULT_SPLIT_RATIO);
+  const [dragState, setDragState] = useState<{workstream: Workstream; point: {x: number; y: number}; side: SplitSide | null} | null>(null);
   const [nav, setNav] = useState<{entries: NavEntry[]; index: number}>({entries: [], index: -1});
   const navSkipRef = useRef(false);
   const [panelWidth, setPanelWidth] = useState(() => settings.panelWidth ?? DEFAULT_PANEL_WIDTH);
@@ -143,15 +318,29 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   /** The CLI whose page is open in Settings › Connections. */
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
-  const [teamOpen, setTeamOpen] = useState(false);
-  const [fileRef, setFileRef] = useState<string | null>(null);
+  const [teamOpenPanes, setTeamOpenPanes] = useState<{primary: boolean; secondary: boolean}>({primary: false, secondary: false});
+  const [fileRef, setFileRef] = useState<{folderId: string; path: string} | null>(null);
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
-  const composer = useRef<ComposerHandle>(null);
+  const primaryComposer = useRef<ComposerHandle>(null);
+  const secondaryComposer = useRef<ComposerHandle>(null);
+  const splitAreaRef = useRef<View>(null);
+  const splitAreaWidthRef = useRef(0);
+  const dragRectRef = useRef<SplitRect | null>(null);
+  const dragMeasuringRef = useRef(false);
   const update = useUpdateNotice();
   const mac = appleKeys();
   const overrides = settings.shortcuts;
   const escapeActive = useEscapeActive();
   const reduceMotion = useReducedMotion();
+
+  const isSplit = !!workstream && !!secondaryWorkstream;
+  const effectiveActivePane: Pane = isSplit ? activePane : 'primary';
+  useEffect(() => {
+    if (!isSplit && activePane !== 'primary') setActivePane('primary');
+  }, [isSplit, activePane]);
+
+  const activeWorkstream = effectiveActivePane === 'secondary' && secondaryWorkstream ? secondaryWorkstream : workstream;
+  const activeWorkstreamId = activeWorkstream?.id ?? null;
 
   const settingsOpen = !!snapshot && !!settingsAt;
   const [settingsShown, setSettingsShown] = useState(settingsOpen);
@@ -201,20 +390,29 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   // With no CLI signed in the Connect screen shows at once; having shown, it stays until Continue.
   useEffect(() => { if (snapshot && !signedIn) setConnecting(true); }, [snapshot, signedIn]);
   const connect = connecting || (!!snapshot && !signedIn);
-  useEffect(() => { setPanelView({kind: 'roster'}); }, [workstream?.id]);
+  useEffect(() => { setPanelView({kind: 'roster'}); }, [activeWorkstreamId]);
   useEffect(() => { setFileRef(null); }, [folder?.id]);
   useEffect(() => { updates.setAutomatic(settings.checkUpdates); }, [settings.checkUpdates]);
   useEffect(() => { setKeepAwake(settings.keepAwake); }, [settings.keepAwake]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
-  const runs = useMemo(() => groupRuns(messages), [messages]);
-  // A new source each time the window has asked for everything again: an open log then asks for its steps again too.
+
+  const primaryMessages = workstream ? (messagesById[workstream.id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
+  const secondaryMessages = secondaryWorkstream ? (messagesById[secondaryWorkstream.id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
+  const primaryRuns = useMemo(() => groupRuns(primaryMessages), [primaryMessages]);
+  const secondaryRuns = useMemo(() => groupRuns(secondaryMessages), [secondaryMessages]);
+  const activeRuns = effectiveActivePane === 'secondary' && secondaryWorkstream ? secondaryRuns : primaryRuns;
+  const activeActivity = activeWorkstreamId ? (activityById[activeWorkstreamId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;
+
+  // A new source each time the active workstream or reconnect generation changes: an open log asks for its steps again.
   const stepsSource = useMemo(() => ({
-    load: actions.loadSteps,
+    load: (runId: string, handle: string, options?: {limit?: number; beforeId?: number}) =>
+      actions.loadSteps(runId, handle, options, activeWorkstreamId ?? undefined),
     listen: actions.onStep,
-    cached: actions.cachedSteps,
-    cache: actions.cacheSteps,
-    watch: actions.watchSteps,
-  }), [actions, reloads]);
+    cached: (runId: string, handle: string) => actions.cachedSteps(runId, handle, activeWorkstreamId ?? undefined),
+    cache: (runId: string, handle: string, steps: Parameters<typeof actions.cacheSteps>[2], hasMore: boolean) =>
+      actions.cacheSteps(runId, handle, steps, hasMore, activeWorkstreamId ?? undefined),
+    watch: (target: Parameters<typeof actions.watchSteps>[0]) => actions.watchSteps(target, activeWorkstreamId ?? undefined),
+  }), [actions, reloads, activeWorkstreamId]);
 
   const notice = status === 'reconnecting' ? 'Reconnecting…' : null;
   const close = useCallback(() => setDialog(null), []);
@@ -226,12 +424,26 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     setDialog(null); setFileRef(null); setSkillFile(null); setProviderAt(provider); setSettingsAt(section);
   }, []);
   const onCloseSettings = useCallback(() => { setRecording(null); setSettingsAt(null); }, []);
-  const openThreads = useCallback((runId: string) => { setPanelView({kind: 'threads', runId}); setPanelOpen(true); }, []);
-  const openAgent = useCallback((handle: string, runId?: string) => {
+  const openThreads = useCallback((pane: Pane, runId: string) => {
+    setActivePane(pane);
+    setPanelView({kind: 'threads', runId});
+    setPanelOpen(true);
+  }, []);
+  const openAgent = useCallback((pane: Pane, handle: string, runId?: string) => {
+    setActivePane(pane);
     setPanelView({kind: 'agent', handle, runId});
     setPanelOpen(true);
   }, []);
-  const openFile = useCallback((path: string) => { setSkillFile(null); setFileRef(path); }, []);
+  const openFile = useCallback((targetFolderId: string, path: string) => {
+    setSkillFile(null);
+    setFileRef({folderId: targetFolderId, path});
+  }, []);
+  const openActiveFile = useCallback((path: string) => {
+    const targetFolderId = activeWorkstream?.folderId ?? folder?.id ?? '';
+    if (!targetFolderId) return;
+    setSkillFile(null);
+    setFileRef({folderId: targetFolderId, path});
+  }, [activeWorkstream?.folderId, folder?.id]);
   const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setSkillFile(file); }, []);
   const closeViewer = useCallback(() => { setFileRef(null); setSkillFile(null); }, []);
 
@@ -241,10 +453,16 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const allWorkstreams = snapshot?.workstreams;
   const folderId = folder?.id ?? null;
   const workstreamId = workstream?.id ?? null;
+  const secondaryId = secondaryWorkstream?.id ?? null;
   const folderWorkstreams = useMemo(
     () => (allWorkstreams && folderId ? allWorkstreams.filter(item => item.folderId === folderId) : []),
     [allWorkstreams, folderId],
   );
+  const foldersById = useMemo(() => {
+    const map = new Map<string, Folder>();
+    if (snapshot?.folders) for (const item of snapshot.folders) map.set(item.id, item);
+    return map;
+  }, [snapshot?.folders]);
 
   // Track visited Home/workstream destinations for Back / Forward toolbar navigation and prune removed workstreams.
   useEffect(() => {
@@ -304,6 +522,77 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onToggleSidebar = useCallback(() => setSidebarOpen(open => !open), []);
   const onTogglePanel = useCallback(() => setPanelOpen(open => !open), []);
 
+  const onCloseSplitPane = useCallback((pane: Pane) => {
+    const next = closeSplitPane(workstreamId, secondaryId, pane);
+    actions.setSplit(next.primaryId, null);
+    setActivePane('primary');
+  }, [workstreamId, secondaryId, actions]);
+
+  const onToggleSplit = useCallback(() => {
+    if (!snapshot || !workstreamId) return;
+    if (secondaryId) {
+      const next = closeSplitPane(workstreamId, secondaryId, effectiveActivePane === 'secondary' ? 'primary' : 'secondary');
+      actions.setSplit(next.primaryId, null);
+      setActivePane('primary');
+      return;
+    }
+    const target = pickSplitTarget(snapshot.workstreams, workstreamId, folderId);
+    if (target) {
+      actions.openSecondary(target);
+      setActivePane('secondary');
+    } else if (folder) {
+      setDialog({kind: 'newWorkstream', split: true});
+    }
+  }, [snapshot, workstreamId, secondaryId, effectiveActivePane, folderId, folder, actions]);
+
+  const onOpenSide = useCallback((id: string) => {
+    if (!workstreamId || id === workstreamId) return;
+    onCloseSettings();
+    actions.openSecondary(id);
+    setActivePane('secondary');
+  }, [workstreamId, onCloseSettings, actions]);
+
+  const onDragMove = useCallback((dragged: Workstream, point: {x: number; y: number}) => {
+    if (!dragRectRef.current && !dragMeasuringRef.current) {
+      dragMeasuringRef.current = true;
+      measure(splitAreaRef).then(rect => {
+        dragMeasuringRef.current = false;
+        if (rect.width > 0 && rect.height > 0) {
+          dragRectRef.current = rect;
+          setDragState(prev => (prev ? {...prev, side: dropSideForPoint(prev.point.x, prev.point.y, rect)} : prev));
+        }
+      });
+    }
+    const side = dropSideForPoint(point.x, point.y, dragRectRef.current);
+    setDragState({workstream: dragged, point, side});
+  }, []);
+
+  const onDragEnd = useCallback((dragged: Workstream, point: {x: number; y: number} | null) => {
+    const rect = dragRectRef.current;
+    dragRectRef.current = null;
+    dragMeasuringRef.current = false;
+    setDragState(null);
+    if (!point) return;
+    const side = dropSideForPoint(point.x, point.y, rect);
+    if (!side) return;
+    const result = applyDropToSplit(workstreamId, secondaryId, dragged.id, side);
+    actions.setSplit(result.primaryId, result.secondaryId);
+    setActivePane(result.activePane);
+  }, [workstreamId, secondaryId, actions]);
+
+  const onOpenWorkstream = useCallback((id: string) => {
+    onCloseSettings();
+    if (isSplit) {
+      if (id === workstreamId) { setActivePane('primary'); return; }
+      if (id === secondaryId) { setActivePane('secondary'); return; }
+      if (effectiveActivePane === 'secondary') {
+        actions.openSecondary(id);
+        return;
+      }
+    }
+    actions.open(id);
+  }, [onCloseSettings, isSplit, workstreamId, secondaryId, effectiveActivePane, actions]);
+
   // What the shortcuts do. Read through a ref, so the host's listener is set once and always sees the latest state.
   const run = (event: ShortcutEvent) => {
     if (recording) { record(event.chord); return; }
@@ -318,36 +607,38 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       case 'home.open': onCloseSettings(); actions.goHome(); return;
       case 'workstream.switch': setDialog({kind: 'jump'}); return;
       case 'waiting.next': case 'waiting.previous': {
-        const target = nextWaiting(inFolderOrder(snapshot.folders, snapshot.workstreams), atHome ? null : workstream?.id ?? null,
+        const target = nextWaiting(inFolderOrder(snapshot.folders, snapshot.workstreams), atHome ? null : activeWorkstream?.id ?? null,
           action.id === 'waiting.next' ? 1 : -1);
-        if (target) { onCloseSettings(); actions.open(target.id); }
+        if (target) { onCloseSettings(); onOpenWorkstream(target.id); }
         return;
       }
     }
     if (settingsAt) return;
     if (action.id === 'folder.add') { if (atHome || inMain) browseFolders(); return; }
     if (!inMain) return;
+    const activeComposer = effectiveActivePane === 'secondary' && secondaryWorkstream ? secondaryComposer : primaryComposer;
     switch (action.id) {
       case 'workstream.new': setDialog({kind: 'newWorkstream'}); break;
       case 'workstream.jump': {
         const target = folderWorkstreams[action.index ?? 0];
-        if (target) actions.open(target.id);
+        if (target) onOpenWorkstream(target.id);
         break;
       }
-      case 'workstream.remove': if (workstream) setDialog({kind: 'removeWorkstream', workstream}); break;
+      case 'workstream.remove': if (activeWorkstream) setDialog({kind: 'removeWorkstream', workstream: activeWorkstream}); break;
+      case 'chat.split': onToggleSplit(); break;
       case 'threads.toggle': {
         if (panelOpen && panelView.kind !== 'roster') { setPanelView({kind: 'roster'}); break; }
-        const latest = [...runs].reverse().find(item => subAgents(item).length > 0);
+        const latest = [...activeRuns].reverse().find(item => subAgents(item).length > 0);
         if (latest && (!panelOpen || panelView.kind === 'roster')) {
-          openThreads(latest.id);
+          openThreads(effectiveActivePane, latest.id);
         } else {
           setPanelOpen(open => !open);
         }
         break;
       }
-      case 'team.edit': composer.current?.toggleTeam(); break;
-      case 'composer.focus': composer.current?.focus(); break;
-      case 'run.stop': if (workstream?.working) actions.stop(); break;
+      case 'team.edit': activeComposer.current?.toggleTeam(); break;
+      case 'composer.focus': activeComposer.current?.focus(); break;
+      case 'run.stop': if (activeWorkstream?.working) actions.stop(activeWorkstream.id); break;
     }
   };
   /** A chord pressed while a shortcut is being recorded: Escape stops; anything else is checked, then kept or refused. */
@@ -365,6 +656,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
 
   // Which chords the host takes now. While a dialog or a menu is open only Settings does; while recording, every key.
   // Escape is also taken while any overlay can be dismissed, so it works on macOS even when no view holds focus.
+  const teamOpen = teamOpenPanes.primary || teamOpenPanes.secondary;
   const held = !!dialog || menuOpen || teamOpen || !!fileRef || !!skillFile;
   const wanted = useMemo(() => {
     const base = held ? activeChords(overrides, ALWAYS)
@@ -391,21 +683,22 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     () => ({load: actions.extensions, listen: actions.onExtensions, search: actions.plugins, change: actions.extend, readSkill: actions.readSkill}),
     [actions],
   );
-  const onTeamEditor = useCallback((open: boolean) => setTeamOpen(open), []);
+  const onTeamEditor = useCallback((pane: Pane, open: boolean) => {
+    setTeamOpenPanes(prev => (prev[pane] === open ? prev : {...prev, [pane]: open}));
+  }, []);
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
-  const onSetTeam = useCallback((team: TeamChoice) => { if (workstreamId) actions.setTeam(workstreamId, team); }, [actions, workstreamId]);
-  const onCompact = useCallback(() => { if (workstreamId) actions.compactSession(workstreamId); }, [actions, workstreamId]);
-  const onNewSession = useCallback(() => { if (workstreamId) actions.newSession(workstreamId); }, [actions, workstreamId]);
+  const onSendInPane = useCallback((wsId: string, body: string, images?: ImageAttachment[]) => actions.send(body, images, wsId), [actions]);
+  const onStopInPane = useCallback((wsId: string) => actions.stop(wsId), [actions]);
+  const onSetTeamInPane = useCallback((wsId: string, team: TeamChoice) => actions.setTeam(wsId, team), [actions]);
+  const onCompactInPane = useCallback((wsId: string) => actions.compactSession(wsId), [actions]);
+  const onNewSessionInPane = useCallback((wsId: string) => actions.newSession(wsId), [actions]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
-  const folderPath = folder?.path ?? null;
-  const onPickFile = useCallback((insert: (relative: string) => void) => {
-    if (!folderPath) return;
-    setDialog({kind: 'browse', files: true, start: folderPath, choose: path => insert(relativePath(folderPath, path))});
-  }, [folderPath]);
-  const onPickFolder = useCallback((insert: (relative: string) => void) => {
-    if (!folderPath) return;
-    setDialog({kind: 'browse', files: false, start: folderPath, choose: path => insert(relativePath(folderPath, path))});
-  }, [folderPath]);
+  const onPickFileInFolder = useCallback((targetPath: string, insert: (relative: string) => void) => {
+    setDialog({kind: 'browse', files: true, start: targetPath, choose: path => insert(relativePath(targetPath, path))});
+  }, []);
+  const onPickFolderInFolder = useCallback((targetPath: string, insert: (relative: string) => void) => {
+    setDialog({kind: 'browse', files: false, start: targetPath, choose: path => insert(relativePath(targetPath, path))});
+  }, []);
   const onResizeEnd = useCallback((nextWidth: number) => actions.setSettings({panelWidth: nextWidth}), [actions]);
   const onEditProfile = useCallback(() => setDialog({kind: 'profile'}), []);
   const onClosePanel = useCallback(() => setPanelOpen(false), []);
@@ -416,20 +709,17 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     stop: withShortcut('Stop the team', 'run.stop', overrides, mac),
     team: withShortcut('Edit team', 'team.edit', overrides, mac),
   }), [settings.sendWithEnter, overrides, mac]);
-  const leadProvider = workstream?.team.agents.find(agent => agent.role === 'lead')?.provider;
-  const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
   const extensionsByProviderRef = useRef(extensionsByProvider);
   extensionsByProviderRef.current = extensionsByProvider;
-  const onEnsureLeadActions = useCallback(() => {
-    if (leadProvider && !extensionsByProviderRef.current[leadProvider]) {
-      actions.extensions(leadProvider).catch(() => undefined);
+  const onEnsureLeadActions = useCallback((provider: ProviderId) => {
+    if (!extensionsByProviderRef.current[provider]) {
+      actions.extensions(provider).catch(() => undefined);
     }
-  }, [leadProvider, actions]);
+  }, [actions]);
   const anyWorking = useMemo(() => !!allWorkstreams?.some(item => item.working), [allWorkstreams]);
   const homeDot = useMemo(() => summary(allWorkstreams ?? []), [allWorkstreams]);
   const homeCount = useMemo(() => (allWorkstreams ?? []).filter(outstanding).length, [allWorkstreams]);
   const onOpenFolder = useCallback((id: string) => { onCloseSettings(); actions.openFolder(id); }, [onCloseSettings, actions]);
-  const onOpenWorkstream = useCallback((id: string) => { onCloseSettings(); actions.open(id); }, [onCloseSettings, actions]);
   const onHome = useCallback(() => { onCloseSettings(); actions.goHome(); }, [onCloseSettings, actions]);
   const onToggleSettings = useCallback(() => (settingsAt ? onCloseSettings() : openSettings('general')), [settingsAt, onCloseSettings, openSettings]);
   const onRenameFolder = useCallback((item: Folder) => setDialog({kind: 'renameFolder', folder: item}), []);
@@ -441,6 +731,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onMarkRead = useCallback((item: Workstream) => actions.markRead(item.id), [actions]);
   const onSidebarWidth = useCallback((sidebarWidth: number) => actions.setSettings({sidebarWidth}), [actions]);
   const onRenameOpenFolder = useCallback(() => { if (folder) setDialog({kind: 'renameFolder', folder}); }, [folder]);
+  const onSplitAreaLayout = useCallback((event: {nativeEvent: {layout: {width: number}}}) => {
+    splitAreaWidthRef.current = event.nativeEvent.layout.width;
+  }, []);
 
   let body: React.ReactNode;
   if (!snapshot) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
@@ -449,42 +742,119 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   } else if (atHome) {
     body = <Home folders={snapshot.folders} workstreams={snapshot.workstreams} onOpen={onOpenWorkstream} onMarkRead={onMarkAllRead} onAddFolder={browseFolders} />;
   } else if (folder) {
+    const primaryFolder = workstream ? (foldersById.get(workstream.folderId) ?? folder) : folder;
+    const secondaryFolder = secondaryWorkstream ? (foldersById.get(secondaryWorkstream.folderId) ?? null) : null;
     body = <View style={styles.workspace}>
-      {sidebarOpen && <Sidebar folder={folder} workstreams={folderWorkstreams} currentId={workstream?.id ?? null} width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
+      {sidebarOpen && <Sidebar folder={folder} workstreams={folderWorkstreams}
+        currentId={workstream?.id ?? null} secondaryId={secondaryId} activeId={activeWorkstreamId}
+        width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
         providers={snapshot.providers} newTip={tip('New workstream', 'workstream.new')}
-        onResizeEnd={onSidebarWidth} onOpen={onOpenWorkstream} onCreate={onNewWorkstream} onRenameFolder={onRenameOpenFolder}
+        onResizeEnd={onSidebarWidth} onOpen={onOpenWorkstream} onOpenSide={onOpenSide} onCreate={onNewWorkstream} onRenameFolder={onRenameOpenFolder}
         onRename={onRenameWorkstream} onMarkRead={onMarkRead} onRemove={onRemoveWorkstream}
-        onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onMenu={setMenuOpen} />}
-      <View style={styles.chatPane}>
-        {workstream
-          ? <Chat workstreamId={workstream.id} working={workstream.working} agents={workstream.team.agents} messages={messages} runs={runs} providers={snapshot.providers} activity={activity} userName={settings.userName} paused={!!settingsAt} loading={loadingMessages}
-            onSend={actions.send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={actions.readImage} />
-          : <View style={styles.centered}>
-            <Text style={styles.quiet}>No workstreams yet.</Text>
-            <Button label="New workstream" primary onPress={onNewWorkstream} style={styles.firstButton} />
-          </View>}
-        {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
-        {error && <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
-          <Text accessibilityRole="alert" style={styles.error} onPress={actions.dismissError}>{error}</Text>
-        </View></View>}
-        {workstream && <Composer ref={composer} key={workstream.id} workstream={workstream} context={leadContext} providers={snapshot.providers} sendWithEnter={settings.sendWithEnter}
-          autoFocus={!held && !settingsAt}
-          savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
-          tips={composerTips}
-          leadActions={leadActions}
-          onEnsureLeadActions={onEnsureLeadActions}
-          onSend={actions.send} onStop={actions.stop} onSetTeam={onSetTeam} onTeamEditor={onTeamEditor}
-          teamError={teamError} onClearTeamError={actions.dismissTeamError}
-          showContext={settings.showContext}
-          onCompact={onCompact} onNewSession={onNewSession}
-          onPickFile={onPickFile} onPickFolder={onPickFolder} />}
+        onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onMenu={setMenuOpen}
+        onDragMove={onDragMove} onDragEnd={onDragEnd} />}
+      <View ref={splitAreaRef} collapsable={false} onLayout={onSplitAreaLayout} style={styles.splitArea}>
+        {workstream ? <>
+          <ChatPane
+            pane="primary"
+            flex={isSplit ? splitRatio : 1}
+            split={isSplit}
+            active={effectiveActivePane === 'primary'}
+            workstream={workstream}
+            folder={primaryFolder}
+            folderPrefix={isSplit && primaryFolder && primaryFolder.id !== folder.id ? primaryFolder.name : null}
+            messages={primaryMessages}
+            runs={primaryRuns}
+            loading={!!loadingById[workstream.id]}
+            activity={activityById[workstream.id] ?? EMPTY_ACTIVITY}
+            context={liveContexts[workstream.id] ?? workstream.context ?? null}
+            providers={snapshot.providers}
+            settings={settings}
+            paused={!!settingsAt}
+            autoFocus={!held && !settingsAt && effectiveActivePane === 'primary'}
+            tips={composerTips}
+            extensionsByProvider={extensionsByProvider}
+            error={error}
+            teamError={teamError}
+            composerRef={primaryComposer}
+            onActivate={setActivePane}
+            onClosePane={onCloseSplitPane}
+            onSend={onSendInPane}
+            onStop={onStopInPane}
+            onSetTeam={onSetTeamInPane}
+            onCompact={onCompactInPane}
+            onNewSession={onNewSessionInPane}
+            onOpenThreads={openThreads}
+            onOpenAgent={openAgent}
+            onOpenFile={openFile}
+            onReadImage={actions.readImage}
+            onPickFile={onPickFileInFolder}
+            onPickFolder={onPickFolderInFolder}
+            onEnsureLeadActions={onEnsureLeadActions}
+            onSaveWidth={onSaveWidth}
+            onTeamEditor={onTeamEditor}
+            onClearTeamError={actions.dismissTeamError}
+            onDismissError={actions.dismissError}
+          />
+          {isSplit && secondaryWorkstream ? <>
+            <SplitDivider ratio={splitRatio} containerWidthRef={splitAreaWidthRef} onChange={setSplitRatio} />
+            <ChatPane
+              pane="secondary"
+              flex={1 - splitRatio}
+              split
+              active={effectiveActivePane === 'secondary'}
+              workstream={secondaryWorkstream}
+              folder={secondaryFolder}
+              folderPrefix={secondaryFolder && secondaryFolder.id !== folder.id ? secondaryFolder.name : null}
+              messages={secondaryMessages}
+              runs={secondaryRuns}
+              loading={!!loadingById[secondaryWorkstream.id]}
+              activity={activityById[secondaryWorkstream.id] ?? EMPTY_ACTIVITY}
+              context={liveContexts[secondaryWorkstream.id] ?? secondaryWorkstream.context ?? null}
+              providers={snapshot.providers}
+              settings={settings}
+              paused={!!settingsAt}
+              autoFocus={!held && !settingsAt && effectiveActivePane === 'secondary'}
+              tips={composerTips}
+              extensionsByProvider={extensionsByProvider}
+              error={error}
+              teamError={teamError}
+              composerRef={secondaryComposer}
+              onActivate={setActivePane}
+              onClosePane={onCloseSplitPane}
+              onSend={onSendInPane}
+              onStop={onStopInPane}
+              onSetTeam={onSetTeamInPane}
+              onCompact={onCompactInPane}
+              onNewSession={onNewSessionInPane}
+              onOpenThreads={openThreads}
+              onOpenAgent={openAgent}
+              onOpenFile={openFile}
+              onReadImage={actions.readImage}
+              onPickFile={onPickFileInFolder}
+              onPickFolder={onPickFolderInFolder}
+              onEnsureLeadActions={onEnsureLeadActions}
+              onSaveWidth={onSaveWidth}
+              onTeamEditor={onTeamEditor}
+              onClearTeamError={actions.dismissTeamError}
+              onDismissError={actions.dismissError}
+            />
+          </> : null}
+        </> : <View style={styles.centered}>
+          <Text style={styles.quiet}>No workstreams yet.</Text>
+          <Button label="New workstream" primary onPress={onNewWorkstream} style={styles.firstButton} />
+        </View>}
+        {dragState?.side ? <View pointerEvents="none" style={[
+          styles.dropOverlay,
+          dragState.side === 'left' ? styles.dropLeft : styles.dropRight,
+        ]} /> : null}
       </View>
-      {workstream && <ThreadsPanel open={panelOpen} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={workstream.team.agents} asNeeded={!!workstream.team.auto}
+      {activeWorkstream && <ThreadsPanel open={panelOpen} paused={!!settingsAt} view={panelView} width={panelWidth} runs={activeRuns} agents={activeWorkstream.team.agents} asNeeded={!!activeWorkstream.team.auto}
         userName={settings.userName}
-        providers={snapshot.providers} activity={activity}
-        working={workstream.working} steps={stepsSource}
+        providers={snapshot.providers} activity={activeActivity}
+        working={activeWorkstream.working} steps={stepsSource}
         onView={setPanelView} onResize={setPanelWidth} onResizeEnd={onResizeEnd}
-        onOpenFile={openFile}
+        onOpenFile={openActiveFile}
         onClose={onClosePanel} />}
     </View>;
   }
@@ -496,8 +866,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     ? {opacity: settingsProgress}
     : {opacity: settingsProgress, transform: [{scale: settingsScale}, {translateY: settingsTranslateY}]};
 
-  const folderName = folder?.name ?? null;
-  const workstreamName = workstream?.name ?? null;
+  const activeFolder = activeWorkstream ? (foldersById.get(activeWorkstream.folderId) ?? folder) : folder;
+  const folderName = activeFolder?.name ?? null;
+  const workstreamName = activeWorkstream?.name ?? null;
   const crumbs = useMemo(
     () => (settingsAt ? ['Settings'] : inMain && folderName ? [folderName, ...(workstreamName ? [workstreamName] : [])] : atHome ? ['Home'] : []),
     [settingsAt, inMain, folderName, workstreamName, atHome],
@@ -513,10 +884,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onForward={railShown ? onForward : undefined}
       onSearch={railShown ? onSearch : undefined}
       searchTip={tip('Search chats', 'workstream.switch')}
+      splitOpen={isSplit}
+      splitTip={tip(isSplit ? 'Close split view' : 'Split view', 'chat.split')}
+      onToggleSplit={inMain && !settingsAt && workstream ? onToggleSplit : undefined}
       panelOpen={panelOpen}
       panelTip={tip(panelOpen ? 'Hide the team' : 'Show the team', 'threads.toggle')}
       update={update} onUpdate={onOpenUpdates}
-      onTogglePanel={inMain && !settingsAt && workstream ? onTogglePanel : undefined} />
+      onTogglePanel={inMain && !settingsAt && activeWorkstream ? onTogglePanel : undefined} />
     <View style={styles.body}>
       {railShown && <Rail folders={snapshot.folders} workstreams={snapshot.workstreams} currentId={settingsAt || atHome ? null : folder?.id ?? null}
         homeOpen={atHome && !settingsAt} homeDot={homeDot} homeCount={homeCount} homeTip={tip('Umbratic', 'home.open')}
@@ -558,8 +932,20 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       </View>
     </View>
 
+    {dragState ? <Portal>
+      <View pointerEvents="none" style={[styles.dragGhost, {left: Math.max(8, dragState.point.x + 14), top: Math.max(8, dragState.point.y - 16)}]}>
+        <Icon name="chatDots" color={colors.text} size={14} />
+        <Text selectable={false} numberOfLines={1} style={styles.dragGhostText}>{dragState.workstream.name}</Text>
+      </View>
+    </Portal> : null}
+
     {dialog?.kind === 'newWorkstream' && folder && <PromptDialog title="New workstream" placeholder="Name" confirm="Create" onClose={close}
-      onSubmit={name => actions.createWorkstream(folder.id, name)} />}
+      onSubmit={name => {
+        const split = !!dialog.split;
+        actions.createWorkstream(folder.id, name, {split}).then(createdId => {
+          if (split && createdId) setActivePane('secondary');
+        });
+      }} />}
     {dialog?.kind === 'renameWorkstream' && <PromptDialog title="Rename workstream" initial={dialog.workstream.name} confirm="Rename" onClose={close}
       onSubmit={name => actions.renameWorkstream(dialog.workstream.id, name)} />}
     {dialog?.kind === 'removeWorkstream' && <ConfirmDialog title={`Remove ${dialog.workstream.name}?`} confirm="Remove" onClose={close}
@@ -572,7 +958,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'jump' && snapshot && <Jump folders={snapshot.folders} workstreams={snapshot.workstreams} onOpen={onOpenWorkstream} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
-    {(skillFile || (fileRef && folder)) && <FileViewer folderId={folder?.id ?? ''} reference={skillFile?.path ?? fileRef!} directFile={skillFile ?? undefined}
+    {(skillFile || fileRef) && <FileViewer folderId={fileRef?.folderId ?? folder?.id ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
       load={actions.readFile} onClose={closeViewer} />}
   </View>;
 }
@@ -583,7 +969,26 @@ const useStyles = themed(colors => StyleSheet.create({
   main: {flex: 1, minWidth: 0},
   settingsOverlay: {...StyleSheet.absoluteFillObject},
   workspace: {flex: 1, flexDirection: 'row', minWidth: 0},
+  splitArea: {flex: 1, flexDirection: 'row', minWidth: 0, backgroundColor: colors.bg},
   chatPane: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
+  paneHeader: {height: 34, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingLeft: 14, paddingRight: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, backgroundColor: colors.panel},
+  paneHeaderActive: {backgroundColor: colors.bg},
+  paneTitleWrap: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6},
+  paneFolder: {fontSize: 12.5, color: colors.muted, flexShrink: 1},
+  paneTitle: {fontSize: 13, fontWeight: '500', color: colors.secondary, flexShrink: 1},
+  paneTitleActive: {color: colors.text, fontWeight: '600'},
+  paneClose: {width: 24, height: 24, borderRadius: 6, alignItems: 'center', justifyContent: 'center', flexShrink: 0},
+  splitDividerWrap: {width: 9, marginHorizontal: -4, zIndex: 4, alignItems: 'center', justifyContent: 'center'},
+  splitDividerLine: {width: StyleSheet.hairlineWidth, flex: 1, backgroundColor: colors.hairline},
+  dropOverlay: {position: 'absolute', top: 8, bottom: 8, borderRadius: 12, backgroundColor: colors.mention,
+    borderWidth: 1.5, borderColor: colors.link, zIndex: 5},
+  dropLeft: {left: 8, right: '50%', marginRight: 4},
+  dropRight: {left: '50%', right: 8, marginLeft: 4},
+  dragGhost: {position: 'absolute', flexDirection: 'row', alignItems: 'center', gap: 7, maxWidth: 220, height: 30, paddingHorizontal: 10,
+    borderRadius: 8, backgroundColor: colors.menu, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
+    shadowColor: colors.shadow, shadowOpacity: 0.22, shadowRadius: 14, shadowOffset: {width: 0, height: 6}},
+  dragGhostText: {fontSize: 13, fontWeight: '500', color: colors.text, flexShrink: 1},
   centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
   spinner: {width: SPINNER_SIZE, height: SPINNER_SIZE, alignItems: 'center', justifyContent: 'center'},
   quiet: {fontSize: 15, color: colors.muted, textAlign: 'center'},

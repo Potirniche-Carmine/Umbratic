@@ -1,5 +1,5 @@
-import React, {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
-import {Animated, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type StyleProp, type ViewStyle} from 'react-native';
+import React, {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject} from 'react';
+import {Animated, ScrollView, StyleSheet, Text, View, type GestureResponderEvent, type LayoutChangeEvent, type StyleProp, type ViewStyle} from 'react-native';
 import {Avatar} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable, IconButton, Segmented, Toggle} from './controls';
@@ -172,12 +172,26 @@ const stylesStatic = StyleSheet.create({
 });
 
 /** Option menu rendered inside its own Portal layer so hovering options never churns the host portal stack. */
-const SelectMenuBody = memo(function SelectMenuBody({anchor, width, above, label, value, options, onSelect, onClose}: {
+const SelectMenuBody = memo(function SelectMenuBody({anchor, width, above, label, value, options, panelRef, onSelect, onClose, onCloseOuter}: {
   anchor: Rect; width: number; above: boolean; label: string; value: string; options: Option[];
-  onSelect: (id: string) => void; onClose: () => void;
+  panelRef?: RefObject<View | null>;
+  onSelect: (id: string) => void; onClose: () => void; onCloseOuter?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const scrollable = options.length * OPTION > LIST;
+  const onBackdropPress = useCallback((event: GestureResponderEvent) => {
+    onClose();
+    if (!onCloseOuter || !panelRef?.current) return;
+    const native = event.nativeEvent as {pageX?: number; pageY?: number; clientX?: number; clientY?: number};
+    const px = Number.isFinite(native.pageX) ? native.pageX! : native.clientX;
+    const py = Number.isFinite(native.pageY) ? native.pageY! : native.clientY;
+    if (px === undefined || py === undefined || !Number.isFinite(px) || !Number.isFinite(py)) return;
+    measure(panelRef).then(rect => {
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const inside = px >= rect.x && px <= rect.x + rect.width && py >= rect.y && py <= rect.y + rect.height;
+      if (!inside) onCloseOuter();
+    });
+  }, [onClose, onCloseOuter, panelRef]);
   const rows = options.map(option => <Hoverable key={option.id} accessibilityRole="menuitem" accessibilityLabel={option.note ? `${option.label}, ${option.note}` : option.label}
     accessibilityState={{disabled: option.disabled, selected: option.id === value}} disabled={option.disabled}
     onPress={() => { onClose(); onSelect(option.id); }}
@@ -188,7 +202,7 @@ const SelectMenuBody = memo(function SelectMenuBody({anchor, width, above, label
     </View>
     <View style={styles.chosen}>{option.id === value ? <Icon name="check" color={colors.text} size={13} stroke={2} /> : null}</View>
   </Hoverable>);
-  return <PopoverSheet anchor={anchor} above={above} width={width} offset={4} label={label} onClose={onClose} style={styles.options}>
+  return <PopoverSheet anchor={anchor} above={above} width={width} offset={4} label={label} onClose={onClose} onBackdropPress={onBackdropPress} style={styles.options}>
     {scrollable
       ? <ScrollView {...noFocusRing} showsVerticalScrollIndicator={false} style={styles.optionsScroll} keyboardShouldPersistTaps="handled">{rows}</ScrollView>
       : <View>{rows}</View>}
@@ -197,9 +211,9 @@ const SelectMenuBody = memo(function SelectMenuBody({anchor, width, above, label
 
 /**
  * A compact dropdown: its value with a chevron, and its options as a menu of its own under it, or over it when the
- * window has no room under. A click outside the menu or Escape closes the menu and leaves what it is in open.
+ * window has no room under. Clicking inside the parent panel closes just the dropdown; clicking outside both closes both.
  */
-const Select = memo(function Select({label, value, options, onChange, disabled, style, menu = 176, compact = false}: {
+const Select = memo(function Select({label, value, options, onChange, disabled, style, menu = 176, compact = false, panelRef, onCloseOuter}: {
   label: string; value: string; options: Option[]; onChange: (id: string) => void;
   disabled?: boolean;
   style?: StyleProp<ViewStyle>;
@@ -207,6 +221,8 @@ const Select = memo(function Select({label, value, options, onChange, disabled, 
   menu?: number;
   /** Hug the selected label instead of stretching to fill a fixed column. */
   compact?: boolean;
+  panelRef?: RefObject<View | null>;
+  onCloseOuter?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -227,13 +243,14 @@ const Select = memo(function Select({label, value, options, onChange, disabled, 
     </Hoverable>
     {anchor && !disabled && <Portal><SelectMenuBody anchor={anchor} width={Math.max(anchor.width, menu)}
       above={anchor.y + anchor.height + 4 + height > viewport.height - 8}
-      label={label} value={value} options={options} onSelect={onChange} onClose={close} /></Portal>}
+      label={label} value={value} options={options} panelRef={panelRef} onSelect={onChange} onClose={close} onCloseOuter={onCloseOuter} /></Portal>}
   </View>;
 });
 
-const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, providerMenu, removable, disabled, index, onSet, onSetIndex, onRemoveIndex}: {
+const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, providerMenu, removable, disabled, index, panelRef, onCloseOuter, onSet, onSetIndex, onRemoveIndex}: {
   label: string; seat: Seat; providers: Provider[]; providerOptions: Option[]; providerMenu: number;
   removable?: boolean; disabled?: boolean; index?: number;
+  panelRef?: RefObject<View | null>; onCloseOuter?: () => void;
   onSet?: (seat: Seat) => void;
   onSetIndex?: (index: number, seat: Seat) => void;
   onRemoveIndex?: (index: number) => void;
@@ -270,10 +287,10 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
   return <View style={styles.row}>
     <Avatar provider={seat.provider} size={20} />
     <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
-    <Select label={`${label} provider`} value={seat.provider} options={providerOptions} menu={providerMenu} disabled={disabled} onChange={onProvider} style={styles.provider} />
-    <Select label={`${label} model`} value={activeModel} options={modelOptions} disabled={disabled} onChange={onModel} menu={220} />
+    <Select label={`${label} provider`} value={seat.provider} options={providerOptions} menu={providerMenu} disabled={disabled} panelRef={panelRef} onCloseOuter={onCloseOuter} onChange={onProvider} style={styles.provider} />
+    <Select label={`${label} model`} value={activeModel} options={modelOptions} disabled={disabled} panelRef={panelRef} onCloseOuter={onCloseOuter} onChange={onModel} menu={220} />
     {efforts.length
-      ? <Select label={`${label} effort`} value={activeEffort} options={effortOptions} disabled={disabled} onChange={onEffort} style={styles.effort} />
+      ? <Select label={`${label} effort`} value={activeEffort} options={effortOptions} disabled={disabled} panelRef={panelRef} onCloseOuter={onCloseOuter} onChange={onEffort} style={styles.effort} />
       : <View style={styles.effort} />}
     <View style={styles.remove}>{removable && <IconButton icon="close" label={`Remove ${label}`} size={14} disabled={disabled} onPress={onRemove} style={styles.removeButton} />}</View>
   </View>;
@@ -299,6 +316,7 @@ type WorkerRowItem = {
 
 function TeamEditorBody({anchor, team, providers, working = false, error, onChange, onClose}: TeamEditorProps) {
   const styles = useStyles();
+  const panelRef = useRef<View>(null);
   const choice = useMemo(() => teamChoice(team), [team]);
   const choiceRef = useRef(choice);
   choiceRef.current = choice;
@@ -309,7 +327,10 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
   const connected = useMemo(() => providers.filter(provider => provider.signedIn), [providers]);
   const update = useCallback((next: Partial<TeamChoice>) => {
     if (workingRef.current) return;
-    onChange({...choiceRef.current, ...next});
+    const merged: TeamChoice = {...choiceRef.current, ...next};
+    choiceRef.current = merged;
+    if (merged.auto) lastAuto.current = merged.auto;
+    onChange(merged);
   }, [onChange]);
   const providerOptions = useMemo<Option[]>(() => providers.map(provider => ({
     id: provider.id,
@@ -431,6 +452,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
   const mode: 'auto' | 'custom' = auto ? 'auto' : 'custom';
 
   return <PopoverSheet anchor={anchor} above width={560} offset={10} label="Team" onClose={onClose} style={styles.panel}>
+    <View ref={panelRef} collapsable={false}>
     <Segmented label="Team" value={mode} options={MODES} disabled={working} style={styles.mode}
       onChange={next => {
         if (next === mode) return;
@@ -445,7 +467,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
             return agent && <View key={id} style={styles.row}>
               <Avatar provider={agent.provider} size={20} />
               <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
-              <Select compact label={`${label} provider`} value={agent.provider} options={providerOptions} menu={providerMenu} disabled={working} onChange={provider => setAuto({[id]: provider as ProviderId})} />
+              <Select compact label={`${label} provider`} value={agent.provider} options={providerOptions} menu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onChange={provider => setAuto({[id]: provider as ProviderId})} />
               <Text selectable={false} numberOfLines={1} style={styles.model}>{resolvedModel(agent, providers)?.label ?? ''}</Text>
             </View>;
           })}
@@ -457,11 +479,12 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
         </View>
       </> : <>
         <View>
-          <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} onSet={onSetLead} />
+          <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
           {workerRows.map(row => (
             <CollapsibleRow key={row.id} open={!row.exiting} enterFromZero={row.fresh} onCollapsed={() => dropWorkerRow(row.id)}>
               <SeatRow label={row.label} seat={row.seat} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu}
                 disabled={working} index={row.activeIndex} removable={!row.exiting && choice.workers.length > 1}
+                panelRef={panelRef} onCloseOuter={onClose}
                 onSetIndex={onSetWorker} onRemoveIndex={onRemoveWorker} />
             </CollapsibleRow>
           ))}
@@ -481,7 +504,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
             }} />
           </View>
           {lastReviewer.current && <CollapsibleRow open={!!choice.reviewer} enterFromZero={reviewerFresh.current}>
-            <SeatRow label="Reviewer" seat={choice.reviewer ?? lastReviewer.current} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} onSet={onSetReviewer} />
+            <SeatRow label="Reviewer" seat={choice.reviewer ?? lastReviewer.current} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetReviewer} />
           </CollapsibleRow>}
         </View>
       </>}
@@ -491,6 +514,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
     <Segmented label="Access" value={choice.access} options={ACCESS} disabled={working} onChange={access => update({access})} />
     {working ? <Text selectable={false} style={styles.locked}>Available once the team finishes.</Text> : null}
     {error ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text> : null}
+    </View>
   </PopoverSheet>;
 }
 

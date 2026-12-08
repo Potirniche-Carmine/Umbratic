@@ -1,23 +1,35 @@
-import React, {memo, useMemo, useState, type ReactNode} from 'react';
+import React, {memo, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type StyleProp, type ViewStyle} from 'react-native';
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
-import {hoverProps, secondaryProps, useCursorOver, useSuspendDragRegion} from './host';
+import {hoverProps, onWindowBlur, secondaryProps, useCursorOver, useSuspendDragRegion, web} from './host';
 import {Icon, type IconName} from './Icon';
 import {Portal, useViewport, type Rect} from './Portal';
 
 export {measure, type Rect} from './Portal';
 
 /**
- * All of the window behind what is open over it: a click there closes that, the title-bar drag band steps aside so
- * controls near the top edge stay clickable, and the pointer is an arrow while it is open, whatever text lies under it.
+ * All of the window behind what is open over it: a press there closes that immediately (including fast clicks,
+ * drags, and secondary clicks), the title-bar drag band steps aside synchronously so controls near the top edge
+ * stay clickable, and the pointer is an arrow while it is open, whatever text lies under it.
  */
-export function Backdrop({label, onPress, style}: {label: string; onPress: () => void; style?: StyleProp<ViewStyle>}) {
+export function Backdrop({label, onPress, onPressEvent, style}: {
+  label: string; onPress: () => void; onPressEvent?: (event: GestureResponderEvent) => void; style?: StyleProp<ViewStyle>;
+}) {
   useSuspendDragRegion(true);
   const over = useCursorOver('panel');
+  const dismissed = useRef(false);
+  const dismiss = (event?: GestureResponderEvent) => {
+    if (dismissed.current) return;
+    dismissed.current = true;
+    if (onPressEvent && event) onPressEvent(event);
+    else onPress();
+  };
+  const immediatePress = web ? ({delayPressIn: 0} as object) : {unstable_pressDelay: 0};
   return <View {...over} style={StyleSheet.absoluteFill}>
-    <Pressable accessibilityLabel={label} focusable={false} style={[StyleSheet.absoluteFill, style]} onPress={onPress} />
+    <Pressable accessibilityLabel={label} focusable={false} style={[StyleSheet.absoluteFill, style]}
+      {...immediatePress} onPressIn={dismiss} onPress={dismiss} {...secondaryProps(() => dismiss())} />
   </View>;
 }
 
@@ -28,14 +40,17 @@ export type PopoverProps = {
   /** Opens immediately without an entrance animation (for frequent keyboard shortcuts). */
   instant?: boolean;
   onClose: () => void;
+  /** Optional handler receiving the press event when the backdrop is clicked (for nested menus). */
+  onBackdropPress?: (event: GestureResponderEvent) => void;
   style?: StyleProp<ViewStyle>; children: ReactNode;
 };
 
 /** Popover chrome rendered inside an already-open Portal layer. */
-export function PopoverSheet({anchor, width, above, left: placeLeft, offset = 8, label, passive, notch, instant, onClose, style, children}: PopoverProps) {
+export function PopoverSheet({anchor, width, above, left: placeLeft, offset = 8, label, passive, notch, instant, onClose, onBackdropPress, style, children}: PopoverProps) {
   const styles = useStyles();
   const viewport = useViewport();
   useEscape(onClose, !passive);
+  useEffect(() => (passive ? undefined : onWindowBlur(onClose)), [passive, onClose]);
   const {x: ax, y: ay} = anchor;
   const clampedWidth = Math.min(width, Math.max(180, viewport.width - 16));
   const left = placeLeft
@@ -49,8 +64,8 @@ export function PopoverSheet({anchor, width, above, left: placeLeft, offset = 8,
   const originX = Math.max(12, Math.min(clampedWidth - 12, Math.round(ax + anchor.width / 2 - left)));
   const origin = placeLeft ? '100% 100%' : `${originX}px ${above ? '100%' : '0%'}`;
   return <>
-    {!passive && <Backdrop label="Close menu" onPress={onClose} />}
-    <Appear origin={origin} offsetY={placeLeft ? 0 : above ? 4 : -4} instant={instant} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width: clampedWidth}, style]}>
+    {!passive && <Backdrop label="Close menu" onPress={onClose} onPressEvent={onBackdropPress} />}
+    <Appear pointerEvents={passive ? 'none' : 'auto'} origin={origin} offsetY={placeLeft ? 0 : above ? 4 : -4} instant={instant} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width: clampedWidth}, style]}>
       {notch && !above && !placeLeft && <View style={[styles.notch, {left: Math.max(12, Math.min(clampedWidth - 24, ax + anchor.width / 2 - left - 6))}]} />}
       {children}
     </Appear>

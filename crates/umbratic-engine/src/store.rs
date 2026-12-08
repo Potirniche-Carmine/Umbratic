@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use crate::model::{Author, Folder, ImageAttachment, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 struct Inner {
     db: Connection,
@@ -40,6 +40,8 @@ pub struct StoredWorkstream {
     pub waiting: Option<Waiting>,
     /// When the lead last replied to the person.
     pub replied_at: Option<i64>,
+    /// Saved unsent composer text for this workstream, if any.
+    pub draft: Option<String>,
 }
 
 /// Everything `Engine::snapshot` needs from SQLite, loaded under one connection lock.
@@ -71,7 +73,8 @@ macro_rules! workstream_select {
            (select count(*) from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' and m.seq > w.read_seq),
            r.kind, r.at,
            case when exists (select 1 from messages u where u.workstream_id = w.id and u.main = 1 and u.sender = 'user' and u.seq > r.seq)
-             then null else r.body end
+             then null else r.body end,
+           w.draft
          from workstreams w left join messages r on r.rowid =
            (select m.rowid from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' order by m.seq desc limit 1)"
     };
@@ -88,6 +91,7 @@ struct WorkstreamRow {
     replied_at: Option<i64>,
     /// The latest reply's words, while the person has not written since.
     unanswered: Option<String>,
+    draft: Option<String>,
 }
 
 /// A message about to be stored: the store gives it its id, place and time.
@@ -298,6 +302,14 @@ impl Store {
                 )
                 .map_err(failed)?;
             }
+            if version < 5 {
+                let has_draft: bool =
+                    db.query_row("select count(*) from pragma_table_info('workstreams') where name = 'draft'", [], |row| row.get(0)).map_err(failed)?;
+                if !has_draft {
+                    db.execute_batch("alter table workstreams add column draft text").map_err(failed)?;
+                }
+                db.execute_batch("pragma user_version = 5;").map_err(failed)?;
+            }
         }
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
         reader
@@ -397,15 +409,16 @@ impl Store {
             reply_kind: row.get(5)?,
             replied_at: row.get(6)?,
             unanswered: row.get(7)?,
+            draft: row.get(8)?,
         })
     }
 
     fn workstream_from(row: WorkstreamRow) -> Result<StoredWorkstream> {
-        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered } = row;
+        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft } = row;
         let team = serde_json::from_str(&team).map_err(|_| format!("The team of the workstream {name} could not be read."))?;
         // Written back to, a reply waits on nobody: then its words are not read.
         let waiting = reply_kind.zip(unanswered).and_then(|(kind, body)| team::waiting(message_kind_from_str(&kind), &body));
-        Ok(StoredWorkstream { id, folder_id, name, team, unread, waiting, replied_at })
+        Ok(StoredWorkstream { id, folder_id, name, team, unread, waiting, replied_at, draft })
     }
 
     fn workstreams_in(db: &Connection) -> Result<Vec<StoredWorkstream>> {
@@ -482,7 +495,8 @@ impl Store {
 
     /// Loads messages (and optionally latest tool steps) for a workstream on the WAL reader connection so concurrent
     /// worker writes never stall UI opens; acquires the writer lock only if `current` or `read_seq` actually changes.
-    pub fn open_workstream(&self, id: &str, current_key: &str, include_last: bool) -> Result<OpenedWorkstream> {
+    /// When `set_current` is false (e.g. opening a secondary split pane), `current` in SQLite is left untouched.
+    pub fn open_workstream(&self, id: &str, current_key: &str, include_last: bool, set_current: bool) -> Result<OpenedWorkstream> {
         let (read_seq, messages, prev_current, last) = {
             let db = self.read_lock();
             let read_seq: i64 = db
@@ -493,18 +507,21 @@ impl Store {
                 .map_err(failed)?
                 .ok_or_else(|| "That workstream no longer exists.".to_owned())?;
             let messages = Self::messages_in(&db, id)?;
-            let prev_current: Option<String> = db
-                .prepare_cached("select value from settings where key = ?1")
-                .map_err(failed)?
-                .query_row([current_key], |row| row.get(0))
-                .optional()
-                .map_err(failed)?;
+            let prev_current: Option<String> = if set_current {
+                db.prepare_cached("select value from settings where key = ?1")
+                    .map_err(failed)?
+                    .query_row([current_key], |row| row.get(0))
+                    .optional()
+                    .map_err(failed)?
+            } else {
+                None
+            };
             let last = if include_last { Self::last_steps_in(&db, id)? } else { Vec::new() };
             (read_seq, messages, prev_current, last)
         };
         let max_seq = messages.last().map_or(0, |message| message.seq);
         let has_unread = messages.iter().any(|message| message.main && message.from != "user" && message.seq > read_seq);
-        let need_current = prev_current.as_deref() != Some(id);
+        let need_current = set_current && prev_current.as_deref() != Some(id);
         let need_read_seq = max_seq > read_seq;
         let mut changed = false;
         if need_current || need_read_seq {
@@ -609,6 +626,32 @@ impl Store {
         Ok(())
     }
 
+    /// Saves or clears a workstream's unsent composer draft, updating the cached snapshot in-place without invalidation.
+    pub fn set_draft(&self, id: &str, body: &str) -> Result<()> {
+        let value: Option<&str> = (!body.trim().is_empty()).then_some(body);
+        let mut inner = self.lock();
+        if let Some(cached) = &inner.snapshot {
+            if let Some(ws) = cached.workstreams.iter().find(|ws| ws.id == id) {
+                if ws.draft.as_deref() == value {
+                    return Ok(());
+                }
+            }
+        }
+        inner
+            .db
+            .prepare_cached("update workstreams set draft = ?2 where id = ?1")
+            .map_err(failed)?
+            .execute(params![id, value])
+            .map_err(failed)?;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.draft = value.map(str::to_owned);
+            }
+        }
+        Ok(())
+    }
+
     pub fn mark_read(&self, id: &str) -> Result<()> {
         let mut inner = self.lock();
         inner
@@ -675,6 +718,14 @@ impl Store {
                 images_json,
             ])
             .map_err(failed)?;
+        if message.from == "user" {
+            inner
+                .db
+                .prepare_cached("update workstreams set draft = null where id = ?1 and draft is not null")
+                .map_err(failed)?
+                .execute([&message.workstream_id])
+                .map_err(failed)?;
+        }
         // A reply changes the unread count and what waits on the person; the person's own message clears that.
         if message.main {
             inner.snapshot = None;
@@ -1283,5 +1334,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn drafts_persist_across_reopen_and_clear_atomically_on_user_post() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        let ws = {
+            let store = Store::open(&db_path).unwrap();
+            let folder = store.add_folder("repo", "/tmp/repo").unwrap();
+            let team = TeamChoice {
+                lead: crate::model::Seat { provider: ProviderId::Claude, model: "m".into(), effort: "default".into() },
+                workers: vec![],
+                reviewer: None,
+                access: crate::model::Access::Read,
+                auto: None,
+                customized: false,
+            };
+            let ws = store.add_workstream(&folder.id, "Draft", &team).unwrap();
+            // Warm the cached snapshot so we verify in-place patching without invalidation.
+            let snap0 = store.snapshot_data("settings", "current").unwrap();
+            assert_eq!(snap0.workstreams[0].draft, None);
+
+            store.set_draft(&ws, "Unsent prompt").unwrap();
+            let snap1 = store.snapshot_data("settings", "current").unwrap();
+            assert_eq!(snap1.workstreams[0].draft.as_deref(), Some("Unsent prompt"));
+            // Writing the same draft again is a no-op that keeps the exact Arc.
+            store.set_draft(&ws, "Unsent prompt").unwrap();
+            let snap2 = store.snapshot_data("settings", "current").unwrap();
+            assert!(Arc::ptr_eq(&snap1, &snap2));
+            ws
+        };
+
+        // Reopen from disk and confirm the draft survived.
+        let store = Store::open(&db_path).unwrap();
+        let snap = store.snapshot_data("settings", "current").unwrap();
+        assert_eq!(snap.workstreams[0].draft.as_deref(), Some("Unsent prompt"));
+
+        // Posting a user message clears the stored draft atomically in the same lock.
+        store
+            .post(Draft {
+                workstream_id: &ws,
+                run_id: "r1",
+                from: "user",
+                to: vec![LEAD.to_owned()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "Unsent prompt",
+                images: vec![],
+                verdict: None,
+                author: None,
+            })
+            .unwrap();
+        let after = store.snapshot_data("settings", "current").unwrap();
+        assert_eq!(after.workstreams[0].draft, None);
+
+        // Whitespace-only drafts normalize to NULL.
+        store.set_draft(&ws, "   \n  ").unwrap();
+        assert_eq!(store.workstream(&ws).unwrap().draft, None);
     }
 }

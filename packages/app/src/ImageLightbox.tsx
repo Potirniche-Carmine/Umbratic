@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {Image, PixelRatio, Pressable, StyleSheet, View} from 'react-native';
 import {Hoverable} from './controls';
 import {useEscape} from './escape';
-import {copyImage, saveImage, secondaryProps} from './host';
+import {canShowNativeContextMenu, copyImage, saveImage, secondaryProps, showNativeContextMenu, type ContextMenuItem} from './host';
 import {Icon} from './Icon';
 import {Backdrop, MenuRow, MenuRule, Popover, isControlClick, measure, type Rect} from './Menu';
 import {Portal, useViewport} from './Portal';
@@ -28,12 +28,58 @@ export function suggestedImageName(uriOrPath: string): string {
   }
 }
 
-/** Right-click / Control-click context menu for an image thumbnail or preview. */
-export function ImageContextMenu({anchor, uri, suggestedName, onOpen, onRemove, onClose}: {
-  anchor: Rect; uri: string; suggestedName?: string; onOpen?: () => void; onRemove?: () => void; onClose: () => void;
+/**
+ * Opens an OS-native context menu for an image on desktop (`NSMenu` on macOS, Win32 popup on Windows), or calls
+ * `onFallback` on hosts without native popup menus (web preview).
+ */
+export function openImageContextMenu({
+  uri,
+  suggestedName,
+  onOpen,
+  onCopy,
+  onSave,
+  onRemove,
+  onFallback,
+}: {
+  uri: string;
+  suggestedName?: string;
+  onOpen?: () => void;
+  onCopy?: () => void;
+  onSave?: () => void;
+  onRemove?: () => void;
+  onFallback: () => void;
+}) {
+  if (!canShowNativeContextMenu()) {
+    onFallback();
+    return;
+  }
+  const name = suggestedName || suggestedImageName(uri);
+  const items: ContextMenuItem[] = [];
+  if (onOpen) items.push({id: 'open', label: 'Open'});
+  items.push({id: 'copy', label: 'Copy Image'});
+  items.push({id: 'save', label: 'Save Image…'});
+  if (onRemove) {
+    items.push({separator: true});
+    items.push({id: 'remove', label: 'Remove', destructive: true});
+  }
+  showNativeContextMenu(items).then(choice => {
+    if (choice === 'open') onOpen?.();
+    else if (choice === 'copy') {
+      if (onCopy) onCopy();
+      else copyImage(uri).catch(() => undefined);
+    } else if (choice === 'save') {
+      if (onSave) onSave();
+      else saveImage(uri, name).catch(() => undefined);
+    } else if (choice === 'remove') onRemove?.();
+  });
+}
+
+/** Fallback right-click / Control-click context menu for hosts without OS-native menus (web preview). */
+export function ImageContextMenu({anchor, above, uri, suggestedName, onOpen, onRemove, onClose}: {
+  anchor: Rect; above?: boolean; uri: string; suggestedName?: string; onOpen?: () => void; onRemove?: () => void; onClose: () => void;
 }) {
   const name = suggestedName || suggestedImageName(uri);
-  return <Popover anchor={anchor} width={174} offset={6} instant label="Image actions" onClose={onClose}>
+  return <Popover anchor={anchor} above={above} width={174} offset={6} instant label="Image actions" onClose={onClose}>
     {onOpen ? <MenuRow label="Open" icon="external" onPress={() => { onClose(); onOpen(); }} /> : null}
     <MenuRow label="Copy image" icon="copy" onPress={() => { onClose(); copyImage(uri).catch(() => undefined); }} />
     <MenuRow label="Save image…" icon="download" onPress={() => { onClose(); saveImage(uri, name).catch(() => undefined); }} />
@@ -64,25 +110,30 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
   useEffect(() => {
     let cancelled = false;
     setNatural(null);
+    // `Image.getSize` can stall on macOS for data: URIs; `onLoad` on the mounted Image usually resolves first, and
+    // this timer guarantees the preview never stays hidden.
+    const fallback = setTimeout(() => {
+      if (!cancelled) setNatural(prev => prev ?? 'failed');
+    }, 600);
     Image.getSize(
       uri,
       (width, height) => {
         if (!cancelled) setNatural(width > 0 && height > 0 ? {width, height} : 'failed');
       },
       () => {
-        if (!cancelled) setNatural('failed');
+        if (!cancelled) setNatural(prev => prev ?? 'failed');
       },
     );
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      clearTimeout(fallback);
+    };
   }, [uri]);
 
   const fileName = suggestedName || suggestedImageName(uri);
-  let imgW = 0;
-  let imgH = 0;
-  if (natural === 'failed') {
-    imgW = Math.round(viewport.width * 0.6);
-    imgH = Math.round(viewport.height * 0.6);
-  } else if (natural) {
+  let imgW = Math.round(viewport.width * 0.6);
+  let imgH = Math.round(viewport.height * 0.6);
+  if (natural && natural !== 'failed') {
     const divisor = natural.width > viewport.width ? 2 : (PixelRatio.get() || 1);
     const baseW = natural.width / divisor;
     const baseH = natural.height / divisor;
@@ -112,19 +163,34 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
   }, [uri, fileName]);
 
   const openMenu = useCallback(() => {
-    measure(imageRef).then(rect => setMenuAnchor({x: rect.x + rect.width / 2 - 80, y: rect.y + 12, width: 1, height: 1}));
-  }, []);
+    openImageContextMenu({
+      uri,
+      suggestedName: fileName,
+      onCopy,
+      onSave,
+      onFallback: () => {
+        measure(imageRef).then(rect => setMenuAnchor({x: rect.x + rect.width / 2 - 80, y: rect.y + 12, width: 1, height: 1}));
+      },
+    });
+  }, [uri, fileName, onCopy, onSave]);
 
   return <>
     <Backdrop label="Close image preview" onPress={onClose} style={{backgroundColor: colors.backdrop}} />
-    {natural ? <View pointerEvents="box-none" style={styles.wrap}>
+    <View pointerEvents="box-none" style={[styles.wrap, !natural && styles.hidden]}>
       <View pointerEvents="box-none" style={styles.stage}>
         <View pointerEvents="none" style={styles.sideSpacer} />
         <View ref={imageRef} collapsable={false} style={styles.imageFrame}>
           <Pressable focusable={false}
             onPress={event => { if (isControlClick(event)) openMenu(); }}
             {...secondaryProps(openMenu)}>
-            <Image source={{uri}} style={{width: imgW, height: imgH}} resizeMode="contain" />
+            <Image source={{uri}} style={{width: imgW, height: imgH}} resizeMode="contain"
+              onLoad={event => {
+                const src = event.nativeEvent?.source;
+                if (src && src.width > 0 && src.height > 0) {
+                  setNatural(prev => (prev && prev !== 'failed' ? prev : {width: src.width, height: src.height}));
+                }
+              }}
+              onError={() => setNatural(prev => prev ?? 'failed')} />
           </Pressable>
         </View>
         <View pointerEvents="box-none" style={styles.actions}>
@@ -142,7 +208,7 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
           </Hoverable>
         </View>
       </View>
-    </View> : null}
+    </View>
     {menuAnchor ? <ImageContextMenu anchor={menuAnchor} uri={uri} suggestedName={fileName} onClose={() => setMenuAnchor(null)} /> : null}
   </>;
 }
@@ -156,6 +222,7 @@ const BUTTON_SIZE = 32;
 
 const useStyles = themed(colors => StyleSheet.create({
   wrap: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
+  hidden: {opacity: 0},
   stage: {flexDirection: 'row', alignItems: 'flex-start', gap: 10},
   sideSpacer: {width: BUTTON_SIZE},
   imageFrame: {borderRadius: 10, backgroundColor: colors.menu, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,

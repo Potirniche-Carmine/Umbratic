@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {dot, folderInitials, homeOrder, inFolderOrder, jumpList, nextWaiting, outstanding, readable, since, summary} from '../../packages/app/src/attention.ts';
-import {draftOf, draftsVersion, hasDraft, keepDraft, subscribeDrafts} from '../../packages/app/src/drafts.ts';
+import {configureDraftSaver, draftOf, draftsVersion, flushDrafts, hasDraft, hydrateDrafts, keepDraft, markDraftCleared, subscribeDrafts} from '../../packages/app/src/drafts.ts';
 
 const workstream = (id, more = {}) => ({id, folderId: 'f1', name: id, team: {agents: []}, working: false, unread: 0, waiting: null, repliedAt: null, ...more});
 
@@ -111,4 +111,43 @@ test('a draft is kept in memory, and only gaining or losing one is told', () => 
   stop();
   keepDraft('w2', 'Unheard');
   assert.equal(told, 2);
+});
+
+test('draft persistence coalesces edits, skips unchanged writes, and preserves unsaved local drafts on hydrate', async () => {
+  const writes = [];
+  configureDraftSaver((id, body) => { writes.push({id, body}); });
+  try {
+    hydrateDrafts({a: 'Saved before restart', b: 'Also saved'}, new Set(['a', 'b']));
+    assert.equal(draftOf('a'), 'Saved before restart');
+    assert.equal(draftOf('b'), 'Also saved');
+    assert.equal(writes.length, 0);
+
+    // Re-keeping the exact hydrated value does not mark dirty or write to SQLite.
+    keepDraft('a', 'Saved before restart');
+    await flushDrafts();
+    assert.equal(writes.length, 0);
+
+    // Rapid edits coalesce into one write on flush.
+    keepDraft('a', 'One');
+    keepDraft('a', 'One two');
+    keepDraft('a', 'One two three');
+    // Re-hydrating before flush must not clobber the unsaved local edit.
+    hydrateDrafts({a: 'Saved before restart', b: 'Also saved'}, new Set(['a', 'b']));
+    assert.equal(draftOf('a'), 'One two three');
+    await flushDrafts();
+    assert.deepEqual(writes, [{id: 'a', body: 'One two three'}]);
+
+    // Clearing via markDraftCleared avoids an extra setDraft write on send.
+    markDraftCleared('a');
+    assert.equal(draftOf('a'), '');
+    keepDraft('a', '');
+    await flushDrafts();
+    assert.equal(writes.length, 1);
+
+    // Removing a workstream from liveIds prunes its draft.
+    hydrateDrafts({}, new Set(['a']));
+    assert.equal(draftOf('b'), '');
+  } finally {
+    configureDraftSaver(null);
+  }
 });

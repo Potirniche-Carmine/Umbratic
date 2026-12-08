@@ -15,6 +15,89 @@ static ReactContext windowContext;
 static std::vector<std::string> shortcuts;
 static bool recordingShortcut{};
 static std::vector<std::string> typingShortcuts;
+static std::atomic<bool> terminateAcked{false};
+
+static std::vector<uint8_t> DecodeBase64(std::string_view input) {
+  std::vector<uint8_t> out;
+  out.reserve(input.size() * 3 / 4);
+  uint32_t buf = 0;
+  int bits = 0;
+  for (unsigned char ch : input) {
+    uint32_t val = 0;
+    if (ch >= 'A' && ch <= 'Z') val = ch - 'A';
+    else if (ch >= 'a' && ch <= 'z') val = ch - 'a' + 26;
+    else if (ch >= '0' && ch <= '9') val = ch - '0' + 52;
+    else if (ch == '+') val = 62;
+    else if (ch == '/') val = 63;
+    else continue;
+    buf = (buf << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFF));
+    }
+  }
+  return out;
+}
+
+static std::string PercentDecode(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < input.size(); ++i) {
+    if (input[i] == '%' && i + 2 < input.size()) {
+      int hi = hex(input[i + 1]), lo = hex(input[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(input[i]);
+  }
+  return out;
+}
+
+static bool ReadImageSource(std::string const& uriOrPath, std::vector<uint8_t>& outBytes, std::string& outExt) {
+  outBytes.clear();
+  outExt = "png";
+  if (uriOrPath.empty()) return false;
+  if (uriOrPath.rfind("data:", 0) == 0) {
+    auto comma = uriOrPath.find(',');
+    if (comma == std::string::npos) return false;
+    auto header = uriOrPath.substr(0, comma);
+    std::string lower = header;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.find("image/jpeg") != std::string::npos || lower.find("image/jpg") != std::string::npos) outExt = "jpg";
+    else if (lower.find("image/webp") != std::string::npos) outExt = "webp";
+    else if (lower.find("image/gif") != std::string::npos) outExt = "gif";
+    else outExt = "png";
+    std::string_view payload(uriOrPath.data() + comma + 1, uriOrPath.size() - comma - 1);
+    if (lower.find(";base64") != std::string::npos) {
+      outBytes = DecodeBase64(payload);
+    } else {
+      auto decoded = PercentDecode(payload);
+      outBytes.assign(decoded.begin(), decoded.end());
+    }
+    return !outBytes.empty();
+  }
+  std::string path = uriOrPath;
+  if (path.rfind("file:///", 0) == 0) path = PercentDecode(path.substr(8));
+  else if (path.rfind("file://", 0) == 0) path = PercentDecode(path.substr(7));
+  auto fsPath = std::filesystem::path(to_hstring(path).c_str());
+  std::ifstream file(fsPath, std::ios::binary);
+  if (!file) return false;
+  outBytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+  auto ext = fsPath.extension().string();
+  if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
+  if (!ext.empty()) outExt = ext;
+  return !outBytes.empty();
+}
 
 static std::wstring Environment(wchar_t const* key) {
   auto size = GetEnvironmentVariableW(key, nullptr, 0);
@@ -134,15 +217,156 @@ void UmbraticWindowModule::SetKeepAwake(bool awake) noexcept {
   });
 }
 
+void UmbraticWindowModule::ShowContextMenu(JSValueArray items, ReactPromise<JSValue> promise) noexcept {
+  struct Entry { bool separator; std::string id; std::wstring label; bool disabled; };
+  std::vector<Entry> entries;
+  for (auto const& raw : items) {
+    if (raw.Type() != JSValueType::Object) continue;
+    auto const& obj = raw.AsObject();
+    if (auto it = obj.find("separator"); it != obj.end() && it->second.Type() == JSValueType::Boolean && it->second.AsBoolean()) {
+      entries.push_back({true, {}, {}, false});
+      continue;
+    }
+    auto idIt = obj.find("id");
+    auto labelIt = obj.find("label");
+    if (idIt == obj.end() || labelIt == obj.end() || idIt->second.Type() != JSValueType::String || labelIt->second.Type() != JSValueType::String) continue;
+    bool disabled = false;
+    if (auto disIt = obj.find("disabled"); disIt != obj.end() && disIt->second.Type() == JSValueType::Boolean) disabled = disIt->second.AsBoolean();
+    entries.push_back({false, idIt->second.AsString(), std::wstring(to_hstring(labelIt->second.AsString())), disabled});
+  }
+  context.UIDispatcher().Post([entries = std::move(entries), promise]() mutable {
+    if (!mainWindow || entries.empty()) {
+      promise.Resolve(JSValue::Null.Copy());
+      return;
+    }
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+      promise.Resolve(JSValue::Null.Copy());
+      return;
+    }
+    std::vector<std::string> ids;
+    for (auto const& entry : entries) {
+      if (entry.separator) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+      } else {
+        ids.push_back(entry.id);
+        UINT cmd = static_cast<UINT>(ids.size());
+        AppendMenuW(menu, MF_STRING | (entry.disabled ? MF_GRAYED : 0), cmd, entry.label.c_str());
+      }
+    }
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(mainWindow);
+    UINT chosen = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, mainWindow, nullptr);
+    DestroyMenu(menu);
+    if (chosen >= 1 && chosen <= ids.size()) {
+      promise.Resolve(JSValue(ids[chosen - 1]));
+    } else {
+      promise.Resolve(JSValue::Null.Copy());
+    }
+  });
+}
+
+void UmbraticWindowModule::CopyImage(std::string uriOrPath, ReactPromise<bool> promise) noexcept {
+  std::vector<uint8_t> bytes;
+  std::string ext;
+  if (!ReadImageSource(uriOrPath, bytes, ext)) {
+    promise.Resolve(false);
+    return;
+  }
+  context.UIDispatcher().Post([bytes = std::move(bytes), promise]() {
+    if (!OpenClipboard(mainWindow)) {
+      promise.Resolve(false);
+      return;
+    }
+    EmptyClipboard();
+    UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+    bool ok = false;
+    if (mem) {
+      void* dst = GlobalLock(mem);
+      if (dst) {
+        memcpy(dst, bytes.data(), bytes.size());
+        GlobalUnlock(mem);
+        ok = SetClipboardData(pngFmt, mem) != nullptr;
+      }
+      if (!ok) GlobalFree(mem);
+    }
+    CloseClipboard();
+    promise.Resolve(ok);
+  });
+}
+
+void UmbraticWindowModule::SaveImage(std::string uriOrPath, std::string suggestedName, ReactPromise<bool> promise) noexcept {
+  std::vector<uint8_t> bytes;
+  std::string ext;
+  if (!ReadImageSource(uriOrPath, bytes, ext)) {
+    promise.Resolve(false);
+    return;
+  }
+  context.UIDispatcher().Post([bytes = std::move(bytes), ext = std::move(ext), suggestedName = std::move(suggestedName), promise]() {
+    com_ptr<IFileSaveDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+      promise.Resolve(false);
+      return;
+    }
+    std::string fileName = suggestedName.empty() ? ("image." + ext) : suggestedName;
+    dialog->SetFileName(to_hstring(fileName).c_str());
+    dialog->SetDefaultExtension(to_hstring(ext).c_str());
+    if (FAILED(dialog->Show(mainWindow))) {
+      promise.Resolve(false);
+      return;
+    }
+    com_ptr<IShellItem> item;
+    if (FAILED(dialog->GetResult(&item))) {
+      promise.Resolve(false);
+      return;
+    }
+    PWSTR rawPath{};
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) || !rawPath) {
+      promise.Resolve(false);
+      return;
+    }
+    std::filesystem::path target(rawPath);
+    CoTaskMemFree(rawPath);
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      promise.Resolve(false);
+      return;
+    }
+    out.write(reinterpret_cast<char const*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    promise.Resolve(out.good());
+  });
+}
+
+void UmbraticWindowModule::AckTerminate() noexcept {
+  terminateAcked.store(true);
+}
+
 void NotifyWindowState(bool maximized) {
   if (windowContext.Handle()) {
     windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticWindowState", JSValueObject{{"maximized", maximized}});
   }
 }
 
-void NotifyWindowActive() {
+void NotifyWindowActive(bool active) {
   if (windowContext.Handle()) {
-    windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticWindowState", JSValueObject{{"active", true}});
+    windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticWindowState", JSValueObject{{"active", active}});
+  }
+}
+
+void NotifyWillTerminate() {
+  if (!windowContext.Handle()) return;
+  terminateAcked.store(false);
+  windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticWillTerminate", JSValueObject{});
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  MSG msg{};
+  while (!terminateAcked.load() && std::chrono::steady_clock::now() < deadline) {
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+    if (!terminateAcked.load()) Sleep(10);
   }
 }
 
@@ -170,6 +394,7 @@ bool HandleShortcut(MSG const& message) {
     case VK_OEM_1: key = ";"; break;
     case VK_OEM_2: key = "/"; break;
     case VK_OEM_4: key = "["; break;
+    case VK_OEM_5: key = "\\"; break;
     case VK_OEM_6: key = "]"; break;
     case VK_OEM_7: key = "'"; break;
     case VK_OEM_MINUS: key = "-"; break;

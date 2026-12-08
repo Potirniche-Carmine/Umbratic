@@ -12,6 +12,24 @@ static IOPMAssertionID UmbraticSleepAssertion = kIOPMNullAssertionID;
 static id UmbraticSleepActivity = nil;
 static NSString *UmbraticLidSentinelPath = nil;
 static BOOL UmbraticLidBusy = NO;
+static BOOL UmbraticTerminateAcked = NO;
+
+@class UmbraticWindow;
+static __weak UmbraticWindow *UmbraticActiveWindowModule = nil;
+
+@interface UmbraticMenuActionTarget : NSObject
+@property (nonatomic, copy) NSString *chosenId;
+- (void)choose:(NSMenuItem *)sender;
+@end
+
+@implementation UmbraticMenuActionTarget
+- (void)choose:(NSMenuItem *)sender
+{
+  if ([sender.representedObject isKindOfClass:NSString.class]) {
+    self.chosenId = (NSString *)sender.representedObject;
+  }
+}
+@end
 
 static NSString *UmbraticDataRoot(void)
 {
@@ -96,6 +114,9 @@ NSColor *UmbraticWindowBackground(void)
   NSRect _dragRegion;
   id _keyMonitor;
   id _cursorMonitor;
+  id _resignKeyObserver;
+  id _becomeKeyObserver;
+  BOOL _observing;
   NSCursor *_lockedCursor;
   BOOL _cursorReassertPending;
   NSSet<NSString *> *_shortcuts;
@@ -110,7 +131,30 @@ RCT_EXPORT_MODULE(UmbraticWindow)
 // Every method touches AppKit.
 - (dispatch_queue_t)methodQueue { return dispatch_get_main_queue(); }
 
-- (NSArray<NSString *> *)supportedEvents { return @[@"UmbraticShortcut"]; }
+- (NSArray<NSString *> *)supportedEvents { return @[@"UmbraticShortcut", @"UmbraticWindowState", @"UmbraticWillTerminate"]; }
+
+- (instancetype)init
+{
+  if ((self = [super init])) {
+    UmbraticActiveWindowModule = self;
+  }
+  return self;
+}
+
+- (void)notifyWillTerminate
+{
+  if (!_observing) {
+    UmbraticTerminateAcked = YES;
+    return;
+  }
+  UmbraticTerminateAcked = NO;
+  [self sendEventWithName:@"UmbraticWillTerminate" body:@{}];
+}
+
+RCT_EXPORT_METHOD(ackTerminate)
+{
+  UmbraticTerminateAcked = YES;
+}
 
 #pragma mark - Dragging
 
@@ -163,8 +207,34 @@ RCT_EXPORT_METHOD(setDragRegion:(double)x y:(double)y width:(double)width height
 // with the field's text, which may be newer than its last change event.
 - (void)startObserving
 {
-  if (_keyMonitor) return;
+  _observing = YES;
+  UmbraticActiveWindowModule = self;
   __weak UmbraticWindow *weakSelf = self;
+  if (!_resignKeyObserver) {
+    _resignKeyObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification
+                                                                         object:nil
+                                                                          queue:NSOperationQueue.mainQueue
+                                                                     usingBlock:^(NSNotification *note) {
+      UmbraticWindow *strongSelf = weakSelf;
+      if (!strongSelf || !strongSelf->_observing) return;
+      if (note.object == NSApp.mainWindow) {
+        [strongSelf sendEventWithName:@"UmbraticWindowState" body:@{@"active": @NO}];
+      }
+    }];
+  }
+  if (!_becomeKeyObserver) {
+    _becomeKeyObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification
+                                                                         object:nil
+                                                                          queue:NSOperationQueue.mainQueue
+                                                                     usingBlock:^(NSNotification *note) {
+      UmbraticWindow *strongSelf = weakSelf;
+      if (!strongSelf || !strongSelf->_observing) return;
+      if (note.object == NSApp.mainWindow) {
+        [strongSelf sendEventWithName:@"UmbraticWindowState" body:@{@"active": @YES}];
+      }
+    }];
+  }
+  if (_keyMonitor) return;
   _keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
     UmbraticWindow *strongSelf = weakSelf;
     if (!strongSelf || !NSApp.isActive || event.window != NSApp.keyWindow || event.modifierFlags & NSEventModifierFlagControl) return event;
@@ -196,9 +266,18 @@ RCT_EXPORT_METHOD(setDragRegion:(double)x y:(double)y width:(double)width height
 
 - (void)stopObserving
 {
+  _observing = NO;
   if (_keyMonitor) {
     [NSEvent removeMonitor:_keyMonitor];
     _keyMonitor = nil;
+  }
+  if (_resignKeyObserver) {
+    [NSNotificationCenter.defaultCenter removeObserver:_resignKeyObserver];
+    _resignKeyObserver = nil;
+  }
+  if (_becomeKeyObserver) {
+    [NSNotificationCenter.defaultCenter removeObserver:_becomeKeyObserver];
+    _becomeKeyObserver = nil;
   }
 }
 
@@ -366,42 +445,121 @@ RCT_EXPORT_METHOD(scrollCaretIntoView)
   });
 }
 
+#pragma mark - Context Menu
+
+RCT_EXPORT_METHOD(showContextMenu:(NSArray<NSDictionary *> *)items resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSWindow *window = NSApp.keyWindow ?: NSApp.mainWindow;
+    NSView *view = window.contentView;
+    if (!window || !view || !items.count) {
+      resolve(NSNull.null);
+      return;
+    }
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    UmbraticMenuActionTarget *target = [UmbraticMenuActionTarget new];
+    for (id raw in items) {
+      if (![raw isKindOfClass:NSDictionary.class]) continue;
+      NSDictionary *entry = (NSDictionary *)raw;
+      if ([entry[@"separator"] boolValue]) {
+        [menu addItem:NSMenuItem.separatorItem];
+        continue;
+      }
+      NSString *itemId = [entry[@"id"] isKindOfClass:NSString.class] ? (NSString *)entry[@"id"] : nil;
+      NSString *label = [entry[@"label"] isKindOfClass:NSString.class] ? (NSString *)entry[@"label"] : nil;
+      if (!itemId.length || !label.length) continue;
+      NSMenuItem *menuItem = [[NSMenuItem alloc] initWithTitle:label action:@selector(choose:) keyEquivalent:@""];
+      menuItem.target = target;
+      menuItem.representedObject = itemId;
+      menuItem.enabled = ![entry[@"disabled"] boolValue];
+      if ([entry[@"destructive"] boolValue] && menuItem.enabled) {
+        menuItem.attributedTitle = [[NSAttributedString alloc] initWithString:label attributes:@{
+          NSFontAttributeName: [NSFont menuFontOfSize:0],
+          NSForegroundColorAttributeName: NSColor.systemRedColor,
+        }];
+      }
+      [menu addItem:menuItem];
+    }
+    if (!menu.itemArray.count) {
+      resolve(NSNull.null);
+      return;
+    }
+    [self clearCursorLock];
+    NSPoint screenPoint = NSEvent.mouseLocation;
+    NSPoint windowPoint = [window convertPointFromScreen:screenPoint];
+    NSPoint viewPoint = [view convertPoint:windowPoint fromView:nil];
+    [menu popUpMenuPositioningItem:nil atLocation:viewPoint inView:view];
+    resolve(target.chosenId ?: (id)NSNull.null);
+  });
+}
+
 #pragma mark - Images
+
+static NSString *UmbraticDetectImageExt(NSData *data)
+{
+  if (data.length < 4) return nil;
+  const uint8_t *b = (const uint8_t *)data.bytes;
+  if (data.length >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return @"png";
+  if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return @"jpg";
+  if (b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') return @"gif";
+  if (data.length >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return @"webp";
+  if ((b[0] == 'I' && b[1] == 'I' && b[2] == 0x2A && b[3] == 0x00) || (b[0] == 'M' && b[1] == 'M' && b[2] == 0x00 && b[3] == 0x2A)) return @"tiff";
+  if (b[0] == 'B' && b[1] == 'M') return @"bmp";
+  return nil;
+}
 
 static NSData *UmbraticReadImageSource(NSString *uriOrPath, NSString **outExt)
 {
   if (!uriOrPath.length) return nil;
+  NSData *data = nil;
+  NSString *hintExt = nil;
   if ([uriOrPath hasPrefix:@"data:"]) {
     NSRange comma = [uriOrPath rangeOfString:@","];
     if (comma.location == NSNotFound) return nil;
     NSString *header = [uriOrPath substringToIndex:comma.location].lowercaseString;
     NSString *payload = [uriOrPath substringFromIndex:comma.location + 1];
-    if (outExt) {
-      if ([header containsString:@"image/jpeg"] || [header containsString:@"image/jpg"]) *outExt = @"jpg";
-      else if ([header containsString:@"image/webp"]) *outExt = @"webp";
-      else if ([header containsString:@"image/gif"]) *outExt = @"gif";
-      else *outExt = @"png";
-    }
+    if ([header containsString:@"image/jpeg"] || [header containsString:@"image/jpg"]) hintExt = @"jpg";
+    else if ([header containsString:@"image/webp"]) hintExt = @"webp";
+    else if ([header containsString:@"image/gif"]) hintExt = @"gif";
+    else if ([header containsString:@"image/tiff"] || [header containsString:@"image/tif"]) hintExt = @"tiff";
+    else if ([header containsString:@"image/bmp"]) hintExt = @"bmp";
+    else hintExt = @"png";
     if ([header containsString:@";base64"]) {
-      return [[NSData alloc] initWithBase64EncodedString:payload options:NSDataBase64DecodingIgnoreUnknownCharacters];
-    }
-    NSString *decoded = [payload stringByRemovingPercentEncoding];
-    return [decoded dataUsingEncoding:NSUTF8StringEncoding];
-  }
-  NSString *path = uriOrPath;
-  if ([uriOrPath hasPrefix:@"file://"]) {
-    NSURL *url = [NSURL URLWithString:uriOrPath];
-    if (url.isFileURL && url.path.length) {
-      path = url.path;
+      data = [[NSData alloc] initWithBase64EncodedString:payload options:NSDataBase64DecodingIgnoreUnknownCharacters];
     } else {
-      path = [[uriOrPath substringFromIndex:7] stringByRemovingPercentEncoding] ?: [uriOrPath substringFromIndex:7];
+      NSString *decoded = [payload stringByRemovingPercentEncoding];
+      data = [decoded dataUsingEncoding:NSUTF8StringEncoding];
     }
+  } else {
+    NSString *path = uriOrPath;
+    if ([uriOrPath hasPrefix:@"file://"]) {
+      NSString *raw = [uriOrPath substringFromIndex:7];
+      NSString *decoded = [raw stringByRemovingPercentEncoding] ?: raw;
+      if ([NSFileManager.defaultManager fileExistsAtPath:decoded]) {
+        path = decoded;
+      } else {
+        NSURL *url = [NSURL URLWithString:uriOrPath];
+        if (url.isFileURL && url.path.length) path = url.path;
+        else path = decoded;
+      }
+    }
+    NSString *ext = path.pathExtension.lowercaseString;
+    hintExt = ext.length ? ext : @"png";
+    data = [NSData dataWithContentsOfFile:path];
   }
   if (outExt) {
-    NSString *ext = path.pathExtension.lowercaseString;
-    *outExt = ext.length ? ext : @"png";
+    *outExt = UmbraticDetectImageExt(data) ?: (hintExt.length ? hintExt : @"png");
   }
-  return [NSData dataWithContentsOfFile:path];
+  return data;
+}
+
+static NSData *UmbraticConvertToPNG(NSImage *image)
+{
+  NSData *tiffData = image.TIFFRepresentation;
+  if (!tiffData.length) return nil;
+  NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+  return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
 
 RCT_EXPORT_METHOD(copyImage:(NSString *)uriOrPath resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
@@ -417,12 +575,8 @@ RCT_EXPORT_METHOD(copyImage:(NSString *)uriOrPath resolver:(RCTPromiseResolveBlo
     reject(@"invalid_image", @"Could not decode the image.", nil);
     return;
   }
-  NSData *pngData = [ext isEqualToString:@"png"] ? data : nil;
+  NSData *pngData = [ext isEqualToString:@"png"] ? data : UmbraticConvertToPNG(image);
   NSData *tiffData = image.TIFFRepresentation;
-  if (!pngData && tiffData.length) {
-    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
-    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-  }
   NSPasteboard *pb = NSPasteboard.generalPasteboard;
   [pb clearContents];
   NSPasteboardItem *item = [NSPasteboardItem new];
@@ -443,13 +597,21 @@ RCT_EXPORT_METHOD(saveImage:(NSString *)uriOrPath suggestedName:(NSString *)sugg
     reject(@"not_found", @"Could not read the image.", nil);
     return;
   }
+  // Pasted clipboard images on macOS are often TIFF; transcode TIFF/BMP to PNG when saving as `.png` (the default).
+  NSString *saveExt = ([ext isEqualToString:@"tiff"] || [ext isEqualToString:@"bmp"]) ? @"png" : ext;
+  NSData *payload = data;
+  if ([saveExt isEqualToString:@"png"] && ![ext isEqualToString:@"png"]) {
+    NSImage *image = [[NSImage alloc] initWithData:data];
+    NSData *pngData = image ? UmbraticConvertToPNG(image) : nil;
+    if (pngData.length) payload = pngData;
+  }
   NSSavePanel *panel = [NSSavePanel savePanel];
   panel.canCreateDirectories = YES;
   NSString *trimmed = [suggestedName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
   if (trimmed.length) {
-    panel.nameFieldStringValue = trimmed.pathExtension.length ? trimmed : [trimmed stringByAppendingPathExtension:ext ?: @"png"];
+    panel.nameFieldStringValue = trimmed.pathExtension.length ? trimmed : [trimmed stringByAppendingPathExtension:saveExt ?: @"png"];
   } else {
-    panel.nameFieldStringValue = [@"image" stringByAppendingPathExtension:ext ?: @"png"];
+    panel.nameFieldStringValue = [@"image" stringByAppendingPathExtension:saveExt ?: @"png"];
   }
   void (^finish)(NSModalResponse) = ^(NSModalResponse response) {
     if (response != NSModalResponseOK || !panel.URL) {
@@ -457,7 +619,7 @@ RCT_EXPORT_METHOD(saveImage:(NSString *)uriOrPath suggestedName:(NSString *)sugg
       return;
     }
     NSError *err = nil;
-    if ([data writeToURL:panel.URL options:NSDataWritingAtomic error:&err]) {
+    if ([payload writeToURL:panel.URL options:NSDataWritingAtomic error:&err]) {
       resolve(@(YES));
     } else {
       reject(@"io", err.localizedDescription ?: @"Could not save the image.", err);
@@ -608,3 +770,15 @@ RCT_EXPORT_METHOD(setKeepAwakeLidClosed:(BOOL)enabled resolver:(RCTPromiseResolv
 }
 
 @end
+
+// Called from AppDelegate applicationWillTerminate: so JS flushes any unsaved prompt drafts to SQLite before shutdown.
+void UmbraticFlushBeforeTerminate(void)
+{
+  UmbraticWindow *module = UmbraticActiveWindowModule;
+  if (!module) return;
+  [module notifyWillTerminate];
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.35];
+  while (!UmbraticTerminateAcked && [deadline timeIntervalSinceNow] > 0) {
+    [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  }
+}
