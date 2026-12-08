@@ -425,7 +425,7 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
         ProviderId::Claude => {
             let efforts = || ["low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec();
             Some(
-                [("opus", "Opus"), ("fable", "Fable"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                [("opus", "Opus 5.5"), ("fable", "Fable"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
                     .iter()
                     .map(|(id, label)| model(id, label, efforts(), None))
                     .collect(),

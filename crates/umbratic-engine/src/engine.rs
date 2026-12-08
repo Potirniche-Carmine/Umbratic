@@ -422,7 +422,18 @@ impl Engine {
     }
 
     fn snapshot(&self) -> Answer<Snapshot> {
-        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        let mut data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        // Guarantee every folder always has at least one workstream ("Default"), even for databases saved before this rule.
+        let mut repaired = false;
+        for folder in &data.folders {
+            if !data.workstreams.iter().any(|workstream| workstream.folder_id == folder.id) {
+                self.store.add_workstream(&folder.id, "Default", &self.first_team()?)?;
+                repaired = true;
+            }
+        }
+        if repaired {
+            data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        }
         let working: HashSet<String> = held(&self.runs).keys().cloned().collect();
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
@@ -692,10 +703,19 @@ impl Engine {
             }
             "workstreams.remove" => {
                 let id: String = given(params, "id")?;
+                let removed = self.store.workstream(&id).ok();
                 self.stop(&id, false).await;
                 held(&self.contexts).remove(&id);
                 held(&self.handoffs).remove(&id);
                 self.store.remove_workstream(&id)?;
+                // Always keep at least one workstream in a folder: if the last one was removed, recreate "Default".
+                if let Some(removed) = removed {
+                    let remaining = self.store.workstreams()?.into_iter().any(|item| item.folder_id == removed.folder_id);
+                    if !remaining && self.store.folder(&removed.folder_id).is_ok() {
+                        let fallback_id = self.store.add_workstream(&removed.folder_id, "Default", &self.first_team()?)?;
+                        let _ = self.store.set_setting(CURRENT, &fallback_id);
+                    }
+                }
                 self.changed();
                 Ok(Value::Null)
             }
@@ -2634,5 +2654,29 @@ mod tests {
         assert_eq!(engine.initial_theme(), crate::model::Theme::System);
         engine.call("settings.set", &json!({"theme": "dark"})).await.unwrap();
         assert_eq!(engine.initial_theme(), crate::model::Theme::Dark);
+    }
+
+    #[tokio::test]
+    async fn removing_last_workstream_recreates_default() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        let folder = engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let folder_id = folder["id"].as_str().unwrap().to_owned();
+        let snap1 = engine.call("snapshot", &json!({})).await.unwrap();
+        let first_id = snap1["workstreams"][0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(snap1["workstreams"][0]["name"], "Default");
+
+        // Remove the only workstream: a fresh "Default" workstream is created immediately so the folder is never empty.
+        engine.call("workstreams.remove", &json!({"id": first_id})).await.unwrap();
+        let snap2 = engine.call("snapshot", &json!({})).await.unwrap();
+        let in_folder: Vec<&Value> = snap2["workstreams"].as_array().unwrap().iter().filter(|w| w["folderId"] == folder_id).collect();
+        assert_eq!(in_folder.len(), 1);
+        assert_eq!(in_folder[0]["name"], "Default");
+        assert_ne!(in_folder[0]["id"], first_id);
     }
 }

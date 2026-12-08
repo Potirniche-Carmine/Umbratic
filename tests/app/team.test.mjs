@@ -5,7 +5,7 @@ import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkin
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
 const providers = [
-  provider('claude', [{id: 'opus', label: 'Opus', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
+  provider('claude', [{id: 'opus', label: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
   provider('antigravity', [{id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-plain', label: 'Gemini 4 Plain', efforts: []}]),
   provider('codex', [{id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: ['medium', 'high']}]),
   provider('grok', [{id: 'grok-4.7', label: 'grok-4.7', efforts: ['low', 'medium', 'high']}]),
@@ -37,7 +37,7 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'}, providers), []);
   assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt', effort: 'default'}, providers), []);
   assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'opus', effort: 'medium'});
-  assert.equal(agentModelName({...agent('lead', 'lead', 'claude', 'opus', 'xhigh'), name: 'Claude'}, providers), 'Claude Opus');
+  assert.equal(agentModelName({...agent('lead', 'lead', 'claude', 'opus', 'xhigh'), name: 'Claude'}, providers), 'Claude Opus 5.5');
   assert.equal(agentModelName({...agent('worker-1', 'worker', 'antigravity', 'gemini-4-hydrogen', 'high'), name: 'Antigravity'}, providers), 'Gemini 4 Hydrogen');
   assert.equal(agentModelName({...agent('worker-2', 'worker', 'antigravity', 'default', 'default'), name: 'Antigravity'}, []), 'Gemini');
   assert.equal(agentModelName({...agent('worker-3', 'worker', 'codex', 'gpt-6.2-sol', 'high'), name: 'Codex'}, providers), 'GPT-6.2 Sol');

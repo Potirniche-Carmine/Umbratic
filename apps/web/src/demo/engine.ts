@@ -352,9 +352,14 @@ export class Engine {
       }
       case 'workstreams.remove': {
         const {id} = params as Methods['workstreams.remove']['params'];
-        this.find(id).timers.forEach(clearTimeout);
+        const removed = this.find(id);
+        removed.timers.forEach(clearTimeout);
         this.workstreams = this.workstreams.filter(item => item.id !== id);
         if (this.current === id) this.current = null;
+        if (!this.workstreams.some(item => item.folderId === removed.folderId)) {
+          const fallback = this.add(this.id('workstream'), removed.folderId, 'Default', this.automatic('codex'));
+          this.current = fallback.id;
+        }
         this.changed();
         return null;
       }
