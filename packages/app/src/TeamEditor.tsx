@@ -213,7 +213,7 @@ const Select = memo(function Select({label, value, options, onChange, style, men
       <Icon name="chevronDown" color={colors.secondary} size={12} stroke={2} />
     </Hoverable>
     {anchor && <Portal><SelectMenuBody anchor={anchor} width={Math.max(anchor.width, menu)}
-      above={(anchor.y - viewport.offsetY) + anchor.height + 4 + height > viewport.height - 8}
+      above={anchor.y + anchor.height + 4 + height > viewport.height - 8}
       label={label} value={value} options={options} onSelect={onChange} onClose={close} /></Portal>}
   </View>;
 });

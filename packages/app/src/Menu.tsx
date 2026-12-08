@@ -1,27 +1,13 @@
-import React, {memo, useMemo, useState, type ReactNode, type RefObject} from 'react';
+import React, {memo, useMemo, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type StyleProp, type ViewStyle} from 'react-native';
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
 import {hoverProps, secondaryProps, useCursorOver, useSuspendDragRegion} from './host';
 import {Icon, type IconName} from './Icon';
-import {Portal, useViewport} from './Portal';
+import {Portal, useViewport, type Rect} from './Portal';
 
-export type Rect = {x: number; y: number; width: number; height: number};
-
-/** Where a view is in the window, for a popover to open beside it. */
-export function measure(ref: RefObject<View | null>): Promise<Rect> {
-  return new Promise(resolve => {
-    const node = ref.current as (View & {measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void}) | null;
-    if (!node || typeof node.measureInWindow !== 'function') { resolve({x: 0, y: 0, width: 0, height: 0}); return; }
-    node.measureInWindow((x, y, width, height) => resolve({
-      x: Number.isFinite(x) ? x : 0,
-      y: Number.isFinite(y) ? y : 0,
-      width: Number.isFinite(width) ? width : 0,
-      height: Number.isFinite(height) ? height : 0,
-    }));
-  });
-}
+export {measure, type Rect} from './Portal';
 
 /**
  * All of the window behind what is open over it: a click there closes that, the title-bar drag band steps aside so
@@ -50,8 +36,7 @@ export function PopoverSheet({anchor, width, above, left: placeLeft, offset = 8,
   const styles = useStyles();
   const viewport = useViewport();
   useEscape(onClose, !passive);
-  const ax = anchor.x - viewport.offsetX;
-  const ay = anchor.y - viewport.offsetY;
+  const {x: ax, y: ay} = anchor;
   const clampedWidth = Math.min(width, Math.max(180, viewport.width - 16));
   const left = placeLeft
     ? Math.max(8, Math.min(ax - offset - clampedWidth, Math.max(8, viewport.width - clampedWidth - 8)))
