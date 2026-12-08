@@ -183,6 +183,7 @@ export function useEngine(props: EngineProps | undefined) {
   /** Workstream teams changed on screen that the engine has not confirmed yet, keyed by workstream id. */
   const [pendingTeams, setPendingTeams] = useState<Record<string, {choice: TeamChoice; ticket: number}>>({});
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [teamError, setTeamError] = useState<string | null>(null);
   /** Cached plugins, connectors, and skills per provider, kept warm from the engine's staggered background preload. */
   const [extensionsByProvider, setExtensionsByProvider] = useState<Partial<Record<ProviderId, Extensions>>>({});
   const extensionsRef = useRef<Partial<Record<ProviderId, Extensions>>>({});
@@ -312,6 +313,11 @@ export function useEngine(props: EngineProps | undefined) {
     const timer = setTimeout(() => setSettingsError(null), 6000);
     return () => clearTimeout(timer);
   }, [settingsError]);
+  useEffect(() => {
+    if (!teamError) return;
+    const timer = setTimeout(() => setTeamError(null), 6000);
+    return () => clearTimeout(timer);
+  }, [teamError]);
 
   useEffect(() => {
     if (!engine) return;
@@ -467,8 +473,13 @@ export function useEngine(props: EngineProps | undefined) {
     renameWorkstream(id: string, name: string) { call('workstreams.rename', {id, name}).then(refresh, fail); },
     removeWorkstream(id: string) { call('workstreams.remove', {id}).then(refresh, fail); },
     setTeam(id: string, team: TeamChoice) {
+      if (snapshotRef.current?.workstreams.find(item => item.id === id)?.working) {
+        setTeamError('Wait for the team to finish before changing the team.');
+        return;
+      }
       const ticket = ++teamTicket.current;
       latestTeamTickets.current[id] = ticket;
+      setTeamError(null);
       setPendingTeams(state => ({...state, [id]: {choice: team, ticket}}));
       const clearPending = () => setPendingTeams(state => {
         if (state[id]?.ticket !== ticket) return state;
@@ -491,7 +502,7 @@ export function useEngine(props: EngineProps | undefined) {
         clearPending();
       }, cause => {
         clearPending();
-        fail(cause);
+        setTeamError(cause instanceof Error ? cause.message : String(cause));
       });
     },
     compactSession(id: string) {
@@ -547,6 +558,7 @@ export function useEngine(props: EngineProps | undefined) {
     /** Reads the markdown body of a single skill or command on demand. */
     readSkill(path: string) { return call('skills.read', {path}); },
     dismissError() { setError(null); },
+    dismissTeamError() { setTeamError(null); },
     /**
      * Shows the change at once and saves it. When the engine refuses, the change is taken back and the reason shown
      * beside the settings.
@@ -578,7 +590,7 @@ export function useEngine(props: EngineProps | undefined) {
 
   const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot: effectiveSnapshot, home, workstream, leadContext, folder, messages, loadingMessages, activity, error, settings, settingsError, reloads, extensionsByProvider, actions};
+  return {engine: !!engine, status, snapshot: effectiveSnapshot, home, workstream, leadContext, folder, messages, loadingMessages, activity, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions};
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;

@@ -963,8 +963,18 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
         ProviderId::Codex => {
             add(&["exec", "--json", "--skip-git-repo-check", "--color", "never", "-c", "approval_policy=\"never\""]);
             match turn.access {
-                Access::Read => add(&["--sandbox", "read-only"]),
-                Access::Auto => add(&["--sandbox", "workspace-write"]),
+                Access::Read => {
+                    add(&["--sandbox", "read-only"]);
+                    if turn.session.is_some() {
+                        add(&["-c", "sandbox_mode=\"read-only\""]);
+                    }
+                }
+                Access::Auto => {
+                    add(&["--sandbox", "workspace-write"]);
+                    if turn.session.is_some() {
+                        add(&["-c", "sandbox_mode=\"workspace-write\""]);
+                    }
+                }
                 Access::Full => add(&["--dangerously-bypass-approvals-and-sandbox"]),
             }
             if let Some(model) = model {
@@ -2527,7 +2537,11 @@ mod tests {
         );
         assert_eq!(
             line(turn(ProviderId::Codex, Access::Auto, Some("t-1"))),
-            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model m resume t-1 -"
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write -c sandbox_mode=\"workspace-write\" --model m resume t-1 -"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Codex, Access::Read, Some("t-1"))),
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox read-only -c sandbox_mode=\"read-only\" --model m resume t-1 -"
         );
         assert_eq!(
             line(turn(ProviderId::Codex, Access::Read, None)),

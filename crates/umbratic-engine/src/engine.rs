@@ -721,8 +721,11 @@ impl Engine {
             }
             "workstreams.setTeam" => {
                 let id: String = given(params, "id")?;
+                if held(&self.runs).contains_key(&id) {
+                    return Err("Wait for the team to finish before changing the team.".to_owned());
+                }
                 let mut team: TeamChoice = given(params, "team")?;
-                let kept = self.store.workstream(&id)?.team;
+                let kept = self.store.workstream_team(&id)?;
                 match (&kept.auto, &team.auto) {
                     // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
                     (Some(_), Some(_)) => {
@@ -746,6 +749,16 @@ impl Engine {
                     // Editing Custom seats directly: keep the person's seats and mark as customized.
                     (None, None) => {
                         team.customized = true;
+                    }
+                }
+                // Automatic teams and restored legacy custom seats may carry an empty or oversized backup worker list
+                // from an older database row; repair it rather than blocking Auto or Access edits.
+                if team.auto.is_some() || (kept.auto.is_some() && kept.customized) {
+                    if team.workers.is_empty() {
+                        let fallback = self.seated(&team, 1).workers.into_iter().next().unwrap_or_else(|| team.lead.clone());
+                        team.workers.push(fallback);
+                    } else if team.workers.len() > Settings::MOST_WORKERS {
+                        team.workers.truncate(Settings::MOST_WORKERS);
                     }
                 }
                 if team.workers.is_empty() || team.workers.len() > Settings::MOST_WORKERS {
@@ -1714,13 +1727,11 @@ impl Engine {
                     &briefed
                 }
             };
-            // Read the latest access so a running team picks up changes made in the team panel on its next turn.
-            let access = self.store.workstream(&context.workstream_id).map(|workstream| workstream.team.access).unwrap_or(context.access);
             let turn = Turn {
                 provider: agent.provider,
                 model: &agent.model,
                 effort,
-                access,
+                access: context.access,
                 folder: &context.folder,
                 session: session.as_deref(),
                 prompt,
@@ -2678,5 +2689,72 @@ mod tests {
         assert_eq!(in_folder.len(), 1);
         assert_eq!(in_folder[0]["name"], "Default");
         assert_ne!(in_folder[0]["id"], first_id);
+    }
+
+    #[tokio::test]
+    async fn set_team_locked_while_working_and_repairs_legacy_auto_workers() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+
+        // Simulate a legacy Auto row with an empty backup workers list: Auto speed/CLI & Access edits must still work.
+        let legacy = TeamChoice {
+            lead: crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
+            workers: Vec::new(),
+            reviewer: None,
+            access: Access::Auto,
+            auto: Some(crate::model::Auto::default()),
+            customized: false,
+        };
+        engine.store.set_team(&id, &legacy).unwrap();
+
+        let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
+        let edited = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": null, "access": "full", "auto": {"lead": "codex", "workers": null, "reviewer": null, "speed": "thorough"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited["team"]["access"], "full");
+        assert_eq!(edited["team"]["auto"]["speed"], "thorough");
+        assert_eq!(edited["team"]["auto"]["lead"], "codex");
+
+        // While the workstream has an active run, changing the team or access is refused.
+        let cancel = super::Arc::new(super::Notify::new());
+        let wait = cancel.clone();
+        let handle = tokio::spawn(async move { wait.notified().await });
+        held(&engine.runs).insert(
+            id.clone(),
+            super::Run { id: "run-1".to_owned(), task: handle, waiting: Vec::new(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
+        );
+        let refused = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": null, "access": "read", "auto": {"lead": "codex", "workers": null, "reviewer": null, "speed": "fast"}}}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused, "Wait for the team to finish before changing the team.");
+
+        // Once nobody is working, team & access edits succeed again immediately.
+        held(&engine.runs).remove(&id);
+        cancel.notify_waiters();
+        let allowed = engine
+            .call(
+                "workstreams.setTeam",
+                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": null, "access": "read", "auto": {"lead": "codex", "workers": null, "reviewer": null, "speed": "fast"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed["team"]["access"], "read");
+        assert_eq!(allowed["team"]["auto"]["speed"], "fast");
     }
 }

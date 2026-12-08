@@ -124,7 +124,7 @@ function sameNav(a: NavEntry | undefined, b: NavEntry): boolean {
 
 function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSettings: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const {status, snapshot, home: homeChosen, workstream, leadContext, folder, messages, loadingMessages, activity, error, settings, settingsError, reloads, extensionsByProvider, actions} = api;
+  const {status, snapshot, home: homeChosen, workstream, leadContext, folder, messages, loadingMessages, activity, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions} = api;
   const [connecting, setConnecting] = useState(false);
   /** A folder's or a workstream's menu is open. */
   const [menuOpen, setMenuOpen] = useState(false);
@@ -470,6 +470,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           leadActions={leadActions}
           onEnsureLeadActions={onEnsureLeadActions}
           onSend={actions.send} onStop={actions.stop} onSetTeam={onSetTeam} onTeamEditor={onTeamEditor}
+          teamError={teamError} onClearTeamError={actions.dismissTeamError}
           showContext={settings.showContext}
           onCompact={onCompact} onNewSession={onNewSession}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />}

@@ -417,6 +417,19 @@ impl Store {
         Self::workstream_from(row)
     }
 
+    /// Reads only a workstream's stored team choice without scanning the messages table.
+    pub fn workstream_team(&self, id: &str) -> Result<TeamChoice> {
+        let db = self.read_lock();
+        let row: Option<(String, String)> = db
+            .prepare_cached("select name, team from workstreams where id = ?1")
+            .map_err(failed)?
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(failed)?;
+        let (name, raw) = row.ok_or_else(|| "That workstream no longer exists.".to_owned())?;
+        serde_json::from_str(&raw).map_err(|_| format!("The team of the workstream {name} could not be read."))
+    }
+
     /// Loads everything `Engine::snapshot` needs in a single lock acquisition, reusing the in-memory copy until
     /// any write invalidates it.
     pub fn snapshot_data(&self, settings_key: &str, current_key: &str) -> Result<Arc<SnapshotData>> {

@@ -367,6 +367,7 @@ export class Engine {
       case 'workstreams.setTeam': {
         const {id, team} = params as Methods['workstreams.setTeam']['params'];
         const kept = this.find(id);
+        if (kept.working) throw new Error('Wait for the team to finish before changing the team.');
         kept.team = this.team(team, kept.team);
         this.changed();
         return this.view(kept);

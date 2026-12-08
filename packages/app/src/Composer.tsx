@@ -53,6 +53,9 @@ export type ComposerProps = {
   savedWidth?: number | null;
   /** Called on drag release to persist the chosen horizontal width in SQLite Settings. */
   onSaveWidth?: (width: number) => void;
+  /** Error returned by the engine when a team change could not be applied. */
+  teamError?: string | null;
+  onClearTeamError?: () => void;
   /** The team editor or context menu opened or closed: while open, shortcuts are held. */
   onTeamEditor?: (open: boolean) => void;
 };
@@ -235,7 +238,7 @@ function PlusMenu(props: PlusMenuProps) {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   workstream, context, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, leadActions, onEnsureLeadActions, showContext, onCompact, onNewSession, savedWidth, onSaveWidth, onTeamEditor,
+  onPickFile, onPickFolder, leadActions, onEnsureLeadActions, showContext, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -700,7 +703,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     : ['Escape', {key: 'Enter', mod: true}, 'Enter', {key: 'Enter', shift: true}];
   const desktopKeys = desktop ? keyProps(wantedKeys, onKey) : {};
 
-  const closeTeam = useCallback(() => setTeamAnchor(null), []);
+  const closeTeam = useCallback(() => { setTeamAnchor(null); onClearTeamError?.(); }, [onClearTeamError]);
   const closePlus = useCallback(() => setPlusAnchor(null), []);
   const openPlus = () => {
     setTeamAnchor(null);
@@ -829,7 +832,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     {previewImageUri && <ImageLightbox uri={previewImageUri} onClose={closeImagePreview} />}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
-    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} onChange={onSetTeam} onClose={closeTeam} />}
+    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} working={working} error={teamError} onChange={onSetTeam} onClose={closeTeam} />}
   </View>;
 }));
 
