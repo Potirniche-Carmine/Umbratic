@@ -5,7 +5,7 @@
 # each with a .sha256 beside it.
 #
 # UMBRATIC_PACKAGE_ARCH=arm64|x64   the CPU (default: this Mac's); the app is build/current/Umbratic.app for this Mac's
-#                                   CPU and build/macos-<arch>/Umbratic.app for the other, built first if missing
+#                                   CPU and macos/build/macos-<arch>/Umbratic.app for the other, built first if missing
 # UMBRATIC_MACOS_APP_SOURCE=/abs    package this app instead
 # UMBRATIC_MACOS_SIGN_IDENTITY      a Developer ID Application certificate in the keychain (name or SHA-1);
 #                                   without it the package is signed ad hoc, for this Mac only
@@ -25,7 +25,7 @@ if [[ -n "${UMBRATIC_MACOS_APP_SOURCE:-}" ]]; then
   app_source="$UMBRATIC_MACOS_APP_SOURCE"
   [[ "$app_source" = /* && -d "$app_source" ]] || { printf 'UMBRATIC_MACOS_APP_SOURCE must be an existing, absolute app path.\n' >&2; exit 1; }
 else
-  if [[ "$arch" == "$host_arch" ]]; then app_source="$PWD/build/current/Umbratic.app"; else app_source="$PWD/build/macos-$arch/Umbratic.app"; fi
+  if [[ "$arch" == "$host_arch" ]]; then app_source="$PWD/build/current/Umbratic.app"; else app_source="$PWD/macos/build/macos-$arch/Umbratic.app"; fi
   [[ -d "$app_source" ]] || UMBRATIC_BUILD_ARCH="$arch" bash scripts/build-macos.sh
 fi
 app_source="$(cd "$app_source" && pwd -P)"
@@ -38,7 +38,7 @@ codesign --verify --deep --strict "$app_source"
 version="$(node -p "require('./package.json').version")"
 app_version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app_source/Contents/Info.plist")"
 [[ "$app_version" == "$version" ]] || { printf 'App version does not match package.json; rebuild the app.\n' >&2; exit 1; }
-stage="$PWD/build/package-macos-$arch"
+stage="$PWD/macos/build/package-$arch"
 case "$app_source/" in "$stage/"*) printf 'Choose an app source outside the packaging staging folder.\n' >&2; exit 1 ;; esac
 rm -rf "$stage"
 mkdir -p "$stage" dist/packages
@@ -64,7 +64,7 @@ COPYFILE_DISABLE=1 tar -czf "dist/packages/Umbratic-macos-$arch.tar.gz" -C "$sta
 # Lay the installer window out with dmgbuild: the app on the left, the Applications shortcut on the right and
 # dmgbuild's arrow between them. The tool is kept in an ignored local environment so nothing is installed
 # system-wide. dmgbuild 2 creates the image with `diskutil image` rather than deprecated hdiutil verbs.
-dmg_tools="$PWD/build/dmg-tools"
+dmg_tools="$PWD/macos/build/dmg-tools"
 dmgbuild_version=2.0.0
 if [[ "$("$dmg_tools/bin/python" -c 'import importlib.metadata as m; print(m.version("dmgbuild"))' 2>/dev/null)" != "$dmgbuild_version" ]]; then
   rm -rf "$dmg_tools"

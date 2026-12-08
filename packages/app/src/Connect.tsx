@@ -2,6 +2,7 @@ import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Path} from 'react-native-svg';
 import {CircleDot} from './Avatar';
+import {mono} from './colors';
 import {themed, useTheme} from './theme';
 import {AnimatedChevron, Button, CommandBox, Hoverable} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
@@ -105,11 +106,25 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
   const {colors} = useTheme(); const styles = useStyles();
   const [code, setCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => { if (copyTimer.current !== undefined) clearTimeout(copyTimer.current); }, []);
   const busy = provider.busy;
-  const waitingForCode = busy === 'signingIn' && provider.needsCode;
+  const signInCode = busy === 'signingIn' ? provider.signInCode : null;
+  const waitingForCode = busy === 'signingIn' && provider.needsCode && !signInCode;
   useEffect(() => {
     if (!waitingForCode) { setCode(''); setSubmitting(false); }
   }, [waitingForCode]);
+  useEffect(() => {
+    if (!signInCode) setCopiedCode(false);
+  }, [signInCode]);
+  const copySignInCode = () => {
+    if (!signInCode) return;
+    copyText(signInCode);
+    setCopiedCode(true);
+    if (copyTimer.current !== undefined) clearTimeout(copyTimer.current);
+    copyTimer.current = setTimeout(() => setCopiedCode(false), 1600);
+  };
   const submitCode = () => {
     const trimmed = code.trim();
     if (!trimmed || submitting) return;
@@ -121,7 +136,8 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
   };
   const error = !busy && provider.error ? provider.error.replace(/\s+/g, ' ').trim() : null;
   const connected = !busy && !error && provider.signedIn;
-  const line = waitingForCode ? 'Finish in your browser, or paste the code below…'
+  const line = signInCode ? 'Confirm this code in your browser…'
+    : waitingForCode ? 'Finish in your browser, or paste the code below…'
     : busy ? BUSY[busy] : error ?? (provider.signedIn ? `Connected${provider.version ? ` · ${provider.version}` : ''}` : provider.installed ? 'Not signed in' : 'Not installed');
   let actions: React.ReactNode;
   if (busy) {
@@ -160,6 +176,13 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
       {({hovered}) => renderRow(hovered)}
     </Hoverable>
       : <View style={styles.provider}>{renderRow(false)}</View>}
+    {signInCode ? <View style={styles.codeRow}>
+      <View style={styles.deviceCodeBox}>
+        <Text selectable {...noFocusRing} accessibilityLabel={`Verification code ${signInCode}`} style={styles.deviceCodeText}>{signInCode}</Text>
+      </View>
+      <Button label={copiedCode ? 'Copied' : 'Copy'} icon={copiedCode ? 'check' : 'copy'} onPress={copySignInCode}
+        accessibilityLabel={`Copy verification code for ${provider.name}`} style={styles.codeCopy} />
+    </View> : null}
     {waitingForCode ? <View style={styles.codeRow}>
       <SingleLineInput autoFocus value={code} onChangeText={setCode} placeholder="Paste authentication code…"
         accessibilityLabel={`Authentication code for ${provider.name}`}
@@ -257,6 +280,10 @@ const useStyles = themed(colors => StyleSheet.create({
   codeRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 54, paddingRight: 14, paddingBottom: 12},
   codeInput: {flex: 1, height: 32},
   codeSubmit: {height: 32, minWidth: 76},
+  deviceCodeBox: {flex: 1, height: 34, paddingHorizontal: 12, borderRadius: 8, backgroundColor: colors.code,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, justifyContent: 'center'},
+  deviceCodeText: {fontFamily: mono, fontSize: 15, fontWeight: '600', letterSpacing: 1.4, color: colors.text},
+  codeCopy: {height: 34, minWidth: 84},
   mark: {width: 30, height: 30, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, alignItems: 'center', justifyContent: 'center'},
   copy: {flex: 1, minWidth: 0, gap: 1},
   name: {fontSize: 15, lineHeight: 20, fontWeight: '500', color: colors.text},

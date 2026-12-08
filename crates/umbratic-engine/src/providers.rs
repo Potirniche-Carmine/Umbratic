@@ -275,6 +275,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         busy: None,
         link: None,
         needs_code: false,
+        sign_in_code: None,
         error: None,
         limits: Vec::new(),
         tells_limits: tells_limits(id),

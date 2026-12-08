@@ -4,7 +4,7 @@
 # (ad hoc unless UMBRATIC_MACOS_SIGN_IDENTITY names a Developer ID Application certificate).
 #
 # This Mac's CPU: build/current/Umbratic.app. UMBRATIC_BUILD_ARCH=arm64|x64 builds for the other Mac CPU;
-# that app is kept apart, in build/macos-<arch>/Umbratic.app.
+# that app and Xcode's intermediate files are kept under macos/build/ so build/ holds only build/current.
 # UMBRATIC_SKIP_TESTS=1 skips the type check and the native tests (the release script runs them once).
 set -euo pipefail
 [[ "$(uname -s)" == Darwin ]] || { echo 'The Umbratic Mac app can only be built on macOS.' >&2; exit 1; }
@@ -23,9 +23,9 @@ esac
 # The engine is always built for an explicit target, so its path is the same for either CPU.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 if [[ "$arch" == "$host_arch" ]]; then
-  derived=build/xcode-$arch app=build/current/Umbratic.app
+  derived="macos/build/xcode-$arch" app=build/current/Umbratic.app
 else
-  derived=build/xcode-$arch app="build/macos-${arch/x86_64/x64}/Umbratic.app"
+  derived="macos/build/xcode-$arch" app="macos/build/macos-${arch/x86_64/x64}/Umbratic.app"
   rustup target add "$rust_target"
 fi
 # Procedural macros are compiled unoptimized for the host; stripping those
@@ -40,15 +40,19 @@ if [[ "${UMBRATIC_SKIP_TESTS:-0}" != 1 ]]; then
   npm run typecheck
   node scripts/test-native.mjs
 fi
-mkdir -p build
+mkdir -p macos/build build
+# Reuse an existing Xcode cache moved from the old build/ location if present.
+if [[ -d "build/xcode-$arch" && ! -d "$derived" ]]; then
+  mv "build/xcode-$arch" "$derived"
+fi
 # Metro copies assets incrementally; clear stale raster files before bundling.
 rm -rf "$derived/Build/Products/Release/Umbratic.app/Contents/Resources/assets"
-log="build/macos-build-$arch.log"
+log="macos/build/macos-build-$arch.log"
 echo "Building the app for $arch with Xcode (log: $log)…"
 xcodebuild -workspace macos/Umbratic.xcworkspace -scheme Umbratic-macOS -configuration Release \
   -derivedDataPath "$derived" -jobs "${UMBRATIC_BUILD_JOBS:-8}" CODE_SIGNING_ALLOWED=NO "ARCHS=$arch" ONLY_ACTIVE_ARCH=NO build \
   > "$log" 2>&1 || { tail -80 "$log"; echo "xcodebuild failed; the full log is $log." >&2; exit 1; }
-stage_dir="build/.staging-$arch"
+stage_dir="macos/build/.staging-$arch"
 stage_app="$stage_dir/Umbratic.app"
 rm -rf "$stage_dir"
 mkdir -p "$stage_dir" "$(dirname "$app")"
@@ -66,11 +70,9 @@ node scripts/collect-notices.mjs "$stage_app/Contents/Resources/Notices" --targe
 node scripts/macos/sign-app.mjs "$stage_app"
 if [[ "$arch" == "$host_arch" ]]; then
   rm -rf build/current build/Umbratic.app
-  if [[ "${UMBRATIC_RELEASE:-0}" != 1 ]]; then
-    rm -rf build/macos-* build/package-macos-* build/release-*
-  fi
   mkdir -p build/current
   mv "$stage_app" "$app"
+  find build -mindepth 1 -maxdepth 1 ! -name current ! -name .DS_Store -exec rm -rf {} +
 else
   rm -rf "$app"
   mv "$stage_app" "$app"

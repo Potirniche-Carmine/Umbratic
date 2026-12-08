@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, StyleSheet, Text, View} from 'react-native';
+import Svg, {Circle} from 'react-native-svg';
 import {inFolderOrder, nextWaiting, outstanding, summary} from './attention';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
@@ -13,7 +14,7 @@ import {Home} from './Home';
 import {keyProps, windowReady} from './host';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
-import {DURATION, EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
+import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
 import {PortalHost} from './Portal';
 import type {FileView, Folder, ProviderId, TeamChoice, Workstream} from './protocol';
 import {groupRuns, subAgents} from './runs';
@@ -42,9 +43,36 @@ const MOVE = ['home.open', 'workstream.switch', 'waiting.next', 'waiting.previou
 /** What works on Home too, where no folder is open. */
 const OUTSIDE = [...ALWAYS, ...MOVE, 'folder.add'];
 
+const SPINNER_SIZE = 24;
+const SPINNER_STROKE = 2.25;
+const SPINNER_RADIUS = (SPINNER_SIZE - SPINNER_STROKE) / 2;
+const SPINNER_AROUND = 2 * Math.PI * SPINNER_RADIUS;
+
 function Centered({children}: {children: string}) {
   const styles = useStyles();
   return <View style={styles.centered}><Text style={styles.quiet}>{children}</Text></View>;
+}
+
+/** Shown while the window waits for the local engine's first snapshot: a clean arc spinner with no text clutter. */
+function LoadingSpinner({label}: {label: string}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const opacity = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const fade = Animated.timing(opacity, {toValue: 1, duration: 160, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
+    fade.start();
+    return () => fade.stop();
+  }, [opacity]);
+  return <View style={styles.centered} accessibilityRole="progressbar" accessibilityLabel={label}>
+    <Animated.View style={{opacity}}>
+      <Spin active style={styles.spinner}>
+        <Svg width={SPINNER_SIZE} height={SPINNER_SIZE}>
+          <Circle cx={SPINNER_SIZE / 2} cy={SPINNER_SIZE / 2} r={SPINNER_RADIUS} stroke={colors.hairline} strokeWidth={SPINNER_STROKE} fill="none" />
+          <Circle cx={SPINNER_SIZE / 2} cy={SPINNER_SIZE / 2} r={SPINNER_RADIUS} stroke={colors.secondary} strokeWidth={SPINNER_STROKE}
+            fill="none" strokeLinecap="round" strokeDasharray={`${SPINNER_AROUND * 0.28} ${SPINNER_AROUND}`} />
+        </Svg>
+      </Spin>
+    </Animated.View>
+  </View>;
 }
 
 /** The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the engine. */
@@ -319,7 +347,7 @@ function Screens({api}: {api: ReturnType<typeof useEngine>}) {
   const onRenameOpenFolder = useCallback(() => { if (folder) setDialog({kind: 'renameFolder', folder}); }, [folder]);
 
   let body: React.ReactNode;
-  if (!snapshot) body = <Centered>{status === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</Centered>;
+  if (!snapshot) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome) {
@@ -443,6 +471,7 @@ const useStyles = themed(colors => StyleSheet.create({
   workspace: {flex: 1, flexDirection: 'row', minWidth: 0},
   chatPane: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
   centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
+  spinner: {width: SPINNER_SIZE, height: SPINNER_SIZE, alignItems: 'center', justifyContent: 'center'},
   quiet: {fontSize: 15, color: colors.muted, textAlign: 'center'},
   firstButton: {marginTop: 16, height: 32, paddingHorizontal: 14},
   errorRow: {height: 0, zIndex: 1},

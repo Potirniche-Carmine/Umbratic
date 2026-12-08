@@ -948,7 +948,9 @@ impl Engine {
         if jobs.busy(id) {
             return Err(STILL_BUSY.to_owned());
         }
-        self.provider(id, |known| (known.busy, known.link, known.needs_code, known.error) = (Some(busy), None, false, None));
+        self.provider(id, |known| {
+            (known.busy, known.link, known.needs_code, known.sign_in_code, known.error) = (Some(busy), None, false, None, None);
+        });
         let engine = self.clone();
         let job = tokio::spawn(async move {
             let paths = engine.paths();
@@ -991,7 +993,9 @@ impl Engine {
         let mut child = self.paths().spawn(&program, arguments).map_err(|error| format!("{} could not be started: {error}.", known.name))?;
         let mut stdin = child.stdin.take();
         let (code_tx, mut code_rx) = mpsc::unbounded_channel::<String>();
-        self.provider(id, |known| (known.busy, known.link, known.needs_code, known.error) = (Some(Busy::SigningIn), None, false, None));
+        self.provider(id, |known| {
+            (known.busy, known.link, known.needs_code, known.sign_in_code, known.error) = (Some(Busy::SigningIn), None, false, None, None);
+        });
         let engine = self.clone();
         let sign_in = tokio::spawn(async move {
             let (found, mut signals) = mpsc::unbounded_channel();
@@ -1006,7 +1010,15 @@ impl Engine {
                     _ = child.wait() => break,
                     signal = signals.recv(), if signals_open => match signal {
                         Some(SignInSignal::Link(link)) => engine.provider(id, |known| known.link = Some(link)),
-                        Some(SignInSignal::NeedsCode) => engine.provider(id, |known| known.needs_code = true),
+                        Some(SignInSignal::DeviceCode(code)) => engine.provider(id, |known| {
+                            known.sign_in_code = Some(code);
+                            known.needs_code = false;
+                        }),
+                        Some(SignInSignal::NeedsCode) => engine.provider(id, |known| {
+                            if known.sign_in_code.is_none() {
+                                known.needs_code = true;
+                            }
+                        }),
                         None => signals_open = false,
                     },
                     code = code_rx.recv(), if codes_open => match code {
@@ -1555,7 +1567,94 @@ fn only_mine(folder: &Path) {
 #[derive(Debug, PartialEq, Eq)]
 enum SignInSignal {
     Link(String),
+    DeviceCode(String),
     NeedsCode,
+}
+
+const CODE_CUES: &[&str] = &[
+    "user code",
+    "device code",
+    "verification code",
+    "one-time code",
+    "confirm code",
+    "enter code",
+    "enter the code",
+    "shows this code",
+    "code:",
+];
+
+fn trim_link(word: &str) -> &str {
+    word.trim_end_matches(['.', ',', ')', ']', '>', '\'', '"'])
+}
+
+fn strip_code_framing(text: &str) -> &str {
+    text.trim().trim_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '│' | '┃' | '|' | '─' | '•' | '>' | '"' | '\'' | '`' | '*' | '[' | ']' | '(' | ')' | ':' | ',' | '.' | ';')
+    })
+}
+
+fn is_device_code_value(value: &str) -> bool {
+    (4..=20).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        && value.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && value.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+        && !value.contains("--")
+}
+
+fn is_hyphenated_device_code(token: &str, strict: bool) -> bool {
+    let mut count = 0usize;
+    for part in token.split('-') {
+        count += 1;
+        let valid_len = if strict { (4..=5).contains(&part.len()) } else { (3..=6).contains(&part.len()) };
+        if !valid_len || !part.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    (2..=3).contains(&count) && (strict || token.len() >= 7)
+}
+
+fn is_labelled_device_code(token: &str) -> bool {
+    is_hyphenated_device_code(token, false)
+        || ((6..=12).contains(&token.len())
+            && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && token.bytes().any(|b| b.is_ascii_digit()))
+}
+
+fn user_code_from_link(link: &str) -> Option<String> {
+    let query = link.split_once('?')?.1.split('#').next().unwrap_or("");
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else { continue };
+        if key.eq_ignore_ascii_case("user_code") && is_device_code_value(value) {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn device_code_from_line(clean: &str) -> Option<String> {
+    for word in clean.split_whitespace() {
+        if word.starts_with("https://") {
+            if let Some(code) = user_code_from_link(trim_link(word)) {
+                return Some(code);
+            }
+        }
+    }
+    let trimmed = strip_code_framing(clean);
+    if is_hyphenated_device_code(trimmed, true) {
+        return Some(trimmed.to_owned());
+    }
+    let lower = clean.to_ascii_lowercase();
+    for cue in CODE_CUES {
+        if let Some(index) = lower.find(cue) {
+            for word in clean[index + cue.len()..].split_whitespace() {
+                let candidate = strip_code_framing(word);
+                if is_labelled_device_code(candidate) {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn asks_for_code(line: &str) -> bool {
@@ -1568,41 +1667,45 @@ fn asks_for_code(line: &str) -> bool {
         || lower.contains("verification code")
 }
 
+fn scan_sign_in_line(clean: &str, out: &mut Vec<SignInSignal>, include_link: bool) {
+    if include_link {
+        if let Some(link) = clean.split_whitespace().find(|word| word.starts_with("https://")) {
+            out.push(SignInSignal::Link(trim_link(link).to_owned()));
+        }
+    }
+    if let Some(code) = device_code_from_line(clean) {
+        out.push(SignInSignal::DeviceCode(code));
+    } else if asks_for_code(clean) {
+        out.push(SignInSignal::NeedsCode);
+    }
+}
+
 fn sign_in_signals(buffer: &mut String, eof: bool) -> Vec<SignInSignal> {
     let mut out = Vec::new();
     while let Some(pos) = buffer.find(['\n', '\r']) {
         let line = buffer[..pos].to_owned();
         buffer.drain(..=pos);
         let clean = strip_ansi(&line);
-        if let Some(link) = clean.split_whitespace().find(|word| word.starts_with("https://")) {
-            out.push(SignInSignal::Link(link.trim_end_matches(['.', ',', ')']).to_owned()));
-        }
-        if asks_for_code(&clean) {
-            out.push(SignInSignal::NeedsCode);
-        }
+        scan_sign_in_line(&clean, &mut out, true);
     }
     if !buffer.is_empty() {
         let clean = strip_ansi(buffer);
-        if asks_for_code(&clean) {
-            out.push(SignInSignal::NeedsCode);
-        }
+        scan_sign_in_line(&clean, &mut out, eof);
         if eof {
-            if let Some(link) = clean.split_whitespace().find(|word| word.starts_with("https://")) {
-                out.push(SignInSignal::Link(link.trim_end_matches(['.', ',', ')']).to_owned()));
-            }
             buffer.clear();
         }
     }
     out
 }
 
-/// Reads chunks of sign-in output so both sign-in URLs and interactive code prompts without a trailing newline are seen.
+/// Reads chunks of sign-in output so sign-in URLs, device verification codes, and interactive code prompts are seen.
 fn watch_sign_in(output: Option<impl AsyncRead + Unpin + Send + 'static>, found: mpsc::UnboundedSender<SignInSignal>) {
     let Some(mut output) = output else { return };
     tokio::spawn(async move {
         let mut chunk = [0u8; 1024];
         let mut buffer = String::new();
         let mut last_link: Option<String> = None;
+        let mut last_code: Option<String> = None;
         let mut sent_code = false;
         let mut emit = |signals: Vec<SignInSignal>| {
             for signal in signals {
@@ -1611,7 +1714,11 @@ fn watch_sign_in(output: Option<impl AsyncRead + Unpin + Send + 'static>, found:
                         last_link = Some(link.clone());
                         let _ = found.send(SignInSignal::Link(link));
                     }
-                    SignInSignal::NeedsCode if !sent_code => {
+                    SignInSignal::DeviceCode(code) if last_code.as_deref() != Some(code.as_str()) => {
+                        last_code = Some(code.clone());
+                        let _ = found.send(SignInSignal::DeviceCode(code));
+                    }
+                    SignInSignal::NeedsCode if !sent_code && last_code.is_none() => {
                         sent_code = true;
                         let _ = found.send(SignInSignal::NeedsCode);
                     }
@@ -1864,6 +1971,30 @@ mod tests {
         );
         let signals = sign_in_signals(&mut buffer, false);
         assert_eq!(signals, vec![SignInSignal::Link("https://claude.ai/oauth/authorize?code=1".to_owned()), SignInSignal::NeedsCode]);
+    }
+
+    #[test]
+    fn sign_in_detects_device_verification_codes_without_prompting_for_paste() {
+        let mut grok = String::from(
+            "Open this URL in your browser to approve:\nhttps://accounts.x.ai/device?user_code=S9EB-SX49\nMake sure your browser shows this code.\n  \x1b[1mS9EB-SX49\x1b[0m\n",
+        );
+        assert_eq!(
+            sign_in_signals(&mut grok, false),
+            vec![
+                SignInSignal::Link("https://accounts.x.ai/device?user_code=S9EB-SX49".to_owned()),
+                SignInSignal::DeviceCode("S9EB-SX49".to_owned()),
+                SignInSignal::DeviceCode("S9EB-SX49".to_owned()),
+            ]
+        );
+
+        let mut labelled = String::from("Enter the code: ABCD-1234\nVerification code: 482910\n");
+        assert_eq!(
+            sign_in_signals(&mut labelled, false),
+            vec![SignInSignal::DeviceCode("ABCD-1234".to_owned()), SignInSignal::DeviceCode("482910".to_owned())]
+        );
+
+        let mut noise = String::from("UTF-8\nSHA-256\nCTRL-C\nOpening BROWSER now...\n");
+        assert_eq!(sign_in_signals(&mut noise, false), vec![]);
     }
 
     #[test]
