@@ -1,5 +1,6 @@
 import React, {memo, useEffect, useRef, useState, type RefObject} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
+import {brandColors} from './colors';
 import {themed, useTheme} from './theme';
 import {Hoverable, ProgressRing} from './controls';
 import {limitTitle, percent, resetLabel, shownLimit, usedAt} from './limits';
@@ -15,7 +16,7 @@ const STROKE = 2.6;
 
 /** The colour a CLI's mark and ring are drawn in: its maker's, or the window's ink for a mark that is black. */
 function ink(provider: ProviderId, text: string): string {
-  return provider === 'claude' ? '#D97757' : provider === 'antigravity' ? '#4285F4' : text;
+  return provider === 'claude' ? brandColors.claude : provider === 'antigravity' ? brandColors.antigravityRing : text;
 }
 
 /** One CLI's mark inside a ring that is as full as its limit is used. An empty ring when the CLI has not said.

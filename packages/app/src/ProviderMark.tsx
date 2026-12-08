@@ -1,5 +1,6 @@
 import React, {useId} from 'react';
 import Svg, {Defs, LinearGradient, Path, RadialGradient, Stop} from 'react-native-svg';
+import {brandColors} from './colors';
 import type {ProviderId} from './protocol';
 
 /** Official Anthropic Claude sunburst mark (viewBox 0 0 248 248). */
@@ -20,9 +21,9 @@ function CodexMark({size, color}: {size: number; color?: string}) {
   return <Svg width={size} height={size} viewBox="0 0 180 180">
     {!color && <Defs>
       <LinearGradient id={gradId} x1="50%" y1="0%" x2="50%" y2="100%">
-        <Stop offset="0%" stopColor="#4A4E62" />
-        <Stop offset="55%" stopColor="#232531" />
-        <Stop offset="100%" stopColor="#141620" />
+        <Stop offset="0%" stopColor={brandColors.codexStop0} />
+        <Stop offset="55%" stopColor={brandColors.codexStop55} />
+        <Stop offset="100%" stopColor={brandColors.codexStop100} />
       </LinearGradient>
     </Defs>}
     <Path d={CODEX} fill={color ?? `url(#${gradId})`} />
@@ -36,22 +37,22 @@ function AntigravityMark({size}: {size: number}) {
   return <Svg width={size} height={size} viewBox="0 0 24 24">
     <Defs>
       <RadialGradient id={`${gradId}g`} cx="24%" cy="40%" rx="44%" ry="46%" fx="24%" fy="40%">
-        <Stop offset="0%" stopColor="#26C260" stopOpacity={1} />
-        <Stop offset="42%" stopColor="#26C260" stopOpacity={0.78} />
-        <Stop offset="100%" stopColor="#26C260" stopOpacity={0} />
+        <Stop offset="0%" stopColor={brandColors.antigravityGreen} stopOpacity={1} />
+        <Stop offset="42%" stopColor={brandColors.antigravityGreen} stopOpacity={0.78} />
+        <Stop offset="100%" stopColor={brandColors.antigravityGreen} stopOpacity={0} />
       </RadialGradient>
       <RadialGradient id={`${gradId}y`} cx="46%" cy="10%" rx="38%" ry="36%" fx="46%" fy="10%">
-        <Stop offset="0%" stopColor="#FFDC2A" stopOpacity={1} />
-        <Stop offset="42%" stopColor="#FFDC2A" stopOpacity={0.82} />
-        <Stop offset="100%" stopColor="#FFDC2A" stopOpacity={0} />
+        <Stop offset="0%" stopColor={brandColors.antigravityYellow} stopOpacity={1} />
+        <Stop offset="42%" stopColor={brandColors.antigravityYellow} stopOpacity={0.82} />
+        <Stop offset="100%" stopColor={brandColors.antigravityYellow} stopOpacity={0} />
       </RadialGradient>
       <RadialGradient id={`${gradId}r`} cx="68%" cy="24%" rx="40%" ry="38%" fx="68%" fy="24%">
-        <Stop offset="0%" stopColor="#F54336" stopOpacity={1} />
-        <Stop offset="42%" stopColor="#F54336" stopOpacity={0.8} />
-        <Stop offset="100%" stopColor="#F54336" stopOpacity={0} />
+        <Stop offset="0%" stopColor={brandColors.antigravityRed} stopOpacity={1} />
+        <Stop offset="42%" stopColor={brandColors.antigravityRed} stopOpacity={0.8} />
+        <Stop offset="100%" stopColor={brandColors.antigravityRed} stopOpacity={0} />
       </RadialGradient>
     </Defs>
-    <Path d={ANTIGRAVITY} fill="#3B82F6" />
+    <Path d={ANTIGRAVITY} fill={brandColors.antigravityBase} />
     <Path d={ANTIGRAVITY} fill={`url(#${gradId}g)`} />
     <Path d={ANTIGRAVITY} fill={`url(#${gradId}r)`} />
     <Path d={ANTIGRAVITY} fill={`url(#${gradId}y)`} />
@@ -62,7 +63,7 @@ function AntigravityMark({size}: {size: number}) {
 export const ProviderMark = React.memo(function ProviderMark({provider, size, color}: {provider: ProviderId; size: number; color?: string}) {
   switch (provider) {
     case 'claude':
-      return <Svg width={size} height={size} viewBox="0 0 248 248"><Path d={CLAUDE} fill={color ?? '#D97757'} /></Svg>;
+      return <Svg width={size} height={size} viewBox="0 0 248 248"><Path d={CLAUDE} fill={color ?? brandColors.claude} /></Svg>;
     case 'codex':
       return color
         ? <Svg width={size} height={size} viewBox="0 0 180 180"><Path d={CODEX} fill={color} /></Svg>
@@ -72,7 +73,7 @@ export const ProviderMark = React.memo(function ProviderMark({provider, size, co
         ? <Svg width={size} height={size} viewBox="0 0 24 24"><Path d={ANTIGRAVITY} fill={color} /></Svg>
         : <AntigravityMark size={size} />;
     case 'grok': {
-      const fill = color ?? '#000000';
+      const fill = color ?? brandColors.grok;
       return <Svg width={size} height={size} viewBox="0 0 1024 1024">
         <Path d={GROK_SLASH} fill={fill} />
         <Path d={GROK_RING} fill={fill} />

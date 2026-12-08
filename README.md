@@ -58,7 +58,7 @@ npm run build:windows                                                    # build
 npm run install:windows                                                  # build, install and launch
 ```
 
-`crates/umbratic-engine` is the engine (Rust), `packages/app` the interface (React Native), `macos` and `native` the Mac app, `apps/windows` the Windows app, `apps/web` the browser preview. `AGENTS.md` says how they fit together.
+`crates/umbratic-engine` is the engine (Rust), `packages/app` the interface (React Native), `macos` and `native` the Mac app, `apps/windows` the Windows app, `apps/web` the browser preview.
 
 ## Later
 

@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 // The browser's half of the keyboard shortcuts: every key press, before the page's own views see it, is named as a
-// chord the way the Mac host names one and offered to the interface. A chord it takes goes no further.
+// chord the way the Mac host names one and offered to the interface. A chord it takes goes no further (browsers
+// still reserve a few chords like Ctrl+N, Ctrl+T, and Ctrl+W in Chrome).
 import {deliverChord, setAppleKeys} from '../../../packages/app/src/keys';
 import {chordOf, isModifierKey} from '../../../packages/app/src/shortcuts';
 

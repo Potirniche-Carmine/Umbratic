@@ -222,4 +222,27 @@ mod tests {
         assert!(key.accept(r#"{"umbratic":1,"salt":"00"}"#).is_none());
         assert!(key.accept(&json!({"umbratic": 2, "salt": hex(&random())}).to_string()).is_none());
     }
+
+    #[test]
+    fn deterministic_wire_vector_matches_typescript_link() {
+        let key = Key([0x11; 32]);
+        let interface_salt = [0x22; 32];
+        let engine_salt = [0x33; 32];
+        let (to_engine, to_interface) = key.derive(&interface_salt, &engine_salt);
+        let mut sealer = Sealer { cipher: to_interface, sent: 0 };
+        let mut opener = Opener { cipher: to_engine, opened: 0 };
+
+        let engine_frame = sealer.seal(r#"{"event":"message","data":"héllo 🙂"}"#);
+        assert_eq!(
+            engine_frame,
+            "7a44d14041a57dc22379ec67f6ea73e98c8cd54972d979405ab9d806a7e7d9d92a6dc208439749dfb64bc308d2e14fd6f5e40a42961c3348760c508c0068e3aabb818ee0"
+        );
+        let client_frame = hex(
+            &key.derive(&interface_salt, &engine_salt)
+                .0
+                .encrypt(Nonce::from_slice(&nonce(0)), br#"{"id":1,"method":"snapshot","params":{}}"#.as_slice())
+                .unwrap(),
+        );
+        assert_eq!(opener.open(&client_frame).unwrap(), br#"{"id":1,"method":"snapshot","params":{}}"#);
+    }
 }
