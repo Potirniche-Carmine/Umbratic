@@ -2997,4 +2997,35 @@ mod tests {
             json!({"enabled": false, "claude": true, "codex": false, "antigravity": true, "grok": false})
         );
     }
+
+    #[tokio::test]
+    async fn data_stays_in_data_folder_without_touching_workspace_or_writing_logs() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let workspace = scratch.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("README.txt"), "hello").unwrap();
+
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+
+        let folder = engine.call("folders.add", &json!({"path": workspace})).await.unwrap();
+        let ws = engine.call("workstreams.create", &json!({"folderId": folder["id"], "name": "Audit"})).await.unwrap();
+        engine.call("workstreams.open", &json!({"id": ws["id"]})).await.unwrap();
+        engine.call("settings.set", &json!({"theme": "dark", "userName": "Tester"})).await.unwrap();
+
+        // Workspace folder must contain only the pre-existing file — Umbratic never writes into workspace folders.
+        let workspace_entries: Vec<String> = std::fs::read_dir(&workspace)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(workspace_entries, vec!["README.txt".to_owned()]);
+
+        // Data folder must hold the SQLite database and never write log files.
+        assert!(data.join("umbratic.sqlite").is_file());
+        for entry in std::fs::read_dir(&data).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".log"), "Unexpected log file in data folder: {name}");
+        }
+    }
 }

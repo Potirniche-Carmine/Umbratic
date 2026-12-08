@@ -35,6 +35,9 @@ export const lightColors = {
   ink: '#1f1f1d',
   onInk: '#ffffff',
   user: '#2b2b2b',
+  onUser: '#ffffff',
+  closeHover: '#c42b1c',
+  onCloseHover: '#ffffff',
   /** The dot of a team at work. */
   working: '#adada7',
   /** The dot of a workstream with an answer not yet read: the blue of a link. */
@@ -110,6 +113,9 @@ export const darkColors: Colors = {
   ink: '#f2f2f0',
   onInk: '#1c1c1e',
   user: '#4a4a4c',
+  onUser: '#ffffff',
+  closeHover: '#c42b1c',
+  onCloseHover: '#ffffff',
   working: '#7d7d7a',
   unread: '#7db9f2',
   waiting: '#f0c33c',
@@ -145,6 +151,23 @@ export const darkColors: Colors = {
   roleWorker: '#62c983',
   roleReviewer: '#c993f2',
 };
+
+/** Fixed official brand colours for each CLI's mark, badge, and limit ring (unchanged across light and dark). */
+export const brandColors = {
+  claude: '#D97757',
+  antigravityRing: '#4285F4',
+  antigravityBase: '#3B82F6',
+  antigravityGreen: '#26C260',
+  antigravityYellow: '#FFDC2A',
+  antigravityRed: '#F54336',
+  codexStop0: '#4A4E62',
+  codexStop55: '#232531',
+  codexStop100: '#141620',
+  grok: '#000000',
+  badgeLight: '#ffffff',
+  badgeDark: '#000000',
+  onBrand: '#ffffff',
+} as const;
 
 /** What words are set in, for where it has to be named inside code. */
 export const sans = Platform.select({web: 'system-ui, -apple-system, sans-serif', windows: 'Segoe UI', default: 'System'});

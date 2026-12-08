@@ -1260,4 +1260,28 @@ mod tests {
         let msg_plan = plan("select 1 from messages where workstream_id = 'w' and main = 1 and sender = 'user' and seq > 1");
         assert!(msg_plan.iter().any(|line| line.contains("messages_user_main")), "{msg_plan:?}");
     }
+
+    #[test]
+    fn schema_contains_only_allowed_tables_and_no_credentials_or_ephemeral_state() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let reader = store.read_lock();
+        let mut stmt = reader.prepare("select name from sqlite_master where type = 'table' order by name").unwrap();
+        let tables: Vec<String> = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect();
+        let allowed = ["folders", "messages", "sessions", "settings", "sqlite_sequence", "steps", "workstreams"];
+        for table in &tables {
+            assert!(allowed.contains(&table.as_str()), "Unexpected SQLite table `{table}`; credentials, limits, accounts, and CLI extensions must stay out of SQLite.");
+        }
+        // Verify no column stores credentials, secrets, limits, accounts, or CLI extensions.
+        for table in tables.iter().filter(|name| name.as_str() != "sqlite_sequence") {
+            let mut pragma = reader.prepare(&format!("pragma table_info({table})")).unwrap();
+            let cols: Vec<String> = pragma.query_map([], |row| row.get::<_, String>(1)).unwrap().map(|r| r.unwrap()).collect();
+            for col in cols {
+                let lower = col.to_ascii_lowercase();
+                for forbidden in ["token", "secret", "password", "credential", "api_key", "apikey", "limit", "plugin", "connector", "skill"] {
+                    assert!(!lower.contains(forbidden), "Unexpected column `{table}.{col}` matching `{forbidden}`");
+                }
+            }
+        }
+    }
 }

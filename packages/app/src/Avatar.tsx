@@ -1,6 +1,7 @@
 import React, {memo} from 'react';
 import {StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Circle, Path} from 'react-native-svg';
+import {brandColors} from './colors';
 import {web} from './host';
 import {useTheme} from './theme';
 import type {ProviderId} from './protocol';
@@ -83,10 +84,10 @@ function snapMarkSize(frame: number, scale: number): number {
 
 /** Each provider's circle using its official brand badge colors and mark. */
 const faces: Record<ProviderId, {background: string; mark?: string; border: boolean; scale: number}> = {
-  claude: {background: '#D97757', mark: '#ffffff', border: false, scale: 0.64},
-  codex: {background: '#ffffff', border: true, scale: 0.72},
-  antigravity: {background: '#ffffff', border: true, scale: 0.62},
-  grok: {background: '#000000', mark: '#ffffff', border: true, scale: 0.66},
+  claude: {background: brandColors.claude, mark: brandColors.onBrand, border: false, scale: 0.64},
+  codex: {background: brandColors.badgeLight, border: true, scale: 0.72},
+  antigravity: {background: brandColors.badgeLight, border: true, scale: 0.62},
+  grok: {background: brandColors.badgeDark, mark: brandColors.onBrand, border: true, scale: 0.66},
 };
 
 /** Who wrote something: the person (`provider` absent, showing initials when named) or an agent of a provider. */
@@ -99,14 +100,14 @@ export const Avatar = memo(function Avatar({provider, userName, size = 26}: {pro
       return <View style={[styles.circle, {width: size, height: size}]}>
         <Svg width={size} height={size} viewBox="0 0 24 24">
           <Circle cx={12} cy={12} r={11.55} fill={colors.user} />
-          <Circle cx={12} cy={8.65} r={2.95} fill="#ffffff" />
-          <Path d="M6.4 17.35C7.05 14.55 9.2 13 12 13C14.8 13 16.95 14.55 17.6 17.35C17.68 17.7 17.42 18 17.06 18H6.94C6.58 18 6.32 17.7 6.4 17.35Z" fill="#ffffff" />
+          <Circle cx={12} cy={8.65} r={2.95} fill={colors.onUser} />
+          <Path d="M6.4 17.35C7.05 14.55 9.2 13 12 13C14.8 13 16.95 14.55 17.6 17.35C17.68 17.7 17.42 18 17.06 18H6.94C6.58 18 6.32 17.7 6.4 17.35Z" fill={colors.onUser} />
         </Svg>
       </View>;
     }
     const fontSize = Math.max(9, Math.round(size * 0.42));
     return <CircleFill size={size} fill={colors.user}>
-      <Text selectable={false} numberOfLines={1} style={[styles.initials, {fontSize, lineHeight: Math.round(fontSize * 1.15)}]}>{initials}</Text>
+      <Text selectable={false} numberOfLines={1} style={[styles.initials, {color: colors.onUser, fontSize, lineHeight: Math.round(fontSize * 1.15)}]}>{initials}</Text>
     </CircleFill>;
   }
   const face = faces[provider];
@@ -135,6 +136,6 @@ const styles = StyleSheet.create({
   circle: {alignItems: 'center', justifyContent: 'center', zIndex: 0},
   circleBg: {zIndex: 0},
   circleFg: {position: 'relative', zIndex: 1, alignItems: 'center', justifyContent: 'center'},
-  initials: {color: '#ffffff', fontWeight: '600', letterSpacing: 0.3, textAlign: 'center', includeFontPadding: false},
+  initials: {fontWeight: '600', letterSpacing: 0.3, textAlign: 'center', includeFontPadding: false},
   stack: {flexDirection: 'row', alignItems: 'center'},
 });

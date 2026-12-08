@@ -54,7 +54,7 @@ function WindowControls() {
     <Hoverable accessibilityRole="button" accessibilityLabel="Close" onPress={() => windowCommand('close')}
       onHoverIn={() => setCloseHovered(true)} onHoverOut={() => setCloseHovered(false)}
       style={({hovered, pressed}) => [styles.captionButton, hovered && styles.closeHover, pressed && {opacity: 0.8}]}>
-      <Icon name="close" color={closeHovered ? '#ffffff' : colors.text} size={13} stroke={1.8} />
+      <Icon name="close" color={closeHovered ? colors.onCloseHover : colors.text} size={13} stroke={1.8} />
     </Hoverable>
   </View>;
 }
@@ -148,7 +148,7 @@ const useStyles = themed(colors => StyleSheet.create({
   rightControls: {flexDirection: 'row', alignItems: 'center', gap: 4, marginLeft: 8, marginRight: windows ? 6 : 0},
   captionGroup: {flexDirection: 'row', alignItems: 'stretch', height: TITLE_HEIGHT},
   captionButton: {width: 44, height: TITLE_HEIGHT, alignItems: 'center', justifyContent: 'center'},
-  closeHover: {backgroundColor: '#c42b1c'},
+  closeHover: {backgroundColor: colors.closeHover},
   minGlyph: {width: 10, height: 1},
   maxGlyph: {width: 9, height: 9, borderWidth: 1},
   restoreGlyph: {width: 10, height: 10},
