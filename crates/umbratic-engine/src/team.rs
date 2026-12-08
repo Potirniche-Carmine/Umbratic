@@ -150,9 +150,29 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence:
     }
 }
 
+/// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
+pub fn direct_brief(folder: &str, person: &str, isolated: bool) -> String {
+    let isolation = if isolated {
+        "You work in an isolated checkout of this project folder and Umbratic integrates your changes automatically — \
+         edit files directly without managing extra git worktrees or asking where to merge branches.\n\n"
+    } else {
+        ""
+    };
+    format!(
+        "You are assisting {person} directly in the folder {folder}.\n\n\
+         {isolation}Work directly with your own tools and answer clearly and concisely. Do not invent or delegate to subagent `@handle`s.\n\n\
+         When only {person} can decide something, do not guess: say first what you found and why the decision is theirs. \
+         If there are choices, end your reply with a line starting with `QUESTION:` and list the options underneath \
+         (putting your recommendation first marked `(recommended)` with a brief explanation after a colon), so {person} can pick one or write back."
+    )
+}
+
 /// What an agent's brief says of its teammates, said again for a session that continues after the team changed.
 /// Empty when the brief says nothing that a change of team alters, as the reviewer's.
 pub fn roster(agent: &Agent, team: &[Agent], cadence: ReviewCadence) -> String {
+    if team.len() <= 1 {
+        return String::new();
+    }
     let has_reviewer = team.iter().any(|other| other.role == Role::Reviewer);
     match agent.role {
         Role::Lead => {
@@ -530,6 +550,7 @@ mod tests {
             reviewer: Some(seat(ProviderId::Antigravity, "gemini-4-neon-high")),
             access: Access::Auto,
             auto: None,
+            mode: None,
             customized: true,
         };
         agents(&team, agent_name)

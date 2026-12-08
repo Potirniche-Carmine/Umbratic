@@ -159,7 +159,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           </View> : undefined}>
           <Switch label="Browser access" value={settings.browser.enabled} onChange={enabled => onSet({browser: {...settings.browser, enabled}})} />
         </Row>
-        <Row label="Expert mode" caption="Unlocks custom teams, access controls, context ring, and workspace settings." last>
+        <Row label="Expert mode" caption="Unlocks custom teams, Direct mode, access controls, context ring, and workspace settings." last>
           <Switch label="Expert mode" value={settings.expert} onChange={expert => onSet({expert})} />
         </Row>
       </Group>
@@ -168,6 +168,12 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Group>
           <Row label="Show the lead’s context" caption="A compact ring next to the microphone, with Compact and New session.">
             <Switch label="Show the lead’s context" value={settings.showContext} onChange={showContext => onSet({showContext})} />
+          </Row>
+          <Row label="Fresh session on new topic" caption="Start a fresh team session automatically when you switch to an unrelated task.">
+            <Switch label="Fresh session on new topic" value={settings.autoNewTopic} onChange={autoNewTopic => onSet({autoNewTopic})} />
+          </Row>
+          <Row label="Fresh session on new topic in Direct" caption="Also auto-reset Direct chats on an unrelated task (off by default).">
+            <Switch label="Fresh session on new topic in Direct" value={settings.autoNewTopicDirect} onChange={autoNewTopicDirect => onSet({autoNewTopicDirect})} />
           </Row>
           <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
             <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />

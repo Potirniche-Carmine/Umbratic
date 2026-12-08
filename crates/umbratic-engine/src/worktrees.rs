@@ -1267,6 +1267,49 @@ pub async fn landing_summary(
     }))
 }
 
+/// Lists changed file paths between `base_branch` (or fallback `base_commit`) and `branch`.
+pub async fn branch_changed_files(paths: &Paths, repo_root: &Path, branch: &str, base_branch: &str, base_commit: &str) -> Vec<String> {
+    let branch_ref = format!("refs/heads/{branch}");
+    if !ref_exists(paths, repo_root, &branch_ref).await.unwrap_or(false) {
+        return Vec::new();
+    }
+    let base_head_ref = format!("refs/heads/{base_branch}");
+    let base_ref = if ref_exists(paths, repo_root, &base_head_ref).await.unwrap_or(false) {
+        base_head_ref
+    } else {
+        base_commit.to_owned()
+    };
+    let diff_range = format!("{base_ref}...{branch_ref}");
+    let Ok(out) = paths.git(repo_root, &["diff", "--name-only", &diff_range]).await else {
+        return Vec::new();
+    };
+    if !out.success {
+        return Vec::new();
+    }
+    out.stdout.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
+}
+
+/// Computes bounded `git diff --stat` between `base_branch` (or fallback `base_commit`) and `branch`.
+pub async fn branch_diff_stat(paths: &Paths, repo_root: &Path, branch: &str, base_branch: &str, base_commit: &str) -> Option<String> {
+    let branch_ref = format!("refs/heads/{branch}");
+    if !ref_exists(paths, repo_root, &branch_ref).await.unwrap_or(false) {
+        return None;
+    }
+    let base_head_ref = format!("refs/heads/{base_branch}");
+    let base_ref = if ref_exists(paths, repo_root, &base_head_ref).await.unwrap_or(false) {
+        base_head_ref
+    } else {
+        base_commit.to_owned()
+    };
+    let diff_range = format!("{base_ref}...{branch_ref}");
+    let out = paths.git(repo_root, &["diff", "--stat", &diff_range]).await.ok()?;
+    if !out.success {
+        return None;
+    }
+    let trimmed = out.stdout.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Applies the workstream branch (`branch`) into the user's starting branch (`base_branch`) inside `repo_root`,
 /// never leaving conflict markers in `repo_root` on failure.
 #[allow(clippy::too_many_arguments)]
@@ -1460,7 +1503,7 @@ mod tests {
 
     fn dummy_team(access: Access) -> TeamChoice {
         let seat = Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "medium".into() };
-        TeamChoice { lead: seat.clone(), workers: vec![seat], reviewer: None, access, auto: None, customized: false }
+        TeamChoice { lead: seat.clone(), workers: vec![seat], reviewer: None, access, auto: None, mode: None, customized: false }
     }
 
     #[test]

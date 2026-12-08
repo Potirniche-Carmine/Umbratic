@@ -186,11 +186,13 @@ export type Speed = 'fast' | 'balanced' | 'thorough';
  */
 export type Auto = {lead: ProviderId | null; workers: ProviderId | null; reviewer: ProviderId | null; speed: Speed};
 
+export type TeamMode = 'auto' | 'custom' | 'direct';
+
 /**
  * What "workstreams.setTeam" takes. The seats are read only when the team is the person's own before and after: an
  * automatic team keeps the seats it had, and has them again once `auto` is null.
  */
-export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access; auto: Auto | null};
+export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access; auto: Auto | null; mode?: TeamMode | null};
 
 export type Agent = Seat & {
   /** What follows the @: "lead", "worker-1", "worker-2", "reviewer". */
@@ -214,6 +216,7 @@ export type Team = {
   access: Access;
   /** Set while the team is automatic. */
   auto: Auto | null;
+  mode: TeamMode;
   /** Set while the team is automatic and this workstream has already used Custom: the seats Custom will restore. */
   saved?: SavedSeats | null;
 };
@@ -330,6 +333,10 @@ export type Settings = {
   landingMode: LandingMode;
   /** Unlocks custom teams, access controls, context ring, and workspace settings. */
   expert: boolean;
+  /** Starts a fresh background CLI session when beginning an unrelated task in Team mode. */
+  autoNewTopic: boolean;
+  /** Also auto-resets background CLI sessions on unrelated tasks in Direct mode. */
+  autoNewTopicDirect: boolean;
 };
 
 export type Snapshot = {

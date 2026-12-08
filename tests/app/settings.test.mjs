@@ -36,24 +36,34 @@ test('effectiveIsolation and isolationOverride inherit global worktrees unless e
   assert.equal(isolationOverride(true, false), true);
 });
 
-test('showContextRing stays hidden in Default mode even if showContext is stored true', () => {
+test('showContextRing stays hidden in Default mode unless workstream is Direct, and shows in Direct regardless', () => {
   assert.equal(showContextRing({expert: false, showContext: false}), false);
   assert.equal(showContextRing({expert: false, showContext: true}), false);
   assert.equal(showContextRing({expert: true, showContext: false}), false);
   assert.equal(showContextRing({expert: true, showContext: true}), true);
+
+  const directTeam = {auto: null, mode: 'direct'};
+  const autoTeam = {auto: {lead: null, workers: null, reviewer: null, speed: 'balanced'}, mode: 'auto'};
+  assert.equal(showContextRing({expert: false, showContext: false}, directTeam), true);
+  assert.equal(showContextRing({expert: true, showContext: false}, directTeam), true);
+  assert.equal(showContextRing({expert: false, showContext: false}, autoTeam), false);
 });
 
-test('teamEditorCapabilities hides Custom toggle, Access, and Isolate workspace in Default mode unless already Custom', () => {
+test('teamEditorCapabilities hides Custom toggle, Access, and Isolate workspace in Default mode unless already Custom or Direct', () => {
   assert.deepEqual(
-    teamEditorCapabilities(false, {auto: {lead: null, workers: null, reviewer: null, speed: 'balanced'}}),
+    teamEditorCapabilities(false, {auto: {lead: null, workers: null, reviewer: null, speed: 'balanced'}, mode: 'auto'}),
     {showModeSwitch: false, showAccess: false, showIsolation: false},
   );
   assert.deepEqual(
-    teamEditorCapabilities(false, {auto: null}),
+    teamEditorCapabilities(false, {auto: null, mode: 'custom'}),
     {showModeSwitch: true, showAccess: false, showIsolation: false},
   );
   assert.deepEqual(
-    teamEditorCapabilities(true, {auto: {lead: null, workers: null, reviewer: null, speed: 'balanced'}}),
+    teamEditorCapabilities(false, {auto: null, mode: 'direct'}),
+    {showModeSwitch: true, showAccess: false, showIsolation: false},
+  );
+  assert.deepEqual(
+    teamEditorCapabilities(true, {auto: {lead: null, workers: null, reviewer: null, speed: 'balanced'}, mode: 'auto'}),
     {showModeSwitch: true, showAccess: true, showIsolation: true},
   );
 });

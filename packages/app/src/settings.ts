@@ -1,4 +1,5 @@
 import type {LandingMode, ReviewCadence, Settings, Team, Workstream} from './protocol';
+import {teamMode} from './team';
 
 export const REVIEW_CADENCES: {id: ReviewCadence; label: string; means: string}[] = [
   {id: 'completion', label: 'Completion', means: 'The reviewer checks the combined diff once before the lead answers when files change.'},
@@ -36,16 +37,20 @@ export function isolationOverride(next: boolean, defaultIsolated: boolean): bool
   return next === defaultIsolated ? null : next;
 }
 
-export function showContextRing(settings: Pick<Settings, 'expert' | 'showContext'>): boolean {
+export function showContextRing(
+  settings: Pick<Settings, 'expert' | 'showContext'>,
+  team?: Pick<Team, 'auto' | 'mode'> | null,
+): boolean {
+  if (team && teamMode(team) === 'direct') return true;
   return settings.expert && settings.showContext;
 }
 
 export function teamEditorCapabilities(
   expert: boolean,
-  team: Pick<Team, 'auto'>,
+  team: Pick<Team, 'auto' | 'mode'>,
 ): {showModeSwitch: boolean; showAccess: boolean; showIsolation: boolean} {
   return {
-    showModeSwitch: expert || !team.auto,
+    showModeSwitch: expert || teamMode(team) !== 'auto',
     showAccess: expert,
     showIsolation: expert,
   };

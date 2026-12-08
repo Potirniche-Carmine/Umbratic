@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use crate::model::{Author, Folder, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatState {
@@ -74,6 +74,8 @@ pub struct StoredWorkstream {
     pub isolated: Option<bool>,
     /// Pending or completed end-of-task landing summary.
     pub landing: Option<Landing>,
+    /// Highest message `seq` before the latest manual `New session` or auto-topic reset.
+    pub session_boundary_seq: i64,
 }
 
 /// Everything `Engine::snapshot` needs from SQLite, loaded under one connection lock.
@@ -83,8 +85,23 @@ pub struct SnapshotData {
     pub current: Option<String>,
     pub folders: Vec<Folder>,
     pub workstreams: Vec<StoredWorkstream>,
-    /// `workstream_id -> provider_str` for workstreams holding a saved lead CLI session.
-    pub lead_sessions: HashMap<String, String>,
+    /// `workstream_id -> set of provider strings` for workstreams holding saved lead CLI sessions.
+    pub lead_sessions: HashMap<String, HashSet<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSession {
+    pub session: String,
+    pub roster: Option<String>,
+    pub last_seq: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredHandoff {
+    pub up_to_seq: i64,
+    pub summary: String,
+    pub from_provider: String,
+    pub updated_at: i64,
 }
 
 /// Everything `workstreams.open` needs from SQLite, loaded under one connection lock.
@@ -106,7 +123,7 @@ macro_rules! workstream_select {
            r.kind, r.at,
            case when exists (select 1 from messages u where u.workstream_id = w.id and u.main = 1 and u.sender = 'user' and u.seq > r.seq)
              then null else r.body end,
-           w.draft, w.branch, w.base_branch, w.base_commit, w.isolated, w.landing
+           w.draft, w.branch, w.base_branch, w.base_commit, w.isolated, w.landing, w.session_boundary_seq
          from workstreams w left join messages r on r.rowid =
            (select m.rowid from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' order by m.seq desc limit 1)"
     };
@@ -129,6 +146,7 @@ struct WorkstreamRow {
     base_commit: Option<String>,
     isolated: Option<i64>,
     landing: Option<String>,
+    session_boundary_seq: i64,
 }
 
 /// A message about to be stored: the store gives it its id, place and time.
@@ -391,6 +409,59 @@ impl Store {
                 }
                 db.execute_batch("pragma user_version = 7;").map_err(failed)?;
             }
+            if version < 8 {
+                let existing_cols: HashSet<String> = {
+                    let mut stmt = db.prepare("select name from pragma_table_info('workstreams')").map_err(failed)?;
+                    let cols = stmt
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(failed)?
+                        .collect::<rusqlite::Result<HashSet<String>>>()
+                        .map_err(failed)?;
+                    cols
+                };
+                if !existing_cols.contains("session_boundary_seq") {
+                    db.execute_batch("alter table workstreams add column session_boundary_seq integer not null default 0")
+                        .map_err(failed)?;
+                }
+                let session_cols: HashSet<String> = {
+                    let mut stmt = db.prepare("select name from pragma_table_info('sessions')").map_err(failed)?;
+                    let cols = stmt
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(failed)?
+                        .collect::<rusqlite::Result<HashSet<String>>>()
+                        .map_err(failed)?;
+                    cols
+                };
+                if !session_cols.contains("last_seq") {
+                    db.execute_batch(
+                        "create table sessions_v8 (
+                           workstream_id text not null references workstreams(id) on delete cascade,
+                           handle text not null,
+                           provider text not null,
+                           session text not null,
+                           roster text,
+                           last_seq integer not null default 0,
+                           primary key (workstream_id, handle, provider)
+                         );
+                         insert or replace into sessions_v8 (workstream_id, handle, provider, session, roster, last_seq)
+                           select workstream_id, handle, provider, session, roster, 0 from sessions;
+                         drop table sessions;
+                         alter table sessions_v8 rename to sessions;",
+                    )
+                    .map_err(failed)?;
+                }
+                db.execute_batch(
+                    "create table if not exists handoffs (
+                       workstream_id text primary key references workstreams(id) on delete cascade,
+                       up_to_seq integer not null,
+                       summary text not null,
+                       from_provider text not null,
+                       updated_at integer not null
+                     );
+                     pragma user_version = 8;",
+                )
+                .map_err(failed)?;
+            }
         }
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
         reader
@@ -496,11 +567,12 @@ impl Store {
             base_commit: row.get(11)?,
             isolated: row.get(12)?,
             landing: row.get(13)?,
+            session_boundary_seq: row.get(14)?,
         })
     }
 
     fn workstream_from(row: WorkstreamRow) -> Result<StoredWorkstream> {
-        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, isolated, landing } =
+        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, isolated, landing, session_boundary_seq } =
             row;
         let team = serde_json::from_str(&team).map_err(|_| format!("The team of the workstream {name} could not be read."))?;
         // Written back to, a reply waits on nobody: then its words are not read.
@@ -519,6 +591,7 @@ impl Store {
             base_commit,
             isolated: isolated.map(|v| v != 0),
             landing: landing.and_then(|raw| serde_json::from_str(&raw).ok()),
+            session_boundary_seq,
         })
     }
 
@@ -581,12 +654,14 @@ impl Store {
         let settings: Settings = settings_raw.as_deref().and_then(|kept| serde_json::from_str(kept).ok()).unwrap_or_default();
         let folders = Self::folders_in(&inner.db)?;
         let workstreams = Self::workstreams_in(&inner.db)?;
-        let mut lead_sessions = HashMap::new();
+        let mut lead_sessions: HashMap<String, HashSet<String>> = HashMap::new();
         {
             let mut query = inner.db.prepare_cached("select workstream_id, provider from sessions where handle = ?1").map_err(failed)?;
             let mut rows = query.query([LEAD]).map_err(failed)?;
             while let Some(row) = rows.next().map_err(failed)? {
-                lead_sessions.insert(row.get(0).map_err(failed)?, row.get(1).map_err(failed)?);
+                let workstream_id: String = row.get(0).map_err(failed)?;
+                let provider: String = row.get(1).map_err(failed)?;
+                lead_sessions.entry(workstream_id).or_default().insert(provider);
             }
         }
         let data = Arc::new(SnapshotData { settings, current, folders, workstreams, lead_sessions });
@@ -817,6 +892,58 @@ impl Store {
                 inner.snapshot = None;
             }
         }
+        Ok(())
+    }
+
+    /// Updates the message `seq` boundary marking the start of the active conversation session.
+    pub fn set_session_boundary(&self, id: &str, seq: i64) -> Result<()> {
+        let mut inner = self.lock();
+        inner
+            .db
+            .prepare_cached("update workstreams set session_boundary_seq = ?2 where id = ?1")
+            .map_err(failed)?
+            .execute(params![id, seq])
+            .map_err(failed)?;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.session_boundary_seq = seq;
+            } else {
+                inner.snapshot = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn handoff(&self, workstream_id: &str) -> Result<Option<StoredHandoff>> {
+        self.read_lock()
+            .prepare_cached("select up_to_seq, summary, from_provider, updated_at from handoffs where workstream_id = ?1")
+            .map_err(failed)?
+            .query_row([workstream_id], |row| {
+                Ok(StoredHandoff { up_to_seq: row.get(0)?, summary: row.get(1)?, from_provider: row.get(2)?, updated_at: row.get(3)? })
+            })
+            .optional()
+            .map_err(failed)
+    }
+
+    pub fn set_handoff(&self, workstream_id: &str, up_to_seq: i64, summary: &str, from_provider: ProviderId) -> Result<()> {
+        let inner = self.lock();
+        inner
+            .db
+            .prepare_cached(
+                "insert into handoffs (workstream_id, up_to_seq, summary, from_provider, updated_at) values (?1, ?2, ?3, ?4, ?5)
+                 on conflict (workstream_id) do update set up_to_seq = excluded.up_to_seq, summary = excluded.summary,
+                 from_provider = excluded.from_provider, updated_at = excluded.updated_at",
+            )
+            .map_err(failed)?
+            .execute(params![workstream_id, up_to_seq, summary, from_provider.as_str(), now()])
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    pub fn clear_handoff(&self, workstream_id: &str) -> Result<()> {
+        let inner = self.lock();
+        inner.db.prepare_cached("delete from handoffs where workstream_id = ?1").map_err(failed)?.execute([workstream_id]).map_err(failed)?;
         Ok(())
     }
 
@@ -1068,29 +1195,97 @@ impl Store {
         Self::messages_in(&self.read_lock(), workstream_id)
     }
 
-    /// The CLI session an agent of a workstream continues, when it was started by the same provider, and what the
-    /// agent was last told of its teammates (`team::roster`), when that is known.
-    pub fn session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<Option<(String, Option<String>)>> {
+    pub fn latest_main_seq_before(&self, workstream_id: &str, sender: &str, before_seq: i64) -> Result<i64> {
         self.read_lock()
-            .prepare_cached("select session, roster from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3")
+            .prepare_cached("select coalesce(max(seq), 0) from messages where workstream_id = ?1 and main = 1 and sender = ?2 and seq < ?3")
             .map_err(failed)?
-            .query_row(params![workstream_id, handle, provider.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(params![workstream_id, sender, before_seq], |row| row.get(0))
+            .map_err(failed)
+    }
+
+    /// Returns up to `limit` newest main-thread messages in `(after_seq, up_to_seq]`, ordered oldest first.
+    pub fn main_messages_between(&self, workstream_id: &str, after_seq: i64, up_to_seq: i64, limit: usize) -> Result<Vec<Message>> {
+        if limit == 0 || up_to_seq <= after_seq {
+            return Ok(Vec::new());
+        }
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached(
+                "select id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images
+                 from messages where workstream_id = ?1 and main = 1 and seq > ?2 and seq <= ?3
+                 order by seq desc limit ?4",
+            )
+            .map_err(failed)?;
+        let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
+        let mut rows = query.query(params![workstream_id, after_seq, up_to_seq, limit as i64]).map_err(failed)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            let recipients: String = row.get(4).map_err(failed)?;
+            let kind: String = row.get(5).map_err(failed)?;
+            let verdict: Option<String> = row.get(8).map_err(failed)?;
+            let author: Option<String> = row.get(9).map_err(failed)?;
+            let images: Option<String> = row.get(11).map_err(failed)?;
+            out.push(Message {
+                id: row.get(0).map_err(failed)?,
+                workstream_id: workstream_id.to_owned(),
+                run_id: row.get(1).map_err(failed)?,
+                seq: row.get(2).map_err(failed)?,
+                from: row.get(3).map_err(failed)?,
+                to: parse_recipients(&recipients),
+                kind: message_kind_from_str(&kind),
+                main: row.get(6).map_err(failed)?,
+                body: row.get(7).map_err(failed)?,
+                images: images.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
+                verdict: verdict.as_deref().and_then(verdict_from_str),
+                author: parse_author_cached(author, &mut author_cache),
+                at: row.get(10).map_err(failed)?,
+            });
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn session_info(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<Option<StoredSession>> {
+        self.read_lock()
+            .prepare_cached("select session, roster, last_seq from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3")
+            .map_err(failed)?
+            .query_row(params![workstream_id, handle, provider.as_str()], |row| {
+                Ok(StoredSession { session: row.get(0)?, roster: row.get(1)?, last_seq: row.get(2)? })
+            })
             .optional()
             .map_err(failed)
     }
 
-    pub fn set_session(&self, workstream_id: &str, handle: &str, provider: ProviderId, session: Option<&str>, roster: &str) -> Result<()> {
+    /// The CLI session an agent of a workstream continues, when it was started by the same provider, and what the
+    /// agent was last told of its teammates (`team::roster`), when that is known.
+    pub fn session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<Option<(String, Option<String>)>> {
+        Ok(self.session_info(workstream_id, handle, provider)?.map(|info| (info.session, info.roster)))
+    }
+
+    pub fn set_session_with_seq(
+        &self,
+        workstream_id: &str,
+        handle: &str,
+        provider: ProviderId,
+        session: Option<&str>,
+        roster: &str,
+        last_seq: i64,
+    ) -> Result<()> {
         let mut inner = self.lock();
         match session {
             Some(session) => inner
                 .db
                 .prepare_cached(
-                    "insert into sessions (workstream_id, handle, provider, session, roster) values (?1, ?2, ?3, ?4, ?5)
-                     on conflict (workstream_id, handle) do update set provider = excluded.provider, session = excluded.session, roster = excluded.roster",
+                    "insert into sessions (workstream_id, handle, provider, session, roster, last_seq) values (?1, ?2, ?3, ?4, ?5, ?6)
+                     on conflict (workstream_id, handle, provider) do update set session = excluded.session, roster = excluded.roster, last_seq = excluded.last_seq",
                 )
                 .map_err(failed)?
-                .execute(params![workstream_id, handle, provider.as_str(), session, roster]),
-            None => inner.db.prepare_cached("delete from sessions where workstream_id = ?1 and handle = ?2").map_err(failed)?.execute(params![workstream_id, handle]),
+                .execute(params![workstream_id, handle, provider.as_str(), session, roster, last_seq]),
+            None => inner
+                .db
+                .prepare_cached("delete from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3")
+                .map_err(failed)?
+                .execute(params![workstream_id, handle, provider.as_str()]),
         }
         .map_err(failed)?;
         if handle == LEAD {
@@ -1098,14 +1293,34 @@ impl Store {
                 let snap = Arc::make_mut(cached);
                 match session {
                     Some(_) => {
-                        snap.lead_sessions.insert(workstream_id.to_owned(), provider.as_str().to_owned());
+                        snap.lead_sessions.entry(workstream_id.to_owned()).or_default().insert(provider.as_str().to_owned());
                     }
                     None => {
-                        snap.lead_sessions.remove(workstream_id);
+                        if let Some(set) = snap.lead_sessions.get_mut(workstream_id) {
+                            set.remove(provider.as_str());
+                            if set.is_empty() {
+                                snap.lead_sessions.remove(workstream_id);
+                            }
+                        }
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    pub fn set_session(&self, workstream_id: &str, handle: &str, provider: ProviderId, session: Option<&str>, roster: &str) -> Result<()> {
+        self.set_session_with_seq(workstream_id, handle, provider, session, roster, 0)
+    }
+
+    pub fn touch_session_last_seq(&self, workstream_id: &str, handle: &str, provider: ProviderId, seq: i64) -> Result<()> {
+        let inner = self.lock();
+        inner
+            .db
+            .prepare_cached("update sessions set last_seq = max(last_seq, ?4) where workstream_id = ?1 and handle = ?2 and provider = ?3")
+            .map_err(failed)?
+            .execute(params![workstream_id, handle, provider.as_str(), seq])
+            .map_err(failed)?;
         Ok(())
     }
 
@@ -1439,6 +1654,7 @@ mod tests {
             workers: vec![],
             reviewer: None,
             access: crate::model::Access::Read,
+            mode: None,
             auto: None,
             customized: false,
         };
@@ -1484,6 +1700,7 @@ mod tests {
             workers: vec![],
             reviewer: None,
             access: crate::model::Access::Read,
+            mode: None,
             auto: None,
             customized: false,
         };
@@ -1525,7 +1742,7 @@ mod tests {
         let reader = store.read_lock();
         let mut stmt = reader.prepare("select name from sqlite_master where type = 'table' order by name").unwrap();
         let tables: Vec<String> = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect();
-        let allowed = ["folders", "messages", "sessions", "settings", "sqlite_sequence", "steps", "workstreams", "worktree_seats"];
+        let allowed = ["folders", "handoffs", "messages", "sessions", "settings", "sqlite_sequence", "steps", "workstreams", "worktree_seats"];
         for table in &tables {
             assert!(allowed.contains(&table.as_str()), "Unexpected SQLite table `{table}`; credentials, limits, accounts, and CLI extensions must stay out of SQLite.");
         }
@@ -1554,6 +1771,7 @@ mod tests {
                 workers: vec![],
                 reviewer: None,
                 access: crate::model::Access::Read,
+                mode: None,
                 auto: None,
                 customized: false,
             };
@@ -1732,5 +1950,74 @@ mod tests {
 
         store.set_workstream_isolated(&ws, None).unwrap();
         assert_eq!(store.workstream(&ws).unwrap().isolated, None);
+    }
+
+    #[test]
+    fn migrates_v7_to_v8_and_persists_multi_provider_sessions_and_handoffs() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "pragma foreign_keys = on;
+                 create table folders (id text primary key, name text not null, path text not null, created_at integer not null);
+                 create table workstreams (id text primary key, folder_id text not null references folders(id) on delete cascade,
+                   name text not null, team text not null, read_seq integer not null default 0, created_at integer not null, draft text,
+                   branch text, base_branch text, base_commit text, isolated integer, landing text);
+                 create table messages (id text primary key, workstream_id text not null references workstreams(id) on delete cascade,
+                   run_id text not null, seq integer not null, sender text not null, recipients text not null, kind text not null,
+                   main integer not null, body text not null, verdict text, author text, at integer not null, images text);
+                 create table sessions (workstream_id text not null references workstreams(id) on delete cascade,
+                   handle text not null, provider text not null, session text not null, roster text, primary key (workstream_id, handle));
+                 create table worktree_seats (workstream_id text not null references workstreams(id) on delete cascade,
+                   handle text not null, state text not null, last_commit text, primary key (workstream_id, handle));
+                 create table steps (id integer primary key autoincrement,
+                   workstream_id text not null references workstreams(id) on delete cascade, run_id text not null, handle text not null,
+                   after_seq integer not null, kind text not null, body text not null, detail text, at integer not null);
+                 create table settings (key text primary key, value text not null);
+                 insert into folders values ('f1', 'repo', '/tmp/repo', 1);
+                 insert into workstreams values ('w1', 'f1', 'Default',
+                   '{\"lead\":{\"provider\":\"claude\",\"model\":\"m\",\"effort\":\"default\"},\"workers\":[],\"reviewer\":null,\"access\":\"auto\"}',
+                   0, 1, null, 'umbratic/default', 'main', 'abc123', null, null);
+                 insert into sessions values ('w1', 'lead', 'claude', 'claude-s1', null);
+                 pragma user_version = 7;",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(store.workstream("w1").unwrap().session_boundary_seq, 0);
+        assert_eq!(
+            store.session_info("w1", LEAD, ProviderId::Claude).unwrap(),
+            Some(StoredSession { session: "claude-s1".to_owned(), roster: None, last_seq: 0 })
+        );
+
+        store.set_session_with_seq("w1", LEAD, ProviderId::Codex, Some("codex-s1"), "", 5).unwrap();
+        let snap = store.snapshot_data("settings", "current").unwrap();
+        let providers = snap.lead_sessions.get("w1").unwrap();
+        assert!(providers.contains("claude"));
+        assert!(providers.contains("codex"));
+
+        store.touch_session_last_seq("w1", LEAD, ProviderId::Codex, 9).unwrap();
+        assert_eq!(store.session_info("w1", LEAD, ProviderId::Codex).unwrap().map(|s| s.last_seq), Some(9));
+
+        store.set_session("w1", LEAD, ProviderId::Codex, None, "").unwrap();
+        assert_eq!(store.session_info("w1", LEAD, ProviderId::Codex).unwrap(), None);
+        assert_eq!(store.session_info("w1", LEAD, ProviderId::Claude).unwrap().map(|s| s.session), Some("claude-s1".to_owned()));
+
+        store.set_handoff("w1", 7, "summary text", ProviderId::Claude).unwrap();
+        let stored_handoff = store.handoff("w1").unwrap().unwrap();
+        assert_eq!(stored_handoff.up_to_seq, 7);
+        assert_eq!(stored_handoff.summary, "summary text");
+        assert_eq!(stored_handoff.from_provider, "claude");
+
+        store.set_session_boundary("w1", 7).unwrap();
+        assert_eq!(store.workstream("w1").unwrap().session_boundary_seq, 7);
+        assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].session_boundary_seq, 7);
+
+        store.clear_handoff("w1").unwrap();
+        assert_eq!(store.handoff("w1").unwrap(), None);
     }
 }

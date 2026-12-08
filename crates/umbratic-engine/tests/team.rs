@@ -14,7 +14,12 @@ use umbratic_engine::engine::Engine;
 
 /// What a stand-in answers, written as the inside of a JSON string.
 const BRAIN: &str = r#"
+match_prompt="$prompt"
 case "$prompt" in
+  *'Context handoff from earlier in this workstream'*|*'Updates from another model while your session was paused'*)
+    match_prompt=$(printf '%s\n' "$prompt" | awk '!seen && $0=="---"{seen=1; buf=""; next} {buf = (buf=="" ? $0 : buf "\n" $0)} END{print buf}') ;;
+esac
+case "$match_prompt" in
   *'End with `VERDICT: PASS`'*)
     case "$prompt" in
       *'part three'*) reply='Part three cannot work as it was asked.\nVERDICT: FAIL' ;;

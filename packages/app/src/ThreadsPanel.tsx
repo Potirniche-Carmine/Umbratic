@@ -10,7 +10,7 @@ import {copyText, cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHover
 import {Icon} from './Icon';
 import {FileLink, Markdown, namesFile} from './Markdown';
 import {useViewport} from './Portal';
-import type {Activity, Agent, Message, Provider, Step} from './protocol';
+import type {Activity, Agent, Message, Provider, Step, TeamMode} from './protocol';
 import {agentLog, caption, outputEnd, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
 import {agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
@@ -208,12 +208,13 @@ const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth
  * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
  * user-resizable width without dimming or covering the conversation.
  */
-export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
+export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, mode, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
   open: boolean;
   view: PanelView;
   width: number;
   runs: Run[];
   agents: Agent[];
+  mode?: TeamMode;
   userName?: string;
   providers: Provider[];
   activity: Record<string, Activity>;
@@ -255,6 +256,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
   const liveActivity = working ? activity : NOBODY;
   const needsLeadWait = view.kind === 'roster' || (view.kind === 'agent' && view.handle === 'lead');
   const leadWait = needsLeadWait ? leadWaitNote(agents, liveActivity, working) : null;
+  const direct = mode === 'direct';
 
   if (!open) return null;
 
@@ -277,11 +279,12 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
           onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : view.kind === 'agent' ? (
         <AgentView handle={view.handle} run={agentRun} agents={agents} providers={providers}
+          direct={direct}
           doingLabel={agentDoingLabel} steps={steps} paused={paused}
           backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (
-        <RosterView userName={userName} agents={agents} providers={providers} latestMessages={latestRun?.messages ?? EMPTY_MESSAGES} activity={liveActivity} working={working} leadWait={leadWait}
+        <RosterView userName={userName} agents={agents} providers={providers} direct={direct} latestMessages={latestRun?.messages ?? EMPTY_MESSAGES} activity={liveActivity} working={working} leadWait={leadWait}
           paused={paused} onSelectAgent={selectAgentFromRoster} onClose={onClose} />
       )}
     </View>
@@ -349,8 +352,8 @@ const RosterMember = memo(function RosterMember({agent, displayName, seatBadge, 
 });
 
 /** The team, grouped by role in Discord style: the person, the lead, the workers, and the reviewer. */
-const RosterView = memo(function RosterView({userName, agents, providers, latestMessages, activity, working, leadWait, paused, onSelectAgent, onClose}: {
-  userName?: string; agents: Agent[]; providers: Provider[]; latestMessages: Message[]; activity: Record<string, Activity>; working: boolean; leadWait: string | null;
+const RosterView = memo(function RosterView({userName, agents, providers, direct, latestMessages, activity, working, leadWait, paused, onSelectAgent, onClose}: {
+  userName?: string; agents: Agent[]; providers: Provider[]; direct?: boolean; latestMessages: Message[]; activity: Record<string, Activity>; working: boolean; leadWait: string | null;
   paused?: boolean; onSelectAgent: (handle: string) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -385,7 +388,7 @@ const RosterView = memo(function RosterView({userName, agents, providers, latest
     </View>
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.rosterContent}>
       {renderSection('YOU', 1, <RosterPerson userName={userName} />, true)}
-      {leads.length > 0 ? renderSection('LEAD', leads.length, leads.map(renderAgent)) : null}
+      {leads.length > 0 ? renderSection(direct ? 'AGENT' : 'LEAD', leads.length, leads.map(renderAgent)) : null}
       {workers.length > 0 ? renderSection('WORKERS', workers.length, workers.map(renderAgent)) : null}
       {reviewers.length > 0 ? renderSection('REVIEWER', reviewers.length, reviewers.map(renderAgent)) : null}
     </FadingScroll>
@@ -467,8 +470,8 @@ const ThreadsView = memo(function ThreadsView({run, agents, providers, activity,
 });
 
 /** One agent: its model name, role tag, effort, and full interleaved thread + tool activity log. */
-const AgentView = memo(function AgentView({handle, run, agents, providers, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
-  handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; doingLabel?: string; steps: StepsSource;
+const AgentView = memo(function AgentView({handle, run, agents, providers, direct, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
+  handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; direct?: boolean; doingLabel?: string; steps: StepsSource;
   paused?: boolean; backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const styles = useStyles();
@@ -488,7 +491,7 @@ const AgentView = memo(function AgentView({handle, run, agents, providers, doing
         <View style={styles.agentTitleCopy}>
           <View style={styles.agentTitleLine}>
             <Text selectable={false} numberOfLines={1} style={styles.title}>{displayName}</Text>
-            <View style={styles.roleTag}><Text selectable={false} style={styles.roleTagText}>{roleLabel(handle)}</Text></View>
+            <View style={styles.roleTag}><Text selectable={false} style={styles.roleTagText}>{direct && handle === 'lead' ? 'Direct' : roleLabel(handle)}</Text></View>
           </View>
           {effort ? <Text selectable={false} numberOfLines={1} style={styles.agentHeaderSub}>{effort}</Text> : null}
         </View>

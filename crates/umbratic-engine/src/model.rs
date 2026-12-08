@@ -256,6 +256,15 @@ pub struct Auto {
     pub speed: Speed,
 }
 
+/// How a workstream runs: automatic team, custom team, or direct single-CLI chat ("you are the Lead").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TeamMode {
+    Auto,
+    Custom,
+    Direct,
+}
+
 /// A team as the person chose it and as it is stored. While it is `auto`, `auto.rs` seats it and the seats here
 /// are the ones it goes back to when the person chooses them again (once `customized` is true).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -266,10 +275,19 @@ pub struct TeamChoice {
     pub access: Access,
     #[serde(default)]
     pub auto: Option<Auto>,
+    /// Explicit team mode (`auto`, `custom`, `direct`); legacy rows without it derive from `auto`.
+    #[serde(default)]
+    pub mode: Option<TeamMode>,
     /// True once this workstream has been switched to or edited in Custom mode, so returning to Custom restores
     /// these seats instead of starting fresh with a single worker.
     #[serde(default)]
     pub customized: bool,
+}
+
+impl TeamChoice {
+    pub fn resolved_mode(&self) -> TeamMode {
+        self.mode.unwrap_or(if self.auto.is_some() { TeamMode::Auto } else { TeamMode::Custom })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -295,6 +313,7 @@ pub struct Team {
     pub agents: Vec<Agent>,
     pub access: Access,
     pub auto: Option<Auto>,
+    pub mode: TeamMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<SavedSeats>,
 }
@@ -493,6 +512,10 @@ pub struct Settings {
     pub landing_mode: LandingMode,
     /// Unlocks custom teams, access controls, context ring, and workspace settings.
     pub expert: bool,
+    /// Starts a fresh background CLI session when starting an unrelated task in Team mode.
+    pub auto_new_topic: bool,
+    /// Also auto-resets background CLI sessions on unrelated tasks in Direct mode.
+    pub auto_new_topic_direct: bool,
 }
 
 impl Settings {
@@ -575,6 +598,8 @@ impl Default for Settings {
             review_cadence: ReviewCadence::Completion,
             landing_mode: LandingMode::default(),
             expert: false,
+            auto_new_topic: true,
+            auto_new_topic_direct: false,
         }
     }
 }
@@ -741,7 +766,9 @@ pub fn agents(team: &TeamChoice, name: impl Fn(ProviderId) -> String) -> Vec<Age
         effort: seat.effort.clone(),
     };
     let mut all = vec![seat(LEAD.into(), Role::Lead, &team.lead)];
-    all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
-    all.extend(team.reviewer.iter().map(|reviewer| seat(REVIEWER.into(), Role::Reviewer, reviewer)));
+    if team.resolved_mode() != TeamMode::Direct {
+        all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
+        all.extend(team.reviewer.iter().map(|reviewer| seat(REVIEWER.into(), Role::Reviewer, reviewer)));
+    }
     all
 }

@@ -18,10 +18,11 @@ const STROKE = 2;
  * Settings › General shows it. Opens a popover above with token usage, prompt-cache hit rate, Compact, and New session.
  */
 export const ContextRing = memo(function ContextRing({
-  context, leadName, working, onCompact, onNewSession, onOpenChange,
+  context, leadName, direct = false, working, onCompact, onNewSession, onOpenChange,
 }: {
   context: ContextUsage;
   leadName: string;
+  direct?: boolean;
   working: boolean;
   onCompact: () => void;
   onNewSession: () => void;
@@ -47,11 +48,12 @@ export const ContextRing = memo(function ContextRing({
     measure(ringRef).then(setAnchor);
   };
 
+  const title = direct ? 'Context' : 'Lead context';
   const tipText = context.compacting
-    ? 'Compacting lead session…'
+    ? (direct ? 'Compacting session…' : 'Compacting lead session…')
     : context.used > 0
-      ? `Lead context · ${pct}% (${formatTokens(context.used)} / ${formatTokens(context.window)})`
-      : 'Lead context · Fresh session';
+      ? `${title} · ${pct}% (${formatTokens(context.used)} / ${formatTokens(context.window)})`
+      : `${title} · Fresh session`;
 
   const button = <Hoverable accessibilityRole="button" accessibilityLabel={tipText} accessibilityState={{expanded: !!anchor}}
     hitSlop={6} onPress={toggle}
@@ -75,10 +77,10 @@ export const ContextRing = memo(function ContextRing({
     <View ref={ringRef} collapsable={false}>
       {anchor ? button : <Tip text={tipText}>{button}</Tip>}
     </View>
-    {anchor && <Popover anchor={anchor} width={CARD} above offset={10} instant label="Lead context" onClose={() => setAnchor(null)}>
+    {anchor && <Popover anchor={anchor} width={CARD} above offset={10} instant label={title} onClose={() => setAnchor(null)}>
       <View style={styles.card}>
         <View style={styles.head}>
-          <Text selectable={false} style={styles.title}>Lead context</Text>
+          <Text selectable={false} style={styles.title}>{title}</Text>
           <Text selectable={false} numberOfLines={1} style={styles.agent}>{leadName}</Text>
         </View>
         <View style={styles.meter}>

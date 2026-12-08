@@ -28,6 +28,7 @@ import {Sidebar, SIDEBAR_WIDTH, StatusDot} from './Sidebar';
 import {applyDropToSplit, clampSplitRatio, closeSplitPane, DEFAULT_SPLIT_RATIO, dropSideForPoint, pickSplitTarget, type Pane, type SplitRect, type SplitSide} from './split';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
+import {teamMode} from './team';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type EngineProps} from './useEngine';
@@ -193,6 +194,7 @@ const ChatPane = memo(function ChatPane({
   const folderPath = folder?.path ?? null;
   const leadProvider = workstream.team.agents.find(agent => agent.role === 'lead')?.provider;
   const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
+  const direct = teamMode(workstream.team) === 'direct';
   const stateDot = dot(workstream);
 
   const activate = useCallback(() => onActivate(pane), [onActivate, pane]);
@@ -232,7 +234,7 @@ const ChatPane = memo(function ChatPane({
       </Hoverable>
     </View> : null}
     <Chat workstreamId={wsId} working={workstream.working} agents={workstream.team.agents} messages={messages} runs={runs}
-      landing={workstream.landing} providers={providers} activity={activity} userName={settings.userName} paused={paused} loading={loading}
+      landing={workstream.landing} providers={providers} activity={activity} userName={settings.userName} direct={direct} paused={paused} loading={loading}
       onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={onReadImage} />
     {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
     {active && error ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
@@ -245,7 +247,7 @@ const ChatPane = memo(function ChatPane({
       onSend={send} onStop={stop} onSetTeam={setTeam} onTeamEditor={teamEditor} onFocus={activate}
       expert={settings.expert} defaultIsolated={settings.worktrees} onSetIsolation={setIsolation}
       teamError={active ? teamError : null} onClearTeamError={onClearTeamError}
-      showContext={showContextRing(settings)} onCompact={compact} onNewSession={newSession}
+      showContext={showContextRing(settings, workstream.team)} onCompact={compact} onNewSession={newSession}
       onPickFile={pickFile} onPickFolder={pickFolder} />
   </View>;
 });
@@ -862,6 +864,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         ]} /> : null}
       </View>
       {activeWorkstream && <ThreadsPanel open={panelOpen} paused={!!settingsAt} view={panelView} width={panelWidth} runs={activeRuns} agents={activeWorkstream.team.agents}
+        mode={teamMode(activeWorkstream.team)}
         userName={settings.userName}
         providers={snapshot.providers} activity={activeActivity}
         working={activeWorkstream.working} steps={stepsSource}

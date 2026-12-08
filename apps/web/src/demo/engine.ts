@@ -77,7 +77,8 @@ export class Engine {
   private settings: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: false, shortcuts: {},
     userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
     browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
-    worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask', expert: false, ...shown};
+    worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask', expert: false,
+    autoNewTopic: true, autoNewTopicDirect: false, ...shown};
   private ids = 0;
   private stepId = 0;
   private quiet = false;
@@ -133,8 +134,11 @@ export class Engine {
   private id(prefix: string) { return `${prefix}-${++this.ids}`; }
 
   private view(item: Kept): Workstream {
+    const context = item.team.mode === 'direct'
+      ? {used: 0, window: 200_000, cached: 0, compacting: false, hasSession: false}
+      : null;
     return {id: item.id, folderId: item.folderId, name: item.name, team: item.team, working: item.working, unread: item.unread,
-      waiting: item.waiting, repliedAt: item.repliedAt, context: null, landing: item.landing ?? null, isolated: item.isolated ?? null};
+      waiting: item.waiting, repliedAt: item.repliedAt, context, landing: item.landing ?? null, isolated: item.isolated ?? null};
   }
 
   private snapshot(): Snapshot {
@@ -149,19 +153,28 @@ export class Engine {
   }
 
   private team(choice: TeamChoice, before: Team | null): Team {
-    if (choice.auto) {
-      const saved = before ? (before.auto ? before.saved ?? null : seatsOf(before)) : null;
-      return {agents: agentsOf(seated(choice.auto, this.settings.maxWorkers)), access: choice.access, auto: choice.auto, ...(saved ? {saved} : null)};
+    const mode = choice.mode ?? (choice.auto ? 'auto' : 'custom');
+    if (mode === 'direct') {
+      const saved = before?.mode === 'custom' ? seatsOf(before) : (before?.saved ?? null);
+      const leadAgent: Agent = {...choice.lead, handle: 'lead', role: 'lead', name: providerOf(choice.lead.provider).agent};
+      return {agents: [leadAgent], access: choice.access, auto: null, mode: 'direct', ...(saved ? {saved} : null)};
     }
-    const seats = before?.auto
-      ? (before.saved ?? {lead: choice.lead, workers: choice.workers.slice(0, 1), reviewer: choice.reviewer})
+    if (mode === 'auto') {
+      const auto = choice.auto ?? {lead: null, workers: null, reviewer: null, speed: 'balanced'};
+      const saved = before ? (before.mode !== 'custom' ? before.saved ?? null : seatsOf(before)) : null;
+      return {agents: agentsOf(seated(auto, this.settings.maxWorkers)), access: choice.access, auto, mode: 'auto', ...(saved ? {saved} : null)};
+    }
+    const seats = before && before.mode !== 'custom'
+      ? (before.saved
+        ? {...before.saved, ...(before.mode === 'direct' ? {lead: choice.lead} : null)}
+        : {lead: choice.lead, workers: choice.workers.slice(0, 1), reviewer: choice.reviewer})
       : {lead: choice.lead, workers: choice.workers, reviewer: choice.reviewer};
-    return {agents: agentsOf(seats), access: choice.access, auto: null};
+    return {agents: agentsOf(seats), access: choice.access, auto: null, mode: 'custom'};
   }
 
   private automatic(reviewer: ProviderId | null = null): Team {
     const auto: Auto = {lead: null, workers: null, reviewer, speed: 'balanced'};
-    return {agents: agentsOf(seated(auto, this.settings.maxWorkers)), access: this.settings.access, auto};
+    return {agents: agentsOf(seated(auto, this.settings.maxWorkers)), access: this.settings.access, auto, mode: 'auto'};
   }
 
   private add(id: string, folderId: string, name: string, team: Team): Kept {

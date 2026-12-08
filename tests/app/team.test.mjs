@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, seatOn, teamChoice, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, seatOn, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
@@ -11,7 +11,7 @@ const providers = [
   provider('grok', [{id: 'grok-4.7', label: 'grok-4.7', efforts: ['low', 'medium', 'high']}]),
 ];
 const agent = (handle, role, provider, model, effort) => ({handle, role, name: provider, provider, model, effort});
-const team = {access: 'auto', auto: null, agents: [
+const team = {access: 'auto', auto: null, mode: 'custom', agents: [
   agent('lead', 'lead', 'claude', 'fable', 'max'),
   agent('worker-1', 'worker', 'claude', 'haiku', 'high'),
   agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon', 'xhigh'),
@@ -25,9 +25,22 @@ test('a team goes back to the engine with each seat\'s model and effort', () => 
     reviewer: {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'},
     access: 'auto',
     auto: null,
+    mode: 'custom',
   });
   const auto = {lead: 'codex', workers: null, reviewer: null, speed: 'fast'};
-  assert.deepEqual(teamChoice({...team, auto}).auto, auto);
+  assert.deepEqual(teamChoice({...team, auto, mode: 'auto'}).auto, auto);
+  assert.equal(teamChoice({...team, auto, mode: 'auto'}).mode, 'auto');
+  assert.equal(teamMode({auto: null}), 'custom');
+  assert.equal(teamMode({auto}), 'auto');
+  assert.equal(teamMode({auto: null, mode: 'direct'}), 'direct');
+  assert.deepEqual(teamChoice({access: 'auto', auto: null, mode: 'direct', agents: [team.agents[0]]}), {
+    lead: {provider: 'claude', model: 'fable', effort: 'max'},
+    workers: [],
+    reviewer: null,
+    access: 'auto',
+    auto: null,
+    mode: 'direct',
+  });
   assert.deepEqual(teamPillProviders(team), ['claude', 'claude', 'antigravity', 'antigravity']);
   assert.deepEqual(teamPillProviders({...team, agents: team.agents.map(item => ({...item, provider: 'grok'}))}), ['grok']);
 });

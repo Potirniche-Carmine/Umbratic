@@ -22,10 +22,11 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::auto;
+use crate::handoff::{self, TopicDecision};
 use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, ContextUsage, Extensions, FileView, ImageAttachment, Landing,
     LandingAction, LandingMode, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, ReviewCadence, Role, SavedSeats, Settings,
-    Snapshot, Team, TeamChoice, Theme, Verdict, Workstream, DEFAULT, LEAD, USER,
+    Snapshot, Team, TeamChoice, TeamMode, Theme, Verdict, Waiting, Workstream, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn, TurnUsage};
 use crate::store::{random_id, Draft, SeatState, Store};
@@ -231,6 +232,7 @@ struct Context {
     team_cwd: PathBuf,
     worktree: Option<ActiveWorktree>,
     team: Vec<Agent>,
+    team_mode: TeamMode,
     access: Access,
     browser: BrowserSettings,
     /// How often the reviewer may send a worker's result back before the lead gets it as it is.
@@ -239,6 +241,11 @@ struct Context {
     landing_mode: LandingMode,
     copy_ignored: Vec<String>,
     want_worktrees: bool,
+    auto_new_topic: bool,
+    auto_new_topic_direct: bool,
+    was_waiting_question: bool,
+    session_boundary_seq: i64,
+    user_msg_seq: i64,
     workstream_name: String,
     stored_branch: Option<String>,
     stored_base_branch: Option<String>,
@@ -523,7 +530,7 @@ impl Engine {
                 .get(&(lead.provider, lead.model.clone()))
                 .copied()
                 .unwrap_or_else(|| providers::context_window_for(lead.provider, &lead.model, catalog));
-            let has_session = data.lead_sessions.get(&stored.id).is_some_and(|provider| provider == lead.provider.as_str())
+            let has_session = data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead.provider.as_str()))
                 || handoffs.contains_key(&stored.id);
             if let Some(kept) = contexts.get(&stored.id) {
                 if kept.provider == lead.provider {
@@ -537,14 +544,15 @@ impl Engine {
             }
             ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
         });
-        let saved = (stored.team.auto.is_some() && stored.team.customized).then(|| SavedSeats {
+        let mode = stored.team.resolved_mode();
+        let saved = (mode != TeamMode::Custom && stored.team.customized).then(|| SavedSeats {
             lead: stored.team.lead.clone(),
             workers: stored.team.workers.clone(),
             reviewer: stored.team.reviewer.clone(),
         });
         Workstream {
             working,
-            team: Team { agents: seated_agents, access: team.access, auto: team.auto, saved },
+            team: Team { agents: seated_agents, access: team.access, auto: team.auto, mode, saved },
             id: stored.id.clone(),
             folder_id: stored.folder_id.clone(),
             name: stored.name.clone(),
@@ -954,46 +962,85 @@ impl Engine {
                 }
                 let mut team: TeamChoice = given(params, "team")?;
                 let kept = self.store.workstream_team(&id)?;
-                let kept_repairable = kept.workers.is_empty() || (kept.auto.is_some() && kept.customized);
-                match (&kept.auto, &team.auto) {
+                let prev_mode = kept.resolved_mode();
+                let next_mode = team.resolved_mode();
+                let kept_repairable = kept.workers.is_empty() || prev_mode == TeamMode::Direct || (prev_mode == TeamMode::Auto && kept.customized);
+                match (prev_mode, next_mode) {
                     // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
-                    (Some(_), Some(_)) => {
-                        team = TeamChoice { access: team.access, auto: team.auto, ..kept };
+                    (TeamMode::Auto, TeamMode::Auto) => {
+                        team = TeamChoice { access: team.access, mode: Some(TeamMode::Auto), auto: team.auto.or(kept.auto), ..kept };
                     }
                     // Switching Custom -> Auto: remember the custom seats (including legacy teams that predate `customized`).
-                    (None, Some(_)) => {
-                        team = TeamChoice { access: team.access, auto: team.auto, customized: true, ..kept };
+                    (TeamMode::Custom, TeamMode::Auto) => {
+                        team = TeamChoice { access: team.access, mode: Some(TeamMode::Auto), auto: Some(team.auto.unwrap_or_default()), customized: true, ..kept };
+                    }
+                    // Switching Direct -> Auto: use provided auto choices or remembered/default automatic configuration.
+                    (TeamMode::Direct, TeamMode::Auto) => {
+                        team = TeamChoice {
+                            access: team.access,
+                            mode: Some(TeamMode::Auto),
+                            auto: Some(team.auto.unwrap_or_else(|| kept.auto.unwrap_or_default())),
+                            ..kept
+                        };
                     }
                     // Switching Auto -> Custom: restore previously customized seats, or start fresh from the active
                     // automatic seats with a single worker on first use.
-                    (Some(_), None) => {
+                    (TeamMode::Auto, TeamMode::Custom) => {
                         if kept.customized {
-                            team = TeamChoice { access: team.access, auto: None, customized: true, ..kept };
+                            team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..kept };
                         } else {
                             let mut seeded = self.seated(&kept, 1);
                             seeded.workers.truncate(1);
-                            team = TeamChoice { access: team.access, auto: None, customized: true, ..seeded };
+                            team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..seeded };
+                        }
+                    }
+                    // Switching Direct -> Custom: restore previously customized seats, or seed 1 worker from auto choices.
+                    (TeamMode::Direct, TeamMode::Custom) => {
+                        if kept.customized {
+                            team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..kept };
+                        } else {
+                            let auto_basis = TeamChoice { mode: Some(TeamMode::Auto), auto: Some(kept.auto.clone().unwrap_or_default()), ..kept.clone() };
+                            let mut seeded = self.seated(&auto_basis, 1);
+                            seeded.workers.truncate(1);
+                            team = TeamChoice { lead: kept.lead, access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..seeded };
                         }
                     }
                     // Editing Custom seats directly: keep the person's seats and mark as customized.
-                    (None, None) => {
+                    (TeamMode::Custom, TeamMode::Custom) => {
+                        team.mode = Some(TeamMode::Custom);
+                        team.auto = None;
                         team.customized = true;
+                    }
+                    // Switching Custom -> Direct: preserve saved custom seats while allowing lead/access updates.
+                    (TeamMode::Custom, TeamMode::Direct) => {
+                        team = TeamChoice { lead: team.lead, access: team.access, mode: Some(TeamMode::Direct), auto: None, customized: true, ..kept };
+                    }
+                    // Switching Auto -> Direct or updating Direct seat/access.
+                    (TeamMode::Auto | TeamMode::Direct, TeamMode::Direct) => {
+                        team = TeamChoice { lead: team.lead, access: team.access, mode: Some(TeamMode::Direct), auto: None, ..kept };
                     }
                 }
                 // Automatic teams and restored legacy rows (including older Custom rows saved with `workers: []`)
-                // must never block Access or mode edits; repair an empty worker list automatically.
-                if team.auto.is_some() || kept_repairable {
-                    if team.workers.is_empty() {
-                        let fallback = self.seated(&team, 1).workers.into_iter().next().unwrap_or_else(|| team.lead.clone());
-                        team.workers.push(fallback);
-                    } else if team.workers.len() > Settings::MOST_WORKERS {
-                        team.workers.truncate(Settings::MOST_WORKERS);
+                // must never block Access or mode edits; repair an empty worker list automatically outside Direct mode.
+                if next_mode != TeamMode::Direct {
+                    if team.auto.is_some() || kept_repairable {
+                        if team.workers.is_empty() {
+                            let fallback = self.seated(&team, 1).workers.into_iter().next().unwrap_or_else(|| team.lead.clone());
+                            team.workers.push(fallback);
+                        } else if team.workers.len() > Settings::MOST_WORKERS {
+                            team.workers.truncate(Settings::MOST_WORKERS);
+                        }
+                    }
+                    if team.workers.is_empty() || team.workers.len() > Settings::MOST_WORKERS {
+                        return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
                     }
                 }
-                if team.workers.is_empty() || team.workers.len() > Settings::MOST_WORKERS {
-                    return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
-                }
                 self.store.set_team(&id, &team)?;
+                if (prev_mode == TeamMode::Direct) != (next_mode == TeamMode::Direct) {
+                    self.store.clear_sessions(&id)?;
+                    held(&self.handoffs).remove(&id);
+                    held(&self.contexts).remove(&id);
+                }
                 let workstream = self.single_workstream(&id)?;
                 self.emit("workstream", &workstream);
                 answer(workstream)
@@ -1633,6 +1680,7 @@ impl Engine {
                     folder: folder_path,
                     worktree: None,
                     team,
+                    team_mode: stored.team.resolved_mode(),
                     access: stored.team.access,
                     browser: settings.browser,
                     review_rounds,
@@ -1640,6 +1688,11 @@ impl Engine {
                     landing_mode: settings.landing_mode,
                     copy_ignored: settings.copy_ignored,
                     want_worktrees: stored.isolated.unwrap_or(settings.worktrees),
+                    auto_new_topic: settings.auto_new_topic,
+                    auto_new_topic_direct: settings.auto_new_topic_direct,
+                    was_waiting_question: stored.waiting == Some(Waiting::Question),
+                    session_boundary_seq: stored.session_boundary_seq,
+                    user_msg_seq: message.seq,
                     workstream_name: stored.name,
                     stored_branch: stored.branch,
                     stored_base_branch: stored.base_branch,
@@ -1926,23 +1979,130 @@ impl Engine {
             .map(|_| ())
     }
 
+    /// Decides whether the upcoming run starts fresh on a topic reset or carries bounded cross-provider context.
+    async fn prepare_run_session(&self, context: &Context, prompt: &str, has_images: bool) -> Option<(String, bool)> {
+        let prev_seq = context.user_msg_seq.saturating_sub(1);
+        let boundary = context.session_boundary_seq;
+        let prior_messages = self.store.main_messages_between(&context.workstream_id, boundary, prev_seq, 24).unwrap_or_default();
+        if prior_messages.is_empty() {
+            return None;
+        }
+        let lead = &context.team[0];
+        let current_session = self.store.session_info(&context.workstream_id, LEAD, lead.provider).ok().flatten();
+        let last_lead_msg = prior_messages.iter().rev().find(|msg| msg.from == LEAD);
+        let prev_provider = last_lead_msg.and_then(|msg| msg.author.as_ref().map(|author| author.provider));
+        let has_compaction_handoff = held(&self.handoffs).contains_key(&context.workstream_id);
+        let switched_provider = prev_provider.is_some_and(|p| p != lead.provider) || (current_session.is_none() && !has_compaction_handoff);
+        let auto_topic_enabled = match context.team_mode {
+            TeamMode::Direct => context.auto_new_topic_direct,
+            TeamMode::Auto | TeamMode::Custom => context.auto_new_topic,
+        };
+        let should_check_topic = !context.was_waiting_question && (auto_topic_enabled || switched_provider);
+        if should_check_topic {
+            let changed_files = if let Some(wt) = &context.worktree {
+                worktrees::branch_changed_files(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit).await
+            } else {
+                Vec::new()
+            };
+            if handoff::check_topic_continuity(prompt, has_images, &prior_messages, &changed_files) == TopicDecision::NewTopic {
+                if auto_topic_enabled {
+                    let _ = self.store.clear_sessions(&context.workstream_id);
+                    held(&self.handoffs).remove(&context.workstream_id);
+                } else {
+                    let _ = self.store.set_session(&context.workstream_id, LEAD, lead.provider, None, "");
+                }
+                let _ = self.store.clear_handoff(&context.workstream_id);
+                let _ = self.store.set_session_boundary(&context.workstream_id, prev_seq);
+                let usage = ContextUsage {
+                    used: 0,
+                    window: self.context_window(lead.provider, &lead.model),
+                    cached: 0,
+                    compacting: false,
+                    has_session: false,
+                };
+                held(&self.contexts).insert(
+                    context.workstream_id.clone(),
+                    KeptContext { provider: lead.provider, model: lead.model.clone(), usage: usage.clone() },
+                );
+                self.emit_context(&context.workstream_id, &usage);
+                return None;
+            }
+        }
+        if has_compaction_handoff && prev_provider == Some(lead.provider) {
+            return None;
+        }
+        let diff_stat = if let Some(wt) = &context.worktree {
+            worktrees::branch_diff_stat(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit).await
+        } else {
+            None
+        };
+        if let Some(info) = current_session {
+            let latest_lead_seq = last_lead_msg.map(|msg| msg.seq).unwrap_or(0);
+            if latest_lead_seq > info.last_seq && prev_provider.is_some_and(|p| p != lead.provider) {
+                let delta_after = info.last_seq.max(boundary);
+                let delta_msgs = self.store.main_messages_between(&context.workstream_id, delta_after, prev_seq, 24).unwrap_or_default();
+                let delta = handoff::build_delta_handoff(&delta_msgs, diff_stat.as_deref());
+                return (!delta.is_empty()).then_some((delta, true));
+            }
+            return None;
+        }
+        let cached = self.store.handoff(&context.workstream_id).ok().flatten();
+        let summary = match cached {
+            Some(cached) if cached.up_to_seq == prev_seq && cached.up_to_seq > boundary => cached.summary,
+            Some(cached) if cached.up_to_seq > boundary && cached.up_to_seq < prev_seq => {
+                let delta = self
+                    .store
+                    .main_messages_between(&context.workstream_id, cached.up_to_seq, prev_seq, 24)
+                    .unwrap_or_default();
+                let built = handoff::build_bounded_handoff(Some(&cached.summary), &delta, diff_stat.as_deref());
+                if !built.is_empty() {
+                    let _ = self.store.set_handoff(
+                        &context.workstream_id,
+                        prev_seq,
+                        &built,
+                        prev_provider.unwrap_or(lead.provider),
+                    );
+                }
+                built
+            }
+            _ => {
+                let built = handoff::build_bounded_handoff(None, &prior_messages, diff_stat.as_deref());
+                if !built.is_empty() {
+                    let _ = self.store.set_handoff(
+                        &context.workstream_id,
+                        prev_seq,
+                        &built,
+                        prev_provider.unwrap_or(lead.provider),
+                    );
+                }
+                built
+            }
+        };
+        (!summary.is_empty()).then_some((summary, false))
+    }
+
     /// Runs one lead turn, returning delegated tasks, a proposed final answer (not yet posted), `Error`, or `Cancelled`.
     async fn lead_turn(
         self: &Arc<Self>,
         context: &Arc<Context>,
         prompt: &str,
         images: &[MessageImage],
+        handoff: Option<(&str, bool)>,
         rounds: usize,
         cancel: &Notify,
     ) -> LeadTurnResult {
         let result = tokio::select! {
             biased;
             _ = cancel.notified() => return LeadTurnResult::Cancelled,
-            result = self.turn(context, &context.team[0], prompt, images) => result,
+            result = self.turn(context, &context.team[0], prompt, images, handoff) => result,
         };
         match result {
             Ok(reply) => {
-                let tasks = if rounds < team::DELEGATION_ROUNDS { team::delegation(&reply, &context.team, LEAD) } else { Vec::new() };
+                let tasks = if context.team_mode == TeamMode::Direct || rounds >= team::DELEGATION_ROUNDS {
+                    Vec::new()
+                } else {
+                    team::delegation(&reply, &context.team, LEAD)
+                };
                 if tasks.is_empty() {
                     LeadTurnResult::FinalAnswer(reply)
                 } else {
@@ -2024,6 +2184,7 @@ impl Engine {
             context
         };
 
+        let mut run_handoff = self.prepare_run_session(&context, &request, !images.is_empty()).await;
         let has_reviewer = context.team.iter().any(|agent| agent.role == Role::Reviewer);
         let mut run_base_commit: Option<String> = context.worktree.as_ref().map(|wt| wt.run_base_commit.clone());
         let mut direct_baseline: Option<FolderBaseline> =
@@ -2039,7 +2200,18 @@ impl Engine {
 
         loop {
             let lead_images = std::mem::take(&mut images);
-            let tasks = match self.lead_turn(&context, &prompt, &lead_images, rounds, &cancel).await {
+            let turn_handoff = run_handoff.take();
+            let tasks = match self
+                .lead_turn(
+                    &context,
+                    &prompt,
+                    &lead_images,
+                    turn_handoff.as_ref().map(|(text, is_delta)| (text.as_str(), *is_delta)),
+                    rounds,
+                    &cancel,
+                )
+                .await
+            {
                 LeadTurnResult::Cancelled => return,
                 LeadTurnResult::Delegated(tasks) => tasks,
                 LeadTurnResult::Error => {
@@ -2064,7 +2236,8 @@ impl Engine {
                 }
                 LeadTurnResult::FinalAnswer(answer) => {
                     let _ = self.snapshot_team(&context).await;
-                    if context.review_cadence == ReviewCadence::Completion
+                    if context.team_mode != TeamMode::Direct
+                        && context.review_cadence == ReviewCadence::Completion
                         && completion_reviews < context.review_rounds
                         && team::waiting(MessageKind::Message, &answer).is_none()
                     {
@@ -2083,7 +2256,7 @@ impl Engine {
                                 let rev_result = tokio::select! {
                                     biased;
                                     _ = cancel.notified() => return,
-                                    res = self.turn_in(&context, &context.team_cwd, reviewer, &review_prompt, &[]) => res,
+                                    res = self.turn_in(&context, &context.team_cwd, reviewer, &review_prompt, &[], None) => res,
                                 };
                                 match rev_result {
                                     Ok(review) => {
@@ -2168,7 +2341,7 @@ impl Engine {
                     finished_now.sort_by_key(|o| context.team.iter().position(|a| a.handle == o.handle));
                     let still = unique_in_team_order(&active_handles, &context.team);
                     let steer_prompt = team::steering_prompt(&still, &finished_now, &bodies, rounds >= team::DELEGATION_ROUNDS, &context.person);
-                    match self.lead_turn(&context, &steer_prompt, &steer_images, rounds, &cancel).await {
+                    match self.lead_turn(&context, &steer_prompt, &steer_images, None, rounds, &cancel).await {
                         LeadTurnResult::Cancelled => {
                             in_flight.shutdown().await;
                             return;
@@ -2292,7 +2465,7 @@ impl Engine {
         let mut sent_back: Option<String> = None;
 
         let (mut final_report, checked, reported_to_reviewer) = loop {
-            let report = match self.turn_in(context, &cwd, agent, &prompt, &[]).await {
+            let report = match self.turn_in(context, &cwd, agent, &prompt, &[], None).await {
                 Ok(report) => report,
                 Err(error) => {
                     self.say(context, &handle, &[from], MessageKind::Error, false, &error, None);
@@ -2357,12 +2530,12 @@ impl Engine {
                 match rev_dir {
                     Ok(dir) => {
                         let rev_cwd = wt.seat_cwd(&dir);
-                        self.turn_in(context, &rev_cwd, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[]).await
+                        self.turn_in(context, &rev_cwd, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[], None).await
                     }
                     Err(error) => Err(error),
                 }
             } else {
-                self.turn_in(context, &context.team_cwd, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[]).await
+                self.turn_in(context, &context.team_cwd, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[], None).await
             };
             let review = match rev_result {
                 Ok(review) => review,
@@ -2431,7 +2604,7 @@ impl Engine {
                             let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
                             if attempt < 2 {
                                 let conflict_prompt = team::conflict_prompt(&files);
-                                match self.turn_in(context, &cwd, agent, &conflict_prompt, &[]).await {
+                                match self.turn_in(context, &cwd, agent, &conflict_prompt, &[], None).await {
                                     Ok(resolution) => {
                                         if !resolution.trim().is_empty() {
                                             final_report = format!("{final_report}\n\n{resolution}");
@@ -2563,7 +2736,8 @@ impl Engine {
             self.store.set_session(id, LEAD, lead.provider, None, "")?;
             held(&self.handoffs).insert(id.to_owned(), handoff);
         } else if let Some(new_session) = reply.session.as_deref() {
-            self.store.set_session(id, LEAD, lead.provider, Some(new_session), &roster)?;
+            let last_seq = self.store.newest(id)?;
+            self.store.set_session_with_seq(id, LEAD, lead.provider, Some(new_session), &roster, last_seq)?;
         }
 
         let has_session = self.store.has_session(id, LEAD, lead.provider).unwrap_or(false) || held(&self.handoffs).contains_key(id);
@@ -2605,6 +2779,8 @@ impl Engine {
         let settings = self.settings()?;
         let lead = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name).remove(0);
         self.store.clear_sessions(id)?;
+        self.store.clear_handoff(id)?;
+        self.store.set_session_boundary(id, self.store.newest(id)?)?;
         held(&self.handoffs).remove(id);
         let usage = ContextUsage { used: 0, window: self.context_window(lead.provider, &lead.model), cached: 0, compacting: false, has_session: false };
         held(&self.contexts).insert(id.to_owned(), KeptContext { provider: lead.provider, model: lead.model, usage: usage.clone() });
@@ -2613,12 +2789,20 @@ impl Engine {
     }
 
     /// One turn of one agent inside the workstream's `team/` folder (or project folder when non-isolated).
-    async fn turn(self: &Arc<Self>, context: &Context, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<String> {
-        self.turn_in(context, &context.team_cwd, agent, prompt, images).await
+    async fn turn(self: &Arc<Self>, context: &Context, agent: &Agent, prompt: &str, images: &[MessageImage], handoff: Option<(&str, bool)>) -> Answer<String> {
+        self.turn_in(context, &context.team_cwd, agent, prompt, images, handoff).await
     }
 
     /// One turn of one agent in `cwd`: its CLI continues the agent's session, or starts one with the agent's brief.
-    async fn turn_in(self: &Arc<Self>, context: &Context, cwd: &Path, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<String> {
+    async fn turn_in(
+        self: &Arc<Self>,
+        context: &Context,
+        cwd: &Path,
+        agent: &Agent,
+        prompt: &str,
+        images: &[MessageImage],
+        handoff: Option<(&str, bool)>,
+    ) -> Answer<String> {
         let key = (context.workstream_id.clone(), agent.handle.clone());
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
@@ -2631,7 +2815,11 @@ impl Engine {
         } else {
             None
         };
-        let prompt_with_handoff = pending_handoff.as_deref().map(|summary| format!("Summary of earlier session:\n{summary}\n\n{prompt}"));
+        let prompt_with_handoff = if let Some(summary) = pending_handoff.as_deref() {
+            Some(format!("Summary of earlier session:\n{summary}\n\n{prompt}"))
+        } else {
+            handoff.map(|(summary, is_delta)| handoff::format_handoff_prompt(summary, prompt, is_delta))
+        };
         let prompt = prompt_with_handoff.as_deref().unwrap_or(prompt);
         // A session that goes on after its team changed, or from before what it was told was kept, hears the team
         // as it is now, once: its brief named the team as it was.
@@ -2666,10 +2854,12 @@ impl Engine {
             let prompt = match session {
                 Some(_) => retold.unwrap_or(prompt),
                 None => {
-                    briefed = format!(
-                        "{}\n\n{prompt}",
+                    let brief_text = if context.team_mode == TeamMode::Direct {
+                        team::direct_brief(&cwd.display().to_string(), &context.person, context.worktree.is_some())
+                    } else {
                         team::brief(agent, &context.team, &cwd.display().to_string(), &context.person, context.review_cadence, context.worktree.is_some())
-                    );
+                    };
+                    briefed = format!("{brief_text}\n\n{prompt}");
                     &briefed
                 }
             };
@@ -2738,7 +2928,8 @@ impl Engine {
                 return Err(error);
             }
         };
-        self.store.set_session(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref(), &roster)?;
+        let last_seq = self.store.newest(&context.workstream_id).unwrap_or(0);
+        self.store.set_session_with_seq(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref(), &roster, last_seq)?;
         if agent.handle == LEAD && reply.session.is_some() {
             let fallback_window = self.context_window(agent.provider, &agent.model);
             let updated = {
@@ -2810,6 +3001,11 @@ impl Engine {
         };
         // A workstream removed while its team worked has nowhere to keep this.
         if let Ok(message) = self.store.post(draft) {
+            if main && from == LEAD {
+                if let Some(lead) = context.team.first() {
+                    let _ = self.store.touch_session_last_seq(&context.workstream_id, LEAD, lead.provider, message.seq);
+                }
+            }
             self.emit("message", &message);
             if main && broadcast_snapshot {
                 self.changed();
@@ -3517,6 +3713,7 @@ mod tests {
             ],
             reviewer: Some(crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() }),
             access: Access::Auto,
+            mode: None,
             auto: Some(crate::model::Auto::default()),
             customized: false,
         };
@@ -3769,6 +3966,7 @@ mod tests {
             workers: Vec::new(),
             reviewer: None,
             access: Access::Auto,
+            mode: None,
             auto: Some(crate::model::Auto::default()),
             customized: false,
         };

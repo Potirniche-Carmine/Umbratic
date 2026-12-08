@@ -13,7 +13,7 @@ import {isControlClick, measure, type Rect} from './Menu';
 import {landingView} from './landing';
 import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment, type Run} from './runs';
-import {authorModelName, roleLabel} from './team';
+import {agentModelName, authorModelName, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
@@ -368,14 +368,15 @@ const StepLine = memo(function StepLine({step, runId, onOpenThreads, onOpenAgent
 });
 
 /** Who is at work now, abstracted to a quiet status line as the last line of the newest run. */
-const LiveLine = memo(function LiveLine({runId, activity, agents, paused, onOpenAgent, onOpenThreads}: {
-  runId: string; activity: Record<string, Activity>; agents: Agent[]; paused?: boolean;
+const LiveLine = memo(function LiveLine({runId, activity, agents, providers, direct, paused, onOpenAgent, onOpenThreads}: {
+  runId: string; activity: Record<string, Activity>; agents: Agent[]; providers?: Provider[]; direct?: boolean; paused?: boolean;
   onOpenAgent: (handle: string, runId?: string) => void; onOpenThreads: (runId: string) => void;
 }) {
   const busy = agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle);
   const text = busy.length > 1 ? `${names(busy)} are working…`
-    : busy.length ? (busy[0] === 'reviewer' ? 'Reviewer is reviewing…' : `${roleLabel(busy[0])} is working…`)
-      : 'Lead is working…';
+    : direct && agents[0] ? `${agentModelName(agents[0], providers ?? [])} is working…`
+      : busy.length ? (busy[0] === 'reviewer' ? 'Reviewer is reviewing…' : `${roleLabel(busy[0])} is working…`)
+        : 'Lead is working…';
   const busyFirst = busy[0] ?? 'lead';
   const many = busy.length > 1;
   const onPress = useCallback(() => (many ? onOpenThreads(runId) : onOpenAgent(busyFirst, runId)), [many, busyFirst, runId, onOpenThreads, onOpenAgent]);
@@ -396,8 +397,8 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstreamId, working, agents, messages, runs: precomputedRuns, landing, providers, activity, userName, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
-  workstreamId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; landing?: Landing | null; providers: Provider[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
+export const Chat = memo(function Chat({workstreamId, working, agents, messages, runs: precomputedRuns, landing, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
+  workstreamId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; landing?: Landing | null; providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
 }) {
@@ -489,7 +490,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
     if (loading) return <View style={styles.scroll} />;
     // Placed from the window's height, not centred in what the composer leaves: it stays put as the composer grows.
     return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((viewport.height - TITLE_HEIGHT) / 2) - 80)}]}>
-      <Text style={styles.emptyText}>Tell the team what to do.</Text>
+      <Text style={styles.emptyText}>{direct ? 'What would you like to work on?' : 'Tell the team what to do.'}</Text>
     </View>;
   }
   const hiddenCount = Math.max(0, threads.length - shownThreads);
@@ -525,7 +526,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
               const stepEl = <StepLine key={step.key} step={step} runId={block.runId} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
               return shouldArrive(step.key) ? <Arrive key={step.key} fresh>{stepEl}</Arrive> : stepEl;
             })}
-            {block.live ? <LiveLine runId={block.runId} activity={activity} agents={agents} paused={paused}
+            {block.live ? <LiveLine runId={block.runId} activity={activity} agents={agents} providers={providers} direct={direct} paused={paused}
               onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} /> : null}
           </View>;
         })}
