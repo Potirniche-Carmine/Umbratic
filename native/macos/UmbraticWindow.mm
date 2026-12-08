@@ -97,6 +97,7 @@ NSColor *UmbraticWindowBackground(void)
   id _keyMonitor;
   id _cursorMonitor;
   NSCursor *_lockedCursor;
+  BOOL _cursorReassertPending;
   NSSet<NSString *> *_shortcuts;
   NSSet<NSString *> *_typingShortcuts;
   BOOL _recordShortcut;
@@ -230,6 +231,7 @@ RCT_EXPORT_METHOD(setAppearance:(NSString *)theme)
     _cursorMonitor = nil;
   }
   _lockedCursor = nil;
+  _cursorReassertPending = NO;
 }
 
 RCT_EXPORT_METHOD(setCursor:(NSString *)kind)
@@ -263,11 +265,17 @@ RCT_EXPORT_METHOD(setCursor:(NSString *)kind)
     [strongSelf->_lockedCursor set];
     if (event.type == NSEventTypeCursorUpdate) return nil;
     // A text view sets the text cursor as a move reaches it, wherever the pointer is inside it and whatever covers
-    // it: the chat under a menu, the composer under the team. Ours is set again once the move has been handled.
-    dispatch_async(dispatch_get_main_queue(), ^{
-      UmbraticWindow *later = weakSelf;
-      if (later && later->_lockedCursor) [later->_lockedCursor set];
-    });
+    // it: the chat under a menu, the composer under the team. Coalesce to one main-queue re-assert per runloop turn
+    // so high-frequency pointer moves do not flood the main queue.
+    if (!strongSelf->_cursorReassertPending) {
+      strongSelf->_cursorReassertPending = YES;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        UmbraticWindow *later = weakSelf;
+        if (!later) return;
+        later->_cursorReassertPending = NO;
+        if (later->_lockedCursor) [later->_lockedCursor set];
+      });
+    }
     return event;
   }];
 }

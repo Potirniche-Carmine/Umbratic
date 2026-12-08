@@ -109,13 +109,17 @@ export function Button({label, onPress, primary, quiet, danger, disabled, icon, 
 }
 
 /** A small square button with only an icon. */
-export function IconButton({icon, label, onPress, size = 16, color, active, style}: {
-  icon: IconName; label: string; onPress: () => void; size?: number; color?: string; active?: boolean; style?: StyleProp<ViewStyle>;
+export function IconButton({icon, label, onPress, size = 16, color, active, disabled, style}: {
+  icon: IconName; label: string; onPress: () => void; size?: number; color?: string; active?: boolean; disabled?: boolean; style?: StyleProp<ViewStyle>;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  return <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel={label} accessibilityState={active === undefined ? undefined : {selected: active}} onPress={onPress} hitSlop={6}
-    style={({hovered, pressed}) => [styles.iconButton, (hovered || active) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}, style]}>
-    {({hovered}) => <Icon name={icon} color={color ?? (active || hovered ? colors.text : colors.muted)} size={size} />}
+  const state = active === undefined && !disabled ? undefined : {
+    ...(active === undefined ? {} : {selected: active}),
+    ...(disabled ? {disabled: true} : {}),
+  };
+  return <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel={label} accessibilityState={state} disabled={disabled} onPress={onPress} hitSlop={6}
+    style={({hovered, pressed}) => [styles.iconButton, !disabled && (hovered || active) && {backgroundColor: colors.fill}, pressed && !disabled && {opacity: 0.72}, disabled && styles.disabled, style]}>
+    {({hovered}) => <Icon name={icon} color={color ?? (!disabled && (active || hovered) ? colors.text : colors.muted)} size={size} />}
   </Hoverable>;
 }
 
@@ -133,10 +137,11 @@ function Knob({on}: {on: boolean}) {
 }
 
 /** An on/off switch with its label at the left. */
-export function Toggle({label, value, onChange}: {label: string; value: boolean; onChange: (value: boolean) => void}) {
+export function Toggle({label, value, disabled, onChange}: {label: string; value: boolean; disabled?: boolean; onChange: (value: boolean) => void}) {
   const styles = useStyles();
-  return <Hoverable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{checked: value}} onPress={() => onChange(!value)}
-    style={({pressed}) => [styles.toggleRow, pressed && {opacity: 0.78}]}>
+  return <Hoverable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{checked: value, disabled: !!disabled}}
+    disabled={disabled} onPress={() => { if (!disabled) onChange(!value); }}
+    style={({pressed}) => [styles.toggleRow, disabled && styles.disabled, pressed && !disabled && {opacity: 0.78}]}>
     <Text selectable={false} style={styles.toggleLabel}>{label}</Text>
     <View style={[styles.track, value && styles.trackOn]}><Knob on={value} /></View>
   </Hoverable>;
@@ -190,7 +195,7 @@ const useStyles = themed(colors => StyleSheet.create({
   copy: {height: 26, paddingHorizontal: 8},
   segments: {flexDirection: 'row', backgroundColor: colors.fill, borderRadius: 8, padding: 2},
   segment: {flex: 1, height: 26, paddingHorizontal: 10, alignItems: 'center', justifyContent: 'center', borderRadius: 6},
-  thumb: {position: 'absolute', top: 2, left: 2, height: 26, borderRadius: 6, backgroundColor: colors.raised,
+  thumb: {position: 'absolute', top: 2, height: 26, borderRadius: 6, backgroundColor: colors.raised,
     shadowColor: colors.shadow, shadowOpacity: 0.08, shadowRadius: 2, shadowOffset: {width: 0, height: 1}},
   segmentText: {fontSize: 12.5, color: colors.secondary},
   segmentTextOn: {color: colors.text, fontWeight: '500'},
@@ -201,43 +206,74 @@ const useStyles = themed(colors => StyleSheet.create({
 /**
  * A short row of choices, one of them on: the team editor's access, and the choices in Settings. `label` names the
  * group for a screen reader. The choices are as wide as each other, and what marks the one that is on slides to it.
+ *
+ * The thumb is positioned with layout `left` (like `Knob` uses `marginLeft`) and placed synchronously inside
+ * `onLayout` before it first mounts so macOS, Windows, and web all draw it on the chosen option on frame 0 instead of
+ * flashing at option 0.
  */
-export function Segmented<T extends string | number>({label, value, options, onChange, style}: {
-  label: string; value: T; options: {id: T; label: string}[]; onChange: (value: T) => void; style?: StyleProp<ViewStyle>;
+export function Segmented<T extends string | number>({label, value, options, onChange, disabled, style}: {
+  label: string; value: T; options: {id: T; label: string}[]; onChange: (value: T) => void; disabled?: boolean; style?: StyleProp<ViewStyle>;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const reduced = useReducedMotion();
   const [width, setWidth] = useState(0);
   const each = width ? (width - 4) / options.length : 0;
   const at = Math.max(0, options.findIndex(item => item.id === value));
-  const left = useRef(new Animated.Value(0)).current;
+  const atRef = useRef(at);
+  atRef.current = at;
+  const countRef = useRef(options.length);
+  countRef.current = options.length;
+  const left = useRef(new Animated.Value(2)).current;
   const placed = useRef(false);
+  const lastAt = useRef(at);
+  const lastEach = useRef(0);
+
+  const onLayout = (event: LayoutChangeEvent) => {
+    const nextWidth = event.nativeEvent.layout.width;
+    if (nextWidth <= 4 || nextWidth === width) return;
+    const nextEach = (nextWidth - 4) / Math.max(1, countRef.current);
+    const target = 2 + atRef.current * nextEach;
+    if (!placed.current) {
+      placed.current = true;
+      lastAt.current = atRef.current;
+      lastEach.current = nextEach;
+      left.setValue(target);
+    } else if (nextEach !== lastEach.current) {
+      lastEach.current = nextEach;
+      left.setValue(target);
+    }
+    setWidth(nextWidth);
+  };
+
   useEffect(() => {
     if (!each) return;
-    const toValue = at * each;
-    // Where it is when the row is first laid out, it simply is; from then on it slides.
-    if (!placed.current || reduced) {
+    const toValue = 2 + at * each;
+    const moved = at !== lastAt.current;
+    const resized = each !== lastEach.current;
+    lastAt.current = at;
+    lastEach.current = each;
+    if (!placed.current || !moved || resized || reduced) {
       placed.current = true;
-      if (NATIVE_DRIVER) {
-        const commit = Animated.timing(left, {toValue, duration: 0, useNativeDriver: NATIVE_DRIVER});
-        commit.start();
-        return () => commit.stop();
-      }
       left.setValue(toValue);
       return;
     }
-    const moving = spring(left, toValue, SPRING.segment, NATIVE_DRIVER);
+    const moving = spring(left, toValue, SPRING.segment, false);
     moving.start();
     return () => moving.stop();
   }, [left, at, each, reduced]);
-  return <View accessibilityRole="radiogroup" accessibilityLabel={label} style={[styles.segments, style]}
-    onLayout={(event: LayoutChangeEvent) => setWidth(event.nativeEvent.layout.width)}>
-    {each ? <Animated.View style={[styles.thumb, {width: each, transform: [{translateX: left}]}]} /> : null}
-    {options.map(item => <Hoverable key={String(item.id)} accessibilityRole="radio" accessibilityLabel={item.label} accessibilityState={{checked: item.id === value}}
-      onPress={() => onChange(item.id)}
-      style={({hovered, pressed}) => [styles.segment, item.id !== value && hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.72}]}>
-      <Text selectable={false} numberOfLines={1} style={[styles.segmentText, item.id === value && styles.segmentTextOn]}>{item.label}</Text>
-    </Hoverable>)}
+
+  return <View accessibilityRole="radiogroup" accessibilityLabel={label} style={[styles.segments, disabled && styles.disabled, style]}
+    onLayout={onLayout}>
+    {each ? <Animated.View pointerEvents="none" style={[styles.thumb, {width: each, left}]} /> : null}
+    {options.map(item => {
+      const selected = item.id === value;
+      return <Hoverable key={String(item.id)} accessibilityRole="radio" accessibilityLabel={item.label}
+        accessibilityState={{checked: selected, disabled: !!disabled}} disabled={disabled}
+        onPress={() => { if (!disabled && !selected) onChange(item.id); }}
+        style={({hovered, pressed}) => [styles.segment, !selected && !disabled && hovered && {backgroundColor: colors.menuSelected}, pressed && !disabled && {opacity: 0.72}]}>
+        <Text selectable={false} numberOfLines={1} style={[styles.segmentText, selected && styles.segmentTextOn]}>{item.label}</Text>
+      </Hoverable>;
+    })}
   </View>;
 }
 

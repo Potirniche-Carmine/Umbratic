@@ -8,10 +8,15 @@
 //! marketplace's list of plugins, in the folders the CLI keeps them in. Umbratic writes none of it down, and never
 //! reads out what a connector signs in with: its headers and its environment.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{clip, clip_end, facts, home, strip_ansi, Paths};
@@ -134,6 +139,19 @@ impl Said {
     }
 }
 
+/// Converts CLI bytes to a `String` without copying when already valid UTF-8 with no ANSI escapes.
+fn into_clean_string(bytes: Vec<u8>) -> String {
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    if text.as_bytes().contains(&0x1b) {
+        strip_ansi(&text)
+    } else {
+        text
+    }
+}
+
 /// Runs one of the CLI's own commands to its end, in the person's home so that no folder's settings come into it.
 async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Option<Duration>) -> Result<Said, String> {
     let mut command = paths.command(program);
@@ -149,8 +167,8 @@ async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Option<Du
         Err(error) => Err(format!("it could not be started: {error}.")),
         Ok(output) => Ok(Said {
             ok: output.status.success(),
-            out: strip_ansi(&String::from_utf8_lossy(&output.stdout)),
-            err: strip_ansi(&String::from_utf8_lossy(&output.stderr)),
+            out: into_clean_string(output.stdout),
+            err: into_clean_string(output.stderr),
         }),
     }
 }
@@ -174,7 +192,27 @@ pub async fn list_plugins_and_skills(id: ProviderId, paths: &Paths, refresh: boo
     if refresh && listed.2.is_none() && listed.0.iter().all(|plugin| plugin.installed) && add_marketplace(id, paths, &program).await {
         listed = plugins(id, paths, &program).await;
     }
-    let (plugins, plugin_folders, plugins_error) = listed;
+    let (mut plugins, plugin_folders, plugins_error) = listed;
+    plugins.shrink_to_fit();
+    for plugin in &mut plugins {
+        plugin.id.shrink_to_fit();
+        plugin.name.shrink_to_fit();
+        if let Some(text) = &mut plugin.from {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.version {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.description {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.author {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.link {
+            text.shrink_to_fit();
+        }
+    }
     let home = home();
     let skill_folders: Vec<PathBuf> = ways.skills.iter().map(|folder| home.join(folder)).collect();
     let command_folders: Vec<PathBuf> = ways.commands.iter().map(|folder| home.join(folder)).collect();
@@ -186,6 +224,11 @@ pub async fn list_plugins_and_skills(id: ProviderId, paths: &Paths, refresh: boo
     // The installed ones lead the list.
     let offered = plugins.iter().filter(|plugin| !plugin.installed).count();
     let shown = plugins[..plugins.len() - offered + offered.min(FIRST)].to_vec();
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        // Return freed bulk JSON parsing pages from glibc thread arenas back to the OS.
+        libc::malloc_trim(0);
+    }
     Ok(Listed {
         shown: Extensions {
             provider: id,
@@ -256,12 +299,49 @@ pub fn read_skill(path: &str, allowed_paths: &[String]) -> Result<String, String
     Ok(clip_body(body, SKILL_CONTENT).unwrap_or_default())
 }
 
+/// Case-insensitive substring check that allocates zero strings for ASCII needles (the common case in plugin search).
+fn contains_ci(haystack: &str, needle_lower: &str, ascii_needle: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if ascii_needle {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let limit = hb.len() - nb.len();
+        let mut i = 0;
+        while i <= limit {
+            if hb[i].to_ascii_lowercase() == first && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..]) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn starts_with_ci(haystack: &str, needle_lower: &str, ascii_needle: bool) -> bool {
+    if ascii_needle {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        hb.len() >= nb.len() && hb[..nb.len()].eq_ignore_ascii_case(nb)
+    } else {
+        haystack.to_lowercase().starts_with(needle_lower)
+    }
+}
+
 /// The first `most` of the plugins that match what was typed, in the CLI's own order, which puts the ones most used
 /// first: those whose name starts with it, then those with it in their name, then those with it in what they are
 /// for, who made them or where they come from. Every word typed has to be there, and with nothing typed they all
 /// match.
 pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
     let query = query.trim().to_lowercase();
+    let ascii = query.is_ascii();
     let words: Vec<&str> = query.split_whitespace().collect();
     let mut found: Vec<(u8, &Plugin)> = plugins
         .iter()
@@ -269,15 +349,25 @@ pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
             if words.is_empty() {
                 return Some((0, plugin));
             }
-            let name = plugin.name.to_lowercase();
-            let rest =
-                [&plugin.from, &plugin.description, &plugin.author, &plugin.link].map(|text| text.as_deref().unwrap_or_default()).join(" ").to_lowercase();
-            if !words.iter().all(|word| name.contains(word) || rest.contains(word)) {
-                return None;
+            let in_other = |word: &str| {
+                [plugin.from.as_deref(), plugin.description.as_deref(), plugin.author.as_deref(), plugin.link.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| contains_ci(text, word, ascii))
+            };
+            let mut all_in_name = true;
+            for word in &words {
+                if contains_ci(&plugin.name, word, ascii) {
+                    continue;
+                }
+                all_in_name = false;
+                if !in_other(word) {
+                    return None;
+                }
             }
-            let rank = if name.starts_with(&query) {
+            let rank = if starts_with_ci(&plugin.name, &query, ascii) {
                 0
-            } else if words.iter().all(|word| name.contains(word)) {
+            } else if all_in_name {
                 1
             } else {
                 2
@@ -308,12 +398,14 @@ async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>,
         let mut why = String::new();
         for arguments in ways(id).plugins {
             match say(paths, program, arguments, Some(PLUGINS_TIMEOUT)).await {
-                Ok(said) if said.ok => match json_in(&said.out) {
-                    Some(listed) => return Ok(plugins_in(&listed)),
-                    // "No plugins installed." is a list too.
-                    None if said.out.trim().is_empty() || said.out.trim_start().to_lowercase().starts_with("no ") => return Ok(Vec::new()),
-                    None => why = "it listed them in a form Umbratic does not read.".to_owned(),
-                },
+                Ok(said) if said.ok => {
+                    let out = said.out;
+                    let parsed = tokio::task::spawn_blocking(move || plugins_in_text(&out)).await.ok().flatten();
+                    if let Some(found) = parsed {
+                        return Ok(found);
+                    }
+                    why = "it listed them in a form Umbratic does not read.".to_owned();
+                }
                 Ok(said) => why = said.reason(),
                 Err(error) => {
                     why = error;
@@ -476,14 +568,15 @@ fn told_with_folders(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> (
     let ways = ways(id);
     let mut listed: HashMap<String, Told> = HashMap::new();
     for market in markets {
-        let Some(catalogue) = market.root.as_ref().and_then(|root| ways.catalogues.iter().find_map(|name| json_at(&root.join(name), 16 << 20))) else {
+        let Some(entries) = market.root.as_ref().and_then(|root| ways.catalogues.iter().find_map(|name| catalogue_at(&root.join(name), 16 << 20))) else {
             continue;
         };
-        for entry in catalogue["plugins"].as_array().into_iter().flatten().take(CATALOGUE) {
-            let Some(name) = text_at(entry, &["name"]) else { continue };
-            let mut says = told(entry);
+        for entry in entries.into_iter().take(CATALOGUE) {
+            let Some(name) = non_empty(entry.name.as_deref()).map(str::to_owned) else { continue };
+            let is_local_source = entry.is_local_source;
+            let mut says = entry.into_told();
             // A plugin kept in the marketplace's own folder comes from where the marketplace does.
-            if says.link.is_none() && (entry["source"].is_string() || entry["source"]["source"] == "local") {
+            if says.link.is_none() && is_local_source {
                 says.link.clone_from(&market.link);
             }
             listed.insert(format!("{name}@{}", market.name), says);
@@ -533,17 +626,583 @@ fn told_of(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> Vec<Plugin>
     told_with_folders(id, found, markets).0
 }
 
+/// Returns the JSON payload slice inside command output, skipping any leading non-JSON lines without copying.
+fn json_slice(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if text.starts_with('{') || text.starts_with('[') {
+        return Some(text);
+    }
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        if matches!(line.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
+            return Some(&text[offset..]);
+        }
+        offset += line.len();
+    }
+    None
+}
+
 /// The JSON in what a command printed, which may have a line of its own before it.
 fn json_in(text: &str) -> Option<Value> {
-    let text = text.trim();
-    serde_json::from_str(text).ok().or_else(|| {
-        let start = text.lines().position(|line| matches!(line.trim_start().chars().next(), Some('{' | '[')))?;
-        serde_json::from_str(&text.lines().skip(start).collect::<Vec<_>>().join("\n")).ok()
-    })
+    serde_json::from_str(json_slice(text)?).ok()
+}
+
+fn non_empty(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
 }
 
 fn text_at<'a>(entry: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| entry[*key].as_str()).map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn repository_str(text: &str) -> Option<String> {
+    link(text).or_else(|| {
+        let (owner, name) = text.trim().split_once('/')?;
+        (word(owner) && word(name)).then(|| format!("https://github.com/{owner}/{name}"))
+    })
+}
+
+/// Lenient string deserializer that ignores unexpected JSON types without allocating intermediate `Value` trees.
+fn lenient_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+fn lenient_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(Some(v)) }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+#[derive(Default)]
+struct RawAuthor(Option<String>);
+
+impl<'de> Deserialize<'de> for RawAuthor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawAuthor;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("author string or object")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawAuthor(non_empty(Some(v)).map(str::to_owned)))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                let trimmed_len = v.trim().len();
+                if trimmed_len == 0 {
+                    Ok(RawAuthor(None))
+                } else if trimmed_len == v.len() {
+                    Ok(RawAuthor(Some(v)))
+                } else {
+                    Ok(RawAuthor(Some(v.trim().to_owned())))
+                }
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut name = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "name" {
+                        name = map.next_value::<LenientStr>()?.0;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(RawAuthor(name.and_then(|s| non_empty(Some(&s)).map(str::to_owned))))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawAuthor(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientStr(Option<String>);
+
+impl<'de> Deserialize<'de> for LenientStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(LenientStr(lenient_string(deserializer)?))
+    }
+}
+
+#[derive(Default)]
+struct RawInterface {
+    short_description: Option<String>,
+    long_description: Option<String>,
+    developer_name: Option<String>,
+    website_url: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RawInterface {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawInterface;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("interface object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = RawInterface::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "shortDescription" => out.short_description = map.next_value::<LenientStr>()?.0,
+                        "longDescription" => out.long_description = map.next_value::<LenientStr>()?.0,
+                        "developerName" => out.developer_name = map.next_value::<LenientStr>()?.0,
+                        "websiteURL" => out.website_url = map.next_value::<LenientStr>()?.0,
+                        _ => { let _: IgnoredAny = map.next_value()?; }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawInterface::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct RawSource {
+    as_string: Option<String>,
+    source: Option<String>,
+    path: Option<String>,
+    url: Option<String>,
+    repo: Option<String>,
+    value: Option<String>,
+}
+
+impl RawSource {
+    fn within(&self) -> Option<&str> {
+        self.as_string
+            .as_deref()
+            .filter(|path| path.starts_with("./") || path.starts_with('/'))
+            .or_else(|| self.path.as_deref().filter(|_| self.source.as_deref() == Some("local")))
+    }
+
+    fn repository_link(&self) -> Option<String> {
+        [self.url.as_deref(), self.repo.as_deref(), self.value.as_deref()].into_iter().flatten().find_map(repository_str)
+    }
+
+    fn is_local(&self) -> bool {
+        self.as_string.is_some() || self.source.as_deref() == Some("local")
+    }
+}
+
+impl<'de> Deserialize<'de> for RawSource {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawSource;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("source string or object")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawSource { as_string: Some(v.to_owned()), ..Default::default() })
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawSource { as_string: Some(v), ..Default::default() })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = RawSource::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "source" => out.source = map.next_value::<LenientStr>()?.0,
+                        "path" => out.path = map.next_value::<LenientStr>()?.0,
+                        "url" => out.url = map.next_value::<LenientStr>()?.0,
+                        "repo" => out.repo = map.next_value::<LenientStr>()?.0,
+                        "value" => out.value = map.next_value::<LenientStr>()?.0,
+                        _ => { let _: IgnoredAny = map.next_value()?; }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawSource::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct RawRepositoryField {
+    as_string: Option<String>,
+    url: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RawRepositoryField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawRepositoryField;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("repository string or object")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField { as_string: Some(v.to_owned()), url: None })
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField { as_string: Some(v), url: None })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut url = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "url" {
+                        url = map.next_value::<LenientStr>()?.0;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(RawRepositoryField { as_string: None, url })
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawRepositoryField::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct CatalogueEntry {
+    name: Option<String>,
+    description: Option<String>,
+    author: Option<String>,
+    link: Option<String>,
+    is_local_source: bool,
+}
+
+impl CatalogueEntry {
+    fn into_told(self) -> Told {
+        Told { description: self.description, author: self.author, link: self.link }
+    }
+}
+
+fn catalogue_at(path: &Path, most: u64) -> Option<Vec<CatalogueEntry>> {
+    if std::fs::metadata(path).ok()?.len() > most {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    #[derive(Default)]
+    struct RawCatEntry {
+        name: Option<String>,
+        description: Option<String>,
+        author: RawAuthor,
+        interface: RawInterface,
+        homepage: Option<String>,
+        repository: RawRepositoryField,
+        source: RawSource,
+    }
+    impl<'de> Deserialize<'de> for RawCatEntry {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawCatEntry;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("catalogue plugin entry") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = RawCatEntry::default();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        match key.as_ref() {
+                            "name" => out.name = map.next_value::<LenientStr>()?.0,
+                            "description" => out.description = map.next_value::<LenientStr>()?.0,
+                            "author" => out.author = map.next_value()?,
+                            "interface" => out.interface = map.next_value()?,
+                            "homepage" => out.homepage = map.next_value::<LenientStr>()?.0,
+                            "repository" => out.repository = map.next_value()?,
+                            "source" => out.source = map.next_value()?,
+                            _ => { let _: IgnoredAny = map.next_value()?; }
+                        }
+                    }
+                    Ok(out)
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(RawCatEntry::default())
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    struct RawCat(Vec<CatalogueEntry>);
+    impl<'de> Deserialize<'de> for RawCat {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawCat;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("marketplace catalogue") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut plugins = Vec::new();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "plugins" {
+                            let entries: Vec<RawCatEntry> = map.next_value().unwrap_or_default();
+                            plugins.reserve(entries.len().min(CATALOGUE));
+                            for raw in entries.into_iter().take(CATALOGUE) {
+                                let pages = [
+                                    non_empty(raw.homepage.as_deref()).or_else(|| non_empty(raw.repository.as_string.as_deref())),
+                                    non_empty(raw.repository.url.as_deref()),
+                                    non_empty(raw.interface.website_url.as_deref()),
+                                ];
+                                let description = non_empty(raw.description.as_deref())
+                                    .or_else(|| non_empty(raw.interface.short_description.as_deref()))
+                                    .or_else(|| non_empty(raw.interface.long_description.as_deref()))
+                                    .map(about);
+                                let author = raw
+                                    .author
+                                    .0
+                                    .as_deref()
+                                    .or_else(|| non_empty(raw.interface.developer_name.as_deref()))
+                                    .map(|name| clip(name, 80));
+                                let link = raw.source.repository_link().or_else(|| pages.into_iter().flatten().find_map(link));
+                                let is_local_source = raw.source.is_local();
+                                plugins.push(CatalogueEntry { name: raw.name, description, author, link, is_local_source });
+                            }
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(RawCat(plugins))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    serde_json::from_reader::<_, RawCat>(reader).ok().map(|cat| cat.0)
+}
+
+#[derive(Default)]
+struct RawPluginEntry {
+    plugin_id: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    status: Option<String>,
+    installed: Option<bool>,
+    install_policy: Option<String>,
+    enabled: Option<bool>,
+    marketplace_name: Option<String>,
+    marketplace: Option<String>,
+    version: Option<String>,
+    description: Option<String>,
+    install_path: Option<String>,
+    installation_path: Option<String>,
+    author: RawAuthor,
+    interface: RawInterface,
+    source: RawSource,
+}
+
+impl<'de> Deserialize<'de> for RawPluginEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawPluginEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("plugin entry object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = RawPluginEntry::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "pluginId" => out.plugin_id = map.next_value::<LenientStr>()?.0,
+                        "id" => out.id = map.next_value::<LenientStr>()?.0,
+                        "name" => out.name = map.next_value::<LenientStr>()?.0,
+                        "status" => out.status = map.next_value::<LenientStr>()?.0,
+                        "installed" => out.installed = lenient_bool_val(&mut map)?,
+                        "installPolicy" => out.install_policy = map.next_value::<LenientStr>()?.0,
+                        "enabled" => out.enabled = lenient_bool_val(&mut map)?,
+                        "marketplaceName" => out.marketplace_name = map.next_value::<LenientStr>()?.0,
+                        "marketplace" => out.marketplace = map.next_value::<LenientStr>()?.0,
+                        "version" => out.version = map.next_value::<LenientStr>()?.0,
+                        "description" => out.description = map.next_value::<LenientStr>()?.0,
+                        "installPath" => out.install_path = map.next_value::<LenientStr>()?.0,
+                        "installationPath" => out.installation_path = map.next_value::<LenientStr>()?.0,
+                        "author" => out.author = map.next_value()?,
+                        "interface" => out.interface = map.next_value()?,
+                        "source" => out.source = map.next_value()?,
+                        _ => { let _: IgnoredAny = map.next_value()?; }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawPluginEntry::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientBool(Option<bool>);
+
+impl<'de> Deserialize<'de> for LenientBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(LenientBool(lenient_bool(deserializer)?))
+    }
+}
+
+fn lenient_bool_val<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<bool>, A::Error> {
+    Ok(map.next_value::<LenientBool>()?.0)
+}
+
+struct LenientEntryVec(Vec<RawPluginEntry>);
+
+impl<'de> Deserialize<'de> for LenientEntryVec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientEntryVec;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("plugin list array") }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(CATALOGUE));
+                while let Some(entry) = seq.next_element::<RawPluginEntry>()? {
+                    if entries.len() < CATALOGUE {
+                        entries.push(entry);
+                    }
+                }
+                Ok(LenientEntryVec(entries))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientEntryVec(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct RawPluginList {
+    installed: Vec<RawPluginEntry>,
+    available: Vec<RawPluginEntry>,
+}
+
+impl<'de> Deserialize<'de> for RawPluginList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawPluginList;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("plugin list array or object")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut installed = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(CATALOGUE));
+                while let Some(entry) = seq.next_element::<RawPluginEntry>()? {
+                    if installed.len() < CATALOGUE {
+                        installed.push(entry);
+                    }
+                }
+                Ok(RawPluginList { installed, available: Vec::new() })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut installed = Vec::new();
+                let mut available = Vec::new();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "installed" => installed = map.next_value::<LenientEntryVec>()?.0,
+                        "available" => available = map.next_value::<LenientEntryVec>()?.0,
+                        _ => { let _: IgnoredAny = map.next_value()?; }
+                    }
+                }
+                Ok(RawPluginList { installed, available })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 /// A plugin as a CLI's list has it.
@@ -555,60 +1214,79 @@ struct Found {
     inside: bool,
 }
 
-/// The plugins in a CLI's list. Claude Code and Codex print `{"installed": [...], "available": [...]}` or the
-/// installed ones alone, Antigravity an array; an entry is named by `pluginId`, `id` or `name`.
-fn plugins_in(listed: &Value) -> Vec<Found> {
-    let none = Vec::new();
-    let (installed, available) = match listed {
-        Value::Array(entries) => (entries, &none),
-        _ => (listed["installed"].as_array().unwrap_or(&none), listed["available"].as_array().unwrap_or(&none)),
-    };
-    let mut plugins: Vec<Found> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
-    for (entry, there) in installed.iter().map(|entry| (entry, true)).chain(available.iter().map(|entry| (entry, false))) {
-        let Some(id) = text_at(entry, &["pluginId", "id", "name"]) else { continue };
+/// Parses a CLI's plugin list directly into `Found` entries without materializing an intermediate `serde_json::Value` tree.
+fn plugins_in_text(text: &str) -> Option<Vec<Found>> {
+    if let Some(slice) = json_slice(text) {
+        if let Ok(raw) = serde_json::from_str::<RawPluginList>(slice) {
+            return Some(plugins_from_raw(raw));
+        }
+    }
+    // "No plugins installed." is a list too.
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.get(..3).is_some_and(|head| head.eq_ignore_ascii_case("no ")) {
+        return Some(Vec::new());
+    }
+    None
+}
+
+fn plugins_from_raw(raw: RawPluginList) -> Vec<Found> {
+    let total = raw.installed.len().saturating_add(raw.available.len()).min(CATALOGUE);
+    let mut plugins: Vec<Found> = Vec::with_capacity(total);
+    let mut at: HashMap<String, usize> = HashMap::with_capacity(total);
+    for (entry, there) in raw.installed.into_iter().map(|e| (e, true)).chain(raw.available.into_iter().map(|e| (e, false))) {
+        let Some(id) = non_empty(entry.plugin_id.as_deref())
+            .or_else(|| non_empty(entry.id.as_deref()))
+            .or_else(|| non_empty(entry.name.as_deref()))
+        else {
+            continue;
+        };
         // What is not a plugin's name is never put on a command line, so it is not offered. Claude Code also lists
         // what one run was started with and its skill folders, which are not installed or removed.
         if !plugin_id(id) || id.ends_with("@inline") || id.ends_with("@skills-dir") {
             continue;
         }
-        let status_str = text_at(entry, &["status"]).map(|s| s.to_ascii_lowercase());
+        let status_str = non_empty(entry.status.as_deref()).map(str::to_ascii_lowercase);
         // Grok Build prints a flat array whose items carry `"status": "available" | "installed" | "enabled" | "disabled"`.
-        let installed = entry["installed"].as_bool().unwrap_or_else(|| match status_str.as_deref() {
+        let installed = entry.installed.unwrap_or_else(|| match status_str.as_deref() {
             Some("available" | "not_installed" | "notinstalled" | "uninstalled") => false,
             Some("installed" | "enabled" | "disabled") => true,
             _ => there,
         });
         // Codex also lists what a marketplace names and does not let anyone install.
-        if !installed && text_at(entry, &["installPolicy"]).is_some_and(|policy| policy.to_lowercase().replace(['_', '-', ' '], "") == "notavailable") {
+        if !installed
+            && non_empty(entry.install_policy.as_deref()).is_some_and(|policy| policy.to_lowercase().replace(['_', '-', ' '], "") == "notavailable")
+        {
             continue;
         }
         let (short, market) = id.split_once('@').map_or((id, None), |(short, market)| (short, Some(market)));
-        // `source` is the repository the plugin comes from, or its folder in its marketplace's own: Claude Code
-        // gives that folder as it is, Codex under `path`.
-        let source = &entry["source"];
-        let within = source
-            .as_str()
-            .filter(|path| path.starts_with("./") || path.starts_with('/'))
-            .or_else(|| source["path"].as_str().filter(|_| source["source"] == "local"));
-        let enabled = installed
-            && entry["enabled"]
-                .as_bool()
-                .unwrap_or_else(|| status_str.as_deref() != Some("disabled"));
+        let within = entry.source.within();
+        let enabled = installed && entry.enabled.unwrap_or_else(|| status_str.as_deref() != Some("disabled"));
+        let author = entry
+            .author
+            .0
+            .as_deref()
+            .or_else(|| non_empty(entry.interface.developer_name.as_deref()))
+            .map(|name| clip(name, 80));
         let plugin = Plugin {
             id: id.to_owned(),
-            name: text_at(entry, &["name"]).unwrap_or(short).to_owned(),
-            from: text_at(entry, &["marketplaceName", "marketplace"]).or(market).map(str::to_owned),
-            version: text_at(entry, &["version"]).filter(|version| *version != "unknown").map(str::to_owned),
-            description: text_at(entry, &["description"]).map(about),
-            author: told(entry).author,
-            link: repository(source),
+            name: non_empty(entry.name.as_deref()).unwrap_or(short).to_owned(),
+            from: non_empty(entry.marketplace_name.as_deref())
+                .or_else(|| non_empty(entry.marketplace.as_deref()))
+                .or(market)
+                .map(str::to_owned),
+            version: non_empty(entry.version.as_deref()).filter(|version| *version != "unknown").map(str::to_owned),
+            description: non_empty(entry.description.as_deref()).map(about),
+            author,
+            link: entry.source.repository_link(),
             installed,
             enabled,
             // What came with the CLI or was synced from an account is not the person's to uninstall.
             removable: installed && !matches!(market, Some("builtin" | "synced")),
         };
-        let folder = text_at(entry, &["installPath", "installationPath"]).or(within).map(str::to_owned);
+        let folder = non_empty(entry.install_path.as_deref())
+            .or_else(|| non_empty(entry.installation_path.as_deref()))
+            .or(within)
+            .map(str::to_owned);
         // Listed as installed and again as offered: one plugin, and the offer says what it is for.
         if let Some(known) = at.get(&plugin.id).map(|index| &mut plugins[*index]) {
             known.plugin.description = known.plugin.description.take().or(plugin.description);
@@ -626,6 +1304,11 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
     }
     plugins.sort_by_key(|found| !found.plugin.installed);
     plugins
+}
+
+#[cfg(test)]
+fn plugins_in(listed: &Value) -> Vec<Found> {
+    plugins_in_text(&listed.to_string()).unwrap_or_default()
 }
 
 async fn connectors(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Connector>, Option<String>) {
@@ -1277,6 +1960,68 @@ pub async fn change(id: ProviderId, paths: &Paths, kind: ExtensionKind, action: 
     outcome(&said).map_err(|why| format!("{} could not do that: {why}", facts.name))
 }
 
+/// Command-line arguments that register Umbratic's managed Playwright MCP connector on CLIs without per-turn MCP flags.
+fn browser_add_arguments(id: ProviderId) -> Vec<String> {
+    let (command, args) = super::playwright_mcp_command();
+    let mut out: Vec<String> = match id {
+        ProviderId::Antigravity => vec!["mcp".into(), "add".into(), "-t".into(), "stdio".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
+        ProviderId::Grok => vec!["mcp".into(), "add".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
+        ProviderId::Claude | ProviderId::Codex => return Vec::new(),
+    };
+    out.push(command.to_owned());
+    out.extend(args.iter().map(|arg| (*arg).to_owned()));
+    out
+}
+
+/// Synchronizes Umbratic's managed Playwright MCP connector (`umbratic_browser`) for CLIs that lack per-turn MCP flags
+/// (Antigravity and Grok Build). Claude Code and Codex receive Playwright per-turn on their command lines and are
+/// untouched here. Returns `Ok(true)` when the CLI's connector list changed.
+pub async fn sync_browser(id: ProviderId, paths: &Paths, enabled: bool) -> Result<bool, String> {
+    if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+        return Ok(false);
+    }
+    let facts = facts(id);
+    let Some(program) = paths.find(facts.cli) else { return Ok(false) };
+    let (list, _) = connectors(id, paths, &program).await;
+    let existing = list.iter().find(|connector| connector.name == super::BROWSER_MCP_NAME);
+    if enabled {
+        if let Some(connector) = existing {
+            if connector.enabled {
+                return Ok(false);
+            }
+            if say(paths, &program, &["mcp", "enable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+                .await
+                .is_ok_and(|said| outcome(&said).is_ok())
+            {
+                return Ok(true);
+            }
+        }
+        let add = browser_add_arguments(id);
+        let args: Vec<&str> = add.iter().map(String::as_str).collect();
+        let said = say(paths, &program, &args, Some(CONNECTORS_TIMEOUT))
+            .await
+            .map_err(|why| format!("{} could not enable browser access: {why}", facts.name))?;
+        outcome(&said).map_err(|why| format!("{} could not enable browser access: {why}", facts.name))?;
+        Ok(true)
+    } else {
+        let Some(connector) = existing else { return Ok(false) };
+        if !connector.enabled {
+            return Ok(false);
+        }
+        if say(paths, &program, &["mcp", "disable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+            .await
+            .is_ok_and(|said| outcome(&said).is_ok())
+        {
+            return Ok(true);
+        }
+        let said = say(paths, &program, &["mcp", "remove", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+            .await
+            .map_err(|why| format!("{} could not disable browser access: {why}", facts.name))?;
+        outcome(&said).map_err(|why| format!("{} could not disable browser access: {why}", facts.name))?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1784,5 +2529,21 @@ mod tests {
             ("lint", true, false),
             ("vercel", false, false),
         ]);
+    }
+
+    #[test]
+    fn browser_add_arguments_for_antigravity_and_grok() {
+        let agy = browser_add_arguments(ProviderId::Antigravity);
+        assert_eq!(&agy[..6], ["mcp", "add", "-t", "stdio", super::super::BROWSER_MCP_NAME, "--"]);
+        assert!(agy.iter().any(|arg| arg == "@playwright/mcp@latest"));
+        assert!(agy.iter().any(|arg| arg == "--headless"));
+        assert!(agy.iter().any(|arg| arg == "--isolated"));
+
+        let grok = browser_add_arguments(ProviderId::Grok);
+        assert_eq!(&grok[..4], ["mcp", "add", super::super::BROWSER_MCP_NAME, "--"]);
+        assert!(grok.iter().any(|arg| arg == "@playwright/mcp@latest"));
+
+        assert!(browser_add_arguments(ProviderId::Claude).is_empty());
+        assert!(browser_add_arguments(ProviderId::Codex).is_empty());
     }
 }

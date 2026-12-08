@@ -6,7 +6,11 @@ import type {Activity, Agent, ContextUsage, Extend, Extensions, ImageAttachment,
 export type EngineProps = {url: string; key: string; theme?: Theme};
 
 /** What an engine that has not said otherwise is taken to hold. */
-export const DEFAULT_SETTINGS: Settings = {theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false};
+export const DEFAULT_SETTINGS: Settings = {
+  theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true,
+  shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
+  browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
+};
 
 const MAX_MESSAGE_CACHE = 8;
 const MAX_STEP_CACHE = 48;
@@ -64,6 +68,23 @@ function seatsFromAgents(agents: Agent[]): SavedSeats {
   };
 }
 
+function sameAgents(a: Agent[], b: Agent[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index++) {
+    const left = a[index], right = b[index];
+    if (left.handle !== right.handle
+      || left.role !== right.role
+      || left.name !== right.name
+      || left.provider !== right.provider
+      || left.model !== right.model
+      || left.effort !== right.effort) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Builds an immediate optimistic team preview before the engine confirms `workstreams.setTeam`. */
 function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: Provider[]): Team {
   const providerOf = (id: ProviderId) => providers.find(item => item.id === id);
@@ -81,22 +102,25 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
     const seats: SavedSeats = workstream.team.auto
       ? (workstream.team.saved ?? {lead: choice.lead, workers: choice.workers.slice(0, 1), reviewer: choice.reviewer})
       : {lead: choice.lead, workers: choice.workers, reviewer: choice.reviewer};
+    const nextAgents = [
+      seatAgent('lead', 'lead', seats.lead),
+      ...seats.workers.map((worker, index) => seatAgent(`worker-${index + 1}`, 'worker', worker)),
+      ...(seats.reviewer ? [seatAgent('reviewer', 'reviewer', seats.reviewer)] : []),
+    ];
     return {
-      agents: [
-        seatAgent('lead', 'lead', seats.lead),
-        ...seats.workers.map((worker, index) => seatAgent(`worker-${index + 1}`, 'worker', worker)),
-        ...(seats.reviewer ? [seatAgent('reviewer', 'reviewer', seats.reviewer)] : []),
-      ],
+      agents: sameAgents(workstream.team.agents, nextAgents) ? workstream.team.agents : nextAgents,
       access: choice.access,
       auto: null,
     };
   }
   const auto = choice.auto;
+  let changed = false;
   let agents = workstream.team.agents.map(agent => {
     const chosen = agent.role === 'lead' ? auto.lead
       : agent.role === 'worker' ? auto.workers
       : auto.reviewer;
     if (!chosen || chosen === agent.provider) return agent;
+    changed = true;
     const provider = providerOf(chosen);
     return {
       ...agent,
@@ -106,6 +130,7 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
     };
   });
   if (!agents.some(agent => agent.role === 'reviewer')) {
+    changed = true;
     const leadProvider = agents.find(agent => agent.role === 'lead')?.provider;
     const reviewerId = auto.reviewer
       ?? providers.find(item => item.signedIn && item.id !== leadProvider)?.id
@@ -123,7 +148,7 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
     }];
   }
   const saved = workstream.team.auto ? (workstream.team.saved ?? undefined) : seatsFromAgents(workstream.team.agents);
-  return {agents, access: choice.access, auto, ...(saved ? {saved} : null)};
+  return {agents: changed ? agents : workstream.team.agents, access: choice.access, auto, ...(saved ? {saved} : null)};
 }
 
 function sameSeat(a: Seat | null | undefined, b: Seat | null | undefined): boolean {
@@ -145,16 +170,98 @@ function sameTeam(a: Team, b: Team): boolean {
     return false;
   }
   if (!sameSaved(a.saved, b.saved)) return false;
-  if (a.agents.length !== b.agents.length) return false;
-  return a.agents.every((agent, index) => {
-    const other = b.agents[index];
-    return agent.handle === other.handle
-      && agent.role === other.role
-      && agent.name === other.name
-      && agent.provider === other.provider
-      && agent.model === other.model
-      && agent.effort === other.effort;
+  return sameAgents(a.agents, b.agents);
+}
+
+function sameContext(a: ContextUsage | null | undefined, b: ContextUsage | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return a.used === b.used && a.window === b.window && a.cached === b.cached && a.compacting === b.compacting && a.hasSession === b.hasSession;
+}
+
+function sameWorkstream(a: Workstream, b: Workstream): boolean {
+  return a.id === b.id
+    && a.folderId === b.folderId
+    && a.name === b.name
+    && a.working === b.working
+    && a.unread === b.unread
+    && a.waiting === b.waiting
+    && a.repliedAt === b.repliedAt
+    && sameContext(a.context, b.context)
+    && sameTeam(a.team, b.team);
+}
+
+function sameSettings(a: Settings, b: Settings): boolean {
+  if (a === b) return true;
+  if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.reviewRounds !== b.reviewRounds
+    || a.maxWorkers !== b.maxWorkers || a.access !== b.access || a.checkUpdates !== b.checkUpdates
+    || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
+    || a.sidebarWidth !== b.sidebarWidth || a.showContext !== b.showContext || a.keepAwake !== b.keepAwake) {
+    return false;
+  }
+  const ab = a.browser, bb = b.browser;
+  if (ab.enabled !== bb.enabled || ab.claude !== bb.claude || ab.codex !== bb.codex
+    || ab.antigravity !== bb.antigravity || ab.grok !== bb.grok) {
+    return false;
+  }
+  const ak = Object.keys(a.shortcuts), bk = Object.keys(b.shortcuts);
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const key = ak[i];
+    if (a.shortcuts[key] !== b.shortcuts[key]) return false;
+  }
+  return true;
+}
+
+function sameMessageList(a: Message[], b: Message[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].body !== b[i].body || a[i].verdict !== b[i].verdict) return false;
+  }
+  return true;
+}
+
+function sameActivityMap(a: Record<string, Activity>, b: Record<string, Activity>): boolean {
+  const ak = Object.keys(a), bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const key = ak[i];
+    if (!b[key] || a[key].working !== b[key].working || a[key].workstreamId !== b[key].workstreamId) return false;
+  }
+  return true;
+}
+
+function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
+  if (!prev) return next;
+  let sameList = prev.workstreams.length === next.workstreams.length;
+  const byId = new Map<string, Workstream>();
+  for (const ws of prev.workstreams) byId.set(ws.id, ws);
+  let reusedAny = false;
+  const workstreams = next.workstreams.map((ws, index) => {
+    const old = byId.get(ws.id);
+    if (!old) {
+      sameList = false;
+      return ws;
+    }
+    if (sameWorkstream(old, ws)) {
+      reusedAny = true;
+      if (prev.workstreams[index] !== old) sameList = false;
+      return old;
+    }
+    sameList = false;
+    if (sameAgents(old.team.agents, ws.team.agents)) {
+      reusedAny = true;
+      return {...ws, team: {...ws.team, agents: old.team.agents}};
+    }
+    return ws;
   });
+  const settings = sameSettings(prev.settings, next.settings) ? prev.settings : next.settings;
+  if (!sameList && !reusedAny && settings === next.settings) return next;
+  return {
+    ...next,
+    workstreams: sameList ? prev.workstreams : workstreams,
+    settings,
+  };
 }
 
 /**
@@ -183,6 +290,7 @@ export function useEngine(props: EngineProps | undefined) {
   /** Workstream teams changed on screen that the engine has not confirmed yet, keyed by workstream id. */
   const [pendingTeams, setPendingTeams] = useState<Record<string, {choice: TeamChoice; ticket: number}>>({});
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [teamError, setTeamError] = useState<string | null>(null);
   /** Cached plugins, connectors, and skills per provider, kept warm from the engine's staggered background preload. */
   const [extensionsByProvider, setExtensionsByProvider] = useState<Partial<Record<ProviderId, Extensions>>>({});
   const extensionsRef = useRef<Partial<Record<ProviderId, Extensions>>>({});
@@ -265,7 +373,7 @@ export function useEngine(props: EngineProps | undefined) {
     const cached = id ? messagesCacheRef.current.get(id) : undefined;
     if (switching) {
       setMessages(cached ?? []);
-      setActivity({});
+      setActivity(prev => (Object.keys(prev).length ? {} : prev));
     }
     openRef.current = id;
     setOpenId(id);
@@ -277,9 +385,13 @@ export function useEngine(props: EngineProps | undefined) {
       if (ticket !== opening.current) return;
       const merged = mergeMessages(result.messages, inFlightMessagesRef.current);
       inFlightMessagesRef.current = [];
-      rememberMessages(id, merged);
-      setMessages(merged);
-      setActivity(Object.fromEntries(result.activity.map(item => [item.handle, item])));
+      setMessages(prev => {
+        if (sameMessageList(prev, merged)) return prev;
+        rememberMessages(id, merged);
+        return merged;
+      });
+      const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
+      setActivity(prev => (sameActivityMap(prev, nextActivity) ? prev : nextActivity));
       setLoadingMessages(false);
     }, cause => {
       if (ticket === opening.current) setLoadingMessages(false);
@@ -287,7 +399,8 @@ export function useEngine(props: EngineProps | undefined) {
     });
   }, [call, fail, rememberMessages]);
 
-  const accept = useCallback((next: Snapshot) => {
+  const accept = useCallback((incoming: Snapshot) => {
+    const next = stabilizeSnapshot(snapshotRef.current, incoming);
     snapshotRef.current = next;
     setSnapshot(next);
     setLiveContexts(prev => (Object.keys(prev).length ? {} : prev));
@@ -307,11 +420,41 @@ export function useEngine(props: EngineProps | undefined) {
     if (target !== current) open(target);
   }, [open]);
 
+  const acceptWorkstream = useCallback((updated: Workstream) => {
+    const current = snapshotRef.current;
+    if (!current) return;
+    const index = current.workstreams.findIndex(item => item.id === updated.id);
+    if (index < 0) return;
+    const prev = current.workstreams[index];
+    if (sameWorkstream(prev, updated)) return;
+    const merged: Workstream = sameAgents(prev.team.agents, updated.team.agents)
+      ? {...updated, team: {...updated.team, agents: prev.team.agents}}
+      : updated;
+    const workstreams = current.workstreams.slice();
+    workstreams[index] = merged;
+    const next = {...current, workstreams};
+    snapshotRef.current = next;
+    setSnapshot(next);
+  }, []);
+
+  const acceptSettings = useCallback((nextSettings: Settings) => {
+    const current = snapshotRef.current;
+    if (!current || sameSettings(current.settings, nextSettings)) return;
+    const next = {...current, settings: nextSettings};
+    snapshotRef.current = next;
+    setSnapshot(next);
+  }, []);
+
   useEffect(() => {
     if (!settingsError) return;
     const timer = setTimeout(() => setSettingsError(null), 6000);
     return () => clearTimeout(timer);
   }, [settingsError]);
+  useEffect(() => {
+    if (!teamError) return;
+    const timer = setTimeout(() => setTeamError(null), 6000);
+    return () => clearTimeout(timer);
+  }, [teamError]);
 
   useEffect(() => {
     if (!engine) return;
@@ -338,6 +481,8 @@ export function useEngine(props: EngineProps | undefined) {
       }),
       engine.onBehind(reload),
       engine.on('snapshot', accept),
+      engine.on('workstream', acceptWorkstream),
+      engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
       engine.on('message', message => {
         const cached = messagesCacheRef.current.get(message.workstreamId);
@@ -375,7 +520,7 @@ export function useEngine(props: EngineProps | undefined) {
       }),
     ];
     return () => { offs.forEach(off => off()); engine.close(); };
-  }, [engine, accept, open, fail, keepExtensions, rememberMessages]);
+  }, [engine, accept, acceptWorkstream, acceptSettings, open, fail, keepExtensions, rememberMessages]);
 
   /** Asks for the snapshot after a change, in case the engine's own push is still on its way. */
   const refresh = useCallback(() => call('snapshot', {}).then(accept, fail), [call, accept, fail]);
@@ -411,7 +556,7 @@ export function useEngine(props: EngineProps | undefined) {
       open(target?.id ?? null);
     },
     /** Marks a workstream's replies read without opening it. */
-    markRead(id: string) { call('workstreams.read', {id}).then(refresh, fail); },
+    markRead(id: string) { call('workstreams.read', {id}).catch(fail); },
     send(body: string, images?: ImageAttachment[]) {
       const id = openRef.current;
       if (!id) return;
@@ -464,11 +609,16 @@ export function useEngine(props: EngineProps | undefined) {
     async createWorkstream(folder: string, name: string) {
       try { const created = await call('workstreams.create', {folderId: folder, name}); await refresh(); open(created.id); } catch (cause) { fail(cause); }
     },
-    renameWorkstream(id: string, name: string) { call('workstreams.rename', {id, name}).then(refresh, fail); },
+    renameWorkstream(id: string, name: string) { call('workstreams.rename', {id, name}).catch(fail); },
     removeWorkstream(id: string) { call('workstreams.remove', {id}).then(refresh, fail); },
     setTeam(id: string, team: TeamChoice) {
+      if (snapshotRef.current?.workstreams.find(item => item.id === id)?.working) {
+        setTeamError('Wait for the team to finish before changing the team.');
+        return;
+      }
       const ticket = ++teamTicket.current;
       latestTeamTickets.current[id] = ticket;
+      setTeamError(null);
       setPendingTeams(state => ({...state, [id]: {choice: team, ticket}}));
       const clearPending = () => setPendingTeams(state => {
         if (state[id]?.ticket !== ticket) return state;
@@ -478,20 +628,12 @@ export function useEngine(props: EngineProps | undefined) {
       });
       call('workstreams.setTeam', {id, team}).then(updated => {
         if (latestTeamTickets.current[id] === ticket) {
-          const current = snapshotRef.current;
-          if (current) {
-            const existing = current.workstreams.find(item => item.id === updated.id);
-            if (!existing || !sameTeam(existing.team, updated.team)) {
-              const next = {...current, workstreams: current.workstreams.map(item => (item.id === updated.id ? updated : item))};
-              snapshotRef.current = next;
-              setSnapshot(next);
-            }
-          }
+          acceptWorkstream(updated);
         }
         clearPending();
       }, cause => {
         clearPending();
-        fail(cause);
+        setTeamError(cause instanceof Error ? cause.message : String(cause));
       });
     },
     compactSession(id: string) {
@@ -547,6 +689,7 @@ export function useEngine(props: EngineProps | undefined) {
     /** Reads the markdown body of a single skill or command on demand. */
     readSkill(path: string) { return call('skills.read', {path}); },
     dismissError() { setError(null); },
+    dismissTeamError() { setTeamError(null); },
     /**
      * Shows the change at once and saves it. When the engine refuses, the change is taken back and the reason shown
      * beside the settings.
@@ -561,24 +704,35 @@ export function useEngine(props: EngineProps | undefined) {
         return {values: {...state.values, ...change}, tickets};
       });
       const settle = () => setPending(state => {
+        let changed = false;
         const values = {...state.values}, tickets = {...state.tickets};
-        keys.forEach(key => { if (tickets[key] === ticket) { delete values[key]; delete tickets[key]; } });
-        return {values, tickets};
+        keys.forEach(key => {
+          if (tickets[key] === ticket) {
+            delete values[key];
+            delete tickets[key];
+            changed = true;
+          }
+        });
+        return changed ? {values, tickets} : state;
       });
-      call('settings.set', change).then(settings => {
-        const current = snapshotRef.current;
-        if (current) { snapshotRef.current = {...current, settings}; setSnapshot(snapshotRef.current); }
+      call('settings.set', change).then(nextSettings => {
+        acceptSettings(nextSettings);
         settle();
       }, cause => {
         settle();
         setSettingsError(cause instanceof Error ? cause.message : String(cause));
       });
     },
-  }), [engine, open, call, fail, accept, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps]);
+  }), [engine, open, call, fail, accept, acceptWorkstream, acceptSettings, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps]);
 
-  const settings = useMemo<Settings>(() => ({...DEFAULT_SETTINGS, ...snapshot?.settings, ...pending.values}), [snapshot?.settings, pending.values]);
+  const settings = useMemo<Settings>(() => ({
+    ...DEFAULT_SETTINGS,
+    ...snapshot?.settings,
+    ...pending.values,
+    browser: {...DEFAULT_SETTINGS.browser, ...snapshot?.settings?.browser, ...pending.values.browser},
+  }), [snapshot?.settings, pending.values]);
 
-  return {engine: !!engine, status, snapshot: effectiveSnapshot, home, workstream, leadContext, folder, messages, loadingMessages, activity, error, settings, settingsError, reloads, extensionsByProvider, actions};
+  return {engine: !!engine, status, snapshot: effectiveSnapshot, home, workstream, leadContext, folder, messages, loadingMessages, activity, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions};
 }
 
 export type EngineApi = ReturnType<typeof useEngine>;

@@ -1,4 +1,4 @@
-import React, {memo, useEffect, useRef, useState, type ReactNode} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot} from './Avatar';
 import {folderInitials, readable, summary} from './attention';
@@ -15,15 +15,22 @@ export const RAIL_WIDTH = 64;
 const WORDS = {waiting: 'needs you', unread: 'unread'};
 
 /** A square of the rail: the Umbratic dashboard logo, a folder's initials, or an icon on a `ghost` one. */
-function Tile({label, tip, selected, open, ghost, icon, logo, initials, dot, onPress, onSecondary}: {
-  label: string; tip: string; selected?: boolean; open?: boolean; ghost?: boolean; icon?: IconName; logo?: boolean; initials?: string;
-  dot?: 'waiting' | 'unread' | null; onPress: () => void; onSecondary?: (anchor: Rect) => void;
+const Tile = memo(function Tile({id, label, tip, selected, open, ghost, icon, logo, initials, dot, onPress, onPressId, onSecondaryId}: {
+  id?: string; label: string; tip: string; selected?: boolean; open?: boolean; ghost?: boolean; icon?: IconName; logo?: boolean; initials?: string;
+  dot?: 'waiting' | 'unread' | null; onPress?: () => void; onPressId?: (id: string) => void; onSecondaryId?: (id: string, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
-  const secondary = onSecondary ? () => { measure(ref).then(onSecondary); } : undefined;
+  const press = useCallback(() => {
+    if (onPressId && id !== undefined) onPressId(id);
+    else onPress?.();
+  }, [onPressId, id, onPress]);
+  const secondary = useMemo(
+    () => (onSecondaryId && id !== undefined ? () => { measure(ref).then(anchor => onSecondaryId(id, anchor)); } : undefined),
+    [onSecondaryId, id],
+  );
   return <Tip text={tip} right>
-    <Hoverable ref={ref} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{selected}} onPress={onPress} {...secondaryProps(secondary)}
+    <Hoverable ref={ref} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{selected}} onPress={press} {...secondaryProps(secondary)}
       style={({hovered, pressed}) => [styles.tile, ghost && styles.ghost,
         (hovered || open) && {backgroundColor: ghost ? colors.fill : colors.menuSelected},
         selected && {backgroundColor: colors.ink}, pressed && {opacity: 0.8}]}>
@@ -35,7 +42,7 @@ function Tile({label, tip, selected, open, ghost, icon, logo, initials, dot, onP
       </>}
     </Hoverable>
   </Tip>;
-}
+});
 
 /**
  * Down the left edge: the Umbratic Dashboard tile at the top with its overall status dot, followed by a divider and
@@ -65,6 +72,19 @@ export const Rail = memo(function Rail({folders, workstreams, currentId, homeOpe
   const [menu, setMenu] = useState<{id: string; anchor: Rect} | null>(null);
   useEffect(() => { onMenu(!!menu); }, [menu, onMenu]);
   useEffect(() => () => onMenu(false), [onMenu]);
+  const openMenu = useCallback((id: string, anchor: Rect) => setMenu({id, anchor}), []);
+  const dotsByFolder = useMemo(() => {
+    const grouped = new Map<string, Workstream[]>();
+    for (let i = 0; i < workstreams.length; i++) {
+      const ws = workstreams[i];
+      let list = grouped.get(ws.folderId);
+      if (!list) { list = []; grouped.set(ws.folderId, list); }
+      list.push(ws);
+    }
+    const dots = new Map<string, 'waiting' | 'unread' | null>();
+    grouped.forEach((list, folderId) => dots.set(folderId, summary(list)));
+    return dots;
+  }, [workstreams]);
   const shown = menu && folders.find(folder => folder.id === menu.id);
   const toRead = shown ? workstreams.filter(item => item.folderId === shown.id && readable(item)) : [];
   const run = (action: () => void) => () => { setMenu(null); action(); };
@@ -88,10 +108,10 @@ export const Rail = memo(function Rail({folders, workstreams, currentId, homeOpe
         logo dot={homeDot} selected={homeOpen} onPress={onHome} />
       <View style={styles.divider} />
       {folders.map(folder => {
-        const dot = summary(workstreams.filter(item => item.folderId === folder.id));
-        return <Tile key={folder.id} label={`${folder.name}${dot ? `, ${WORDS[dot]}` : ''}`} tip={folder.name}
+        const dot = dotsByFolder.get(folder.id) ?? null;
+        return <Tile key={folder.id} id={folder.id} label={`${folder.name}${dot ? `, ${WORDS[dot]}` : ''}`} tip={folder.name}
           initials={folderInitials(folder.name)} dot={dot} selected={folder.id === currentId} open={menu?.id === folder.id}
-          onPress={() => onOpen(folder.id)} onSecondary={anchor => setMenu({id: folder.id, anchor})} />;
+          onPressId={onOpen} onSecondaryId={openMenu} />;
       })}
       <Tile label="Add folder" tip={addTip} ghost icon="plus" onPress={onAdd} />
     </ScrollView>
