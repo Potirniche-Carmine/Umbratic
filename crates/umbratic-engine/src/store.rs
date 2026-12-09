@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use crate::model::{Author, Folder, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatState {
@@ -297,7 +297,10 @@ impl Store {
 
         let version: i64 = db.query_row("pragma user_version", [], |row| row.get(0)).map_err(failed)?;
         if version < SCHEMA_VERSION {
-            if version < 1 {
+            // The earlier Umbratic kept a number of its own in `user_version` of this same file, 5 at the last, and
+            // the engine took it for its own: such a database passed the first five steps without them. So every
+            // database below 12 goes through them, and each leaves alone what is already there.
+            if version < 12 {
                 db.execute_batch(
                     "create table if not exists folders (id text primary key, name text not null, path text not null, created_at integer not null);
                      create table if not exists workstreams (id text primary key, folder_id text not null references folders(id) on delete cascade,
@@ -355,38 +358,23 @@ impl Store {
                        update settings set value = replace(value, '"qaRounds":', '"reviewRounds":') where value like '%"qaRounds":%';"#,
                 )
                 .map_err(failed)?;
-            }
-            if version < 2 {
                 // Partial indexes for O(log N) unread counts on workstreams and latest tool step lookup on open.
                 db.execute_batch(
                     "create index if not exists messages_unread on messages (workstream_id, seq) where main = 1 and sender <> 'user';
                      create index if not exists steps_last_tool on steps (workstream_id, handle, id desc) where kind = 'tool';
-                     pragma user_version = 2;",
+                     create index if not exists messages_user_main on messages (workstream_id, seq) where main = 1 and sender = 'user';",
                 )
                 .map_err(failed)?;
-            }
-            if version < 3 {
                 let has_images: bool =
                     db.query_row("select count(*) from pragma_table_info('messages') where name = 'images'", [], |row| row.get(0)).map_err(failed)?;
                 if !has_images {
                     db.execute_batch("alter table messages add column images text").map_err(failed)?;
                 }
-                db.execute_batch("pragma user_version = 3;").map_err(failed)?;
-            }
-            if version < 4 {
-                db.execute_batch(
-                    "create index if not exists messages_user_main on messages (workstream_id, seq) where main = 1 and sender = 'user';
-                     pragma user_version = 4;",
-                )
-                .map_err(failed)?;
-            }
-            if version < 5 {
                 let has_draft: bool =
                     db.query_row("select count(*) from pragma_table_info('workstreams') where name = 'draft'", [], |row| row.get(0)).map_err(failed)?;
                 if !has_draft {
                     db.execute_batch("alter table workstreams add column draft text").map_err(failed)?;
                 }
-                db.execute_batch("pragma user_version = 5;").map_err(failed)?;
             }
             if version < 6 {
                 let existing_cols: HashSet<String> = {
@@ -507,6 +495,9 @@ impl Store {
                        pragma user_version = 11;"#,
                 )
                 .map_err(failed)?;
+            }
+            if version < 12 {
+                db.execute_batch("pragma user_version = 12;").map_err(failed)?;
             }
         }
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
@@ -1751,6 +1742,41 @@ mod tests {
         let legacy: String =
             store.lock().db.query_row("select payload from legacy_settings where key = 'app'", [], |row| row.get(0)).unwrap();
         assert_eq!(legacy, r#"{"harnessProfile":"engineering"}"#);
+    }
+
+    /// The earlier Umbratic left its own number, 5, in `user_version`. Whether the engine has not opened the file
+    /// yet, made its first tables beside the old ones, or already went on from 5 to 11, it opens with all it needs.
+    #[test]
+    fn the_earlier_umbratics_number_is_not_taken_for_the_engines() {
+        let first_tables = "create table folders (id text primary key, name text not null, path text not null, created_at integer not null);
+             create table workstreams (id text primary key, folder_id text not null references folders(id) on delete cascade,
+               name text not null, team text not null, read_seq integer not null default 0, created_at integer not null);
+             create table messages (id text primary key, workstream_id text not null references workstreams(id) on delete cascade,
+               run_id text not null, seq integer not null, sender text not null, recipients text not null, kind text not null,
+               main integer not null, body text not null, verdict text, author text, at integer not null);
+             insert into folders values ('f', 'atlas', '/atlas', 1);
+             insert into workstreams (id, folder_id, name, team, created_at) values ('w', 'f', 'Overview',
+               '{\"lead\":{\"provider\":\"claude\",\"model\":\"m\",\"effort\":\"default\"},\"workers\":[],\"reviewer\":null,\"access\":\"auto\"}', 1);";
+        for (left, kept) in [("pragma user_version = 5;".to_owned(), false), (format!("{first_tables} pragma user_version = 5;"), true)] {
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("umbratic.sqlite");
+            Connection::open(&file).unwrap().execute_batch(&format!("create table tasks (id text primary key); {left}")).unwrap();
+            // Opened once as before this was mended, the file went from 5 to 11 without the first five steps.
+            for number in [5, 11] {
+                if kept {
+                    Connection::open(&file).unwrap().execute_batch(&format!("pragma user_version = {number};")).unwrap();
+                }
+                let store = Store::open(&file).unwrap();
+                let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+                assert_eq!(version, SCHEMA_VERSION);
+                assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams.len(), usize::from(kept));
+                if kept {
+                    store.set_draft("w", "Unsent").unwrap();
+                    assert_eq!(store.workstream("w").unwrap().draft.as_deref(), Some("Unsent"));
+                    assert!(store.messages("w").unwrap().is_empty());
+                }
+            }
+        }
     }
 
     #[test]
