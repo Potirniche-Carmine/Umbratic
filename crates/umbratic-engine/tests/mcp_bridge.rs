@@ -49,9 +49,7 @@ case "$prompt" in
     printf 'perm=%s\nmcp_config=%s\nport=%s\ntoken=%s\n' \
       "$perm_mode" "$mcp_config" "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" \
       > "$UMBRATIC_STAND_IN/subagent_claude.env"
-    # Even if a read-only subagent tries creating a stray file, the engine must never merge it.
-    printf 'stray file\n' > should_not_merge.txt
-    reply='Read-only Claude subagent completed inspection without merging edits.'
+    reply='Read-only Claude subagent completed inspection.'
     ;;
   *)
     printf '%s\n' "$mcp_config" > "$UMBRATIC_STAND_IN/lead_mcp_config.path"
@@ -65,12 +63,12 @@ case "$prompt" in
       '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"umbratic_list_providers","arguments":{}}}' \
       '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"umbratic_spawn_agents","arguments":{"agents":[{"provider":"grok","label":"Grok worker","prompt":"Create grok_note.txt"},{"provider":"codex","label":"Codex worker","prompt":"Create codex_note.txt"},{"provider":"claude","read_only":true,"label":"Reader","prompt":"Inspect the workspace read-only"}]}}}' \
       | "$UMBRATIC_BRIDGE_BIN" --mcp-bridge > "$UMBRATIC_STAND_IN/mcp_replies.jsonl"
-    if [ -f grok_note.txt ] && [ -f codex_note.txt ] && [ ! -e should_not_merge.txt ]; then
-      printf 'merged_visible=yes\n' > "$UMBRATIC_STAND_IN/direct_check.log"
+    if [ -f grok_note.txt ] && [ -f codex_note.txt ]; then
+      printf 'files_visible=yes\n' > "$UMBRATIC_STAND_IN/direct_check.log"
     else
-      printf 'merged_visible=no\n' > "$UMBRATIC_STAND_IN/direct_check.log"
+      printf 'files_visible=no\n' > "$UMBRATIC_STAND_IN/direct_check.log"
     fi
-    reply='@You Spawned Grok, Codex, and read-only Claude subagents and merged their changes.'
+    reply='@You Spawned Grok, Codex, and read-only Claude subagents.'
     ;;
 esac
 
@@ -280,16 +278,19 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
 
     let finished = wait_workstream_idle(&engine, &ws_id).await;
 
-    // 1. Verify Landing card reflects merged changes from grok & codex while user's main folder stays clean.
-    assert_eq!(finished["landing"]["status"], "ready");
-    assert!(finished["landing"]["filesChanged"].as_u64().unwrap() >= 3);
-    assert!(!repo.join("codex_second.txt").exists());
-    assert!(!repo.join("grok_note.txt").exists());
-    assert!(!repo.join("codex_note.txt").exists());
-    assert!(!repo.join("should_not_merge.txt").exists());
+    // 1. The agent and its subagents worked in the folder itself: what they wrote is there, and Umbratic made no copy
+    //    of the folder, no branch, no commit and no card for it.
+    assert!(finished["landing"].is_null(), "{}", finished["landing"]);
+    for file in ["grok_note.txt", "codex_note.txt", "codex_second.txt"] {
+        assert!(repo.join(file).is_file(), "{file} is not in the folder");
+    }
+    assert_eq!(git(&repo, &["branch", "--format=%(refname:short)"]), "main");
+    assert_eq!(git(&repo, &["rev-list", "--count", "--all"]), "1");
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+    assert!(!data.join("worktrees").exists());
 
-    // 2. Verify Lead saw both merged files in its team/ checkout without deadlock, and NOT should_not_merge.txt.
-    assert_eq!(std::fs::read_to_string(state.join("direct_check.log")).unwrap().trim(), "merged_visible=yes");
+    // 2. The agent saw its subagents' files in the folder as soon as they were done.
+    assert_eq!(std::fs::read_to_string(state.join("direct_check.log")).unwrap().trim(), "files_visible=yes");
 
     // 3. Verify Claude --mcp-config contains UMBRATIC_BRIDGE_BIN and zero secrets.
     let mcp_cfg_path = std::fs::read_to_string(state.join("lead_mcp_config.path")).unwrap();
@@ -330,11 +331,11 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     assert!(mcp_replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("grok"));
     assert_eq!(mcp_replies[3]["result"]["isError"], false);
     let spawn_summary = mcp_replies[3]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(spawn_summary.contains("subagent-1 (grok · Grok worker) [ok · changes merged]"), "{spawn_summary}");
-    assert!(spawn_summary.contains("subagent-2 (codex · Codex worker) [ok · changes merged]"), "{spawn_summary}");
-    assert!(spawn_summary.contains("subagent-3 (claude · Reader) [ok · read-only (no edits merged)]"), "{spawn_summary}");
+    assert!(spawn_summary.contains("subagent-1 (grok · Grok worker) [ok]"), "{spawn_summary}");
+    assert!(spawn_summary.contains("subagent-2 (codex · Codex worker) [ok]"), "{spawn_summary}");
+    assert!(spawn_summary.contains("subagent-3 (claude · Reader) [ok]"), "{spawn_summary}");
 
-    // 5. Verify strict recursion guard & read-only enforcement on every spawned subagent.
+    // 5. Verify the strict recursion guard on every spawned subagent, and that a read-only one's CLI is told so.
     let claude_sub = std::fs::read_to_string(state.join("subagent_claude.env")).unwrap();
     assert!(claude_sub.contains("perm=plan\n"), "{claude_sub}");
     assert!(claude_sub.contains("mcp_config=\n"), "{claude_sub}");

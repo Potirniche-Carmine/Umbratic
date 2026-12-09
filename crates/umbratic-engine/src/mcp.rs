@@ -3,8 +3,8 @@
 //! Each Direct-mode CLI runs with `umbratic` registered as an MCP stdio server and receives
 //! `UMBRATIC_BRIDGE_PORT` + an ephemeral `UMBRATIC_BRIDGE_TOKEN` in its process environment. When the
 //! CLI calls `umbratic_list_providers` or `umbratic_spawn_agents`, this process forwards the request
-//! over loopback TCP (`127.0.0.1`) to the live engine, which runs the requested subagents in isolated
-//! worktrees and merges their changes back into the workspace.
+//! over loopback TCP (`127.0.0.1`) to the live engine, which runs the requested subagents in the folder
+//! the Direct agent works in.
 
 use std::time::Duration;
 
@@ -348,7 +348,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "umbratic_spawn_agents",
-            "description": "Spawn one or more subagents in parallel across any connected Umbratic CLI (claude, codex, antigravity, grok). Each subagent runs in an isolated git worktree (subagent-1..N) and any edits are merged cleanly back into the workspace.",
+            "description": "Spawn one or more subagents in parallel across any connected Umbratic CLI (claude, codex, antigravity, grok). The subagents (subagent-1..N) work at the same time in the folder you work in, so give them parts that do not touch the same files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

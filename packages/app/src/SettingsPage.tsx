@@ -190,7 +190,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           <Row label="New teams start with" caption={access.means} lines={2}>
             <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
           </Row>
-          <Row label="Isolate workstreams" caption="Run each workstream and parallel worker in its own git worktree.">
+          <Row label="Isolate workstreams" caption="Run each team and parallel worker in its own git worktree.">
             <Switch label="Isolate workstreams" value={settings.worktrees} onChange={worktrees => onSet({worktrees})} />
           </Row>
           <Row label="When a task finishes" caption={landingMode.means} lines={2}>

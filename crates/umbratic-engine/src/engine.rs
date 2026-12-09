@@ -813,7 +813,7 @@ impl Engine {
                 if let Some(ws_id) = params.get("workstreamId").and_then(Value::as_str) {
                     let isolated = self.settings().map(|settings| settings.worktrees).unwrap_or(true);
                     if isolated
-                        && self.store.workstream(ws_id).is_ok_and(|ws| ws.folder_id == folder.id)
+                        && self.store.workstream(ws_id).is_ok_and(|ws| ws.folder_id == folder.id && ws.team.resolved_mode() != TeamMode::Direct)
                         && worktrees::team_dir(&self.data_dir, ws_id).is_dir()
                     {
                         let paths = self.ready().await;
@@ -1756,7 +1756,8 @@ impl Engine {
                     review_cadence: settings.review_cadence,
                     landing_mode: settings.landing_mode,
                     copy_ignored: settings.copy_ignored,
-                    want_worktrees: settings.worktrees,
+                    // A Direct agent works in the folder itself, and does there what git it is asked for.
+                    want_worktrees: settings.worktrees && stored.team.resolved_mode() != TeamMode::Direct,
                     auto_new_topic: settings.auto_new_topic,
                     auto_new_topic_direct: settings.auto_new_topic_direct,
                     bring_chat_on_switch: settings.bring_chat_on_switch,
@@ -2903,7 +2904,7 @@ impl Engine {
             provider.id == lead.provider && provider.models.iter().any(|model| model.id == lead.model && model.efforts.contains(&lead.effort))
         };
         let effort = if held(&self.providers).iter().any(takes) { lead.effort.as_str() } else { DEFAULT };
-        let compact_cwd = if settings.worktrees {
+        let compact_cwd = if settings.worktrees && stored.team.resolved_mode() != TeamMode::Direct {
             worktrees::existing_team_cwd(paths, &self.data_dir, Path::new(&folder.path), id)
                 .await
                 .unwrap_or_else(|| PathBuf::from(&folder.path))
@@ -3054,7 +3055,7 @@ impl Engine {
                 Some(_) => retold.unwrap_or(prompt),
                 None => {
                     let brief_text = if context.team_mode == TeamMode::Direct {
-                        team::direct_brief(&cwd.display().to_string(), &context.person, context.worktree.is_some(), connected_slice)
+                        team::direct_brief(&cwd.display().to_string(), &context.person, connected_slice)
                     } else {
                         team::brief(agent, &context.team, &cwd.display().to_string(), &context.person, context.review_cadence, context.worktree.is_some())
                     };
@@ -3528,61 +3529,9 @@ impl Engine {
             planned.push((agent, spec));
         }
 
-        // Snapshot Direct lead edits in `team/` under `merge_lock` (never `turns[(ws_id, lead)]`, which the
-        // waiting Direct CLI currently holds), then prepare isolated `subagent-N/` worktrees sequentially under `repo_lock`.
-        let mut seat_dirs: Vec<Option<PathBuf>> = vec![None; planned.len()];
-        if let Some(wt) = &context.worktree {
-            let snapshot_err = {
-                let merge_lock = self.merge_lock(&context.workstream_id);
-                let _merge = merge_lock.lock().await;
-                worktrees::snapshot_seat(
-                    self.paths(),
-                    &wt.team_dir,
-                    None,
-                    "umbratic: direct pre-subagent snapshot",
-                    &context.copy_ignored,
-                )
-                .await
-            };
-            if let Err(error) = snapshot_err {
-                return crate::mcp::BridgeResponse {
-                    ok: false,
-                    text: format!("Could not snapshot workspace before spawning subagents: {error}"),
-                };
-            }
-            let repo_lock = self.repo_lock(&wt.repo_root);
-            let _repo = repo_lock.lock().await;
-            for (idx, (agent, _)) in planned.iter().enumerate() {
-                match worktrees::prepare_worker_worktree(
-                    self.paths(),
-                    &self.store,
-                    &self.data_dir,
-                    &wt.repo_root,
-                    &wt.rel_prefix,
-                    &context.workstream_id,
-                    &agent.handle,
-                    &wt.branch,
-                    &context.copy_ignored,
-                )
-                .await
-                {
-                    Ok(dir) => seat_dirs[idx] = Some(dir),
-                    Err(error) => {
-                        return crate::mcp::BridgeResponse {
-                            ok: false,
-                            text: format!("Could not prepare workspace for {}: {error}", agent.handle),
-                        };
-                    }
-                }
-            }
-        }
-
         let runs = planned
             .into_iter()
-            .zip(seat_dirs)
-            .map(|((agent, spec), seat_dir)| {
-                self.clone().run_mcp_subagent(context.clone(), lead_author.clone(), agent, spec, seat_dir, grant.cancel.clone())
-            });
+            .map(|(agent, spec)| self.clone().run_mcp_subagent(context.clone(), lead_author.clone(), agent, spec, grant.cancel.clone()));
         let results = join_all(runs).await;
         let ok = results.iter().any(|item| item.succeeded);
         let text = results
@@ -3618,7 +3567,6 @@ impl Engine {
         lead_author: Option<Author>,
         agent: Agent,
         spec: crate::mcp::SpawnAgentSpec,
-        seat_dir: Option<PathBuf>,
         cancel: Arc<Notify>,
     ) -> SubagentOutcome {
         struct DoingGuard<'a> {
@@ -3682,11 +3630,9 @@ impl Engine {
         self.doing_as(&context.workstream_id, &agent.handle, Some(starting_note), Some(Author::from(&agent)));
 
         let access = if spec.read_only { Access::Read } else { context.access };
-        let cwd = match (&context.worktree, &seat_dir) {
-            (Some(wt), Some(dir)) => wt.seat_cwd(dir),
-            _ => context.folder.clone(),
-        };
-        let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), seat_dir.is_some(), spec.read_only);
+        // It works where the agent that started it does: in the folder itself.
+        let cwd = &context.team_cwd;
+        let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), spec.read_only);
         let full_prompt = format!("{brief}\n\n{}", spec.prompt);
         let browser = context.browser.active_for(agent.provider);
         let claude_mcp = if browser && agent.provider == ProviderId::Claude {
@@ -3713,7 +3659,7 @@ impl Engine {
             model: &agent.model,
             effort: &agent.effort,
             access,
-            folder: &cwd,
+            folder: cwd,
             session: None,
             prompt: &full_prompt,
             images: &[],
@@ -3751,7 +3697,6 @@ impl Engine {
 
         let mut final_report = reply.text;
         let mut sub_session = reply.session;
-        let mut merge_note = "workspace shared".to_owned();
 
         // What the person wrote to it meanwhile is its next turn, in the same session, until there is no more: its
         // report to the lead says what was asked of it and what it did about it.
@@ -3776,104 +3721,6 @@ impl Engine {
             }
         }
 
-        if let (Some(wt), Some(w_dir)) = (&context.worktree, &seat_dir) {
-            if access == Access::Read {
-                let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Clean, None);
-                merge_note = "read-only (no edits merged)".to_owned();
-            } else {
-                let worker_ref = worktrees::seat_ref(&context.workstream_id, &agent.handle);
-                let snapshot_msg = format!("umbratic: {} work", agent.handle);
-                match worktrees::snapshot_seat(self.paths(), w_dir, Some(&worker_ref), &snapshot_msg, &context.copy_ignored).await {
-                    Err(error) => {
-                        let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Dirty, None);
-                        final_report.push_str(&format!("\n\n[Note: Umbratic could not snapshot changes from {}: {error}]", agent.handle));
-                        merge_note = format!("snapshot error: {error}");
-                    }
-                    Ok(_) => {
-                        for attempt in 0..=2 {
-                            let merge_res = {
-                                let merge_lock = self.merge_lock(&context.workstream_id);
-                                let _merge = merge_lock.lock().await;
-                                worktrees::merge_worker_into_team(
-                                    self.paths(),
-                                    &wt.team_dir,
-                                    w_dir,
-                                    &wt.branch,
-                                    &agent.handle,
-                                    &worker_ref,
-                                    &context.copy_ignored,
-                                )
-                                .await
-                            };
-                            match merge_res {
-                                Ok(MergeOutcome::NoChanges) => {
-                                    let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Clean, None);
-                                    merge_note = "no file changes".to_owned();
-                                    break;
-                                }
-                                Ok(MergeOutcome::Merged { head }) => {
-                                    let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Clean, Some(&head));
-                                    merge_note = "changes merged".to_owned();
-                                    break;
-                                }
-                                Ok(MergeOutcome::Conflict { files }) => {
-                                    let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Dirty, None);
-                                    if attempt < 2 {
-                                        let conflict_prompt = team::conflict_prompt(&files);
-                                        let next = Turn { session: sub_session.as_deref(), prompt: &conflict_prompt, ..first };
-                                        let resolution = self.subagent_turn(&context, &agent, next, &cancel).await;
-                                        match resolution {
-                                            Ok(reply) => {
-                                                sub_session = reply.session.or(sub_session);
-                                                if !reply.text.trim().is_empty() {
-                                                    final_report = format!("{final_report}\n\n{}", reply.text);
-                                                }
-                                                if let Err(error) = worktrees::snapshot_seat(
-                                                    self.paths(),
-                                                    w_dir,
-                                                    Some(&worker_ref),
-                                                    "umbratic: resolve conflict",
-                                                    &context.copy_ignored,
-                                                )
-                                                .await
-                                                {
-                                                    final_report.push_str(&format!("\n\n[Note: Umbratic could not snapshot conflict resolution: {error}]"));
-                                                    merge_note = format!("conflict snapshot failed: {error}");
-                                                    break;
-                                                }
-                                                continue;
-                                            }
-                                            Err(error) => {
-                                                final_report.push_str(&format!(
-                                                    "\n\n[Note: Merge conflicts in {} could not be resolved: {error}]",
-                                                    files.join(", ")
-                                                ));
-                                                merge_note = format!("unresolved conflicts in {}", files.join(", "));
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        final_report.push_str(&format!(
-                                            "\n\n[Note: Merge conflicts in {} remain unresolved after retries and were kept in {}'s workspace.]",
-                                            files.join(", "),
-                                            agent.handle
-                                        ));
-                                        merge_note = format!("unresolved conflicts in {}", files.join(", "));
-                                    }
-                                }
-                                Err(error) => {
-                                    let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Dirty, None);
-                                    final_report.push_str(&format!("\n\n[Note: Could not merge changes from {}: {error}]", agent.handle));
-                                    merge_note = format!("merge error: {error}");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         self.post_internal_message(
             &context,
             &agent.handle,
@@ -3882,7 +3729,7 @@ impl Engine {
             &final_report,
             Some(Author::from(&agent)),
         );
-        SubagentOutcome::ok(&agent, label.as_deref(), &merge_note, &final_report)
+        SubagentOutcome::ok(&agent, label.as_deref(), &final_report)
     }
 }
 
@@ -3892,10 +3739,10 @@ struct SubagentOutcome {
 }
 
 impl SubagentOutcome {
-    fn ok(agent: &Agent, label: Option<&str>, merge_note: &str, report: &str) -> Self {
+    fn ok(agent: &Agent, label: Option<&str>, report: &str) -> Self {
         let heading = match label {
-            Some(label) => format!("### {} ({} · {}) [ok · {merge_note}]", agent.handle, agent.provider.as_str(), label),
-            None => format!("### {} ({}) [ok · {merge_note}]", agent.handle, agent.provider.as_str()),
+            Some(label) => format!("### {} ({} · {}) [ok]", agent.handle, agent.provider.as_str(), label),
+            None => format!("### {} ({}) [ok]", agent.handle, agent.provider.as_str()),
         };
         Self {
             succeeded: true,

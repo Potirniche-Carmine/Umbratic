@@ -128,6 +128,25 @@ pub fn team_dir(data_dir: &Path, workstream_id: &str) -> PathBuf {
     seat_dir(data_dir, workstream_id, TEAM_SEAT)
 }
 
+/// Removes a workspace folder of Umbratic's own, and nothing that is not one.
+fn remove_workspace(data_dir: &Path, path: &Path) {
+    crate::store::remove_own_folder(&data_dir.join("worktrees"), path);
+}
+
+/// Has git forget the workspaces of Umbratic's whose folders are gone, so the same place and branch can be used anew.
+/// `git worktree prune` is not used for it: that forgets every worktree whose folder is away, also one of the person's
+/// own on a drive that is not plugged in.
+async fn forget_missing_workspaces(paths: &Paths, repo_root: &Path, data_dir: &Path) {
+    let Ok(listed) = paths.git(repo_root, &["worktree", "list", "--porcelain"]).await else { return };
+    // Git lists a worktree by the path its folder really has, which is not always the one it was made by.
+    let own = [data_dir.join("worktrees"), std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned()).join("worktrees")];
+    for path in listed.stdout.lines().filter_map(|line| line.strip_prefix("worktree ")).map(Path::new) {
+        if own.iter().any(|root| crate::store::is_inside(root, path)) && !path.exists() {
+            let _ = paths.git(repo_root, &["worktree", "remove", "--force", &path.to_string_lossy()]).await;
+        }
+    }
+}
+
 pub fn seat_ref(workstream_id: &str, handle: &str) -> String {
     format!("refs/umbratic/{workstream_id}/{handle}")
 }
@@ -507,10 +526,8 @@ pub async fn ensure_team_worktree(
         }
     }
 
-    let _ = paths.git(&info.root, &["worktree", "prune"]).await;
-    if t_dir.exists() {
-        let _ = std::fs::remove_dir_all(&t_dir);
-    }
+    remove_workspace(data_dir, &t_dir);
+    forget_missing_workspaces(paths, &info.root, data_dir).await;
     let ws_root = workstream_root(data_dir, ws_id);
     std::fs::create_dir_all(&ws_root).map_err(|error| format!("Could not create workspace folder {}: {error}.", ws_root.display()))?;
 
@@ -599,10 +616,8 @@ pub async fn prepare_worker_worktree(
     let seat_state = store.seat_state(ws_id, handle)?;
 
     if !dir.exists() || !is_git_worktree(paths, &dir).await {
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        let _ = paths.git(repo_root, &["worktree", "prune"]).await;
+        remove_workspace(data_dir, &dir);
+        forget_missing_workspaces(paths, repo_root, data_dir).await;
         std::fs::create_dir_all(workstream_root(data_dir, ws_id))
             .map_err(|error| format!("Could not prepare worker workspace: {error}."))?;
         let dir_str = dir.to_string_lossy().into_owned();
@@ -640,10 +655,8 @@ pub async fn prepare_reviewer_worktree(
 ) -> Result<PathBuf, String> {
     let dir = seat_dir(data_dir, ws_id, REVIEWER_SEAT);
     if !dir.exists() || !is_git_worktree(paths, &dir).await {
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        let _ = paths.git(repo_root, &["worktree", "prune"]).await;
+        remove_workspace(data_dir, &dir);
+        forget_missing_workspaces(paths, repo_root, data_dir).await;
         std::fs::create_dir_all(workstream_root(data_dir, ws_id))
             .map_err(|error| format!("Could not prepare reviewer workspace: {error}."))?;
         let dir_str = dir.to_string_lossy().into_owned();
@@ -1095,6 +1108,10 @@ pub async fn cleanup_workstream(
     };
 
     let ws_root = workstream_root(data_dir, ws_id);
+    // An id that leads anywhere but to a workstream's own folder has no workspaces to remove.
+    if !crate::store::is_inside(&data_dir.join("worktrees"), &ws_root) {
+        return;
+    }
     if ws_root.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&ws_root) {
             for entry in entries.flatten() {
@@ -1103,16 +1120,14 @@ pub async fn cleanup_workstream(
                     let path_str = path.to_string_lossy().into_owned();
                     let _ = paths.git(root, &["worktree", "remove", "--force", &path_str]).await;
                 }
-                if path.exists() {
-                    let _ = std::fs::remove_dir_all(&path);
-                }
+                remove_workspace(data_dir, &path);
             }
         }
-        let _ = std::fs::remove_dir_all(&ws_root);
+        remove_workspace(data_dir, &ws_root);
     }
 
     let Some(root) = repo_root else { return };
-    let _ = paths.git(&root, &["worktree", "prune"]).await;
+    forget_missing_workspaces(paths, &root, data_dir).await;
 
     let ref_prefix = format!("refs/umbratic/{ws_id}/");
     if let Ok(refs_out) = paths.git(&root, &["for-each-ref", "--format=%(refname)", &ref_prefix]).await {
@@ -1917,6 +1932,58 @@ mod tests {
         let tracked: Vec<&str> = listed.lines().collect();
         assert_eq!(tracked, vec![".gitignore", "README.md", "readme-link", "sub/readme-link"]);
         assert!(wt.team_dir.join("node_modules").is_symlink());
+    }
+
+    #[tokio::test]
+    async fn the_persons_own_worktrees_are_left_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let repo = scratch.path().join("repo");
+        let paths = setup_repo(&repo, "main").await;
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
+        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
+        let ws = store.add_workstream(&folder.id, "Mine", &dummy_team(Access::Auto)).unwrap();
+
+        // The person has two worktrees of their own. One is away, as on a drive that is not plugged in; the other
+        // holds work that is not saved yet.
+        let away = scratch.path().join("away");
+        let here = scratch.path().join("here");
+        assert!(paths.git(&repo, &["worktree", "add", "-b", "away", away.to_str().unwrap()]).await.unwrap().success);
+        assert!(paths.git(&repo, &["worktree", "add", "-b", "here", here.to_str().unwrap()]).await.unwrap().success);
+        std::fs::remove_dir_all(&away).unwrap();
+        std::fs::write(here.join("unsaved.txt"), "mine\n").unwrap();
+        async fn listed(paths: &Paths, repo: &Path) -> String {
+            paths.git(repo, &["worktree", "list", "--porcelain"]).await.unwrap().stdout
+        }
+        let theirs = |list: &str| list.lines().filter(|line| line.starts_with("worktree ") && (line.ends_with("/away") || line.ends_with("/here"))).count();
+
+        // A workspace of Umbratic's whose folder was lost is made anew, and one is removed with its workstream.
+        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Mine", None, None, None, Access::Auto, &[]).await.unwrap().unwrap();
+        std::fs::remove_dir_all(&wt.team_dir).unwrap();
+        let again =
+            ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Mine", Some(&wt.branch), Some(&wt.base_branch), Some(&wt.base_commit), Access::Auto, &[])
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(is_git_worktree(&paths, &again.team_dir).await);
+        assert_eq!(again.branch, wt.branch);
+        prepare_worker_worktree(&paths, &store, &data, &repo, Path::new(""), &ws, "worker-1", &wt.branch, &[]).await.unwrap();
+        assert_eq!(theirs(&listed(&paths, &repo).await), 2);
+
+        cleanup_workstream(&paths, &data, &repo, &ws, Some(&wt.branch), Some(&wt.base_branch)).await;
+        let after = listed(&paths, &repo).await;
+        assert!(!after.contains("/worktrees/"), "{after}");
+        assert_eq!(theirs(&after), 2, "{after}");
+        assert_eq!(std::fs::read_to_string(here.join("unsaved.txt")).unwrap(), "mine\n");
+
+        // An id that leads out of Umbratic's own folder, here to where the person's worktree is, removes nothing.
+        cleanup_workstream(&paths, &data, &repo, scratch.path().to_str().unwrap(), None, None).await;
+        cleanup_workstream(&paths, &data, &repo, "..", None, None).await;
+        cleanup_workstream(&paths, &data, &repo, "", None, None).await;
+        assert_eq!(theirs(&listed(&paths, &repo).await), 2);
+        assert_eq!(std::fs::read_to_string(here.join("unsaved.txt")).unwrap(), "mine\n");
+        assert!(data.join("umbratic.sqlite").is_file());
     }
 
     #[tokio::test]
