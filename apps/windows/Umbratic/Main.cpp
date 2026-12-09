@@ -7,7 +7,6 @@
 #include <thread>
 #include <future>
 #include <fstream>
-#include <unordered_map>
 #include <dwmapi.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
@@ -324,35 +323,6 @@ void umbratic::windows::SetDragRegion(double x, double y, double width, double h
   if (mainWindow) LayoutDragRegion(mainWindow);
 }
 
-static std::unordered_map<HWND, WNDPROC> islandChildProcs;
-
-// XAML Islands routes pointer input through child InputSite HWNDs inside islandWindow; selectable TextBlocks
-// answer WM_SETCURSOR directly on those child windows with IDC_IBEAM before it can reach IslandProcedure.
-static LRESULT CALLBACK IslandChildProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-  if (message == WM_SETCURSOR && customCursor && LOWORD(lParam) == HTCLIENT) {
-    ::SetCursor(customCursor);
-    return TRUE;
-  }
-  auto it = islandChildProcs.find(window);
-  WNDPROC prev = it != islandChildProcs.end() ? it->second : nullptr;
-  if (message == WM_NCDESTROY && it != islandChildProcs.end()) {
-    SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
-    islandChildProcs.erase(it);
-  }
-  return prev ? CallWindowProcW(prev, window, message, wParam, lParam) : DefWindowProcW(window, message, wParam, lParam);
-}
-
-static void SubclassIslandChildren() {
-  if (!islandWindow) return;
-  EnumChildWindows(islandWindow, [](HWND child, LPARAM) -> BOOL {
-    if (islandChildProcs.find(child) == islandChildProcs.end()) {
-      auto prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(child, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(IslandChildProcedure)));
-      if (prev && prev != IslandChildProcedure) islandChildProcs.emplace(child, prev);
-    }
-    return TRUE;
-  }, 0);
-}
-
 static LRESULT CALLBACK IslandProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
   if (message == WM_SETCURSOR && customCursor && LOWORD(lParam) == HTCLIENT) {
     ::SetCursor(customCursor);
@@ -374,7 +344,6 @@ void umbratic::windows::SetCursorKind(std::string const& kind) {
   } else {
     customCursor = nullptr;
   }
-  SubclassIslandChildren();
   try {
     if (auto coreWindow = Windows::UI::Core::CoreWindow::GetForCurrentThread()) {
       coreWindow.PointerCursor(CoreCursor{coreType, 0});
@@ -682,7 +651,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     umbratic::windows::ApplyAppearance(appearance);
     islandSurface.Children().Append(root);
     island.Content(islandSurface);
-    SubclassIslandChildren();
     // Size the XAML Island window before LoadInstance so React Native's DeviceInfo reads real non-zero dimensions.
     LayoutIsland(window);
     XamlUIService::SetXamlRoot(host.InstanceSettings().Properties(), islandSurface.XamlRoot());
