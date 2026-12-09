@@ -254,6 +254,7 @@ struct Context {
     want_worktrees: bool,
     auto_new_topic: bool,
     auto_new_topic_direct: bool,
+    bring_chat_on_switch: bool,
     was_waiting_question: bool,
     session_boundary_seq: i64,
     user_msg_seq: i64,
@@ -786,6 +787,19 @@ impl Engine {
         auto::seated(team, &connected(&held(&self.providers)), most)
     }
 
+    /// The CLI and model a seat is on. A seat left on its CLI's default model is on the first one the CLI lists, as
+    /// the interface shows it.
+    fn seat_model(&self, seat: &crate::model::Seat) -> (ProviderId, String) {
+        let model = if seat.model.is_empty() || seat.model == DEFAULT {
+            let providers = held(&self.providers);
+            let first = providers.iter().find(|provider| provider.id == seat.provider).and_then(|provider| provider.models.first());
+            first.map_or_else(|| seat.model.clone(), |model| model.id.clone())
+        } else {
+            seat.model.clone()
+        };
+        (seat.provider, model)
+    }
+
     /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.
     pub async fn call(self: &Arc<Self>, method: &str, params: &Value) -> Answer {
         // Pure local reads do not touch CLI paths or provider status, so answer them without waiting on CLI detection.
@@ -1021,6 +1035,7 @@ impl Engine {
                 let kept = self.store.workstream_team(&id)?;
                 let prev_mode = kept.resolved_mode();
                 let next_mode = team.resolved_mode();
+                let prev_model = self.seat_model(&kept.lead);
                 let kept_repairable = kept.workers.is_empty() || prev_mode == TeamMode::Direct || (prev_mode == TeamMode::Auto && kept.customized);
                 match (prev_mode, next_mode) {
                     // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
@@ -1093,7 +1108,10 @@ impl Engine {
                     }
                 }
                 self.store.set_team(&id, &team)?;
-                if (prev_mode == TeamMode::Direct) != (next_mode == TeamMode::Direct) {
+                // A Direct agent starts blank on another model, also one of the same CLI or one it was on before: the
+                // CLI sessions the workstream has kept are dropped. Another effort alone goes on in the same session.
+                let switched_model = prev_mode == TeamMode::Direct && next_mode == TeamMode::Direct && prev_model != self.seat_model(&team.lead);
+                if (prev_mode == TeamMode::Direct) != (next_mode == TeamMode::Direct) || switched_model {
                     self.store.clear_sessions(&id)?;
                     held(&self.handoffs).remove(&id);
                     held(&self.contexts).remove(&id);
@@ -1732,6 +1750,7 @@ impl Engine {
                     want_worktrees: settings.worktrees,
                     auto_new_topic: settings.auto_new_topic,
                     auto_new_topic_direct: settings.auto_new_topic_direct,
+                    bring_chat_on_switch: settings.bring_chat_on_switch,
                     was_waiting_question: stored.waiting == Some(Waiting::Question),
                     session_boundary_seq: stored.session_boundary_seq,
                     user_msg_seq: message.seq,
@@ -2040,8 +2059,10 @@ impl Engine {
             .map(|_| ())
     }
 
-    /// Decides whether the upcoming run starts fresh on a topic reset or carries bounded cross-provider context.
-    async fn prepare_run_session(&self, context: &Context, prompt: &str, has_images: bool) -> Option<(String, bool)> {
+    /// Decides whether the upcoming run starts fresh on a topic reset or carries bounded cross-provider context. A team
+    /// whose lead changed CLI carries it on its own. A Direct agent carries it only when `asked` with `/context`, or
+    /// into a session it starts with `bring_chat_on_switch` on.
+    async fn prepare_run_session(&self, context: &Context, prompt: &str, has_images: bool, asked: bool) -> Option<(String, bool)> {
         let prev_seq = context.user_msg_seq.saturating_sub(1);
         let boundary = context.session_boundary_seq;
         let prior_messages = self.store.main_messages_between(&context.workstream_id, boundary, prev_seq, 24).unwrap_or_default();
@@ -2053,12 +2074,11 @@ impl Engine {
         let last_lead_msg = prior_messages.iter().rev().find(|msg| msg.from == LEAD);
         let prev_provider = last_lead_msg.and_then(|msg| msg.author.as_ref().map(|author| author.provider));
         let has_compaction_handoff = held(&self.handoffs).contains_key(&context.workstream_id);
-        let switched_provider = prev_provider.is_some_and(|p| p != lead.provider) || (current_session.is_none() && !has_compaction_handoff);
-        let auto_topic_enabled = match context.team_mode {
-            TeamMode::Direct => context.auto_new_topic_direct,
-            TeamMode::Auto | TeamMode::Custom => context.auto_new_topic,
-        };
-        let should_check_topic = !context.was_waiting_question && (auto_topic_enabled || switched_provider);
+        let direct = context.team_mode == TeamMode::Direct;
+        let starts_session = current_session.is_none() && !has_compaction_handoff;
+        let switched_provider = !direct && (prev_provider.is_some_and(|p| p != lead.provider) || starts_session);
+        let auto_topic_enabled = if direct { context.auto_new_topic_direct } else { context.auto_new_topic };
+        let should_check_topic = !context.was_waiting_question && !asked && (auto_topic_enabled || switched_provider);
         if should_check_topic {
             let changed_files = if let Some(wt) = &context.worktree {
                 worktrees::branch_changed_files(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit).await
@@ -2088,6 +2108,10 @@ impl Engine {
                 self.emit_context(&context.workstream_id, &usage);
                 return None;
             }
+        }
+        if direct {
+            let bring = asked || (context.bring_chat_on_switch && starts_session);
+            return if bring { self.chat_summary(context, context.user_msg_seq).await.map(|summary| (summary, false)) } else { None };
         }
         if has_compaction_handoff && prev_provider == Some(lead.provider) {
             return None;
@@ -2140,6 +2164,45 @@ impl Engine {
             }
         };
         (!summary.is_empty()).then_some((summary, false))
+    }
+
+    /// The summary of the chat a Direct agent's session never saw: up to where the session began, or with no session
+    /// yet, up to the agent's last reply before `up_to_seq`. `None` when the session has seen all of the chat.
+    async fn chat_summary(&self, context: &Context, up_to_seq: i64) -> Option<String> {
+        let id = &context.workstream_id;
+        let boundary = self.store.workstream(id).ok()?.session_boundary_seq;
+        let end = match self.store.session_info(id, LEAD, context.team[0].provider).ok()? {
+            Some(session) => session.since_seq,
+            None => self.store.last_reply_seq(id, up_to_seq).ok()?,
+        };
+        let messages = self.store.main_messages_between(id, boundary, end, 24).unwrap_or_default();
+        if messages.is_empty() {
+            return None;
+        }
+        let diff_stat = if let Some(wt) = &context.worktree {
+            worktrees::branch_diff_stat(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit).await
+        } else {
+            None
+        };
+        let summary = handoff::build_bounded_handoff(None, &messages, diff_stat.as_deref());
+        (!summary.is_empty()).then_some(summary)
+    }
+
+    /// What the person wrote while the team worked, as the lead reads it next. A Direct agent reads a message that
+    /// opens with `/context` without the command, and with the chat's summary.
+    async fn followup(&self, context: &Context, bodies: &[String]) -> (String, Option<(String, bool)>) {
+        if context.team_mode != TeamMode::Direct || !bodies.iter().any(|body| handoff::after_context_command(body).is_some()) {
+            return (team::followup_prompt(bodies), None);
+        }
+        let summary = self.chat_summary(context, self.store.newest(&context.workstream_id).unwrap_or(0)).await;
+        let said: Vec<String> =
+            bodies.iter().map(|body| handoff::after_context_command(body).unwrap_or(body).to_owned()).filter(|body| !body.is_empty()).collect();
+        match (said.is_empty(), summary) {
+            // With no chat to bring and nothing after the command, the message stays as it was written.
+            (true, None) => (team::followup_prompt(bodies), None),
+            (true, Some(summary)) => (String::new(), Some((summary, false))),
+            (false, summary) => (team::followup_prompt(&said), summary.map(|summary| (summary, false))),
+        }
     }
 
     /// Runs one lead turn, returning delegated tasks, a proposed final answer (not yet posted), `Error`, or `Cancelled`.
@@ -2276,7 +2339,14 @@ impl Engine {
             context
         };
 
-        let mut run_handoff = self.prepare_run_session(&context, &request, !images.is_empty()).await;
+        // A Direct agent reads a message that opens with `/context` without the command, and with the chat's summary.
+        let said = if context.team_mode == TeamMode::Direct { handoff::after_context_command(&request) } else { None };
+        let mut run_handoff = self.prepare_run_session(&context, said.unwrap_or(&request), !images.is_empty(), said.is_some()).await;
+        // With no chat to bring and nothing after the command, the message stays as it was written.
+        let request = match said {
+            Some(said) if run_handoff.is_some() || !said.is_empty() || !images.is_empty() => said.to_owned(),
+            _ => request,
+        };
         let has_reviewer = context.team.iter().any(|agent| agent.role == Role::Reviewer);
         let mut run_base_commit: Option<String> = context.worktree.as_ref().map(|wt| wt.run_base_commit.clone());
         let mut direct_baseline: Option<FolderBaseline> =
@@ -2323,7 +2393,9 @@ impl Engine {
                     } else if context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
                         direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
                     }
-                    (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
+                    let (next_prompt, next_handoff) = self.followup(&context, &bodies).await;
+                    run_handoff = next_handoff;
+                    (prompt, images, rounds, completion_reviews) = (next_prompt, next_images, 0, 0);
                     continue;
                 }
                 LeadTurnResult::FinalAnswer(answer) => {
@@ -2400,7 +2472,9 @@ impl Engine {
                     } else if context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
                         direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
                     }
-                    (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
+                    let (next_prompt, next_handoff) = self.followup(&context, &bodies).await;
+                    run_handoff = next_handoff;
+                    (prompt, images, rounds, completion_reviews) = (next_prompt, next_images, 0, 0);
                     continue;
                 }
             };
@@ -3007,10 +3081,14 @@ impl Engine {
             };
             providers::run(self.paths(), turn, heard).await
         };
+        let mut began = session.is_none();
         let reply = match attempt(session.clone()).await {
             // A session the CLI no longer has cannot be continued: the agent starts a new one. If that fails too,
             // the first failure is the one to report.
-            Err(error) if session.is_some() => attempt(None).await.map_err(|_| error),
+            Err(error) if session.is_some() => {
+                began = true;
+                attempt(None).await.map_err(|_| error)
+            }
             reply => reply,
         };
         // A CLI that did not say its limits as the turn went is asked for them.
@@ -3041,6 +3119,11 @@ impl Engine {
         };
         let last_seq = self.store.newest(&context.workstream_id).unwrap_or(0);
         self.store.set_session_with_seq(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref(), &roster, last_seq)?;
+        // Where the lead's session began is kept: the chat before it is what `/context` brings.
+        if agent.handle == LEAD && began && reply.session.is_some() {
+            let since = self.store.last_reply_seq(&context.workstream_id, after).unwrap_or(0);
+            let _ = self.store.set_session_since(&context.workstream_id, LEAD, agent.provider, since);
+        }
         if agent.handle == LEAD && reply.session.is_some() {
             let fallback_window = self.context_window(agent.provider, &agent.model);
             let updated = {

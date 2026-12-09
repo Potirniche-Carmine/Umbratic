@@ -63,6 +63,38 @@ export function mentionsFor(mentions: Mention[], typed: string): Mention[] {
   return query ? mentions.filter(item => item.handle.includes(query) || item.name.toLowerCase().includes(query)) : mentions;
 }
 
+/** A model the person can put a Direct agent on from the message box. `current` is the one it is on. */
+export type ModelPick = {provider: ProviderId; model: string; name: string; cli: string; current: boolean};
+
+/** Every model of each connected CLI, as the team editor lists them: on Direct, while nobody works, a draft that
+ * starts with `@` offers them. */
+export function modelPicks(lead: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): ModelPick[] {
+  const active = resolvedModel(lead, providers)?.id ?? lead.model;
+  const out: ModelPick[] = [];
+  for (const provider of providers) {
+    if (!provider.signedIn) continue;
+    for (const model of provider.models) {
+      out.push({
+        provider: provider.id, model: model.id, cli: provider.name,
+        name: agentModelName({provider: provider.id, model: model.id, name: provider.agent}, providers),
+        current: provider.id === lead.provider && model.id === active,
+      });
+    }
+  }
+  return out;
+}
+
+const squashed = (text: string) => text.toLowerCase().replace(/\s+/g, '');
+
+/** Those of `picks` an unfinished `@name` could still become: by the model's name or id, or by its CLI's name. A name
+ * is typed without its spaces. */
+export function modelPicksFor(picks: ModelPick[], typed: string): ModelPick[] {
+  const query = squashed(typed);
+  return query
+    ? picks.filter(item => squashed(item.name).includes(query) || item.model.toLowerCase().includes(query) || squashed(item.cli).includes(query))
+    : picks;
+}
+
 /** The same tag for a message's author, which keeps only the role: workers are told apart by the handle. */
 export function authorLabel(author: Author, handle: string): string {
   return author.role === 'worker' ? roleLabel(handle) : author.role === 'reviewer' ? 'Reviewer' : 'Lead';
@@ -208,13 +240,13 @@ export function agentModelName(agent: Pick<Agent, 'provider' | 'model' | 'name'>
   return agent.name;
 }
 
-/** Display name for a chat message's author, matching the team seat when possible to show the model name. */
+/** Display name for a chat message's author: the model that wrote it, whatever its seat is on since. A message from
+ * before the model was kept with it is named by the team's seat when one matches. */
 export function authorModelName(author: Author, handle: string, agents: Agent[], providers: Provider[]): string {
+  if (author.model) return agentModelName({provider: author.provider, model: author.model, name: author.name}, providers);
   const seat = agents.find(agent => agent.handle === handle && agent.provider === author.provider)
     ?? agents.find(agent => agent.role === author.role && agent.provider === author.provider);
-  if (seat) return agentModelName(seat, providers);
-  // No seat is its own: a subagent, or an agent of a team since changed. It is named by the model it ran on.
-  return agentModelName({provider: author.provider, model: author.model || DEFAULT, name: author.name}, providers);
+  return agentModelName(seat ?? {provider: author.provider, model: DEFAULT, name: author.name}, providers);
 }
 
 /** Resolved effort word for an agent's seat (e.g. "High", "Extra high"), or null when the model has no effort setting. */

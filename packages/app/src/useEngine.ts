@@ -14,7 +14,7 @@ export const DEFAULT_SETTINGS: Settings = {
   shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
   browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
   worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask', expert: false,
-  autoNewTopic: true, autoNewTopicDirect: false,
+  autoNewTopic: true, autoNewTopicDirect: false, bringChatOnSwitch: false,
 };
 
 const MAX_MESSAGE_CACHE = 8;
@@ -249,7 +249,8 @@ function sameSettings(a: Settings, b: Settings): boolean {
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
     || a.sidebarWidth !== b.sidebarWidth || a.showContext !== b.showContext || a.keepAwake !== b.keepAwake
     || a.worktrees !== b.worktrees || a.reviewCadence !== b.reviewCadence || a.landingMode !== b.landingMode
-    || a.expert !== b.expert || a.autoNewTopic !== b.autoNewTopic || a.autoNewTopicDirect !== b.autoNewTopicDirect) {
+    || a.expert !== b.expert || a.autoNewTopic !== b.autoNewTopic || a.autoNewTopicDirect !== b.autoNewTopicDirect
+    || a.bringChatOnSwitch !== b.bringChatOnSwitch) {
     return false;
   }
   if (a.copyIgnored.length !== b.copyIgnored.length || a.copyIgnored.some((item, i) => item !== b.copyIgnored[i])) {

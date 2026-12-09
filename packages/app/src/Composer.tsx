@@ -13,8 +13,9 @@ import {continueMarkdownList} from './listEdit';
 import {MenuRow, MenuRule, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
-import type {ContextUsage, ImageAttachment, Provider, Skill, TeamChoice, Workstream} from './protocol';
-import {agentModelName, mentionsFor, teamMode, teamPillProviders, type Mention} from './team';
+import {commandsFor, type Command} from './commands';
+import type {ContextUsage, ImageAttachment, Provider, ProviderId, Skill, TeamChoice, Workstream} from './protocol';
+import {agentModelName, mentionsFor, modelPicks, modelPicksFor, seatOnModel, teamChoice, teamMode, teamPillProviders, type Mention, type ModelPick} from './team';
 import {TeamEditor} from './TeamEditor';
 
 export const COMPOSER_WIDTH = 860;
@@ -39,7 +40,8 @@ export type ComposerProps = {
   onPickFile: (insert: (relative: string) => void) => void;
   /** Opens the folder browser on folders; `insert` puts the chosen path in the draft. */
   onPickFolder?: (insert: (relative: string) => void) => void;
-  /** The subagents at work: a draft that starts with `@` offers them, and what opens with one's handle is written to it. */
+  /** The subagents at work: a draft that starts with `@` offers them, and what opens with one's handle is written to it.
+   * On Direct, while nobody works, `@` offers the models of the connected CLIs instead, and `/` Umbratic's commands. */
   mentions?: Mention[];
   /** Enabled skills and slash commands of the team's lead provider, shown under `+ -> Actions`. */
   leadActions?: Skill[];
@@ -234,26 +236,57 @@ function PlusMenu(props: PlusMenuProps) {
   return <Portal><PlusMenuBody {...props} /></Portal>;
 }
 
-/** A draft that is so far only an unfinished `@name`: what follows the `@`. */
-const NAMING = /^\s*@([\p{L}\p{N}_-]*)$/u;
+/** A draft that is so far only an unfinished `@name`: what follows the `@`. A model's name can have a dot in it. */
+const NAMING = /^\s*@([\p{L}\p{N}_.-]*)$/u;
 
-/** The subagents at work that the `@name` being typed could be, over the message box. The field keeps the keys: the
- * arrows move `picked`, and Enter or Tab writes its handle. */
-function MentionMenu({anchor, mentions, picked, onPick, onClose}: {
-  anchor: Rect; mentions: Mention[]; picked: number; onPick: (mention: Mention) => void; onClose: () => void;
+/** What the message box offers over itself while the draft is only an unfinished `@name` or `/name`: a subagent at
+ * work to write to, a model to put a Direct agent on, or a command to open the message with. */
+type Offer =
+  | {kind: 'subagent'; key: string; mention: Mention}
+  | {kind: 'model'; key: string; model: ModelPick}
+  | {kind: 'command'; key: string; command: Command};
+
+const OFFERS = {subagent: 'Subagents at work', model: 'Models', command: 'Commands'};
+const OFFER_ROW = 29;
+const OFFER_ROWS = 8;
+
+/** How an offer reads: whose face it has, its name, what stands at its right, and what a screen reader says of it. */
+function offerRow(offer: Offer): {provider?: ProviderId | null; name: string; tail?: string; label: string} {
+  switch (offer.kind) {
+    case 'subagent': return {provider: offer.mention.provider, name: offer.mention.name, tail: `#${offer.mention.number}`,
+      label: `Write to ${offer.mention.name}, subagent ${offer.mention.number}`};
+    case 'model': return {provider: offer.model.provider, name: offer.model.name, label: `Switch to ${offer.model.name}`};
+    case 'command': return {name: offer.command.name, tail: offer.command.hint, label: `${offer.command.name}, ${offer.command.hint}`};
+  }
+}
+
+/** What the draft being typed could be, over the message box. The field keeps the keys: the arrows move `picked`, and
+ * Enter or Tab takes it. */
+function OfferMenu({anchor, offers, picked, onPick, onClose}: {
+  anchor: Rect; offers: Offer[]; picked: number; onPick: (offer: Offer) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const list = useRef<ScrollView>(null);
+  // A long list of models scrolls: the arrows keep the one they are on in view.
+  useEffect(() => {
+    list.current?.scrollTo({y: Math.max(0, (picked - OFFER_ROWS + 2) * OFFER_ROW), animated: false});
+  }, [picked]);
   return <Portal>
-    <PopoverSheet above anchor={anchor} width={252} offset={8} label="Subagents at work" onClose={onClose} style={styles.plusMenu}>
-      {mentions.map((mention, index) => (
-        <Hoverable key={mention.handle} accessibilityRole="menuitem" accessibilityLabel={`Write to ${mention.name}, subagent ${mention.number}`}
-          accessibilityState={{selected: index === picked}} onPress={() => onPick(mention)}
-          style={({hovered}) => [styles.mention, index === picked ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.menuField}]}>
-          <Avatar provider={mention.provider} size={18} />
-          <Text selectable={false} numberOfLines={1} style={styles.mentionName}>{mention.name}</Text>
-          <Text selectable={false} style={styles.mentionNumber}>#{mention.number}</Text>
-        </Hoverable>
-      ))}
+    <PopoverSheet above anchor={anchor} width={252} offset={8} label={OFFERS[offers[0].kind]} onClose={onClose} style={styles.plusMenu}>
+      <ScrollView ref={list} {...noFocusRing} style={styles.offers} keyboardShouldPersistTaps="handled">
+        {offers.map((offer, index) => {
+          const row = offerRow(offer);
+          const current = offer.kind === 'model' && offer.model.current;
+          return <Hoverable key={offer.key} accessibilityRole="menuitem" accessibilityLabel={row.label}
+            accessibilityState={{selected: index === picked, checked: current || undefined}} onPress={() => onPick(offer)}
+            style={({hovered}) => [styles.mention, index === picked ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.menuField}]}>
+            {row.provider !== undefined ? <Avatar provider={row.provider} size={18} /> : null}
+            <Text selectable={false} numberOfLines={1} style={styles.mentionName}>{row.name}</Text>
+            {row.tail ? <Text selectable={false} numberOfLines={1} style={styles.mentionNumber}>{row.tail}</Text> : null}
+            {current ? <><View style={styles.spacer} /><Icon name="check" color={colors.muted} size={13} stroke={2} /></> : null}
+          </Hoverable>;
+        })}
+      </ScrollView>
     </PopoverSheet>
   </Portal>;
 }
@@ -673,14 +706,29 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     requestAnimationFrame(() => input.current?.focus());
   }, []);
 
-  // While the draft is only an unfinished @name, the subagents at work that it could be are offered over the box.
+  // While the draft is only an unfinished @name or /name, what it could be is offered over the box: on Direct a command
+  // for `/`, and for `@` the models of the connected CLIs while nobody works; the subagents at work for `@` otherwise.
   const naming = NAMING.exec(draft);
-  const offered = useMemo(() => (naming && mentions?.length ? mentionsFor(mentions, naming[1]) : []), [naming?.[1], mentions]);
+  const named = naming?.[1];
+  const leadSeat = teamChoice(workstream.team).lead;
+  const onDirect = teamMode(workstream.team) === 'direct';
+  const switching = onDirect && !workstream.working;
+  const offered = useMemo<Offer[]>(() => {
+    if (named === undefined) {
+      return onDirect ? commandsFor(draft).map(command => ({kind: 'command' as const, key: command.name, command})) : [];
+    }
+    if (switching) {
+      return modelPicksFor(modelPicks(leadSeat, providers), named).map(model => ({kind: 'model' as const, key: `${model.provider} ${model.model}`, model}));
+    }
+    return mentions?.length ? mentionsFor(mentions, named).map(mention => ({kind: 'subagent' as const, key: mention.handle, mention})) : [];
+  }, [draft, named, onDirect, switching, leadSeat.provider, leadSeat.model, providers, mentions]);
   const offering = offered.length > 0 && !mentionsClosed;
   const picked = Math.min(mentionPicked, offered.length - 1);
+  const typing = named !== undefined || /^\s*\//.test(draft);
   useEffect(() => {
-    if (!naming) setMentionsClosed(false);
-  }, [!naming]);
+    if (!typing) setMentionsClosed(false);
+  }, [typing]);
+  useEffect(() => { setMentionPicked(0); }, [named, offered[0]?.kind]);
   useEffect(() => {
     if (!offering) { setMentionAnchor(null); setMentionPicked(0); return; }
     let open = true;
@@ -688,13 +736,23 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     return () => { open = false; };
   }, [offering]);
   const closeMentions = useCallback(() => setMentionsClosed(true), []);
-  const writeTo = useCallback((mention: Mention) => {
-    const next = `@${mention.handle} `;
+  const write = (next: string) => {
     draftRef.current = next;
     caretRef.current = next.length;
+    selectionRef.current = {start: next.length, end: next.length};
     setDraft(next);
     requestAnimationFrame(() => input.current?.focus());
-  }, []);
+  };
+  /** A subagent's handle or a command is written into the box to go on from; a model is switched to, and the box is
+   * empty again. */
+  const take = (offer: Offer) => {
+    if (offer.kind === 'subagent') return write(`@${offer.mention.handle} `);
+    if (offer.kind === 'command') return write(`${offer.command.name} `);
+    if (!offer.model.current) {
+      onSetTeam({...teamChoice(workstream.team), lead: seatOnModel(leadSeat, offer.model.provider, offer.model.model, providers)});
+    }
+    write('');
+  };
 
   const insertAction = useCallback((name: string) => {
     const slug = name.replace(/^\/+/, '');
@@ -764,7 +822,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         setMentionPicked((picked + (key === 'ArrowDown' ? 1 : offered.length - 1)) % offered.length);
         return true;
       }
-      if (key === 'Tab' || (key === 'Enter' && !shift && !mod)) { writeTo(offered[picked]); return true; }
+      if (key === 'Tab' || (key === 'Enter' && !shift && !mod)) { take(offered[picked]); return true; }
     }
     if (key === 'Enter') {
       if (sendWithEnter ? !shift && !mod : mod) { send(); return true; }
@@ -780,7 +838,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const wantedKeys: WantedKey[] = sendWithEnter
     ? ['Escape', 'Enter', {key: 'Enter', shift: true}]
     : ['Escape', {key: 'Enter', mod: true}, 'Enter', {key: 'Enter', shift: true}];
-  // The keys that choose a subagent are the field's own again once nothing is offered.
+  // The keys that choose what is offered are the field's own again once nothing is.
   const desktopKeys = desktop ? keyProps(offering ? [...wantedKeys, 'ArrowUp', 'ArrowDown', 'Tab'] : wantedKeys, onKey) : {};
 
   const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
@@ -918,7 +976,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     {previewImageUri && <ImageLightbox uri={previewImageUri} onClose={closeImagePreview} />}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
-    {offering && mentionAnchor && <MentionMenu anchor={mentionAnchor} mentions={offered} picked={picked} onPick={writeTo} onClose={closeMentions} />}
+    {offering && mentionAnchor && <OfferMenu anchor={mentionAnchor} offers={offered} picked={picked} onPick={take} onClose={closeMentions} />}
     {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} working={working} error={teamError}
       expert={expert} onChange={onSetTeam} onClose={closeTeam} />}
   </View>;
@@ -958,6 +1016,7 @@ const useStyles = themed(colors => StyleSheet.create({
   mention: {height: 29, marginHorizontal: 8, borderRadius: 6, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 8},
   mentionName: {flexShrink: 1, fontSize: 15, color: colors.text},
   mentionNumber: {fontSize: 13, color: colors.muted},
+  offers: {maxHeight: OFFER_ROW * OFFER_ROWS},
   menuRight: {flexDirection: 'row', alignItems: 'center', gap: 4},
   menuCount: {fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums']},
   actionsHeader: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 30, marginHorizontal: 8, paddingHorizontal: 6, borderRadius: 6},

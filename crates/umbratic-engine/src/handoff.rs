@@ -2,7 +2,8 @@
 //!
 //! No subprocesses or network calls happen here: switching providers generates a compact, strictly length-bounded
 //! summary from recent workspace diff metadata and SQLite main-thread messages, while topic-continuity checks run
-//! in sub-millisecond time to avoid delaying any turn.
+//! in sub-millisecond time to avoid delaying any turn. A team gets the summary on its own when its lead changes CLI.
+//! A Direct agent starts blank on another model, and gets it when the person asks with `/context` or has it set.
 
 use std::collections::HashSet;
 
@@ -344,26 +345,31 @@ pub fn build_delta_handoff(messages: &[Message], diff_stat: Option<&str>) -> Str
     assemble_bounded(vec![("Workspace diff stat", diff), ("Intermediate turns", turns)])
 }
 
+/// The command a message to a Direct agent opens with to bring the chat's summary along.
+pub const CONTEXT_COMMAND: &str = "/context";
+
+/// What follows `/context` in a message that opens with it: the message as the agent reads it. `None` for any other.
+pub fn after_context_command(body: &str) -> Option<&str> {
+    let rest = body.trim_start().strip_prefix(CONTEXT_COMMAND)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim_start())
+}
+
 /// Wraps a prompt with either a fresh cross-provider handoff or a paused-session delta handoff.
 pub fn format_handoff_prompt(handoff: &str, prompt: &str, is_delta: bool) -> String {
     let handoff = handoff.trim();
     if handoff.is_empty() {
         return prompt.to_owned();
     }
-    if is_delta {
-        format!(
-            "Updates from another model while your session was paused (bounded summary — check workspace files for exact current state):\n\n\
-             {handoff}\n\n\
-             ---\n\n\
-             {prompt}"
-        )
+    let opening = if is_delta {
+        "Updates from another model while your session was paused (bounded summary — check workspace files for exact current state):"
     } else {
-        format!(
-            "Context handoff from earlier in this workstream (bounded summary — read files directly in the workspace for exact current code):\n\n\
-             {handoff}\n\n\
-             ---\n\n\
-             {prompt}"
-        )
+        "Context handoff from earlier in this workstream (bounded summary — read files directly in the workspace for exact current code):"
+    };
+    // `/context` on its own brings the summary with nothing after it.
+    if prompt.trim().is_empty() {
+        format!("{opening}\n\n{handoff}")
+    } else {
+        format!("{opening}\n\n{handoff}\n\n---\n\n{prompt}")
     }
 }
 
@@ -414,6 +420,21 @@ mod tests {
             check_topic_continuity("Write a standalone SQLite backup migration script for billing invoices", false, &history, &[]),
             TopicDecision::NewTopic
         );
+    }
+
+    #[test]
+    fn context_command_is_taken_off_a_message_that_opens_with_it() {
+        assert_eq!(after_context_command("/context continue the fix"), Some("continue the fix"));
+        assert_eq!(after_context_command("  /context\ncontinue the fix"), Some("continue the fix"));
+        assert_eq!(after_context_command("/context"), Some(""));
+        assert_eq!(after_context_command("/contexts are hard"), None);
+        assert_eq!(after_context_command("see /context for more"), None);
+        assert_eq!(after_context_command("/Context continue"), None);
+
+        let alone = format_handoff_prompt("Recent turns:\n- User: hello", "", false);
+        assert!(alone.starts_with("Context handoff from earlier in this workstream"));
+        assert!(alone.ends_with("- User: hello"));
+        assert_eq!(format_handoff_prompt("", "continue", false), "continue");
     }
 
     #[test]

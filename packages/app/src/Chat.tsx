@@ -6,13 +6,14 @@ import {Button, Hoverable} from './controls';
 import {copyText, cursorStyle, fileUri, hoverProps, noFocusRing, secondaryProps, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu, suggestedImageName} from './ImageLightbox';
-import {Markdown} from './Markdown';
+import {Markdown, mentioned} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import {isControlClick, measure, type Rect} from './Menu';
 import {landingView} from './landing';
 import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider} from './protocol';
-import {chosen, groupRuns, names, question, recommended, timeline, took, workRows, type Choice, type Moment, type Run} from './runs';
+import {commanded} from './commands';
+import {chosen, groupRuns, modelStarts, names, question, recommended, timeline, took, workRows, type Choice, type Moment, type Run} from './runs';
 import {agentModelName, authorModelName, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 import {Did, useSteps, type StepsSource} from './Work';
@@ -299,8 +300,8 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
   </View>;
 });
 
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
-  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, direct, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
+  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; direct?: boolean; asked: AskedQuestion; answer: string | null;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
   onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (preview: ImagePreview) => void;
 }) {
@@ -310,6 +311,9 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const hover = useMemo(() => hoverProps(setHovered), []);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
+  // What the person opened with a command on Direct shows the command as a chip, and their words after it.
+  const command = direct && !author ? commanded(message.body) : null;
+  const body = command ? command.rest : message.body;
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!message.body && (hovered || keepCopy);
   return <View {...hover} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
@@ -329,7 +333,10 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
       </> : (message.kind === 'error'
         ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
-        : (message.body ? <Markdown body={message.body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null))}
+        : <>
+          {command ? <Text selectable={false} style={styles.command}>{mentioned(command.command)}</Text> : null}
+          {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
+        </>)}
       {message.images?.length ? (
         <View style={[styles.thumbs, !!message.body && styles.thumbsAfter]}>
           {message.images.map((image, index) => <MessageThumb key={`${image.path}-${index}`} image={image} onReadImage={onReadImage} onPreview={onPreviewImage} />)}
@@ -355,6 +362,16 @@ const Line = memo(function Line({text, live, paused, onPress}: {text: string; li
       {hovered ? <Icon name="chevronRight" color={colors.muted} size={13} /> : null}
     </>}
   </Hoverable>;
+});
+
+/** One quiet line naming the model that starts there in a Direct chat. */
+const ModelLine = memo(function ModelLine({name, last}: {name: string; last?: boolean}) {
+  const styles = useStyles();
+  return <View accessibilityRole="text" accessibilityLabel={`${name} starts here`} style={[styles.model, last && styles.modelLast]}>
+    <View style={styles.modelRule} />
+    <Text selectable={false} numberOfLines={1} style={styles.modelText}>{name}</Text>
+    <View style={styles.modelRule} />
+  </View>;
 });
 
 /** A completed step line with stable press routing so step rows skip re-rendering on live activity updates. */
@@ -464,7 +481,7 @@ type Block =
 
 /** What belongs together: a request, what the team did about it and the answer, and after an answer that asked the
  * person something, what they chose and what came of that. */
-type Thread = {key: string; blocks: Block[]};
+type Thread = {key: string; blocks: Block[]; model?: string};
 
 /**
  * The main chat of the open workstream, newest at the bottom, a thread for each request: what the person asked, a
@@ -494,8 +511,11 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
     setShownThreads(count => count + OLDER_THREADS_STEP);
   }, []);
 
-  const threads = useMemo(() => {
+  const lead = agents[0];
+  const {threads, nextModel} = useMemo(() => {
     const runs = precomputedRuns ?? groupRuns(messages);
+    // On Direct the model that starts with a run is named over it, in a thread of its own.
+    const starts = direct ? modelStarts(runs, lead, providers) : null;
     const out: Thread[] = [];
     // The message drawn last, and whether it asked the person something: what they write next answers it.
     let before: Extract<Block, {type: 'message'}> | null = null;
@@ -504,8 +524,9 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
       const run = runs[index];
       const moments = timeline(run);
       const opens = moments[0]?.type === 'message' && moments[0].message.from === 'user';
-      let thread = asked && opens ? out[out.length - 1] : null;
-      if (!thread) { thread = {key: run.id, blocks: []}; out.push(thread); }
+      const model = starts?.runs[run.id];
+      let thread = asked && opens && !model ? out[out.length - 1] : null;
+      if (!thread) { thread = {key: run.id, blocks: [], model}; out.push(thread); }
       const blocks = thread.blocks;
       // The run's steps that are still open: the ones the next message comes after.
       const open = () => {
@@ -519,7 +540,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
         const moment = moments[m];
         if (moment.type === 'message') {
           const message = moment.message;
-          if (before && blocks[blocks.length - 1] === before && message.from === 'user') before.answer = message.body;
+          if (before && message.from === 'user' && (blocks[blocks.length - 1] === before || (asked && !blocks.length))) before.answer = message.body;
           // In Direct mode the agent's work up to what it wrote folds under a line over it, steps or none.
           if (direct && message.from !== 'user') {
             const work = open() ?? {type: 'steps' as const, key: `work-${run.id}-${blocks.length}`, steps: [], runId: run.id, live: false, after, before: null, ms: 0};
@@ -550,8 +571,8 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
         else blocks.push({type: 'steps', key: direct ? `work-${run.id}-${blocks.length}` : `steps-live-${run.id}-${blocks.length}`, steps: [], runId: run.id, live: true, after, before: null, ms: 0});
       }
     }
-    return out;
-  }, [precomputedRuns, messages, working, direct]);
+    return {threads: out, nextModel: starts?.next ?? null};
+  }, [precomputedRuns, messages, working, direct, lead?.provider, lead?.model, providers]);
 
   // What was here when the workstream opened is drawn in place with zero animation wrapper overhead; what comes
   // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
@@ -611,11 +632,12 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
         </View>
       ) : null}
       {visibleThreads.map((thread, at) => <View key={thread.key} style={at > 0 && styles.thread}>
+        {thread.model ? <ModelLine name={thread.model} /> : null}
         {thread.blocks.map((block, index) => {
           if (block.type === 'message') {
             const sender = block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person;
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} sender={sender} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              userName={userName} sender={sender} direct={direct} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
               onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
@@ -639,6 +661,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
           return shouldArrive(cardKey) ? <Arrive key={cardKey} fresh>{cardEl}</Arrive> : cardEl;
         })() : null}
       </View>)}
+      {nextModel ? <ModelLine name={nextModel} last /> : null}
     </View>
     {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} onClose={closePreview} /> : null}
   </ScrollView>;
@@ -661,6 +684,13 @@ const useStyles = themed(colors => StyleSheet.create({
   copyBtn: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 22, borderRadius: 6, flexShrink: 0},
   copyBtnText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
   floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
+  // A command the person opened a message with: a mention's colours, on a line of its own over their words.
+  command: {alignSelf: 'flex-start', fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.link, backgroundColor: colors.mention, borderRadius: 4, marginBottom: 2},
+  // The model that starts here: its name between two hairlines, across the column.
+  model: {flexDirection: 'row', alignItems: 'center', gap: 12, maxWidth: TEXT_WIDTH, marginBottom: 20},
+  modelLast: {marginTop: THREAD, marginBottom: 0},
+  modelRule: {flex: 1, height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline},
+  modelText: {fontSize: 12.5, lineHeight: 18, color: colors.muted},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   thumbs: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
