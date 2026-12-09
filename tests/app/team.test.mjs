@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, seatOn, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, roleLabel, seatOn, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
@@ -113,4 +113,6 @@ test('agentStatus abstracts raw tool notes into clean workflow states', () => {
   assert.deepEqual(agentStatus(reviewer, [msg('reviewer', ['worker-1'], 'review', 'Good', {verdict: 'pass'})], {}, false, null), {text: 'Done', active: false});
   assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'message', 'All done', {main: true})], {}, false, null), {text: 'Done', active: false});
   assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'error', 'Stopped.', {main: true})], {}, false, null), {text: 'Stopped', active: false});
+  assert.equal(roleLabel('subagent-1'), 'Subagent 1');
+  assert.equal(roleLabel('subagent-12'), 'Subagent 12');
 });

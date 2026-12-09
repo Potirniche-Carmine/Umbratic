@@ -1,0 +1,649 @@
+//! Built-in stdio MCP server (`umbratic-engine --mcp-bridge`) for Direct mode cross-CLI subagents.
+//!
+//! Each Direct-mode CLI runs with `umbratic` registered as an MCP stdio server and receives
+//! `UMBRATIC_BRIDGE_PORT` + an ephemeral `UMBRATIC_BRIDGE_TOKEN` in its process environment. When the
+//! CLI calls `umbratic_list_providers` or `umbratic_spawn_agents`, this process forwards the request
+//! over loopback TCP (`127.0.0.1`) to the live engine, which runs the requested subagents in isolated
+//! worktrees and merges their changes back into the workspace.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+/// Env var carrying the active engine's loopback bridge port.
+pub const ENV_PORT: &str = "UMBRATIC_BRIDGE_PORT";
+/// Env var carrying the per-run bearer token for the loopback bridge.
+pub const ENV_TOKEN: &str = "UMBRATIC_BRIDGE_TOKEN";
+/// MCP server name registered in provider configs.
+pub const SERVER_NAME: &str = "umbratic";
+
+const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of parallel subagents accepted in a single `umbratic_spawn_agents` call.
+pub const MAX_AGENTS_PER_CALL: usize = 8;
+
+/// Specification of one subagent requested by a Direct-mode CLI via `umbratic_spawn_agents`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnAgentSpec {
+    /// Target CLI provider id (`claude`, `codex`, `antigravity`, `grok`); defaults to the caller's CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Optional model id on the target provider; defaults to that provider's configured default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Task prompt for the subagent.
+    pub prompt: String,
+    /// When `true`, forces read-only tool access even if the parent Direct session has write/full access.
+    #[serde(default, alias = "read_only")]
+    pub read_only: bool,
+    /// Optional short role label shown in chat/threads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// JSON-line request sent from `--mcp-bridge` to the engine's loopback bridge listener.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum BridgeRequest {
+    ListProviders {
+        token: String,
+    },
+    SpawnAgents {
+        token: String,
+        agents: Vec<SpawnAgentSpec>,
+    },
+}
+
+/// JSON-line response returned from the engine's loopback bridge listener to `--mcp-bridge`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeResponse {
+    pub ok: bool,
+    pub text: String,
+}
+
+/// Constant-time comparison for loopback bearer tokens.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = usize::from(a.len() != b.len());
+    for i in 0..a.len().min(b.len()) {
+        diff |= usize::from(a[i] ^ b[i]);
+    }
+    diff == 0
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CallToolParams {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpawnAgentsArgs {
+    agents: Vec<SpawnAgentSpec>,
+}
+
+enum BridgeConfig {
+    Ready { port: u16, token: String },
+    Unavailable(String),
+}
+
+impl BridgeConfig {
+    fn from_env() -> Self {
+        let port_raw = std::env::var(ENV_PORT).ok().filter(|value| !value.trim().is_empty());
+        let token = std::env::var(ENV_TOKEN).ok().filter(|value| !value.trim().is_empty());
+        match (port_raw, token) {
+            (Some(port_str), Some(token)) => match port_str.trim().parse::<u16>() {
+                Ok(port) if port > 0 => Self::Ready { port, token },
+                _ => Self::Unavailable(format!("Invalid {ENV_PORT} value.")),
+            },
+            _ => Self::Unavailable(
+                "Umbratic subagent tools are only active inside a running Direct mode session.".to_owned(),
+            ),
+        }
+    }
+}
+
+/// Entrypoint for `umbratic-engine --mcp-bridge`.
+pub async fn run_bridge() -> Result<(), String> {
+    let config = BridgeConfig::from_env();
+    let stdin = tokio::io::stdin();
+    let stdout = tokio::io::stdout();
+    serve_stdio(stdin, stdout, config).await
+}
+
+async fn serve_stdio<R, W>(reader: R, mut writer: W, config: BridgeConfig) -> Result<(), String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    loop {
+        let Some((payload, content_length)) = read_frame(&mut reader).await? else {
+            break;
+        };
+        if let Some(reply) = handle_payload(&payload, &config).await {
+            write_frame(&mut writer, &reply, content_length).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<Option<(String, bool)>, String> {
+    let mut first = String::new();
+    loop {
+        first.clear();
+        let bytes = read_limited_line(reader, &mut first, MAX_FRAME_BYTES).await?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let trimmed = first.trim();
+        if !trimmed.is_empty() {
+            break;
+        }
+    }
+
+    if let Some(len) = parse_content_length(first.trim()) {
+        let mut content_length = Some(len);
+        let mut header = String::new();
+        loop {
+            header.clear();
+            let bytes = read_limited_line(reader, &mut header, 8 * 1024).await?;
+            if bytes == 0 {
+                return Err("Unexpected EOF while reading MCP headers.".to_owned());
+            }
+            let trimmed = header.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(next_len) = parse_content_length(trimmed) {
+                content_length = Some(next_len);
+            }
+        }
+        let length = content_length.ok_or_else(|| "Missing Content-Length header.".to_owned())?;
+        if length > MAX_FRAME_BYTES {
+            return Err(format!("MCP frame exceeds {MAX_FRAME_BYTES} byte limit."));
+        }
+        let mut buf = vec![0u8; length];
+        reader
+            .read_exact(&mut buf)
+            .await
+            .map_err(|error| format!("Could not read MCP body: {error}."))?;
+        let text = String::from_utf8(buf).map_err(|error| format!("MCP frame is not valid UTF-8: {error}."))?;
+        return Ok(Some((text, true)));
+    }
+
+    Ok(Some((first.trim().to_owned(), false)))
+}
+
+async fn read_limited_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    out: &mut String,
+    limit: usize,
+) -> Result<usize, String> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|error| format!("MCP stdin read failed: {error}."))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            break;
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let take = newline.map(|idx| idx + 1).unwrap_or(available.len());
+        if buf.len() + take > limit {
+            return Err(format!("MCP message exceeds {limit} byte limit."));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    let len = buf.len();
+    *out = String::from_utf8(buf).map_err(|error| format!("MCP input is not valid UTF-8: {error}."))?;
+    Ok(len)
+}
+
+fn parse_content_length(line: &str) -> Option<usize> {
+    let (name, value) = line.split_once(':')?;
+    if name.trim().eq_ignore_ascii_case("content-length") {
+        value.trim().parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, reply: &Value, content_length: bool) -> Result<(), String> {
+    let json = serde_json::to_string(reply).map_err(|error| error.to_string())?;
+    let bytes = if content_length {
+        format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
+    } else {
+        format!("{json}\n")
+    };
+    writer
+        .write_all(bytes.as_bytes())
+        .await
+        .map_err(|error| format!("MCP stdout write failed: {error}."))?;
+    writer
+        .flush()
+        .await
+        .map_err(|error| format!("MCP stdout flush failed: {error}."))?;
+    Ok(())
+}
+
+async fn handle_payload(payload: &str, config: &BridgeConfig) -> Option<Value> {
+    let request: JsonRpcRequest = match serde_json::from_str(payload) {
+        Ok(request) => request,
+        Err(error) => {
+            return Some(json_error(Value::Null, -32700, &format!("Parse error: {error}")));
+        }
+    };
+
+    let Some(id) = request.id else {
+        // Notifications (such as `notifications/initialized`) never receive a JSON-RPC response.
+        return None;
+    };
+
+    if request.method.starts_with("notifications/") {
+        return None;
+    }
+
+    let response = match request.method.as_str() {
+        "initialize" => {
+            let version = request
+                .params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|version| !version.is_empty())
+                .unwrap_or(SUPPORTED_PROTOCOL_VERSION);
+            json_result(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+        }
+        "ping" => json_result(id, json!({})),
+        "tools/list" => json_result(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => match serde_json::from_value::<CallToolParams>(request.params) {
+            Ok(params) => {
+                let result = call_tool(params, config).await;
+                json_result(id, result)
+            }
+            Err(error) => json_error(id, -32602, &format!("Invalid tools/call parameters: {error}")),
+        },
+        _ => json_error(id, -32601, &format!("Method not found: {}", request.method)),
+    };
+
+    Some(response)
+}
+
+fn json_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn json_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+fn tool_result(text: String, is_error: bool) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": text,
+            }
+        ],
+        "isError": is_error,
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "umbratic_list_providers",
+            "description": "List all coding agent CLIs known to Umbratic, their connection status, available models, and default model.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "umbratic_spawn_agents",
+            "description": "Spawn one or more subagents in parallel across any connected Umbratic CLI (claude, codex, antigravity, grok). Each subagent runs in an isolated git worktree (subagent-1..N) and any edits are merged cleanly back into the workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agents": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_AGENTS_PER_CALL,
+                        "description": "Subagents to run concurrently.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "provider": {
+                                    "type": "string",
+                                    "description": "Connected provider id (e.g. 'claude', 'codex', 'antigravity', 'grok'). Defaults to the current Direct session's provider."
+                                },
+                                "model": {
+                                    "type": "string",
+                                    "description": "Optional model id for the target provider."
+                                },
+                                "prompt": {
+                                    "type": "string",
+                                    "description": "Clear, self-contained task instructions for this subagent."
+                                },
+                                "read_only": {
+                                    "type": "boolean",
+                                    "description": "Set true for research/review subagents that should not edit files."
+                                },
+                                "label": {
+                                    "type": "string",
+                                    "description": "Optional short label shown in Umbratic's activity view."
+                                }
+                            },
+                            "required": ["prompt"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["agents"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+async fn call_tool(params: CallToolParams, config: &BridgeConfig) -> Value {
+    let BridgeConfig::Ready { port, token } = config else {
+        let BridgeConfig::Unavailable(message) = config else {
+            return tool_result("Umbratic bridge is unavailable.".to_owned(), true);
+        };
+        return tool_result(message.clone(), true);
+    };
+
+    let request = match params.name.as_str() {
+        "umbratic_list_providers" => BridgeRequest::ListProviders { token: token.clone() },
+        "umbratic_spawn_agents" => {
+            let parsed: SpawnAgentsArgs = match serde_json::from_value(params.arguments) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return tool_result(format!("Invalid arguments for umbratic_spawn_agents: {error}"), true);
+                }
+            };
+            if parsed.agents.is_empty() {
+                return tool_result("`agents` must contain at least one subagent.".to_owned(), true);
+            }
+            if parsed.agents.len() > MAX_AGENTS_PER_CALL {
+                return tool_result(
+                    format!("At most {MAX_AGENTS_PER_CALL} subagents can be spawned per call."),
+                    true,
+                );
+            }
+            if parsed.agents.iter().any(|agent| agent.prompt.trim().is_empty()) {
+                return tool_result("Every subagent must include a non-empty `prompt`.".to_owned(), true);
+            }
+            BridgeRequest::SpawnAgents {
+                token: token.clone(),
+                agents: parsed.agents,
+            }
+        }
+        other => {
+            return tool_result(format!("Unknown Umbratic tool `{other}`."), true);
+        }
+    };
+
+    match forward_to_engine(*port, &request).await {
+        Ok(response) => tool_result(response.text, !response.ok),
+        Err(error) => tool_result(error, true),
+    }
+}
+
+async fn forward_to_engine(port: u16, request: &BridgeRequest) -> Result<BridgeResponse, String> {
+    let address = format!("127.0.0.1:{port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&address))
+        .await
+        .map_err(|_| "Timed out connecting to the Umbratic engine bridge.".to_owned())?
+        .map_err(|error| format!("Could not reach the Umbratic engine bridge: {error}."))?;
+
+    let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|error| format!("Failed sending request to Umbratic bridge: {error}."))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| format!("Failed flushing request to Umbratic bridge: {error}."))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    let bytes = read_limited_line(&mut reader, &mut reply, MAX_FRAME_BYTES).await?;
+    if bytes == 0 {
+        return Err("Umbratic engine closed the bridge connection before replying.".to_owned());
+    }
+    serde_json::from_str::<BridgeResponse>(reply.trim())
+        .map_err(|error| format!("Invalid reply from Umbratic bridge: {error}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
+    use tokio::net::TcpListener;
+
+    async fn roundtrip_ndjson(input: &str, config: BridgeConfig) -> Vec<Value> {
+        let mut out = Vec::new();
+        serve_stdio(input.as_bytes(), &mut out, config)
+            .await
+            .expect("serve_stdio should succeed");
+        String::from_utf8(out)
+            .expect("valid UTF-8")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<Value>(line).expect("valid JSON line"))
+            .collect()
+    }
+
+    #[test]
+    fn ct_eq_matches_equal_and_rejects_mismatch() {
+        assert!(ct_eq(b"secret-token", b"secret-token"));
+        assert!(!ct_eq(b"secret-token", b"secret-tokem"));
+        assert!(!ct_eq(b"secret-token", b"secret"));
+        assert!(ct_eq(b"", b""));
+    }
+
+    #[tokio::test]
+    async fn handles_initialize_ping_tools_list_and_unknown_method() {
+        let input = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}).to_string(),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "unknown/method"}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let replies = roundtrip_ndjson(&input, BridgeConfig::Unavailable("inactive".into())).await;
+        assert_eq!(replies.len(), 4);
+
+        assert_eq!(replies[0]["id"], 1);
+        assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], SERVER_NAME);
+
+        assert_eq!(replies[1]["id"], 2);
+        assert_eq!(replies[1]["result"], json!({}));
+
+        assert_eq!(replies[2]["id"], 3);
+        let tools = replies[2]["result"]["tools"].as_array().expect("tools array");
+        let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert_eq!(names, vec!["umbratic_list_providers", "umbratic_spawn_agents"]);
+
+        assert_eq!(replies[3]["id"], 4);
+        assert_eq!(replies[3]["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn supports_content_length_framing() {
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}).to_string();
+        let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let mut out = Vec::new();
+        serve_stdio(framed.as_bytes(), &mut out, BridgeConfig::Unavailable("inactive".into()))
+            .await
+            .expect("content-length frame succeeds");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.starts_with("Content-Length: "));
+        let (_, json_body) = text.split_once("\r\n\r\n").expect("header separator");
+        let parsed: Value = serde_json::from_str(json_body).expect("json body");
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn missing_env_returns_is_error_on_tools_call() {
+        let input = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "umbratic_list_providers", "arguments": {} }
+            })
+        );
+        let replies = roundtrip_ndjson(&input, BridgeConfig::Unavailable("Only active in Direct mode.".into())).await;
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["result"]["isError"], true);
+        assert!(
+            replies[0]["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text")
+                .contains("Direct mode")
+        );
+    }
+
+    #[tokio::test]
+    async fn forwards_list_providers_and_spawn_agents_with_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = TokioBufReader::new(read_half);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("read line");
+                let req: BridgeRequest = serde_json::from_str(line.trim()).expect("BridgeRequest");
+                let response = match &req {
+                    BridgeRequest::ListProviders { token } => BridgeResponse {
+                        ok: ct_eq(token.as_bytes(), b"secret-123"),
+                        text: "grok (connected)".into(),
+                    },
+                    BridgeRequest::SpawnAgents { token, agents } => BridgeResponse {
+                        ok: ct_eq(token.as_bytes(), b"secret-123") && agents.len() == 1,
+                        text: format!("ran {} subagent(s)", agents.len()),
+                    },
+                };
+                requests.push(req);
+                let mut out = serde_json::to_string(&response).expect("json");
+                out.push('\n');
+                write_half.write_all(out.as_bytes()).await.expect("write");
+                write_half.flush().await.expect("flush");
+            }
+            requests
+        });
+
+        let input = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "umbratic_list_providers", "arguments": {} }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "umbratic_spawn_agents",
+                    "arguments": {
+                        "agents": [
+                            { "provider": "grok", "prompt": "Audit Cargo.toml", "read_only": true, "label": "Audit" }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let replies = roundtrip_ndjson(
+            &input,
+            BridgeConfig::Ready {
+                port,
+                token: "secret-123".into(),
+            },
+        )
+        .await;
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["result"]["isError"], false);
+        assert_eq!(replies[0]["result"]["content"][0]["text"], "grok (connected)");
+        assert_eq!(replies[1]["result"]["isError"], false);
+        assert_eq!(replies[1]["result"]["content"][0]["text"], "ran 1 subagent(s)");
+
+        let captured = server.await.expect("server join");
+        assert!(matches!(&captured[0], BridgeRequest::ListProviders { token } if token == "secret-123"));
+        assert!(matches!(
+            &captured[1],
+            BridgeRequest::SpawnAgents { token, agents }
+                if token == "secret-123"
+                && agents[0].provider.as_deref() == Some("grok")
+                && agents[0].read_only
+                && agents[0].label.as_deref() == Some("Audit")
+        ));
+    }
+}

@@ -372,13 +372,21 @@ const LiveLine = memo(function LiveLine({runId, activity, agents, providers, dir
   runId: string; activity: Record<string, Activity>; agents: Agent[]; providers?: Provider[]; direct?: boolean; paused?: boolean;
   onOpenAgent: (handle: string, runId?: string) => void; onOpenThreads: (runId: string) => void;
 }) {
-  const busy = agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle);
-  const text = busy.length > 1 ? `${names(busy)} are working…`
-    : direct && agents[0] ? `${agentModelName(agents[0], providers ?? [])} is working…`
-      : busy.length ? (busy[0] === 'reviewer' ? 'Reviewer is reviewing…' : `${roleLabel(busy[0])} is working…`)
-        : 'Lead is working…';
-  const busyFirst = busy[0] ?? 'lead';
-  const many = busy.length > 1;
+  const known = new Set(agents.map(agent => agent.handle));
+  const extraBusy = Object.values(activity)
+    .filter(item => item.working && !known.has(item.handle))
+    .map(item => item.handle)
+    .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+  const busy = [...agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle), ...extraBusy];
+  const showSubagents = Boolean(direct && extraBusy.length > 0);
+  const text = showSubagents
+    ? `${names(extraBusy)} ${extraBusy.length === 1 ? 'is' : 'are'} working…`
+    : busy.length > 1 ? `${names(busy)} are working…`
+      : direct && agents[0] ? `${agentModelName(agents[0], providers ?? [])} is working…`
+        : busy.length ? (busy[0] === 'reviewer' ? 'Reviewer is reviewing…' : `${roleLabel(busy[0])} is working…`)
+          : 'Lead is working…';
+  const busyFirst = showSubagents ? extraBusy[0] : (busy[0] ?? 'lead');
+  const many = showSubagents ? extraBusy.length > 1 : busy.length > 1;
   const onPress = useCallback(() => (many ? onOpenThreads(runId) : onOpenAgent(busyFirst, runId)), [many, busyFirst, runId, onOpenThreads, onOpenAgent]);
   return <Line live paused={paused} text={text} onPress={onPress} />;
 });

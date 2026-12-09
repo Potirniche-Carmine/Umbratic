@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use futures_util::future::join_all;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -119,6 +119,14 @@ pub struct Engine {
     browser_synced: Mutex<HashMap<ProviderId, bool>>,
     /// Serializes Playwright MCP sync commands per CLI so rapid setting toggles apply in order.
     browser_sync_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Loopback MCP bridge port (`127.0.0.1`), started lazily on the first Direct-mode run.
+    bridge_port: tokio::sync::OnceCell<u16>,
+    /// Ephemeral bearer tokens active while a Direct-mode run executes, mapped to the run grant.
+    bridge_grants: Mutex<HashMap<String, BridgeGrant>>,
+    /// CLIs without per-turn MCP flags (Antigravity / Grok) that already synced `--mcp-bridge`.
+    bridge_synced: Mutex<HashSet<ProviderId>>,
+    /// Serializes `--mcp-bridge` connector registration per CLI without per-turn MCP flags.
+    bridge_sync_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes extension listings/refreshes per CLI so manual refreshes never collide with background preloads.
     extension_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes `workstreams.setTeam` edits per workstream so rapid Access/Auto toggles apply strictly in order.
@@ -252,6 +260,26 @@ struct Context {
     stored_base_commit: Option<String>,
     /// The person's `@`-mention handle so the lead can address them directly.
     person: String,
+    /// Ephemeral `(port, token)` for Direct mode's `--mcp-bridge`; always `None` outside active Direct runs.
+    bridge: Option<(u16, String)>,
+}
+
+#[derive(Clone)]
+struct BridgeGrant {
+    context: Arc<Context>,
+    cancel: Arc<Notify>,
+    subagent_seq: Arc<AtomicUsize>,
+}
+
+struct BridgeGrantGuard {
+    engine: Arc<Engine>,
+    token: String,
+}
+
+impl Drop for BridgeGrantGuard {
+    fn drop(&mut self) {
+        held(&self.engine.bridge_grants).remove(&self.token);
+    }
 }
 
 impl Context {
@@ -330,6 +358,10 @@ impl Engine {
             handoffs: Mutex::default(),
             browser_synced: Mutex::default(),
             browser_sync_locks: Mutex::default(),
+            bridge_port: tokio::sync::OnceCell::new(),
+            bridge_grants: Mutex::default(),
+            bridge_synced: Mutex::default(),
+            bridge_sync_locks: Mutex::default(),
             extension_locks: Mutex::default(),
             team_locks: Mutex::default(),
             merge_locks: Mutex::default(),
@@ -656,6 +688,28 @@ impl Engine {
             }
             Err(_) => {
                 // Leave `browser_synced` unrecorded so the next turn retries once the CLI is ready.
+            }
+        }
+    }
+
+    /// Ensures `--mcp-bridge` is registered as a connector for a CLI without per-turn MCP flags (Antigravity / Grok).
+    async fn sync_bridge_provider(self: &Arc<Self>, id: ProviderId) {
+        if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+            return;
+        }
+        let lock = held(&self.bridge_sync_locks).entry(id).or_default().clone();
+        let _guard = lock.lock().await;
+        if held(&self.bridge_synced).contains(&id) {
+            return;
+        }
+        let paths = self.ready().await;
+        if let Ok(changed) = extensions::sync_umbratic_mcp(id, paths).await {
+            held(&self.bridge_synced).insert(id);
+            if changed {
+                let mut map = held(&self.extensions);
+                let kept = map.entry(id).or_default();
+                kept.changes += 1;
+                kept.listed = None;
             }
         }
     }
@@ -1698,6 +1752,7 @@ impl Engine {
                     stored_base_branch: stored.base_branch,
                     stored_base_commit: stored.base_commit,
                     person,
+                    bridge: None,
                 });
                 let steer = Arc::new(Notify::new());
                 let cancel = Arc::new(Notify::new());
@@ -1716,6 +1771,7 @@ impl Engine {
     async fn stop(&self, workstream_id: &str, say: bool) {
         let Some(run) = held(&self.runs).remove(workstream_id) else { return };
         run.cancel.notify_waiters();
+        held(&self.bridge_grants).retain(|_, grant| grant.context.workstream_id != workstream_id);
         run.task.abort();
         // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle. Bound the wait so Stop
         // can never hang the interface even if a subprocess takes a moment to unwind.
@@ -1773,6 +1829,8 @@ impl Engine {
         let waiting = runs.get_mut(workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
         if waiting.is_empty() {
             runs.remove(workstream_id);
+            drop(runs);
+            held(&self.bridge_grants).retain(|_, grant| grant.context.workstream_id != workstream_id);
         }
         waiting
     }
@@ -2173,6 +2231,37 @@ impl Engine {
                     ..(*context).clone()
                 }),
                 Ok(None) => context,
+                Err(error) => {
+                    self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
+                    let _ = self.finish(&context.workstream_id);
+                    self.changed();
+                    return;
+                }
+            }
+        } else {
+            context
+        };
+
+        let mut _bridge_guard: Option<BridgeGrantGuard> = None;
+        let context = if context.team_mode == TeamMode::Direct {
+            match self.ensure_bridge_listener().await {
+                Ok(port) => {
+                    let token = crate::link::fresh_token();
+                    let next = Arc::new(Context {
+                        bridge: Some((port, token.clone())),
+                        ..(*context).clone()
+                    });
+                    held(&self.bridge_grants).insert(
+                        token.clone(),
+                        BridgeGrant {
+                            context: next.clone(),
+                            cancel: cancel.clone(),
+                            subagent_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        },
+                    );
+                    _bridge_guard = Some(BridgeGrantGuard { engine: self.clone(), token });
+                    next
+                }
                 Err(error) => {
                     self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
                     let _ = self.finish(&context.workstream_id);
@@ -2837,8 +2926,13 @@ impl Engine {
         // together, whatever else arrives while it works.
         let after = self.store.newest(&context.workstream_id)?;
         let browser = context.browser.active_for(agent.provider);
-        let browser_mcp_config = if browser && agent.provider == ProviderId::Claude {
-            Some(providers::ensure_playwright_mcp_config(&self.data_dir)?)
+        let bridge_env = if agent.handle == LEAD && context.team_mode == TeamMode::Direct {
+            context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str() })
+        } else {
+            None
+        };
+        let browser_mcp_config = if agent.provider == ProviderId::Claude {
+            providers::ensure_claude_mcp_config(&self.data_dir, browser, bridge_env.is_some())?
         } else {
             None
         };
@@ -2847,15 +2941,28 @@ impl Engine {
             if browser != synced {
                 self.sync_browser_provider(agent.provider, browser).await;
             }
+            if bridge_env.is_some() {
+                self.sync_bridge_provider(agent.provider).await;
+            }
         }
+        let connected_providers: Vec<&'static str> = if context.team_mode == TeamMode::Direct {
+            held(&self.providers)
+                .iter()
+                .filter(|provider| provider.installed && provider.signed_in)
+                .map(|provider| provider.id.as_str())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let browser_mcp_ref = browser_mcp_config.as_deref();
+        let connected_slice = connected_providers.as_slice();
         let attempt = |session: Option<String>| async move {
             let briefed;
             let prompt = match session {
                 Some(_) => retold.unwrap_or(prompt),
                 None => {
                     let brief_text = if context.team_mode == TeamMode::Direct {
-                        team::direct_brief(&cwd.display().to_string(), &context.person, context.worktree.is_some())
+                        team::direct_brief(&cwd.display().to_string(), &context.person, context.worktree.is_some(), connected_slice)
                     } else {
                         team::brief(agent, &context.team, &cwd.display().to_string(), &context.person, context.review_cadence, context.worktree.is_some())
                     };
@@ -2874,6 +2981,7 @@ impl Engine {
                 images,
                 browser,
                 browser_mcp_config: browser_mcp_ref,
+                bridge: bridge_env,
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
@@ -3010,6 +3118,663 @@ impl Engine {
             if main && broadcast_snapshot {
                 self.changed();
             }
+        }
+    }
+
+    fn post_internal_message(
+        &self,
+        context: &Context,
+        from: &str,
+        to: &[&str],
+        kind: MessageKind,
+        body: &str,
+        author: Option<Author>,
+    ) {
+        let draft = Draft {
+            workstream_id: &context.workstream_id,
+            run_id: &context.run_id,
+            from,
+            to: to.iter().map(|handle| (*handle).to_owned()).collect(),
+            kind,
+            main: false,
+            body,
+            images: Vec::new(),
+            verdict: None,
+            author,
+        };
+        if let Ok(message) = self.store.post(draft) {
+            self.emit("message", &message);
+        }
+    }
+
+    /// Starts the internal `127.0.0.1` loopback listener for `--mcp-bridge` connections once on demand.
+    async fn ensure_bridge_listener(self: &Arc<Self>) -> Result<u16, String> {
+        self.bridge_port
+            .get_or_try_init(|| async {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .map_err(|error| format!("Could not start internal MCP bridge listener: {error}."))?;
+                let port = listener
+                    .local_addr()
+                    .map_err(|error| format!("Could not inspect internal MCP bridge port: {error}."))?
+                    .port();
+                let weak = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((stream, _)) = listener.accept().await else { break };
+                        let Some(engine) = weak.upgrade() else { break };
+                        tokio::spawn(async move {
+                            engine.handle_bridge_connection(stream).await;
+                        });
+                    }
+                });
+                Ok(port)
+            })
+            .await
+            .copied()
+    }
+
+    async fn read_bridge_line<R: AsyncRead + Unpin>(reader: &mut tokio::io::BufReader<R>, limit: usize) -> Result<Option<String>, String> {
+        let mut buf = Vec::new();
+        loop {
+            let available = reader
+                .fill_buf()
+                .await
+                .map_err(|error| format!("Bridge read failed: {error}."))?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            let newline = available.iter().position(|&byte| byte == b'\n');
+            let take = newline.map(|idx| idx + 1).unwrap_or(available.len());
+            if buf.len() + take > limit {
+                return Err(format!("Bridge request exceeds {limit} byte limit."));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            if newline.is_some() {
+                break;
+            }
+        }
+        String::from_utf8(buf)
+            .map(|text| Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+            .map_err(|error| format!("Bridge request is not valid UTF-8: {error}."))
+    }
+
+    async fn handle_bridge_connection(self: Arc<Self>, stream: tokio::net::TcpStream) {
+        const MAX_BRIDGE_LINE: usize = 2 * 1024 * 1024;
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(read_half);
+        let line = match tokio::time::timeout(Duration::from_secs(10), Self::read_bridge_line(&mut reader, MAX_BRIDGE_LINE)).await {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => return,
+            Ok(Err(error)) => {
+                let _ = Self::write_bridge_reply(&mut write_half, &crate::mcp::BridgeResponse { ok: false, text: error }).await;
+                return;
+            }
+            Err(_) => {
+                let _ = Self::write_bridge_reply(
+                    &mut write_half,
+                    &crate::mcp::BridgeResponse {
+                        ok: false,
+                        text: "Timed out waiting for bridge request.".to_owned(),
+                    },
+                )
+                .await;
+                return;
+            }
+        };
+
+        let request: crate::mcp::BridgeRequest = match serde_json::from_str(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = Self::write_bridge_reply(
+                    &mut write_half,
+                    &crate::mcp::BridgeResponse {
+                        ok: false,
+                        text: format!("Invalid bridge request: {error}."),
+                    },
+                )
+                .await;
+                return;
+            }
+        };
+
+        let presented_token = match &request {
+            crate::mcp::BridgeRequest::ListProviders { token } | crate::mcp::BridgeRequest::SpawnAgents { token, .. } => token.as_str(),
+        };
+        let grant = {
+            let grants = held(&self.bridge_grants);
+            grants
+                .iter()
+                .find(|(secret, _)| crate::mcp::ct_eq(secret.as_bytes(), presented_token.as_bytes()))
+                .map(|(_, grant)| grant.clone())
+        };
+
+        let response = match grant {
+            None => crate::mcp::BridgeResponse {
+                ok: false,
+                text: "Umbratic subagent bridge token is invalid or the Direct session has already ended.".to_owned(),
+            },
+            Some(grant) => match request {
+                crate::mcp::BridgeRequest::ListProviders { .. } => self.bridge_list_providers(),
+                crate::mcp::BridgeRequest::SpawnAgents { agents, .. } => self.bridge_spawn_agents(grant, agents).await,
+            },
+        };
+        let _ = Self::write_bridge_reply(&mut write_half, &response).await;
+    }
+
+    async fn write_bridge_reply<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        response: &crate::mcp::BridgeResponse,
+    ) -> Result<(), String> {
+        let mut line = serde_json::to_string(response).map_err(|error| error.to_string())?;
+        line.push('\n');
+        writer.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
+        writer.flush().await.map_err(|error| error.to_string())
+    }
+
+    fn bridge_list_providers(&self) -> crate::mcp::BridgeResponse {
+        let providers = held(&self.providers).clone();
+        let summary: Vec<Value> = providers
+            .iter()
+            .map(|provider| {
+                let models: Vec<Value> = provider
+                    .models
+                    .iter()
+                    .map(|model| json!({ "id": model.id, "label": model.label }))
+                    .collect();
+                let default_model = provider.models.first().map(|model| model.id.as_str()).unwrap_or(DEFAULT);
+                json!({
+                    "id": provider.id.as_str(),
+                    "name": provider.name,
+                    "installed": provider.installed,
+                    "signedIn": provider.signed_in,
+                    "connected": provider.installed && provider.signed_in,
+                    "defaultModel": default_model,
+                    "models": models,
+                })
+            })
+            .collect();
+        let lines: Vec<String> = providers
+            .iter()
+            .map(|provider| {
+                let status = if provider.installed && provider.signed_in {
+                    "connected"
+                } else if provider.installed {
+                    "installed, not signed in"
+                } else {
+                    "not installed"
+                };
+                let model_list = if provider.models.is_empty() {
+                    DEFAULT.to_owned()
+                } else {
+                    provider.models.iter().take(6).map(|model| model.id.as_str()).collect::<Vec<_>>().join(", ")
+                };
+                format!("- {} ({}): {} — models: {}", provider.id.as_str(), provider.name, status, model_list)
+            })
+            .collect();
+        let text = format!("{}\n\n{}", lines.join("\n"), serde_json::to_string_pretty(&summary).unwrap_or_default());
+        crate::mcp::BridgeResponse { ok: true, text }
+    }
+
+    fn resolve_provider_id(name: &str) -> Option<ProviderId> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude code" => Some(ProviderId::Claude),
+            "codex" | "openai" => Some(ProviderId::Codex),
+            "antigravity" | "agy" => Some(ProviderId::Antigravity),
+            "grok" | "grok build" => Some(ProviderId::Grok),
+            _ => None,
+        }
+    }
+
+    async fn bridge_spawn_agents(
+        self: &Arc<Self>,
+        grant: BridgeGrant,
+        specs: Vec<crate::mcp::SpawnAgentSpec>,
+    ) -> crate::mcp::BridgeResponse {
+        if specs.is_empty() {
+            return crate::mcp::BridgeResponse {
+                ok: false,
+                text: "`agents` must contain at least one subagent.".to_owned(),
+            };
+        }
+        if specs.len() > crate::mcp::MAX_AGENTS_PER_CALL {
+            return crate::mcp::BridgeResponse {
+                ok: false,
+                text: format!("At most {} subagents can be spawned per call.", crate::mcp::MAX_AGENTS_PER_CALL),
+            };
+        }
+
+        let context = grant.context.clone();
+        let Some(lead_agent) = context.team.first().cloned() else {
+            return crate::mcp::BridgeResponse {
+                ok: false,
+                text: "Direct session is missing its lead seat.".to_owned(),
+            };
+        };
+        let lead_author = Some(Author::from(&lead_agent));
+        let providers = held(&self.providers).clone();
+
+        let mut planned: Vec<(Agent, crate::mcp::SpawnAgentSpec)> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if spec.prompt.trim().is_empty() {
+                return crate::mcp::BridgeResponse {
+                    ok: false,
+                    text: "Every subagent must include a non-empty `prompt`.".to_owned(),
+                };
+            }
+            let provider_id = match spec.provider.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                Some(name) => match Self::resolve_provider_id(name) {
+                    Some(id) => id,
+                    None => {
+                        return crate::mcp::BridgeResponse {
+                            ok: false,
+                            text: format!("Unknown provider `{name}`. Available providers: claude, codex, antigravity, grok."),
+                        };
+                    }
+                },
+                None => lead_agent.provider,
+            };
+            let Some(provider_info) = providers.iter().find(|provider| provider.id == provider_id) else {
+                return crate::mcp::BridgeResponse {
+                    ok: false,
+                    text: format!("Provider `{}` is unavailable.", provider_id.as_str()),
+                };
+            };
+            if !provider_info.installed {
+                return crate::mcp::BridgeResponse {
+                    ok: false,
+                    text: format!("{} is not installed on this computer.", provider_info.name),
+                };
+            }
+            if !provider_info.signed_in {
+                return crate::mcp::BridgeResponse {
+                    ok: false,
+                    text: format!("{} is not signed in. Reconnect it in Connections first.", provider_info.name),
+                };
+            }
+
+            let num = grant.subagent_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let handle = format!("subagent-{num}");
+            let model = spec
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty() && *model != DEFAULT)
+                .unwrap_or(DEFAULT)
+                .to_owned();
+            let agent = Agent {
+                handle,
+                role: Role::Worker,
+                name: provider_info.name.clone(),
+                provider: provider_id,
+                model,
+                effort: DEFAULT.to_owned(),
+            };
+            planned.push((agent, spec));
+        }
+
+        // Snapshot Direct lead edits in `team/` under `merge_lock` (never `turns[(ws_id, lead)]`, which the
+        // waiting Direct CLI currently holds), then prepare isolated `subagent-N/` worktrees sequentially under `repo_lock`.
+        let mut seat_dirs: Vec<Option<PathBuf>> = vec![None; planned.len()];
+        if let Some(wt) = &context.worktree {
+            let snapshot_err = {
+                let merge_lock = self.merge_lock(&context.workstream_id);
+                let _merge = merge_lock.lock().await;
+                worktrees::snapshot_seat(
+                    self.paths(),
+                    &wt.team_dir,
+                    None,
+                    "umbratic: direct pre-subagent snapshot",
+                    &context.copy_ignored,
+                )
+                .await
+            };
+            if let Err(error) = snapshot_err {
+                return crate::mcp::BridgeResponse {
+                    ok: false,
+                    text: format!("Could not snapshot workspace before spawning subagents: {error}"),
+                };
+            }
+            let repo_lock = self.repo_lock(&wt.repo_root);
+            let _repo = repo_lock.lock().await;
+            for (idx, (agent, _)) in planned.iter().enumerate() {
+                match worktrees::prepare_worker_worktree(
+                    self.paths(),
+                    &self.store,
+                    &self.data_dir,
+                    &wt.repo_root,
+                    &wt.rel_prefix,
+                    &context.workstream_id,
+                    &agent.handle,
+                    &wt.branch,
+                    &context.copy_ignored,
+                )
+                .await
+                {
+                    Ok(dir) => seat_dirs[idx] = Some(dir),
+                    Err(error) => {
+                        return crate::mcp::BridgeResponse {
+                            ok: false,
+                            text: format!("Could not prepare workspace for {}: {error}", agent.handle),
+                        };
+                    }
+                }
+            }
+        }
+
+        let runs = planned
+            .into_iter()
+            .zip(seat_dirs)
+            .map(|((agent, spec), seat_dir)| {
+                self.clone().run_mcp_subagent(context.clone(), lead_author.clone(), agent, spec, seat_dir, grant.cancel.clone())
+            });
+        let results = join_all(runs).await;
+        let ok = results.iter().any(|item| item.succeeded);
+        let text = results
+            .into_iter()
+            .map(|item| item.summary)
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n");
+        crate::mcp::BridgeResponse { ok, text }
+    }
+
+    async fn run_mcp_subagent(
+        self: Arc<Self>,
+        context: Arc<Context>,
+        lead_author: Option<Author>,
+        agent: Agent,
+        spec: crate::mcp::SpawnAgentSpec,
+        seat_dir: Option<PathBuf>,
+        cancel: Arc<Notify>,
+    ) -> SubagentOutcome {
+        struct DoingGuard<'a> {
+            engine: &'a Engine,
+            ws_id: &'a str,
+            handle: &'a str,
+        }
+        impl Drop for DoingGuard<'_> {
+            fn drop(&mut self) {
+                self.engine.doing(self.ws_id, self.handle, None);
+            }
+        }
+
+        let label = spec
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned);
+        let task_body = match &label {
+            Some(label) => format!("{label}: {}", spec.prompt),
+            None => spec.prompt.clone(),
+        };
+        self.post_internal_message(&context, LEAD, &[&agent.handle], MessageKind::Task, &task_body, lead_author);
+
+        let _doing_guard = DoingGuard {
+            engine: &self,
+            ws_id: &context.workstream_id,
+            handle: &agent.handle,
+        };
+        let starting_note = label.as_ref().map(|label| format!("Working on {label}…")).unwrap_or_default();
+        self.doing(&context.workstream_id, &agent.handle, Some(starting_note));
+
+        let access = if spec.read_only { Access::Read } else { context.access };
+        let cwd = match (&context.worktree, &seat_dir) {
+            (Some(wt), Some(dir)) => wt.seat_cwd(dir),
+            _ => context.folder.clone(),
+        };
+        let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), seat_dir.is_some(), spec.read_only);
+        let full_prompt = format!("{brief}\n\n{}", spec.prompt);
+        let browser = context.browser.active_for(agent.provider);
+        let claude_mcp = if browser && agent.provider == ProviderId::Claude {
+            match providers::ensure_claude_mcp_config(&self.data_dir, true, false) {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
+                    return SubagentOutcome::err(&agent, label.as_deref(), &error);
+                }
+            }
+        } else {
+            None
+        };
+        if matches!(agent.provider, ProviderId::Antigravity | ProviderId::Grok) {
+            let synced = held(&self.browser_synced).get(&agent.provider).copied().unwrap_or(false);
+            if browser != synced {
+                self.sync_browser_provider(agent.provider, browser).await;
+            }
+        }
+
+        let after = self.store.newest(&context.workstream_id).unwrap_or(0);
+        let turn = Turn {
+            provider: agent.provider,
+            model: &agent.model,
+            effort: &agent.effort,
+            access,
+            folder: &cwd,
+            session: None,
+            prompt: &full_prompt,
+            images: &[],
+            browser,
+            browser_mcp_config: claude_mcp.as_deref(),
+            bridge: None,
+        };
+        if !held(&self.runs).contains_key(&context.workstream_id) {
+            let error = "Stopped before finishing.".to_owned();
+            self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
+            return SubagentOutcome::err(&agent, label.as_deref(), &error);
+        }
+        let reply = tokio::select! {
+            biased;
+            _ = cancel.notified() => {
+                let error = "Stopped before finishing.".to_owned();
+                self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
+                return SubagentOutcome::err(&agent, label.as_deref(), &error);
+            }
+            outcome = providers::run(self.paths(), turn, |heard| match heard {
+                Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
+                Heard::Did(did) => {
+                    if let Ok(step) = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, after, did.kind, &did.body, did.detail.as_deref()) {
+                        self.emit_step(&step);
+                    }
+                }
+                Heard::Limits(limits) => self.limits(agent.provider, limits, false),
+                Heard::Usage(_) => {}
+            }) => outcome,
+        };
+
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                if providers::is_auth_error(&error) {
+                    let engine = self.clone();
+                    let provider_id = agent.provider;
+                    tokio::spawn(async move {
+                        if held(&engine.jobs).busy(provider_id) {
+                            return;
+                        }
+                        let found = providers::detect(provider_id, engine.paths()).await;
+                        if !held(&engine.jobs).busy(provider_id) {
+                            engine.found(found);
+                        }
+                    });
+                }
+                self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
+                return SubagentOutcome::err(&agent, label.as_deref(), &error);
+            }
+        };
+
+        let mut final_report = reply.text;
+        let mut sub_session = reply.session;
+        let mut merge_note = "workspace shared".to_owned();
+
+        if let (Some(wt), Some(w_dir)) = (&context.worktree, &seat_dir) {
+            if access == Access::Read {
+                let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Clean, None);
+                merge_note = "read-only (no edits merged)".to_owned();
+            } else {
+                let worker_ref = worktrees::seat_ref(&context.workstream_id, &agent.handle);
+                let snapshot_msg = format!("umbratic: {} work", agent.handle);
+                match worktrees::snapshot_seat(self.paths(), w_dir, Some(&worker_ref), &snapshot_msg, &context.copy_ignored).await {
+                    Err(error) => {
+                        let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Dirty, None);
+                        final_report.push_str(&format!("\n\n[Note: Umbratic could not snapshot changes from {}: {error}]", agent.handle));
+                        merge_note = format!("snapshot error: {error}");
+                    }
+                    Ok(_) => {
+                        for attempt in 0..=2 {
+                            let merge_res = {
+                                let merge_lock = self.merge_lock(&context.workstream_id);
+                                let _merge = merge_lock.lock().await;
+                                worktrees::merge_worker_into_team(
+                                    self.paths(),
+                                    &wt.team_dir,
+                                    w_dir,
+                                    &wt.branch,
+                                    &agent.handle,
+                                    &worker_ref,
+                                    &context.copy_ignored,
+                                )
+                                .await
+                            };
+                            match merge_res {
+                                Ok(MergeOutcome::NoChanges) => {
+                                    let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Clean, None);
+                                    merge_note = "no file changes".to_owned();
+                                    break;
+                                }
+                                Ok(MergeOutcome::Merged { head }) => {
+                                    let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Clean, Some(&head));
+                                    merge_note = "changes merged".to_owned();
+                                    break;
+                                }
+                                Ok(MergeOutcome::Conflict { files }) => {
+                                    let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Dirty, None);
+                                    if attempt < 2 {
+                                        let conflict_prompt = team::conflict_prompt(&files);
+                                        let retry_after = self.store.newest(&context.workstream_id).unwrap_or(0);
+                                        let resolution = tokio::select! {
+                                            biased;
+                                            _ = cancel.notified() => Err("Stopped before finishing conflict resolution.".to_owned()),
+                                            outcome = providers::run(
+                                                self.paths(),
+                                                Turn {
+                                                    provider: agent.provider,
+                                                    model: &agent.model,
+                                                    effort: &agent.effort,
+                                                    access,
+                                                    folder: &cwd,
+                                                    session: sub_session.as_deref(),
+                                                    prompt: &conflict_prompt,
+                                                    images: &[],
+                                                    browser,
+                                                    browser_mcp_config: claude_mcp.as_deref(),
+                                                    bridge: None,
+                                                },
+                                                |heard| match heard {
+                                                    Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
+                                                    Heard::Did(did) => {
+                                                        if let Ok(step) = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, retry_after, did.kind, &did.body, did.detail.as_deref()) {
+                                                            self.emit_step(&step);
+                                                        }
+                                                    }
+                                                    Heard::Limits(limits) => self.limits(agent.provider, limits, false),
+                                                    Heard::Usage(_) => {}
+                                                },
+                                            ) => outcome,
+                                        };
+                                        match resolution {
+                                            Ok(reply) => {
+                                                sub_session = reply.session.or(sub_session);
+                                                if !reply.text.trim().is_empty() {
+                                                    final_report = format!("{final_report}\n\n{}", reply.text);
+                                                }
+                                                if let Err(error) = worktrees::snapshot_seat(
+                                                    self.paths(),
+                                                    w_dir,
+                                                    Some(&worker_ref),
+                                                    "umbratic: resolve conflict",
+                                                    &context.copy_ignored,
+                                                )
+                                                .await
+                                                {
+                                                    final_report.push_str(&format!("\n\n[Note: Umbratic could not snapshot conflict resolution: {error}]"));
+                                                    merge_note = format!("conflict snapshot failed: {error}");
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                            Err(error) => {
+                                                final_report.push_str(&format!(
+                                                    "\n\n[Note: Merge conflicts in {} could not be resolved: {error}]",
+                                                    files.join(", ")
+                                                ));
+                                                merge_note = format!("unresolved conflicts in {}", files.join(", "));
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        final_report.push_str(&format!(
+                                            "\n\n[Note: Merge conflicts in {} remain unresolved after retries and were kept in {}'s workspace.]",
+                                            files.join(", "),
+                                            agent.handle
+                                        ));
+                                        merge_note = format!("unresolved conflicts in {}", files.join(", "));
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Dirty, None);
+                                    final_report.push_str(&format!("\n\n[Note: Could not merge changes from {}: {error}]", agent.handle));
+                                    merge_note = format!("merge error: {error}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.post_internal_message(
+            &context,
+            &agent.handle,
+            &[LEAD],
+            MessageKind::Report,
+            &final_report,
+            Some(Author::from(&agent)),
+        );
+        SubagentOutcome::ok(&agent, label.as_deref(), &merge_note, &final_report)
+    }
+}
+
+struct SubagentOutcome {
+    succeeded: bool,
+    summary: String,
+}
+
+impl SubagentOutcome {
+    fn ok(agent: &Agent, label: Option<&str>, merge_note: &str, report: &str) -> Self {
+        let heading = match label {
+            Some(label) => format!("### {} ({} · {}) [ok · {merge_note}]", agent.handle, agent.provider.as_str(), label),
+            None => format!("### {} ({}) [ok · {merge_note}]", agent.handle, agent.provider.as_str()),
+        };
+        Self {
+            succeeded: true,
+            summary: format!("{heading}\n{report}"),
+        }
+    }
+
+    fn err(agent: &Agent, label: Option<&str>, error: &str) -> Self {
+        let heading = match label {
+            Some(label) => format!("### {} ({} · {}) [error]", agent.handle, agent.provider.as_str(), label),
+            None => format!("### {} ({}) [error]", agent.handle, agent.provider.as_str()),
+        };
+        Self {
+            succeeded: false,
+            summary: format!("{heading}\n{error}"),
         }
     }
 }

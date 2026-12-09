@@ -32,6 +32,8 @@ export function roleLabel(handle: string): string {
   if (known !== undefined) return known;
   const worker = /^worker-(\d+)$/.exec(handle);
   if (worker) return `Worker ${worker[1]}`;
+  const subagent = /^subagent-(\d+)$/.exec(handle);
+  if (subagent) return `Subagent ${subagent[1]}`;
   return handle;
 }
 
