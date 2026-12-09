@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, roleLabel, seatOn, seatOnModel, subagentsAtWork, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, modelPicks, modelPicksFor, roleLabel, seatOn, seatOnModel, subagentsAtWork, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
@@ -159,4 +159,27 @@ test('the subagents at work are the ones the message box offers to write to', ()
   assert.deepEqual(handles('3'), ['subagent-3']);
   assert.deepEqual(handles('gro'), ['subagent-10']);
   assert.deepEqual(handles('nobody'), []);
+});
+
+test('on Direct the message box offers every model of the connected CLIs for @', () => {
+  const products = {claude: 'Claude Code', antigravity: 'Antigravity', codex: 'Codex', grok: 'Grok Build'};
+  const connected = providers.map(item => ({...item, name: products[item.id], signedIn: item.id !== 'antigravity'}));
+  const picks = modelPicks({provider: 'claude', model: 'fable'}, connected);
+  // A row to a model, CLI by CLI as the team editor lists them, without the CLI that is not signed in.
+  assert.deepEqual(picks.map(item => item.name), ['Claude Opus 5.5', 'Claude Fable', 'Claude Haiku', 'GPT-6.2 Sol', 'Grok 4.7']);
+  assert.deepEqual(picks[3], {provider: 'codex', model: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', cli: 'Codex', current: false});
+  assert.deepEqual(picks.filter(item => item.current).map(item => item.model), ['fable']);
+  // A seat left on its CLI's default is on the first model listed.
+  assert.deepEqual(modelPicks({provider: 'claude', model: 'default'}, connected).filter(item => item.current).map(item => item.model), ['opus']);
+  assert.deepEqual(modelPicks({provider: 'claude', model: 'fable'}, []), []);
+  // What is typed after the @ narrows them by the model's name, without its spaces, by its id, or by its CLI.
+  const names = typed => modelPicksFor(picks, typed).map(item => item.name);
+  assert.equal(names('').length, 5);
+  assert.deepEqual(names('op'), ['Claude Opus 5.5']);
+  assert.deepEqual(names('Claude'), ['Claude Opus 5.5', 'Claude Fable', 'Claude Haiku']);
+  assert.deepEqual(names('claudefable'), ['Claude Fable']);
+  assert.deepEqual(names('gpt-6.2'), ['GPT-6.2 Sol']);
+  assert.deepEqual(names('codex'), ['GPT-6.2 Sol']);
+  assert.deepEqual(names('GrokBuild'), ['Grok 4.7']);
+  assert.deepEqual(names('gemini'), []);
 });

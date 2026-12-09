@@ -63,6 +63,38 @@ export function mentionsFor(mentions: Mention[], typed: string): Mention[] {
   return query ? mentions.filter(item => item.handle.includes(query) || item.name.toLowerCase().includes(query)) : mentions;
 }
 
+/** A model the person can put a Direct agent on from the message box. `current` is the one it is on. */
+export type ModelPick = {provider: ProviderId; model: string; name: string; cli: string; current: boolean};
+
+/** Every model of each connected CLI, as the team editor lists them: on Direct, while nobody works, a draft that
+ * starts with `@` offers them. */
+export function modelPicks(lead: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): ModelPick[] {
+  const active = resolvedModel(lead, providers)?.id ?? lead.model;
+  const out: ModelPick[] = [];
+  for (const provider of providers) {
+    if (!provider.signedIn) continue;
+    for (const model of provider.models) {
+      out.push({
+        provider: provider.id, model: model.id, cli: provider.name,
+        name: agentModelName({provider: provider.id, model: model.id, name: provider.agent}, providers),
+        current: provider.id === lead.provider && model.id === active,
+      });
+    }
+  }
+  return out;
+}
+
+const squashed = (text: string) => text.toLowerCase().replace(/\s+/g, '');
+
+/** Those of `picks` an unfinished `@name` could still become: by the model's name or id, or by its CLI's name. A name
+ * is typed without its spaces. */
+export function modelPicksFor(picks: ModelPick[], typed: string): ModelPick[] {
+  const query = squashed(typed);
+  return query
+    ? picks.filter(item => squashed(item.name).includes(query) || item.model.toLowerCase().includes(query) || squashed(item.cli).includes(query))
+    : picks;
+}
+
 /** The same tag for a message's author, which keeps only the role: workers are told apart by the handle. */
 export function authorLabel(author: Author, handle: string): string {
   return author.role === 'worker' ? roleLabel(handle) : author.role === 'reviewer' ? 'Reviewer' : 'Lead';

@@ -6,12 +6,13 @@ import {Button, Hoverable} from './controls';
 import {copyText, cursorStyle, fileUri, hoverProps, noFocusRing, secondaryProps, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu, suggestedImageName} from './ImageLightbox';
-import {Markdown} from './Markdown';
+import {Markdown, mentioned} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import {isControlClick, measure, type Rect} from './Menu';
 import {landingView} from './landing';
 import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider} from './protocol';
+import {commanded} from './commands';
 import {chosen, groupRuns, names, question, recommended, timeline, took, workRows, type Choice, type Moment, type Run} from './runs';
 import {agentModelName, authorModelName, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
@@ -299,8 +300,8 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
   </View>;
 });
 
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
-  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, direct, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
+  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; direct?: boolean; asked: AskedQuestion; answer: string | null;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
   onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (preview: ImagePreview) => void;
 }) {
@@ -310,6 +311,9 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const hover = useMemo(() => hoverProps(setHovered), []);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
+  // What the person opened with a command on Direct shows the command as a chip, and their words after it.
+  const command = direct && !author ? commanded(message.body) : null;
+  const body = command ? command.rest : message.body;
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!message.body && (hovered || keepCopy);
   return <View {...hover} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
@@ -329,7 +333,10 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
       </> : (message.kind === 'error'
         ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
-        : (message.body ? <Markdown body={message.body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null))}
+        : <>
+          {command ? <Text selectable={false} style={styles.command}>{mentioned(command.command)}</Text> : null}
+          {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
+        </>)}
       {message.images?.length ? (
         <View style={[styles.thumbs, !!message.body && styles.thumbsAfter]}>
           {message.images.map((image, index) => <MessageThumb key={`${image.path}-${index}`} image={image} onReadImage={onReadImage} onPreview={onPreviewImage} />)}
@@ -615,7 +622,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
           if (block.type === 'message') {
             const sender = block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person;
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} sender={sender} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              userName={userName} sender={sender} direct={direct} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
               onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
@@ -661,6 +668,8 @@ const useStyles = themed(colors => StyleSheet.create({
   copyBtn: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 22, borderRadius: 6, flexShrink: 0},
   copyBtnText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
   floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
+  // A command the person opened a message with: a mention's colours, on a line of its own over their words.
+  command: {alignSelf: 'flex-start', fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.link, backgroundColor: colors.mention, borderRadius: 4, marginBottom: 2},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   thumbs: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
