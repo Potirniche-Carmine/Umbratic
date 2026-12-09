@@ -1046,6 +1046,7 @@ pub fn ensure_claude_mcp_config(data_dir: &Path, browser: bool, umbratic: bool) 
 }
 
 /// One turn of one agent.
+#[derive(Clone, Copy)]
 pub struct Turn<'a> {
     pub provider: ProviderId,
     pub model: &'a str,
@@ -1998,6 +1999,35 @@ pub fn stop_all() {
     stop_groups(&ids);
 }
 
+/// How often Grok Build sends a call again that was answered "too many requests": as often as any other failed call.
+const GROK_RATE_LIMIT_ATTEMPTS: u64 = 15;
+/// The variable Grok Build reads settings from, laid over its own files.
+const GROK_CONFIG: &str = "GROK_CONFIG";
+
+/// What Grok Build is told to lay over its settings. By itself it ends a turn at the second "too many requests" in
+/// a row, and an account is allowed few calls a second: agents started together get that answer at once, and lose
+/// their turns to it. Told how often to try, it waits and goes on. `own` is what the person's environment already
+/// lays over, which stays as they set it.
+fn grok_config(own: Option<&str>) -> String {
+    let mut config = own.and_then(|own| serde_json::from_str::<Value>(own).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if !config["models"].is_object() {
+        config["models"] = json!({});
+    }
+    if config["models"].get("rate_limit_retry_threshold").is_none() {
+        config["models"]["rate_limit_retry_threshold"] = json!(GROK_RATE_LIMIT_ATTEMPTS);
+    }
+    config.to_string()
+}
+
+/// A CLI's command for a turn, with what the CLI is told beside its arguments.
+fn turn_command(paths: &Paths, program: &Path, provider: ProviderId) -> Command {
+    let mut command = paths.command(program);
+    if provider == ProviderId::Grok {
+        command.env(GROK_CONFIG, grok_config(std::env::var(GROK_CONFIG).ok().as_deref()));
+    }
+    command
+}
+
 /// Runs one turn to its end. `heard` gets what the agent is doing as it goes, each thing it did, and what its CLI says of
 /// its limits.
 pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) -> Result<Reply, String> {
@@ -2007,7 +2037,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         return Err(format!("The folder {} is not there.", turn.folder.display()));
     }
     let (arguments, stdin_payload) = arguments(&turn)?;
-    let mut command = paths.command(&program);
+    let mut command = turn_command(paths, &program, turn.provider);
     command.args(arguments).current_dir(turn.folder);
     if let Some(bridge) = turn.bridge {
         command
@@ -2082,7 +2112,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
         ProviderId::Claude | ProviderId::Grok => {
             let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None };
             let (arguments, stdin_payload) = arguments(&turn)?;
-            let mut command = paths.command(&program);
+            let mut command = turn_command(paths, &program, provider);
             command
                 .args(arguments)
                 .current_dir(folder)
@@ -2718,6 +2748,20 @@ mod tests {
         assert_eq!(seconds_of("2001-09-08T20:16:40-05:30"), Some(1_000_000_000));
         assert_eq!(seconds_of("2024-02-29T12:00:00Z"), Some(1_709_208_000));
         assert_eq!(seconds_of("next week"), None);
+    }
+
+    /// Grok Build 1.0.106 ended a turn at its second 429 in a row until `models.rate_limit_retry_threshold` was set:
+    /// five turns started at once lost two without it and none with it.
+    #[test]
+    fn grok_is_told_to_wait_out_rate_limits() {
+        assert_eq!(grok_config(None), r#"{"models":{"rate_limit_retry_threshold":15}}"#);
+        assert_eq!(grok_config(Some("")), grok_config(None));
+        assert_eq!(grok_config(Some("not json")), grok_config(None));
+        assert_eq!(grok_config(Some("[1]")), grok_config(None));
+        let kept: Value = serde_json::from_str(&grok_config(Some(r#"{"features":{"x":true},"models":{"default_reasoning_effort":"high"}}"#))).unwrap();
+        assert_eq!(kept, json!({"features": {"x": true}, "models": {"default_reasoning_effort": "high", "rate_limit_retry_threshold": 15}}));
+        let own: Value = serde_json::from_str(&grok_config(Some(r#"{"models":{"rate_limit_retry_threshold":3}}"#))).unwrap();
+        assert_eq!(own["models"]["rate_limit_retry_threshold"], 3);
     }
 
     #[test]

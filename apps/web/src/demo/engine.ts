@@ -138,7 +138,7 @@ export class Engine {
       ? {used: 0, window: 200_000, cached: 0, compacting: false, hasSession: false}
       : null;
     return {id: item.id, folderId: item.folderId, name: item.name, team: item.team, working: item.working, unread: item.unread,
-      waiting: item.waiting, repliedAt: item.repliedAt, context, landing: item.landing ?? null, isolated: item.isolated ?? null};
+      waiting: item.waiting, repliedAt: item.repliedAt, context, landing: item.landing ?? null};
   }
 
   private snapshot(): Snapshot {
@@ -178,7 +178,7 @@ export class Engine {
   }
 
   private add(id: string, folderId: string, name: string, team: Team): Kept {
-    const kept: Kept = {id, folderId, name, team, working: false, unread: 0, waiting: null, repliedAt: null, landing: null, isolated: null,
+    const kept: Kept = {id, folderId, name, team, working: false, unread: 0, waiting: null, repliedAt: null, landing: null,
       messages: [], steps: [], activity: new Map(), seq: 0, timers: [], run: null, queue: [], next: null};
     this.workstreams.push(kept);
     return kept;
@@ -405,14 +405,6 @@ export class Engine {
           kept.landing = {...kept.landing, status: nextStatus, error: null};
           this.changed();
         }
-        return this.view(kept);
-      }
-      case 'workstreams.setIsolation': {
-        const {id, isolated} = params as Methods['workstreams.setIsolation']['params'];
-        const kept = this.find(id);
-        if (kept.working) throw new Error('Wait for the team to finish before changing workspace isolation.');
-        kept.isolated = isolated;
-        this.changed();
         return this.view(kept);
       }
       case 'workstreams.setDraft': {

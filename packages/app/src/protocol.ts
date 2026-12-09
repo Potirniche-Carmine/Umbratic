@@ -277,8 +277,6 @@ export type Workstream = {
   context?: ContextUsage | null;
   /** Pending or completed end-of-task landing card for branch changes. */
   landing?: Landing | null;
-  /** Optional per-workstream worktree override (`null` follows `settings.worktrees`). */
-  isolated?: boolean | null;
 };
 
 export type Theme = 'system' | 'light' | 'dark';
@@ -429,6 +427,8 @@ export type Activity = {
   working: boolean;
   /** A few words: "Thinking", "Running npm test", "Editing src/app.ts". Empty when idle. */
   note: string;
+  /** Who is at work, for an agent with no seat on the team: a subagent, which no message names until it reports. */
+  author?: Author | null;
 };
 
 export type BrowseEntry = {name: string; path: string; folder: boolean};
@@ -501,8 +501,6 @@ export type Methods = {
   'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
   /** Applies, pushes, or keeps separate a workstream's branch changes in plain English. */
   'workstreams.land': {params: {id: string; action: LandingAction}; result: Workstream};
-  /** Sets or clears a workstream's per-workstream worktree isolation override (`null` follows `settings.worktrees`). */
-  'workstreams.setIsolation': {params: {id: string; isolated: boolean | null}; result: Workstream};
   /** Saves or clears a workstream's unsent composer draft without broadcasting a snapshot. */
   'workstreams.setDraft': {params: {id: string; body: string}; result: null};
   /** Compacts the workstream lead's CLI session using its CLI's own compaction command. */
@@ -514,8 +512,8 @@ export type Methods = {
   'workstreams.open': {params: {id: string; includeLast?: boolean; setCurrent?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
   /** Everything one agent did in a run, oldest first. Optional `limit` and `beforeId` fetch the newest page cleanly. */
   'steps': {params: {workstreamId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
-  /** Subscribes this window to live `step` events for one open agent log, or `{}` to silence step traffic when none is open. */
-  'steps.watch': {params: {workstreamId?: string; runId?: string; handle?: string}; result: null};
+  /** Subscribes this window to live `step` events for the agent logs it has open, and to none of them with no targets. */
+  'steps.watch': {params: {targets?: {workstreamId: string; runId: string; handle: string}[]}; result: null};
   /** Marks it read, for replies that arrive while it is on screen. */
   'workstreams.read': {params: {id: string}; result: null};
   /** The person writes in a workstream: to its lead, whoever the message names. */

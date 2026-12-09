@@ -70,8 +70,6 @@ pub struct StoredWorkstream {
     pub base_branch: Option<String>,
     /// Initial commit SHA when the workstream branched.
     pub base_commit: Option<String>,
-    /// Optional per-workstream worktree override: `None` follows `settings.worktrees`.
-    pub isolated: Option<bool>,
     /// Pending or completed end-of-task landing summary.
     pub landing: Option<Landing>,
     /// Highest message `seq` before the latest manual `New session` or auto-topic reset.
@@ -123,7 +121,7 @@ macro_rules! workstream_select {
            r.kind, r.at,
            case when exists (select 1 from messages u where u.workstream_id = w.id and u.main = 1 and u.sender = 'user' and u.seq > r.seq)
              then null else r.body end,
-           w.draft, w.branch, w.base_branch, w.base_commit, w.isolated, w.landing, w.session_boundary_seq
+           w.draft, w.branch, w.base_branch, w.base_commit, w.landing, w.session_boundary_seq
          from workstreams w left join messages r on r.rowid =
            (select m.rowid from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' order by m.seq desc limit 1)"
     };
@@ -144,7 +142,6 @@ struct WorkstreamRow {
     branch: Option<String>,
     base_branch: Option<String>,
     base_commit: Option<String>,
-    isolated: Option<i64>,
     landing: Option<String>,
     session_boundary_seq: i64,
 }
@@ -377,7 +374,7 @@ impl Store {
                         .map_err(failed)?;
                     cols
                 };
-                for (col, ty) in [("branch", "text"), ("base_branch", "text"), ("base_commit", "text"), ("isolated", "integer")] {
+                for (col, ty) in [("branch", "text"), ("base_branch", "text"), ("base_commit", "text")] {
                     if !existing_cols.contains(col) {
                         db.execute_batch(&format!("alter table workstreams add column {col} {ty}")).map_err(failed)?;
                     }
@@ -565,14 +562,13 @@ impl Store {
             branch: row.get(9)?,
             base_branch: row.get(10)?,
             base_commit: row.get(11)?,
-            isolated: row.get(12)?,
-            landing: row.get(13)?,
-            session_boundary_seq: row.get(14)?,
+            landing: row.get(12)?,
+            session_boundary_seq: row.get(13)?,
         })
     }
 
     fn workstream_from(row: WorkstreamRow) -> Result<StoredWorkstream> {
-        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, isolated, landing, session_boundary_seq } =
+        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, landing, session_boundary_seq } =
             row;
         let team = serde_json::from_str(&team).map_err(|_| format!("The team of the workstream {name} could not be read."))?;
         // Written back to, a reply waits on nobody: then its words are not read.
@@ -589,7 +585,6 @@ impl Store {
             branch,
             base_branch,
             base_commit,
-            isolated: isolated.map(|v| v != 0),
             landing: landing.and_then(|raw| serde_json::from_str(&raw).ok()),
             session_boundary_seq,
         })
@@ -867,27 +862,6 @@ impl Store {
             let snap = Arc::make_mut(cached);
             if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
                 ws.landing = landing.cloned();
-            } else {
-                inner.snapshot = None;
-            }
-        }
-        Ok(())
-    }
-
-    /// Persists or clears a workstream's explicit worktree isolation override (`None` follows global `settings.worktrees`).
-    pub fn set_workstream_isolated(&self, id: &str, isolated: Option<bool>) -> Result<()> {
-        let raw = isolated.map(|value| if value { 1i64 } else { 0i64 });
-        let mut inner = self.lock();
-        inner
-            .db
-            .prepare_cached("update workstreams set isolated = ?2 where id = ?1")
-            .map_err(failed)?
-            .execute(params![id, raw])
-            .map_err(failed)?;
-        if let Some(cached) = inner.snapshot.as_mut() {
-            let snap = Arc::make_mut(cached);
-            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
-                ws.isolated = isolated;
             } else {
                 inner.snapshot = None;
             }
@@ -1854,7 +1828,6 @@ mod tests {
         assert_eq!(snap0.workstreams[0].branch, None);
         assert_eq!(snap0.workstreams[0].base_branch, None);
         assert_eq!(snap0.workstreams[0].base_commit, None);
-        assert_eq!(snap0.workstreams[0].isolated, None);
 
         store.set_workstream_git("w1", "umbratic/default", "release/1.2", "deadbeef").unwrap();
         let ws = store.workstream("w1").unwrap();
@@ -1931,25 +1904,6 @@ mod tests {
         store.set_workstream_landing("w1", None).unwrap();
         assert_eq!(store.workstream("w1").unwrap().landing, None);
         assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].landing, None);
-    }
-
-    #[test]
-    fn persists_workstream_isolation_override() {
-        let data = tempfile::tempdir().unwrap();
-        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
-        let folder = store.add_folder("repo", "/tmp/repo").unwrap();
-        let ws = store.add_workstream(&folder.id, "Default", &crate::auto::first(&[], crate::model::Access::Auto)).unwrap();
-
-        assert_eq!(store.workstream(&ws).unwrap().isolated, None);
-        store.set_workstream_isolated(&ws, Some(false)).unwrap();
-        assert_eq!(store.workstream(&ws).unwrap().isolated, Some(false));
-        assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].isolated, Some(false));
-
-        store.set_workstream_isolated(&ws, Some(true)).unwrap();
-        assert_eq!(store.workstream(&ws).unwrap().isolated, Some(true));
-
-        store.set_workstream_isolated(&ws, None).unwrap();
-        assert_eq!(store.workstream(&ws).unwrap().isolated, None);
     }
 
     #[test]

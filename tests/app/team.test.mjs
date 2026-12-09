@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, roleLabel, seatOn, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, roleLabel, seatOn, seatOnModel, subagentsAtWork, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
@@ -50,6 +50,13 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'}, providers), []);
   assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt', effort: 'default'}, providers), []);
   assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'opus', effort: 'medium'});
+  // Picking a model, on the same CLI or another, keeps the effort when the model takes it and else takes a concrete one.
+  assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'high'}, 'claude', 'haiku', providers), {provider: 'claude', model: 'haiku', effort: 'high'});
+  assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'max'}, 'codex', 'gpt-6.2-sol', providers), {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium'});
+  assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'max'}, 'antigravity', 'gemini-4-plain', providers), {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'});
+  assert.equal(modelLabel({id: 'opus', label: 'Opus 5.5', efforts: []}), 'Opus 5.5');
+  assert.equal(modelLabel({id: 'grok-4.7', label: 'grok-4.7', efforts: []}), 'Grok 4.7');
+  assert.equal(modelLabel({id: 'grok-4.7-fast', label: '', efforts: []}), 'Grok 4.7 Fast');
   assert.equal(agentModelName({...agent('lead', 'lead', 'claude', 'opus', 'xhigh'), name: 'Claude'}, providers), 'Claude Opus 5.5');
   assert.equal(agentModelName({...agent('worker-1', 'worker', 'antigravity', 'gemini-4-hydrogen', 'high'), name: 'Antigravity'}, providers), 'Gemini 4 Hydrogen');
   assert.equal(agentModelName({...agent('worker-2', 'worker', 'antigravity', 'default', 'default'), name: 'Antigravity'}, []), 'Gemini');
@@ -57,6 +64,10 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.equal(agentModelName({...agent('reviewer', 'reviewer', 'grok', 'grok-4.7', 'medium'), name: 'Grok'}, providers), 'Grok 4.7');
   assert.equal(authorModelName({role: 'lead', name: 'Claude', provider: 'claude'}, 'lead', team.agents, providers), 'Claude Fable');
   assert.equal(authorModelName({role: 'worker', name: 'Antigravity', provider: 'antigravity'}, 'worker-2', team.agents, providers), 'Gemini 4 Neon');
+  // An agent with no seat on the team, as a Direct agent's subagent, is named by the model it ran on.
+  assert.equal(authorModelName({role: 'worker', name: 'Grok Build', provider: 'grok', model: 'grok-4.7'}, 'subagent-1', [team.agents[0]], providers), 'Grok 4.7');
+  assert.equal(authorModelName({role: 'worker', name: 'Codex', provider: 'codex', model: 'gpt-6.2-sol'}, 'subagent-2', [team.agents[0]], providers), 'GPT-6.2 Sol');
+  assert.equal(authorModelName({role: 'worker', name: 'Grok Build', provider: 'grok', model: 'default'}, 'subagent-3', [team.agents[0]], []), 'Grok Build');
   assert.equal(agentEffortLabel({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Extra high');
   assert.equal(agentEffortLabel({...agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), name: 'Antigravity'}, providers), null);
   assert.equal(agentSummary({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Claude Fable Extra');
@@ -112,7 +123,40 @@ test('agentStatus abstracts raw tool notes into clean workflow states', () => {
   assert.deepEqual(agentStatus(reviewer, [msg('worker-1', ['reviewer'], 'report', 'Ready')], {}, true, null), {text: 'Waiting…', active: false});
   assert.deepEqual(agentStatus(reviewer, [msg('reviewer', ['worker-1'], 'review', 'Good', {verdict: 'pass'})], {}, false, null), {text: 'Done', active: false});
   assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'message', 'All done', {main: true})], {}, false, null), {text: 'Done', active: false});
+  // A subagent has no seat: its handle and a worker's role say how it stands.
+  const subagent = {handle: 'subagent-1', role: 'worker'};
+  assert.deepEqual(agentStatus(subagent, [msg('lead', ['subagent-1'], 'task', 'Look it up')], {'subagent-1': active('subagent-1', 'Working on research…')}, true, null), {text: 'Working…', active: true});
+  assert.deepEqual(agentStatus(subagent, [msg('lead', ['subagent-1'], 'task', 'Look it up'), msg('subagent-1', ['lead'], 'report', 'Found it')], {}, true, null), {text: 'Done', active: false});
+  assert.deepEqual(agentStatus(subagent, [msg('lead', ['subagent-1'], 'task', 'Look it up'), msg('subagent-1', ['lead'], 'error', 'Too many requests')], {}, true, null), {text: 'Could not finish', active: false});
   assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'error', 'Stopped.', {main: true})], {}, false, null), {text: 'Stopped', active: false});
   assert.equal(roleLabel('subagent-1'), 'Subagent 1');
   assert.equal(roleLabel('subagent-12'), 'Subagent 12');
+});
+
+test('the subagents at work are the ones the message box offers to write to', () => {
+  const grok = {name: 'Grok Build', role: 'worker', provider: 'grok', model: 'grok-4.7'};
+  const doing = (handle, working, author) => ({workstreamId: 'w1', handle, working, note: '', ...(author ? {author} : null)});
+  const atWork = subagentsAtWork({
+    lead: doing('lead', true),
+    'subagent-10': doing('subagent-10', true, grok),
+    'subagent-2': doing('subagent-2', true, {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt-6.2-sol'}),
+    'subagent-1': doing('subagent-1', false, grok),
+    'worker-1': doing('worker-1', true),
+    'subagent-3': doing('subagent-3', true),
+  }, providers);
+  // In the order they were started, each by the model it runs on; one whose model is not known yet by its number.
+  assert.deepEqual(atWork, [
+    {handle: 'subagent-2', number: '2', provider: 'codex', name: 'GPT-6.2 Sol'},
+    {handle: 'subagent-3', number: '3', provider: null, name: 'Subagent 3'},
+    {handle: 'subagent-10', number: '10', provider: 'grok', name: 'Grok 4.7'},
+  ]);
+  assert.deepEqual(subagentsAtWork({}, providers), []);
+  // What is typed after the @ narrows them by handle, number or model name.
+  const handles = typed => mentionsFor(atWork, typed).map(item => item.handle);
+  assert.deepEqual(handles(''), ['subagent-2', 'subagent-3', 'subagent-10']);
+  assert.deepEqual(handles('Sub'), ['subagent-2', 'subagent-3', 'subagent-10']);
+  assert.deepEqual(handles('subagent-1'), ['subagent-10']);
+  assert.deepEqual(handles('3'), ['subagent-3']);
+  assert.deepEqual(handles('gro'), ['subagent-10']);
+  assert.deepEqual(handles('nobody'), []);
 });

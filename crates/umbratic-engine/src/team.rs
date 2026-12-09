@@ -11,7 +11,8 @@ use crate::model::{Agent, MessageKind, ReviewCadence, Role, Verdict, Waiting, LE
 pub const DELEGATION_ROUNDS: usize = 8;
 
 /// The person's `@`-mention handle: the first word of their display name (stripped to handle characters), or `"You"`.
-/// Falls back to `"You"` if empty or if it would collide with a teammate handle (`lead`, `reviewer`, `worker-*`).
+/// Falls back to `"You"` if empty or if it would collide with a teammate handle (`lead`, `reviewer`, `worker-*`,
+/// `subagent-*`).
 pub fn user_handle(user_name: &str) -> String {
     let first = user_name.split_whitespace().next().unwrap_or("");
     let cleaned: String = first
@@ -20,7 +21,7 @@ pub fn user_handle(user_name: &str) -> String {
         .filter(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
         .collect();
     let lower = cleaned.to_ascii_lowercase();
-    let collides = lower == LEAD || lower == REVIEWER || lower.starts_with("worker-");
+    let collides = lower == LEAD || lower == REVIEWER || lower.starts_with("worker-") || lower.starts_with("subagent-");
     if !collides && cleaned.chars().next().is_some_and(char::is_alphabetic) {
         cleaned
     } else {
@@ -201,6 +202,24 @@ pub fn subagent_brief(handle: &str, folder: &str, isolated: bool, read_only: boo
     format!(
         "{workspace}\n\n\
          Do not invent `@handle` delegations or spawn nested subagents. Focus strictly on the task below."
+    )
+}
+
+/// The subagent a message is written to: the `@subagent-N` it opens with. One named further on is only spoken of.
+pub fn addressed(body: &str) -> Option<String> {
+    let word = body.trim_start().strip_prefix('@')?;
+    let end = word.find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '-'))).unwrap_or(word.len());
+    let handle = word[..end].to_ascii_lowercase();
+    let number = handle.strip_prefix("subagent-")?;
+    (!number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())).then_some(handle)
+}
+
+/// What a subagent is told of what the person wrote to it while it worked: its next turn, in the same session.
+pub fn subagent_followup_prompt(messages: &[String]) -> String {
+    format!(
+        "While you were working, the person wrote to you directly:\n\n{}\n\n\
+         Act on it within your task, then summarize what you changed or found because of it.",
+        messages.join("\n\n")
     )
 }
 
@@ -604,6 +623,21 @@ mod tests {
         assert_eq!(user_handle("lead"), "You");
         assert_eq!(user_handle("Reviewer"), "You");
         assert_eq!(user_handle("worker-1"), "You");
+        assert_eq!(user_handle("Subagent-2"), "You");
+    }
+
+    #[test]
+    fn a_message_is_written_to_the_subagent_it_opens_with() {
+        assert_eq!(addressed("@subagent-1 use blue").as_deref(), Some("subagent-1"));
+        assert_eq!(addressed("  @Subagent-12, and add a test").as_deref(), Some("subagent-12"));
+        assert_eq!(addressed("@subagent-3").as_deref(), Some("subagent-3"));
+        // One spoken of further on, a teammate of another kind, and a name that only starts like one are not it.
+        assert_eq!(addressed("What is @subagent-1 doing?"), None);
+        assert_eq!(addressed("@worker-1 use blue"), None);
+        assert_eq!(addressed("@subagent- use blue"), None);
+        assert_eq!(addressed("@subagent-1x use blue"), None);
+        assert_eq!(addressed("subagent-1 use blue"), None);
+        assert!(subagent_followup_prompt(&["@subagent-1 use blue".to_owned()]).contains("\n\n@subagent-1 use blue\n\n"));
     }
 
     /// What one agent reads says nothing of who the others are: no CLI, no model, no maker, no effort.

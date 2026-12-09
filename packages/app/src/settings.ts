@@ -1,4 +1,4 @@
-import type {LandingMode, ReviewCadence, Settings, Team, Workstream} from './protocol';
+import type {LandingMode, ReviewCadence, Settings, Team} from './protocol';
 import {teamMode} from './team';
 
 export const REVIEW_CADENCES: {id: ReviewCadence; label: string; means: string}[] = [
@@ -29,14 +29,6 @@ export function formatCopyIgnored(list: string[]): string {
   return list.join(', ');
 }
 
-export function effectiveIsolation(workstream: Pick<Workstream, 'isolated'>, settings: Pick<Settings, 'worktrees'>): boolean {
-  return workstream.isolated ?? settings.worktrees;
-}
-
-export function isolationOverride(next: boolean, defaultIsolated: boolean): boolean | null {
-  return next === defaultIsolated ? null : next;
-}
-
 export function showContextRing(
   settings: Pick<Settings, 'expert' | 'showContext'>,
   team?: Pick<Team, 'auto' | 'mode'> | null,
@@ -48,10 +40,9 @@ export function showContextRing(
 export function teamEditorCapabilities(
   expert: boolean,
   team: Pick<Team, 'auto' | 'mode'>,
-): {showModeSwitch: boolean; showAccess: boolean; showIsolation: boolean} {
+): {showModeSwitch: boolean; showAccess: boolean} {
   return {
     showModeSwitch: expert || teamMode(team) !== 'auto',
     showAccess: expert,
-    showIsolation: expert,
   };
 }
