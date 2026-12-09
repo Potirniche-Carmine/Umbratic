@@ -21,7 +21,7 @@ const MAX_MESSAGE_CACHE = 8;
 const MAX_STEP_CACHE = 48;
 
 export type CachedSteps = {steps: Step[]; hasMore: boolean};
-export type StepWatchTarget = {runId: string; handle: string} | null;
+export type StepWatchTarget = {runId: string; handle: string};
 
 function mergeMessages(base: Message[], extras: Message[]): Message[] {
   if (!extras.length) return base;
@@ -237,7 +237,6 @@ function sameWorkstream(a: Workstream, b: Workstream): boolean {
     && a.unread === b.unread
     && a.waiting === b.waiting
     && a.repliedAt === b.repliedAt
-    && (a.isolated ?? null) === (b.isolated ?? null)
     && sameContext(a.context, b.context)
     && sameLanding(a.landing, b.landing)
     && sameTeam(a.team, b.team);
@@ -377,8 +376,8 @@ export function useEngine(props: EngineProps | undefined) {
   const inFlightByIdRef = useRef<Map<string, Message[]>>(new Map());
   /** Bounded LRU cache of fetched agent step pages, keyed by `workstreamId:runId:handle`. */
   const stepsCacheRef = useRef<Map<string, CachedSteps>>(new Map());
-  /** Currently watched agent step stream on this socket, re-applied across reconnects. */
-  const watchedStepRef = useRef<{workstreamId: string; runId: string; handle: string} | null>(null);
+  /** The agent logs on screen, whose live steps this socket hears: counted, as the chat and the panel can show one log at once, and re-applied across reconnects. */
+  const watchedStepsRef = useRef<Map<string, {target: {workstreamId: string; runId: string; handle: string}; count: number}>>(new Map());
 
   const isPaneOpen = (id: string) => id === openRef.current || id === secondaryRef.current;
 
@@ -625,7 +624,7 @@ export function useEngine(props: EngineProps | undefined) {
       stepsCacheRef.current.clear();
       setReloads(count => count + 1);
       // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
-      engine.call('steps.watch', watchedStepRef.current ?? {}).catch(() => undefined);
+      engine.call('steps.watch', {targets: Array.from(watchedStepsRef.current.values(), entry => entry.target)}).catch(() => undefined);
       engine.call('snapshot', {}).then(result => {
         accept(result);
         if (shownPrimary && shownPrimary === openRef.current) loadWorkstream(shownPrimary, true);
@@ -782,14 +781,28 @@ export function useEngine(props: EngineProps | undefined) {
     },
     cachedSteps,
     cacheSteps,
-    /** Tells the engine which agent's live steps to stream to this socket (or none when null). */
-    watchSteps(target: StepWatchTarget, workstreamId?: string) {
+    /** Has the engine stream one agent log's live steps to this socket, until what it returns is called. */
+    watchSteps(target: StepWatchTarget, workstreamId?: string): () => void {
       const id = workstreamId ?? openRef.current;
-      const next = target && id ? {workstreamId: id, runId: target.runId, handle: target.handle} : null;
-      const prev = watchedStepRef.current;
-      if (prev?.workstreamId === next?.workstreamId && prev?.runId === next?.runId && prev?.handle === next?.handle) return;
-      watchedStepRef.current = next;
-      if (engine) engine.call('steps.watch', next ?? {}).catch(() => undefined);
+      if (!id) return () => undefined;
+      const watched = watchedStepsRef.current;
+      const key = stepCacheKey(id, target.runId, target.handle);
+      const tell = () => { engine?.call('steps.watch', {targets: Array.from(watched.values(), entry => entry.target)}).catch(() => undefined); };
+      const entry = watched.get(key);
+      if (entry) entry.count++;
+      else {
+        watched.set(key, {target: {workstreamId: id, runId: target.runId, handle: target.handle}, count: 1});
+        tell();
+      }
+      let watching = true;
+      return () => {
+        if (!watching) return;
+        watching = false;
+        const now = watched.get(key);
+        if (!now || --now.count > 0) return;
+        watched.delete(key);
+        tell();
+      };
     },
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
@@ -850,12 +863,6 @@ export function useEngine(props: EngineProps | undefined) {
     },
     land(id: string, action: LandingAction) {
       return call('workstreams.land', {id, action}).then(ws => { acceptWorkstream(ws); return ws; }, cause => { fail(cause); throw cause; });
-    },
-    setIsolation(id: string, isolated: boolean | null) {
-      call('workstreams.setIsolation', {id, isolated}).then(
-        updated => acceptWorkstream(updated),
-        cause => setTeamError(cause instanceof Error ? cause.message : String(cause)),
-      );
     },
     async addFolder(path: string) {
       try {

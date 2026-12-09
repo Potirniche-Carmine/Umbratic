@@ -93,8 +93,8 @@ async fn talk(door: Door, socket: WebSocket) {
     // Events are for a window that has shown it holds the key: it starts hearing them with its first request.
     let mut events: Option<tokio::sync::broadcast::Receiver<BroadcastEvent>> = None;
     // Per-connection step filter set by `steps.watch`: `None` forwards all steps (default for legacy callers/tests),
-    // `Some(None)` drops step frames while no agent log is open, `Some(Some(target))` forwards only matching steps.
-    let mut step_filter: Option<Option<(String, String, String)>> = None;
+    // and a list forwards only the steps of the agent logs it names, which is none while no log is open.
+    let mut step_filter: Option<Vec<(String, String, String)>> = None;
     let (answered, mut answers) = mpsc::unbounded_channel::<String>();
     loop {
         let heard = async {
@@ -106,11 +106,9 @@ async fn talk(door: Door, socket: WebSocket) {
         let line = tokio::select! {
             event = heard => match event {
                 Ok(event) => {
-                    if let Some(ref target) = event.step {
-                        match &step_filter {
-                            Some(None) => continue,
-                            Some(Some(wanted)) if wanted != target => continue,
-                            _ => {}
+                    if let (Some(target), Some(wanted)) = (&event.step, &step_filter) {
+                        if !wanted.contains(target) {
+                            continue;
                         }
                     }
                     event.line.as_ref().clone()
@@ -128,13 +126,7 @@ async fn talk(door: Door, socket: WebSocket) {
                     events.get_or_insert_with(|| engine.events());
                     let method = request["method"].as_str().unwrap_or_default();
                     if method == "steps.watch" {
-                        let params = &request["params"];
-                        let target = params["workstreamId"]
-                            .as_str()
-                            .zip(params["runId"].as_str())
-                            .zip(params["handle"].as_str())
-                            .map(|((ws, run), handle)| (ws.to_owned(), run.to_owned(), handle.to_owned()));
-                        step_filter = Some(target);
+                        step_filter = Some(watched(&request["params"]["targets"]));
                         let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
                         if out.send(Message::Text(sealer.seal(&reply).into())).await.is_err() {
                             break;
@@ -161,9 +153,28 @@ async fn talk(door: Door, socket: WebSocket) {
     }
 }
 
+/// The agent logs a window asks to hear the steps of: each a workstream, a run in it and an agent's handle.
+fn watched(targets: &Value) -> Vec<(String, String, String)> {
+    let target = |target: &Value| Some((target["workstreamId"].as_str()?.to_owned(), target["runId"].as_str()?.to_owned(), target["handle"].as_str()?.to_owned()));
+    targets.as_array().map(|targets| targets.iter().filter_map(target).collect()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_hears_the_steps_of_the_logs_it_has_open() {
+        let targets = json!([
+            {"workstreamId": "w1", "runId": "r1", "handle": "lead"},
+            {"workstreamId": "w1", "runId": "r1", "handle": "subagent-2"},
+            {"workstreamId": "w2", "runId": "r9"},
+        ]);
+        let step = |workstream: &str, run: &str, handle: &str| (workstream.to_owned(), run.to_owned(), handle.to_owned());
+        assert_eq!(watched(&targets), [step("w1", "r1", "lead"), step("w1", "r1", "subagent-2")]);
+        assert!(watched(&json!([])).is_empty());
+        assert!(watched(&Value::Null).is_empty());
+    }
 
     #[test]
     fn only_this_computers_pages_may_connect() {

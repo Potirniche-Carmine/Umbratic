@@ -418,8 +418,6 @@ pub struct Workstream {
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub isolated: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -720,6 +718,9 @@ pub struct Activity {
     pub handle: String,
     pub working: bool,
     pub note: String,
+    /// Who is at work, for an agent with no seat on the team: a subagent, which no message names until it reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<Author>,
 }
 
 #[derive(Clone, Debug, Serialize)]

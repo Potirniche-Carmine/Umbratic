@@ -28,10 +28,11 @@ import {Sidebar, SIDEBAR_WIDTH, StatusDot} from './Sidebar';
 import {applyDropToSplit, clampSplitRatio, closeSplitPane, DEFAULT_SPLIT_RATIO, dropSideForPoint, pickSplitTarget, type Pane, type SplitRect, type SplitSide} from './split';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
-import {teamMode} from './team';
+import {subagentsAtWork, teamMode} from './team';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
-import {DEFAULT_SETTINGS, useEngine, type EngineProps} from './useEngine';
+import {DEFAULT_SETTINGS, useEngine, type Actions, type EngineProps} from './useEngine';
+import type {StepsSource} from './Work';
 
 type DialogState =
   | {kind: 'newWorkstream'; split?: boolean}
@@ -148,6 +149,7 @@ type ChatPaneProps = {
   runs: Run[];
   loading: boolean;
   activity: Record<string, Activity>;
+  steps: StepsSource;
   context: ContextUsage | null;
   providers: Provider[];
   settings: Settings;
@@ -164,7 +166,6 @@ type ChatPaneProps = {
   onStop: (workstreamId: string) => void;
   onLand: (workstreamId: string, action: LandingAction) => Promise<unknown>;
   onSetTeam: (workstreamId: string, team: TeamChoice) => void;
-  onSetIsolation: (workstreamId: string, isolated: boolean | null) => void;
   onCompact: (workstreamId: string) => void;
   onNewSession: (workstreamId: string) => void;
   onOpenThreads: (pane: Pane, runId: string) => void;
@@ -182,9 +183,9 @@ type ChatPaneProps = {
 
 /** One chat + composer pane. In single view it renders with zero header chrome; in split view it adds a quiet header bar. */
 const ChatPane = memo(function ChatPane({
-  pane, flex = 1, split, active, workstream, folder, folderPrefix, messages, runs, loading, activity, context,
+  pane, flex = 1, split, active, workstream, folder, folderPrefix, messages, runs, loading, activity, steps, context,
   providers, settings, paused, autoFocus, tips, extensionsByProvider, error, teamError, composerRef,
-  onActivate, onClosePane, onSend, onStop, onLand, onSetTeam, onSetIsolation, onCompact, onNewSession,
+  onActivate, onClosePane, onSend, onStop, onLand, onSetTeam, onCompact, onNewSession,
   onOpenThreads, onOpenAgent, onOpenFile, onReadImage, onPickFile, onPickFolder,
   onEnsureLeadActions, onSaveWidth, onTeamEditor, onClearTeamError, onDismissError,
 }: ChatPaneProps) {
@@ -196,6 +197,10 @@ const ChatPane = memo(function ChatPane({
   const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
   const direct = teamMode(workstream.team) === 'direct';
   const stateDot = dot(workstream);
+  // The subagents at work, the same list for as long as they are the same ones: what each is doing changes all the time.
+  const atWork = subagentsAtWork(activity, providers);
+  const atWorkKey = atWork.map(item => `${item.handle} ${item.provider} ${item.name}`).join('\n');
+  const mentions = useMemo(() => atWork, [atWorkKey]);
 
   const activate = useCallback(() => onActivate(pane), [onActivate, pane]);
   const closePane = useCallback(() => onClosePane(pane), [onClosePane, pane]);
@@ -203,7 +208,6 @@ const ChatPane = memo(function ChatPane({
   const stop = useCallback(() => onStop(wsId), [onStop, wsId]);
   const land = useCallback((action: LandingAction) => onLand(wsId, action), [onLand, wsId]);
   const setTeam = useCallback((team: TeamChoice) => onSetTeam(wsId, team), [onSetTeam, wsId]);
-  const setIsolation = useCallback((isolated: boolean | null) => onSetIsolation(wsId, isolated), [onSetIsolation, wsId]);
   const compact = useCallback(() => onCompact(wsId), [onCompact, wsId]);
   const newSession = useCallback(() => onNewSession(wsId), [onNewSession, wsId]);
   const openThreads = useCallback((runId: string) => onOpenThreads(pane, runId), [onOpenThreads, pane]);
@@ -234,7 +238,7 @@ const ChatPane = memo(function ChatPane({
       </Hoverable>
     </View> : null}
     <Chat workstreamId={wsId} working={workstream.working} agents={workstream.team.agents} messages={messages} runs={runs}
-      landing={workstream.landing} providers={providers} activity={activity} userName={settings.userName} direct={direct} paused={paused} loading={loading}
+      landing={workstream.landing} providers={providers} activity={activity} steps={steps} userName={settings.userName} direct={direct} paused={paused} loading={loading}
       onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={onReadImage} />
     {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
     {active && error ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
@@ -243,9 +247,9 @@ const ChatPane = memo(function ChatPane({
     <Composer ref={composerRef} key={wsId} workstream={workstream} context={context} providers={providers}
       sendWithEnter={settings.sendWithEnter} autoFocus={autoFocus}
       savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
-      tips={tips} leadActions={leadActions} onEnsureLeadActions={ensureLeadActions}
+      tips={tips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={ensureLeadActions}
       onSend={send} onStop={stop} onSetTeam={setTeam} onTeamEditor={teamEditor} onFocus={activate}
-      expert={settings.expert} defaultIsolated={settings.worktrees} onSetIsolation={setIsolation}
+      expert={settings.expert}
       teamError={active ? teamError : null} onClearTeamError={onClearTeamError}
       showContext={showContextRing(settings, workstream.team)} onCompact={compact} onNewSession={newSession}
       onPickFile={pickFile} onPickFolder={pickFolder} />
@@ -292,6 +296,17 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
 }
 
 type NavEntry = {kind: 'home'} | {kind: 'workstream'; id: string};
+
+/** Where the steps of one workstream's agents come from. */
+function stepsOf(actions: Actions, workstreamId: string | undefined): StepsSource {
+  return {
+    load: (runId, handle, options) => actions.loadSteps(runId, handle, options, workstreamId),
+    listen: actions.onStep,
+    cached: (runId, handle) => actions.cachedSteps(runId, handle, workstreamId),
+    cache: (runId, handle, steps, hasMore) => actions.cacheSteps(runId, handle, steps, hasMore, workstreamId),
+    watch: target => actions.watchSteps(target, workstreamId),
+  };
+}
 const MAX_NAV_HISTORY = 50;
 
 function sameNav(a: NavEntry | undefined, b: NavEntry): boolean {
@@ -411,16 +426,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const activeRuns = effectiveActivePane === 'secondary' && secondaryWorkstream ? secondaryRuns : primaryRuns;
   const activeActivity = activeWorkstreamId ? (activityById[activeWorkstreamId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;
 
-  // A new source each time the active workstream or reconnect generation changes: an open log asks for its steps again.
-  const stepsSource = useMemo(() => ({
-    load: (runId: string, handle: string, options?: {limit?: number; beforeId?: number}) =>
-      actions.loadSteps(runId, handle, options, activeWorkstreamId ?? undefined),
-    listen: actions.onStep,
-    cached: (runId: string, handle: string) => actions.cachedSteps(runId, handle, activeWorkstreamId ?? undefined),
-    cache: (runId: string, handle: string, steps: Parameters<typeof actions.cacheSteps>[2], hasMore: boolean) =>
-      actions.cacheSteps(runId, handle, steps, hasMore, activeWorkstreamId ?? undefined),
-    watch: (target: Parameters<typeof actions.watchSteps>[0]) => actions.watchSteps(target, activeWorkstreamId ?? undefined),
-  }), [actions, reloads, activeWorkstreamId]);
+  // A workstream's steps, for its chat and for the panel beside it. A new source each time the workstream or reconnect
+  // generation changes: an open log asks for its steps again.
+  const primaryStepsId = workstream?.id;
+  const secondaryStepsId = secondaryWorkstream?.id;
+  const primarySteps = useMemo(() => stepsOf(actions, primaryStepsId), [actions, reloads, primaryStepsId]);
+  const secondarySteps = useMemo(() => stepsOf(actions, secondaryStepsId), [actions, reloads, secondaryStepsId]);
+  const stepsSource = effectiveActivePane === 'secondary' && secondaryWorkstream ? secondarySteps : primarySteps;
 
   const notice = status === 'reconnecting' ? 'Reconnecting…' : null;
   const close = useCallback(() => setDialog(null), []);
@@ -699,7 +711,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onStopInPane = useCallback((wsId: string) => actions.stop(wsId), [actions]);
   const onLandInPane = useCallback((wsId: string, action: LandingAction) => actions.land(wsId, action), [actions]);
   const onSetTeamInPane = useCallback((wsId: string, team: TeamChoice) => actions.setTeam(wsId, team), [actions]);
-  const onSetIsolationInPane = useCallback((wsId: string, isolated: boolean | null) => actions.setIsolation(wsId, isolated), [actions]);
   const onCompactInPane = useCallback((wsId: string) => actions.compactSession(wsId), [actions]);
   const onNewSessionInPane = useCallback((wsId: string) => actions.newSession(wsId), [actions]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
@@ -777,6 +788,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             runs={primaryRuns}
             loading={!!loadingById[workstream.id]}
             activity={activityById[workstream.id] ?? EMPTY_ACTIVITY}
+            steps={primarySteps}
             context={liveContexts[workstream.id] ?? workstream.context ?? null}
             providers={snapshot.providers}
             settings={settings}
@@ -793,7 +805,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onStop={onStopInPane}
             onLand={onLandInPane}
             onSetTeam={onSetTeamInPane}
-            onSetIsolation={onSetIsolationInPane}
             onCompact={onCompactInPane}
             onNewSession={onNewSessionInPane}
             onOpenThreads={openThreads}
@@ -822,6 +833,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
               runs={secondaryRuns}
               loading={!!loadingById[secondaryWorkstream.id]}
               activity={activityById[secondaryWorkstream.id] ?? EMPTY_ACTIVITY}
+              steps={secondarySteps}
               context={liveContexts[secondaryWorkstream.id] ?? secondaryWorkstream.context ?? null}
               providers={snapshot.providers}
               settings={settings}
@@ -838,7 +850,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
               onStop={onStopInPane}
               onLand={onLandInPane}
               onSetTeam={onSetTeamInPane}
-              onSetIsolation={onSetIsolationInPane}
               onCompact={onCompactInPane}
               onNewSession={onNewSessionInPane}
               onOpenThreads={openThreads}

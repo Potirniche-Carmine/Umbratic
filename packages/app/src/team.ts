@@ -37,6 +37,32 @@ export function roleLabel(handle: string): string {
   return handle;
 }
 
+/** A Direct agent's subagent, by its handle: `subagent-2` is number 2. */
+export const SUBAGENT = /^subagent-(\d+)$/;
+
+/** A subagent the person can write to from the message box. */
+export type Mention = {handle: string; provider: ProviderId | null; name: string; number: string};
+
+/** The subagents at work, in the order they were started: what opens with the handle of one is written to it. */
+export function subagentsAtWork(activity: Record<string, Activity>, providers: Provider[]): Mention[] {
+  const out: Mention[] = [];
+  for (const doing of Object.values(activity)) {
+    const number = doing.working ? SUBAGENT.exec(doing.handle)?.[1] : undefined;
+    if (!number) continue;
+    out.push({
+      handle: doing.handle, number, provider: doing.author?.provider ?? null,
+      name: doing.author ? authorModelName(doing.author, doing.handle, [], providers) : roleLabel(doing.handle),
+    });
+  }
+  return out.sort((a, b) => Number(a.number) - Number(b.number));
+}
+
+/** Those of `mentions` an unfinished `@name` could still become: by handle, by number, or by the model's name. */
+export function mentionsFor(mentions: Mention[], typed: string): Mention[] {
+  const query = typed.toLowerCase();
+  return query ? mentions.filter(item => item.handle.includes(query) || item.name.toLowerCase().includes(query)) : mentions;
+}
+
 /** The same tag for a message's author, which keeps only the role: workers are told apart by the handle. */
 export function authorLabel(author: Author, handle: string): string {
   return author.role === 'worker' ? roleLabel(handle) : author.role === 'reviewer' ? 'Reviewer' : 'Lead';
@@ -114,6 +140,18 @@ export function seatOn(provider: Provider): Seat {
   return {provider: provider.id, model: first?.id ?? '', effort: preferredEffort(first?.efforts ?? [])};
 }
 
+/** A seat moved to a model: it keeps its effort when that model takes it too, else takes a concrete default effort. */
+export function seatOnModel(seat: Seat, provider: ProviderId, model: string, providers: Provider[]): Seat {
+  const next = {provider, model, effort: seat.effort};
+  const efforts = effortsOf(next, providers);
+  return efforts.includes(seat.effort) ? next : {...next, effort: preferredEffort(efforts)};
+}
+
+/** A model's name where its CLI is named beside it: "Opus 5.5", "GPT-6.2 Sol", "Grok 4.7". */
+export function modelLabel(model: Model): string {
+  return formatModelSlug(model.label || model.id) || model.id;
+}
+
 /** The model a seat points to, resolving any legacy "default" to the provider's first listed model. */
 export function resolvedModel(seat: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): Model | undefined {
   const models = providers.find(provider => provider.id === seat.provider)?.models ?? [];
@@ -175,10 +213,8 @@ export function authorModelName(author: Author, handle: string, agents: Agent[],
   const seat = agents.find(agent => agent.handle === handle && agent.provider === author.provider)
     ?? agents.find(agent => agent.role === author.role && agent.provider === author.provider);
   if (seat) return agentModelName(seat, providers);
-  const firstModel = providers.find(provider => provider.id === author.provider)?.models[0];
-  if (firstModel) return agentModelName({provider: author.provider, model: firstModel.id, name: author.name}, providers);
-  if (author.provider === 'antigravity') return 'Gemini';
-  return author.name;
+  // No seat is its own: a subagent, or an agent of a team since changed. It is named by the model it ran on.
+  return agentModelName({provider: author.provider, model: author.model || DEFAULT, name: author.name}, providers);
 }
 
 /** Resolved effort word for an agent's seat (e.g. "High", "Extra high"), or null when the model has no effort setting. */
@@ -232,7 +268,7 @@ export function agentWorkingLabel(handle: string, leadWait?: string | null): str
  * workflow states ("Working…", "Reviewing…", "Waiting…", "Sent to review", "Done", etc.).
  */
 export function agentStatus(
-  agent: Agent,
+  agent: Pick<Agent, 'handle' | 'role'>,
   messages: Message[],
   activity: Record<string, Activity>,
   working: boolean,

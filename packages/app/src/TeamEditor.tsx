@@ -9,8 +9,8 @@ import {PopoverSheet, measure, type Rect} from './Menu';
 import {EASE_OUT, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {Auto, Provider, ProviderId, Seat, Team, TeamChoice, TeamMode} from './protocol';
-import {isolationOverride, teamEditorCapabilities} from './settings';
-import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice, teamMode} from './team';
+import {teamEditorCapabilities} from './settings';
+import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, modelLabel, preferredEffort, resolvedModel, seatOn, seatOnModel, teamChoice, teamMode} from './team';
 
 type Option = {id: string; label: string; disabled?: boolean; note?: string};
 
@@ -281,11 +281,8 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
     const provider = providers.find(item => item.id === id);
     if (provider) commit(seatOn(provider));
   }, [providers, commit]);
-  /** A seat on another model keeps its effort when that model takes it too, else chooses a concrete default effort. */
   const onModel = useCallback((model: string) => {
-    const next = {...seat, model};
-    const nextEfforts = effortsOf(next, providers);
-    commit(nextEfforts.includes(seat.effort) ? next : {...next, effort: preferredEffort(nextEfforts)});
+    commit(seatOnModel(seat, seat.provider, model, providers));
   }, [seat, providers, commit]);
   const onEffort = useCallback((effort: string) => {
     commit({...seat, model: activeModel, effort});
@@ -305,13 +302,58 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
   </View>;
 });
 
+/**
+ * The one agent of a Direct workstream: every model of every connected CLI at once, a row to a CLI, and under them the
+ * efforts the chosen model takes. A click chooses, with no menu to open first.
+ */
+const DirectPicker = memo(function DirectPicker({seat, providers, disabled, onSet}: {
+  seat: Seat; providers: Provider[]; disabled?: boolean; onSet: (seat: Seat) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const activeModel = resolvedModel(seat, providers)?.id ?? seat.model;
+  const efforts = useMemo(() => effortsOf(seat, providers), [seat, providers]);
+  const activeEffort = efforts.includes(seat.effort) ? seat.effort : preferredEffort(efforts);
+  const effortOptions = useMemo(() => efforts.map(effort => ({id: effort, label: effortLabel(effort)})), [efforts]);
+  return <View>
+    {providers.filter(provider => provider.signedIn && provider.models.length > 0).map(provider => (
+      <View key={provider.id} style={styles.pickRow}>
+        <View style={styles.pickWho}>
+          <Avatar provider={provider.id} size={20} />
+          <Text selectable={false} numberOfLines={1} style={styles.role}>{provider.agent}</Text>
+        </View>
+        <View accessibilityRole="radiogroup" accessibilityLabel={`${provider.agent} models`} style={styles.picks}>
+          {provider.models.map(model => {
+            const chosen = provider.id === seat.provider && model.id === activeModel;
+            return <Hoverable key={model.id} accessibilityRole="radio" accessibilityLabel={`${provider.agent} ${modelLabel(model)}`}
+              accessibilityState={{checked: chosen, disabled: !!disabled}} disabled={disabled}
+              onPress={() => { if (!chosen) onSet(seatOnModel(seat, provider.id, model.id, providers)); }}
+              style={({hovered, pressed}) => [
+                styles.pick,
+                chosen ? {backgroundColor: colors.menuSelected} : hovered && !disabled && {backgroundColor: colors.fill},
+                pressed && !disabled && {opacity: 0.75},
+                disabled && styles.disabled,
+              ]}>
+              <Text selectable={false} numberOfLines={1} style={[styles.pickText, chosen && styles.pickTextOn]}>{modelLabel(model)}</Text>
+            </Hoverable>;
+          })}
+        </View>
+      </View>
+    ))}
+    {efforts.length > 0 ? <>
+      <View style={styles.rule} />
+      <Text selectable={false} style={styles.heading}>Effort</Text>
+      <Segmented label="Effort" value={activeEffort} options={effortOptions} disabled={disabled} onChange={effort => onSet({...seat, model: activeModel, effort})} />
+    </> : null}
+  </View>;
+});
+
 const MODES: {id: TeamMode; label: string}[] = [{id: 'auto', label: 'Auto'}, {id: 'custom', label: 'Custom'}, {id: 'direct', label: 'Direct'}];
 /** What the person chooses a CLI for on an automatic team, with the role of the agents that have it. */
 const ROLES = [{id: 'lead', role: 'lead', label: 'Lead'}, {id: 'workers', role: 'worker', label: 'Workers'}, {id: 'reviewer', role: 'reviewer', label: 'Reviewer'}] as const;
 
 type TeamEditorProps = {
   anchor: Rect; team: Team; providers: Provider[]; working?: boolean; error?: string | null;
-  expert?: boolean; isolated?: boolean; defaultIsolated?: boolean; onSetIsolation?: (isolated: boolean | null) => void;
+  expert?: boolean;
   onChange: (team: TeamChoice) => void; onClose: () => void;
 };
 
@@ -324,7 +366,7 @@ type WorkerRowItem = {
   exiting: boolean;
 };
 
-function TeamEditorBody({anchor, team, providers, working = false, error, expert = false, isolated = true, defaultIsolated = true, onSetIsolation, onChange, onClose}: TeamEditorProps) {
+function TeamEditorBody({anchor, team, providers, working = false, error, expert = false, onChange, onClose}: TeamEditorProps) {
   const styles = useStyles();
   const panelRef = useRef<View>(null);
   const choice = useMemo(() => teamChoice(team), [team]);
@@ -459,7 +501,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
     if (!current) return;
     update({auto: {...current, ...next}});
   }, [update]);
-  const {showModeSwitch, showAccess, showIsolation} = teamEditorCapabilities(expert, team);
+  const {showModeSwitch, showAccess} = teamEditorCapabilities(expert, team);
   const autoBody = auto ? <>
     <View>
       {ROLES.map(({id, role, label}) => {
@@ -492,9 +534,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
         }} />
       <AnimatedModeBody mode={mode}>
         {mode === 'auto' ? autoBody : mode === 'direct' ? (
-          <View>
-            <SeatRow label="Agent" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
-          </View>
+          <DirectPicker seat={choice.lead} providers={providers} disabled={working} onSet={onSetLead} />
         ) : <>
           <View>
             <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
@@ -533,10 +573,6 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
       <Text selectable={false} style={styles.heading}>Access</Text>
       <Segmented label="Access" value={choice.access} options={ACCESS} disabled={working} onChange={access => update({access})} />
     </> : null}
-    {showIsolation && onSetIsolation ? <View style={styles.isolation}>
-      <Toggle label="Isolate workspace" value={!!isolated} disabled={working}
-        onChange={next => onSetIsolation(isolationOverride(next, !!defaultIsolated))} />
-    </View> : null}
     {working ? <Text selectable={false} style={styles.locked}>Available once the team finishes.</Text> : null}
     {error ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text> : null}
     </View>
@@ -567,6 +603,13 @@ const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingHorizontal: 12, paddingVertical: 12, backgroundColor: colors.raised, borderColor: colors.inputBorder},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: ROW_HEIGHT},
   role: {width: 86, fontSize: 13, fontWeight: '500', color: colors.text},
+  // A CLI's models wrap under one another beside its name, which stays level with the first of them.
+  pickRow: {flexDirection: 'row', alignItems: 'flex-start', gap: 8, minHeight: ROW_HEIGHT, paddingVertical: 4},
+  pickWho: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 26},
+  picks: {flex: 1, minWidth: 0, flexDirection: 'row', flexWrap: 'wrap', gap: 4},
+  pick: {height: 26, paddingHorizontal: 9, borderRadius: 6, justifyContent: 'center'},
+  pickText: {fontSize: 12.5, color: colors.secondary},
+  pickTextOn: {color: colors.text, fontWeight: '500'},
   mode: {marginBottom: 8},
   model: {flex: 1, minWidth: 0, fontSize: 13, color: colors.muted},
   remove: {width: 24, alignItems: 'center'},
@@ -574,7 +617,6 @@ const useStyles = themed(colors => StyleSheet.create({
   add: {flexDirection: 'row', marginLeft: 20, marginTop: 2},
   rule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 10},
   reviewer: {paddingVertical: 4},
-  isolation: {marginTop: 10},
   heading: {fontSize: 13, fontWeight: '500', color: colors.text, marginBottom: 8},
   select: {flex: 1, minWidth: 0},
   selectCompact: {flex: 0, minWidth: 0},
