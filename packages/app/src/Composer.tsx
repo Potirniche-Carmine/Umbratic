@@ -719,7 +719,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   // While the draft is only an unfinished @name or /name, what it could be is offered over the box: on Direct a command
   // for `/`, and for `@` the models of the connected CLIs while nobody works; the subagents at work for `@` otherwise.
-  // A model is offered at an effort, and at each of its efforts once the name can only be that model.
+  // A model is offered at an effort, and at each of its efforts once a name is typed after `@`.
   const naming = NAMING.exec(draft);
   const named = naming?.[1];
   const leadSeat = teamChoice(workstream.team).lead;
@@ -737,10 +737,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   }, [draft, named, onDirect, switching, leadSeat.provider, leadSeat.model, leadSeat.effort, providers, efforts, mentions]);
   const offering = offered.length > 0 && !mentionsClosed;
   const picked = Math.min(mentionPicked, offered.length - 1);
-  const typing = named !== undefined || /^\s*\//.test(draft);
+  // A menu closed with Esc or a click outside comes back as soon as the name is typed on.
   useEffect(() => {
-    if (!typing) setMentionsClosed(false);
-  }, [typing]);
+    setMentionsClosed(false);
+  }, [draft]);
   // The arrows start from the first offer, or among one model's efforts from the one Enter would have taken anyway.
   useEffect(() => {
     setMentionPicked(Math.max(0, offered.findIndex(offer => offer.kind === 'model' && offer.model.preferred)));

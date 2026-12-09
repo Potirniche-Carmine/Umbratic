@@ -201,9 +201,13 @@ test('@ offers a model at an effort, and at each of its efforts once the name is
     'gemini-4-neon': 'xhigh', 'gemini-4-plain': 'default', 'gpt-6.2-sol': 'medium', 'grok-4.7': 'medium'});
   assert.deepEqual(seatOnModel(lead, 'antigravity', 'gemini-4-neon', providers, last), {provider: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh'});
 
-  // Several models: one row each. One model: a row to each effort it takes, the one it would have had marked.
+  // Only `@`: one row to each model. A name typed: a row to each effort of each model it could be, the one each would
+  // have had marked, so another match (as Orchestrator (Neon) is beside Gemini 4 Neon) does not hide them.
+  assert.equal(modelOffers(picks, '').length, picks.length);
   assert.deepEqual(modelOffers(picks, 'gemini').map(item => `${item.model} ${item.effort}`),
-    ['gemini-4-hydrogen high', 'gemini-4-neon xhigh', 'gemini-4-plain default']);
+    ['gemini-4-hydrogen low', 'gemini-4-hydrogen high', 'gemini-4-hydrogen xhigh', 'gemini-4-neon low', 'gemini-4-neon high', 'gemini-4-neon xhigh', 'gemini-4-plain default']);
+  assert.deepEqual(modelOffers(picks, 'gemini').filter(item => item.preferred).map(item => `${item.model} ${item.effort}`),
+    ['gemini-4-hydrogen high', 'gemini-4-neon xhigh']);
   const neon = modelOffers(picks, 'neon');
   assert.deepEqual(neon.map(item => item.effort), ['low', 'high', 'xhigh']);
   assert.deepEqual(neon.map(item => !!item.preferred), [false, false, true]);

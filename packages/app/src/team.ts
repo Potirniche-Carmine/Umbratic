@@ -112,15 +112,15 @@ export function modelPicksFor(picks: ModelPick[], typed: string): ModelPick[] {
 }
 
 /**
- * What `@name` offers on Direct: the models the name could still be, each at the effort it would have. Once the name
- * can only be one model, that model at each effort it takes instead, so the effort is chosen in the same list; the
- * one a model row would have taken is `preferred`.
+ * What `@name` offers on Direct: with nothing typed after `@`, each model at the effort it would have. Once a name is
+ * typed, each model it could still be at each effort it takes, so the effort is chosen in the same list; the one a
+ * model row would have taken is `preferred`.
  */
 export function modelOffers(picks: ModelPick[], typed: string): ModelPick[] {
   const left = modelPicksFor(picks, typed);
-  const [only] = left;
-  if (left.length !== 1 || only.efforts.length < 2) return left;
-  return only.efforts.map(effort => ({...only, effort, current: only.current && effort === only.effort, preferred: effort === only.effort}));
+  if (!squashed(typed)) return left;
+  return left.flatMap(pick => pick.efforts.length < 2 ? [pick]
+    : pick.efforts.map(effort => ({...pick, effort, current: pick.current && effort === pick.effort, preferred: effort === pick.effort})));
 }
 
 /** The same tag for a message's author, which keeps only the role: workers are told apart by the handle. */
