@@ -152,13 +152,7 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence:
 }
 
 /// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
-pub fn direct_brief(folder: &str, person: &str, isolated: bool, connected_providers: &[&str]) -> String {
-    let isolation = if isolated {
-        "You work in an isolated checkout of this project folder and Umbratic integrates your changes automatically — \
-         edit files directly without managing extra git worktrees or asking where to merge branches.\n\n"
-    } else {
-        ""
-    };
+pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str]) -> String {
     let providers_note = if connected_providers.is_empty() {
         "Use `umbratic_list_providers` to check available CLIs and models.".to_owned()
     } else {
@@ -169,34 +163,29 @@ pub fn direct_brief(folder: &str, person: &str, isolated: bool, connected_provid
     };
     format!(
         "You are assisting {person} directly in the folder {folder}.\n\n\
-         {isolation}Work directly with your own tools for quick single-step tasks and answer clearly and concisely. \
+         Work directly with your own tools for quick single-step tasks and answer clearly and concisely. \
          Do not write `@worker-1` style delegations in plain text.\n\n\
          When asked to delegate, run parallel subtasks, or use another CLI or model, call the built-in MCP tool \
          `umbratic_spawn_agents` (`provider`, optional `model`, `prompt`, optional `read_only`, optional `label`). \
-         {providers_note} Umbratic runs spawned subagents concurrently in isolated checkouts and merges their file changes cleanly back into yours.\n\n\
+         {providers_note} Spawned subagents work at the same time in this same folder, so give them parts that do not touch the same files.\n\n\
          When only {person} can decide something, do not guess: say first what you found and why the decision is theirs. \
          If there are choices, end your reply with a line starting with `QUESTION:` and list the options underneath \
          (putting your recommendation first marked `(recommended)` with a brief explanation after a colon), so {person} can pick one or write back."
     )
 }
 
-/// Concise instructions for a subagent spawned via `umbratic_spawn_agents` in Direct mode.
-pub fn subagent_brief(handle: &str, folder: &str, isolated: bool, read_only: bool) -> String {
+/// Concise instructions for a subagent spawned via `umbratic_spawn_agents` in Direct mode. It works in the folder the
+/// agent that started it works in.
+pub fn subagent_brief(handle: &str, folder: &str, read_only: bool) -> String {
     let workspace = if read_only {
         format!(
             "You are subagent {handle} inspecting the folder {folder}. \
              Read files and research without making edits, and return a clear, factual summary of your findings."
         )
-    } else if isolated {
-        format!(
-            "You are subagent {handle} working in an isolated checkout of {folder}. \
-             Edit files directly without creating extra git worktrees or committing to user branches; \
-             Umbratic merges your changes back cleanly when you finish. Summarize the changes and checks you ran."
-        )
     } else {
         format!(
-            "You are subagent {handle} working in {folder}. \
-             Complete the assigned task directly and return a concise summary of what you changed or found."
+            "You are subagent {handle} working in {folder}. Others may be working in this folder at the same time, so keep to the files of your task. \
+             Complete it directly and return a concise summary of what you changed or found."
         )
     };
     format!(
@@ -832,19 +821,26 @@ mod tests {
 
     #[test]
     fn direct_and_subagent_briefs_describe_mcp_without_banned_words() {
-        let direct = direct_brief("/work/project", "Carmine", true, &["claude", "grok"]);
+        let direct = direct_brief("/work/project", "Carmine", &["claude", "grok"]);
         assert!(direct.contains("umbratic_spawn_agents"));
         assert!(direct.contains("umbratic_list_providers"));
         assert!(direct.contains("claude, grok"));
-        assert!(direct.contains("isolated checkout"));
+        assert!(direct.contains("in this same folder"));
 
-        let ro = subagent_brief("subagent-1", "/work/sub-1", true, true);
+        let ro = subagent_brief("subagent-1", "/work/project", true);
         assert!(ro.contains("without making edits"));
         assert!(ro.contains("subagent-1"));
 
-        let rw = subagent_brief("subagent-2", "/work/sub-2", true, false);
-        assert!(rw.contains("isolated checkout"));
-        assert!(rw.contains("without creating extra git worktrees"));
+        let rw = subagent_brief("subagent-2", "/work/project", false);
+        assert!(rw.contains("working in /work/project"));
+        assert!(rw.contains("at the same time"));
+
+        // They work in the folder itself: nothing tells them of a copy of it, or of what Umbratic would do with one.
+        for text in [&direct, &ro, &rw] {
+            for gone in ["isolated", "checkout", "worktree", "merge"] {
+                assert!(!text.contains(gone), "unexpected `{gone}` in:\n{text}");
+            }
+        }
 
         for text in [&direct, &ro, &rw] {
             for banned in ["temporary git worktrees", "temporary per-worker branches", "IMPORTANT", "MUST", "double-check"] {

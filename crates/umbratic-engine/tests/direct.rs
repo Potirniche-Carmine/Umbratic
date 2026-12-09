@@ -541,7 +541,8 @@ async fn direct_mode_blank_switch_context_and_topic_continuity_end_to_end() {
     let snap = ask(&engine, "snapshot", json!({})).await;
     let ws_direct = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
 
-    // 1. Direct mode runs strictly 1 agent, skips @worker-1 delegation & reviewer, and produces a Landing card.
+    // 1. Direct mode runs strictly 1 agent, skips @worker-1 delegation & reviewer, and works in the folder itself:
+    //    what it writes is there, with no copy of the folder, no branch, no commit and no card.
     let updated_direct = ask(
         &engine,
         "workstreams.setTeam",
@@ -554,7 +555,11 @@ async fn direct_mode_blank_switch_context_and_topic_continuity_end_to_end() {
     assert_eq!(updated_direct["context"]["hasSession"], false);
 
     let after_edit = run_prompt(&engine, &ws_direct, "Direct edit with worker mention").await;
-    assert_eq!(after_edit["landing"]["status"], "ready");
+    assert!(after_edit["landing"].is_null(), "{}", after_edit["landing"]);
+    assert_eq!(std::fs::read_to_string(repo.join("direct_file.txt")).unwrap(), "direct mode edit\n");
+    assert_eq!(git(&repo, &["branch", "--format=%(refname:short)"]), "main");
+    assert_eq!(git(&repo, &["rev-list", "--count", "--all"]), "1");
+    assert!(!data.join("worktrees").exists());
     let opened_direct = ask(&engine, "workstreams.open", json!({"id": ws_direct})).await;
     let msgs_direct = opened_direct["messages"].as_array().unwrap();
     assert!(!msgs_direct.iter().any(|m| matches!(m["kind"].as_str(), Some("task" | "report" | "review"))));

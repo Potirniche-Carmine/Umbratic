@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use crate::model::{Author, Folder, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatState {
@@ -482,6 +482,15 @@ impl Store {
                 }
                 db.execute_batch("pragma user_version = 10;").map_err(failed)?;
             }
+            if version < 11 {
+                // A Direct agent works in the folder itself now. A session one began in a copy of the folder knows the
+                // copy as its folder, so it starts anew there: the chat stays.
+                db.execute_batch(
+                    r#"delete from sessions where workstream_id in (select id from workstreams where branch is not null and team like '%"mode":"direct"%');
+                       pragma user_version = 11;"#,
+                )
+                .map_err(failed)?;
+            }
         }
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
         reader
@@ -563,7 +572,7 @@ impl Store {
             ids
         };
         for workstream_id in workstream_ids {
-            let _ = std::fs::remove_dir_all(self.images_dir.join(workstream_id));
+            remove_own_folder(&self.images_dir, &self.images_dir.join(workstream_id));
         }
         Ok(())
     }
@@ -803,7 +812,7 @@ impl Store {
             inner.db.prepare_cached("delete from workstreams where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
             inner.snapshot = None;
         }
-        let _ = std::fs::remove_dir_all(self.images_dir.join(id));
+        remove_own_folder(&self.images_dir, &self.images_dir.join(id));
         Ok(())
     }
 
@@ -1641,6 +1650,24 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Whether `path` is a folder inside `root`: under it by name alone, and not `root` itself. An id that is empty, is
+/// `..` or is a whole path of its own joins to somewhere else, and is not.
+pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rest| {
+        let mut parts = rest.components().peekable();
+        parts.peek().is_some() && parts.all(|part| matches!(part, std::path::Component::Normal(_)))
+    })
+}
+
+/// Removes a folder of Umbratic's own, with all in it: `path`, inside `root`. Every folder the engine removes goes
+/// through here (`scripts/ci/check-architecture.mjs` holds it to that), so whatever led to `path`, nothing outside
+/// what Umbratic keeps for itself is removed.
+pub(crate) fn remove_own_folder(root: &Path, path: &Path) {
+    if is_inside(root, path) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1972,6 +1999,67 @@ mod tests {
         store.set_workstream_landing("w1", None).unwrap();
         assert_eq!(store.workstream("w1").unwrap().landing, None);
         assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].landing, None);
+    }
+
+    #[test]
+    fn only_a_folder_inside_its_own_is_removed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let own = scratch.path().join("data").join("images");
+        let theirs = scratch.path().join("project");
+        for dir in [own.join("w1"), own.join("w2"), theirs.join("src")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("kept"), "kept").unwrap();
+        }
+
+        // What an id that is empty, climbs out or is a path of its own joins to is left alone.
+        for id in ["", ".", "..", "../..", "w1/../..", theirs.to_str().unwrap()] {
+            remove_own_folder(&own, &own.join(id));
+        }
+        remove_own_folder(&own, &own);
+        remove_own_folder(&own, &theirs);
+        for dir in [own.join("w1"), own.join("w2"), theirs.join("src")] {
+            assert!(dir.join("kept").is_file(), "{} was removed", dir.display());
+        }
+
+        remove_own_folder(&own, &own.join("w1"));
+        assert!(!own.join("w1").exists());
+        assert!(own.join("w2").join("kept").is_file());
+
+        // Removing a workstream whose id is no id removes no folder.
+        let store = Store::open(&scratch.path().join("data").join("umbratic.sqlite")).unwrap();
+        store.remove_workstream("").unwrap();
+        store.remove_workstream("..").unwrap();
+        store.remove_workstream(theirs.to_str().unwrap()).unwrap();
+        assert!(own.join("w2").join("kept").is_file());
+        assert!(theirs.join("src").join("kept").is_file());
+    }
+
+    #[test]
+    fn a_direct_session_begun_in_a_copy_of_the_folder_starts_anew() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        drop(Store::open(&db_path).unwrap());
+        {
+            let db = Connection::open(&db_path).unwrap();
+            let team = |mode: &str| {
+                format!(r#"{{"lead":{{"provider":"claude","model":"m","effort":"default"}},"workers":[],"reviewer":null,"access":"auto","mode":"{mode}"}}"#)
+            };
+            db.execute("insert into folders (id, name, path, created_at) values ('f1', 'repo', '/tmp/repo', 1)", []).unwrap();
+            for (id, mode, branch) in [("in-copy", "direct", Some("umbratic/a")), ("in-folder", "direct", None), ("team", "custom", Some("umbratic/b"))] {
+                db.execute(
+                    "insert into workstreams (id, folder_id, name, team, created_at, branch) values (?1, 'f1', ?1, ?2, 1, ?3)",
+                    rusqlite::params![id, team(mode), branch],
+                )
+                .unwrap();
+                db.execute("insert into sessions (workstream_id, handle, provider, session) values (?1, 'lead', 'claude', 's')", [id]).unwrap();
+            }
+            db.execute_batch("pragma user_version = 10;").unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        assert!(!store.has_session("in-copy", LEAD, ProviderId::Claude).unwrap());
+        assert!(store.has_session("in-folder", LEAD, ProviderId::Claude).unwrap());
+        assert!(store.has_session("team", LEAD, ProviderId::Claude).unwrap());
     }
 
     #[test]
