@@ -9,7 +9,7 @@ import {PopoverSheet, measure, type Rect} from './Menu';
 import {EASE_OUT, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {Auto, Provider, ProviderId, Seat, Team, TeamChoice, TeamMode} from './protocol';
-import {isolationOverride, teamEditorCapabilities} from './settings';
+import {teamEditorCapabilities} from './settings';
 import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice, teamMode} from './team';
 
 type Option = {id: string; label: string; disabled?: boolean; note?: string};
@@ -311,7 +311,7 @@ const ROLES = [{id: 'lead', role: 'lead', label: 'Lead'}, {id: 'workers', role: 
 
 type TeamEditorProps = {
   anchor: Rect; team: Team; providers: Provider[]; working?: boolean; error?: string | null;
-  expert?: boolean; isolated?: boolean; defaultIsolated?: boolean; onSetIsolation?: (isolated: boolean | null) => void;
+  expert?: boolean;
   onChange: (team: TeamChoice) => void; onClose: () => void;
 };
 
@@ -324,7 +324,7 @@ type WorkerRowItem = {
   exiting: boolean;
 };
 
-function TeamEditorBody({anchor, team, providers, working = false, error, expert = false, isolated = true, defaultIsolated = true, onSetIsolation, onChange, onClose}: TeamEditorProps) {
+function TeamEditorBody({anchor, team, providers, working = false, error, expert = false, onChange, onClose}: TeamEditorProps) {
   const styles = useStyles();
   const panelRef = useRef<View>(null);
   const choice = useMemo(() => teamChoice(team), [team]);
@@ -459,7 +459,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
     if (!current) return;
     update({auto: {...current, ...next}});
   }, [update]);
-  const {showModeSwitch, showAccess, showIsolation} = teamEditorCapabilities(expert, team);
+  const {showModeSwitch, showAccess} = teamEditorCapabilities(expert, team);
   const autoBody = auto ? <>
     <View>
       {ROLES.map(({id, role, label}) => {
@@ -533,10 +533,6 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
       <Text selectable={false} style={styles.heading}>Access</Text>
       <Segmented label="Access" value={choice.access} options={ACCESS} disabled={working} onChange={access => update({access})} />
     </> : null}
-    {showIsolation && onSetIsolation ? <View style={styles.isolation}>
-      <Toggle label="Isolate workspace" value={!!isolated} disabled={working}
-        onChange={next => onSetIsolation(isolationOverride(next, !!defaultIsolated))} />
-    </View> : null}
     {working ? <Text selectable={false} style={styles.locked}>Available once the team finishes.</Text> : null}
     {error ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text> : null}
     </View>
@@ -574,7 +570,6 @@ const useStyles = themed(colors => StyleSheet.create({
   add: {flexDirection: 'row', marginLeft: 20, marginTop: 2},
   rule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 10},
   reviewer: {paddingVertical: 4},
-  isolation: {marginTop: 10},
   heading: {fontSize: 13, fontWeight: '500', color: colors.text, marginBottom: 8},
   select: {flex: 1, minWidth: 0},
   selectCompact: {flex: 0, minWidth: 0},

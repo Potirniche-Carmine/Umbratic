@@ -237,7 +237,6 @@ function sameWorkstream(a: Workstream, b: Workstream): boolean {
     && a.unread === b.unread
     && a.waiting === b.waiting
     && a.repliedAt === b.repliedAt
-    && (a.isolated ?? null) === (b.isolated ?? null)
     && sameContext(a.context, b.context)
     && sameLanding(a.landing, b.landing)
     && sameTeam(a.team, b.team);
@@ -850,12 +849,6 @@ export function useEngine(props: EngineProps | undefined) {
     },
     land(id: string, action: LandingAction) {
       return call('workstreams.land', {id, action}).then(ws => { acceptWorkstream(ws); return ws; }, cause => { fail(cause); throw cause; });
-    },
-    setIsolation(id: string, isolated: boolean | null) {
-      call('workstreams.setIsolation', {id, isolated}).then(
-        updated => acceptWorkstream(updated),
-        cause => setTeamError(cause instanceof Error ? cause.message : String(cause)),
-      );
     },
     async addFolder(path: string) {
       try {

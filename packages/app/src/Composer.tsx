@@ -14,7 +14,6 @@ import {MenuRow, MenuRule, PopoverSheet, isControlClick, measure, type Rect} fro
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {ContextUsage, ImageAttachment, Provider, Skill, TeamChoice, Workstream} from './protocol';
-import {effectiveIsolation} from './settings';
 import {agentModelName, teamMode, teamPillProviders} from './team';
 import {TeamEditor} from './TeamEditor';
 
@@ -46,12 +45,8 @@ export type ComposerProps = {
   onEnsureLeadActions?: () => void;
   /** Show the lead's context ring in the chat's lower right corner (Expert › Settings › General). */
   showContext?: boolean;
-  /** Whether Expert mode is enabled, unlocking Custom teams, Access levels, and workspace isolation. */
+  /** Whether Expert mode is enabled, unlocking Custom teams and Access levels. */
   expert?: boolean;
-  /** Global worktree isolation setting used as default when workstream.isolated is null. */
-  defaultIsolated?: boolean;
-  /** Updates per-workstream workspace isolation override. */
-  onSetIsolation?: (isolated: boolean | null) => void;
   /** Compacts the lead's saved CLI session for this workstream. */
   onCompact?: () => void;
   /** Clears saved CLI sessions for this workstream so the next turn starts fresh. */
@@ -246,7 +241,7 @@ function PlusMenu(props: PlusMenuProps) {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   workstream, context, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, leadActions, onEnsureLeadActions, showContext, expert, defaultIsolated, onSetIsolation, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor, onFocus,
+  onPickFile, onPickFolder, leadActions, onEnsureLeadActions, showContext, expert, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor, onFocus,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -863,8 +858,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
     {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} working={working} error={teamError}
-      expert={expert} isolated={effectiveIsolation(workstream, {worktrees: defaultIsolated ?? true})} defaultIsolated={defaultIsolated ?? true}
-      onSetIsolation={onSetIsolation} onChange={onSetTeam} onClose={closeTeam} />}
+      expert={expert} onChange={onSetTeam} onClose={closeTeam} />}
   </View>;
 }));
 

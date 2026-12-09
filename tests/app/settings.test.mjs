@@ -3,9 +3,7 @@ import test from 'node:test';
 import {
   LANDING_MODES,
   REVIEW_CADENCES,
-  effectiveIsolation,
   formatCopyIgnored,
-  isolationOverride,
   parseCopyIgnored,
   showContextRing,
   teamEditorCapabilities,
@@ -23,19 +21,6 @@ test('parseCopyIgnored and formatCopyIgnored trim, split commas or lines, and de
   assert.equal(formatCopyIgnored([]), '');
 });
 
-test('effectiveIsolation and isolationOverride inherit global worktrees unless explicitly overridden', () => {
-  assert.equal(effectiveIsolation({isolated: null}, {worktrees: true}), true);
-  assert.equal(effectiveIsolation({isolated: undefined}, {worktrees: false}), false);
-  assert.equal(effectiveIsolation({isolated: false}, {worktrees: true}), false);
-  assert.equal(effectiveIsolation({isolated: true}, {worktrees: false}), true);
-
-  // Returning to the global default clears the per-workstream override back to null.
-  assert.equal(isolationOverride(true, true), null);
-  assert.equal(isolationOverride(false, false), null);
-  assert.equal(isolationOverride(false, true), false);
-  assert.equal(isolationOverride(true, false), true);
-});
-
 test('showContextRing stays hidden in Default mode unless workstream is Direct, and shows in Direct regardless', () => {
   assert.equal(showContextRing({expert: false, showContext: false}), false);
   assert.equal(showContextRing({expert: false, showContext: true}), false);
@@ -49,22 +34,22 @@ test('showContextRing stays hidden in Default mode unless workstream is Direct, 
   assert.equal(showContextRing({expert: false, showContext: false}, autoTeam), false);
 });
 
-test('teamEditorCapabilities hides Custom toggle, Access, and Isolate workspace in Default mode unless already Custom or Direct', () => {
+test('teamEditorCapabilities hides Custom toggle and Access in Default mode unless already Custom or Direct', () => {
   assert.deepEqual(
     teamEditorCapabilities(false, {auto: {lead: null, workers: null, reviewer: null, speed: 'balanced'}, mode: 'auto'}),
-    {showModeSwitch: false, showAccess: false, showIsolation: false},
+    {showModeSwitch: false, showAccess: false},
   );
   assert.deepEqual(
     teamEditorCapabilities(false, {auto: null, mode: 'custom'}),
-    {showModeSwitch: true, showAccess: false, showIsolation: false},
+    {showModeSwitch: true, showAccess: false},
   );
   assert.deepEqual(
     teamEditorCapabilities(false, {auto: null, mode: 'direct'}),
-    {showModeSwitch: true, showAccess: false, showIsolation: false},
+    {showModeSwitch: true, showAccess: false},
   );
   assert.deepEqual(
     teamEditorCapabilities(true, {auto: {lead: null, workers: null, reviewer: null, speed: 'balanced'}, mode: 'auto'}),
-    {showModeSwitch: true, showAccess: true, showIsolation: true},
+    {showModeSwitch: true, showAccess: true},
   );
 });
 

@@ -164,7 +164,6 @@ type ChatPaneProps = {
   onStop: (workstreamId: string) => void;
   onLand: (workstreamId: string, action: LandingAction) => Promise<unknown>;
   onSetTeam: (workstreamId: string, team: TeamChoice) => void;
-  onSetIsolation: (workstreamId: string, isolated: boolean | null) => void;
   onCompact: (workstreamId: string) => void;
   onNewSession: (workstreamId: string) => void;
   onOpenThreads: (pane: Pane, runId: string) => void;
@@ -184,7 +183,7 @@ type ChatPaneProps = {
 const ChatPane = memo(function ChatPane({
   pane, flex = 1, split, active, workstream, folder, folderPrefix, messages, runs, loading, activity, context,
   providers, settings, paused, autoFocus, tips, extensionsByProvider, error, teamError, composerRef,
-  onActivate, onClosePane, onSend, onStop, onLand, onSetTeam, onSetIsolation, onCompact, onNewSession,
+  onActivate, onClosePane, onSend, onStop, onLand, onSetTeam, onCompact, onNewSession,
   onOpenThreads, onOpenAgent, onOpenFile, onReadImage, onPickFile, onPickFolder,
   onEnsureLeadActions, onSaveWidth, onTeamEditor, onClearTeamError, onDismissError,
 }: ChatPaneProps) {
@@ -203,7 +202,6 @@ const ChatPane = memo(function ChatPane({
   const stop = useCallback(() => onStop(wsId), [onStop, wsId]);
   const land = useCallback((action: LandingAction) => onLand(wsId, action), [onLand, wsId]);
   const setTeam = useCallback((team: TeamChoice) => onSetTeam(wsId, team), [onSetTeam, wsId]);
-  const setIsolation = useCallback((isolated: boolean | null) => onSetIsolation(wsId, isolated), [onSetIsolation, wsId]);
   const compact = useCallback(() => onCompact(wsId), [onCompact, wsId]);
   const newSession = useCallback(() => onNewSession(wsId), [onNewSession, wsId]);
   const openThreads = useCallback((runId: string) => onOpenThreads(pane, runId), [onOpenThreads, pane]);
@@ -245,7 +243,7 @@ const ChatPane = memo(function ChatPane({
       savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
       tips={tips} leadActions={leadActions} onEnsureLeadActions={ensureLeadActions}
       onSend={send} onStop={stop} onSetTeam={setTeam} onTeamEditor={teamEditor} onFocus={activate}
-      expert={settings.expert} defaultIsolated={settings.worktrees} onSetIsolation={setIsolation}
+      expert={settings.expert}
       teamError={active ? teamError : null} onClearTeamError={onClearTeamError}
       showContext={showContextRing(settings, workstream.team)} onCompact={compact} onNewSession={newSession}
       onPickFile={pickFile} onPickFolder={pickFolder} />
@@ -699,7 +697,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onStopInPane = useCallback((wsId: string) => actions.stop(wsId), [actions]);
   const onLandInPane = useCallback((wsId: string, action: LandingAction) => actions.land(wsId, action), [actions]);
   const onSetTeamInPane = useCallback((wsId: string, team: TeamChoice) => actions.setTeam(wsId, team), [actions]);
-  const onSetIsolationInPane = useCallback((wsId: string, isolated: boolean | null) => actions.setIsolation(wsId, isolated), [actions]);
   const onCompactInPane = useCallback((wsId: string) => actions.compactSession(wsId), [actions]);
   const onNewSessionInPane = useCallback((wsId: string) => actions.newSession(wsId), [actions]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
@@ -793,7 +790,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onStop={onStopInPane}
             onLand={onLandInPane}
             onSetTeam={onSetTeamInPane}
-            onSetIsolation={onSetIsolationInPane}
             onCompact={onCompactInPane}
             onNewSession={onNewSessionInPane}
             onOpenThreads={openThreads}
@@ -838,7 +834,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
               onStop={onStopInPane}
               onLand={onLandInPane}
               onSetTeam={onSetTeamInPane}
-              onSetIsolation={onSetIsolationInPane}
               onCompact={onCompactInPane}
               onNewSession={onNewSessionInPane}
               onOpenThreads={openThreads}
