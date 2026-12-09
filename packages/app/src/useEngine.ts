@@ -2,7 +2,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
 import {onWillTerminate, onWindowBlur} from './host';
-import type {Activity, Agent, ContextUsage, Extend, Extensions, ImageAttachment, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
+import type {Activity, Agent, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
 import {reconcileSplit} from './split';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -13,6 +13,8 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, reviewRounds: 2, maxWorkers: 3, access: 'auto', checkUpdates: true,
   shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
   browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
+  worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask', expert: false,
+  autoNewTopic: true, autoNewTopicDirect: false,
 };
 
 const MAX_MESSAGE_CACHE = 8;
@@ -92,18 +94,34 @@ function sameAgents(a: Agent[], b: Agent[]): boolean {
 function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: Provider[]): Team {
   const providerOf = (id: ProviderId) => providers.find(item => item.id === id);
   const nameOf = (id: ProviderId) => providerOf(id)?.agent ?? id;
-  if (!choice.auto) {
-    const seatAgent = (handle: string, role: Role, seat: Seat): Agent => ({
-      handle,
-      role,
-      name: nameOf(seat.provider),
-      provider: seat.provider,
-      model: seat.model,
-      effort: seat.effort,
-    });
-    // Switching Auto -> Custom matches the engine: restore previously customized seats, or start fresh with 1 worker.
-    const seats: SavedSeats = workstream.team.auto
-      ? (workstream.team.saved ?? {lead: choice.lead, workers: choice.workers.slice(0, 1), reviewer: choice.reviewer})
+  const seatAgent = (handle: string, role: Role, seat: Seat): Agent => ({
+    handle,
+    role,
+    name: nameOf(seat.provider),
+    provider: seat.provider,
+    model: seat.model,
+    effort: seat.effort,
+  });
+  const mode = choice.mode ?? (choice.auto ? 'auto' : 'custom');
+  if (mode === 'direct') {
+    const saved = workstream.team.mode === 'custom'
+      ? seatsFromAgents(workstream.team.agents)
+      : (workstream.team.saved ?? undefined);
+    const leadAgent = seatAgent('lead', 'lead', choice.lead);
+    return {
+      agents: sameAgents(workstream.team.agents, [leadAgent]) ? workstream.team.agents : [leadAgent],
+      access: choice.access,
+      auto: null,
+      mode: 'direct',
+      ...(saved ? {saved} : null),
+    };
+  }
+  if (mode === 'custom') {
+    // Switching Auto or Direct -> Custom preserves customized seats when present, else starts with 1 worker.
+    const seats: SavedSeats = workstream.team.mode !== 'custom'
+      ? (workstream.team.saved
+        ? {...workstream.team.saved, ...(workstream.team.mode === 'direct' ? {lead: choice.lead} : null)}
+        : {lead: choice.lead, workers: choice.workers.length ? choice.workers.slice(0, 1) : [choice.lead], reviewer: choice.reviewer})
       : {lead: choice.lead, workers: choice.workers, reviewer: choice.reviewer};
     const nextAgents = [
       seatAgent('lead', 'lead', seats.lead),
@@ -114,9 +132,10 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
       agents: sameAgents(workstream.team.agents, nextAgents) ? workstream.team.agents : nextAgents,
       access: choice.access,
       auto: null,
+      mode: 'custom',
     };
   }
-  const auto = choice.auto;
+  const auto = choice.auto ?? {lead: null, workers: null, reviewer: null, speed: 'balanced'};
   let changed = false;
   let agents = workstream.team.agents.map(agent => {
     const chosen = agent.role === 'lead' ? auto.lead
@@ -132,6 +151,22 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
       model: provider?.models[0]?.id ?? 'default',
     };
   });
+  if (!agents.some(agent => agent.role === 'worker')) {
+    changed = true;
+    const workerId = auto.workers
+      ?? providers.find(item => item.signedIn && item.id !== 'claude')?.id
+      ?? providers.find(item => item.signedIn)?.id
+      ?? 'claude';
+    const provider = providerOf(workerId);
+    agents = [...agents, {
+      handle: 'worker-1',
+      role: 'worker',
+      name: provider?.agent ?? workerId,
+      provider: workerId,
+      model: provider?.models[0]?.id ?? 'default',
+      effort: 'default',
+    }];
+  }
   if (!agents.some(agent => agent.role === 'reviewer')) {
     changed = true;
     const leadProvider = agents.find(agent => agent.role === 'lead')?.provider;
@@ -150,8 +185,8 @@ function optimisticTeam(workstream: Workstream, choice: TeamChoice, providers: P
       effort: 'default',
     }];
   }
-  const saved = workstream.team.auto ? (workstream.team.saved ?? undefined) : seatsFromAgents(workstream.team.agents);
-  return {agents: changed ? agents : workstream.team.agents, access: choice.access, auto, ...(saved ? {saved} : null)};
+  const saved = workstream.team.mode !== 'custom' ? (workstream.team.saved ?? undefined) : seatsFromAgents(workstream.team.agents);
+  return {agents: changed ? agents : workstream.team.agents, access: choice.access, auto, mode: 'auto', ...(saved ? {saved} : null)};
 }
 
 function sameSeat(a: Seat | null | undefined, b: Seat | null | undefined): boolean {
@@ -168,7 +203,7 @@ function sameSaved(a: SavedSeats | null | undefined, b: SavedSeats | null | unde
 }
 
 function sameTeam(a: Team, b: Team): boolean {
-  if (a.access !== b.access || !!a.auto !== !!b.auto) return false;
+  if (a.access !== b.access || a.mode !== b.mode || !!a.auto !== !!b.auto) return false;
   if (a.auto && b.auto && (a.auto.lead !== b.auto.lead || a.auto.workers !== b.auto.workers || a.auto.reviewer !== b.auto.reviewer || a.auto.speed !== b.auto.speed)) {
     return false;
   }
@@ -181,6 +216,19 @@ function sameContext(a: ContextUsage | null | undefined, b: ContextUsage | null 
   return a.used === b.used && a.window === b.window && a.cached === b.cached && a.compacting === b.compacting && a.hasSession === b.hasSession;
 }
 
+function sameLanding(a: Landing | null | undefined, b: Landing | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return a.status === b.status
+    && a.runId === b.runId
+    && a.branch === b.branch
+    && a.baseBranch === b.baseBranch
+    && a.remoteLabel === b.remoteLabel
+    && a.filesChanged === b.filesChanged
+    && a.insertions === b.insertions
+    && a.deletions === b.deletions
+    && a.error === b.error;
+}
+
 function sameWorkstream(a: Workstream, b: Workstream): boolean {
   return a.id === b.id
     && a.folderId === b.folderId
@@ -189,7 +237,9 @@ function sameWorkstream(a: Workstream, b: Workstream): boolean {
     && a.unread === b.unread
     && a.waiting === b.waiting
     && a.repliedAt === b.repliedAt
+    && (a.isolated ?? null) === (b.isolated ?? null)
     && sameContext(a.context, b.context)
+    && sameLanding(a.landing, b.landing)
     && sameTeam(a.team, b.team);
 }
 
@@ -198,7 +248,12 @@ function sameSettings(a: Settings, b: Settings): boolean {
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.reviewRounds !== b.reviewRounds
     || a.maxWorkers !== b.maxWorkers || a.access !== b.access || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
-    || a.sidebarWidth !== b.sidebarWidth || a.showContext !== b.showContext || a.keepAwake !== b.keepAwake) {
+    || a.sidebarWidth !== b.sidebarWidth || a.showContext !== b.showContext || a.keepAwake !== b.keepAwake
+    || a.worktrees !== b.worktrees || a.reviewCadence !== b.reviewCadence || a.landingMode !== b.landingMode
+    || a.expert !== b.expert || a.autoNewTopic !== b.autoNewTopic || a.autoNewTopicDirect !== b.autoNewTopicDirect) {
+    return false;
+  }
+  if (a.copyIgnored.length !== b.copyIgnored.length || a.copyIgnored.some((item, i) => item !== b.copyIgnored[i])) {
     return false;
   }
   const ab = a.browser, bb = b.browser;
@@ -793,6 +848,15 @@ export function useEngine(props: EngineProps | undefined) {
     newSession(id: string) {
       call('workstreams.newSession', {id}).catch(fail);
     },
+    land(id: string, action: LandingAction) {
+      return call('workstreams.land', {id, action}).then(ws => { acceptWorkstream(ws); return ws; }, cause => { fail(cause); throw cause; });
+    },
+    setIsolation(id: string, isolated: boolean | null) {
+      call('workstreams.setIsolation', {id, isolated}).then(
+        updated => acceptWorkstream(updated),
+        cause => setTeamError(cause instanceof Error ? cause.message : String(cause)),
+      );
+    },
     async addFolder(path: string) {
       try {
         const added = await call('folders.add', {path});
@@ -836,7 +900,9 @@ export function useEngine(props: EngineProps | undefined) {
     },
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
     /** Reads a file inside one of the workspace folders for the in-app file viewer. */
-    readFile(folderId: string, path: string) { return call('files.read', {folderId, path}); },
+    readFile(folderId: string, path: string, workstreamId?: string) {
+      return call('files.read', workstreamId ? {folderId, path, workstreamId} : {folderId, path});
+    },
     /** Reads the markdown body of a single skill or command on demand. */
     readSkill(path: string) { return call('skills.read', {path}); },
     dismissError() { setError(null); },

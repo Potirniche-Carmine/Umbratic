@@ -14,7 +14,8 @@ import {MenuRow, MenuRule, PopoverSheet, isControlClick, measure, type Rect} fro
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {ContextUsage, ImageAttachment, Provider, Skill, TeamChoice, Workstream} from './protocol';
-import {agentModelName, teamPillProviders} from './team';
+import {effectiveIsolation} from './settings';
+import {agentModelName, teamMode, teamPillProviders} from './team';
 import {TeamEditor} from './TeamEditor';
 
 export const COMPOSER_WIDTH = 860;
@@ -43,8 +44,14 @@ export type ComposerProps = {
   leadActions?: Skill[];
   /** Lazily loads lead actions if background preloading has not cached the lead CLI yet. */
   onEnsureLeadActions?: () => void;
-  /** Show the lead's context ring in the chat's lower right corner (Settings › General). */
+  /** Show the lead's context ring in the chat's lower right corner (Expert › Settings › General). */
   showContext?: boolean;
+  /** Whether Expert mode is enabled, unlocking Custom teams, Access levels, and workspace isolation. */
+  expert?: boolean;
+  /** Global worktree isolation setting used as default when workstream.isolated is null. */
+  defaultIsolated?: boolean;
+  /** Updates per-workstream workspace isolation override. */
+  onSetIsolation?: (isolated: boolean | null) => void;
   /** Compacts the lead's saved CLI session for this workstream. */
   onCompact?: () => void;
   /** Clears saved CLI sessions for this workstream so the next turn starts fresh. */
@@ -239,7 +246,7 @@ function PlusMenu(props: PlusMenuProps) {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   workstream, context, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, leadActions, onEnsureLeadActions, showContext, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor, onFocus,
+  onPickFile, onPickFolder, leadActions, onEnsureLeadActions, showContext, expert, defaultIsolated, onSetIsolation, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor, onFocus,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -736,6 +743,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   const leadAgent = workstream.team.agents.find(agent => agent.role === 'lead') ?? workstream.team.agents[0];
   const leadName = leadAgent ? agentModelName(leadAgent, providers) : 'Lead';
+  const mode = teamMode(workstream.team);
+  const isDirect = mode === 'direct';
+  const modeLabel = mode === 'direct' ? 'Direct' : mode === 'auto' ? 'Auto' : 'Custom';
   const dictateAvailable = canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const working = workstream.working;
@@ -756,9 +766,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onPreview={setPreviewImageUri} onRemove={() => removeImage(item.id)} />)}
         </View>
       )}
-      <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder="Message the lead…"
+      <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder={isDirect ? `Message ${leadName}…` : 'Message the lead…'}
         placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
-        accessibilityLabel="Message to the lead"
+        accessibilityLabel={isDirect ? `Message ${leadName}` : 'Message to the lead'}
         selection={selection}
         onSelectionChange={event => {
           selectionRef.current = event.nativeEvent.selection;
@@ -784,18 +794,18 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         </View>
         <View ref={pill} collapsable={false} style={styles.teamTip}>
           <Tip text={tips.team} style={styles.teamTip}>
-            <Hoverable accessibilityRole="button" accessibilityLabel={`${workstream.team.auto ? 'Auto' : 'Custom'}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
+            <Hoverable accessibilityRole="button" accessibilityLabel={`${modeLabel}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
               onPress={toggleTeam}
               style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
               <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
-              <Text selectable={false} numberOfLines={1} style={styles.teamText}>{workstream.team.auto ? 'Auto' : 'Custom'}</Text>
+              <Text selectable={false} numberOfLines={1} style={styles.teamText}>{modeLabel}</Text>
               <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
             </Hoverable>
           </Tip>
         </View>
         <View style={styles.spacer} />
         {ring && leadContext && onCompact && onNewSession && (
-          <ContextRing context={leadContext} leadName={leadName} working={working}
+          <ContextRing context={leadContext} leadName={leadName} direct={isDirect} working={working}
             onCompact={onCompact} onNewSession={onNewSession} onOpenChange={setContextOpen} />
         )}
         <Tip text={micTip}>
@@ -810,7 +820,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         {working ? (
           empty ? (
             <Tip text={tips.stop}>
-              <Hoverable accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
+              <Hoverable accessibilityRole="button" accessibilityLabel={isDirect ? `Stop ${leadName}` : 'Stop the team'} hitSlop={6} onPress={onStop}
                 style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
                 <CircleFill size={28} fill={colors.ink}>
                   <View style={styles.stopSquare} />
@@ -820,7 +830,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           ) : (
             <>
               <Tip text={tips.stop}>
-                <Hoverable accessibilityRole="button" accessibilityLabel="Stop the team" hitSlop={6} onPress={onStop}
+                <Hoverable accessibilityRole="button" accessibilityLabel={isDirect ? `Stop ${leadName}` : 'Stop the team'} hitSlop={6} onPress={onStop}
                   style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
                   <CircleFill size={28} fill={colors.fill}>
                     <View style={styles.stopSquareMuted} />
@@ -828,7 +838,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
                 </Hoverable>
               </Tip>
               <Tip text={tips.send}>
-                <Hoverable accessibilityRole="button" accessibilityLabel="Send to lead" hitSlop={6} onPress={send}
+                <Hoverable accessibilityRole="button" accessibilityLabel={isDirect ? `Send to ${leadName}` : 'Send to lead'} hitSlop={6} onPress={send}
                   style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
                   <CircleFill size={28} fill={colors.ink}>
                     <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
@@ -852,7 +862,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     {previewImageUri && <ImageLightbox uri={previewImageUri} onClose={closeImagePreview} />}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
-    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} working={working} error={teamError} onChange={onSetTeam} onClose={closeTeam} />}
+    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} working={working} error={teamError}
+      expert={expert} isolated={effectiveIsolation(workstream, {worktrees: defaultIsolated ?? true})} defaultIsolated={defaultIsolated ?? true}
+      onSetIsolation={onSetIsolation} onChange={onSetTeam} onClose={closeTeam} />}
   </View>;
 }));
 

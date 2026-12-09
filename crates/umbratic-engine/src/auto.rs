@@ -87,6 +87,9 @@ fn seat(connected: Connected, strong: bool, speed: Speed) -> Seat {
 /// the person chose for it, or on the best one for it when they chose none or theirs is not signed in, with `most`
 /// workers, of whom the lead starts as many as a request needs; while no CLI is signed in it has the seats it keeps.
 pub fn seated(team: &TeamChoice, connected: &[Connected], most: usize) -> TeamChoice {
+    if team.resolved_mode() != crate::model::TeamMode::Auto {
+        return team.clone();
+    }
     let Some(auto) = &team.auto else { return team.clone() };
     let signed_in = |id: &ProviderId| connected.iter().find(|connected| connected.id == *id).copied();
     let best = |order: &[ProviderId], but: Option<ProviderId>| order.iter().filter(|id| Some(**id) != but).find_map(signed_in);
@@ -99,6 +102,7 @@ pub fn seated(team: &TeamChoice, connected: &[Connected], most: usize) -> TeamCh
         reviewer: Some(seat(reviewer, true, auto.speed)),
         access: team.access,
         auto: team.auto.clone(),
+        mode: Some(crate::model::TeamMode::Auto),
         customized: team.customized,
     }
 }
@@ -107,7 +111,15 @@ pub fn seated(team: &TeamChoice, connected: &[Connected], most: usize) -> TeamCh
 /// person switches to a custom team.
 pub fn first(connected: &[Connected], access: Access) -> TeamChoice {
     let unchosen = || Seat { provider: Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() };
-    let unseated = TeamChoice { lead: unchosen(), workers: vec![unchosen()], reviewer: Some(unchosen()), access, auto: Some(Auto::default()), customized: false };
+    let unseated = TeamChoice {
+        lead: unchosen(),
+        workers: vec![unchosen()],
+        reviewer: Some(unchosen()),
+        access,
+        auto: Some(Auto::default()),
+        mode: Some(crate::model::TeamMode::Auto),
+        customized: false,
+    };
     seated(&unseated, connected, 1)
 }
 
@@ -203,7 +215,7 @@ mod tests {
             (on(&kept.lead), kept.workers.iter().map(on).collect::<Vec<_>>(), on(kept.reviewer.as_ref().unwrap())),
             ("claude opus medium".to_owned(), vec!["claude opus medium".to_owned()], "codex gpt-6.2-astra medium".to_owned())
         );
-        let own = TeamChoice { auto: None, ..kept };
+        let own = TeamChoice { auto: None, mode: None, ..kept };
         assert_eq!(seated(&own, &[grok], 6), own);
     }
 

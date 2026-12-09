@@ -175,3 +175,31 @@ test('threadBody strips redundant routing mentions on reports and tasks while pr
   assert.equal(threadBody(message('t', 'worker-1', ['reviewer'], 'report', false, {body: 'Checked @worker-2 output.'})), 'Checked @worker-2 output.');
   assert.equal(threadBody(message('t', 'reviewer', ['worker-1'], 'review', false, {body: 'Looks good.\nVERDICT: PASS', verdict: 'pass'})), 'Looks good.');
 });
+
+test('completion-level reviews targeting lead show clean timeline steps and captions', () => {
+  const list = [
+    message('c1', 'user', ['lead'], 'message', true),
+    message('c1', 'lead', ['worker-1'], 'task', false),
+    message('c1', 'worker-1', ['lead'], 'report', false),
+    message('c1', 'reviewer', ['lead'], 'review', false, {verdict: 'fail', body: 'Missing test.\nVERDICT: FAIL'}),
+    message('c1', 'lead', ['worker-1'], 'task', false),
+    message('c1', 'worker-1', ['lead'], 'report', false),
+    message('c1', 'reviewer', ['lead'], 'review', false, {verdict: 'pass', body: 'All good.\nVERDICT: PASS'}),
+    message('c1', 'reviewer', ['lead'], 'error', false, {body: 'Reviewer failed.'}),
+    message('c1', 'lead', ['user'], 'message', true),
+  ];
+  const [run] = groupRuns(list);
+  const steps = timeline(run).filter(moment => moment.type === 'step');
+  assert.deepEqual(steps.map(step => [step.text, step.handles]), [
+    ['Worker 1 started', ['worker-1']],
+    ['Worker 1 finished', ['worker-1']],
+    ['The reviewer sent the changes back', ['reviewer']],
+    ['Worker 1 started', ['worker-1']],
+    ['Worker 1 finished', ['worker-1']],
+    ['The reviewer passed the changes', ['reviewer']],
+    ['The reviewer could not check the changes', ['reviewer']],
+  ]);
+  assert.deepEqual(caption(list[3], 'reviewer'), {text: 'Completion review · Sent back', tone: 'fail'});
+  assert.deepEqual(caption(list[6], 'reviewer'), {text: 'Completion review · Passed', tone: 'pass'});
+  assert.deepEqual(caption(list[6], 'lead'), {text: 'Review · Passed', tone: 'pass'});
+});

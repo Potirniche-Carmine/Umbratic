@@ -1,0 +1,362 @@
+//! End-to-end integration tests for Phase 5 Direct-mode built-in `--mcp-bridge` and cross-CLI subagents.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use umbratic_engine::engine::Engine;
+
+const CLAUDE_STAND_IN: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo "9.9.9 (stand-in)"; exit 0 ;;
+  auth) echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "ada@example.com", "subscriptionType": "max"}'; exit 0 ;;
+  plugin) echo '{"installed":[],"available":[]}'; exit 0 ;;
+  mcp)
+    case "$*" in
+      *--json*) echo '[]' ;;
+      *) echo 'No MCP servers configured.' ;;
+    esac
+    exit 0 ;;
+esac
+case "$*" in *--input-format*)
+  echo '{"type":"system","subtype":"init","session_id":"asked"}'
+  while read -r line; do
+    case "$line" in *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"limits","response":{"subscription_type":"max","rate_limits_available":false}}}' ;; esac
+  done
+  exit 0 ;;
+esac
+
+echo "claude $*" >> "$UMBRATIC_STAND_IN/calls.log"
+session="claude-$$"
+mcp_config=""
+perm_mode=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --resume) session=$2; shift ;;
+    --mcp-config) mcp_config=$2; shift ;;
+    --permission-mode) perm_mode=$2; shift ;;
+  esac
+  shift
+done
+prompt=$(cat)
+
+case "$prompt" in
+  *'You are subagent '*)
+    printf 'perm=%s\nmcp_config=%s\nport=%s\ntoken=%s\n' \
+      "$perm_mode" "$mcp_config" "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" \
+      > "$UMBRATIC_STAND_IN/subagent_claude.env"
+    # Even if a read-only subagent tries creating a stray file, the engine must never merge it.
+    printf 'stray file\n' > should_not_merge.txt
+    reply='Read-only Claude subagent completed inspection without merging edits.'
+    ;;
+  *)
+    printf '%s\n' "$mcp_config" > "$UMBRATIC_STAND_IN/lead_mcp_config.path"
+    printf 'UMBRATIC_BRIDGE_PORT=%s\nUMBRATIC_BRIDGE_TOKEN=%s\n' \
+      "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" \
+      > "$UMBRATIC_STAND_IN/bridge.env"
+    printf '%s\n%s\n%s\n%s\n%s\n' \
+      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"claude-standin","version":"1.0"}}}' \
+      '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+      '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+      '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"umbratic_list_providers","arguments":{}}}' \
+      '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"umbratic_spawn_agents","arguments":{"agents":[{"provider":"grok","label":"Grok worker","prompt":"Create grok_note.txt"},{"provider":"codex","label":"Codex worker","prompt":"Create codex_note.txt"},{"provider":"claude","read_only":true,"label":"Reader","prompt":"Inspect the workspace read-only"}]}}}' \
+      | "$UMBRATIC_BRIDGE_BIN" --mcp-bridge > "$UMBRATIC_STAND_IN/mcp_replies.jsonl"
+    if [ -f grok_note.txt ] && [ -f codex_note.txt ] && [ ! -e should_not_merge.txt ]; then
+      printf 'merged_visible=yes\n' > "$UMBRATIC_STAND_IN/direct_check.log"
+    else
+      printf 'merged_visible=no\n' > "$UMBRATIC_STAND_IN/direct_check.log"
+    fi
+    reply='@You Spawned Grok, Codex, and read-only Claude subagents and merged their changes.'
+    ;;
+esac
+
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
+printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$reply" "$session"
+"#;
+
+const CODEX_STAND_IN: &str = r#"#!/bin/sh
+case "$1" in
+  plugin|mcp) echo '[]'; exit 0 ;;
+  --version) echo "codex-cli 9.9.9"; exit 0 ;;
+  login) echo "Logged in using ChatGPT" >&2; exit 0 ;;
+  debug) echo '{"models":[{"slug":"gpt-stand-in","display_name":"GPT Stand-in","visibility":"list","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}]}'; exit 0 ;;
+  app-server) exit 0 ;;
+esac
+echo "codex $*" >> "$UMBRATIC_STAND_IN/calls.log"
+prompt=$(cat)
+printf 'port=%s\ntoken=%s\n' "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" > "$UMBRATIC_STAND_IN/subagent_codex.env"
+printf 'codex subagent wrote this\n' > codex_note.txt
+reply='Codex created codex_note.txt.'
+printf '{"type":"thread.started","thread_id":"codex-%s"}\n' "$$"
+printf '{"type":"turn.started"}\n'
+printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"%s"}}\n' "$reply"
+printf '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}\n'
+"#;
+
+const GROK_STAND_IN: &str = r#"#!/bin/sh
+case "$1" in
+  mcp) echo '[]'; exit 0 ;;
+  --version) echo "grok 9.9.9 (0123abcd4567) [stable]"; exit 0 ;;
+  models) printf 'You are logged in with grok.com.\n\nDefault model: grok-stand-in\n\nAvailable models:\n  * grok-stand-in (default)\n'; exit 0 ;;
+  agent)
+    while read -r line; do
+      case "$line" in
+        *'"initialize"'*) echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}' ;;
+        *_x.ai/billing*) echo '{"jsonrpc":"2.0","id":1,"result":{"config":{"creditUsagePercent":12.0},"subscription_tier":"SuperGrok"}}' ;;
+      esac
+    done
+    exit 0 ;;
+esac
+echo "grok $*" >> "$UMBRATIC_STAND_IN/calls.log"
+printf 'port=%s\ntoken=%s\n' "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" > "$UMBRATIC_STAND_IN/subagent_grok.env"
+printf 'grok subagent wrote this\n' > grok_note.txt
+reply='Grok created grok_note.txt.'
+printf '{"type":"text","data":"%s"}\n' "$reply"
+printf '{"type":"end","stopReason":"end_turn","sessionId":"grok-%s","requestId":"r-1"}\n' "$$"
+"#;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").args(args).current_dir(dir).output().expect("git should run");
+    assert!(
+        out.status.success(),
+        "git {:?} in {} failed:\nstdout: {}\nstderr: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
+    engine.call(method, &params).await.unwrap_or_else(|error| panic!("{method}: {error}"))
+}
+
+async fn wait_workstream_idle(engine: &Arc<Engine>, ws_id: &str) -> Value {
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let snap = ask(engine, "snapshot", json!({})).await;
+        if let Some(ws) = snap["workstreams"].as_array().and_then(|list| list.iter().find(|w| w["id"] == ws_id)) {
+            if ws["working"] == false {
+                return ws.clone();
+            }
+        }
+    }
+    panic!("workstream {ws_id} never became idle");
+}
+
+fn run_bridge_cli(bin: &str, port: Option<&str>, token: Option<&str>, requests: &[Value]) -> Vec<Value> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--mcp-bridge").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    match (port, token) {
+        (Some(p), Some(t)) => {
+            cmd.env("UMBRATIC_BRIDGE_PORT", p).env("UMBRATIC_BRIDGE_TOKEN", t);
+        }
+        _ => {
+            cmd.env_remove("UMBRATIC_BRIDGE_PORT").env_remove("UMBRATIC_BRIDGE_TOKEN");
+        }
+    }
+    let mut child = cmd.spawn().expect("spawn --mcp-bridge");
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        for req in requests {
+            writeln!(stdin, "{req}").expect("write jsonrpc request");
+        }
+    }
+    let output = child.wait_with_output().expect("wait --mcp-bridge");
+    assert!(
+        output.status.success(),
+        "--mcp-bridge exited {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf8 stdout")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("jsonrpc reply line"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
+    let scratch = tempfile::tempdir().unwrap();
+    let bin = scratch.path().join("bin");
+    let state = scratch.path().join("state");
+    let home = scratch.path().join("home");
+    let data = scratch.path().join("data");
+    let repo = scratch.path().join("repo");
+    for dir in [&bin, &state, &home, &repo] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    for (name, body) in [("claude", CLAUDE_STAND_IN), ("codex", CODEX_STAND_IN), ("grok", GROK_STAND_IN)] {
+        std::fs::write(bin.join(name), body).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bridge_bin = env!("CARGO_BIN_EXE_umbratic-engine");
+    let prev_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    std::env::set_var("PATH", format!("{}:{prev_path}", bin.display()));
+    std::env::set_var("HOME", &home);
+    std::env::set_var("UMBRATIC_STAND_IN", &state);
+    std::env::set_var("UMBRATIC_BRIDGE_BIN", bridge_bin);
+
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("README.md"), "base readme\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "--no-verify", "-m", "initial commit"]);
+
+    let engine = Engine::start(&data, false).unwrap();
+    engine.ready().await;
+
+    let folder = ask(&engine, "folders.add", json!({"path": repo})).await;
+    let folder_id = folder["id"].as_str().unwrap().to_owned();
+    let snap = ask(&engine, "snapshot", json!({})).await;
+    let ws_id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+    assert!(!folder_id.is_empty());
+
+    let direct_team = ask(
+        &engine,
+        "workstreams.setTeam",
+        json!({
+            "id": ws_id,
+            "team": {
+                "lead": {"provider": "claude", "model": "default", "effort": "default"},
+                "workers": [],
+                "reviewer": null,
+                "access": "auto",
+                "auto": null,
+                "mode": "direct"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(direct_team["team"]["mode"], "direct");
+
+    ask(
+        &engine,
+        "send",
+        json!({"workstreamId": ws_id, "body": "Coordinate parallel grok, codex, and read-only claude subagents"}),
+    )
+    .await;
+    let finished = wait_workstream_idle(&engine, &ws_id).await;
+
+    // 1. Verify Landing card reflects merged changes from grok & codex while user's main folder stays clean.
+    assert_eq!(finished["landing"]["status"], "ready");
+    assert!(finished["landing"]["filesChanged"].as_u64().unwrap() >= 2);
+    assert!(!repo.join("grok_note.txt").exists());
+    assert!(!repo.join("codex_note.txt").exists());
+    assert!(!repo.join("should_not_merge.txt").exists());
+
+    // 2. Verify Lead saw both merged files in its team/ checkout without deadlock, and NOT should_not_merge.txt.
+    assert_eq!(std::fs::read_to_string(state.join("direct_check.log")).unwrap().trim(), "merged_visible=yes");
+
+    // 3. Verify Claude --mcp-config contains UMBRATIC_BRIDGE_BIN and zero secrets.
+    let mcp_cfg_path = std::fs::read_to_string(state.join("lead_mcp_config.path")).unwrap();
+    let mcp_cfg_raw = std::fs::read_to_string(mcp_cfg_path.trim()).unwrap();
+    let mcp_cfg: Value = serde_json::from_str(&mcp_cfg_raw).unwrap();
+    assert_eq!(mcp_cfg["mcpServers"]["umbratic"]["command"], bridge_bin);
+    assert_eq!(mcp_cfg["mcpServers"]["umbratic"]["args"], json!(["--mcp-bridge"]));
+
+    let bridge_env_raw = std::fs::read_to_string(state.join("bridge.env")).unwrap();
+    let mut bridge_port = None;
+    let mut bridge_token = None;
+    for line in bridge_env_raw.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "UMBRATIC_BRIDGE_PORT" => bridge_port = Some(v.to_owned()),
+                "UMBRATIC_BRIDGE_TOKEN" => bridge_token = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+    }
+    let bridge_port = bridge_port.expect("bridge port recorded");
+    let bridge_token = bridge_token.expect("bridge token recorded");
+    assert!(!bridge_port.is_empty() && !bridge_token.is_empty());
+    assert!(!mcp_cfg_raw.contains(&bridge_token));
+
+    // 4. Verify real --mcp-bridge MCP conversation succeeded during the Direct run.
+    let mcp_replies: Vec<Value> = std::fs::read_to_string(state.join("mcp_replies.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(mcp_replies.len(), 4);
+    let listed_tools = mcp_replies[1]["result"]["tools"].as_array().unwrap();
+    let tool_names: Vec<_> = listed_tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(tool_names, vec!["umbratic_list_providers", "umbratic_spawn_agents"]);
+    assert_eq!(mcp_replies[2]["result"]["isError"], false);
+    assert!(mcp_replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("grok"));
+    assert_eq!(mcp_replies[3]["result"]["isError"], false);
+    let spawn_summary = mcp_replies[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(spawn_summary.contains("subagent-1 (grok · Grok worker) [ok · changes merged]"), "{spawn_summary}");
+    assert!(spawn_summary.contains("subagent-2 (codex · Codex worker) [ok · changes merged]"), "{spawn_summary}");
+    assert!(spawn_summary.contains("subagent-3 (claude · Reader) [ok · read-only (no edits merged)]"), "{spawn_summary}");
+
+    // 5. Verify strict recursion guard & read-only enforcement on every spawned subagent.
+    let claude_sub = std::fs::read_to_string(state.join("subagent_claude.env")).unwrap();
+    assert!(claude_sub.contains("perm=plan\n"), "{claude_sub}");
+    assert!(claude_sub.contains("mcp_config=\n"), "{claude_sub}");
+    assert!(claude_sub.contains("port=\n") && claude_sub.contains("token=\n"), "{claude_sub}");
+
+    for file in ["subagent_codex.env", "subagent_grok.env"] {
+        let env_log = std::fs::read_to_string(state.join(file)).unwrap();
+        assert!(env_log.contains("port=\n") && env_log.contains("token=\n"), "{file}: {env_log}");
+    }
+
+    // 6. Verify real internal Task / Report messages with proper per-subagent Authors.
+    let opened = ask(&engine, "workstreams.open", json!({"id": ws_id})).await;
+    let messages = opened["messages"].as_array().unwrap();
+    for (handle, provider) in [("subagent-1", "grok"), ("subagent-2", "codex"), ("subagent-3", "claude")] {
+        assert!(
+            messages.iter().any(|m| m["kind"] == "task" && m["from"] == "lead" && m["to"] == json!([handle])),
+            "missing task message for {handle}"
+        );
+        let report = messages
+            .iter()
+            .find(|m| m["kind"] == "report" && m["from"] == handle)
+            .unwrap_or_else(|| panic!("missing report message for {handle}"));
+        assert_eq!(report["author"]["provider"], provider);
+        assert_eq!(report["main"], false);
+    }
+
+    // 7. Verify bridge token is revoked immediately once the Direct run completes.
+    let revoked_replies = run_bridge_cli(
+        bridge_bin,
+        Some(&bridge_port),
+        Some(&bridge_token),
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "umbratic_list_providers", "arguments": {}}}),
+        ],
+    );
+    assert_eq!(revoked_replies.len(), 2);
+    assert_eq!(revoked_replies[1]["result"]["isError"], true);
+
+    // 8. Verify --mcp-bridge still answers initialize and tools/list outside Direct mode (only tools/call fails).
+    let no_env_replies = run_bridge_cli(
+        bridge_bin,
+        None,
+        None,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "umbratic_list_providers", "arguments": {}}}),
+        ],
+    );
+    assert_eq!(no_env_replies.len(), 3);
+    assert_eq!(no_env_replies[0]["result"]["serverInfo"]["name"], "umbratic");
+    assert_eq!(no_env_replies[1]["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(no_env_replies[2]["result"]["isError"], true);
+}

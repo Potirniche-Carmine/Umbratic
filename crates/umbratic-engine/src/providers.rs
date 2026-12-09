@@ -129,6 +129,15 @@ pub fn home() -> PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Output from running `git` through `Paths`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitOutput {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 impl Paths {
     pub async fn resolve(ask_shell: bool) -> Paths {
         Paths { ask_shell, places: RwLock::new(Self::places(ask_shell).await) }
@@ -191,6 +200,34 @@ impl Paths {
     /// A long-running command with piped stdin and output, such as a CLI's sign-in.
     pub fn spawn(&self, program: &Path, arguments: &[&str]) -> std::io::Result<tokio::process::Child> {
         self.command(program).args(arguments).stdin(Stdio::piped()).spawn()
+    }
+
+    /// Runs `git` inside `dir` non-interactively with a 60-second timeout.
+    pub async fn git(&self, dir: &Path, args: &[&str]) -> Result<GitOutput, String> {
+        self.git_with_timeout(dir, args, Duration::from_secs(60)).await
+    }
+
+    /// Runs `git` inside `dir` non-interactively with the given timeout using the resolved PATH.
+    pub async fn git_with_timeout(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<GitOutput, String> {
+        let program = self.find("git").ok_or_else(|| "Git is not installed on this computer.".to_owned())?;
+        let mut command = self.command(&program);
+        command
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GCM_INTERACTIVE", "never")
+            .env("LC_ALL", "C");
+        let output = tokio::time::timeout(limit, command.output())
+            .await
+            .map_err(|_| "Git took too long to finish.".to_owned())?
+            .map_err(|error| format!("Git could not run: {error}."))?;
+        Ok(GitOutput {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }
 
@@ -936,25 +973,76 @@ pub fn playwright_mcp_command() -> (&'static str, &'static [&'static str]) {
     }
 }
 
+/// MCP server name registered for Umbratic's built-in Direct-mode subagent bridge.
+pub const UMBRATIC_MCP_NAME: &str = crate::mcp::SERVER_NAME;
+
+/// Ephemeral loopback bridge coordinates passed exclusively in child env vars during a Direct-mode run.
+#[derive(Clone, Copy)]
+pub struct BridgeEnv<'a> {
+    pub port: u16,
+    pub token: &'a str,
+}
+
+/// Resolves the executable path used for `umbratic-engine --mcp-bridge`, honoring `UMBRATIC_BRIDGE_BIN` in tests.
+pub fn bridge_binary() -> Result<String, String> {
+    if let Some(overridden) = std::env::var("UMBRATIC_BRIDGE_BIN").ok().filter(|value| !value.trim().is_empty()) {
+        return Ok(overridden);
+    }
+    let exe = std::env::current_exe().map_err(|error| format!("Could not locate umbratic-engine binary: {error}."))?;
+    exe.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "umbratic-engine path is not valid UTF-8.".to_owned())
+}
+
+fn toml_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// Ensures the Playwright MCP config file exists inside Umbratic's own data folder (for Claude Code's `--mcp-config`)
 /// and returns its path. Nothing is ever written into a user's workspace folder.
 pub fn ensure_playwright_mcp_config(data_dir: &Path) -> Result<PathBuf, String> {
-    let path = data_dir.join("playwright-mcp.json");
-    let (command, args) = playwright_mcp_command();
-    let config = json!({
-        "mcpServers": {
-            BROWSER_MCP_NAME: {
+    ensure_claude_mcp_config(data_dir, true, false)?
+        .ok_or_else(|| "Expected browser MCP configuration path.".to_owned())
+}
+
+/// Ensures a single Claude `--mcp-config` file exists inside Umbratic's data folder for the requested
+/// combination of Umbratic-managed MCP servers (browser and/or Direct-mode subagent bridge).
+pub fn ensure_claude_mcp_config(data_dir: &Path, browser: bool, umbratic: bool) -> Result<Option<PathBuf>, String> {
+    let filename = match (browser, umbratic) {
+        (false, false) => return Ok(None),
+        (true, false) => "playwright-mcp.json",
+        (false, true) => "umbratic-mcp.json",
+        (true, true) => "direct-mcp.json",
+    };
+    let path = data_dir.join(filename);
+    let mut servers = serde_json::Map::new();
+    if browser {
+        let (command, args) = playwright_mcp_command();
+        servers.insert(
+            BROWSER_MCP_NAME.to_owned(),
+            json!({
                 "command": command,
                 "args": args,
-            }
-        }
-    });
+            }),
+        );
+    }
+    if umbratic {
+        let binary = bridge_binary()?;
+        servers.insert(
+            UMBRATIC_MCP_NAME.to_owned(),
+            json!({
+                "command": binary,
+                "args": ["--mcp-bridge"],
+            }),
+        );
+    }
+    let config = json!({ "mcpServers": Value::Object(servers) });
     let text = serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?;
     let current = std::fs::read_to_string(&path).ok();
     if current.as_deref() != Some(text.as_str()) {
-        std::fs::write(&path, text).map_err(|error| format!("Could not write browser config {}: {error}.", path.display()))?;
+        std::fs::write(&path, text).map_err(|error| format!("Could not write MCP config {}: {error}.", path.display()))?;
     }
-    Ok(path)
+    Ok(Some(path))
 }
 
 /// One turn of one agent.
@@ -971,8 +1059,10 @@ pub struct Turn<'a> {
     pub images: &'a [MessageImage],
     /// Whether Playwright browser access is enabled for this turn's CLI.
     pub browser: bool,
-    /// Path to Umbratic's Playwright MCP config inside `UMBRATIC_HOME` (passed to Claude Code via `--mcp-config`).
+    /// Path to Umbratic's generated Claude `--mcp-config` inside `UMBRATIC_HOME` (browser and/or subagent bridge).
     pub browser_mcp_config: Option<&'a Path>,
+    /// Ephemeral Direct-mode subagent bridge credentials; `None` for Team turns and spawned subagents.
+    pub bridge: Option<BridgeEnv<'a>>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1017,7 +1107,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if let Some(effort) = effort {
                 add(&["--effort", effort]);
             }
-            if turn.browser {
+            if turn.browser || turn.bridge.is_some() {
                 if let Some(config) = turn.browser_mcp_config.and_then(|path| path.to_str()) {
                     add(&["--mcp-config", config]);
                 }
@@ -1077,6 +1167,17 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 let cmd_override = format!("mcp_servers.{BROWSER_MCP_NAME}.command=\"{command}\"");
                 let args_override = format!("mcp_servers.{BROWSER_MCP_NAME}.args=[{args_toml}]");
                 add(&["-c", &cmd_override, "-c", &args_override]);
+            }
+            if turn.bridge.is_some() {
+                let binary = toml_escape(&bridge_binary()?);
+                let cmd_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.command=\"{binary}\"");
+                let args_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.args=[\"--mcp-bridge\"]");
+                let env_override = format!(
+                    "mcp_servers.{UMBRATIC_MCP_NAME}.env_vars=[\"{}\",\"{}\"]",
+                    crate::mcp::ENV_PORT,
+                    crate::mcp::ENV_TOKEN
+                );
+                add(&["-c", &cmd_override, "-c", &args_override, "-c", &env_override]);
             }
             // What applies to the whole run goes before `resume`; `-` reads the prompt from stdin.
             if let Some(session) = turn.session {
@@ -1908,6 +2009,15 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let (arguments, stdin_payload) = arguments(&turn)?;
     let mut command = paths.command(&program);
     command.args(arguments).current_dir(turn.folder);
+    if let Some(bridge) = turn.bridge {
+        command
+            .env(crate::mcp::ENV_PORT, bridge.port.to_string())
+            .env(crate::mcp::ENV_TOKEN, bridge.token);
+    } else {
+        command
+            .env_remove(crate::mcp::ENV_PORT)
+            .env_remove(crate::mcp::ENV_TOKEN);
+    }
     if stdin_payload.is_some() {
         command.stdin(Stdio::piped());
     }
@@ -1970,10 +2080,14 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None };
+            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = paths.command(&program);
-            command.args(arguments).current_dir(folder);
+            command
+                .args(arguments)
+                .current_dir(folder)
+                .env_remove(crate::mcp::ENV_PORT)
+                .env_remove(crate::mcp::ENV_TOKEN);
             if stdin_payload.is_some() {
                 command.stdin(Stdio::piped());
             }
@@ -2075,7 +2189,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None };
+            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -2641,6 +2755,7 @@ mod tests {
             images: &[],
             browser: false,
             browser_mcp_config: None,
+            bridge: None,
         };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
         assert_eq!(
@@ -2716,6 +2831,7 @@ mod tests {
             images: &[],
             browser: true,
             browser_mcp_config: Some(&cfg),
+            bridge: None,
         })
         .unwrap()
         .0;
@@ -2732,6 +2848,7 @@ mod tests {
             images: &[],
             browser: true,
             browser_mcp_config: None,
+            bridge: None,
         })
         .unwrap()
         .0;
@@ -2741,6 +2858,73 @@ mod tests {
         assert!(codex_joined.contains("@playwright/mcp@latest"));
         assert!(codex_joined.contains("--headless"));
         assert!(codex_joined.contains("--isolated"));
+        assert!(codex_joined.find("mcp_servers.").unwrap() < codex_joined.find("resume t-1").unwrap());
+    }
+
+    #[test]
+    fn direct_bridge_mcp_arguments_and_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(ensure_claude_mcp_config(dir.path(), false, false).unwrap(), None);
+
+        let bridge_only = ensure_claude_mcp_config(dir.path(), false, true).unwrap().unwrap();
+        assert_eq!(bridge_only.file_name().unwrap(), "umbratic-mcp.json");
+        let raw_only = std::fs::read_to_string(&bridge_only).unwrap();
+        assert!(!raw_only.contains(crate::mcp::ENV_TOKEN));
+        assert!(!raw_only.contains(crate::mcp::ENV_PORT));
+        let parsed_only: Value = serde_json::from_str(&raw_only).unwrap();
+        assert!(parsed_only["mcpServers"].get(BROWSER_MCP_NAME).is_none());
+        assert_eq!(parsed_only["mcpServers"][UMBRATIC_MCP_NAME]["args"], json!(["--mcp-bridge"]));
+
+        let both = ensure_claude_mcp_config(dir.path(), true, true).unwrap().unwrap();
+        assert_eq!(both.file_name().unwrap(), "direct-mcp.json");
+        let parsed_both: Value = serde_json::from_str(&std::fs::read_to_string(&both).unwrap()).unwrap();
+        assert!(parsed_both["mcpServers"].get(BROWSER_MCP_NAME).is_some());
+        assert!(parsed_both["mcpServers"].get(UMBRATIC_MCP_NAME).is_some());
+
+        let folder = Path::new("/work");
+        let bridge = Some(BridgeEnv { port: 43210, token: "ephemeral-token" });
+        let claude = arguments(&Turn {
+            provider: ProviderId::Claude,
+            model: "m",
+            effort: DEFAULT,
+            access: Access::Auto,
+            folder,
+            session: Some("s-1"),
+            prompt: "Coordinate.",
+            images: &[],
+            browser: false,
+            browser_mcp_config: Some(&bridge_only),
+            bridge,
+        })
+        .unwrap()
+        .0;
+        assert_eq!(claude.iter().filter(|arg| arg.as_str() == "--mcp-config").count(), 1);
+        assert!(claude.windows(2).any(|w| w == ["--mcp-config", bridge_only.to_str().unwrap()]));
+        assert!(!claude.join(" ").contains("ephemeral-token"));
+
+        let codex = arguments(&Turn {
+            provider: ProviderId::Codex,
+            model: "m",
+            effort: DEFAULT,
+            access: Access::Auto,
+            folder,
+            session: Some("t-1"),
+            prompt: "Coordinate.",
+            images: &[],
+            browser: false,
+            browser_mcp_config: None,
+            bridge,
+        })
+        .unwrap()
+        .0;
+        let codex_joined = codex.join(" ");
+        assert!(codex_joined.contains(&format!("mcp_servers.{UMBRATIC_MCP_NAME}.args=[\"--mcp-bridge\"]")));
+        assert!(codex_joined.contains(&format!(
+            "mcp_servers.{UMBRATIC_MCP_NAME}.env_vars=[\"{}\",\"{}\"]",
+            crate::mcp::ENV_PORT,
+            crate::mcp::ENV_TOKEN
+        )));
+        assert!(!codex_joined.contains("ephemeral-token"));
         assert!(codex_joined.find("mcp_servers.").unwrap() < codex_joined.find("resume t-1").unwrap());
     }
 
@@ -2760,6 +2944,7 @@ mod tests {
                 images: &[],
                 browser: false,
                 browser_mcp_config: None,
+                bridge: None,
             })
             .unwrap()
             .0
@@ -2800,6 +2985,7 @@ mod tests {
             images: &images,
             browser: false,
             browser_mcp_config: None,
+            bridge: None,
         };
 
         let (claude_args, claude_stdin) = arguments(&turn(ProviderId::Claude, Access::Auto, None, "Check this")).unwrap();

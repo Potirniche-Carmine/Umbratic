@@ -3,12 +3,14 @@ import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
+import {SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
 import {copyText, desktop, getKeepAwakeLidClosed, macos, noFocusRing, onReturn, openLink, setKeepAwakeLidClosed} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import type {Extensions, FileView, Provider, ProviderId, Settings, Theme} from './protocol';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
+import {LANDING_MODES, REVIEW_CADENCES, formatCopyIgnored, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {ACCESS, MOST_WORKERS} from './team';
 import {themed, useTheme} from './theme';
@@ -67,6 +69,16 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   const [generalError, setGeneralError] = useState<string | null>(null);
   const [lidAwake, setLidAwake] = useState(false);
   const [lidBusy, setLidBusy] = useState(false);
+  const ignoredKey = formatCopyIgnored(settings.copyIgnored);
+  const [ignoredText, setIgnoredText] = useState(ignoredKey);
+  useEffect(() => { setIgnoredText(ignoredKey); }, [ignoredKey]);
+  const commitIgnored = useCallback(() => {
+    const parsed = parseCopyIgnored(ignoredText);
+    const same = parsed.length === settings.copyIgnored.length
+      && parsed.every((item, i) => item === settings.copyIgnored[i]);
+    if (!same) onSet({copyIgnored: parsed});
+    else setIgnoredText(formatCopyIgnored(parsed));
+  }, [ignoredText, settings.copyIgnored, onSet]);
   useEffect(() => {
     if (!refused) return;
     const timer = setTimeout(() => setRefused(null), 8000);
@@ -94,69 +106,101 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   let body: ReactNode = null;
   if (section === 'general') {
     const access = ACCESS.find(item => item.id === settings.access) ?? ACCESS[1];
+    const cadence = REVIEW_CADENCES.find(item => item.id === settings.reviewCadence) ?? REVIEW_CADENCES[0];
+    const landingMode = LANDING_MODES.find(item => item.id === settings.landingMode) ?? LANDING_MODES[0];
     const displayName = settings.userName.trim();
-    body = <Group>
-      <Row label="Your name" caption="Shown on your messages and at the foot of the folders.">
-        <View style={styles.profileRow}>
-          <Avatar userName={displayName} size={24} />
-          <Text numberOfLines={1} style={styles.profileValue}>{displayName || 'You'}</Text>
-          {onEditProfile ? <Button label={displayName ? 'Change' : 'Set name'} onPress={onEditProfile} /> : null}
-        </View>
-      </Row>
-      <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
-        <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
-      </Row>
-      <Row label="Show the lead’s context" caption="A compact ring next to the microphone, with Compact and New session.">
-        <Switch label="Show the lead’s context" value={settings.showContext} onChange={showContext => onSet({showContext})} />
-      </Row>
-      {desktop ? <Row label="Keep computer awake" caption="Prevents idle sleep while Umbratic is open.">
-        <Switch label="Keep computer awake" value={settings.keepAwake} onChange={keepAwake => {
-          onSet({keepAwake});
-          if (!keepAwake && lidAwake) {
-            setLidAwake(false);
-            void setKeepAwakeLidClosed(false).catch(() => undefined);
-          }
-        }} />
-      </Row> : null}
-      {macos && settings.keepAwake ? <Row label="Also when lid is closed"
-        caption="Asks for administrator permission for this session. Restores sleep automatically if Umbratic quits, crashes, or battery drops to 15%. Keep your Mac ventilated.">
-        <Switch label="Also when lid is closed" value={lidAwake} disabled={lidBusy} onChange={next => {
-          if (lidBusy) return;
-          setLidBusy(true);
-          setGeneralError(null);
-          setKeepAwakeLidClosed(next).then(
-            on => { setLidAwake(on); setLidBusy(false); },
-            cause => {
+    body = <>
+      <Group>
+        <Row label="Your name" caption="Shown on your messages and at the foot of the folders.">
+          <View style={styles.profileRow}>
+            <Avatar userName={displayName} size={24} />
+            <Text numberOfLines={1} style={styles.profileValue}>{displayName || 'You'}</Text>
+            {onEditProfile ? <Button label={displayName ? 'Change' : 'Set name'} onPress={onEditProfile} /> : null}
+          </View>
+        </Row>
+        <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
+          <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
+        </Row>
+        {desktop ? <Row label="Keep computer awake" caption="Prevents idle sleep while Umbratic is open.">
+          <Switch label="Keep computer awake" value={settings.keepAwake} onChange={keepAwake => {
+            onSet({keepAwake});
+            if (!keepAwake && lidAwake) {
               setLidAwake(false);
-              setLidBusy(false);
-              setGeneralError(cause instanceof Error ? cause.message : String(cause));
-            },
-          );
-        }} />
-      </Row> : null}
-      <Row label="Max review rounds" caption="How often the reviewer may send a worker's result back before the lead gets it unchecked.">
-        <Segmented label="Max review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />
-      </Row>
-      <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
-        <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
-      </Row>
-      <Row label="New teams start with" caption={access.means} lines={2}>
-        <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
-      </Row>
-      <Row label="Browser access" caption="Let coding agents browse web pages with Playwright." last
-        below={settings.browser.enabled ? <View style={styles.browserList}>
-          {providerList.map((item, index) => (
-            <View key={item.id} style={[styles.browserRow, index === providerList.length - 1 && styles.rowLast]}>
-              <Avatar provider={item.id} size={18} />
-              <Text selectable={false} numberOfLines={1} style={styles.browserName}>{item.name}</Text>
-              <Switch label={`Browser access for ${item.name}`} value={settings.browser[item.id]}
-                onChange={on => onSet({browser: {...settings.browser, [item.id]: on}})} />
-            </View>
-          ))}
-        </View> : undefined}>
-        <Switch label="Browser access" value={settings.browser.enabled} onChange={enabled => onSet({browser: {...settings.browser, enabled}})} />
-      </Row>
-    </Group>;
+              void setKeepAwakeLidClosed(false).catch(() => undefined);
+            }
+          }} />
+        </Row> : null}
+        {macos && settings.keepAwake ? <Row label="Also when lid is closed"
+          caption="Asks for administrator permission for this session. Restores sleep automatically if Umbratic quits, crashes, or battery drops to 15%. Keep your Mac ventilated.">
+          <Switch label="Also when lid is closed" value={lidAwake} disabled={lidBusy} onChange={next => {
+            if (lidBusy) return;
+            setLidBusy(true);
+            setGeneralError(null);
+            setKeepAwakeLidClosed(next).then(
+              on => { setLidAwake(on); setLidBusy(false); },
+              cause => {
+                setLidAwake(false);
+                setLidBusy(false);
+                setGeneralError(cause instanceof Error ? cause.message : String(cause));
+              },
+            );
+          }} />
+        </Row> : null}
+        <Row label="Browser access" caption="Let coding agents browse web pages with Playwright."
+          below={settings.browser.enabled ? <View style={styles.browserList}>
+            {providerList.map((item, index) => (
+              <View key={item.id} style={[styles.browserRow, index === providerList.length - 1 && styles.rowLast]}>
+                <Avatar provider={item.id} size={18} />
+                <Text selectable={false} numberOfLines={1} style={styles.browserName}>{item.name}</Text>
+                <Switch label={`Browser access for ${item.name}`} value={settings.browser[item.id]}
+                  onChange={on => onSet({browser: {...settings.browser, [item.id]: on}})} />
+              </View>
+            ))}
+          </View> : undefined}>
+          <Switch label="Browser access" value={settings.browser.enabled} onChange={enabled => onSet({browser: {...settings.browser, enabled}})} />
+        </Row>
+        <Row label="Expert mode" caption="Unlocks custom teams, Direct mode, access controls, context ring, and workspace settings." last>
+          <Switch label="Expert mode" value={settings.expert} onChange={expert => onSet({expert})} />
+        </Row>
+      </Group>
+      {settings.expert ? <>
+        <Text selectable={false} style={styles.groupTitle}>Expert</Text>
+        <Group>
+          <Row label="Show the lead’s context" caption="A compact ring next to the microphone, with Compact and New session.">
+            <Switch label="Show the lead’s context" value={settings.showContext} onChange={showContext => onSet({showContext})} />
+          </Row>
+          <Row label="Fresh session on new topic" caption="Start a fresh team session automatically when you switch to an unrelated task.">
+            <Switch label="Fresh session on new topic" value={settings.autoNewTopic} onChange={autoNewTopic => onSet({autoNewTopic})} />
+          </Row>
+          <Row label="Fresh session on new topic in Direct" caption="Also auto-reset Direct chats on an unrelated task (off by default).">
+            <Switch label="Fresh session on new topic in Direct" value={settings.autoNewTopicDirect} onChange={autoNewTopicDirect => onSet({autoNewTopicDirect})} />
+          </Row>
+          <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
+            <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
+          </Row>
+          <Row label="Review cadence" caption={cadence.means} lines={2}>
+            <Segmented label="Review cadence" value={settings.reviewCadence} options={REVIEW_CADENCES} onChange={reviewCadence => onSet({reviewCadence})} style={styles.cadence} />
+          </Row>
+          <Row label="Max review rounds" caption="How often the reviewer may send changes back before the lead finishes.">
+            <Segmented label="Max review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />
+          </Row>
+          <Row label="New teams start with" caption={access.means} lines={2}>
+            <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
+          </Row>
+          <Row label="Isolate workstreams" caption="Run each workstream and parallel worker in its own git worktree.">
+            <Switch label="Isolate workstreams" value={settings.worktrees} onChange={worktrees => onSet({worktrees})} />
+          </Row>
+          <Row label="When a task finishes" caption={landingMode.means} lines={2}>
+            <Segmented label="When a task finishes" value={settings.landingMode} options={LANDING_MODES} onChange={landingMode => onSet({landingMode})} style={styles.landing} />
+          </Row>
+          <Row label="Local files to copy" caption="Relative paths copied into fresh workspaces, separated by commas." last
+            below={<View style={styles.data}>
+              <SingleLineInput value={ignoredText} onChangeText={setIgnoredText} onBlur={commitIgnored} onSubmitEditing={commitIgnored}
+                placeholder=".env, .env.local" autoCapitalize="none" autoCorrect={false} accessibilityLabel="Local files to copy" />
+            </View>} />
+        </Group>
+      </> : null}
+    </>;
   } else if (opened) {
     const browserOn = settings.browser.enabled && settings.browser[opened.id];
     const toggleProviderBrowser = (next: boolean) => {
@@ -388,6 +432,8 @@ const useStyles = themed(colors => StyleSheet.create({
   rounds: {width: 190},
   workers: {width: 290},
   access: {width: 290},
+  cadence: {width: 290},
+  landing: {width: 336},
   theme: {width: 230},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},

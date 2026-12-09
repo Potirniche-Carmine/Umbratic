@@ -2233,6 +2233,66 @@ pub async fn sync_browser(id: ProviderId, paths: &Paths, enabled: bool) -> Resul
     }
 }
 
+/// Command-line arguments registering Umbratic's built-in `--mcp-bridge` connector for Antigravity and Grok Build.
+fn umbratic_add_arguments(id: ProviderId, binary: &str) -> Vec<String> {
+    match id {
+        ProviderId::Antigravity => vec![
+            "mcp".into(),
+            "add".into(),
+            "-t".into(),
+            "stdio".into(),
+            super::UMBRATIC_MCP_NAME.into(),
+            "--".into(),
+            binary.into(),
+            "--mcp-bridge".into(),
+        ],
+        ProviderId::Grok => vec![
+            "mcp".into(),
+            "add".into(),
+            super::UMBRATIC_MCP_NAME.into(),
+            "--".into(),
+            binary.into(),
+            "--mcp-bridge".into(),
+        ],
+        ProviderId::Claude | ProviderId::Codex => Vec::new(),
+    }
+}
+
+/// Ensures Umbratic's built-in Direct-mode subagent MCP connector (`umbratic`) is registered on CLIs that lack
+/// per-turn MCP flags (Antigravity and Grok Build). Claude Code and Codex receive `--mcp-bridge` per turn.
+pub async fn sync_umbratic_mcp(id: ProviderId, paths: &Paths) -> Result<bool, String> {
+    if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+        return Ok(false);
+    }
+    let binary = super::bridge_binary()?;
+    let facts = facts(id);
+    let Some(program) = paths.find(facts.cli) else { return Ok(false) };
+    let (list, _) = connectors(id, paths, &program).await;
+    if let Some(connector) = list.iter().find(|connector| connector.name == super::UMBRATIC_MCP_NAME) {
+        let same_target = connector.target.is_empty()
+            || (connector.target.contains(&binary) && connector.target.contains("--mcp-bridge"));
+        if same_target {
+            if connector.enabled {
+                return Ok(false);
+            }
+            if say(paths, &program, &["mcp", "enable", super::UMBRATIC_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+                .await
+                .is_ok_and(|said| outcome(&said).is_ok())
+            {
+                return Ok(true);
+            }
+        }
+        let _ = say(paths, &program, &["mcp", "remove", super::UMBRATIC_MCP_NAME], Some(CONNECTORS_TIMEOUT)).await;
+    }
+    let add = umbratic_add_arguments(id, &binary);
+    let args: Vec<&str> = add.iter().map(String::as_str).collect();
+    let said = say(paths, &program, &args, Some(CONNECTORS_TIMEOUT))
+        .await
+        .map_err(|why| format!("{} could not enable Umbratic subagents: {why}", facts.name))?;
+    outcome(&said).map_err(|why| format!("{} could not enable Umbratic subagents: {why}", facts.name))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2825,5 +2885,19 @@ mod tests {
         assert_eq!(found[1].plugin.id, "figma@openai-curated-remote");
         assert!(!found[1].plugin.installed);
         assert_eq!(found[1].plugin.from.as_deref(), Some("openai-curated-remote"));
+    }
+
+    #[test]
+    fn umbratic_mcp_add_arguments_cover_antigravity_and_grok() {
+        assert_eq!(
+            umbratic_add_arguments(ProviderId::Antigravity, "/opt/umbratic-engine"),
+            vec!["mcp", "add", "-t", "stdio", "umbratic", "--", "/opt/umbratic-engine", "--mcp-bridge"]
+        );
+        assert_eq!(
+            umbratic_add_arguments(ProviderId::Grok, "/opt/umbratic-engine"),
+            vec!["mcp", "add", "umbratic", "--", "/opt/umbratic-engine", "--mcp-bridge"]
+        );
+        assert!(umbratic_add_arguments(ProviderId::Claude, "/opt/umbratic-engine").is_empty());
+        assert!(umbratic_add_arguments(ProviderId::Codex, "/opt/umbratic-engine").is_empty());
     }
 }

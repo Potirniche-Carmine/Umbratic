@@ -14,7 +14,12 @@ use umbratic_engine::engine::Engine;
 
 /// What a stand-in answers, written as the inside of a JSON string.
 const BRAIN: &str = r#"
+match_prompt="$prompt"
 case "$prompt" in
+  *'Context handoff from earlier in this workstream'*|*'Updates from another model while your session was paused'*)
+    match_prompt=$(printf '%s\n' "$prompt" | awk '!seen && $0=="---"{seen=1; buf=""; next} {buf = (buf=="" ? $0 : buf "\n" $0)} END{print buf}') ;;
+esac
+case "$match_prompt" in
   *'End with `VERDICT: PASS`'*)
     case "$prompt" in
       *'part three'*) reply='Part three cannot work as it was asked.\nVERDICT: FAIL' ;;
@@ -529,8 +534,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
             "reviewer claude haiku max",
         ]
     );
-    // Restore Auto access setting to `auto` for the run below.
+    // Restore Auto access setting to `auto` for the run below, and test per-worker review gating explicitly.
     ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
+    ask(&engine, "settings.set", json!({"reviewCadence": "perWorker"})).await;
 
     // One request: the lead says what it is starting and hands out two tasks, the reviewer sends the first back once,
     // and the answer comes last.

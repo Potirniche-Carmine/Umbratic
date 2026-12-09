@@ -18,15 +18,17 @@ import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {measure} from './Menu';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
 import {Portal, PortalHost} from './Portal';
-import type {Activity, ContextUsage, Extensions, FileView, Folder, ImageAttachment, Message, Provider, ProviderId, Settings, TeamChoice, Workstream} from './protocol';
+import type {Activity, ContextUsage, Extensions, FileView, Folder, ImageAttachment, LandingAction, Message, Provider, ProviderId, Settings, TeamChoice, Workstream} from './protocol';
 import {groupRuns, subAgents, type Run} from './runs';
 import {Rail} from './Rail';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
+import {showContextRing} from './settings';
 import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksWhileTyping, type ShortcutEvent} from './shortcuts';
 import {Sidebar, SIDEBAR_WIDTH, StatusDot} from './Sidebar';
 import {applyDropToSplit, clampSplitRatio, closeSplitPane, DEFAULT_SPLIT_RATIO, dropSideForPoint, pickSplitTarget, type Pane, type SplitRect, type SplitSide} from './split';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
+import {teamMode} from './team';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type EngineProps} from './useEngine';
@@ -160,12 +162,14 @@ type ChatPaneProps = {
   onClosePane: (pane: Pane) => void;
   onSend: (workstreamId: string, body: string, images?: ImageAttachment[]) => void;
   onStop: (workstreamId: string) => void;
+  onLand: (workstreamId: string, action: LandingAction) => Promise<unknown>;
   onSetTeam: (workstreamId: string, team: TeamChoice) => void;
+  onSetIsolation: (workstreamId: string, isolated: boolean | null) => void;
   onCompact: (workstreamId: string) => void;
   onNewSession: (workstreamId: string) => void;
   onOpenThreads: (pane: Pane, runId: string) => void;
   onOpenAgent: (pane: Pane, handle: string, runId?: string) => void;
-  onOpenFile: (folderId: string, path: string) => void;
+  onOpenFile: (folderId: string, path: string, workstreamId?: string) => void;
   onReadImage: (path: string) => Promise<string>;
   onPickFile: (folderPath: string, insert: (relative: string) => void) => void;
   onPickFolder: (folderPath: string, insert: (relative: string) => void) => void;
@@ -180,7 +184,7 @@ type ChatPaneProps = {
 const ChatPane = memo(function ChatPane({
   pane, flex = 1, split, active, workstream, folder, folderPrefix, messages, runs, loading, activity, context,
   providers, settings, paused, autoFocus, tips, extensionsByProvider, error, teamError, composerRef,
-  onActivate, onClosePane, onSend, onStop, onSetTeam, onCompact, onNewSession,
+  onActivate, onClosePane, onSend, onStop, onLand, onSetTeam, onSetIsolation, onCompact, onNewSession,
   onOpenThreads, onOpenAgent, onOpenFile, onReadImage, onPickFile, onPickFolder,
   onEnsureLeadActions, onSaveWidth, onTeamEditor, onClearTeamError, onDismissError,
 }: ChatPaneProps) {
@@ -190,18 +194,21 @@ const ChatPane = memo(function ChatPane({
   const folderPath = folder?.path ?? null;
   const leadProvider = workstream.team.agents.find(agent => agent.role === 'lead')?.provider;
   const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
+  const direct = teamMode(workstream.team) === 'direct';
   const stateDot = dot(workstream);
 
   const activate = useCallback(() => onActivate(pane), [onActivate, pane]);
   const closePane = useCallback(() => onClosePane(pane), [onClosePane, pane]);
   const send = useCallback((body: string, images?: ImageAttachment[]) => onSend(wsId, body, images), [onSend, wsId]);
   const stop = useCallback(() => onStop(wsId), [onStop, wsId]);
+  const land = useCallback((action: LandingAction) => onLand(wsId, action), [onLand, wsId]);
   const setTeam = useCallback((team: TeamChoice) => onSetTeam(wsId, team), [onSetTeam, wsId]);
+  const setIsolation = useCallback((isolated: boolean | null) => onSetIsolation(wsId, isolated), [onSetIsolation, wsId]);
   const compact = useCallback(() => onCompact(wsId), [onCompact, wsId]);
   const newSession = useCallback(() => onNewSession(wsId), [onNewSession, wsId]);
   const openThreads = useCallback((runId: string) => onOpenThreads(pane, runId), [onOpenThreads, pane]);
   const openAgent = useCallback((handle: string, runId?: string) => onOpenAgent(pane, handle, runId), [onOpenAgent, pane]);
-  const openFile = useCallback((path: string) => onOpenFile(folderId, path), [onOpenFile, folderId]);
+  const openFile = useCallback((path: string) => onOpenFile(folderId, path, wsId), [onOpenFile, folderId, wsId]);
   const pickFile = useCallback((insert: (relative: string) => void) => {
     if (folderPath) onPickFile(folderPath, insert);
   }, [folderPath, onPickFile]);
@@ -227,8 +234,8 @@ const ChatPane = memo(function ChatPane({
       </Hoverable>
     </View> : null}
     <Chat workstreamId={wsId} working={workstream.working} agents={workstream.team.agents} messages={messages} runs={runs}
-      providers={providers} activity={activity} userName={settings.userName} paused={paused} loading={loading}
-      onSend={send} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={onReadImage} />
+      landing={workstream.landing} providers={providers} activity={activity} userName={settings.userName} direct={direct} paused={paused} loading={loading}
+      onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={onReadImage} />
     {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
     {active && error ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
       <Text accessibilityRole="alert" style={styles.error} onPress={onDismissError}>{error}</Text>
@@ -238,8 +245,9 @@ const ChatPane = memo(function ChatPane({
       savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
       tips={tips} leadActions={leadActions} onEnsureLeadActions={ensureLeadActions}
       onSend={send} onStop={stop} onSetTeam={setTeam} onTeamEditor={teamEditor} onFocus={activate}
+      expert={settings.expert} defaultIsolated={settings.worktrees} onSetIsolation={setIsolation}
       teamError={active ? teamError : null} onClearTeamError={onClearTeamError}
-      showContext={settings.showContext} onCompact={compact} onNewSession={newSession}
+      showContext={showContextRing(settings, workstream.team)} onCompact={compact} onNewSession={newSession}
       onPickFile={pickFile} onPickFolder={pickFolder} />
   </View>;
 });
@@ -319,7 +327,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
   const [teamOpenPanes, setTeamOpenPanes] = useState<{primary: boolean; secondary: boolean}>({primary: false, secondary: false});
-  const [fileRef, setFileRef] = useState<{folderId: string; path: string} | null>(null);
+  const [fileRef, setFileRef] = useState<{folderId: string; path: string; workstreamId?: string} | null>(null);
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
   const primaryComposer = useRef<ComposerHandle>(null);
   const secondaryComposer = useRef<ComposerHandle>(null);
@@ -434,16 +442,16 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     setPanelView({kind: 'agent', handle, runId});
     setPanelOpen(true);
   }, []);
-  const openFile = useCallback((targetFolderId: string, path: string) => {
+  const openFile = useCallback((targetFolderId: string, path: string, workstreamId?: string) => {
     setSkillFile(null);
-    setFileRef({folderId: targetFolderId, path});
+    setFileRef({folderId: targetFolderId, path, workstreamId});
   }, []);
   const openActiveFile = useCallback((path: string) => {
     const targetFolderId = activeWorkstream?.folderId ?? folder?.id ?? '';
     if (!targetFolderId) return;
     setSkillFile(null);
-    setFileRef({folderId: targetFolderId, path});
-  }, [activeWorkstream?.folderId, folder?.id]);
+    setFileRef({folderId: targetFolderId, path, workstreamId: activeWorkstream?.id});
+  }, [activeWorkstream?.folderId, activeWorkstream?.id, folder?.id]);
   const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setSkillFile(file); }, []);
   const closeViewer = useCallback(() => { setFileRef(null); setSkillFile(null); }, []);
 
@@ -689,7 +697,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
   const onSendInPane = useCallback((wsId: string, body: string, images?: ImageAttachment[]) => actions.send(body, images, wsId), [actions]);
   const onStopInPane = useCallback((wsId: string) => actions.stop(wsId), [actions]);
+  const onLandInPane = useCallback((wsId: string, action: LandingAction) => actions.land(wsId, action), [actions]);
   const onSetTeamInPane = useCallback((wsId: string, team: TeamChoice) => actions.setTeam(wsId, team), [actions]);
+  const onSetIsolationInPane = useCallback((wsId: string, isolated: boolean | null) => actions.setIsolation(wsId, isolated), [actions]);
   const onCompactInPane = useCallback((wsId: string) => actions.compactSession(wsId), [actions]);
   const onNewSessionInPane = useCallback((wsId: string) => actions.newSession(wsId), [actions]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
@@ -781,7 +791,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onClosePane={onCloseSplitPane}
             onSend={onSendInPane}
             onStop={onStopInPane}
+            onLand={onLandInPane}
             onSetTeam={onSetTeamInPane}
+            onSetIsolation={onSetIsolationInPane}
             onCompact={onCompactInPane}
             onNewSession={onNewSessionInPane}
             onOpenThreads={openThreads}
@@ -824,7 +836,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
               onClosePane={onCloseSplitPane}
               onSend={onSendInPane}
               onStop={onStopInPane}
+              onLand={onLandInPane}
               onSetTeam={onSetTeamInPane}
+              onSetIsolation={onSetIsolationInPane}
               onCompact={onCompactInPane}
               onNewSession={onNewSessionInPane}
               onOpenThreads={openThreads}
@@ -850,6 +864,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         ]} /> : null}
       </View>
       {activeWorkstream && <ThreadsPanel open={panelOpen} paused={!!settingsAt} view={panelView} width={panelWidth} runs={activeRuns} agents={activeWorkstream.team.agents}
+        mode={teamMode(activeWorkstream.team)}
         userName={settings.userName}
         providers={snapshot.providers} activity={activeActivity}
         working={activeWorkstream.working} steps={stepsSource}
@@ -958,7 +973,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'jump' && snapshot && <Jump folders={snapshot.folders} workstreams={snapshot.workstreams} onOpen={onOpenWorkstream} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
-    {(skillFile || fileRef) && <FileViewer folderId={fileRef?.folderId ?? folder?.id ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
+    {(skillFile || fileRef) && <FileViewer folderId={fileRef?.folderId ?? folder?.id ?? ''} reference={skillFile?.path ?? fileRef!.path} workstreamId={fileRef?.workstreamId} directFile={skillFile ?? undefined}
       load={actions.readFile} onClose={closeViewer} />}
   </View>;
 }

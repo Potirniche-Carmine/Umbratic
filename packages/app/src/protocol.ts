@@ -186,11 +186,13 @@ export type Speed = 'fast' | 'balanced' | 'thorough';
  */
 export type Auto = {lead: ProviderId | null; workers: ProviderId | null; reviewer: ProviderId | null; speed: Speed};
 
+export type TeamMode = 'auto' | 'custom' | 'direct';
+
 /**
  * What "workstreams.setTeam" takes. The seats are read only when the team is the person's own before and after: an
  * automatic team keeps the seats it had, and has them again once `auto` is null.
  */
-export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access; auto: Auto | null};
+export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access; auto: Auto | null; mode?: TeamMode | null};
 
 export type Agent = Seat & {
   /** What follows the @: "lead", "worker-1", "worker-2", "reviewer". */
@@ -214,6 +216,7 @@ export type Team = {
   access: Access;
   /** Set while the team is automatic. */
   auto: Auto | null;
+  mode: TeamMode;
   /** Set while the team is automatic and this workstream has already used Custom: the seats Custom will restore. */
   saved?: SavedSeats | null;
 };
@@ -235,6 +238,24 @@ export type ContextUsage = {
   hasSession: boolean;
 };
 
+export type LandingStatus = 'ready' | 'appliedLocal' | 'appliedPushed' | 'keptSeparate' | 'branchPushed' | 'conflict' | 'pushBlocked';
+
+export type LandingAction = 'apply' | 'applyAndPush' | 'push' | 'keep' | 'pushBranch' | 'resolveConflicts';
+
+export type LandingMode = 'ask' | 'applyLocal' | 'applyAndPush';
+
+export type Landing = {
+  status: LandingStatus;
+  runId: string;
+  branch: string;
+  baseBranch: string;
+  remoteLabel: string | null;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  error: string | null;
+};
+
 /** A channel inside a folder: one chat with one team. */
 export type Workstream = {
   id: string;
@@ -254,9 +275,15 @@ export type Workstream = {
   repliedAt: number | null;
   /** Live context usage of the lead's CLI session, kept in memory. */
   context?: ContextUsage | null;
+  /** Pending or completed end-of-task landing card for branch changes. */
+  landing?: Landing | null;
+  /** Optional per-workstream worktree override (`null` follows `settings.worktrees`). */
+  isolated?: boolean | null;
 };
 
 export type Theme = 'system' | 'light' | 'dark';
+
+export type ReviewCadence = 'completion' | 'perWorker' | 'off';
 
 /** Browser access through Playwright MCP: globally and for each CLI individually. */
 export type BrowserSettings = {
@@ -296,6 +323,20 @@ export type Settings = {
   keepAwake: boolean;
   /** Browser access through Playwright MCP, globally and per CLI. */
   browser: BrowserSettings;
+  /** Isolate workstreams and parallel workers in per-seat git worktrees. */
+  worktrees: boolean;
+  /** Relative paths or patterns of small local ignored files copied into fresh worktrees. */
+  copyIgnored: string[];
+  /** When the reviewer runs: once at completion, after each worker task, or off. */
+  reviewCadence: ReviewCadence;
+  /** How isolated workstream changes are landed when a run finishes. */
+  landingMode: LandingMode;
+  /** Unlocks custom teams, access controls, context ring, and workspace settings. */
+  expert: boolean;
+  /** Starts a fresh background CLI session when beginning an unrelated task in Team mode. */
+  autoNewTopic: boolean;
+  /** Also auto-resets background CLI sessions on unrelated tasks in Direct mode. */
+  autoNewTopicDirect: boolean;
 };
 
 export type Snapshot = {
@@ -445,7 +486,7 @@ export type Methods = {
   /** Lists a directory, folders first. No path: the home directory. `files` also lists files. */
   'browse': {params: {path?: string; files?: boolean}; result: Browse};
   /** Reads a file inside one of the workspace folders for the in-app file viewer. */
-  'files.read': {params: {folderId: string; path: string}; result: FileView};
+  'files.read': {params: {folderId: string; path: string; workstreamId?: string}; result: FileView};
   /** Reads the markdown body of a single skill or command file on demand. */
   'skills.read': {params: {path: string}; result: string};
   /** Adds a folder on disk to the list, with a first workstream named "Default". `name` defaults to the folder's own. */
@@ -458,6 +499,10 @@ export type Methods = {
   'workstreams.rename': {params: {id: string; name: string}; result: null};
   'workstreams.remove': {params: {id: string}; result: null};
   'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
+  /** Applies, pushes, or keeps separate a workstream's branch changes in plain English. */
+  'workstreams.land': {params: {id: string; action: LandingAction}; result: Workstream};
+  /** Sets or clears a workstream's per-workstream worktree isolation override (`null` follows `settings.worktrees`). */
+  'workstreams.setIsolation': {params: {id: string; isolated: boolean | null}; result: Workstream};
   /** Saves or clears a workstream's unsent composer draft without broadcasting a snapshot. */
   'workstreams.setDraft': {params: {id: string; body: string}; result: null};
   /** Compacts the workstream lead's CLI session using its CLI's own compaction command. */

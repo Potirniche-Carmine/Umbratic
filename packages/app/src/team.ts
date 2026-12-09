@@ -1,4 +1,4 @@
-import type {Access, Activity, Agent, Author, Message, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice} from './protocol';
+import type {Access, Activity, Agent, Author, Message, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice, TeamMode} from './protocol';
 
 /** What a team may do on this computer: the choices of the team editor and of Settings, where `means` explains one. */
 export const ACCESS: {id: Access; label: string; means: string}[] = [
@@ -32,6 +32,8 @@ export function roleLabel(handle: string): string {
   if (known !== undefined) return known;
   const worker = /^worker-(\d+)$/.exec(handle);
   if (worker) return `Worker ${worker[1]}`;
+  const subagent = /^subagent-(\d+)$/.exec(handle);
+  if (subagent) return `Subagent ${subagent[1]}`;
   return handle;
 }
 
@@ -41,6 +43,11 @@ export function authorLabel(author: Author, handle: string): string {
 }
 
 const seat = (agent: Agent): Seat => ({provider: agent.provider, model: agent.model, effort: agent.effort});
+
+/** Resolves the effective team mode (`auto`, `custom`, `direct`) for current or legacy teams. */
+export function teamMode(team: Pick<Team, 'auto' | 'mode'>): TeamMode {
+  return team.mode ?? (team.auto ? 'auto' : 'custom');
+}
 
 /** What "workstreams.setTeam" takes, from the team a workstream has. */
 export function teamChoice(team: Team): TeamChoice {
@@ -52,6 +59,7 @@ export function teamChoice(team: Team): TeamChoice {
     reviewer: reviewer ? seat(reviewer) : null,
     access: team.access,
     auto: team.auto,
+    mode: teamMode(team),
   };
 }
 

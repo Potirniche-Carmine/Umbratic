@@ -8,8 +8,9 @@ import {Icon} from './Icon';
 import {PopoverSheet, measure, type Rect} from './Menu';
 import {EASE_OUT, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
-import type {Auto, Provider, ProviderId, Seat, Team, TeamChoice} from './protocol';
-import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice} from './team';
+import type {Auto, Provider, ProviderId, Seat, Team, TeamChoice, TeamMode} from './protocol';
+import {isolationOverride, teamEditorCapabilities} from './settings';
+import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice, teamMode} from './team';
 
 type Option = {id: string; label: string; disabled?: boolean; note?: string};
 
@@ -94,13 +95,16 @@ function CollapsibleRow({open, enterFromZero, onCollapsed, children}: {
   </Animated.View>;
 }
 
-/** Smoothly glides container height and crossfades content when switching between Auto and Custom modes. */
-function AnimatedModeBody({mode, children}: {mode: 'auto' | 'custom'; children: ReactNode}) {
+/** Smoothly glides container height and crossfades content when switching between Auto, Custom, and Direct modes. */
+function AnimatedModeBody({mode, children}: {mode: TeamMode; children: ReactNode}) {
   const reduce = useReducedMotion();
+  const minHeight = mode === 'direct' ? ROW_HEIGHT : MIN_MODE_HEIGHT;
+  const minHeightRef = useRef(minHeight);
+  minHeightRef.current = minHeight;
   const prevMode = useRef(mode);
-  const measuredHeight = useRef(MIN_MODE_HEIGHT);
-  const liveHeight = useRef(MIN_MODE_HEIGHT);
-  const heightAnim = useRef(new Animated.Value(MIN_MODE_HEIGHT)).current;
+  const measuredHeight = useRef(minHeight);
+  const liveHeight = useRef(minHeight);
+  const heightAnim = useRef(new Animated.Value(minHeight)).current;
   const opacityAnim = useRef(new Animated.Value(1)).current;
   const [animating, setAnimating] = useState(false);
   const animatingRef = useRef(false);
@@ -124,7 +128,7 @@ function AnimatedModeBody({mode, children}: {mode: 'auto' | 'custom'; children: 
       opacityAnim.setValue(1);
       return;
     }
-    const start = Math.max(MIN_MODE_HEIGHT, animatingRef.current ? liveHeight.current : measuredHeight.current);
+    const start = Math.max(ROW_HEIGHT, animatingRef.current ? liveHeight.current : measuredHeight.current);
     animHandle.current?.stop();
     heightAnim.setValue(start);
     liveHeight.current = start;
@@ -135,7 +139,7 @@ function AnimatedModeBody({mode, children}: {mode: 'auto' | 'custom'; children: 
   }, [mode, reduce, heightAnim, opacityAnim]);
 
   const onInnerLayout = useCallback((event: LayoutChangeEvent) => {
-    const next = Math.max(MIN_MODE_HEIGHT, Math.round(event.nativeEvent.layout.height));
+    const next = Math.max(minHeightRef.current, Math.round(event.nativeEvent.layout.height));
     measuredHeight.current = next;
     if (!animatingRef.current) return;
     animHandle.current?.stop();
@@ -159,16 +163,21 @@ function AnimatedModeBody({mode, children}: {mode: 'auto' | 'custom'; children: 
     });
   }, [heightAnim]);
 
-  return <Animated.View style={animating ? {height: heightAnim, overflow: 'hidden'} : stylesStatic.modeMin}>
-    <Animated.View style={[stylesStatic.modeInner, {opacity: opacityAnim}]} onLayout={onInnerLayout}>
+  return <Animated.View style={animating ? {height: heightAnim, overflow: 'hidden'} : {minHeight}}>
+    <Animated.View
+      style={[
+        stylesStatic.modeInner,
+        {minHeight, justifyContent: mode === 'direct' ? 'flex-start' : 'space-between'},
+        {opacity: opacityAnim},
+      ]}
+      onLayout={onInnerLayout}>
       {children}
     </Animated.View>
   </Animated.View>;
 }
 
 const stylesStatic = StyleSheet.create({
-  modeMin: {minHeight: MIN_MODE_HEIGHT},
-  modeInner: {minHeight: MIN_MODE_HEIGHT, justifyContent: 'space-between'},
+  modeInner: {},
 });
 
 /** Option menu rendered inside its own Portal layer so hovering options never churns the host portal stack. */
@@ -296,12 +305,13 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
   </View>;
 });
 
-const MODES: {id: 'auto' | 'custom'; label: string}[] = [{id: 'auto', label: 'Auto'}, {id: 'custom', label: 'Custom'}];
+const MODES: {id: TeamMode; label: string}[] = [{id: 'auto', label: 'Auto'}, {id: 'custom', label: 'Custom'}, {id: 'direct', label: 'Direct'}];
 /** What the person chooses a CLI for on an automatic team, with the role of the agents that have it. */
 const ROLES = [{id: 'lead', role: 'lead', label: 'Lead'}, {id: 'workers', role: 'worker', label: 'Workers'}, {id: 'reviewer', role: 'reviewer', label: 'Reviewer'}] as const;
 
 type TeamEditorProps = {
   anchor: Rect; team: Team; providers: Provider[]; working?: boolean; error?: string | null;
+  expert?: boolean; isolated?: boolean; defaultIsolated?: boolean; onSetIsolation?: (isolated: boolean | null) => void;
   onChange: (team: TeamChoice) => void; onClose: () => void;
 };
 
@@ -314,17 +324,17 @@ type WorkerRowItem = {
   exiting: boolean;
 };
 
-function TeamEditorBody({anchor, team, providers, working = false, error, onChange, onClose}: TeamEditorProps) {
+function TeamEditorBody({anchor, team, providers, working = false, error, expert = false, isolated = true, defaultIsolated = true, onSetIsolation, onChange, onClose}: TeamEditorProps) {
   const styles = useStyles();
   const panelRef = useRef<View>(null);
   const choice = useMemo(() => teamChoice(team), [team]);
+  const mode: TeamMode = teamMode(team);
   const choiceRef = useRef(choice);
   choiceRef.current = choice;
   const workingRef = useRef(working);
   workingRef.current = working;
   const lastAuto = useRef<Auto>(choice.auto ?? {lead: null, workers: null, reviewer: null, speed: 'balanced'});
   if (choice.auto) lastAuto.current = choice.auto;
-  const connected = useMemo(() => providers.filter(provider => provider.signedIn), [providers]);
   const update = useCallback((next: Partial<TeamChoice>) => {
     if (workingRef.current) return;
     const merged: TeamChoice = {...choiceRef.current, ...next};
@@ -332,6 +342,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
     if (merged.auto) lastAuto.current = merged.auto;
     onChange(merged);
   }, [onChange]);
+  const connected = useMemo(() => providers.filter(provider => provider.signedIn), [providers]);
   const providerOptions = useMemo<Option[]>(() => providers.map(provider => ({
     id: provider.id,
     label: provider.agent,
@@ -349,9 +360,9 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
   // Track stable worker row keys and exiting rows so adding or removing workers glides smoothly without remounting
   // sibling rows or flashing their avatars.
   const nextRowId = useRef(1);
-  const prevAuto = useRef(!!choice.auto);
+  const prevMode = useRef<TeamMode>(mode);
   const [workerRows, setWorkerRows] = useState<WorkerRowItem[]>(() => (
-    choice.auto ? [] : choice.workers.map((seat, index) => ({
+    mode !== 'custom' ? [] : choice.workers.map((seat, index) => ({
       id: nextRowId.current++,
       seat,
       label: `Worker ${index + 1}`,
@@ -362,14 +373,13 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
   ));
 
   useLayoutEffect(() => {
-    const isAuto = !!choice.auto;
-    if (isAuto) {
-      prevAuto.current = true;
+    if (mode !== 'custom') {
+      prevMode.current = mode;
       setWorkerRows(rows => (rows.length ? [] : rows));
       return;
     }
-    const enteringCustom = prevAuto.current;
-    prevAuto.current = false;
+    const enteringCustom = prevMode.current !== 'custom';
+    prevMode.current = 'custom';
     setWorkerRows(prev => {
       if (enteringCustom) {
         return choice.workers.map((seat, index) => ({
@@ -412,7 +422,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
       }
       return next;
     });
-  }, [choice.auto, choice.workers]);
+  }, [mode, choice.workers]);
 
   // Keep the last reviewer seat while the reviewer row collapses out, and avoid animating the row in on initial open.
   const lastReviewer = useRef<Seat | null>(choice.reviewer);
@@ -449,69 +459,84 @@ function TeamEditorBody({anchor, team, providers, working = false, error, onChan
     if (!current) return;
     update({auto: {...current, ...next}});
   }, [update]);
-  const mode: 'auto' | 'custom' = auto ? 'auto' : 'custom';
+  const {showModeSwitch, showAccess, showIsolation} = teamEditorCapabilities(expert, team);
+  const autoBody = auto ? <>
+    <View>
+      {ROLES.map(({id, role, label}) => {
+        const agent = team.agents.find(item => item.role === role);
+        return agent && <View key={id} style={styles.row}>
+          <Avatar provider={agent.provider} size={20} />
+          <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
+          <Select compact label={`${label} provider`} value={agent.provider} options={providerOptions} menu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onChange={provider => setAuto({[id]: provider as ProviderId})} />
+          <Text selectable={false} numberOfLines={1} style={styles.model}>{resolvedModel(agent, providers)?.label ?? ''}</Text>
+        </View>;
+      })}
+    </View>
+    <View>
+      <View style={styles.rule} />
+      <Text selectable={false} style={styles.heading}>Speed</Text>
+      <Segmented label="Speed" value={auto.speed} options={SPEEDS} disabled={working} onChange={speed => setAuto({speed})} />
+    </View>
+  </> : null;
 
   return <PopoverSheet anchor={anchor} above width={560} offset={10} label="Team" onClose={onClose} style={styles.panel}>
     <View ref={panelRef} collapsable={false}>
-    <Segmented label="Team" value={mode} options={MODES} disabled={working} style={styles.mode}
-      onChange={next => {
-        if (next === mode) return;
-        reviewerFresh.current = false;
-        update({auto: next === 'auto' ? lastAuto.current : null});
-      }} />
-    <AnimatedModeBody mode={mode}>
-      {auto ? <>
-        <View>
-          {ROLES.map(({id, role, label}) => {
-            const agent = team.agents.find(item => item.role === role);
-            return agent && <View key={id} style={styles.row}>
-              <Avatar provider={agent.provider} size={20} />
-              <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
-              <Select compact label={`${label} provider`} value={agent.provider} options={providerOptions} menu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onChange={provider => setAuto({[id]: provider as ProviderId})} />
-              <Text selectable={false} numberOfLines={1} style={styles.model}>{resolvedModel(agent, providers)?.label ?? ''}</Text>
-            </View>;
-          })}
-        </View>
-        <View>
-          <View style={styles.rule} />
-          <Text selectable={false} style={styles.heading}>Speed</Text>
-          <Segmented label="Speed" value={auto.speed} options={SPEEDS} disabled={working} onChange={speed => setAuto({speed})} />
-        </View>
-      </> : <>
-        <View>
-          <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
-          {workerRows.map(row => (
-            <CollapsibleRow key={row.id} open={!row.exiting} enterFromZero={row.fresh} onCollapsed={() => dropWorkerRow(row.id)}>
-              <SeatRow label={row.label} seat={row.seat} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu}
-                disabled={working} index={row.activeIndex} removable={!row.exiting && choice.workers.length > 1}
-                panelRef={panelRef} onCloseOuter={onClose}
-                onSetIndex={onSetWorker} onRemoveIndex={onRemoveWorker} />
-            </CollapsibleRow>
-          ))}
-          {/* At the most workers a team can have the button stays, dimmed, so the rows under it keep their place. */}
-          <View style={styles.add}>
-            <Button label="Add worker" icon="plus" quiet disabled={working || choice.workers.length >= MOST_WORKERS}
-              accessibilityLabel={choice.workers.length >= MOST_WORKERS ? `Add worker. A team has at most ${MOST_WORKERS}` : 'Add worker'}
-              onPress={() => update({workers: [...choiceRef.current.workers, choiceRef.current.workers[choiceRef.current.workers.length - 1] ?? firstSeat()]})} />
+    {showModeSwitch ? <>
+      <Segmented label="Team" value={mode} options={MODES} disabled={working} style={styles.mode}
+        onChange={next => {
+          if (next === mode) return;
+          reviewerFresh.current = false;
+          if (next === 'auto') update({mode: 'auto', auto: lastAuto.current});
+          else if (next === 'custom') update({mode: 'custom', auto: null});
+          else update({mode: 'direct', auto: null});
+        }} />
+      <AnimatedModeBody mode={mode}>
+        {mode === 'auto' ? autoBody : mode === 'direct' ? (
+          <View>
+            <SeatRow label="Agent" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
           </View>
-        </View>
-        <View>
-          <View style={styles.rule} />
-          <View style={styles.reviewer}>
-            <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} disabled={working} onChange={on => {
-              reviewerFresh.current = true;
-              update({reviewer: on ? reviewerSeat() : null});
-            }} />
+        ) : <>
+          <View>
+            <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
+            {workerRows.map(row => (
+              <CollapsibleRow key={row.id} open={!row.exiting} enterFromZero={row.fresh} onCollapsed={() => dropWorkerRow(row.id)}>
+                <SeatRow label={row.label} seat={row.seat} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu}
+                  disabled={working} index={row.activeIndex} removable={!row.exiting && choice.workers.length > 1}
+                  panelRef={panelRef} onCloseOuter={onClose}
+                  onSetIndex={onSetWorker} onRemoveIndex={onRemoveWorker} />
+              </CollapsibleRow>
+            ))}
+            {/* At the most workers a team can have the button stays, dimmed, so the rows under it keep their place. */}
+            <View style={styles.add}>
+              <Button label="Add worker" icon="plus" quiet disabled={working || choice.workers.length >= MOST_WORKERS}
+                accessibilityLabel={choice.workers.length >= MOST_WORKERS ? `Add worker. A team has at most ${MOST_WORKERS}` : 'Add worker'}
+                onPress={() => update({workers: [...choiceRef.current.workers, choiceRef.current.workers[choiceRef.current.workers.length - 1] ?? firstSeat()]})} />
+            </View>
           </View>
-          {lastReviewer.current && <CollapsibleRow open={!!choice.reviewer} enterFromZero={reviewerFresh.current}>
-            <SeatRow label="Reviewer" seat={choice.reviewer ?? lastReviewer.current} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetReviewer} />
-          </CollapsibleRow>}
-        </View>
-      </>}
-    </AnimatedModeBody>
-    <View style={styles.rule} />
-    <Text selectable={false} style={styles.heading}>Access</Text>
-    <Segmented label="Access" value={choice.access} options={ACCESS} disabled={working} onChange={access => update({access})} />
+          <View>
+            <View style={styles.rule} />
+            <View style={styles.reviewer}>
+              <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} disabled={working} onChange={on => {
+                reviewerFresh.current = true;
+                update({reviewer: on ? reviewerSeat() : null});
+              }} />
+            </View>
+            {lastReviewer.current && <CollapsibleRow open={!!choice.reviewer} enterFromZero={reviewerFresh.current}>
+              <SeatRow label="Reviewer" seat={choice.reviewer ?? lastReviewer.current} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetReviewer} />
+            </CollapsibleRow>}
+          </View>
+        </>}
+      </AnimatedModeBody>
+    </> : autoBody}
+    {showAccess ? <>
+      <View style={styles.rule} />
+      <Text selectable={false} style={styles.heading}>Access</Text>
+      <Segmented label="Access" value={choice.access} options={ACCESS} disabled={working} onChange={access => update({access})} />
+    </> : null}
+    {showIsolation && onSetIsolation ? <View style={styles.isolation}>
+      <Toggle label="Isolate workspace" value={!!isolated} disabled={working}
+        onChange={next => onSetIsolation(isolationOverride(next, !!defaultIsolated))} />
+    </View> : null}
     {working ? <Text selectable={false} style={styles.locked}>Available once the team finishes.</Text> : null}
     {error ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text> : null}
     </View>
@@ -527,7 +552,8 @@ function TeamEditorPortal({store}: {store: PropsStore<TeamEditorProps>}) {
  * The team of the open workstream, above the team pill, and what it may do on this computer. On **Auto** the person
  * chooses only which of their connected CLIs leads, works and reviews, and how fast the team works: the engine
  * chooses each model, which is named beside its CLI. On **Custom** they choose the lead, the workers and the
- * reviewer, each a provider, a model and an effort. Every change is saved at once when nobody is working.
+ * reviewer, each a provider, a model and an effort. On **Direct** a single agent answers directly without workers
+ * or a reviewer. Every change is saved at once when nobody is working.
  */
 export const TeamEditor = memo(function TeamEditor(props: TeamEditorProps) {
   const store = useRef<PropsStore<TeamEditorProps> | null>(null);
@@ -548,6 +574,7 @@ const useStyles = themed(colors => StyleSheet.create({
   add: {flexDirection: 'row', marginLeft: 20, marginTop: 2},
   rule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 10},
   reviewer: {paddingVertical: 4},
+  isolation: {marginTop: 10},
   heading: {fontSize: 13, fontWeight: '500', color: colors.text, marginBottom: 8},
   select: {flex: 1, minWidth: 0},
   selectCompact: {flex: 0, minWidth: 0},

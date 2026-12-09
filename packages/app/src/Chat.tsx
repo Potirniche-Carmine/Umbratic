@@ -10,9 +10,10 @@ import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import {isControlClick, measure, type Rect} from './Menu';
-import type {Activity, Agent, Message, MessageImage, Provider} from './protocol';
+import {landingView} from './landing';
+import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider} from './protocol';
 import {chosen, groupRuns, names, question, recommended, timeline, type Choice, type Moment, type Run} from './runs';
-import {authorModelName, roleLabel} from './team';
+import {agentModelName, authorModelName, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
@@ -119,6 +120,67 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
         </>}
       </Hoverable>;
     })}
+  </View>;
+}
+
+/** End-of-task landing choice card rendered directly below the run that produced branch changes. */
+function LandingCard({landing, onLand}: {landing: Landing; onLand?: (action: LandingAction) => Promise<unknown> | void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+  useEffect(() => { setBusy(false); }, [landing.status, landing.runId]);
+  const view = landingView(landing);
+  const trigger = (action: LandingAction) => {
+    if (busy || !onLand) return;
+    setBusy(true);
+    Promise.resolve(onLand(action)).catch(() => undefined).finally(() => {
+      if (mounted.current) setBusy(false);
+    });
+  };
+  return <View style={styles.landingWrap}>
+    <View style={styles.landingHead}>
+      {view.heading ? <Text style={styles.ask}>{view.heading}</Text> : null}
+      <Text style={styles.landingSummary}>{view.summary}</Text>
+    </View>
+    {view.error ? <View style={[styles.error, styles.landingError]}><Text style={styles.errorText}>{view.error}</Text></View> : null}
+    <View accessibilityRole="radiogroup" style={styles.choices}>
+      {view.options.map((option, index) => {
+        const taken = !!option.taken;
+        const action = option.action;
+        const open = !taken && !!action && !!onLand && !busy;
+        const dim = !taken && !open;
+        return <Hoverable key={index} accessibilityRole="radio" accessibilityLabel={[option.label, option.detail].filter(Boolean).join('. ')}
+          accessibilityState={{checked: taken, disabled: !open}} disabled={!open} onPress={() => action && trigger(action)}
+          style={({hovered, pressed}) => [
+            styles.choice,
+            index > 0 && styles.choiceRule,
+            taken && styles.choiceTaken,
+            open && hovered && {backgroundColor: colors.fill},
+            pressed && {opacity: 0.72},
+          ]}>
+          {({hovered}) => <>
+            <View style={styles.choiceMark}>
+              <CircleFill size={16} fill={taken ? colors.ink : 'transparent'}
+                stroke={taken ? colors.ink : open && hovered ? colors.text : dim ? colors.hairline : colors.faint} strokeWidth={1.5}>
+                {taken ? <Icon name="check" color={colors.onInk} size={10} stroke={2.6} /> : null}
+              </CircleFill>
+            </View>
+            <View style={styles.choiceWords}>
+              <View style={styles.choiceHead}>
+                <Text selectable={false} style={[styles.choiceText, taken && styles.choiceTextTaken, dim && {color: colors.muted}]}>
+                  {option.label}
+                </Text>
+                {option.recommended ? <View style={[styles.choiceBadge, dim && styles.choiceBadgeDim]}>
+                  <Text selectable={false} style={[styles.choiceBadgeText, dim && {color: colors.muted}]}>Recommended</Text>
+                </View> : null}
+              </View>
+              {option.detail ? <Text selectable={false} style={[styles.choiceDetail, dim && {color: colors.faint}]}>{option.detail}</Text> : null}
+            </View>
+          </>}
+        </Hoverable>;
+      })}
+    </View>
   </View>;
 }
 
@@ -306,16 +368,25 @@ const StepLine = memo(function StepLine({step, runId, onOpenThreads, onOpenAgent
 });
 
 /** Who is at work now, abstracted to a quiet status line as the last line of the newest run. */
-const LiveLine = memo(function LiveLine({runId, activity, agents, paused, onOpenAgent, onOpenThreads}: {
-  runId: string; activity: Record<string, Activity>; agents: Agent[]; paused?: boolean;
+const LiveLine = memo(function LiveLine({runId, activity, agents, providers, direct, paused, onOpenAgent, onOpenThreads}: {
+  runId: string; activity: Record<string, Activity>; agents: Agent[]; providers?: Provider[]; direct?: boolean; paused?: boolean;
   onOpenAgent: (handle: string, runId?: string) => void; onOpenThreads: (runId: string) => void;
 }) {
-  const busy = agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle);
-  const text = busy.length > 1 ? `${names(busy)} are working…`
-    : busy.length ? (busy[0] === 'reviewer' ? 'Reviewer is reviewing…' : `${roleLabel(busy[0])} is working…`)
-      : 'Lead is working…';
-  const busyFirst = busy[0] ?? 'lead';
-  const many = busy.length > 1;
+  const known = new Set(agents.map(agent => agent.handle));
+  const extraBusy = Object.values(activity)
+    .filter(item => item.working && !known.has(item.handle))
+    .map(item => item.handle)
+    .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+  const busy = [...agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle), ...extraBusy];
+  const showSubagents = Boolean(direct && extraBusy.length > 0);
+  const text = showSubagents
+    ? `${names(extraBusy)} ${extraBusy.length === 1 ? 'is' : 'are'} working…`
+    : busy.length > 1 ? `${names(busy)} are working…`
+      : direct && agents[0] ? `${agentModelName(agents[0], providers ?? [])} is working…`
+        : busy.length ? (busy[0] === 'reviewer' ? 'Reviewer is reviewing…' : `${roleLabel(busy[0])} is working…`)
+          : 'Lead is working…';
+  const busyFirst = showSubagents ? extraBusy[0] : (busy[0] ?? 'lead');
+  const many = showSubagents ? extraBusy.length > 1 : busy.length > 1;
   const onPress = useCallback(() => (many ? onOpenThreads(runId) : onOpenAgent(busyFirst, runId)), [many, busyFirst, runId, onOpenThreads, onOpenAgent]);
   return <Line live paused={paused} text={text} onPress={onPress} />;
 });
@@ -334,9 +405,9 @@ type Thread = {key: string; blocks: Block[]};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstreamId, working, agents, messages, runs: precomputedRuns, providers, activity, userName, paused, loading, onSend, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
-  workstreamId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; providers: Provider[]; activity: Record<string, Activity>; userName?: string; paused?: boolean; loading?: boolean;
-  onSend: (body: string) => void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
+export const Chat = memo(function Chat({workstreamId, working, agents, messages, runs: precomputedRuns, landing, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
+  workstreamId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; landing?: Landing | null; providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
+  onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
 }) {
   const styles = useStyles();
@@ -408,7 +479,8 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
     if (!threads.length && !seen.current.keys) return;
     const keys = seen.current.keys ?? (seen.current.keys = new Set());
     for (const thread of threads) for (const block of thread.blocks) { keys.add(block.key); if (block.type === 'steps') for (const step of block.steps) keys.add(step.key); }
-  }, [threads]);
+    if (landing) keys.add(`landing-${landing.runId}`);
+  }, [threads, landing]);
 
   const lastY = useRef(0);
   useEffect(() => { atBottom.current = true; lastY.current = 0; }, [workstreamId]);
@@ -426,13 +498,19 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
     if (loading) return <View style={styles.scroll} />;
     // Placed from the window's height, not centred in what the composer leaves: it stays put as the composer grows.
     return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((viewport.height - TITLE_HEIGHT) / 2) - 80)}]}>
-      <Text style={styles.emptyText}>Tell the team what to do.</Text>
+      <Text style={styles.emptyText}>{direct ? 'What would you like to work on?' : 'Tell the team what to do.'}</Text>
     </View>;
   }
   const hiddenCount = Math.max(0, threads.length - shownThreads);
   const visibleThreads = hiddenCount > 0 ? threads.slice(hiddenCount) : threads;
   const ending = threads[threads.length - 1].blocks;
   const newest = ending[ending.length - 1];
+  const anchoredIndex = !landing || working || !visibleThreads.length
+    ? -1
+    : (() => {
+        const found = visibleThreads.findIndex(thread => thread.blocks.some(block => block.runId === landing.runId));
+        return found >= 0 ? found : visibleThreads.length - 1;
+      })();
   return <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
     onScroll={onScroll} scrollEventThrottle={32}
     onContentSizeChange={() => { if (atBottom.current) scroll.current?.scrollToEnd({animated: false}); }}>
@@ -456,10 +534,15 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
               const stepEl = <StepLine key={step.key} step={step} runId={block.runId} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
               return shouldArrive(step.key) ? <Arrive key={step.key} fresh>{stepEl}</Arrive> : stepEl;
             })}
-            {block.live ? <LiveLine runId={block.runId} activity={activity} agents={agents} paused={paused}
+            {block.live ? <LiveLine runId={block.runId} activity={activity} agents={agents} providers={providers} direct={direct} paused={paused}
               onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} /> : null}
           </View>;
         })}
+        {landing && at === anchoredIndex ? (() => {
+          const cardKey = `landing-${landing.runId}`;
+          const cardEl = <LandingCard key={cardKey} landing={landing} onLand={onLand} />;
+          return shouldArrive(cardKey) ? <Arrive key={cardKey} fresh>{cardEl}</Arrive> : cardEl;
+        })() : null}
       </View>)}
     </View>
     {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} onClose={closePreview} /> : null}
@@ -512,6 +595,10 @@ const useStyles = themed(colors => StyleSheet.create({
   nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},
   stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveText: {color: colors.secondary},
+  landingWrap: {marginLeft: GUTTER, marginTop: 14, maxWidth: 620},
+  landingHead: {flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 10, rowGap: 2},
+  landingSummary: {fontSize: 12.5, lineHeight: 18, color: colors.muted},
+  landingError: {marginTop: 8, alignSelf: 'flex-start'},
   empty: {flex: 1, alignItems: 'center'},
   emptyText: {fontSize: 15, color: colors.muted},
 }));
