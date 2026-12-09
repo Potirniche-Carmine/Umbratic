@@ -175,6 +175,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           <Row label="Fresh session on new topic in Direct" caption="Also auto-reset Direct chats on an unrelated task (off by default).">
             <Switch label="Fresh session on new topic in Direct" value={settings.autoNewTopicDirect} onChange={autoNewTopicDirect => onSet({autoNewTopicDirect})} />
           </Row>
+          <Row label="Bring the chat when switching models" caption="In Direct, send a summary of the chat with your first message to another model (off by default).">
+            <Switch label="Bring the chat when switching models" value={settings.bringChatOnSwitch} onChange={bringChatOnSwitch => onSet({bringChatOnSwitch})} />
+          </Row>
           <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
             <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
           </Row>

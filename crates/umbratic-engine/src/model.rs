@@ -514,6 +514,8 @@ pub struct Settings {
     pub auto_new_topic: bool,
     /// Also auto-resets background CLI sessions on unrelated tasks in Direct mode.
     pub auto_new_topic_direct: bool,
+    /// On Direct, the first message after switching models carries a summary of the chat so far.
+    pub bring_chat_on_switch: bool,
 }
 
 impl Settings {
@@ -598,6 +600,7 @@ impl Default for Settings {
             expert: false,
             auto_new_topic: true,
             auto_new_topic_direct: false,
+            bring_chat_on_switch: false,
         }
     }
 }

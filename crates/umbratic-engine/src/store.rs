@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use crate::model::{Author, Folder, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatState {
@@ -92,6 +92,9 @@ pub struct StoredSession {
     pub session: String,
     pub roster: Option<String>,
     pub last_seq: i64,
+    /// The `seq` of the last main message an agent wrote before this session began: the chat up to it is what the
+    /// session never saw. 0 when it began with the chat, or before this was kept.
+    pub since_seq: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -458,6 +461,14 @@ impl Store {
                      pragma user_version = 8;",
                 )
                 .map_err(failed)?;
+            }
+            if version < 9 {
+                let has_since: bool =
+                    db.query_row("select count(*) from pragma_table_info('sessions') where name = 'since_seq'", [], |row| row.get(0)).map_err(failed)?;
+                if !has_since {
+                    db.execute_batch("alter table sessions add column since_seq integer not null default 0").map_err(failed)?;
+                }
+                db.execute_batch("pragma user_version = 9;").map_err(failed)?;
             }
         }
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
@@ -1177,6 +1188,16 @@ impl Store {
             .map_err(failed)
     }
 
+    /// The `seq` of the last main message an agent wrote up to `up_to_seq`, or 0: what the person wrote after it is
+    /// still to be answered.
+    pub fn last_reply_seq(&self, workstream_id: &str, up_to_seq: i64) -> Result<i64> {
+        self.read_lock()
+            .prepare_cached("select coalesce(max(seq), 0) from messages where workstream_id = ?1 and main = 1 and sender <> 'user' and seq <= ?2")
+            .map_err(failed)?
+            .query_row(params![workstream_id, up_to_seq], |row| row.get(0))
+            .map_err(failed)
+    }
+
     /// Returns up to `limit` newest main-thread messages in `(after_seq, up_to_seq]`, ordered oldest first.
     pub fn main_messages_between(&self, workstream_id: &str, after_seq: i64, up_to_seq: i64, limit: usize) -> Result<Vec<Message>> {
         if limit == 0 || up_to_seq <= after_seq {
@@ -1221,10 +1242,10 @@ impl Store {
 
     pub fn session_info(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<Option<StoredSession>> {
         self.read_lock()
-            .prepare_cached("select session, roster, last_seq from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3")
+            .prepare_cached("select session, roster, last_seq, since_seq from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3")
             .map_err(failed)?
             .query_row(params![workstream_id, handle, provider.as_str()], |row| {
-                Ok(StoredSession { session: row.get(0)?, roster: row.get(1)?, last_seq: row.get(2)? })
+                Ok(StoredSession { session: row.get(0)?, roster: row.get(1)?, last_seq: row.get(2)?, since_seq: row.get(3)? })
             })
             .optional()
             .map_err(failed)
@@ -1292,6 +1313,18 @@ impl Store {
         inner
             .db
             .prepare_cached("update sessions set last_seq = max(last_seq, ?4) where workstream_id = ?1 and handle = ?2 and provider = ?3")
+            .map_err(failed)?
+            .execute(params![workstream_id, handle, provider.as_str(), seq])
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// Keeps where an agent's session began: the `seq` of the last main message an agent wrote before it.
+    pub fn set_session_since(&self, workstream_id: &str, handle: &str, provider: ProviderId, seq: i64) -> Result<()> {
+        let inner = self.lock();
+        inner
+            .db
+            .prepare_cached("update sessions set since_seq = ?4 where workstream_id = ?1 and handle = ?2 and provider = ?3")
             .map_err(failed)?
             .execute(params![workstream_id, handle, provider.as_str(), seq])
             .map_err(failed)?;
@@ -1907,7 +1940,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v7_to_v8_and_persists_multi_provider_sessions_and_handoffs() {
+    fn migrates_v7_to_now_and_persists_multi_provider_sessions_and_handoffs() {
         let data = tempfile::tempdir().unwrap();
         let db_path = data.path().join("umbratic.sqlite");
         {
@@ -1945,7 +1978,7 @@ mod tests {
         assert_eq!(store.workstream("w1").unwrap().session_boundary_seq, 0);
         assert_eq!(
             store.session_info("w1", LEAD, ProviderId::Claude).unwrap(),
-            Some(StoredSession { session: "claude-s1".to_owned(), roster: None, last_seq: 0 })
+            Some(StoredSession { session: "claude-s1".to_owned(), roster: None, last_seq: 0, since_seq: 0 })
         );
 
         store.set_session_with_seq("w1", LEAD, ProviderId::Codex, Some("codex-s1"), "", 5).unwrap();
@@ -1956,6 +1989,11 @@ mod tests {
 
         store.touch_session_last_seq("w1", LEAD, ProviderId::Codex, 9).unwrap();
         assert_eq!(store.session_info("w1", LEAD, ProviderId::Codex).unwrap().map(|s| s.last_seq), Some(9));
+
+        // Where a session began is kept beside it, and stays as the session goes on.
+        store.set_session_since("w1", LEAD, ProviderId::Codex, 4).unwrap();
+        store.set_session_with_seq("w1", LEAD, ProviderId::Codex, Some("codex-s1"), "", 11).unwrap();
+        assert_eq!(store.session_info("w1", LEAD, ProviderId::Codex).unwrap().map(|s| (s.last_seq, s.since_seq)), Some((11, 4)));
 
         store.set_session("w1", LEAD, ProviderId::Codex, None, "").unwrap();
         assert_eq!(store.session_info("w1", LEAD, ProviderId::Codex).unwrap(), None);

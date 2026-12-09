@@ -1,4 +1,5 @@
-//! End-to-end integration tests for Phase 4 Direct mode, bounded cross-provider handoff,
+//! End-to-end integration tests for Direct mode with stand-in CLIs: a blank session on every model switch, the chat's
+//! summary only when asked for (`/context`, or `bringChatOnSwitch`), the bounded cross-provider handoff teams keep,
 //! fast topic-continuity checks, and `workstreams.newSession` boundary clearing.
 #![cfg(unix)]
 
@@ -40,6 +41,10 @@ case "$last_line" in
     reply='Inspected image decoder buffer allocation.' ;;
   *'Build a standalone markdown formatter crate from scratch'*)
     reply='Created standalone markdown formatter.' ;;
+  *'Hold the gate open for the reviewer'*)
+    : > "$UMBRATIC_STAND_IN/gate.started"
+    while [ ! -f "$UMBRATIC_STAND_IN/gate.go" ]; do sleep 0.05; done
+    reply='Gate closed.' ;;
   *)
     reply='@You Handled cleanly.' ;;
 esac
@@ -67,15 +72,21 @@ esac
 echo "claude $*" >> "$UMBRATIC_STAND_IN/calls.log"
 session="claude-$$"
 resumed=0
+model=
 while [ $# -gt 0 ]; do
   if [ "$1" = --resume ]; then
     session=$2
     resumed=1
   fi
+  if [ "$1" = --model ]; then model=$2; fi
   shift
 done
 prompt=$(cat)
-printf '<<<TURN:claude:%s:%s>>>\n%s\n<<<END>>>\n' "$resumed" "$session" "$prompt" >> "$UMBRATIC_STAND_IN/turns.log"
+if [ "$resumed" = 1 ] && [ -f "$UMBRATIC_STAND_IN/fail-resume" ]; then
+  echo "No conversation found with session ID: $session" >&2
+  exit 1
+fi
+printf '<<<TURN:claude:%s:%s:%s>>>\n%s\n<<<END>>>\n' "$resumed" "$session" "$model" "$prompt" >> "$UMBRATIC_STAND_IN/turns.log"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
@@ -93,15 +104,17 @@ esac
 echo "codex $*" >> "$UMBRATIC_STAND_IN/calls.log"
 session="codex-$$"
 resumed=0
+model=
 while [ $# -gt 0 ]; do
   if [ "$1" = resume ]; then
     session=$2
     resumed=1
   fi
+  if [ "$1" = --model ]; then model=$2; fi
   shift
 done
 prompt=$(cat)
-printf '<<<TURN:codex:%s:%s>>>\n%s\n<<<END>>>\n' "$resumed" "$session" "$prompt" >> "$UMBRATIC_STAND_IN/turns.log"
+printf '<<<TURN:codex:%s:%s:%s>>>\n%s\n<<<END>>>\n' "$resumed" "$session" "$model" "$prompt" >> "$UMBRATIC_STAND_IN/turns.log"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$session"
 printf '{"type":"turn.started"}\n'
@@ -114,6 +127,7 @@ struct RecordedTurn {
     provider: String,
     resumed: bool,
     session: String,
+    model: String,
     prompt: String,
 }
 
@@ -127,12 +141,13 @@ fn read_turns(state_dir: &Path) -> Vec<RecordedTurn> {
         let header = &after_start[..header_end];
         let body_start = &after_start[header_end + 4..];
         let Some(end) = body_start.find("\n<<<END>>>") else { break };
-        let mut parts = header.splitn(3, ':');
+        let mut parts = header.splitn(4, ':');
         let provider = parts.next().unwrap_or("").to_owned();
         let resumed = parts.next() == Some("1");
         let session = parts.next().unwrap_or("").to_owned();
+        let model = parts.next().unwrap_or("").to_owned();
         let prompt = body_start[..end].to_owned();
-        out.push(RecordedTurn { provider, resumed, session, prompt });
+        out.push(RecordedTurn { provider, resumed, session, model, prompt });
         rest = &body_start[end + 10..];
     }
     out
@@ -185,8 +200,273 @@ fn seat(provider: &str, model: &str) -> Value {
     json!({"provider": provider, "model": model, "effort": "default"})
 }
 
+/// Puts a Direct workstream's one agent on a model, at an effort, and answers the workstream as it is then.
+async fn direct_on(engine: &Arc<Engine>, ws_id: &str, provider: &str, model: &str, effort: &str) -> Value {
+    let lead = json!({"provider": provider, "model": model, "effort": effort});
+    ask(engine, "workstreams.setTeam", json!({"id": ws_id, "team": {"lead": lead, "workers": [], "reviewer": null, "access": "auto", "auto": null, "mode": "direct"}})).await
+}
+
+/// A new Direct workstream on Claude's Opus.
+async fn create_direct(engine: &Arc<Engine>, folder_id: &str, name: &str) -> String {
+    let ws_id = create_ws(engine, folder_id, name).await;
+    direct_on(engine, &ws_id, "claude", "opus", "default").await;
+    ws_id
+}
+
+/// Sends a message and answers the turn its CLI ran for it, once the workstream is idle again.
+async fn turn(engine: &Arc<Engine>, state: &Path, ws_id: &str, body: &str) -> RecordedTurn {
+    run_prompt(engine, ws_id, body).await;
+    read_turns(state).last().expect("a turn was run").clone()
+}
+
+/// Whether a turn's prompt carries the summary of the chat, in either of its forms.
+fn carries_summary(turn: &RecordedTurn) -> bool {
+    turn.prompt.contains("Context handoff from earlier in this workstream") || turn.prompt.contains("Updates from another model while your session was paused")
+}
+
+const ANALYZE: &str = "Please analyze login timeout retry behavior in auth";
+const ANALYZED: &str = "Found missing retry backoff in auth login handler.";
+const IMPLEMENT: &str = "Implement the backoff fix for the login timeout";
+const IMPLEMENTED: &str = "Codex applied the backoff fix in fix.txt.";
+const SUMMARIZE: &str = "Summarize the backoff fix applied to login timeout";
+const DOCUMENT: &str = "Document unit test notes for the login timeout";
+
+/// Another model starts blank: another CLI, another model of the same CLI, and a model that was used earlier. Another
+/// effort alone goes on in the same session.
+async fn a_model_switch_starts_blank(engine: &Arc<Engine>, folder_id: &str, state: &Path) {
+    let ws = create_ws(engine, folder_id, "Blank").await;
+    direct_on(engine, &ws, "claude", "default", "default").await;
+    let first = turn(engine, state, &ws, ANALYZE).await;
+    assert_eq!((first.provider.as_str(), first.resumed), ("claude", false));
+
+    // A seat left on its CLI's default model is on the first one listed: naming it, or another effort, is no switch.
+    let named = direct_on(engine, &ws, "claude", "opus", "high").await;
+    assert_eq!(named["context"]["hasSession"], true);
+    let same = turn(engine, state, &ws, "Carry on with the analysis").await;
+    assert!(same.resumed);
+    assert_eq!(same.session, first.session);
+
+    // Another CLI.
+    let on_codex = direct_on(engine, &ws, "codex", "gpt-stand-in", "low").await;
+    assert_eq!(on_codex["context"]["hasSession"], false);
+    let codex = turn(engine, state, &ws, IMPLEMENT).await;
+    assert_eq!((codex.provider.as_str(), codex.resumed), ("codex", false));
+    assert!(!carries_summary(&codex));
+    assert!(!codex.prompt.contains(ANALYZED));
+
+    // Another effort alone keeps the session.
+    let effort = direct_on(engine, &ws, "codex", "gpt-stand-in", "high").await;
+    assert_eq!(effort["context"]["hasSession"], true);
+    let kept = turn(engine, state, &ws, "Tighten the backoff a little").await;
+    assert!(kept.resumed);
+    assert_eq!(kept.session, codex.session);
+    assert!(!carries_summary(&kept));
+
+    // A model that was used earlier starts anew too: no note of what happened while it was away.
+    let back = direct_on(engine, &ws, "claude", "opus", "high").await;
+    assert_eq!(back["context"]["hasSession"], false);
+    let again = turn(engine, state, &ws, SUMMARIZE).await;
+    assert_eq!((again.provider.as_str(), again.resumed), ("claude", false));
+    assert_ne!(again.session, first.session);
+    assert!(!carries_summary(&again));
+    assert!(!again.prompt.contains(IMPLEMENTED));
+
+    // Another model of the same CLI.
+    let fable = direct_on(engine, &ws, "claude", "fable", "high").await;
+    assert_eq!(fable["context"]["hasSession"], false);
+    let other = turn(engine, state, &ws, DOCUMENT).await;
+    assert_eq!((other.provider.as_str(), other.model.as_str(), other.resumed), ("claude", "fable", false));
+    assert_ne!(other.session, again.session);
+    assert!(!carries_summary(&other));
+
+    // An explicit new topic right after a switch needs no check: the session is new either way, and the chat stays.
+    direct_on(engine, &ws, "codex", "gpt-stand-in", "high").await;
+    let shifted = turn(engine, state, &ws, "New topic: adjust dark palette contrast tokens").await;
+    assert_eq!((shifted.provider.as_str(), shifted.resumed), ("codex", false));
+    assert!(!carries_summary(&shifted));
+    let brought = turn(engine, state, &ws, "/context and now pick the thread up again").await;
+    assert!(brought.prompt.contains("Context handoff from earlier in this workstream"));
+    assert!(brought.prompt.contains(ANALYZE), "the chat from before the switch is still there to bring, from its first request on");
+    assert!(brought.prompt.contains("Documented unit test cases for login timeout recovery."));
+    assert!(!brought.prompt.contains("Adjusted dark palette contrast tokens."));
+}
+
+/// With `bringChatOnSwitch` on, the first message after a switch carries the summary, and only that one.
+async fn the_setting_brings_the_chat_on_a_switch(engine: &Arc<Engine>, folder_id: &str, state: &Path) {
+    let ws = create_direct(engine, folder_id, "Setting").await;
+    turn(engine, state, &ws, ANALYZE).await;
+    let settings = ask(engine, "settings.set", json!({"bringChatOnSwitch": true})).await;
+    assert_eq!(settings["bringChatOnSwitch"], true);
+
+    direct_on(engine, &ws, "codex", "gpt-stand-in", "default").await;
+    let first = turn(engine, state, &ws, IMPLEMENT).await;
+    assert_eq!((first.provider.as_str(), first.resumed), ("codex", false));
+    assert!(first.prompt.contains("Context handoff from earlier in this workstream"));
+    assert!(first.prompt.contains(ANALYZED));
+    assert!(first.prompt.ends_with(IMPLEMENT));
+    assert!(first.prompt.len() < 7_000);
+
+    let second = turn(engine, state, &ws, SUMMARIZE).await;
+    assert!(second.resumed);
+    assert!(!carries_summary(&second));
+
+    // Going back to a model used earlier is a switch like any other: the whole summary, not a note of what was missed.
+    direct_on(engine, &ws, "claude", "opus", "default").await;
+    let back = turn(engine, state, &ws, DOCUMENT).await;
+    assert_eq!((back.provider.as_str(), back.resumed), ("claude", false));
+    assert!(back.prompt.contains("Context handoff from earlier in this workstream"));
+    assert!(back.prompt.contains(IMPLEMENTED));
+    assert!(!back.prompt.contains("Updates from another model"));
+
+    ask(engine, "settings.set", json!({"bringChatOnSwitch": false})).await;
+}
+
+/// A message that opens with `/context` carries the summary of the chat from before the switch, and the agent reads
+/// it without the command.
+async fn context_command_brings_the_chat(engine: &Arc<Engine>, folder_id: &str, state: &Path) {
+    let ws = create_direct(engine, folder_id, "Context").await;
+    turn(engine, state, &ws, ANALYZE).await;
+    direct_on(engine, &ws, "codex", "gpt-stand-in", "default").await;
+    let blank = turn(engine, state, &ws, IMPLEMENT).await;
+    assert!(!carries_summary(&blank));
+
+    // Asked for some messages in: what the session has seen itself is left out.
+    let asked = turn(engine, state, &ws, &format!("/context {SUMMARIZE}")).await;
+    assert!(asked.resumed);
+    assert_eq!(asked.session, blank.session);
+    assert!(asked.prompt.contains("Context handoff from earlier in this workstream"));
+    assert!(asked.prompt.contains(ANALYZED));
+    assert!(!asked.prompt.contains(IMPLEMENTED));
+    assert!(!asked.prompt.contains("/context"));
+    assert!(asked.prompt.ends_with(SUMMARIZE));
+    let opened = ask(engine, "workstreams.open", json!({"id": ws})).await;
+    let messages = opened["messages"].as_array().unwrap();
+    assert_eq!(messages[messages.len() - 2]["body"], format!("/context {SUMMARIZE}"), "the chat keeps the message as it was written");
+    assert_eq!(messages[messages.len() - 1]["body"], "Summarized both the auth analysis and backoff fix.");
+
+    let plain = turn(engine, state, &ws, DOCUMENT).await;
+    assert!(!carries_summary(&plain));
+
+    // As the first message after a switch it brings all of the chat so far.
+    direct_on(engine, &ws, "claude", "opus", "default").await;
+    let first = turn(engine, state, &ws, &format!("/context\n{DOCUMENT}")).await;
+    assert_eq!((first.provider.as_str(), first.resumed), ("claude", false));
+    assert!(first.prompt.contains(IMPLEMENTED));
+    assert!(first.prompt.ends_with(&format!("---\n\n{DOCUMENT}")), "the command is off the message, whatever the summary quotes");
+
+    // On its own it brings the summary with nothing after it.
+    let alone = turn(engine, state, &ws, "/context").await;
+    assert!(alone.resumed);
+    assert!(alone.prompt.contains("Context handoff from earlier in this workstream"));
+    assert!(alone.prompt.contains(IMPLEMENTED));
+    assert!(!alone.prompt.trim_end().ends_with("---") && !alone.prompt.trim_end().ends_with("/context"));
+
+    // With no chat to bring, the agent reads the message without the command, and the command alone as it is.
+    let empty = create_direct(engine, folder_id, "NoChat").await;
+    let nothing = turn(engine, state, &empty, "/context").await;
+    assert!(nothing.prompt.ends_with("/context"));
+    let fresh = create_direct(engine, folder_id, "NoChatYet").await;
+    let said = turn(engine, state, &fresh, "/context hello there").await;
+    assert!(said.prompt.ends_with("hello there"));
+    assert!(!said.prompt.contains("/context"));
+    assert!(!carries_summary(&said));
+}
+
+/// Written while the agent works, `/context` brings the summary with the agent's next turn.
+async fn context_command_is_read_while_the_agent_works(engine: &Arc<Engine>, folder_id: &str, state: &Path) {
+    let ws = create_direct(engine, folder_id, "Working").await;
+    turn(engine, state, &ws, ANALYZE).await;
+    direct_on(engine, &ws, "codex", "gpt-stand-in", "default").await;
+
+    ask(engine, "send", json!({"workstreamId": ws, "body": "Hold the gate open for the reviewer"})).await;
+    for _ in 0..400 {
+        if state.join("gate.started").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(state.join("gate.started").exists(), "the gated turn started");
+    ask(engine, "send", json!({"workstreamId": ws, "body": format!("/context {SUMMARIZE}")})).await;
+    std::fs::write(state.join("gate.go"), "").unwrap();
+    wait_workstream_idle(engine, &ws).await;
+
+    let turns = read_turns(state);
+    let (gated, followup) = (&turns[turns.len() - 2], &turns[turns.len() - 1]);
+    assert_eq!((gated.provider.as_str(), gated.resumed), ("codex", false));
+    assert!(!carries_summary(gated));
+    assert!(followup.resumed);
+    assert_eq!(followup.session, gated.session);
+    assert!(followup.prompt.contains("Context handoff from earlier in this workstream"));
+    assert!(followup.prompt.contains(ANALYZED));
+    assert!(!followup.prompt.contains("Gate closed."));
+    assert!(!followup.prompt.contains("/context"));
+    assert!(followup.prompt.ends_with(&format!("While the team was working, the person wrote:\n\n{SUMMARIZE}")));
+}
+
+/// A session its CLI can no longer continue restarts without the chat, and `/context` brings the chat back.
+async fn context_command_brings_the_chat_back_after_a_failed_resume(engine: &Arc<Engine>, folder_id: &str, state: &Path) {
+    let ws = create_direct(engine, folder_id, "Resume").await;
+    let first = turn(engine, state, &ws, ANALYZE).await;
+    let second = turn(engine, state, &ws, "Carry on with the analysis").await;
+    assert!(second.resumed);
+
+    std::fs::write(state.join("fail-resume"), "").unwrap();
+    let restarted = turn(engine, state, &ws, DOCUMENT).await;
+    std::fs::remove_file(state.join("fail-resume")).unwrap();
+    assert_eq!((restarted.provider.as_str(), restarted.resumed), ("claude", false));
+    assert_ne!(restarted.session, first.session);
+    assert!(!carries_summary(&restarted));
+    assert!(!restarted.prompt.contains(ANALYZED));
+
+    let back = turn(engine, state, &ws, &format!("/context {SUMMARIZE}")).await;
+    assert!(back.resumed);
+    assert_eq!(back.session, restarted.session);
+    assert!(back.prompt.contains("Context handoff from earlier in this workstream"));
+    assert!(back.prompt.contains(ANALYZED));
+    assert!(!back.prompt.contains("Documented unit test cases"));
+    assert!(!back.prompt.contains("/context"));
+}
+
+/// A team whose lead changes CLI carries the summary on its own, and the note of what its paused session missed, as
+/// before. `/context` is words like any other to it.
+async fn a_team_keeps_its_handoff(engine: &Arc<Engine>, folder_id: &str, state: &Path) {
+    let ws = create_ws(engine, folder_id, "TeamHandoff").await;
+    let team = |lead: Value| json!({"lead": lead, "workers": [seat("claude", "opus")], "reviewer": null, "access": "auto", "auto": null, "mode": "custom"});
+    ask(engine, "workstreams.setTeam", json!({"id": ws, "team": team(seat("claude", "opus"))})).await;
+    let first = turn(engine, state, &ws, ANALYZE).await;
+    assert_eq!((first.provider.as_str(), first.resumed), ("claude", false));
+
+    let on_codex = ask(engine, "workstreams.setTeam", json!({"id": ws, "team": team(seat("codex", "gpt-stand-in"))})).await;
+    assert_eq!(on_codex["context"]["hasSession"], false);
+    let codex = turn(engine, state, &ws, IMPLEMENT).await;
+    assert_eq!((codex.provider.as_str(), codex.resumed), ("codex", false));
+    assert!(codex.prompt.contains("Context handoff from earlier in this workstream"));
+    assert!(codex.prompt.contains(ANALYZED));
+
+    let back = ask(engine, "workstreams.setTeam", json!({"id": ws, "team": team(seat("claude", "opus"))})).await;
+    assert_eq!(back["context"]["hasSession"], true);
+    let claude = turn(engine, state, &ws, SUMMARIZE).await;
+    assert!(claude.resumed);
+    assert_eq!(claude.session, first.session);
+    assert!(claude.prompt.contains("Updates from another model while your session was paused"));
+    assert!(claude.prompt.contains(IMPLEMENTED));
+    assert!(!claude.prompt.contains(ANALYZE));
+
+    // Another model of the same CLI goes on in the lead's session.
+    ask(engine, "workstreams.setTeam", json!({"id": ws, "team": team(seat("claude", "fable"))})).await;
+    let fable = turn(engine, state, &ws, DOCUMENT).await;
+    assert_eq!((fable.model.as_str(), fable.resumed), ("fable", true));
+    assert_eq!(fable.session, first.session);
+    assert!(!carries_summary(&fable));
+
+    let words = turn(engine, state, &ws, "/context of the login timeout tests").await;
+    assert!(words.prompt.ends_with("/context of the login timeout tests"));
+    assert!(!carries_summary(&words));
+}
+
+
 #[tokio::test(flavor = "multi_thread")]
-async fn direct_mode_handoff_and_topic_continuity_end_to_end() {
+async fn direct_mode_blank_switch_context_and_topic_continuity_end_to_end() {
     let scratch = tempfile::tempdir().unwrap();
     let bin = scratch.path().join("bin");
     let state = scratch.path().join("state");
@@ -244,66 +524,13 @@ async fn direct_mode_handoff_and_topic_continuity_end_to_end() {
     assert_eq!(turns.len(), 1);
     assert!(!turns[0].prompt.contains("Your teammates:"));
 
-    // 2. Cross-provider bounded handoff: Claude -> Codex -> Claude -> Claude.
-    let ws_handoff = create_ws(&engine, &folder_id, "Handoff").await;
-    ask(
-        &engine,
-        "workstreams.setTeam",
-        json!({"id": ws_handoff, "team": {"lead": seat("claude", "default"), "workers": [], "reviewer": null, "access": "auto", "auto": null, "mode": "direct"}}),
-    )
-    .await;
-
-    let t_claude_1 = run_prompt(&engine, &ws_handoff, "Please analyze login timeout retry behavior in auth").await;
-    assert_eq!(t_claude_1["context"]["hasSession"], true);
-    let turns = read_turns(&state);
-    let claude_turn_1 = turns.last().unwrap().clone();
-    assert_eq!(claude_turn_1.provider, "claude");
-    assert!(!claude_turn_1.resumed);
-    let claude_session_id = claude_turn_1.session.clone();
-
-    let switched_to_codex = ask(
-        &engine,
-        "workstreams.setTeam",
-        json!({"id": ws_handoff, "team": {"lead": seat("codex", "gpt-stand-in"), "workers": [], "reviewer": null, "access": "auto", "auto": null, "mode": "direct"}}),
-    )
-    .await;
-    assert_eq!(switched_to_codex["context"]["hasSession"], false);
-
-    run_prompt(&engine, &ws_handoff, "Implement the backoff fix for the login timeout").await;
-    let turns = read_turns(&state);
-    let codex_turn_2 = turns.last().unwrap().clone();
-    assert_eq!(codex_turn_2.provider, "codex");
-    assert!(!codex_turn_2.resumed);
-    assert!(codex_turn_2.prompt.contains("Context handoff from earlier in this workstream"));
-    assert!(codex_turn_2.prompt.contains("Found missing retry backoff in auth login handler."));
-    assert!(codex_turn_2.prompt.len() < 7_000);
-
-    let switched_back_claude = ask(
-        &engine,
-        "workstreams.setTeam",
-        json!({"id": ws_handoff, "team": {"lead": seat("claude", "default"), "workers": [], "reviewer": null, "access": "auto", "auto": null, "mode": "direct"}}),
-    )
-    .await;
-    assert_eq!(switched_back_claude["context"]["hasSession"], true);
-
-    run_prompt(&engine, &ws_handoff, "Summarize the backoff fix applied to login timeout").await;
-    let turns = read_turns(&state);
-    let claude_turn_3 = turns.last().unwrap().clone();
-    assert_eq!(claude_turn_3.provider, "claude");
-    assert!(claude_turn_3.resumed);
-    assert_eq!(claude_turn_3.session, claude_session_id);
-    assert!(claude_turn_3.prompt.contains("Updates from another model while your session was paused"));
-    assert!(claude_turn_3.prompt.contains("Codex applied the backoff fix in fix.txt."));
-    assert!(!claude_turn_3.prompt.contains("Please analyze login timeout retry behavior in auth"));
-
-    run_prompt(&engine, &ws_handoff, "Document unit test notes for the login timeout").await;
-    let turns = read_turns(&state);
-    let claude_turn_4 = turns.last().unwrap().clone();
-    assert_eq!(claude_turn_4.provider, "claude");
-    assert!(claude_turn_4.resumed);
-    assert_eq!(claude_turn_4.session, claude_session_id);
-    assert!(!claude_turn_4.prompt.contains("Context handoff from earlier"));
-    assert!(!claude_turn_4.prompt.contains("Updates from another model"));
+    // 2. A model switch starts blank, and the chat comes along only when asked for.
+    a_model_switch_starts_blank(&engine, &folder_id, &state).await;
+    the_setting_brings_the_chat_on_a_switch(&engine, &folder_id, &state).await;
+    context_command_brings_the_chat(&engine, &folder_id, &state).await;
+    context_command_is_read_while_the_agent_works(&engine, &folder_id, &state).await;
+    context_command_brings_the_chat_back_after_a_failed_resume(&engine, &folder_id, &state).await;
+    a_team_keeps_its_handoff(&engine, &folder_id, &state).await;
 
     // 3. Topic continuity & New session across Direct and Team modes.
     let ws_topic = create_ws(&engine, &folder_id, "Topic").await;
@@ -322,13 +549,7 @@ async fn direct_mode_handoff_and_topic_continuity_end_to_end() {
     assert!(direct_kept.resumed);
     assert_eq!(direct_kept.session, topic_session_1);
 
-    // Switching providers on an unrelated topic skips dragging in stale handoff.
-    ask(
-        &engine,
-        "workstreams.setTeam",
-        json!({"id": ws_topic, "team": {"lead": seat("codex", "gpt-stand-in"), "workers": [], "reviewer": null, "access": "auto", "auto": null, "mode": "direct"}}),
-    )
-    .await;
+    direct_on(&engine, &ws_topic, "codex", "gpt-stand-in", "default").await;
     run_prompt(&engine, &ws_topic, "New topic: adjust dark palette contrast tokens").await;
     let codex_clean = read_turns(&state).last().unwrap().clone();
     assert_eq!(codex_clean.provider, "codex");
@@ -342,17 +563,25 @@ async fn direct_mode_handoff_and_topic_continuity_end_to_end() {
     let codex_auto_reset = read_turns(&state).last().unwrap().clone();
     assert_eq!(codex_auto_reset.provider, "codex");
     assert!(!codex_auto_reset.resumed);
+    // What came before the new topic is no longer there to bring.
+    let nothing_before = turn(&engine, &state, &ws_topic, "/context and the vacuum schedule once more").await;
+    assert!(nothing_before.resumed);
+    assert!(!carries_summary(&nothing_before));
+    assert!(!nothing_before.prompt.contains("memory leak"));
+    ask(&engine, "settings.set", json!({"autoNewTopicDirect": false})).await;
 
-    // Explicit New session clears cached handoffs and starts fresh.
-    let reset_ctx = ask(&engine, "workstreams.newSession", json!({"id": ws_handoff})).await;
+    // Explicit New session starts fresh, with nothing from before it left to bring.
+    let reset_ctx = ask(&engine, "workstreams.newSession", json!({"id": ws_topic})).await;
     assert_eq!(reset_ctx["hasSession"], false);
-    run_prompt(&engine, &ws_handoff, "Please check one last small item").await;
-    let after_manual_new = read_turns(&state).last().unwrap().clone();
+    let after_manual_new = turn(&engine, &state, &ws_topic, "/context Please check one last small item").await;
     assert!(!after_manual_new.resumed);
-    assert!(!after_manual_new.prompt.contains("Context handoff"));
+    assert!(!carries_summary(&after_manual_new));
+    assert!(after_manual_new.prompt.ends_with("Please check one last small item"));
 
     // Team mode preserves session when answering QUESTION: and resets on unrelated topic after normal answer.
     let ws_team = create_ws(&engine, &folder_id, "TeamTopic").await;
+    let custom = json!({"lead": seat("claude", "opus"), "workers": [seat("claude", "opus")], "reviewer": null, "access": "auto", "auto": null, "mode": "custom"});
+    assert_eq!(ask(&engine, "workstreams.setTeam", json!({"id": ws_team, "team": custom})).await["team"]["mode"], "custom");
     let after_q = run_prompt(&engine, &ws_team, "Ask question about database migration target").await;
     assert_eq!(after_q["waiting"], "question");
     let team_session_1 = read_turns(&state).last().unwrap().session.clone();
