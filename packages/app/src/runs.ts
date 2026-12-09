@@ -115,7 +115,7 @@ export function names(handles: string[]): string {
  * each step the team took. A line opens the log of the agent it is about, or the run's threads for several. */
 export type Moment =
   | {type: 'message'; message: Message}
-  | {type: 'step'; key: string; text: string; handles: string[]; at: number};
+  | {type: 'step'; key: string; text: string; handles: string[]};
 
 const WORKER_QUESTION = /^(?:[*_`#>\s]*)(?:@lead(?:[*_`#>:,—–\-\s]+))?QUESTION[*_` ]*:/i;
 const WORKER_BLOCKED = /^\s*[*_`#>]*\s*BLOCKED\b/i;
@@ -139,26 +139,26 @@ export function timeline(run: Run): Moment[] {
     switch (message.kind) {
       case 'task':
         // The tasks of one round, handed out together, are one line.
-        if (!starting) { starting = {type: 'step', key: message.id, text: '', handles: [], at: message.at}; out.push(starting); }
+        if (!starting) { starting = {type: 'step', key: message.id, text: '', handles: []}; out.push(starting); }
         if (!starting.handles.includes(to)) starting.handles.push(to);
         break;
       case 'report':
-        if (to === 'reviewer') out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} sent its work to the reviewer`, handles: [message.from], at: message.at});
-        else if (to === 'lead' && WORKER_QUESTION.test(message.body)) out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} asked the lead a question`, handles: [message.from], at: message.at});
-        else if (WORKER_BLOCKED.test(message.body)) out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} says the task has to change`, handles: [message.from], at: message.at});
-        else out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} finished`, handles: [message.from], at: message.at});
+        if (to === 'reviewer') out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} sent its work to the reviewer`, handles: [message.from]});
+        else if (to === 'lead' && WORKER_QUESTION.test(message.body)) out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} asked the lead a question`, handles: [message.from]});
+        else if (WORKER_BLOCKED.test(message.body)) out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} says the task has to change`, handles: [message.from]});
+        else out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} finished`, handles: [message.from]});
         break;
       case 'review':
         if (to === 'lead') {
-          out.push({type: 'step', key: message.id, text: message.verdict === 'pass' ? 'The reviewer passed the changes' : 'The reviewer sent the changes back', handles: ['reviewer'], at: message.at});
+          out.push({type: 'step', key: message.id, text: message.verdict === 'pass' ? 'The reviewer passed the changes' : 'The reviewer sent the changes back', handles: ['reviewer']});
         } else {
-          out.push({type: 'step', key: message.id, text: message.verdict === 'pass' ? `The reviewer passed ${roleLabel(to)}'s work` : `The reviewer sent ${roleLabel(to)}'s work back`, handles: [to], at: message.at});
+          out.push({type: 'step', key: message.id, text: message.verdict === 'pass' ? `The reviewer passed ${roleLabel(to)}'s work` : `The reviewer sent ${roleLabel(to)}'s work back`, handles: [to]});
         }
         break;
       case 'error':
-        if (message.from === 'reviewer' && to === 'lead') out.push({type: 'step', key: message.id, text: 'The reviewer could not check the changes', handles: ['reviewer'], at: message.at});
-        else if (message.from === 'reviewer' && led(to)) out.push({type: 'step', key: message.id, text: `The reviewer could not check ${roleLabel(to)}'s work`, handles: ['reviewer'], at: message.at});
-        else out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} could not finish`, handles: [message.from], at: message.at});
+        if (message.from === 'reviewer' && to === 'lead') out.push({type: 'step', key: message.id, text: 'The reviewer could not check the changes', handles: ['reviewer']});
+        else if (message.from === 'reviewer' && led(to)) out.push({type: 'step', key: message.id, text: `The reviewer could not check ${roleLabel(to)}'s work`, handles: ['reviewer']});
+        else out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} could not finish`, handles: [message.from]});
         break;
       default:
         break;
@@ -340,28 +340,7 @@ export function agentLog(run: Run, handle: string, steps: Step[]): LogItem[] {
   return items;
 }
 
-/** A part of an agent's work as the main chat shows it in Direct mode: something its CLI did, or a line about a subagent. */
-export type WorkRow = {type: 'did'; step: Step} | {type: 'line'; line: Extract<Moment, {type: 'step'}>};
-
-/**
- * An agent's work between two of its messages, in the order it happened: the steps of the turns that began from
- * `after`, the `seq` of the message before, and ahead of `before`, that of the message that ended it or null while it
- * goes on, with the lines about its subagents where they fell.
- */
-export function workRows(lines: Extract<Moment, {type: 'step'}>[], steps: Step[], after: number, before: number | null): WorkRow[] {
-  const rows: WorkRow[] = [];
-  let next = 0;
-  for (let i = 0; i < steps.length; i++) {
-    const step = steps[i];
-    if (step.after < after || (before !== null && step.after >= before)) continue;
-    while (next < lines.length && lines[next].at < step.at) rows.push({type: 'line', line: lines[next++]});
-    rows.push({type: 'did', step});
-  }
-  while (next < lines.length) rows.push({type: 'line', line: lines[next++]});
-  return rows;
-}
-
-/** How long work took, as the line it folds under says it: "42s", "2m 14s", "1h 3m". */
+/** How long work took, as the line in the chat says it: "42s", "2m 14s", "1h 3m". */
 export function took(ms: number): string {
   const seconds = Math.max(1, Math.round(ms / 1000));
   if (seconds < 60) return `${seconds}s`;

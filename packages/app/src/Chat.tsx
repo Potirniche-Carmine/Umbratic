@@ -13,10 +13,9 @@ import {isControlClick, measure, type Rect} from './Menu';
 import {landingView} from './landing';
 import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider} from './protocol';
 import {commanded} from './commands';
-import {chosen, groupRuns, modelStarts, names, question, recommended, timeline, took, workRows, type Choice, type Moment, type Run} from './runs';
+import {chosen, groupRuns, modelStarts, names, question, recommended, timeline, took, type Choice, type Moment, type Run} from './runs';
 import {agentModelName, authorModelName, roleLabel} from './team';
 import {TITLE_HEIGHT} from './TitleBar';
-import {Did, useSteps, type StepsSource} from './Work';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
 export const CHAT_WIDTH = 960;
@@ -409,75 +408,31 @@ const LiveLine = memo(function LiveLine({runId, activity, agents, providers, dir
   return <Line live paused={paused} text={text} onPress={onPress} />;
 });
 
-/** The line an agent's finished work folds under in Direct mode. It opens the work in place, and closes it again. */
-const WorkLine = memo(function WorkLine({text, open, onPress}: {text: string; open: boolean; onPress: () => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  return <Hoverable accessibilityRole="button" accessibilityLabel={text} accessibilityState={{expanded: open}} onPress={onPress}
-    style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
-    {({hovered}) => <>
-      <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>
-      <Text selectable={false} numberOfLines={1} style={[styles.stepText, hovered && {color: colors.text}]}>{text}</Text>
-      <Icon name={open ? 'chevronDown' : 'chevronRight'} color={hovered ? colors.text : colors.faint} size={13} />
-    </>}
-  </Hoverable>;
-});
-
-/** What the agent did, as its CLI told it, with the lines about its subagents where they fell. Drawn only while the
- * work is open, so a chat full of finished work asks for none of it. */
-const WorkRows = memo(function WorkRows({runId, lines, after, before, live, source, onOpenThreads, onOpenAgent, onOpenFile}: {
-  runId: string; lines: Step[]; after: number; before: number | null; live: boolean; source: StepsSource;
-  onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const {steps, loading, hasMore, loadingEarlier, loadEarlier} = useSteps(source, runId, 'lead');
-  const rows = useMemo(() => workRows(lines, steps, after, before), [lines, steps, after, before]);
-  // The log is read from its end: while the oldest step read is of this work, there may be more of it before.
-  const earlier = hasMore && (!steps.length || steps[0].after >= after);
-  if (!rows.length && !earlier) {
-    return live || loading ? null : <Text selectable={false} style={styles.workNone}>No steps.</Text>;
-  }
-  return <View style={styles.work}>
-    {earlier ? <Hoverable accessibilityRole="button" accessibilityLabel="Show earlier steps" disabled={loadingEarlier} onPress={loadEarlier}
-      style={({hovered, pressed}) => [styles.workEarlier, hovered && {opacity: 0.8}, pressed && {opacity: 0.6}]}>
-      <Text selectable={false} style={styles.workEarlierText}>{loadingEarlier ? 'Loading earlier steps…' : 'Show earlier steps'}</Text>
-    </Hoverable> : null}
-    {rows.map(row => (row.type === 'did'
-      ? <View key={`did-${row.step.id}`} style={styles.did}>
-        <Did step={row.step} rail={GUTTER - FACE / 2} surface={colors.bg} onOpenFile={onOpenFile} />
-      </View>
-      : <StepLine key={row.line.key} step={row.line} runId={runId} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />))}
-  </View>;
-});
-
 /**
- * In Direct mode, the agent's work between two messages: it streams as its CLI tells it while it happens, and once
- * what it wrote is in, it folds under one line, which opens it again.
+ * In Direct mode, the agent's work between two messages, as one line: that it is working while it goes on, and how
+ * long it worked once what it wrote is in. The line opens what it did in the Team panel.
  */
-const Work = memo(function Work({runId, lines, after, before, ms, live, source, activity, agents, providers, paused, onOpenThreads, onOpenAgent, onOpenFile}: {
-  runId: string; lines: Step[]; after: number; before: number | null; ms: number; live: boolean; source: StepsSource;
-  activity: Record<string, Activity>; agents: Agent[]; providers: Provider[]; paused?: boolean;
-  onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
+const Work = memo(function Work({runId, ms, live, activity, agents, providers, paused, onOpenThreads, onOpenAgent}: {
+  runId: string; ms: number; live: boolean; activity: Record<string, Activity>; agents: Agent[]; providers: Provider[]; paused?: boolean;
+  onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
 }) {
   const styles = useStyles();
-  const [open, setOpen] = useState(false);
-  const toggle = useCallback(() => setOpen(now => !now), []);
+  const open = useCallback(() => onOpenAgent('lead', runId), [onOpenAgent, runId]);
   return <View style={styles.steps}>
-    {live ? null : <WorkLine text={`Worked for ${took(ms)}`} open={open} onPress={toggle} />}
-    {live || open ? <WorkRows runId={runId} lines={lines} after={after} before={before} live={live} source={source}
-      onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} /> : null}
-    {live ? <LiveLine runId={runId} activity={activity} agents={agents} providers={providers} direct paused={paused}
-      onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} /> : null}
+    {live
+      ? <LiveLine runId={runId} activity={activity} agents={agents} providers={providers} direct paused={paused}
+        onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} />
+      : <Line text={`Worked for ${took(ms)}`} onPress={open} />}
   </View>;
 });
 
 /**
  * What the chat draws, top to bottom: a message, or the steps between two of them. In Direct mode the steps are the
- * agent's work: `after` is the `seq` of what it wrote before it, `before` that of what it wrote at its end, null while
- * it goes on, and `ms` how long it took.
+ * agent's work, and `ms` how long it took.
  */
 type Block =
   | {type: 'message'; key: string; message: Message; head: boolean; runId: string; asked: AskedQuestion; answer: string | null}
-  | {type: 'steps'; key: string; steps: Step[]; runId: string; live: boolean; after: number; before: number | null; ms: number};
+  | {type: 'steps'; key: string; steps: Step[]; runId: string; live: boolean; ms: number};
 
 /** What belongs together: a request, what the team did about it and the answer, and after an answer that asked the
  * person something, what they chose and what came of that. */
@@ -488,8 +443,8 @@ type Thread = {key: string; blocks: Block[]; model?: string};
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstreamId, working, agents, messages, runs: precomputedRuns, landing, providers, activity, steps, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
-  workstreamId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; landing?: Landing | null; providers: Provider[]; activity: Record<string, Activity>; steps?: StepsSource; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
+export const Chat = memo(function Chat({workstreamId, working, agents, messages, runs: precomputedRuns, landing, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
+  workstreamId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; landing?: Landing | null; providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
 }) {
@@ -533,8 +488,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
         const last = blocks[blocks.length - 1];
         return last?.type === 'steps' && last.runId === run.id ? last : null;
       };
-      // What the agent wrote last in this run, and when the run's last message was written: where its work now began.
-      let after = 0;
+      // When the run's last message was written: where the agent's work now began.
       let since = run.messages[0]?.at ?? 0;
       for (let m = 0; m < moments.length; m++) {
         const moment = moments[m];
@@ -543,9 +497,8 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
           if (before && message.from === 'user' && (blocks[blocks.length - 1] === before || (asked && !blocks.length))) before.answer = message.body;
           // In Direct mode the agent's work up to what it wrote folds under a line over it, steps or none.
           if (direct && message.from !== 'user') {
-            const work = open() ?? {type: 'steps' as const, key: `work-${run.id}-${blocks.length}`, steps: [], runId: run.id, live: false, after, before: null, ms: 0};
+            const work = open() ?? {type: 'steps' as const, key: `work-${run.id}-${blocks.length}`, steps: [], runId: run.id, live: false, ms: 0};
             if (work !== blocks[blocks.length - 1]) blocks.push(work);
-            work.before = message.seq;
             work.ms = message.at - since;
           }
           // In Direct mode what the person writes while the agent works goes above that work, which stays one piece
@@ -557,18 +510,17 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
             head: !(last?.type === 'message' && last.message.from === message.from)};
           blocks.splice(at, 0, before);
           asked = !!parsedQuestion;
-          if (message.from !== 'user') after = message.seq;
           if (at === blocks.length - 1) since = message.at;
         } else {
           const steps = open();
           if (steps) steps.steps.push(moment);
-          else blocks.push({type: 'steps', key: direct ? `work-${run.id}-${blocks.length}` : `steps-${moment.key}`, steps: [moment], runId: run.id, live: false, after, before: null, ms: 0});
+          else blocks.push({type: 'steps', key: direct ? `work-${run.id}-${blocks.length}` : `steps-${moment.key}`, steps: [moment], runId: run.id, live: false, ms: 0});
         }
       }
       if (working && index === runs.length - 1) {
         const steps = open();
         if (steps) steps.live = true;
-        else blocks.push({type: 'steps', key: direct ? `work-${run.id}-${blocks.length}` : `steps-live-${run.id}-${blocks.length}`, steps: [], runId: run.id, live: true, after, before: null, ms: 0});
+        else blocks.push({type: 'steps', key: direct ? `work-${run.id}-${blocks.length}` : `steps-live-${run.id}-${blocks.length}`, steps: [], runId: run.id, live: true, ms: 0});
       }
     }
     return {threads: out, nextModel: starts?.next ?? null};
@@ -641,10 +593,9 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
               onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
-          if (direct && steps) {
-            return <Work key={block.key} runId={block.runId} lines={block.steps} after={block.after} before={block.before} ms={block.ms} live={block.live}
-              source={steps} activity={activity} agents={agents} providers={providers} paused={paused}
-              onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />;
+          if (direct) {
+            return <Work key={block.key} runId={block.runId} ms={block.ms} live={block.live} activity={activity} agents={agents}
+              providers={providers} paused={paused} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
           }
           return <View key={block.key} style={styles.steps}>
             {block.steps.map(step => {
@@ -720,12 +671,6 @@ const useStyles = themed(colors => StyleSheet.create({
   nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},
   stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveText: {color: colors.secondary},
-  work: {paddingBottom: 2, minWidth: 0, maxWidth: TEXT_WIDTH - GUTTER},
-  // A step of the agent's own keeps the pitch of the lines about its subagents: 26 for one line of words.
-  did: {paddingVertical: 3.5, minWidth: 0},
-  workEarlier: {alignSelf: 'flex-start', height: 26, justifyContent: 'center'},
-  workEarlierText: {fontSize: 12, lineHeight: 17, fontWeight: '500', color: colors.muted},
-  workNone: {fontSize: 13, lineHeight: 26, color: colors.faint},
   landingWrap: {marginLeft: GUTTER, marginTop: 14, maxWidth: 620},
   landingHead: {flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 10, rowGap: 2},
   landingSummary: {fontSize: 12.5, lineHeight: 18, color: colors.muted},

@@ -15,8 +15,6 @@ const OUTPUT_LINES = 8;
 /** Steps fetched per page from the tail of an agent's run, keeping long runs instant on open. */
 const STEP_PAGE = 40;
 const EMPTY_STEPS: Step[] = [];
-/** From a step's words to the middle of the line its node sits on, in the Team panel's logs. */
-const PANEL_RAIL = 16.5;
 
 /** Where an agent's steps come from: tail-paginated SQLite reads, LRU cache, and scoped live stream. */
 export type StepsSource = {
@@ -151,14 +149,9 @@ export function useSteps(source: StepsSource, runId: string, handle: string): {
   return {steps, loading, hasMore, loadingEarlier, loadEarlier};
 }
 
-/**
- * One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. A tool's
- * node sits on the line down its log: `rail` is how far left of the words that line runs, and `surface` what is
- * behind it. Both are the Team panel's unless given.
- */
-export const Did = memo(function Did({step, rail = PANEL_RAIL, surface, onOpenFile}: {
-  step: Step; rail?: number; surface?: string; onOpenFile?: (path: string) => void;
-}) {
+/** One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. A tool's
+ * node sits on the line down its log. */
+export const Did = memo(function Did({step, onOpenFile}: {step: Step; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} onFilePress={onOpenFile} />;
   if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
@@ -167,7 +160,7 @@ export const Did = memo(function Did({step, rail = PANEL_RAIL, surface, onOpenFi
   const bodyMatch = !detailFiles && onOpenFile ? /^(Reading|Editing|Writing)\s+(.+)$/.exec(step.body.trim()) : null;
   const bodyFile = bodyMatch && namesFile(bodyMatch[2]) ? {verb: bodyMatch[1], path: bodyMatch[2]} : null;
   return <View style={styles.tool}>
-    <View style={[styles.node, {left: -rail - 4}]}><View style={[styles.nodeDot, {backgroundColor: surface ?? colors.panel}]} /></View>
+    <View style={styles.node}><View style={styles.nodeDot} /></View>
     {bodyFile && onOpenFile
       ? <Text selectable {...noFocusRing} style={styles.toolText}>
         {`${bodyFile.verb} `}
@@ -224,8 +217,8 @@ const Mono = memo(function Mono({text, most, end, boxed}: {text: string; most: n
 
 const useStyles = themed(colors => StyleSheet.create({
   tool: {gap: 3, minWidth: 0, maxWidth: '100%'},
-  node: {position: 'absolute', top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
-  nodeDot: {width: 7, height: 7, borderRadius: 3.5, borderWidth: 1.5, borderColor: colors.faint},
+  node: {position: 'absolute', left: -20.5, top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
+  nodeDot: {width: 7, height: 7, borderRadius: 3.5, borderWidth: 1.5, borderColor: colors.faint, backgroundColor: colors.panel},
   toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary, flexShrink: 1},
   toolFile: {lineHeight: 19},
   detailFiles: {gap: 2, alignItems: 'flex-start', minWidth: 0, maxWidth: '100%'},
