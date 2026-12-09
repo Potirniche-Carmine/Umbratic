@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, roleLabel, seatOn, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, modelLabel, roleLabel, seatOn, seatOnModel, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
@@ -50,6 +50,13 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'}, providers), []);
   assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt', effort: 'default'}, providers), []);
   assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'opus', effort: 'medium'});
+  // Picking a model, on the same CLI or another, keeps the effort when the model takes it and else takes a concrete one.
+  assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'high'}, 'claude', 'haiku', providers), {provider: 'claude', model: 'haiku', effort: 'high'});
+  assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'max'}, 'codex', 'gpt-6.2-sol', providers), {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium'});
+  assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'max'}, 'antigravity', 'gemini-4-plain', providers), {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'});
+  assert.equal(modelLabel({id: 'opus', label: 'Opus 5.5', efforts: []}), 'Opus 5.5');
+  assert.equal(modelLabel({id: 'grok-4.7', label: 'grok-4.7', efforts: []}), 'Grok 4.7');
+  assert.equal(modelLabel({id: 'grok-4.7-fast', label: '', efforts: []}), 'Grok 4.7 Fast');
   assert.equal(agentModelName({...agent('lead', 'lead', 'claude', 'opus', 'xhigh'), name: 'Claude'}, providers), 'Claude Opus 5.5');
   assert.equal(agentModelName({...agent('worker-1', 'worker', 'antigravity', 'gemini-4-hydrogen', 'high'), name: 'Antigravity'}, providers), 'Gemini 4 Hydrogen');
   assert.equal(agentModelName({...agent('worker-2', 'worker', 'antigravity', 'default', 'default'), name: 'Antigravity'}, []), 'Gemini');

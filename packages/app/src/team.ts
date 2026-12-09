@@ -114,6 +114,18 @@ export function seatOn(provider: Provider): Seat {
   return {provider: provider.id, model: first?.id ?? '', effort: preferredEffort(first?.efforts ?? [])};
 }
 
+/** A seat moved to a model: it keeps its effort when that model takes it too, else takes a concrete default effort. */
+export function seatOnModel(seat: Seat, provider: ProviderId, model: string, providers: Provider[]): Seat {
+  const next = {provider, model, effort: seat.effort};
+  const efforts = effortsOf(next, providers);
+  return efforts.includes(seat.effort) ? next : {...next, effort: preferredEffort(efforts)};
+}
+
+/** A model's name where its CLI is named beside it: "Opus 5.5", "GPT-6.2 Sol", "Grok 4.7". */
+export function modelLabel(model: Model): string {
+  return formatModelSlug(model.label || model.id) || model.id;
+}
+
 /** The model a seat points to, resolving any legacy "default" to the provider's first listed model. */
 export function resolvedModel(seat: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): Model | undefined {
   const models = providers.find(provider => provider.id === seat.provider)?.models ?? [];

@@ -10,7 +10,7 @@ import {EASE_OUT, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import type {Auto, Provider, ProviderId, Seat, Team, TeamChoice, TeamMode} from './protocol';
 import {teamEditorCapabilities} from './settings';
-import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, preferredEffort, resolvedModel, seatOn, teamChoice, teamMode} from './team';
+import {ACCESS, MOST_WORKERS, SPEEDS, effortLabel, effortsOf, modelLabel, preferredEffort, resolvedModel, seatOn, seatOnModel, teamChoice, teamMode} from './team';
 
 type Option = {id: string; label: string; disabled?: boolean; note?: string};
 
@@ -281,11 +281,8 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
     const provider = providers.find(item => item.id === id);
     if (provider) commit(seatOn(provider));
   }, [providers, commit]);
-  /** A seat on another model keeps its effort when that model takes it too, else chooses a concrete default effort. */
   const onModel = useCallback((model: string) => {
-    const next = {...seat, model};
-    const nextEfforts = effortsOf(next, providers);
-    commit(nextEfforts.includes(seat.effort) ? next : {...next, effort: preferredEffort(nextEfforts)});
+    commit(seatOnModel(seat, seat.provider, model, providers));
   }, [seat, providers, commit]);
   const onEffort = useCallback((effort: string) => {
     commit({...seat, model: activeModel, effort});
@@ -302,6 +299,51 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
       ? <Select label={`${label} effort`} value={activeEffort} options={effortOptions} disabled={disabled} panelRef={panelRef} onCloseOuter={onCloseOuter} onChange={onEffort} style={styles.effort} />
       : <View style={styles.effort} />}
     <View style={styles.remove}>{removable && <IconButton icon="close" label={`Remove ${label}`} size={14} disabled={disabled} onPress={onRemove} style={styles.removeButton} />}</View>
+  </View>;
+});
+
+/**
+ * The one agent of a Direct workstream: every model of every connected CLI at once, a row to a CLI, and under them the
+ * efforts the chosen model takes. A click chooses, with no menu to open first.
+ */
+const DirectPicker = memo(function DirectPicker({seat, providers, disabled, onSet}: {
+  seat: Seat; providers: Provider[]; disabled?: boolean; onSet: (seat: Seat) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const activeModel = resolvedModel(seat, providers)?.id ?? seat.model;
+  const efforts = useMemo(() => effortsOf(seat, providers), [seat, providers]);
+  const activeEffort = efforts.includes(seat.effort) ? seat.effort : preferredEffort(efforts);
+  const effortOptions = useMemo(() => efforts.map(effort => ({id: effort, label: effortLabel(effort)})), [efforts]);
+  return <View>
+    {providers.filter(provider => provider.signedIn && provider.models.length > 0).map(provider => (
+      <View key={provider.id} style={styles.pickRow}>
+        <View style={styles.pickWho}>
+          <Avatar provider={provider.id} size={20} />
+          <Text selectable={false} numberOfLines={1} style={styles.role}>{provider.agent}</Text>
+        </View>
+        <View accessibilityRole="radiogroup" accessibilityLabel={`${provider.agent} models`} style={styles.picks}>
+          {provider.models.map(model => {
+            const chosen = provider.id === seat.provider && model.id === activeModel;
+            return <Hoverable key={model.id} accessibilityRole="radio" accessibilityLabel={`${provider.agent} ${modelLabel(model)}`}
+              accessibilityState={{checked: chosen, disabled: !!disabled}} disabled={disabled}
+              onPress={() => { if (!chosen) onSet(seatOnModel(seat, provider.id, model.id, providers)); }}
+              style={({hovered, pressed}) => [
+                styles.pick,
+                chosen ? {backgroundColor: colors.menuSelected} : hovered && !disabled && {backgroundColor: colors.fill},
+                pressed && !disabled && {opacity: 0.75},
+                disabled && styles.disabled,
+              ]}>
+              <Text selectable={false} numberOfLines={1} style={[styles.pickText, chosen && styles.pickTextOn]}>{modelLabel(model)}</Text>
+            </Hoverable>;
+          })}
+        </View>
+      </View>
+    ))}
+    {efforts.length > 0 ? <>
+      <View style={styles.rule} />
+      <Text selectable={false} style={styles.heading}>Effort</Text>
+      <Segmented label="Effort" value={activeEffort} options={effortOptions} disabled={disabled} onChange={effort => onSet({...seat, model: activeModel, effort})} />
+    </> : null}
   </View>;
 });
 
@@ -492,9 +534,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
         }} />
       <AnimatedModeBody mode={mode}>
         {mode === 'auto' ? autoBody : mode === 'direct' ? (
-          <View>
-            <SeatRow label="Agent" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
-          </View>
+          <DirectPicker seat={choice.lead} providers={providers} disabled={working} onSet={onSetLead} />
         ) : <>
           <View>
             <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
@@ -563,6 +603,13 @@ const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingHorizontal: 12, paddingVertical: 12, backgroundColor: colors.raised, borderColor: colors.inputBorder},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: ROW_HEIGHT},
   role: {width: 86, fontSize: 13, fontWeight: '500', color: colors.text},
+  // A CLI's models wrap under one another beside its name, which stays level with the first of them.
+  pickRow: {flexDirection: 'row', alignItems: 'flex-start', gap: 8, minHeight: ROW_HEIGHT, paddingVertical: 4},
+  pickWho: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 26},
+  picks: {flex: 1, minWidth: 0, flexDirection: 'row', flexWrap: 'wrap', gap: 4},
+  pick: {height: 26, paddingHorizontal: 9, borderRadius: 6, justifyContent: 'center'},
+  pickText: {fontSize: 12.5, color: colors.secondary},
+  pickTextOn: {color: colors.text, fontWeight: '500'},
   mode: {marginBottom: 8},
   model: {flex: 1, minWidth: 0, fontSize: 13, color: colors.muted},
   remove: {width: 24, alignItems: 'center'},

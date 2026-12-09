@@ -151,8 +151,8 @@ type InlineStyles = {
 
 export {namesFile};
 
-/** The handles a team has: only these are a teammate's name in a text, not any word after an @. */
-const HANDLE = /^(lead|reviewer|worker-\d+)$/;
+/** The handles a team has, and those of a Direct agent's subagents: only these are a teammate's name in a text, not any word after an @. */
+const HANDLE = /^(lead|reviewer|worker-\d+|subagent-\d+)$/;
 const USER_HANDLE_CACHE = new Map<string, string>();
 
 /** The person's @-mention handle: the first word of their name (stripped to handle characters), or "You". */
@@ -163,7 +163,7 @@ export function userHandle(userName?: string): string {
   const first = userName.trim().split(/\s+/)[0] ?? '';
   const cleaned = first.replace(/^@+/, '').replace(/[^\p{L}\p{N}_-]/gu, '');
   const lower = cleaned.toLowerCase();
-  const result = (!cleaned || !/^\p{L}/u.test(cleaned) || HANDLE.test(lower) || lower.startsWith('worker-')) ? 'You' : cleaned;
+  const result = (!cleaned || !/^\p{L}/u.test(cleaned) || HANDLE.test(lower) || lower.startsWith('worker-') || lower.startsWith('subagent-')) ? 'You' : cleaned;
   if (USER_HANDLE_CACHE.size >= 64) USER_HANDLE_CACHE.clear();
   USER_HANDLE_CACHE.set(userName, result);
   return result;

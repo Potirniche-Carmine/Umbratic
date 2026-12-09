@@ -740,7 +740,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const leadName = leadAgent ? agentModelName(leadAgent, providers) : 'Lead';
   const mode = teamMode(workstream.team);
   const isDirect = mode === 'direct';
-  const modeLabel = mode === 'direct' ? 'Direct' : mode === 'auto' ? 'Auto' : 'Custom';
+  // On Direct there is one agent and no team to name: the button says which model it is.
+  const modeLabel = mode === 'direct' ? leadName : mode === 'auto' ? 'Auto' : 'Custom';
   const dictateAvailable = canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const working = workstream.working;
@@ -789,7 +790,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         </View>
         <View ref={pill} collapsable={false} style={styles.teamTip}>
           <Tip text={tips.team} style={styles.teamTip}>
-            <Hoverable accessibilityRole="button" accessibilityLabel={`${modeLabel}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
+            <Hoverable accessibilityRole="button" accessibilityLabel={isDirect ? `${modeLabel}. Choose model` : `${modeLabel}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
               onPress={toggleTeam}
               style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
               <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
