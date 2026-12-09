@@ -240,13 +240,13 @@ export function agentModelName(agent: Pick<Agent, 'provider' | 'model' | 'name'>
   return agent.name;
 }
 
-/** Display name for a chat message's author, matching the team seat when possible to show the model name. */
+/** Display name for a chat message's author: the model that wrote it, whatever its seat is on since. A message from
+ * before the model was kept with it is named by the team's seat when one matches. */
 export function authorModelName(author: Author, handle: string, agents: Agent[], providers: Provider[]): string {
+  if (author.model) return agentModelName({provider: author.provider, model: author.model, name: author.name}, providers);
   const seat = agents.find(agent => agent.handle === handle && agent.provider === author.provider)
     ?? agents.find(agent => agent.role === author.role && agent.provider === author.provider);
-  if (seat) return agentModelName(seat, providers);
-  // No seat is its own: a subagent, or an agent of a team since changed. It is named by the model it ran on.
-  return agentModelName({provider: author.provider, model: author.model || DEFAULT, name: author.name}, providers);
+  return agentModelName(seat ?? {provider: author.provider, model: DEFAULT, name: author.name}, providers);
 }
 
 /** Resolved effort word for an agent's seat (e.g. "High", "Extra high"), or null when the model has no effort setting. */

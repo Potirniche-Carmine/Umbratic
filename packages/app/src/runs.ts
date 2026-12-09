@@ -1,5 +1,5 @@
-import type {Message, Step} from './protocol';
-import {roleLabel} from './team';
+import type {Agent, Message, Provider, Step} from './protocol';
+import {agentModelName, authorModelName, roleLabel} from './team';
 
 /** Everything one request set off, in the order it was written. */
 export type Run = {id: string; messages: Message[]};
@@ -25,6 +25,25 @@ export function groupRuns(messages: Message[]): Run[] {
     lastRun = run;
   }
   return out;
+}
+
+/**
+ * Where another model starts in a Direct chat. `runs` names the model that starts with a run, by the run's id: the
+ * run's first reply is by another model than the reply before it. A run still without a reply, the newest, is the
+ * agent's as it is now. `next` names the model the agent was put on since the last reply, before anything is written.
+ */
+export function modelStarts(runs: Run[], lead: Agent | undefined, providers: Provider[]): {runs: Record<string, string>; next: string | null} {
+  const out: Record<string, string> = {};
+  const now = lead ? agentModelName(lead, providers) : null;
+  let last: string | null = null;
+  for (let index = 0; index < runs.length; index++) {
+    const author = runs[index].messages.find(message => message.main && message.from === 'lead' && message.author)?.author;
+    const name = author ? authorModelName(author, 'lead', [], providers) : index === runs.length - 1 ? now : null;
+    if (!name) continue;
+    if (last !== null && name !== last) out[runs[index].id] = name;
+    last = name;
+  }
+  return {runs: out, next: last !== null && now !== null && now !== last ? now : null};
 }
 
 /** Whether it is one of the team the lead hands work to. */

@@ -64,6 +64,10 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.equal(agentModelName({...agent('reviewer', 'reviewer', 'grok', 'grok-4.7', 'medium'), name: 'Grok'}, providers), 'Grok 4.7');
   assert.equal(authorModelName({role: 'lead', name: 'Claude', provider: 'claude'}, 'lead', team.agents, providers), 'Claude Fable');
   assert.equal(authorModelName({role: 'worker', name: 'Antigravity', provider: 'antigravity'}, 'worker-2', team.agents, providers), 'Gemini 4 Neon');
+  // A message keeps the name of the model that wrote it, also once its seat is on another one.
+  assert.equal(authorModelName({role: 'lead', name: 'Claude', provider: 'claude', model: 'opus'}, 'lead', team.agents, providers), 'Claude Opus 5.5');
+  assert.equal(authorModelName({role: 'lead', name: 'Claude', provider: 'claude', model: 'default'}, 'lead', team.agents, providers), 'Claude Opus 5.5');
+  assert.equal(authorModelName({role: 'lead', name: 'Codex', provider: 'codex', model: 'gpt-6.2-sol'}, 'lead', team.agents, providers), 'GPT-6.2 Sol');
   // An agent with no seat on the team, as a Direct agent's subagent, is named by the model it ran on.
   assert.equal(authorModelName({role: 'worker', name: 'Grok Build', provider: 'grok', model: 'grok-4.7'}, 'subagent-1', [team.agents[0]], providers), 'Grok 4.7');
   assert.equal(authorModelName({role: 'worker', name: 'Codex', provider: 'codex', model: 'gpt-6.2-sol'}, 'subagent-2', [team.agents[0]], providers), 'GPT-6.2 Sol');
