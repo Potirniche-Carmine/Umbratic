@@ -87,7 +87,7 @@ test('app boundaries catch hardcoded colors, client storage, web imports, and un
   }
 });
 
-test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leakage, and wrong release repo', () => {
+test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leakage, stray folder removal, and wrong release repo', () => {
   const dir = copySubset([
     'crates/umbratic-engine/Cargo.toml',
     'crates/umbratic-engine/src',
@@ -113,7 +113,15 @@ test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leaka
     const updatesPath = join(dir, 'packages/app/src/updates.ts');
     writeFileSync(updatesPath, readFileSync(updatesPath, 'utf8').replace('Potirniche-Carmine/umbratic-releases', 'Potirniche-Carmine/Umbratic'));
 
+    const worktreesPath = join(dir, 'crates/umbratic-engine/src/worktrees.rs');
+    writeFileSync(
+      worktreesPath,
+      'fn probe(dir: &std::path::Path) { let _ = std::fs::remove_dir_all(dir); let _ = ["worktree", "prune"]; }\n' + readFileSync(worktreesPath, 'utf8'),
+    );
+
     const errors = checkEngineAndHostInvariants(dir);
+    assert.ok(errors.some(msg => msg.includes('remove_own_folder')), errors.join('\n'));
+    assert.ok(errors.some(msg => msg.includes('worktree prune')), errors.join('\n'));
     assert.ok(errors.some(msg => msg.includes('127.0.0.1')), errors.join('\n'));
     assert.ok(errors.some(msg => msg.includes('reqwest')), errors.join('\n'));
     assert.ok(errors.some(msg => msg.includes('Potirniche-Carmine/Umbratic')), errors.join('\n'));

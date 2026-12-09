@@ -335,6 +335,8 @@ export type Settings = {
   autoNewTopic: boolean;
   /** Also auto-resets background CLI sessions on unrelated tasks in Direct mode. */
   autoNewTopicDirect: boolean;
+  /** On Direct, the first message after switching models carries a summary of the chat so far. */
+  bringChatOnSwitch: boolean;
 };
 
 export type Snapshot = {

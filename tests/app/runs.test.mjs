@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, groupRuns, names, outputEnd, question, recommended, review, reviewBody, subAgents, thread, threadBody, timeline, took, workRows} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, groupRuns, modelStarts, names, outputEnd, question, recommended, review, reviewBody, subAgents, thread, threadBody, timeline, took} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -204,35 +204,6 @@ test('completion-level reviews targeting lead show clean timeline steps and capt
   assert.deepEqual(caption(list[6], 'lead'), {text: 'Review · Passed', tone: 'pass'});
 });
 
-test('a Direct agent\'s work is its own steps with the lines about its subagents where they fell', () => {
-  const list = [
-    message('w', 'user', ['lead'], 'message', true, {at: 1000}),
-    message('w', 'lead', ['subagent-1'], 'task', false, {at: 3000}),
-    message('w', 'lead', ['subagent-2'], 'task', false, {at: 3000}),
-    message('w', 'subagent-1', ['lead'], 'report', false, {at: 6000}),
-    message('w', 'subagent-2', ['lead'], 'error', false, {at: 7000}),
-    message('w', 'lead', ['user'], 'message', true, {at: 9000}),
-  ];
-  const [run] = groupRuns(list);
-  const lines = timeline(run).filter(moment => moment.type === 'step');
-  assert.deepEqual(lines.map(line => [line.text, line.at]), [
-    ['Subagent 1 and Subagent 2 started', 3000], ['Subagent 1 finished', 6000], ['Subagent 2 could not finish', 7000],
-  ]);
-  const first = list[0].seq;
-  const answer = list[5].seq;
-  const did = (id, at, after = first) => ({id, workstreamId: 'w1', runId: 'w', handle: 'lead', after, kind: 'tool', body: `step ${id}`, detail: null, at});
-  const steps = [did(1, 2000), did(2, 3000), did(3, 8000), did(4, 9500, answer)];
-  const told = rows => rows.map(row => (row.type === 'did' ? row.step.body : row.line.text));
-  // A step told at the moment a line was written comes first: the tool that started the subagents, then that they started.
-  assert.deepEqual(told(workRows(lines, steps, 0, answer)), [
-    'step 1', 'step 2', 'Subagent 1 and Subagent 2 started', 'Subagent 1 finished', 'Subagent 2 could not finish', 'step 3',
-  ]);
-  // What the agent does after it wrote is the work that follows, which goes on while nothing ends it.
-  assert.deepEqual(told(workRows([], steps, answer, null)), ['step 4']);
-  assert.deepEqual(told(workRows(lines, [], 0, null)), ['Subagent 1 and Subagent 2 started', 'Subagent 1 finished', 'Subagent 2 could not finish']);
-  assert.deepEqual(workRows([], [], 0, null), []);
-});
-
 test('what the person writes to a subagent in the chat is part of that subagent\'s thread', () => {
   const list = [
     message('d', 'user', ['lead'], 'message', true),
@@ -266,4 +237,36 @@ test('how long work took reads in the two largest units that say it', () => {
   assert.equal(took(134_000), '2m 14s');
   assert.equal(took(3_600_000), '1h');
   assert.equal(took(3_780_000 + 20_000), '1h 3m');
+});
+
+test('on Direct a line names the model where it starts in the chat', () => {
+  const cli = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, signedIn: true, models});
+  const providers = [
+    cli('claude', [{id: 'opus', label: 'Opus 5.5', efforts: []}, {id: 'fable', label: 'Fable', efforts: []}]),
+    cli('codex', [{id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: []}]),
+  ];
+  const on = (provider, model) => ({handle: 'lead', role: 'lead', name: provider, provider, model, effort: 'default'});
+  const asked = runId => message(runId, 'user', ['lead'], 'message', true);
+  const answered = (runId, provider, model, extra = {}) => message(runId, 'lead', ['user'], 'message', true, {author: {name: provider, role: 'lead', provider, model}, ...extra});
+  const chat = [
+    asked('a'), answered('a', 'claude', 'opus'),
+    asked('b'), answered('b', 'claude', 'default'),
+    asked('c'), answered('c', 'codex', 'gpt-6.2-sol'),
+    asked('d'), answered('d', 'codex', 'gpt-6.2-sol', {kind: 'error'}),
+    asked('e'), answered('e', 'claude', 'opus'),
+  ];
+  // Nothing over the first model, nor where the same model goes on: only where another one starts, also one that was
+  // there before. A seat on its CLI's default is on the first model listed.
+  assert.deepEqual(modelStarts(groupRuns(chat), on('claude', 'opus'), providers), {runs: {c: 'GPT-6.2 Sol', e: 'Claude Opus 5.5'}, next: null});
+  // Put on another model since the last reply: it is named at the end of the chat, before anything is written,
+  assert.deepEqual(modelStarts(groupRuns(chat), on('claude', 'fable'), providers), {runs: {c: 'GPT-6.2 Sol', e: 'Claude Opus 5.5'}, next: 'Claude Fable'});
+  // and over what the person writes to it, from the moment it is sent.
+  const sent = groupRuns([...chat, asked('f')]);
+  assert.deepEqual(modelStarts(sent, on('claude', 'fable'), providers), {runs: {c: 'GPT-6.2 Sol', e: 'Claude Opus 5.5', f: 'Claude Fable'}, next: null});
+  assert.deepEqual(modelStarts(sent, on('claude', 'opus'), providers).runs.f, undefined);
+  // What a subagent or a worker wrote names no model of the chat's.
+  const aside = message('g', 'subagent-1', ['lead'], 'report', false, {author: {name: 'codex', role: 'worker', provider: 'codex', model: 'gpt-6.2-sol'}});
+  assert.deepEqual(modelStarts(groupRuns([asked('g'), aside, answered('g', 'claude', 'opus')]), on('claude', 'opus'), providers), {runs: {}, next: null});
+  assert.deepEqual(modelStarts([], on('claude', 'opus'), providers), {runs: {}, next: null});
+  assert.deepEqual(modelStarts(groupRuns([asked('h')]), on('claude', 'opus'), providers), {runs: {}, next: null});
 });

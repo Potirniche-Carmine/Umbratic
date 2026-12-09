@@ -3,6 +3,7 @@
 #import <React/RCTBridgeModule.h>
 #import <React/RCTEventEmitter.h>
 #import <React/RCTView.h>
+#import <objc/runtime.h>
 
 #import "UMUpdateSupport.h"
 
@@ -27,6 +28,31 @@
 - (void)rightMouseDown:(NSEvent *)event
 {
   (void)event;
+}
+
+@end
+
+@interface RCTView (UmbraticShadowColor)
+@end
+
+@implementation RCTView (UmbraticShadowColor)
+
+static char UmbraticShadowColorKey;
+
++ (void)load
+{
+  method_exchangeImplementations(class_getInstanceMethod(self, @selector(setShadowColor:)),
+                                 class_getInstanceMethod(self, @selector(umbratic_setShadowColor:)));
+}
+
+// RCTView keeps the shadow colour it is given without retaining it, and the colour React Native converts a style's
+// shadowColor into is freed once the current autorelease pool drains. The next change to that view's shadow opacity,
+// radius or offset then has RCTView read the freed colour, and the app crashes. Each view holds its colour for as
+// long as it uses it.
+- (void)umbratic_setShadowColor:(CGColorRef)shadowColor
+{
+  objc_setAssociatedObject(self, &UmbraticShadowColorKey, (__bridge id)shadowColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [self umbratic_setShadowColor:shadowColor];
 }
 
 @end

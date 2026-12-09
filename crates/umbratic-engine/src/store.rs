@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use crate::model::{Author, Folder, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatState {
@@ -74,6 +74,9 @@ pub struct StoredWorkstream {
     pub landing: Option<Landing>,
     /// Highest message `seq` before the latest manual `New session` or auto-topic reset.
     pub session_boundary_seq: i64,
+    /// The model the kept CLI sessions are for, while a Direct agent sits on another one and was sent nothing there
+    /// yet: put back on it, the agent goes on in them, and a message to any other model drops them.
+    pub left_model: Option<String>,
 }
 
 /// Everything `Engine::snapshot` needs from SQLite, loaded under one connection lock.
@@ -92,6 +95,9 @@ pub struct StoredSession {
     pub session: String,
     pub roster: Option<String>,
     pub last_seq: i64,
+    /// The `seq` of the last main message an agent wrote before this session began: the chat up to it is what the
+    /// session never saw. 0 when it began with the chat, or before this was kept.
+    pub since_seq: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +127,7 @@ macro_rules! workstream_select {
            r.kind, r.at,
            case when exists (select 1 from messages u where u.workstream_id = w.id and u.main = 1 and u.sender = 'user' and u.seq > r.seq)
              then null else r.body end,
-           w.draft, w.branch, w.base_branch, w.base_commit, w.landing, w.session_boundary_seq
+           w.draft, w.branch, w.base_branch, w.base_commit, w.landing, w.session_boundary_seq, w.left_model
          from workstreams w left join messages r on r.rowid =
            (select m.rowid from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' order by m.seq desc limit 1)"
     };
@@ -144,6 +150,7 @@ struct WorkstreamRow {
     base_commit: Option<String>,
     landing: Option<String>,
     session_boundary_seq: i64,
+    left_model: Option<String>,
 }
 
 /// A message about to be stored: the store gives it its id, place and time.
@@ -476,6 +483,31 @@ impl Store {
                 )
                 .map_err(failed)?;
             }
+            if version < 9 {
+                let has_since: bool =
+                    db.query_row("select count(*) from pragma_table_info('sessions') where name = 'since_seq'", [], |row| row.get(0)).map_err(failed)?;
+                if !has_since {
+                    db.execute_batch("alter table sessions add column since_seq integer not null default 0").map_err(failed)?;
+                }
+                db.execute_batch("pragma user_version = 9;").map_err(failed)?;
+            }
+            if version < 10 {
+                let has_left: bool =
+                    db.query_row("select count(*) from pragma_table_info('workstreams') where name = 'left_model'", [], |row| row.get(0)).map_err(failed)?;
+                if !has_left {
+                    db.execute_batch("alter table workstreams add column left_model text").map_err(failed)?;
+                }
+                db.execute_batch("pragma user_version = 10;").map_err(failed)?;
+            }
+            if version < 11 {
+                // A Direct agent works in the folder itself now. A session one began in a copy of the folder knows the
+                // copy as its folder, so it starts anew there: the chat stays.
+                db.execute_batch(
+                    r#"delete from sessions where workstream_id in (select id from workstreams where branch is not null and team like '%"mode":"direct"%');
+                       pragma user_version = 11;"#,
+                )
+                .map_err(failed)?;
+            }
         }
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
         reader
@@ -557,7 +589,7 @@ impl Store {
             ids
         };
         for workstream_id in workstream_ids {
-            let _ = std::fs::remove_dir_all(self.images_dir.join(workstream_id));
+            remove_own_folder(&self.images_dir, &self.images_dir.join(workstream_id));
         }
         Ok(())
     }
@@ -581,11 +613,12 @@ impl Store {
             base_commit: row.get(11)?,
             landing: row.get(12)?,
             session_boundary_seq: row.get(13)?,
+            left_model: row.get(14)?,
         })
     }
 
     fn workstream_from(row: WorkstreamRow) -> Result<StoredWorkstream> {
-        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, landing, session_boundary_seq } =
+        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, landing, session_boundary_seq, left_model } =
             row;
         let team = serde_json::from_str(&team).map_err(|_| format!("The team of the workstream {name} could not be read."))?;
         // Written back to, a reply waits on nobody: then its words are not read.
@@ -604,6 +637,7 @@ impl Store {
             base_commit,
             landing: landing.and_then(|raw| serde_json::from_str(&raw).ok()),
             session_boundary_seq,
+            left_model,
         })
     }
 
@@ -795,7 +829,7 @@ impl Store {
             inner.db.prepare_cached("delete from workstreams where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
             inner.snapshot = None;
         }
-        let _ = std::fs::remove_dir_all(self.images_dir.join(id));
+        remove_own_folder(&self.images_dir, &self.images_dir.join(id));
         Ok(())
     }
 
@@ -1194,6 +1228,16 @@ impl Store {
             .map_err(failed)
     }
 
+    /// The `seq` of the last main message an agent wrote up to `up_to_seq`, or 0: what the person wrote after it is
+    /// still to be answered.
+    pub fn last_reply_seq(&self, workstream_id: &str, up_to_seq: i64) -> Result<i64> {
+        self.read_lock()
+            .prepare_cached("select coalesce(max(seq), 0) from messages where workstream_id = ?1 and main = 1 and sender <> 'user' and seq <= ?2")
+            .map_err(failed)?
+            .query_row(params![workstream_id, up_to_seq], |row| row.get(0))
+            .map_err(failed)
+    }
+
     /// Returns up to `limit` newest main-thread messages in `(after_seq, up_to_seq]`, ordered oldest first.
     pub fn main_messages_between(&self, workstream_id: &str, after_seq: i64, up_to_seq: i64, limit: usize) -> Result<Vec<Message>> {
         if limit == 0 || up_to_seq <= after_seq {
@@ -1238,10 +1282,10 @@ impl Store {
 
     pub fn session_info(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<Option<StoredSession>> {
         self.read_lock()
-            .prepare_cached("select session, roster, last_seq from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3")
+            .prepare_cached("select session, roster, last_seq, since_seq from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3")
             .map_err(failed)?
             .query_row(params![workstream_id, handle, provider.as_str()], |row| {
-                Ok(StoredSession { session: row.get(0)?, roster: row.get(1)?, last_seq: row.get(2)? })
+                Ok(StoredSession { session: row.get(0)?, roster: row.get(1)?, last_seq: row.get(2)?, since_seq: row.get(3)? })
             })
             .optional()
             .map_err(failed)
@@ -1315,6 +1359,18 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps where an agent's session began: the `seq` of the last main message an agent wrote before it.
+    pub fn set_session_since(&self, workstream_id: &str, handle: &str, provider: ProviderId, seq: i64) -> Result<()> {
+        let inner = self.lock();
+        inner
+            .db
+            .prepare_cached("update sessions set since_seq = ?4 where workstream_id = ?1 and handle = ?2 and provider = ?3")
+            .map_err(failed)?
+            .execute(params![workstream_id, handle, provider.as_str(), seq])
+            .map_err(failed)?;
+        Ok(())
+    }
+
     pub fn has_session(&self, workstream_id: &str, handle: &str, provider: ProviderId) -> Result<bool> {
         self.read_lock()
             .prepare_cached("select exists(select 1 from sessions where workstream_id = ?1 and handle = ?2 and provider = ?3)")
@@ -1323,12 +1379,33 @@ impl Store {
             .map_err(failed)
     }
 
-    /// Removes every agent's saved CLI session for a workstream so the next turn starts a fresh conversation.
+    /// Removes every agent's saved CLI session for a workstream so the next turn starts a fresh conversation. With no
+    /// sessions kept, there is no model they are for either.
     pub fn clear_sessions(&self, workstream_id: &str) -> Result<()> {
         let mut inner = self.lock();
         inner.db.prepare_cached("delete from sessions where workstream_id = ?1").map_err(failed)?.execute([workstream_id]).map_err(failed)?;
+        inner.db.prepare_cached("update workstreams set left_model = null where id = ?1").map_err(failed)?.execute([workstream_id]).map_err(failed)?;
         if let Some(cached) = inner.snapshot.as_mut() {
-            Arc::make_mut(cached).lead_sessions.remove(workstream_id);
+            let snap = Arc::make_mut(cached);
+            snap.lead_sessions.remove(workstream_id);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == workstream_id) {
+                ws.left_model = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the model a workstream's sessions are for while its Direct agent sits on another one, or forgets it.
+    pub fn set_left_model(&self, id: &str, model: Option<&str>) -> Result<()> {
+        let mut inner = self.lock();
+        inner.db.prepare_cached("update workstreams set left_model = ?2 where id = ?1").map_err(failed)?.execute(params![id, model]).map_err(failed)?;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.left_model = model.map(str::to_owned);
+            } else {
+                inner.snapshot = None;
+            }
         }
         Ok(())
     }
@@ -1588,6 +1665,24 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+/// Whether `path` is a folder inside `root`: under it by name alone, and not `root` itself. An id that is empty, is
+/// `..` or is a whole path of its own joins to somewhere else, and is not.
+pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rest| {
+        let mut parts = rest.components().peekable();
+        parts.peek().is_some() && parts.all(|part| matches!(part, std::path::Component::Normal(_)))
+    })
+}
+
+/// Removes a folder of Umbratic's own, with all in it: `path`, inside `root`. Every folder the engine removes goes
+/// through here (`scripts/ci/check-architecture.mjs` holds it to that), so whatever led to `path`, nothing outside
+/// what Umbratic keeps for itself is removed.
+pub(crate) fn remove_own_folder(root: &Path, path: &Path) {
+    if is_inside(root, path) {
+        let _ = std::fs::remove_dir_all(path);
+    }
 }
 
 #[cfg(test)]
@@ -1947,7 +2042,68 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v7_to_v8_and_persists_multi_provider_sessions_and_handoffs() {
+    fn only_a_folder_inside_its_own_is_removed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let own = scratch.path().join("data").join("images");
+        let theirs = scratch.path().join("project");
+        for dir in [own.join("w1"), own.join("w2"), theirs.join("src")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("kept"), "kept").unwrap();
+        }
+
+        // What an id that is empty, climbs out or is a path of its own joins to is left alone.
+        for id in ["", ".", "..", "../..", "w1/../..", theirs.to_str().unwrap()] {
+            remove_own_folder(&own, &own.join(id));
+        }
+        remove_own_folder(&own, &own);
+        remove_own_folder(&own, &theirs);
+        for dir in [own.join("w1"), own.join("w2"), theirs.join("src")] {
+            assert!(dir.join("kept").is_file(), "{} was removed", dir.display());
+        }
+
+        remove_own_folder(&own, &own.join("w1"));
+        assert!(!own.join("w1").exists());
+        assert!(own.join("w2").join("kept").is_file());
+
+        // Removing a workstream whose id is no id removes no folder.
+        let store = Store::open(&scratch.path().join("data").join("umbratic.sqlite")).unwrap();
+        store.remove_workstream("").unwrap();
+        store.remove_workstream("..").unwrap();
+        store.remove_workstream(theirs.to_str().unwrap()).unwrap();
+        assert!(own.join("w2").join("kept").is_file());
+        assert!(theirs.join("src").join("kept").is_file());
+    }
+
+    #[test]
+    fn a_direct_session_begun_in_a_copy_of_the_folder_starts_anew() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        drop(Store::open(&db_path).unwrap());
+        {
+            let db = Connection::open(&db_path).unwrap();
+            let team = |mode: &str| {
+                format!(r#"{{"lead":{{"provider":"claude","model":"m","effort":"default"}},"workers":[],"reviewer":null,"access":"auto","mode":"{mode}"}}"#)
+            };
+            db.execute("insert into folders (id, name, path, created_at) values ('f1', 'repo', '/tmp/repo', 1)", []).unwrap();
+            for (id, mode, branch) in [("in-copy", "direct", Some("umbratic/a")), ("in-folder", "direct", None), ("team", "custom", Some("umbratic/b"))] {
+                db.execute(
+                    "insert into workstreams (id, folder_id, name, team, created_at, branch) values (?1, 'f1', ?1, ?2, 1, ?3)",
+                    rusqlite::params![id, team(mode), branch],
+                )
+                .unwrap();
+                db.execute("insert into sessions (workstream_id, handle, provider, session) values (?1, 'lead', 'claude', 's')", [id]).unwrap();
+            }
+            db.execute_batch("pragma user_version = 10;").unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        assert!(!store.has_session("in-copy", LEAD, ProviderId::Claude).unwrap());
+        assert!(store.has_session("in-folder", LEAD, ProviderId::Claude).unwrap());
+        assert!(store.has_session("team", LEAD, ProviderId::Claude).unwrap());
+    }
+
+    #[test]
+    fn migrates_v7_to_now_and_persists_multi_provider_sessions_and_handoffs() {
         let data = tempfile::tempdir().unwrap();
         let db_path = data.path().join("umbratic.sqlite");
         {
@@ -1983,9 +2139,10 @@ mod tests {
         let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(store.workstream("w1").unwrap().session_boundary_seq, 0);
+        assert_eq!(store.workstream("w1").unwrap().left_model, None);
         assert_eq!(
             store.session_info("w1", LEAD, ProviderId::Claude).unwrap(),
-            Some(StoredSession { session: "claude-s1".to_owned(), roster: None, last_seq: 0 })
+            Some(StoredSession { session: "claude-s1".to_owned(), roster: None, last_seq: 0, since_seq: 0 })
         );
 
         store.set_session_with_seq("w1", LEAD, ProviderId::Codex, Some("codex-s1"), "", 5).unwrap();
@@ -1997,9 +2154,26 @@ mod tests {
         store.touch_session_last_seq("w1", LEAD, ProviderId::Codex, 9).unwrap();
         assert_eq!(store.session_info("w1", LEAD, ProviderId::Codex).unwrap().map(|s| s.last_seq), Some(9));
 
+        // Where a session began is kept beside it, and stays as the session goes on.
+        store.set_session_since("w1", LEAD, ProviderId::Codex, 4).unwrap();
+        store.set_session_with_seq("w1", LEAD, ProviderId::Codex, Some("codex-s1"), "", 11).unwrap();
+        assert_eq!(store.session_info("w1", LEAD, ProviderId::Codex).unwrap().map(|s| (s.last_seq, s.since_seq)), Some((11, 4)));
+
         store.set_session("w1", LEAD, ProviderId::Codex, None, "").unwrap();
         assert_eq!(store.session_info("w1", LEAD, ProviderId::Codex).unwrap(), None);
         assert_eq!(store.session_info("w1", LEAD, ProviderId::Claude).unwrap().map(|s| s.session), Some("claude-s1".to_owned()));
+
+        // The model the sessions are for is kept while the agent sits on another, and goes with the sessions.
+        store.set_left_model("w1", Some("claude:opus")).unwrap();
+        assert_eq!(store.workstream("w1").unwrap().left_model.as_deref(), Some("claude:opus"));
+        assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].left_model.as_deref(), Some("claude:opus"));
+        store.set_left_model("w1", None).unwrap();
+        assert_eq!(store.workstream("w1").unwrap().left_model, None);
+        store.set_left_model("w1", Some("claude:opus")).unwrap();
+        store.clear_sessions("w1").unwrap();
+        assert_eq!(store.workstream("w1").unwrap().left_model, None);
+        assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].left_model, None);
+        assert_eq!(store.session_info("w1", LEAD, ProviderId::Claude).unwrap(), None);
 
         store.set_handoff("w1", 7, "summary text", ProviderId::Claude).unwrap();
         let stored_handoff = store.handoff("w1").unwrap().unwrap();

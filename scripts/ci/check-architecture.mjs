@@ -6,6 +6,7 @@
 // - Keyboard shortcuts live in `shortcut-defaults.json` / `shortcuts.ts` and are wired in `App.tsx`
 // - Engine binds only to 127.0.0.1, keeps the launch key out of files/logs/CLI args, and adds no HTTP client crates
 // - CLI execution stays inside `providers.rs` / `providers/extensions.rs`
+// - Engine removes folders only through `remove_own_folder`, and never prunes the person's git worktrees
 // - Updater and release scripts point only to `Potirniche-Carmine/umbratic-releases`
 // - `CHANGELOG.md` and `docs/releases/<version>.md` match the package version
 import {existsSync, readdirSync, readFileSync} from 'node:fs';
@@ -431,6 +432,16 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
           errors.push(`${rel}: Command::new(${arg}) outside providers.rs / providers/extensions.rs.`);
         }
       }
+    }
+
+    // A folder is removed in one place only, `remove_own_folder` in store.rs, which leaves alone any that is not
+    // Umbratic's own. And git is never told to prune worktrees: that forgets the person's own ones too.
+    const removals = prod.split('remove_dir_all').length - 1;
+    if (removals > (rel === 'crates/umbratic-engine/src/store.rs' ? 1 : 0)) {
+      errors.push(`${rel}: remove_dir_all belongs in store.rs's remove_own_folder alone, which removes only Umbratic's own folders.`);
+    }
+    if (/"worktree",\s*"prune"/.test(prod)) {
+      errors.push(`${rel}: git worktree prune also forgets the person's own worktrees; forget only Umbratic's (forget_missing_workspaces).`);
     }
   }
 

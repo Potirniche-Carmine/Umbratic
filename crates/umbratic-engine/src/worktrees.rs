@@ -128,6 +128,25 @@ pub fn team_dir(data_dir: &Path, workstream_id: &str) -> PathBuf {
     seat_dir(data_dir, workstream_id, TEAM_SEAT)
 }
 
+/// Removes a workspace folder of Umbratic's own, and nothing that is not one.
+fn remove_workspace(data_dir: &Path, path: &Path) {
+    crate::store::remove_own_folder(&data_dir.join("worktrees"), path);
+}
+
+/// Has git forget the workspaces of Umbratic's whose folders are gone, so the same place and branch can be used anew.
+/// `git worktree prune` is not used for it: that forgets every worktree whose folder is away, also one of the person's
+/// own on a drive that is not plugged in.
+async fn forget_missing_workspaces(paths: &Paths, repo_root: &Path, data_dir: &Path) {
+    let Ok(listed) = paths.git(repo_root, &["worktree", "list", "--porcelain"]).await else { return };
+    // Git lists a worktree by the path its folder really has, which is not always the one it was made by.
+    let own = [data_dir.join("worktrees"), std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned()).join("worktrees")];
+    for path in listed.stdout.lines().filter_map(|line| line.strip_prefix("worktree ")).map(Path::new) {
+        if own.iter().any(|root| crate::store::is_inside(root, path)) && !path.exists() {
+            let _ = paths.git(repo_root, &["worktree", "remove", "--force", &path.to_string_lossy()]).await;
+        }
+    }
+}
+
 pub fn seat_ref(workstream_id: &str, handle: &str) -> String {
     format!("refs/umbratic/{workstream_id}/{handle}")
 }
@@ -507,10 +526,8 @@ pub async fn ensure_team_worktree(
         }
     }
 
-    let _ = paths.git(&info.root, &["worktree", "prune"]).await;
-    if t_dir.exists() {
-        let _ = std::fs::remove_dir_all(&t_dir);
-    }
+    remove_workspace(data_dir, &t_dir);
+    forget_missing_workspaces(paths, &info.root, data_dir).await;
     let ws_root = workstream_root(data_dir, ws_id);
     std::fs::create_dir_all(&ws_root).map_err(|error| format!("Could not create workspace folder {}: {error}.", ws_root.display()))?;
 
@@ -599,10 +616,8 @@ pub async fn prepare_worker_worktree(
     let seat_state = store.seat_state(ws_id, handle)?;
 
     if !dir.exists() || !is_git_worktree(paths, &dir).await {
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        let _ = paths.git(repo_root, &["worktree", "prune"]).await;
+        remove_workspace(data_dir, &dir);
+        forget_missing_workspaces(paths, repo_root, data_dir).await;
         std::fs::create_dir_all(workstream_root(data_dir, ws_id))
             .map_err(|error| format!("Could not prepare worker workspace: {error}."))?;
         let dir_str = dir.to_string_lossy().into_owned();
@@ -640,10 +655,8 @@ pub async fn prepare_reviewer_worktree(
 ) -> Result<PathBuf, String> {
     let dir = seat_dir(data_dir, ws_id, REVIEWER_SEAT);
     if !dir.exists() || !is_git_worktree(paths, &dir).await {
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        let _ = paths.git(repo_root, &["worktree", "prune"]).await;
+        remove_workspace(data_dir, &dir);
+        forget_missing_workspaces(paths, repo_root, data_dir).await;
         std::fs::create_dir_all(workstream_root(data_dir, ws_id))
             .map_err(|error| format!("Could not prepare reviewer workspace: {error}."))?;
         let dir_str = dir.to_string_lossy().into_owned();
@@ -696,8 +709,28 @@ fn matches_copy_ignored(rel_path: &str, copy_ignored: &[String]) -> bool {
     false
 }
 
-/// Stages and commits working tree changes inside `worktree_dir` (never staging newly added `copy_ignored` files),
-/// completes any resolved `MERGE_HEAD`, and optionally updates hidden `ref_name`.
+/// Whether `rel_path` in `worktree_dir` is a link to somewhere outside it: an absolute one, or a relative one that
+/// climbs out. An agent makes these to borrow the project's own `node_modules`, which an ignore rule for the folder
+/// `node_modules/` does not cover, and in the person's folder such a link would stand where the folder itself is.
+fn links_outside(worktree_dir: &Path, rel_path: &str) -> bool {
+    let Ok(target) = std::fs::read_link(join_rel(worktree_dir, rel_path)) else { return false };
+    if target.is_absolute() {
+        return true;
+    }
+    let mut depth = rel_path.split('/').count() - 1;
+    for part in target.components() {
+        match part {
+            std::path::Component::ParentDir if depth == 0 => return true,
+            std::path::Component::ParentDir => depth -= 1,
+            std::path::Component::Normal(_) => depth += 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Stages and commits working tree changes inside `worktree_dir` (never staging newly added `copy_ignored` files or
+/// links to somewhere outside it), completes any resolved `MERGE_HEAD`, and optionally updates hidden `ref_name`.
 pub async fn snapshot_seat(
     paths: &Paths,
     worktree_dir: &Path,
@@ -710,20 +743,17 @@ pub async fn snapshot_seat(
         return Err(git_err("Could not stage workspace changes", &add));
     }
 
-    if !copy_ignored.is_empty() {
-        let newly_added = paths.git(worktree_dir, &["diff", "--cached", "--name-only", "--diff-filter=A"]).await?;
-        if newly_added.success {
-            let skip: Vec<&str> = newly_added
-                .stdout
-                .lines()
-                .map(str::trim)
-                .filter(|path| !path.is_empty() && matches_copy_ignored(path, copy_ignored))
-                .collect();
-            if !skip.is_empty() {
-                let mut reset_args = vec!["reset", "-q", "HEAD", "--"];
-                reset_args.extend(skip);
-                let _ = paths.git(worktree_dir, &reset_args).await;
-            }
+    let newly_added = paths.git(worktree_dir, &["diff", "--cached", "--name-only", "-z", "--diff-filter=A"]).await?;
+    if newly_added.success {
+        let skip: Vec<&str> = newly_added
+            .stdout
+            .split('\0')
+            .filter(|path| !path.is_empty() && (matches_copy_ignored(path, copy_ignored) || links_outside(worktree_dir, path)))
+            .collect();
+        if !skip.is_empty() {
+            let mut reset_args = vec!["reset", "-q", "HEAD", "--"];
+            reset_args.extend(skip);
+            let _ = paths.git(worktree_dir, &reset_args).await;
         }
     }
 
@@ -1078,6 +1108,10 @@ pub async fn cleanup_workstream(
     };
 
     let ws_root = workstream_root(data_dir, ws_id);
+    // An id that leads anywhere but to a workstream's own folder has no workspaces to remove.
+    if !crate::store::is_inside(&data_dir.join("worktrees"), &ws_root) {
+        return;
+    }
     if ws_root.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&ws_root) {
             for entry in entries.flatten() {
@@ -1086,16 +1120,14 @@ pub async fn cleanup_workstream(
                     let path_str = path.to_string_lossy().into_owned();
                     let _ = paths.git(root, &["worktree", "remove", "--force", &path_str]).await;
                 }
-                if path.exists() {
-                    let _ = std::fs::remove_dir_all(&path);
-                }
+                remove_workspace(data_dir, &path);
             }
         }
-        let _ = std::fs::remove_dir_all(&ws_root);
+        remove_workspace(data_dir, &ws_root);
     }
 
     let Some(root) = repo_root else { return };
-    let _ = paths.git(&root, &["worktree", "prune"]).await;
+    forget_missing_workspaces(paths, &root, data_dir).await;
 
     let ref_prefix = format!("refs/umbratic/{ws_id}/");
     if let Ok(refs_out) = paths.git(&root, &["for-each-ref", "--format=%(refname)", &ref_prefix]).await {
@@ -1310,6 +1342,50 @@ pub async fn branch_diff_stat(paths: &Paths, repo_root: &Path, branch: &str, bas
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// What stands in `repo_root`, tracked by nothing, where merging `branch_ref` into `base_ref` adds a file. Git stops
+/// for the ones it lists as untracked, and replaces the ignored ones (a whole `node_modules`, a `.env`) without a word.
+async fn local_files_in_the_way(paths: &Paths, repo_root: &Path, base_ref: &str, branch_ref: &str) -> Result<Vec<String>, String> {
+    let range = format!("{base_ref}...{branch_ref}");
+    let added = paths.git(repo_root, &["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", &range]).await?;
+    if !added.success {
+        return Err(git_err("Could not list the files these changes add", &added));
+    }
+    let mut standing: Vec<String> = Vec::new();
+    for path in added.stdout.split('\0').filter(|path| !path.is_empty()) {
+        // Down the path, the first thing that is not a plain folder is what the merge would write over.
+        let mut at = String::new();
+        for part in path.split('/') {
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(part);
+            let Ok(meta) = std::fs::symlink_metadata(join_rel(repo_root, &at)) else { break };
+            if meta.is_dir() && at.len() < path.len() {
+                continue;
+            }
+            if !standing.contains(&at) {
+                standing.push(at);
+            }
+            break;
+        }
+    }
+    // What the folder tracks there is git's own to merge.
+    let mut tracked: Vec<String> = Vec::new();
+    for chunk in standing.chunks(200) {
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        let listed = paths.git(repo_root, &args).await?;
+        if !listed.success {
+            return Err(git_err("Could not list the files in your folder", &listed));
+        }
+        tracked.extend(listed.stdout.split('\0').filter(|path| !path.is_empty()).map(str::to_owned));
+    }
+    standing.retain(|path| {
+        !tracked.iter().any(|kept| kept.strip_prefix(path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    });
+    Ok(standing)
+}
+
 /// Applies the workstream branch (`branch`) into the user's starting branch (`base_branch`) inside `repo_root`,
 /// never leaving conflict markers in `repo_root` on failure.
 #[allow(clippy::too_many_arguments)]
@@ -1351,7 +1427,7 @@ pub async fn apply_to_base(
         return Ok(current);
     }
     if sym.stdout.trim() != base_branch {
-        let checkout = paths.git(repo_root, &["checkout", base_branch]).await?;
+        let checkout = paths.git(repo_root, &["checkout", "--no-overwrite-ignore", base_branch]).await?;
         if !checkout.success {
             current.status = LandingStatus::Conflict;
             current.error = Some(format!(
@@ -1365,6 +1441,20 @@ pub async fn apply_to_base(
     if !ref_exists(paths, repo_root, &branch_ref).await? {
         current.status = LandingStatus::Conflict;
         current.error = Some(format!("Branch {branch} was not found in your folder."));
+        return Ok(current);
+    }
+
+    let standing = local_files_in_the_way(paths, repo_root, &base_ref, &branch_ref).await?;
+    if !standing.is_empty() {
+        let more = standing.len().saturating_sub(5);
+        let mut names = standing[..standing.len() - more].join(", ");
+        if more > 0 {
+            names.push_str(&format!(" and {more} more"));
+        }
+        current.status = LandingStatus::Conflict;
+        current.error = Some(format!(
+            "Your folder has local files that would be overwritten by these changes: {names}. Move or save them first, then try Apply again."
+        ));
         return Ok(current);
     }
 
@@ -1810,6 +1900,146 @@ mod tests {
         assert_eq!(applied.status, LandingStatus::AppliedLocal);
         assert_eq!(applied.error, None);
         assert_eq!(std::fs::read_to_string(repo.join("added.txt")).unwrap(), "one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_leaves_out_links_to_outside_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let repo = scratch.path().join("repo");
+        let paths = setup_repo(&repo, "main").await;
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
+        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
+        let ws = store.add_workstream(&folder.id, "Links", &dummy_team(Access::Auto)).unwrap();
+        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Links", None, None, None, Access::Auto, &[]).await.unwrap().unwrap();
+
+        // The agent borrows the project's dependencies: `node_modules/` in .gitignore does not cover a link.
+        symlink(repo.join("node_modules"), wt.team_dir.join("node_modules")).unwrap();
+        std::fs::create_dir_all(wt.team_dir.join("sub")).unwrap();
+        symlink("../../elsewhere", wt.team_dir.join("sub/up")).unwrap();
+        let only_links = snapshot_seat(&paths, &wt.team_dir, None, "links", &[]).await.unwrap();
+        assert!(!only_links.committed);
+
+        // Links that stay inside the workspace are the project's own and are kept.
+        symlink("README.md", wt.team_dir.join("readme-link")).unwrap();
+        symlink("../README.md", wt.team_dir.join("sub/readme-link")).unwrap();
+        assert!(snapshot_seat(&paths, &wt.team_dir, None, "links", &[]).await.unwrap().committed);
+        let listed = paths.git(&wt.team_dir, &["ls-files"]).await.unwrap().stdout;
+        let tracked: Vec<&str> = listed.lines().collect();
+        assert_eq!(tracked, vec![".gitignore", "README.md", "readme-link", "sub/readme-link"]);
+        assert!(wt.team_dir.join("node_modules").is_symlink());
+    }
+
+    #[tokio::test]
+    async fn the_persons_own_worktrees_are_left_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let repo = scratch.path().join("repo");
+        let paths = setup_repo(&repo, "main").await;
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
+        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
+        let ws = store.add_workstream(&folder.id, "Mine", &dummy_team(Access::Auto)).unwrap();
+
+        // The person has two worktrees of their own. One is away, as on a drive that is not plugged in; the other
+        // holds work that is not saved yet.
+        let away = scratch.path().join("away");
+        let here = scratch.path().join("here");
+        assert!(paths.git(&repo, &["worktree", "add", "-b", "away", away.to_str().unwrap()]).await.unwrap().success);
+        assert!(paths.git(&repo, &["worktree", "add", "-b", "here", here.to_str().unwrap()]).await.unwrap().success);
+        std::fs::remove_dir_all(&away).unwrap();
+        std::fs::write(here.join("unsaved.txt"), "mine\n").unwrap();
+        async fn listed(paths: &Paths, repo: &Path) -> String {
+            paths.git(repo, &["worktree", "list", "--porcelain"]).await.unwrap().stdout
+        }
+        let theirs = |list: &str| list.lines().filter(|line| line.starts_with("worktree ") && (line.ends_with("/away") || line.ends_with("/here"))).count();
+
+        // A workspace of Umbratic's whose folder was lost is made anew, and one is removed with its workstream.
+        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Mine", None, None, None, Access::Auto, &[]).await.unwrap().unwrap();
+        std::fs::remove_dir_all(&wt.team_dir).unwrap();
+        let again =
+            ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Mine", Some(&wt.branch), Some(&wt.base_branch), Some(&wt.base_commit), Access::Auto, &[])
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(is_git_worktree(&paths, &again.team_dir).await);
+        assert_eq!(again.branch, wt.branch);
+        prepare_worker_worktree(&paths, &store, &data, &repo, Path::new(""), &ws, "worker-1", &wt.branch, &[]).await.unwrap();
+        assert_eq!(theirs(&listed(&paths, &repo).await), 2);
+
+        cleanup_workstream(&paths, &data, &repo, &ws, Some(&wt.branch), Some(&wt.base_branch)).await;
+        let after = listed(&paths, &repo).await;
+        assert!(!after.contains("/worktrees/"), "{after}");
+        assert_eq!(theirs(&after), 2, "{after}");
+        assert_eq!(std::fs::read_to_string(here.join("unsaved.txt")).unwrap(), "mine\n");
+
+        // An id that leads out of Umbratic's own folder, here to where the person's worktree is, removes nothing.
+        cleanup_workstream(&paths, &data, &repo, scratch.path().to_str().unwrap(), None, None).await;
+        cleanup_workstream(&paths, &data, &repo, "..", None, None).await;
+        cleanup_workstream(&paths, &data, &repo, "", None, None).await;
+        assert_eq!(theirs(&listed(&paths, &repo).await), 2);
+        assert_eq!(std::fs::read_to_string(here.join("unsaved.txt")).unwrap(), "mine\n");
+        assert!(data.join("umbratic.sqlite").is_file());
+    }
+
+    #[tokio::test]
+    async fn apply_keeps_ignored_local_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let repo = scratch.path().join("repo");
+        let paths = setup_repo(&repo, "main").await;
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
+        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
+        let ws = store.add_workstream(&folder.id, "Local", &dummy_team(Access::Auto)).unwrap();
+        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Local", None, None, None, Access::Auto, &[]).await.unwrap().unwrap();
+
+        // The person's folder holds what .gitignore keeps out of git: installed dependencies and a local secret.
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::write(repo.join("node_modules/pkg/index.js"), "installed").unwrap();
+        std::fs::write(repo.join(".env"), "SECRET=mine\n").unwrap();
+
+        // The workstream's branch carries a file at each of those places.
+        std::fs::write(wt.team_dir.join("node_modules"), "a file where the folder is\n").unwrap();
+        std::fs::write(wt.team_dir.join(".env"), "SECRET=theirs\n").unwrap();
+        std::fs::write(wt.team_dir.join("added.txt"), "one\n").unwrap();
+        assert!(paths.git(&wt.team_dir, &["add", "-f", ".env"]).await.unwrap().success);
+        snapshot_seat(&paths, &wt.team_dir, None, "work", &[]).await.unwrap();
+        let summary = landing_summary(&paths, &repo, &wt.branch, &wt.base_branch, &wt.base_commit, "run1").await.unwrap().unwrap();
+        let head = rev_parse(&paths, &repo, "HEAD").await.unwrap();
+
+        let kept = |repo: &Path| {
+            assert_eq!(std::fs::read_to_string(repo.join("node_modules/pkg/index.js")).unwrap(), "installed");
+            assert_eq!(std::fs::read_to_string(repo.join(".env")).unwrap(), "SECRET=mine\n");
+            assert!(!repo.join("added.txt").exists());
+        };
+
+        // A fast-forward would replace both without a word: Apply stops and names them.
+        let stopped = apply_to_base(&paths, &repo, &wt.team_dir, "Local", &wt.branch, &wt.base_branch, &[], summary.clone()).await.unwrap();
+        assert_eq!(stopped.status, LandingStatus::Conflict);
+        let error = stopped.error.as_deref().unwrap();
+        assert!(error.contains("local files") && error.contains("node_modules") && error.contains(".env"), "{error}");
+        assert_eq!(rev_parse(&paths, &repo, "HEAD").await.unwrap(), head);
+        kept(&repo);
+
+        // So would a real merge, once the starting branch has moved on.
+        std::fs::write(repo.join("README.md"), "hello\nagain\n").unwrap();
+        assert!(paths.git(&repo, &["commit", "--no-verify", "-am", "host commit"]).await.unwrap().success);
+        let stopped = apply_to_base(&paths, &repo, &wt.team_dir, "Local", &wt.branch, &wt.base_branch, &[], summary.clone()).await.unwrap();
+        assert_eq!(stopped.status, LandingStatus::Conflict);
+        kept(&repo);
+
+        // With them moved out of the way, the same Apply goes through.
+        std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
+        std::fs::remove_file(repo.join(".env")).unwrap();
+        let applied = apply_to_base(&paths, &repo, &wt.team_dir, "Local", &wt.branch, &wt.base_branch, &[], stopped).await.unwrap();
+        assert_eq!(applied.status, LandingStatus::AppliedLocal);
+        assert_eq!(std::fs::read_to_string(repo.join("added.txt")).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(repo.join(".env")).unwrap(), "SECRET=theirs\n");
     }
 
     #[tokio::test]
