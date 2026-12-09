@@ -1,0 +1,718 @@
+//! Reproducible before/after benchmarks modeling real user-experienced operations in Umbratic:
+//! - Cold startup (`Store::open` + initial `snapshot_data`) on a populated multi-folder database
+//! - Sending a message & lead replying (`post` + sidebar `snapshot_data`)
+//! - Switching workstreams (`open_workstream`)
+//! - Opening & scrolling agent activity logs (`steps_page`)
+//! - Parallel 4-worker step storm with concurrent UI reads
+//! - Direct-mode handoff queries (`main_messages_between`, `last_reply_seq`, `newest_team`)
+//! - Disk footprint after deleting workstreams (SQLite + WAL + SHM bytes)
+//! - App <-> Engine AES-256-GCM WebSocket link sealing/opening
+//! - End-to-end Engine <-> CLI stdout stream parsing + step persistence (mock CLI subprocess)
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use serde_json::json;
+use umbratic_engine::link::Key;
+use umbratic_engine::model::{
+    Access, Author, Auto, MessageKind, ProviderId, Role, Seat, Speed, StepKind, TeamChoice, TeamMode, LEAD, USER,
+};
+use umbratic_engine::providers::{self, Heard, Paths, Turn};
+use umbratic_engine::store::{Draft, Store};
+
+const SETTINGS_KEY: &str = "settings";
+const CURRENT_KEY: &str = "current";
+
+fn fmt_us(d: Duration) -> String {
+    let us = d.as_secs_f64() * 1_000_000.0;
+    if us >= 1_000_000.0 {
+        format!("{:.2} s", us / 1_000_000.0)
+    } else if us >= 1_000.0 {
+        format!("{:.2} ms", us / 1_000.0)
+    } else {
+        format!("{:.1} us", us)
+    }
+}
+
+fn percentile(sorted: &[Duration], p: f64) -> Duration {
+    if sorted.is_empty() {
+        return Duration::ZERO;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn db_disk_bytes(db_path: &Path) -> u64 {
+    let mut total = 0u64;
+    for suffix in ["", "-wal", "-shm"] {
+        let p = if suffix.is_empty() {
+            db_path.to_path_buf()
+        } else {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            os.into()
+        };
+        if let Ok(meta) = fs::metadata(&p) {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+fn sample_team() -> TeamChoice {
+    TeamChoice {
+        lead: Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "high".into() },
+        workers: vec![
+            Seat { provider: ProviderId::Antigravity, model: "gemini-4-hydrogen".into(), effort: "medium".into() },
+            Seat { provider: ProviderId::Codex, model: "gpt-6.2-sol".into(), effort: "medium".into() },
+        ],
+        reviewer: Some(Seat { provider: ProviderId::Codex, model: "gpt-6.2-astra".into(), effort: "high".into() }),
+        access: Access::Auto,
+        auto: Some(Auto { lead: Some(ProviderId::Claude), workers: Some(ProviderId::Antigravity), reviewer: Some(ProviderId::Codex), speed: Speed::Balanced }),
+        mode: Some(TeamMode::Auto),
+        customized: false,
+    }
+}
+
+/// Seeds a realistic power-user database:
+/// - 10 folders, 50 workstreams (5 per folder)
+/// - 20,000 messages (400 per workstream: 25% main, 75% internal tasks/reports/reviews)
+/// - 80,000 steps (1,600 per workstream across 20 runs × 4 agents)
+/// - 100 sessions across workstreams
+/// Uses direct SQL inside a single transaction for fast deterministic fixture setup, then reopens via `Store::open`.
+fn seed_realistic_db(db_path: &Path) -> (Vec<String>, Vec<String>) {
+    // Initialize schema via Store::open first so schema is always current.
+    let store = Store::open(db_path).expect("open empty store");
+    drop(store);
+
+    let conn = Connection::open(db_path).expect("open raw conn");
+    conn.execute_batch("pragma journal_mode = wal; pragma synchronous = normal; pragma foreign_keys = on;")
+        .expect("pragmas");
+    let team_json = serde_json::to_string(&sample_team()).unwrap();
+    let lead_author = serde_json::to_string(&Author {
+        name: "Claude".into(),
+        role: Role::Lead,
+        provider: ProviderId::Claude,
+        model: "opus".into(),
+    })
+    .unwrap();
+    let worker_author = serde_json::to_string(&Author {
+        name: "Antigravity".into(),
+        role: Role::Worker,
+        provider: ProviderId::Antigravity,
+        model: "gemini-4-hydrogen".into(),
+    })
+    .unwrap();
+    let reviewer_author = serde_json::to_string(&Author {
+        name: "Codex".into(),
+        role: Role::Reviewer,
+        provider: ProviderId::Codex,
+        model: "gpt-6.2-astra".into(),
+    })
+    .unwrap();
+
+    let long_reply = "Implemented the requested changes across the storage layer and verified every check passes. ".repeat(16);
+    let long_question = format!("{long_reply}\nQUESTION: Should we also enable incremental cleanup on startup?\n- Yes, keep it automatic (Recommended)\n- No, leave it manual");
+    let tool_detail = "crates/umbratic-engine/src/store.rs -- lines 1..800 with index analysis and query plan verification ".repeat(6);
+    let cmd_output = "running 42 tests\ntest store::tests::steps_page ... ok\ntest result: ok. 42 passed; 0 failed\n".repeat(12);
+
+    let tx = conn.unchecked_transaction().expect("begin tx");
+    let mut folder_ids = Vec::with_capacity(10);
+    let mut ws_ids = Vec::with_capacity(50);
+
+    {
+        let mut ins_folder = tx.prepare("insert into folders (id, name, path, created_at) values (?1, ?2, ?3, ?4)").unwrap();
+        let mut ins_ws = tx
+            .prepare("insert into workstreams (id, folder_id, name, team, read_seq, created_at, draft) values (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+            .unwrap();
+        let mut ins_msg = tx
+            .prepare(
+                "insert into messages (id, workstream_id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, null)",
+            )
+            .unwrap();
+        let mut ins_sess = tx
+            .prepare("insert into sessions (workstream_id, handle, provider, session, roster, last_seq, since_seq) values (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+            .unwrap();
+        let mut ins_step = tx
+            .prepare(
+                "insert into steps (workstream_id, run_id, handle, after_seq, kind, body, detail, at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .unwrap();
+
+        let base_ts: i64 = 1_750_000_000_000;
+        let mut msg_counter = 0u64;
+
+        for f in 0..10 {
+            let fid = format!("folder-{f:02}");
+            ins_folder
+                .execute(rusqlite::params![fid, format!("project-{f}"), format!("/workspace/project-{f}"), base_ts + f as i64])
+                .unwrap();
+            folder_ids.push(fid.clone());
+
+            for w in 0..5 {
+                let idx = f * 5 + w;
+                let wid = format!("ws-{idx:03}");
+                let read_seq = if idx % 3 == 0 { 360 } else { 400 };
+                let draft = if idx % 5 == 0 { Some("WIP follow-up prompt") } else { None };
+                ins_ws
+                    .execute(rusqlite::params![wid, fid, format!("Workstream {idx}"), team_json, read_seq, base_ts + idx as i64, draft])
+                    .unwrap();
+                ws_ids.push(wid.clone());
+
+                // 400 messages per workstream = 50 runs × 8 messages (2 main, 6 internal)
+                for run in 0..50 {
+                    let run_id = format!("run-{idx:03}-{run:03}");
+                    let seq_base = (run * 8) as i64;
+                    let ts = base_ts + (run * 10_000) as i64;
+
+                    // 1. User message (main)
+                    msg_counter += 1;
+                    ins_msg
+                        .execute(rusqlite::params![
+                            format!("m-{msg_counter}"),
+                            wid,
+                            run_id,
+                            seq_base + 1,
+                            USER,
+                            r#"["lead"]"#,
+                            "message",
+                            1,
+                            format!("Please refactor module {run} and add tests."),
+                            Option::<&str>::None,
+                            Option::<&str>::None,
+                            ts
+                        ])
+                        .unwrap();
+
+                    // 2..7. Internal team traffic (task, task, report, review, report, review)
+                    for step_m in 0..6 {
+                        msg_counter += 1;
+                        let (sender, recip, kind, verdict, author) = match step_m {
+                            0 => (LEAD, r#"["worker-1"]"#, "task", None, &lead_author),
+                            1 => (LEAD, r#"["worker-2"]"#, "task", None, &lead_author),
+                            2 => ("worker-1", r#"["reviewer"]"#, "report", None, &worker_author),
+                            3 => ("reviewer", r#"["worker-1"]"#, "review", Some("pass"), &reviewer_author),
+                            4 => ("worker-2", r#"["reviewer"]"#, "report", None, &worker_author),
+                            _ => ("reviewer", r#"["worker-2"]"#, "review", Some("pass"), &reviewer_author),
+                        };
+                        ins_msg
+                            .execute(rusqlite::params![
+                                format!("m-{msg_counter}"),
+                                wid,
+                                run_id,
+                                seq_base + 2 + step_m as i64,
+                                sender,
+                                recip,
+                                kind,
+                                0,
+                                &long_reply,
+                                verdict,
+                                author,
+                                ts + 1000 + step_m as i64 * 100
+                            ])
+                            .unwrap();
+                    }
+
+                    // 8. Lead final reply (main)
+                    msg_counter += 1;
+                    let body = if run == 49 && idx % 4 == 0 { &long_question } else { &long_reply };
+                    ins_msg
+                        .execute(rusqlite::params![
+                            format!("m-{msg_counter}"),
+                            wid,
+                            run_id,
+                            seq_base + 8,
+                            LEAD,
+                            r#"["user"]"#,
+                            "message",
+                            1,
+                            body,
+                            Option::<&str>::None,
+                            &lead_author,
+                            ts + 8000
+                        ])
+                        .unwrap();
+                }
+
+                // 2 sessions per workstream (lead + worker-1)
+                ins_sess
+                    .execute(rusqlite::params![wid, LEAD, "claude", format!("sess-lead-{idx}"), "roster", 400, 0])
+                    .unwrap();
+                ins_sess
+                    .execute(rusqlite::params![wid, "worker-1", "antigravity", format!("sess-w1-{idx}"), "roster", 395, 0])
+                    .unwrap();
+
+                // 1,600 steps per workstream: 20 runs × 4 handles × 20 steps (mix of tool, output, text)
+                for run in 30..50 {
+                    let run_id = format!("run-{idx:03}-{run:03}");
+                    let after_seq = (run * 8 + 1) as i64;
+                    let ts = base_ts + (run * 10_000) as i64;
+                    for handle in [LEAD, "worker-1", "worker-2", "reviewer"] {
+                        for s in 0..20 {
+                            let (kind, body, detail): (&str, &str, Option<&str>) = match s % 3 {
+                                0 => ("tool", "Reading store.rs", Some(tool_detail.as_str())),
+                                1 => ("output", cmd_output.as_str(), None),
+                                _ => ("text", "Analyzing query plans and index selectivity before making edits.", None),
+                            };
+                            ins_step
+                                .execute(rusqlite::params![wid, run_id, handle, after_seq, kind, body, detail, ts + s as i64 * 50])
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Reset user_version to force any summary/index backfill on next Store::open if schema expects it.
+    tx.execute("insert or replace into settings (key, value) values (?1, ?2)", rusqlite::params![CURRENT_KEY, ws_ids[0]])
+        .unwrap();
+    tx.commit().expect("commit seed");
+    // Ensure seeded DB has current summary columns populated if present by running a quick version-12 backfill trigger if needed.
+    // To keep fixture portable across before & after, downgrade user_version to 12 so v13+ migrations backfill naturally!
+    let ver: i64 = conn.query_row("pragma user_version", [], |r| r.get(0)).unwrap();
+    if ver > 12 {
+        conn.execute_batch("pragma user_version = 12;").unwrap();
+    }
+    drop(conn);
+
+    (folder_ids, ws_ids)
+}
+
+fn bench_database() {
+    println!("=== 1. DATABASE BENCHMARKS (10 folders, 50 workstreams, 20,000 messages, 80,000 steps) ===");
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("umbratic.sqlite");
+    let (folder_ids, ws_ids) = seed_realistic_db(&db_path);
+    let initial_bytes = db_disk_bytes(&db_path);
+
+    // 1a. Cold startup: Store::open + first snapshot_data (note: first open after seed may migrate; reopen cleanly to measure steady-state cold startup)
+    let first_open_start = Instant::now();
+    let store = Store::open(&db_path).expect("initial open");
+    let first_open = first_open_start.elapsed();
+    drop(store);
+
+    let mut open_times = Vec::new();
+    let mut cold_snap_times = Vec::new();
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let s = Store::open(&db_path).expect("reopen");
+        open_times.push(t0.elapsed());
+        let t1 = Instant::now();
+        let snap = s.snapshot_data(SETTINGS_KEY, CURRENT_KEY).expect("cold snap");
+        cold_snap_times.push(t1.elapsed());
+        assert_eq!(snap.workstreams.len(), 50);
+    }
+    open_times.sort();
+    cold_snap_times.sort();
+    println!(
+        "  First open (incl. migration if any): {:>10}",
+        fmt_us(first_open)
+    );
+    println!(
+        "  Cold Store::open (p50):              {:>10}",
+        fmt_us(percentile(&open_times, 0.5))
+    );
+    println!(
+        "  Cold snapshot_data (p50):            {:>10}",
+        fmt_us(percentile(&cold_snap_times, 0.5))
+    );
+
+    let store = Arc::new(Store::open(&db_path).expect("open bench store"));
+    let _ = store.snapshot_data(SETTINGS_KEY, CURRENT_KEY).unwrap();
+
+    // 1b. Warm snapshot_data (cache hit)
+    let t0 = Instant::now();
+    for _ in 0..500 {
+        let _ = store.snapshot_data(SETTINGS_KEY, CURRENT_KEY).unwrap();
+    }
+    println!(
+        "  Warm snapshot_data cache hit (avg):  {:>10}",
+        fmt_us(t0.elapsed() / 500)
+    );
+
+    // 1c. User sends message + sidebar snapshot refresh (post + snapshot_data)
+    let mut send_refresh = Vec::with_capacity(50);
+    for i in 0..50 {
+        let ws = &ws_ids[i % ws_ids.len()];
+        let t0 = Instant::now();
+        let _ = store
+            .post(Draft {
+                workstream_id: ws,
+                run_id: "bench-run",
+                from: USER,
+                to: vec![LEAD.into()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "Can you optimize the query plans and add benchmarks?",
+                images: vec![],
+                verdict: None,
+                author: None,
+            })
+            .unwrap();
+        let _ = store.snapshot_data(SETTINGS_KEY, CURRENT_KEY).unwrap();
+        send_refresh.push(t0.elapsed());
+    }
+    send_refresh.sort();
+    println!(
+        "  Send msg + snapshot_data (p50/p95):  {:>10} / {:>10}",
+        fmt_us(percentile(&send_refresh, 0.5)),
+        fmt_us(percentile(&send_refresh, 0.95))
+    );
+
+    // 1d. Lead replies + sidebar snapshot refresh
+    let lead_author = Author { name: "Claude".into(), role: Role::Lead, provider: ProviderId::Claude, model: "opus".into() };
+    let mut reply_refresh = Vec::with_capacity(50);
+    for i in 0..50 {
+        let ws = &ws_ids[i % ws_ids.len()];
+        let t0 = Instant::now();
+        let _ = store
+            .post(Draft {
+                workstream_id: ws,
+                run_id: "bench-run",
+                from: LEAD,
+                to: vec![USER.into()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "Done — all benchmarks are green and latency dropped significantly.",
+                images: vec![],
+                verdict: None,
+                author: Some(lead_author.clone()),
+            })
+            .unwrap();
+        let _ = store.snapshot_data(SETTINGS_KEY, CURRENT_KEY).unwrap();
+        reply_refresh.push(t0.elapsed());
+    }
+    reply_refresh.sort();
+    println!(
+        "  Lead reply + snapshot_data (p50/p95):{:>10} / {:>10}",
+        fmt_us(percentile(&reply_refresh, 0.5)),
+        fmt_us(percentile(&reply_refresh, 0.95))
+    );
+
+    // 1e. Switching workstreams (`open_workstream`, 400+ msgs, clearing unread)
+    let mut switch_times = Vec::with_capacity(50);
+    for ws in &ws_ids {
+        let t0 = Instant::now();
+        let opened = store.open_workstream(ws, CURRENT_KEY, false, true).unwrap();
+        switch_times.push(t0.elapsed());
+        assert!(opened.messages.len() >= 400);
+    }
+    switch_times.sort();
+    println!(
+        "  Switch workstream open (p50/p95):    {:>10} / {:>10}",
+        fmt_us(percentile(&switch_times, 0.5)),
+        fmt_us(percentile(&switch_times, 0.95))
+    );
+
+    // 1f. Opening & paginating agent activity log (`steps_page`)
+    // Seed one heavy run with 2,000 steps for realistic log pagination
+    let heavy_ws = &ws_ids[0];
+    for i in 0..2000 {
+        let _ = store.add_step(heavy_ws, "heavy-run", "worker-1", 400, StepKind::Tool, "Running cargo test", Some("cargo test --workspace")).unwrap();
+        if i % 10 == 0 {
+            let _ = store.add_step(heavy_ws, "heavy-run", "worker-1", 400, StepKind::Output, "test result: ok", None).unwrap();
+        }
+    }
+    let mut step_page_times = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let tail = store.steps_page(heavy_ws, "heavy-run", "worker-1", Some(40), None).unwrap();
+        let earlier = store.steps_page(heavy_ws, "heavy-run", "worker-1", Some(40), Some(tail[0].id)).unwrap();
+        step_page_times.push(t0.elapsed());
+        assert_eq!(tail.len(), 40);
+        assert_eq!(earlier.len(), 40);
+    }
+    step_page_times.sort();
+    println!(
+        "  Agent log tail+prev page (p50/p95):  {:>10} / {:>10}",
+        fmt_us(percentile(&step_page_times, 0.5)),
+        fmt_us(percentile(&step_page_times, 0.95))
+    );
+
+    // 1g. Direct-mode handoff & folder queries (`main_messages_between`, `last_reply_seq`, `newest_team`)
+    let mut handoff_times = Vec::with_capacity(200);
+    for i in 0..200 {
+        let ws = &ws_ids[i % ws_ids.len()];
+        let folder = &folder_ids[i % folder_ids.len()];
+        let t0 = Instant::now();
+        let last_rep = store.last_reply_seq(ws, 390).unwrap();
+        let msgs = store.main_messages_between(ws, 0, last_rep, 24).unwrap();
+        let _ = store.newest_team(folder).unwrap();
+        handoff_times.push(t0.elapsed());
+        assert!(!msgs.is_empty());
+    }
+    handoff_times.sort();
+    println!(
+        "  Handoff + newest_team (p50/p95):     {:>10} / {:>10}",
+        fmt_us(percentile(&handoff_times, 0.5)),
+        fmt_us(percentile(&handoff_times, 0.95))
+    );
+
+    // 1h. Parallel 4-worker step storm (4 × 250 = 1,000 steps) + concurrent UI reads
+    let stop = Arc::new(AtomicBool::new(false));
+    let ui_store = Arc::clone(&store);
+    let ui_stop = Arc::clone(&stop);
+    let ui_ws = ws_ids[1].clone();
+    let ui_heavy = heavy_ws.clone();
+    let ui_thread = thread::spawn(move || {
+        let mut snap_lat = Vec::new();
+        let mut open_lat = Vec::new();
+        while !ui_stop.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            let _ = ui_store.snapshot_data(SETTINGS_KEY, CURRENT_KEY).unwrap();
+            snap_lat.push(t0.elapsed());
+
+            let t1 = Instant::now();
+            let _ = ui_store.open_workstream(&ui_ws, CURRENT_KEY, false, false).unwrap();
+            open_lat.push(t1.elapsed());
+
+            let _ = ui_store.steps_page(&ui_heavy, "heavy-run", "worker-1", Some(40), None).unwrap();
+        }
+        (snap_lat, open_lat)
+    });
+
+    let storm_start = Instant::now();
+    let mut workers = Vec::new();
+    for w in 0..4 {
+        let w_store = Arc::clone(&store);
+        let ws = ws_ids[w + 2].clone();
+        let handle = format!("worker-{}", w + 1);
+        workers.push(thread::spawn(move || {
+            for s in 0..250 {
+                let kind = if s % 2 == 0 { StepKind::Tool } else { StepKind::Output };
+                let detail = (kind == StepKind::Tool).then_some("crates/umbratic-engine/src/engine.rs");
+                let _ = w_store.add_step(&ws, "storm-run", &handle, 400, kind, "Running build check", detail).unwrap();
+            }
+        }));
+    }
+    for w in workers {
+        w.join().unwrap();
+    }
+    let storm_elapsed = storm_start.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    let (mut snap_lat, mut open_lat) = ui_thread.join().unwrap();
+    snap_lat.sort();
+    open_lat.sort();
+    println!(
+        "  4-worker storm (1,000 steps total):  {:>10} ({:.0} steps/s)",
+        fmt_us(storm_elapsed),
+        1000.0 / storm_elapsed.as_secs_f64()
+    );
+    println!(
+        "    Concurrent UI snapshot (p50/p95/max): {:>9} / {:>9} / {:>9} (n={})",
+        fmt_us(percentile(&snap_lat, 0.5)),
+        fmt_us(percentile(&snap_lat, 0.95)),
+        fmt_us(percentile(&snap_lat, 1.0)),
+        snap_lat.len()
+    );
+    println!(
+        "    Concurrent UI open_ws  (p50/p95/max): {:>9} / {:>9} / {:>9} (n={})",
+        fmt_us(percentile(&open_lat, 0.5)),
+        fmt_us(percentile(&open_lat, 0.95)),
+        fmt_us(percentile(&open_lat, 1.0)),
+        open_lat.len()
+    );
+
+    // 1i. Disk footprint before & after deleting half the folders (5 folders = 25 workstreams)
+    let before_del_bytes = db_disk_bytes(&db_path);
+    let del_start = Instant::now();
+    for fid in &folder_ids[..5] {
+        store.remove_folder(fid).unwrap();
+    }
+    let del_elapsed = del_start.elapsed();
+    drop(store);
+    let after_del_bytes = db_disk_bytes(&db_path);
+    println!(
+        "  Delete 5 folders (25 ws, 50% data):  {:>10}",
+        fmt_us(del_elapsed)
+    );
+    println!(
+        "  Disk footprint (seed -> pre-del -> post-del): {:.2} MiB -> {:.2} MiB -> {:.2} MiB",
+        initial_bytes as f64 / (1024.0 * 1024.0),
+        before_del_bytes as f64 / (1024.0 * 1024.0),
+        after_del_bytes as f64 / (1024.0 * 1024.0)
+    );
+}
+
+fn bench_link() {
+    println!("\n=== 2. COMMUNICATION LAYER: AES-256-GCM WEBSOCKET LINK ===");
+    let key = Key::new();
+    let salt_hex = "11".repeat(32);
+    let opening = json!({"umbratic": 1, "salt": salt_hex}).to_string();
+    let (_reply, mut sealer, _opener) = key.accept(&opening).unwrap();
+
+    let small_step = json!({
+        "event": "step",
+        "data": {
+            "id": 12345,
+            "workstreamId": "ws-001",
+            "runId": "run-001",
+            "handle": "worker-1",
+            "after": 400,
+            "kind": "tool",
+            "body": "Reading crates/umbratic-engine/src/store.rs",
+            "detail": "crates/umbratic-engine/src/store.rs",
+            "at": 1750000000000i64
+        }
+    })
+    .to_string();
+
+    let t0 = Instant::now();
+    let mut total_bytes = 0usize;
+    for _ in 0..2_000 {
+        let sealed = sealer.seal(&small_step);
+        total_bytes += sealed.len();
+    }
+    let d_small = t0.elapsed();
+    println!(
+        "  Seal 2,000 step frames:              {:>10} ({:>8}/frame, {:.1} MiB wire)",
+        fmt_us(d_small),
+        fmt_us(d_small / 2_000),
+        total_bytes as f64 / (1024.0 * 1024.0)
+    );
+
+    let large_payload = format!(r#"{{"id":1,"ok":true,"result":{{"messages":"{}"}}}}"#, "x".repeat(64 * 1024));
+    let t1 = Instant::now();
+    for _ in 0..100 {
+        let _ = sealer.seal(&large_payload);
+    }
+    let d_large = t1.elapsed();
+    println!(
+        "  Seal 100 × 64 KiB open payloads:     {:>10} ({:>8}/frame)",
+        fmt_us(d_large),
+        fmt_us(d_large / 100)
+    );
+}
+
+fn bench_cli_stream() {
+    println!("\n=== 3. COMMUNICATION LAYER: ENGINE <-> CLI STREAM + STEP PERSISTENCE ===");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let work_dir = dir.path().join("repo");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // Generate a realistic 2,000-line Claude stream-json payload:
+        // 500 large (24 KiB) `user` tool_result file reads (ignored unless Bash),
+        // 500 `assistant` tool_use (Read/Edit/Bash), 250 `user` Bash outputs, 250 thinking/text, plus system/result.
+        let stream_file = dir.path().join("stream.jsonl");
+        let mut lines = String::with_capacity(16 * 1024 * 1024);
+        lines.push_str(r#"{"type":"system","session_id":"bench-sess-1"}"#);
+        lines.push('\n');
+        let big_file_content = "fn example_code_line(x: usize) -> usize { x + 1 }\n".repeat(480); // ~24 KiB
+        for i in 0..250 {
+            // Read tool_use + big file tool_result (should be skippable when no Bash pending)
+            lines.push_str(&format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"read-{i}","name":"Read","input":{{"file_path":"src/mod_{i}.rs"}}}}]}}}}"#
+            ));
+            lines.push('\n');
+            lines.push_str(&json!({
+                "type": "user",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": format!("read-{i}"), "content": big_file_content}]}
+            }).to_string());
+            lines.push('\n');
+            // Second big Read result
+            lines.push_str(&json!({
+                "type": "user",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": format!("read-extra-{i}"), "content": big_file_content}]}
+            }).to_string());
+            lines.push('\n');
+            // Bash tool_use + command output
+            lines.push_str(&format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"bash-{i}","name":"Bash","input":{{"command":"cargo test --quiet","description":"Running tests"}}}}]}}}}"#
+            ));
+            lines.push('\n');
+            lines.push_str(&format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"bash-{i}","content":"running 12 tests\ntest ok\n"}}]}}}}"#
+            ));
+            lines.push('\n');
+        }
+        lines.push_str(r#"{"type":"result","session_id":"bench-sess-1","result":"All 250 checks completed."}"#);
+        lines.push('\n');
+        fs::write(&stream_file, &lines).unwrap();
+        let stream_mb = lines.len() as f64 / (1024.0 * 1024.0);
+
+        // Mock `claude` script that drains stdin, prints noisy stderr (~512 KiB), and streams stream.jsonl
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = bin_dir.join("claude");
+            let body = format!(
+                "#!/bin/sh\ncat >/dev/null\nhead -c 524288 /dev/zero | tr '\\0' 'x' >&2\ncat \"{}\"\n",
+                stream_file.display()
+            );
+            fs::write(&script, body).unwrap();
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut new_path = std::ffi::OsString::from(&bin_dir);
+        new_path.push(":");
+        new_path.push(&old_path);
+        std::env::set_var("PATH", &new_path);
+
+        let paths = Paths::resolve(false).await;
+        let db_path = dir.path().join("cli-bench.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let folder = store.add_folder("repo", work_dir.to_str().unwrap()).unwrap();
+        let ws = store.add_workstream(&folder.id, "CLI Bench", &sample_team()).unwrap();
+
+        let mut run_times = Vec::new();
+        let mut step_count = 0usize;
+        for iter in 0..3 {
+            let run_id = format!("cli-run-{iter}");
+            let mut persisted = 0usize;
+            let t0 = Instant::now();
+            let turn = Turn {
+                provider: ProviderId::Claude,
+                model: "opus",
+                effort: "default",
+                access: Access::Auto,
+                folder: &work_dir,
+                session: None,
+                prompt: "Benchmark prompt",
+                images: &[],
+                browser: false,
+                browser_mcp_config: None,
+                bridge: None,
+            };
+            let reply = providers::run(&paths, turn, |heard| {
+                if let Heard::Did(batch) = heard {
+                    let count = batch.len();
+                    let _ = store.add_steps_batch(&ws, &run_id, LEAD, 1, batch).unwrap();
+                    persisted += count;
+                }
+            })
+            .await
+            .expect("mock claude run");
+            assert_eq!(reply.text, "All 250 checks completed.");
+            run_times.push(t0.elapsed());
+            step_count = persisted;
+        }
+        run_times.sort();
+        println!(
+            "  Mock Claude turn ({:.1} MiB JSONL, {} steps, p50): {:>10}",
+            stream_mb,
+            step_count,
+            fmt_us(percentile(&run_times, 0.5))
+        );
+    });
+}
+
+fn main() {
+    println!("Umbratic User-Experience Benchmark Suite\n");
+    bench_database();
+    bench_link();
+    bench_cli_stream();
+}

@@ -126,17 +126,20 @@ pub async fn run_bridge() -> Result<(), String> {
     serve_stdio(stdin, stdout, config).await
 }
 
+type BridgeConn = (BufReader<tokio::net::tcp::OwnedReadHalf>, tokio::net::tcp::OwnedWriteHalf);
+
 async fn serve_stdio<R, W>(reader: R, mut writer: W, config: BridgeConfig) -> Result<(), String>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut reader = BufReader::new(reader);
+    let mut conn: Option<BridgeConn> = None;
     loop {
         let Some((payload, content_length)) = read_frame(&mut reader).await? else {
             break;
         };
-        if let Some(reply) = handle_payload(&payload, &config).await {
+        if let Some(reply) = handle_payload(&payload, &config, &mut conn).await {
             write_frame(&mut writer, &reply, content_length).await?;
         }
     }
@@ -250,7 +253,7 @@ async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, reply: &Value, conte
     Ok(())
 }
 
-async fn handle_payload(payload: &str, config: &BridgeConfig) -> Option<Value> {
+async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<BridgeConn>) -> Option<Value> {
     let request: JsonRpcRequest = match serde_json::from_str(payload) {
         Ok(request) => request,
         Err(error) => {
@@ -293,7 +296,7 @@ async fn handle_payload(payload: &str, config: &BridgeConfig) -> Option<Value> {
         "tools/list" => json_result(id, json!({ "tools": tool_definitions() })),
         "tools/call" => match serde_json::from_value::<CallToolParams>(request.params) {
             Ok(params) => {
-                let result = call_tool(params, config).await;
+                let result = call_tool(params, config, conn).await;
                 json_result(id, result)
             }
             Err(error) => json_error(id, -32602, &format!("Invalid tools/call parameters: {error}")),
@@ -393,7 +396,7 @@ fn tool_definitions() -> Value {
     ])
 }
 
-async fn call_tool(params: CallToolParams, config: &BridgeConfig) -> Value {
+async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Option<BridgeConn>) -> Value {
     let BridgeConfig::Ready { port, token } = config else {
         let BridgeConfig::Unavailable(message) = config else {
             return tool_result("Umbratic bridge is unavailable.".to_owned(), true);
@@ -432,38 +435,57 @@ async fn call_tool(params: CallToolParams, config: &BridgeConfig) -> Value {
         }
     };
 
-    match forward_to_engine(*port, &request).await {
+    match forward_to_engine(*port, &request, conn).await {
         Ok(response) => tool_result(response.text, !response.ok),
         Err(error) => tool_result(error, true),
     }
 }
 
-async fn forward_to_engine(port: u16, request: &BridgeRequest) -> Result<BridgeResponse, String> {
-    let address = format!("127.0.0.1:{port}");
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&address))
-        .await
-        .map_err(|_| "Timed out connecting to the Umbratic engine bridge.".to_owned())?
-        .map_err(|error| format!("Could not reach the Umbratic engine bridge: {error}."))?;
-
-    let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
-    line.push('\n');
-    stream
-        .write_all(line.as_bytes())
+async fn send_on_conn(conn: &mut BridgeConn, line: &[u8]) -> Result<BridgeResponse, String> {
+    let (reader, writer) = conn;
+    writer
+        .write_all(line)
         .await
         .map_err(|error| format!("Failed sending request to Umbratic bridge: {error}."))?;
-    stream
+    writer
         .flush()
         .await
         .map_err(|error| format!("Failed flushing request to Umbratic bridge: {error}."))?;
 
-    let mut reader = BufReader::new(stream);
     let mut reply = String::new();
-    let bytes = read_limited_line(&mut reader, &mut reply, MAX_FRAME_BYTES).await?;
+    let bytes = read_limited_line(reader, &mut reply, MAX_FRAME_BYTES).await?;
     if bytes == 0 {
         return Err("Umbratic engine closed the bridge connection before replying.".to_owned());
     }
     serde_json::from_str::<BridgeResponse>(reply.trim())
         .map_err(|error| format!("Invalid reply from Umbratic bridge: {error}."))
+}
+
+async fn forward_to_engine(port: u16, request: &BridgeRequest, conn: &mut Option<BridgeConn>) -> Result<BridgeResponse, String> {
+    let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    line.push('\n');
+
+    // Reuse an existing keep-alive loopback socket when available; if the peer closed it between calls, reconnect once.
+    if let Some(existing) = conn.as_mut() {
+        match send_on_conn(existing, line.as_bytes()).await {
+            Ok(response) => return Ok(response),
+            Err(_) => {
+                *conn = None;
+            }
+        }
+    }
+
+    let address = format!("127.0.0.1:{port}");
+    let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&address))
+        .await
+        .map_err(|_| "Timed out connecting to the Umbratic engine bridge.".to_owned())?
+        .map_err(|error| format!("Could not reach the Umbratic engine bridge: {error}."))?;
+    let _ = stream.set_nodelay(true);
+    let (read_half, write_half) = stream.into_split();
+    let mut fresh: BridgeConn = (BufReader::new(read_half), write_half);
+    let response = send_on_conn(&mut fresh, line.as_bytes()).await?;
+    *conn = Some(fresh);
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -645,5 +667,65 @@ mod tests {
                 && agents[0].read_only
                 && agents[0].label.as_deref() == Some("Audit")
         ));
+    }
+
+    #[tokio::test]
+    async fn reuses_keep_alive_connection_across_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        // Accept ONLY ONE TCP connection and serve 3 sequential JSONL requests on it.
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("single accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = TokioBufReader::new(read_half);
+            let mut handled = 0usize;
+            for _ in 0..3 {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.expect("read line");
+                if n == 0 {
+                    break;
+                }
+                let _req: BridgeRequest = serde_json::from_str(line.trim()).expect("BridgeRequest");
+                handled += 1;
+                let mut out = serde_json::to_string(&BridgeResponse {
+                    ok: true,
+                    text: format!("call-{handled}"),
+                })
+                .expect("json");
+                out.push('\n');
+                write_half.write_all(out.as_bytes()).await.expect("write");
+                write_half.flush().await.expect("flush");
+            }
+            handled
+        });
+
+        let input = (1..=3)
+            .map(|id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "umbratic_list_providers", "arguments": {} }
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let replies = roundtrip_ndjson(
+            &input,
+            BridgeConfig::Ready {
+                port,
+                token: "keep-alive-token".into(),
+            },
+        )
+        .await;
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["result"]["content"][0]["text"], "call-1");
+        assert_eq!(replies[1]["result"]["content"][0]["text"], "call-2");
+        assert_eq!(replies[2]["result"]["content"][0]["text"], "call-3");
+        assert_eq!(server.await.expect("server join"), 3);
     }
 }

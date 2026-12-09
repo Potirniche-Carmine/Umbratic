@@ -236,7 +236,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     body = <>
       <Group><View style={styles.padded}><UpdateSettings version={version} working={working} /></View></Group>
       <Group>
-        <Row label="Check for updates automatically" caption="Umbratic looks for a new version of itself and of the coding agents when it opens, then every five hours." last>
+        <Row label="Check for updates automatically" caption="Umbratic looks for a new version of itself and of the coding agents when it opens, then every ten hours." last>
           <Switch label="Check for updates automatically" value={settings.checkUpdates} onChange={checkUpdates => onSet({checkUpdates})} />
         </Row>
       </Group>

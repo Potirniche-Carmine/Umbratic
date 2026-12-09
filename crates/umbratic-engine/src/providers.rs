@@ -118,6 +118,8 @@ pub fn sign_in_arguments(id: ProviderId) -> Option<&'static [&'static str]> {
 pub struct Paths {
     ask_shell: bool,
     places: RwLock<Places>,
+    /// Cached `command -> resolved path` lookups, cleared whenever `look_again` refreshes PATH.
+    resolved: RwLock<std::collections::HashMap<String, Option<PathBuf>>>,
 }
 
 struct Places {
@@ -140,13 +142,18 @@ pub struct GitOutput {
 
 impl Paths {
     pub async fn resolve(ask_shell: bool) -> Paths {
-        Paths { ask_shell, places: RwLock::new(Self::places(ask_shell).await) }
+        Paths {
+            ask_shell,
+            places: RwLock::new(Self::places(ask_shell).await),
+            resolved: RwLock::new(std::collections::HashMap::new()),
+        }
     }
 
     /// Asks again where commands are: an installer may have added a place to the person's PATH.
     pub async fn look_again(&self) {
         let places = Self::places(self.ask_shell).await;
         *self.places.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = places;
+        self.resolved.write().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     }
 
     async fn places(ask_shell: bool) -> Places {
@@ -175,9 +182,20 @@ impl Paths {
     }
 
     pub fn find(&self, command: &str) -> Option<PathBuf> {
+        if let Some(Some(path)) = self.resolved.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(command) {
+            if path.is_file() {
+                return Some(path.clone());
+            }
+        }
         let names: Vec<String> = if cfg!(windows) { vec![format!("{command}.exe"), format!("{command}.cmd")] } else { vec![command.to_owned()] };
-        let places = self.places.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        places.directories.iter().flat_map(|directory| names.iter().map(move |name| directory.join(name))).find(|file| file.is_file())
+        let found = {
+            let places = self.places.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            places.directories.iter().flat_map(|directory| names.iter().map(move |name| directory.join(name))).find(|file| file.is_file())
+        };
+        if found.is_some() {
+            self.resolved.write().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(command.to_owned(), found.clone());
+        }
+        found
     }
 
     fn command(&self, program: &Path) -> Command {
@@ -940,8 +958,8 @@ pub struct TurnUsage {
 pub enum Heard {
     /// A few words on what the agent is doing.
     Doing(String),
-    /// Something the agent did, for its log.
-    Did(Did),
+    /// One or more things the agent did, batched for its log.
+    Did(Vec<Did>),
     /// How much of the account's usage limits is used.
     Limits(Vec<Limit>),
     /// Live context window and cache-hit token usage reported during or after a model call.
@@ -1322,12 +1340,20 @@ struct Progress {
 const OUTPUT: usize = 4000;
 /// The most that is kept of what a tool was given.
 const DETAIL: usize = 2000;
+/// The most of an intermediate text step kept in the activity log (prevents megabyte commentary dumps from bloating SQLite).
+const TEXT_STEP_CAP: usize = 8000;
 
 impl Progress {
     fn wrote(&mut self, text: &str) {
-        if !text.trim().is_empty() {
-            self.did.push(Did { kind: StepKind::Text, body: text.trim().to_owned(), detail: None });
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
         }
+        let body = match trimmed.char_indices().nth(TEXT_STEP_CAP) {
+            Some((end, _)) => format!("{}…", &trimmed[..end]),
+            None => trimmed.to_owned(),
+        };
+        self.did.push(Did { kind: StepKind::Text, body, detail: None });
     }
 
     /// A tool the agent used: `doing` is the few words shown as it works, `given` the whole of what the tool got, with
@@ -2028,9 +2054,51 @@ fn turn_command(paths: &Paths, program: &Path, provider: ProviderId) -> Command 
     command
 }
 
-/// Runs one turn to its end. `heard` gets what the agent is doing as it goes, each thing it did, and what its CLI says of
-/// its limits.
+/// Maximum bytes retained from a CLI's stderr stream (only the tail is ever surfaced in error diagnostics).
+const STDERR_TAIL_BYTES: usize = 16 * 1024;
+/// Maximum ready steps coalesced into one `Heard::Did` batch while additional buffered stdout bytes await reading.
+const MAX_STEP_BATCH: usize = 32;
+/// Read buffer size for CLI stdout JSONL streams (reduces `read()` syscalls on verbose streams).
+const STDOUT_BUF_BYTES: usize = 64 * 1024;
+
+async fn read_stderr_tail<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String {
+    let mut ring = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if n >= STDERR_TAIL_BYTES {
+                    ring.clear();
+                    ring.extend_from_slice(&chunk[n - STDERR_TAIL_BYTES..n]);
+                } else {
+                    if ring.len() + n > STDERR_TAIL_BYTES {
+                        let drop_n = ring.len() + n - STDERR_TAIL_BYTES;
+                        ring.drain(..drop_n);
+                    }
+                    ring.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&ring).into_owned()
+}
+
+/// Fast-skips Claude Code `user` lines (often 20–500 KiB file-read `tool_result` JSON) when no Bash/PowerShell
+/// command output is pending, avoiding full `serde_json::Value` DOM construction on ignored payloads.
+#[inline]
+fn is_skippable_claude_user_line(trimmed: &str, commands_empty: bool) -> bool {
+    if !commands_empty {
+        return false;
+    }
+    let rest = trimmed.trim_start_matches('{').trim_start();
+    rest.starts_with(r#""type":"user""#) || rest.starts_with(r#""type": "user""#)
+}
+
+/// Runs one turn to its end. `heard` gets what the agent is doing as it goes, batched things it did, and what its CLI
+/// says of its limits.
 pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) -> Result<Reply, String> {
+    let started = std::time::Instant::now();
     let facts = facts(turn.provider);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
     if !turn.folder.is_dir() {
@@ -2056,25 +2124,51 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let mut child = command.spawn().map_err(|error| format!("{} could not be started: {error}.", facts.name))?;
     let running = Running::of(&child);
 
-    if let (Some(mut stdin), Some(payload)) = (child.stdin.take(), stdin_payload) {
-        // A CLI that exits before reading its prompt says why on its own; that is what gets reported.
-        let _ = stdin.write_all(payload.as_bytes()).await;
-    }
-    let mut complaints = child.stderr.take().expect("stderr is piped");
-    let complaints = tokio::spawn(async move {
-        let mut text = String::new();
-        let _ = complaints.read_to_string(&mut text).await;
-        text
-    });
+    // Feed stdin concurrently so large payloads (e.g. pasted screenshots) can never deadlock against child stdout/stderr.
+    let stdin_task = match (child.stdin.take(), stdin_payload) {
+        (Some(mut stdin), Some(payload)) => Some(tokio::spawn(async move {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        })),
+        _ => None,
+    };
+    let complaints = tokio::spawn(read_stderr_tail(child.stderr.take().expect("stderr is piped")));
 
     let mut progress = Progress { folder: turn.folder.to_owned(), model: turn.model.to_owned(), ..Progress::default() };
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
-        if let Some(doing) = read(turn.provider, &event, &mut progress) {
-            heard(Heard::Doing(doing));
+    let mut reader = BufReader::with_capacity(STDOUT_BUF_BYTES, child.stdout.take().expect("stdout is piped"));
+    let mut line = String::with_capacity(4096);
+    let mut pending_did: Vec<Did> = Vec::new();
+    let mut last_doing: Option<String> = None;
+
+    loop {
+        line.clear();
+        let bytes = match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let _ = bytes;
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
         }
-        progress.ready().into_iter().for_each(|did| heard(Heard::Did(did)));
+        if turn.provider == ProviderId::Claude && is_skippable_claude_user_line(trimmed, progress.commands.is_empty()) {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(trimmed) else { continue };
+        if let Some(doing) = read(turn.provider, &event, &mut progress) {
+            if last_doing.as_deref() != Some(doing.as_str()) {
+                last_doing = Some(doing.clone());
+                heard(Heard::Doing(doing));
+            }
+        }
+        let ready = progress.ready();
+        if !ready.is_empty() {
+            pending_did.extend(ready);
+        }
+        // Flush immediately when no additional bytes are already buffered (0ms live latency) or when batch hits cap.
+        if !pending_did.is_empty() && (reader.buffer().is_empty() || pending_did.len() >= MAX_STEP_BATCH) {
+            heard(Heard::Did(std::mem::take(&mut pending_did)));
+        }
         if let Some(limits) = progress.limits.take() {
             heard(Heard::Limits(limits));
         }
@@ -2082,10 +2176,26 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             heard(Heard::Usage(usage));
         }
     }
-    progress.rest().into_iter().for_each(|did| heard(Heard::Did(did)));
+    let rest = progress.rest();
+    if !rest.is_empty() {
+        pending_did.extend(rest);
+    }
+    if !pending_did.is_empty() {
+        heard(Heard::Did(pending_did));
+    }
+    if let Some(task) = stdin_task {
+        let _ = task.await;
+    }
     let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
     running.ended();
     let complaints = complaints.await.unwrap_or_default();
+    crate::log_debug!(
+        "providers",
+        "turn finished: provider={} exit={:?} elapsed_ms={}",
+        turn.provider.as_str(),
+        status.code(),
+        started.elapsed().as_millis()
+    );
 
     if let Some(error) = progress.error {
         return Err(format!("{} could not finish its turn: {}", facts.name, clip_end(&error)));
@@ -2125,24 +2235,36 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             command.process_group(0);
             let mut child = command.spawn().map_err(|error| format!("{} could not start compaction: {error}.", facts.name))?;
             let running = Running::of(&child);
-            if let (Some(mut stdin), Some(payload)) = (child.stdin.take(), stdin_payload) {
-                let _ = stdin.write_all(payload.as_bytes()).await;
-            }
-            let mut complaints = child.stderr.take().expect("stderr is piped");
-            let complaints = tokio::spawn(async move {
-                let mut text = String::new();
-                let _ = complaints.read_to_string(&mut text).await;
-                text
-            });
+            let stdin_task = match (child.stdin.take(), stdin_payload) {
+                (Some(mut stdin), Some(payload)) => Some(tokio::spawn(async move {
+                    let _ = stdin.write_all(payload.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                })),
+                _ => None,
+            };
+            let complaints = tokio::spawn(read_stderr_tail(child.stderr.take().expect("stderr is piped")));
             let mut progress = Progress { folder: folder.to_owned(), model: model.to_owned(), ..Progress::default() };
-            let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+            let mut reader = BufReader::with_capacity(STDOUT_BUF_BYTES, child.stdout.take().expect("stdout is piped"));
+            let mut line = String::with_capacity(2048);
             let drain = async {
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with('{') {
+                        continue;
+                    }
+                    let Ok(event) = serde_json::from_str::<Value>(trimmed) else { continue };
                     read(provider, &event, &mut progress);
                 }
             };
             tokio::time::timeout(COMPACT_TIMEOUT, drain).await.map_err(|_| format!("{} took too long to compact.", facts.name))?;
+            if let Some(task) = stdin_task {
+                let _ = task.await;
+            }
             let status = child.wait().await.map_err(|error| format!("{} stopped while compacting: {error}.", facts.name))?;
             running.ended();
             let complaints = complaints.await.unwrap_or_default();

@@ -126,11 +126,11 @@ static NSString *DownloadURL(NSString *tag) {
   NSString *version=UMUpdateVersion(tag); Check(umbratic::updates::newerStableVersion(tag.UTF8String,InstalledVersion().UTF8String?:""),"This update is not newer than the installed app. Check for updates again.");
   [_lock lock]; if(_working) { [_lock unlock]; throw std::runtime_error("An update is already in progress."); } _working=YES; [_lock unlock];
   int lockFD=open(Path(_root,@"updates/operation.lock").fileSystemRepresentation,O_CREAT|O_RDWR|O_NOFOLLOW,0600);
-  if(lockFD<0 || flock(lockFD,LOCK_EX|LOCK_NB)!=0) { if(lockFD>=0) close(lockFD); _working=NO; throw std::runtime_error("Another Umbratic window is updating. Try again after it finishes."); }
+  if(lockFD<0 || flock(lockFD,LOCK_EX|LOCK_NB)!=0) { if(lockFD>=0) close(lockFD); [_lock lock]; _working=NO; [_lock unlock]; throw std::runtime_error("Another Umbratic window is updating. Try again after it finishes."); }
   RemoveStaleUpdates(Path(_root,@"updates"));
   NSString *root=_root,*statePath=_statePath,*directory=Path(Path(root,@"updates"),NSUUID.UUID.UUIDString.lowercaseString);
   try { UMCreatePrivateDirectory(directory); UMWriteUpdatePlist(@{@"status":@"downloading",@"version":version,@"progress":@0,@"directory":directory,@"process":UMUpdateProcessIdentity(getpid())},statePath); }
-  catch(...) { close(lockFD); _working=NO; throw; }
+  catch(...) { close(lockFD); [_lock lock]; _working=NO; [_lock unlock]; throw; }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ @autoreleasepool {
     try {
       NSString *encoded=[tag stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];

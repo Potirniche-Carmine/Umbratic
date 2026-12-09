@@ -81,6 +81,80 @@ impl AsRef<str> for BroadcastEvent {
     }
 }
 
+/// Tracks which `(workstream_id, run_id, handle)` agent logs connected windows currently have open.
+/// Lets `emit_step` skip JSON serialization and broadcast channel traffic when nobody is watching that log.
+#[derive(Default)]
+struct StepWatchers {
+    /// Total active server connections registered via `register_step_watcher`.
+    registered: usize,
+    /// Connections that have not sent `steps.watch` yet (legacy wildcard listeners).
+    wildcard: usize,
+    /// Active refcounts per watched `(workstream_id, run_id, handle)`.
+    targets: HashMap<(String, String, String), usize>,
+}
+
+/// RAII guard for one WebSocket connection's `steps.watch` subscription.
+pub struct StepWatchGuard {
+    watchers: Arc<Mutex<StepWatchers>>,
+    current: Option<Vec<(String, String, String)>>,
+}
+
+impl StepWatchGuard {
+    /// Updates this connection's watched step targets (`None` = wildcard, `Some(list)` = explicit filter).
+    pub fn set(&mut self, next: Option<&[(String, String, String)]>) {
+        let mut watchers = held(&self.watchers);
+        match self.current.take() {
+            None => watchers.wildcard = watchers.wildcard.saturating_sub(1),
+            Some(old) => {
+                for target in old {
+                    if let Some(count) = watchers.targets.get_mut(&target) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            watchers.targets.remove(&target);
+                        }
+                    }
+                }
+            }
+        }
+        match next {
+            None => {
+                watchers.wildcard += 1;
+                self.current = None;
+            }
+            Some(targets) => {
+                let mut deduped = Vec::with_capacity(targets.len());
+                for target in targets {
+                    if !deduped.contains(target) {
+                        *watchers.targets.entry(target.clone()).or_insert(0) += 1;
+                        deduped.push(target.clone());
+                    }
+                }
+                self.current = Some(deduped);
+            }
+        }
+    }
+}
+
+impl Drop for StepWatchGuard {
+    fn drop(&mut self) {
+        let mut watchers = held(&self.watchers);
+        watchers.registered = watchers.registered.saturating_sub(1);
+        match self.current.take() {
+            None => watchers.wildcard = watchers.wildcard.saturating_sub(1),
+            Some(old) => {
+                for target in old {
+                    if let Some(count) = watchers.targets.get_mut(&target) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            watchers.targets.remove(&target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct Engine {
     /// The data folder: the one place Umbratic keeps anything.
     data_dir: PathBuf,
@@ -96,6 +170,8 @@ pub struct Engine {
     /// The newest version of each CLI, as its maker last said.
     newest: Mutex<HashMap<ProviderId, String>>,
     events: broadcast::Sender<BroadcastEvent>,
+    /// Active `steps.watch` subscriptions across connected WebSocket windows.
+    step_watchers: Arc<Mutex<StepWatchers>>,
     /// The run of each workstream whose team is at work.
     runs: Mutex<HashMap<String, Run>>,
     /// What each working agent is doing.
@@ -336,6 +412,10 @@ impl Engine {
         std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
         only_mine(data);
         let store = Store::open(&data.join("umbratic.sqlite"))?;
+        let cleaned = store.cleanup_orphans(data);
+        if cleaned > 0 {
+            crate::log_debug!("engine", "removed {cleaned} orphaned attachment/worktree folder(s) on startup");
+        }
         let connected_providers: HashSet<ProviderId> = store
             .setting(CONNECTED_PROVIDERS)?
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -350,7 +430,8 @@ impl Engine {
             providers: Mutex::new(Vec::new()),
             connected_providers: Mutex::new(connected_providers),
             newest: Mutex::default(),
-            events: broadcast::channel(256).0,
+            events: broadcast::channel(1024).0,
+            step_watchers: Arc::new(Mutex::default()),
             runs: Mutex::default(),
             activity: Mutex::default(),
             turns: Mutex::default(),
@@ -372,6 +453,11 @@ impl Engine {
             reviewer_locks: Mutex::default(),
             repo_locks: Mutex::default(),
         }))
+    }
+
+    /// Gracefully flushes SQLite WAL and runs `PRAGMA optimize` before process exit or update restart.
+    pub fn shutdown(&self) {
+        self.store.close_cleanly();
     }
 
     /// Gently preloads each CLI's extensions and looks for newer versions in the background without competing with
@@ -464,6 +550,19 @@ impl Engine {
         self.events.subscribe()
     }
 
+    /// Registers a WebSocket connection so `emit_step` can skip JSON serialization & broadcast when no window watches a log.
+    pub fn register_step_watcher(&self) -> StepWatchGuard {
+        {
+            let mut watchers = held(&self.step_watchers);
+            watchers.registered += 1;
+            watchers.wildcard += 1;
+        }
+        StepWatchGuard {
+            watchers: Arc::clone(&self.step_watchers),
+            current: None,
+        }
+    }
+
     fn emit_tagged<T: Serialize>(&self, event: &str, data: &T, step: Option<(String, String, String)>) {
         // Nobody listening is not an error: the windows may all be closed while a team works.
         if self.events.receiver_count() == 0 {
@@ -484,7 +583,20 @@ impl Engine {
     }
 
     fn emit_step(&self, step: &crate::model::Step) {
-        self.emit_tagged("step", step, Some((step.workstream_id.clone(), step.run_id.clone(), step.handle.clone())));
+        let receivers = self.events.receiver_count();
+        if receivers == 0 {
+            return;
+        }
+        let target = (step.workstream_id.clone(), step.run_id.clone(), step.handle.clone());
+        {
+            let watchers = held(&self.step_watchers);
+            // If every active receiver is a registered WebSocket client (none are unregistered test subscribers),
+            // skip JSON serialization and broadcast completely unless at least one window is watching this log.
+            if receivers <= watchers.registered && watchers.wildcard == 0 && !watchers.targets.contains_key(&target) {
+                return;
+            }
+        }
+        self.emit_tagged("step", step, Some(target));
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
@@ -662,7 +774,7 @@ impl Engine {
 
     fn settings(&self) -> Answer<Settings> {
         // Settings kept by a newer version that this one cannot read fall back to the shipped ones.
-        Ok(self.store.setting(SETTINGS)?.and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default())
+        self.store.cached_settings(SETTINGS)
     }
 
     /// The saved theme read straight from SQLite on startup so the native host paints the right surface on frame 0.
@@ -811,10 +923,16 @@ impl Engine {
                 let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
                 let path: String = given(params, "path")?;
                 if let Some(ws_id) = params.get("workstreamId").and_then(Value::as_str) {
-                    let isolated = self.settings().map(|settings| settings.worktrees).unwrap_or(true);
-                    if isolated
-                        && self.store.workstream(ws_id).is_ok_and(|ws| ws.folder_id == folder.id && ws.team.resolved_mode() != TeamMode::Direct)
-                        && worktrees::team_dir(&self.data_dir, ws_id).is_dir()
+                    if worktrees::team_dir(&self.data_dir, ws_id).is_dir()
+                        && self.settings().map(|settings| settings.worktrees).unwrap_or(true)
+                        && self
+                            .store
+                            .snapshot_data(SETTINGS, CURRENT)
+                            .ok()
+                            .and_then(|snap| snap.workstreams.iter().find(|ws| ws.id == ws_id).map(|ws| ws.folder_id == folder.id && ws.team.resolved_mode() != TeamMode::Direct))
+                            .unwrap_or_else(|| {
+                                self.store.workstream(ws_id).is_ok_and(|ws| ws.folder_id == folder.id && ws.team.resolved_mode() != TeamMode::Direct)
+                            })
                     {
                         let paths = self.ready().await;
                         if let Some(team_cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, Path::new(&folder.path), ws_id).await {
@@ -1034,11 +1152,12 @@ impl Engine {
                     return Err("Wait for the team to finish before changing the team.".to_owned());
                 }
                 let mut team: TeamChoice = given(params, "team")?;
-                let kept = self.store.workstream_team(&id)?;
+                let stored = self.store.workstream(&id)?;
+                let kept = stored.team;
                 let prev_mode = kept.resolved_mode();
                 let next_mode = team.resolved_mode();
                 let prev_model = self.seat_model(&kept.lead);
-                let left_model = self.store.workstream(&id)?.left_model;
+                let left_model = stored.left_model;
                 let kept_repairable = kept.workers.is_empty() || prev_mode == TeamMode::Direct || (prev_mode == TeamMode::Auto && kept.customized);
                 match (prev_mode, next_mode) {
                     // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
@@ -1539,13 +1658,26 @@ impl Engine {
             tokio::time::sleep(wait).await;
             held(&engine.asked).insert(id, (Some(Instant::now()), false));
             let (account, limits) = providers::account(id, engine.paths()).await;
-            if let Some(limits) = limits {
-                engine.limits(id, limits, true);
+            let mut changed = false;
+            {
+                let mut providers = held(&engine.providers);
+                if let Some(known) = providers.iter_mut().find(|known| known.id == id && known.signed_in) {
+                    if let Some(mut next_limits) = limits {
+                        next_limits.sort_by(|a, b| (a.label.is_some(), a.minutes, a.label.as_deref()).cmp(&(b.label.is_some(), b.minutes, b.label.as_deref())));
+                        if known.limits != next_limits {
+                            known.limits = next_limits;
+                            changed = true;
+                        }
+                    }
+                    // A CLI that could not say this time is still signed in as it last said.
+                    if account.is_some() && known.account != account {
+                        known.account = account;
+                        changed = true;
+                    }
+                }
             }
-            // A CLI that could not say this time is still signed in as it last said.
-            let news = account.is_some() && held(&engine.providers).iter().any(|known| known.id == id && known.signed_in && known.account != account);
-            if news {
-                engine.provider(id, |known| known.account = account);
+            if changed {
+                engine.changed();
             }
         });
     }
@@ -1846,9 +1978,11 @@ impl Engine {
         let mut runs = held(&self.runs);
         let waiting = runs.get_mut(workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
         if waiting.is_empty() {
-            runs.remove(workstream_id);
+            let finished = runs.remove(workstream_id);
             drop(runs);
             held(&self.bridge_grants).retain(|_, grant| grant.context.workstream_id != workstream_id);
+            let keep_run = finished.as_ref().map(|run| run.id.as_str());
+            let _ = self.store.prune_steps(workstream_id, keep_run, 4_000);
         }
         waiting
     }
@@ -3078,11 +3212,12 @@ impl Engine {
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
-                Heard::Did(did) => {
+                Heard::Did(batch) => {
                     // A workstream removed while its team worked has nowhere to keep this.
-                    let kept = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, after, did.kind, &did.body, did.detail.as_deref());
-                    if let Ok(step) = kept {
-                        self.emit_step(&step);
+                    if let Ok(steps) = self.store.add_steps_batch(&context.workstream_id, &context.run_id, &agent.handle, after, batch) {
+                        for step in &steps {
+                            self.emit_step(step);
+                        }
                     }
                 }
                 Heard::Limits(limits) => {
@@ -3274,6 +3409,7 @@ impl Engine {
                 tokio::spawn(async move {
                     loop {
                         let Ok((stream, _)) = listener.accept().await else { break };
+                        let _ = stream.set_nodelay(true);
                         let Some(engine) = weak.upgrade() else { break };
                         tokio::spawn(async move {
                             engine.handle_bridge_connection(stream).await;
@@ -3317,65 +3453,75 @@ impl Engine {
 
     async fn handle_bridge_connection(self: Arc<Self>, stream: tokio::net::TcpStream) {
         const MAX_BRIDGE_LINE: usize = 2 * 1024 * 1024;
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = tokio::io::BufReader::new(read_half);
-        let line = match tokio::time::timeout(Duration::from_secs(10), Self::read_bridge_line(&mut reader, MAX_BRIDGE_LINE)).await {
-            Ok(Ok(Some(line))) => line,
-            Ok(Ok(None)) => return,
-            Ok(Err(error)) => {
-                let _ = Self::write_bridge_reply(&mut write_half, &crate::mcp::BridgeResponse { ok: false, text: error }).await;
+        let mut handled_any = false;
+        loop {
+            let timeout = if handled_any { IDLE_TIMEOUT } else { Duration::from_secs(10) };
+            let line = match tokio::time::timeout(timeout, Self::read_bridge_line(&mut reader, MAX_BRIDGE_LINE)).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    let _ = Self::write_bridge_reply(&mut write_half, &crate::mcp::BridgeResponse { ok: false, text: error }).await;
+                    return;
+                }
+                Err(_) => {
+                    if !handled_any {
+                        let _ = Self::write_bridge_reply(
+                            &mut write_half,
+                            &crate::mcp::BridgeResponse {
+                                ok: false,
+                                text: "Timed out waiting for bridge request.".to_owned(),
+                            },
+                        )
+                        .await;
+                    }
+                    return;
+                }
+            };
+            handled_any = true;
+
+            let request: crate::mcp::BridgeRequest = match serde_json::from_str(&line) {
+                Ok(request) => request,
+                Err(error) => {
+                    let _ = Self::write_bridge_reply(
+                        &mut write_half,
+                        &crate::mcp::BridgeResponse {
+                            ok: false,
+                            text: format!("Invalid bridge request: {error}."),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            let presented_token = match &request {
+                crate::mcp::BridgeRequest::ListProviders { token } | crate::mcp::BridgeRequest::SpawnAgents { token, .. } => token.as_str(),
+            };
+            let grant = {
+                let grants = held(&self.bridge_grants);
+                grants
+                    .iter()
+                    .find(|(secret, _)| crate::mcp::ct_eq(secret.as_bytes(), presented_token.as_bytes()))
+                    .map(|(_, grant)| grant.clone())
+            };
+
+            let response = match grant {
+                None => crate::mcp::BridgeResponse {
+                    ok: false,
+                    text: "Umbratic subagent bridge token is invalid or the Direct session has already ended.".to_owned(),
+                },
+                Some(grant) => match request {
+                    crate::mcp::BridgeRequest::ListProviders { .. } => self.bridge_list_providers(),
+                    crate::mcp::BridgeRequest::SpawnAgents { agents, .. } => self.bridge_spawn_agents(grant, agents).await,
+                },
+            };
+            if Self::write_bridge_reply(&mut write_half, &response).await.is_err() {
                 return;
             }
-            Err(_) => {
-                let _ = Self::write_bridge_reply(
-                    &mut write_half,
-                    &crate::mcp::BridgeResponse {
-                        ok: false,
-                        text: "Timed out waiting for bridge request.".to_owned(),
-                    },
-                )
-                .await;
-                return;
-            }
-        };
-
-        let request: crate::mcp::BridgeRequest = match serde_json::from_str(&line) {
-            Ok(request) => request,
-            Err(error) => {
-                let _ = Self::write_bridge_reply(
-                    &mut write_half,
-                    &crate::mcp::BridgeResponse {
-                        ok: false,
-                        text: format!("Invalid bridge request: {error}."),
-                    },
-                )
-                .await;
-                return;
-            }
-        };
-
-        let presented_token = match &request {
-            crate::mcp::BridgeRequest::ListProviders { token } | crate::mcp::BridgeRequest::SpawnAgents { token, .. } => token.as_str(),
-        };
-        let grant = {
-            let grants = held(&self.bridge_grants);
-            grants
-                .iter()
-                .find(|(secret, _)| crate::mcp::ct_eq(secret.as_bytes(), presented_token.as_bytes()))
-                .map(|(_, grant)| grant.clone())
-        };
-
-        let response = match grant {
-            None => crate::mcp::BridgeResponse {
-                ok: false,
-                text: "Umbratic subagent bridge token is invalid or the Direct session has already ended.".to_owned(),
-            },
-            Some(grant) => match request {
-                crate::mcp::BridgeRequest::ListProviders { .. } => self.bridge_list_providers(),
-                crate::mcp::BridgeRequest::SpawnAgents { agents, .. } => self.bridge_spawn_agents(grant, agents).await,
-            },
-        };
-        let _ = Self::write_bridge_reply(&mut write_half, &response).await;
+        }
     }
 
     async fn write_bridge_reply<W: tokio::io::AsyncWrite + Unpin>(
@@ -3550,9 +3696,11 @@ impl Engine {
             _ = cancel.notified() => Err("Stopped before finishing.".to_owned()),
             outcome = providers::run(self.paths(), turn, |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
-                Heard::Did(did) => {
-                    if let Ok(step) = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, after, did.kind, &did.body, did.detail.as_deref()) {
-                        self.emit_step(&step);
+                Heard::Did(batch) => {
+                    if let Ok(steps) = self.store.add_steps_batch(&context.workstream_id, &context.run_id, &agent.handle, after, batch) {
+                        for step in &steps {
+                            self.emit_step(step);
+                        }
                     }
                 }
                 Heard::Limits(limits) => self.limits(agent.provider, limits, false),

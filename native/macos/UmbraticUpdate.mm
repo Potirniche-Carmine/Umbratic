@@ -79,9 +79,9 @@ RCT_REMAP_METHOD(installUpdate, installUpdateWithResolver:(RCTPromiseResolveBloc
   try {
     [[UMUpdater shared] install];
     resolve(nil);
-    // The helper waits for this process, and the engine started from this bundle, to end before it swaps the app.
+    // `applicationWillTerminate:` flushes unsaved drafts to SQLite and then stops the engine and waits for it
+    // before the process exits; the update helper waits for both processes before swapping the bundle.
     dispatch_async(dispatch_get_main_queue(), ^{
-      UmbraticStopEngine();
       [NSApp terminate:nil];
     });
   } catch (const std::exception &error) {

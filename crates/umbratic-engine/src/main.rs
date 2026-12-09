@@ -12,6 +12,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use umbratic_engine::engine::Engine;
 use umbratic_engine::link::Key;
+use umbratic_engine::logging::{self, Level};
 use umbratic_engine::{mcp, providers, server};
 
 /// Where Umbratic keeps its data: `UMBRATIC_HOME`, or the system's place for an app's own files.
@@ -35,20 +36,36 @@ async fn run() -> Result<(), String> {
     }
     let mut arguments = std::env::args().skip(1);
     let (mut port, mut web, mut owned) = (0u16, None, false);
+    let (mut log_level, mut log_file): (Option<Level>, Option<PathBuf>) = (None, None);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value."));
         match argument.as_str() {
             "--port" => port = value()?.parse().map_err(|_| "--port takes a number.".to_owned())?,
             "--web" => web = Some(PathBuf::from(value()?)),
             "--owned" => owned = true,
+            "--verbose" | "-v" => log_level = Some(Level::Debug),
+            "--log-level" => {
+                let raw = value()?;
+                log_level = Some(Level::parse(&raw).ok_or_else(|| {
+                    format!("Unknown log level {raw}. Use off, error, warn, info, debug, or trace.")
+                })?);
+            }
+            "--log-file" => log_file = Some(PathBuf::from(value()?)),
             "--mcp-bridge" => return mcp::run_bridge().await,
-            _ => return Err(format!("Unknown option {argument}. Options: --port <n>, --web <folder>, --owned, --mcp-bridge.")),
+            _ => {
+                return Err(format!(
+                    "Unknown option {argument}. Options: --port <n>, --web <folder>, --owned, --verbose, --log-level <level>, --log-file <path>, --mcp-bridge."
+                ))
+            }
         }
     }
+    let data = data_folder();
+    logging::init(log_level, log_file, &data);
     let key = Key::new();
-    let engine = Engine::start(&data_folder(), owned)?;
+    let engine = Engine::start(&data, owned)?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| format!("Port {port} on this computer cannot be used: {error}."))?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    umbratic_engine::log_info!("main", "listening on 127.0.0.1:{port} (owned={owned})");
     println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex(), "theme": engine.initial_theme()}));
     if web.is_some() {
         eprintln!("Umbratic is at http://127.0.0.1:{port}/#{}", key.hex());
@@ -65,13 +82,15 @@ async fn run() -> Result<(), String> {
         }
     };
     let result = tokio::select! {
-        served = server::serve(engine, listener, key, web) => served.map_err(|error| error.to_string()),
+        served = server::serve(engine.clone(), listener, key, web) => served.map_err(|error| error.to_string()),
         _ = closed => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = terminated() => Ok(()),
     };
     background.abort();
     let _ = background.await;
+    // Flush WAL and run PRAGMA optimize cleanly before exit so updates and restarts always start from a clean DB.
+    engine.shutdown();
     result
 }
 

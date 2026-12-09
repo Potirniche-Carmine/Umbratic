@@ -6,6 +6,7 @@ pub mod auto;
 pub mod engine;
 pub mod handoff;
 pub mod link;
+pub mod logging;
 pub mod mcp;
 pub mod model;
 pub mod providers;

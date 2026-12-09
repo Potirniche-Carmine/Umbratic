@@ -95,6 +95,7 @@ async fn talk(door: Door, socket: WebSocket) {
     // Per-connection step filter set by `steps.watch`: `None` forwards all steps (default for legacy callers/tests),
     // and a list forwards only the steps of the agent logs it names, which is none while no log is open.
     let mut step_filter: Option<Vec<(String, String, String)>> = None;
+    let mut step_watch: Option<crate::engine::StepWatchGuard> = None;
     let (answered, mut answers) = mpsc::unbounded_channel::<String>();
     loop {
         let heard = async {
@@ -103,7 +104,7 @@ async fn talk(door: Door, socket: WebSocket) {
                 None => std::future::pending().await,
             }
         };
-        let line = tokio::select! {
+        let sealed = tokio::select! {
             event = heard => match event {
                 Ok(event) => {
                     if let (Some(target), Some(wanted)) = (&event.step, &step_filter) {
@@ -111,22 +112,33 @@ async fn talk(door: Door, socket: WebSocket) {
                             continue;
                         }
                     }
-                    event.line.as_ref().clone()
+                    sealer.seal(&event.line)
                 }
                 // A window that fell behind gets told to ask for everything again.
-                Err(RecvError::Lagged(_)) => json!({"event": "behind", "data": null}).to_string(),
+                Err(RecvError::Lagged(skipped)) => {
+                    crate::log_warn!("server", "websocket client lagged behind by {skipped} event(s); sending resync");
+                    let behind = json!({"event": "behind", "data": null}).to_string();
+                    sealer.seal(&behind)
+                }
                 Err(RecvError::Closed) => break,
             },
-            Some(answer) = answers.recv() => answer,
+            Some(answer) = answers.recv() => sealer.seal(&answer),
             frame = incoming.next() => match frame {
                 Some(Ok(Message::Text(frame))) => {
                     // A frame that does not open was not sealed by the holder of the key: the conversation is over.
                     let Some(request) = opener.open(frame.as_str()) else { break };
                     let request: Value = serde_json::from_slice(&request).unwrap_or_default();
-                    events.get_or_insert_with(|| engine.events());
+                    if events.is_none() {
+                        events = Some(engine.events());
+                        step_watch = Some(engine.register_step_watcher());
+                    }
                     let method = request["method"].as_str().unwrap_or_default();
                     if method == "steps.watch" {
-                        step_filter = Some(watched(&request["params"]["targets"]));
+                        let targets = watched(&request["params"]["targets"]);
+                        if let Some(guard) = step_watch.as_mut() {
+                            guard.set(Some(&targets));
+                        }
+                        step_filter = Some(targets);
                         let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
                         if out.send(Message::Text(sealer.seal(&reply).into())).await.is_err() {
                             break;
@@ -147,7 +159,7 @@ async fn talk(door: Door, socket: WebSocket) {
                 _ => break,
             },
         };
-        if out.send(Message::Text(sealer.seal(&line).into())).await.is_err() {
+        if out.send(Message::Text(sealed.into())).await.is_err() {
             break;
         }
     }

@@ -101,10 +101,23 @@ bool WorkerAlive(JsonObject const& state) {
   return process && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT && ProcessStart(process.get()) == Text(state, L"workerStart");
 }
 
+std::string InstalledVersion();
+
 JsonObject State() {
   auto state = Read(Cache() / L"state.json");
   auto status = Text(state, L"status");
   if (status.empty()) { Put(state, L"status", "idle"); return state; }
+  if (status == "ready" || status == "installing") {
+    try {
+      auto version = Text(state, L"version");
+      if (!version.empty() && !::umbratic::updates::newerStableVersion(version, InstalledVersion())) {
+        JsonObject idle;
+        Put(idle, L"status", "idle");
+        try { Write(Cache() / L"state.json", idle); } catch (...) {}
+        return idle;
+      }
+    } catch (...) {}
+  }
   if (status == "downloading" || status == "verifying" || status == "installing") {
     if (!WorkerAlive(state)) {
       state = Read(Cache() / L"state.json");
@@ -112,6 +125,7 @@ JsonObject State() {
       if ((status == "downloading" || status == "verifying" || status == "installing") && !WorkerAlive(state)) {
         Put(state, L"status", "error");
         Put(state, L"error", "The update was interrupted. Download it again.");
+        try { Write(Cache() / L"state.json", state); } catch (...) {}
       }
     }
   }
@@ -192,8 +206,25 @@ void CopyHelper(Path const& transaction) {
     auto source = Executable().parent_path() / L"Updater" / name;
     PlainPath(source);
     if (!std::filesystem::is_regular_file(source)) throw std::runtime_error("The update helper is missing. Reinstall Umbratic.");
-    std::filesystem::copy_file(source, transaction / name, std::filesystem::copy_options::overwrite_existing);
+    auto dest = transaction / name;
+    std::filesystem::copy_file(source, dest, std::filesystem::copy_options::overwrite_existing);
+    // Strip Mark-of-the-Web from copied helper files so ZIP installs run cleanly under RemoteSigned.
+    DeleteFileW((dest.wstring() + L":Zone.Identifier").c_str());
   }
+}
+
+void RemoveStaleTransactions() noexcept {
+  try {
+    auto cache = Cache();
+    for (auto const& entry : std::filesystem::directory_iterator(cache)) {
+      if (!entry.is_directory()) continue;
+      auto name = entry.path().filename().string();
+      if (name.size() == 32 && name.find_first_not_of("0123456789abcdef") == std::string::npos) {
+        std::error_code ec;
+        std::filesystem::remove_all(entry.path(), ec);
+      }
+    }
+  } catch (...) {}
 }
 
 void ParentIdentity(JsonObject const& request) {
@@ -311,6 +342,7 @@ fire_and_forget Prepare(std::string tag, ReactPromise<void> promise) {
     if (status == "downloading" || status == "verifying" || status == "installing") throw std::runtime_error("An update is already running.");
     auto installed = InstalledVersion();
     auto version = ValidateVersion(tag, installed);
+    RemoveStaleTransactions();
     GUID guid{};
     check_hresult(CoCreateGuid(&guid));
     wchar_t raw[40]{};
@@ -393,8 +425,8 @@ fire_and_forget Install(ReactContext context, ReactPromise<void> promise) {
       try {
         if (!mainWindow || !IsWindow(mainWindow) || WaitForSingleObject(worker->get(), 0) != WAIT_TIMEOUT)
           throw std::runtime_error("Umbratic could not restart. Try the update again.");
-        // End the bundled engine before replacing the app folder that owns umbratic-engine.exe.
-        StopEngine();
+        // `WM_CLOSE` runs `NotifyWillTerminate()` to flush unsaved drafts while the engine is still running;
+        // `Main.cpp` then calls `SignalEngineShutdown()` and `StopEngine()`, and the helper waits for both to exit.
         JsonObject permission;
         permission.SetNamedValue(L"workerPid", JsonValue::CreateNumberValue(GetProcessId(worker->get())));
         Write(transaction / L"install-permitted.json", permission);

@@ -15,6 +15,20 @@ function Assert-SingleInstance([bool]$AllowParent) {
         if ($path -and $path.Equals($request.executable, [StringComparison]::OrdinalIgnoreCase) -and (-not $AllowParent -or $process.Id -ne $request.parentPid)) { throw 'Close the other Umbratic window before updating.' }
     }
 }
+function Wait-BundledEngineExit([string]$AppDirectory, [int]$TimeoutMilliseconds = 15000) {
+    $prefix = (Get-PlainFullPath $AppDirectory) + [IO.Path]::DirectorySeparatorChar
+    $deadline = [datetime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
+    while ([datetime]::UtcNow -lt $deadline) {
+        $running = @()
+        foreach ($process in @(Get-Process -Name 'umbratic-engine' -ErrorAction SilentlyContinue)) {
+            try { $path = $process.Path } catch { continue }
+            if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $running += $process }
+        }
+        if (-not $running.Count) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'The bundled Umbratic engine did not finish closing. Restart Umbratic and try again.'
+}
 function Start-RegisteredUmbratic {
     if ($installed.Desktop) {
         Start-Process -FilePath $request.executable -ErrorAction Stop | Out-Null
@@ -64,6 +78,7 @@ try {
         $extracted = Join-Path $transaction 'verified'
         Expand-UpdateArchive $archive $extracted
         $layout = Test-UpdateLayout $extracted $request.architecture $version
+        Assert-UpdateSignature $request.executable $layout
         if ($installed.Desktop) { Assert-DesktopLayout $layout }
         Write-UpdateJson $readyPath @{sha256=$digest; size=$selection.Size; version=$request.version; tag=$request.tag; architecture=$request.architecture}
         Remove-Item -LiteralPath $extracted -Recurse -Force
@@ -76,6 +91,7 @@ try {
         $extracted = Join-Path $transaction ('install-' + [guid]::NewGuid().ToString('N'))
         Expand-UpdateArchive $archive $extracted
         $layout = Test-UpdateLayout $extracted $request.architecture $version
+        Assert-UpdateSignature $request.executable $layout
         if ($installed.Desktop) { Assert-DesktopLayout $layout }
         $destination = Get-PlainFullPath $request.appDirectory
         $backup = $destination + '.previous-' + $request.transaction
@@ -90,6 +106,7 @@ try {
         $parentExited = $true
         if (Test-Path -LiteralPath (Join-Path $transaction 'cancel-install')) { throw 'The restart was cancelled. Try again.' }
         Assert-SingleInstance $false
+        Wait-BundledEngineExit $destination
         $installed = Assert-ManagedInstallation $request
         foreach ($dependency in $(if ($installed.Desktop) { @() } else { $layout.Dependencies })) {
             $identity = $dependency.Identity

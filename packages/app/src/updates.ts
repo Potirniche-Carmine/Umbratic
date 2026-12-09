@@ -101,9 +101,13 @@ export function evaluateRelease(value: unknown, build: AppBuild): UpdateResult {
   return {kind: 'available', version: tag.replace(/^v/, ''), tag, asset};
 }
 
+/** In-memory ETag cache keyed by fetch implementation so repeated checks reuse GitHub 304 responses without spending rate limit. */
+const etagCache = new WeakMap<typeof fetch, {etag: string; releases: unknown[]}>();
+
 export async function checkForUpdates(build: AppBuild, options: {fetch?: typeof fetch; signal?: AbortSignal; timeoutMs?: number} = {}): Promise<UpdateResult> {
   if (!parseVersion(build.version)) throw new Error('The installed version could not be read. Reinstall Umbratic to check for updates.');
   updateAssetName(build);
+  const fetchFn = options.fetch ?? fetch;
   const controller = new AbortController();
   let timedOut = false;
   const abort = () => controller.abort();
@@ -112,16 +116,29 @@ export async function checkForUpdates(build: AppBuild, options: {fetch?: typeof 
   const timer = setTimeout(() => { timedOut = true; controller.abort(); }, options.timeoutMs ?? 15000);
   try {
     const releases: unknown[] = [];
+    const cached = etagCache.get(fetchFn);
+    let page1Etag: string | null = null;
     for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
       let response: Response;
+      const headers: Record<string, string> = {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'Umbratic',
+        'Cache-Control': 'no-cache',
+      };
+      if (page === 1 && cached) headers['If-None-Match'] = cached.etag;
       try {
-        response = await (options.fetch ?? fetch)(page === 1 ? releasesEndpoint : `${releasesEndpoint}&page=${page}`, {
-          headers: {Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'Umbratic', 'Cache-Control': 'no-cache'},
+        response = await fetchFn(page === 1 ? releasesEndpoint : `${releasesEndpoint}&page=${page}`, {
+          headers,
           signal: controller.signal,
         });
       } catch {
         if (options.signal?.aborted) throw new Error('Update check cancelled.');
         throw new Error(timedOut ? 'The update check timed out. Try again.' : 'Could not reach GitHub. Check your connection and try again.');
+      }
+      if (page === 1 && response.status === 304 && cached) {
+        releases.push(...cached.releases);
+        break;
       }
       if (response.status === 404) return {kind: 'unpublished'};
       if (response.status === 429 || (response.status === 403 && (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.get('retry-after') !== null)))
@@ -131,9 +148,14 @@ export async function checkForUpdates(build: AppBuild, options: {fetch?: typeof 
       try { payload = await response.json(); }
       catch { throw new Error(timedOut ? 'The update check timed out. Try again.' : 'GitHub returned invalid release information. Try again later.'); }
       if (!Array.isArray(payload)) throw new Error('GitHub returned invalid release information. Try again later.');
+      if (page === 1) page1Etag = response.headers.get('etag');
       releases.push(...payload);
       // A page that is not full is the last one.
-      if (payload.length < RELEASES_PER_PAGE) break;
+      if (payload.length < RELEASES_PER_PAGE) {
+        if (page === 1 && page1Etag) etagCache.set(fetchFn, {etag: page1Etag, releases: [...releases]});
+        else etagCache.delete(fetchFn);
+        break;
+      }
     }
     const newest = newestRelease(releases);
     return newest ? evaluateRelease(newest, build) : {kind: 'unpublished'};

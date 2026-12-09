@@ -168,6 +168,18 @@ function Assert-DesktopLayout($Layout) {
         if (-not [IO.File]::Exists((Join-Path $native $name))) { throw 'The update is missing a desktop runtime file.' }
     }
 }
+function Assert-UpdateSignature([string]$CurrentExecutable, $Layout) {
+    $current = Get-AuthenticodeSignature -LiteralPath $CurrentExecutable -ErrorAction SilentlyContinue
+    if (-not $current -or $current.Status -ne 'Valid' -or -not $current.SignerCertificate) { return }
+    $expectedSubject = $current.SignerCertificate.Subject
+    $native = [IO.Path]::GetDirectoryName($Layout.Executable)
+    foreach ($candidate in @($Layout.Executable, (Join-Path $native 'umbratic-engine.exe'))) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $candidate -ErrorAction SilentlyContinue
+        if (-not $sig -or $sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -cne $expectedSubject) {
+            throw 'The update signature does not match this app.'
+        }
+    }
+}
 function Assert-UpdateHash([string]$Path, [string]$Expected) {
     if ($Expected -cnotmatch '^[0-9a-fA-F]{64}$') { throw 'The update checksum does not match. Download the update again.' }
     $algorithm = [Security.Cryptography.SHA256]::Create()
@@ -209,7 +221,7 @@ function Receive-UpdateFile([string]$Url, [string]$Path, [long]$MaximumBytes, [l
     try {
         for ($redirect = 0; $redirect -le 5; $redirect++) {
             $uri = [Uri]$Url
-            if ($uri.Scheme -cne 'https' -or $uri.UserInfo -or -not $uri.IsDefaultPort -or $uri.Host -notin @('api.github.com','github.com','release-assets.githubusercontent.com','objects.githubusercontent.com')) { throw 'The update download was redirected to an unexpected address.' }
+            if ($uri.Scheme -cne 'https' -or $uri.UserInfo -or -not $uri.IsDefaultPort -or $uri.Host -notin @('api.github.com','github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','github-releases.githubusercontent.com')) { throw 'The update download was redirected to an unexpected address.' }
             $response = $client.GetAsync($uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             if ([int]$response.StatusCode -in @(301,302,303,307,308)) {
                 $location = $response.Headers.Location
@@ -279,11 +291,19 @@ function Wait-UpdatePermission([string]$Transaction, [int]$WorkerId, [int]$Timeo
 }
 function Invoke-UpdateReplacement([string]$Destination, [string]$Prepared, [string]$Backup, [scriptblock]$Unregister, [scriptblock]$Register, [scriptblock]$Verify) {
     if (Test-Path -LiteralPath $Backup) { throw 'A previous update needs recovery before continuing.' }
+    $source = $Prepared
+    $crossVolumeStaging = $null
+    if (-not [IO.Path]::GetPathRoot($Prepared).Equals([IO.Path]::GetPathRoot($Destination), [StringComparison]::OrdinalIgnoreCase)) {
+        # Stage onto the destination volume first so the final swap stays an atomic same-volume directory move.
+        $crossVolumeStaging = $Destination + '.staging-' + [guid]::NewGuid().ToString('N')
+        Copy-Item -LiteralPath $Prepared -Destination $crossVolumeStaging -Recurse -Force
+        $source = $crossVolumeStaging
+    }
     $moved = $false; $registered = $false; $unregisterAttempted = $false
     try {
         $unregisterAttempted = $true; & $Unregister
         [IO.Directory]::Move($Destination, $Backup); $moved = $true
-        [IO.Directory]::Move($Prepared, $Destination)
+        [IO.Directory]::Move($source, $Destination)
         & $Register (Join-Path $Destination 'AppxManifest.xml'); $registered = $true
         & $Verify
     } catch {
@@ -296,6 +316,7 @@ function Invoke-UpdateReplacement([string]$Destination, [string]$Prepared, [stri
             }
             if ($unregisterAttempted) { & $Register (Join-Path $Destination 'AppxManifest.xml') }
         } catch { throw 'The update could not be installed or restored. Your data is unchanged; reinstall Umbratic with its bundled installer.' }
+        if ($crossVolumeStaging -and (Test-Path -LiteralPath $crossVolumeStaging)) { Remove-Item -LiteralPath $crossVolumeStaging -Recurse -Force -ErrorAction SilentlyContinue }
         throw $originalError
     }
     if ($registered -and (Test-Path -LiteralPath $Backup)) { Remove-Item -LiteralPath $Backup -Recurse -Force -ErrorAction SilentlyContinue }

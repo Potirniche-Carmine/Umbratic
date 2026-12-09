@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
 use serde_json::{json, Value};
@@ -17,6 +17,7 @@ use sha2::Sha256;
 pub const VERSION: u64 = 1;
 const FROM_INTERFACE: &[u8] = b"umbratic interface";
 const FROM_ENGINE: &[u8] = b"umbratic engine";
+const SCRATCH_RETAIN_CAP: usize = 256 * 1024;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -57,30 +58,39 @@ pub fn fresh_token() -> String {
     hex(&random())
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+fn unhex_into(text: &str, out: &mut Vec<u8>) -> bool {
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(2) {
-        return None;
+        return false;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
+    out.clear();
+    out.reserve(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
         let hi = UNHEX[pair[0] as usize];
         let lo = UNHEX[pair[1] as usize];
         if (hi | lo) & 0xf0 != 0 {
-            return None;
+            return false;
         }
         out.push((hi << 4) | lo);
     }
-    Some(out)
+    true
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 2);
+    unhex_into(text, &mut out).then_some(out)
 }
 
 /// JSON with every character outside ASCII written as `\uXXXX`, so the interface needs no UTF-8 decoder.
-fn ascii(json: &str) -> Cow<'_, str> {
+fn ascii_into(json: &str, out: &mut Vec<u8>) {
+    out.clear();
     if json.is_ascii() {
-        return Cow::Borrowed(json);
+        out.reserve(json.len() + 16);
+        out.extend_from_slice(json.as_bytes());
+        return;
     }
     let bytes = json.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() + 32);
+    out.reserve(bytes.len() + 48);
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -107,6 +117,15 @@ fn ascii(json: &str) -> Cow<'_, str> {
     if start < bytes.len() {
         out.extend_from_slice(&bytes[start..]);
     }
+}
+
+#[allow(dead_code)]
+fn ascii(json: &str) -> Cow<'_, str> {
+    if json.is_ascii() {
+        return Cow::Borrowed(json);
+    }
+    let mut out = Vec::with_capacity(json.len() + 32);
+    ascii_into(json, &mut out);
     // SAFETY: only ASCII bytes from `json` and ASCII `\uXXXX` escapes were pushed.
     Cow::Owned(unsafe { String::from_utf8_unchecked(out) })
 }
@@ -131,7 +150,11 @@ impl Key {
         let theirs = unhex(opening["salt"].as_str()?).filter(|salt| salt.len() == 32 && opening["umbratic"] == VERSION)?;
         let ours = random();
         let (to_engine, to_interface) = self.derive(&theirs, &ours);
-        Some((json!({"umbratic": VERSION, "salt": hex(&ours)}).to_string(), Sealer { cipher: to_interface, sent: 0 }, Opener { cipher: to_engine, opened: 0 }))
+        Some((
+            json!({"umbratic": VERSION, "salt": hex(&ours)}).to_string(),
+            Sealer { cipher: to_interface, sent: 0, scratch: Vec::with_capacity(4096) },
+            Opener { cipher: to_engine, opened: 0 },
+        ))
     }
 
     /// The keys for what the interface sends and for what the engine sends.
@@ -162,14 +185,21 @@ fn nonce(counter: u64) -> [u8; 12] {
 pub struct Sealer {
     cipher: Aes256Gcm,
     sent: u64,
+    scratch: Vec<u8>,
 }
 
 impl Sealer {
     pub fn seal(&mut self, json: &str) -> String {
-        let plain = ascii(json);
-        let sealed = self.cipher.encrypt(Nonce::from_slice(&nonce(self.sent)), plain.as_bytes()).expect("a frame is far below what AES-GCM can seal");
+        ascii_into(json, &mut self.scratch);
+        self.cipher
+            .encrypt_in_place(Nonce::from_slice(&nonce(self.sent)), b"", &mut self.scratch)
+            .expect("a frame is far below what AES-GCM can seal");
         self.sent += 1;
-        hex(&sealed)
+        let encoded = hex(&self.scratch);
+        if self.scratch.capacity() > SCRATCH_RETAIN_CAP {
+            self.scratch = Vec::with_capacity(4096);
+        }
+        encoded
     }
 }
 
@@ -182,15 +212,20 @@ pub struct Opener {
 impl Opener {
     /// What a frame holds. `None` for anything the holder of the key did not seal as this connection's next frame.
     pub fn open(&mut self, frame: &str) -> Option<Vec<u8>> {
-        let plain = self.cipher.decrypt(Nonce::from_slice(&nonce(self.opened)), unhex(frame)?.as_slice()).ok()?;
+        let mut buf = Vec::with_capacity(frame.len() / 2);
+        if !unhex_into(frame, &mut buf) {
+            return None;
+        }
+        self.cipher.decrypt_in_place(Nonce::from_slice(&nonce(self.opened)), b"", &mut buf).ok()?;
         self.opened += 1;
-        Some(plain)
+        Some(buf)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aes_gcm::aead::Aead;
 
     /// The interface's side, as `link.ts` does it.
     fn interface(key: &Key, salt: &[u8; 32], reply: &str) -> (Aes256Gcm, Aes256Gcm) {
@@ -234,7 +269,7 @@ mod tests {
         let interface_salt = [0x22; 32];
         let engine_salt = [0x33; 32];
         let (to_engine, to_interface) = key.derive(&interface_salt, &engine_salt);
-        let mut sealer = Sealer { cipher: to_interface, sent: 0 };
+        let mut sealer = Sealer { cipher: to_interface, sent: 0, scratch: Vec::new() };
         let mut opener = Opener { cipher: to_engine, opened: 0 };
 
         let engine_frame = sealer.seal(r#"{"event":"message","data":"héllo 🙂"}"#);

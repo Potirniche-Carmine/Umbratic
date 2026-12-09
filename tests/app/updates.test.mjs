@@ -154,3 +154,18 @@ test('times out stalled requests and cancels when the caller aborts', async () =
   await assert.rejects(request, /cancelled/);
   await assert.rejects(checkForUpdates(build, {fetch: pendingFetch, signal: controller.signal}), /cancelled/);
 });
+
+test('sends If-None-Match on repeat checks and reuses cached releases on 304 Not Modified', async () => {
+  const seenIfNoneMatch = [];
+  const listed = [release('v1.2.0')];
+  const cachedFetch = async (_url, options) => {
+    seenIfNoneMatch.push(options.headers['If-None-Match'] ?? null);
+    if (options.headers['If-None-Match'] === '"etag-v1"') return new Response(null, {status: 304});
+    return response(listed, 200, {etag: '"etag-v1"'});
+  };
+  const first = await checkForUpdates(build, {fetch: cachedFetch});
+  const second = await checkForUpdates(build, {fetch: cachedFetch});
+  assert.deepEqual(seenIfNoneMatch, [null, '"etag-v1"']);
+  assert.deepEqual(first, {kind: 'available', version: '1.2.0', tag: 'v1.2.0', asset: 'Umbratic-macos-arm64.tar.gz'});
+  assert.deepEqual(second, first);
+});

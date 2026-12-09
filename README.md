@@ -1,29 +1,27 @@
 # Umbratic
 
-A team of coding agents in one chat.
+Run a team of coding agents — Claude Code, Codex, Antigravity, and Grok Build — in one native desktop chat.
 
-You write to a lead. It splits the work between workers, a reviewer verifies what each worker did, and the lead comes back to you with the result. Every agent is a coding CLI you already use — Claude Code, Codex, Antigravity or Grok Build — running in its own headless mode with its own tools. Umbratic is the room they work in.
+Write to a lead agent, or work directly with any model. In team mode, the lead splits larger work across parallel workers in isolated git worktrees, a reviewer verifies the combined changes, and the lead reports back with one-click landing back to your folder. Every agent is a coding CLI you already have signed in on your machine, running headlessly with its own tools.
 
-## How it works
+## What Umbratic does
 
-- **Folders and workstreams.** Add a folder on your computer and open workstreams in it. A workstream is a channel: one chat with one team, working in that folder.
-- **What needs you.** A workstream turns yellow when the lead asks you something or its run stopped, and blue when it has an answer you have not read. **Home** lists every one of them, across all your folders.
-- **A team.** Each workstream has a lead, workers and a reviewer. On **Auto** you choose only which of the CLIs you are signed in to leads, works and reviews, and how fast the team works: Umbratic puts the lead and the reviewer on that CLI's strongest model and the workers on its everyday one. On **Custom** you choose the CLI, the model and the reasoning effort for every seat, so Claude can lead while Codex and Antigravity do the work, or any other mix. A team on Auto has up to three workers, or the number in Settings, and one on Custom the workers you add; the lead decides how many of them a request needs.
-- **By role, not by name.** The agents know each other only as `@lead`, `@worker-1`, `@reviewer`. Which CLI and model sits in a seat is yours to see and is never told to the team, so nobody can write for the reviewer they expect.
-- **One request, start to finish.** The lead answers a small request itself. A larger one it hands out by starting a line with a teammate's handle, such as `@worker-1`, after telling you what it is starting. Workers run at the same time. Each worker's report goes to `@reviewer`, who checks the work and sends it back until it passes. Then everything returns to the lead, which answers you.
-- **Read along.** The chat adds a line for each step the team takes: who started, whose work went to the reviewer, what the reviewer said. A line opens what it is about: the tasks, the reports and the reviews, and for one agent everything it did, with its tools, its commands and what they printed.
-- **One voice.** You talk to the lead and only it talks to you, the way you would with a senior colleague: it says what it is starting, asks when only you can decide, with choices to click, and answers when the work is in. Whoever you name in a message, it decides who does what.
-- **Access.** Per team: **Read only**, **Auto** (each CLI's own safe mode for unattended work) or **Full access**.
-- **Usage limits.** A ring for each CLI on the team shows how much of its five-hour or weekly limit is used, as the CLI itself reports it.
-- **Accounts.** A CLI's page in Settings says who is signed in and on which plan, as the CLI says, and signs it out with the CLI's own command.
-- **Plugins, connectors and skills.** Each CLI has a page in Settings with its plugins, its connectors (MCP servers) and its skills. The plugins to pick from are whatever the CLI's marketplaces offer, asked for as Umbratic starts and again when the page opens, and searched there; installing, switching and removing run the CLI's own commands, so Umbratic keeps none of it.
-- **Yours and local.** Umbratic signs in nowhere and has no account. Each CLI keeps its own sign-in and its own conversation, which Umbratic continues turn after turn. Everything Umbratic stores is in one folder on your computer (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows), and what its two halves say to each other is encrypted with AES-256.
+- **Folders, workstreams, and split view.** Add any project folder (`⌘O`) and open multiple workstreams (`⌘N`) inside it. Drag a workstream to the side or press `⌘\` for **Split view**. **Home** (`⌘⇧H`) collects every workstream waiting on your answer (yellow) or with an unread reply (blue), and **Search** (`⌘K`) jumps anywhere immediately.
+- **Auto, Custom, and Direct modes.**
+  - **Auto** sets up the team for you: pick which connected CLI leads, works, and reviews, plus **Speed** (**Fast**, **Balanced**, or **Thorough**).
+  - **Custom** (via **Expert mode** in **Settings › General**) lets you pick the CLI, model, and reasoning effort for the lead, up to 8 workers, and an optional reviewer.
+  - **Direct** puts a single agent straight into your project folder. Switch models mid-chat with `@`, pass `/context` when you want a summary carried into the new session, and let the active CLI spawn parallel cross-CLI subagents via Umbratic's built-in local MCP bridge (with `@subagent-1` steering while they run).
+- **By role, not by name.** Team agents know each other only as `@lead`, `@worker-1`, and `@reviewer`. Which CLI and model sits in each seat stays private to you.
+- **Isolated worktrees and safe landing.** Team and parallel worker runs execute in isolated copies of your repository so your working folder stays untouched. When a run finishes with changes, choose **Apply to your folder**, **Apply and upload**, or **Keep separate**, without overwriting ignored local files like `.env` or `node_modules`.
+- **Follow the work.** Every request forms a clean thread showing what the team started, review verdicts, and the final answer. Click any step or teammate in the **Team** panel to inspect tool calls, command output, and reviews. Clickable file links open in a built-in syntax-highlighted viewer; paste screenshots or images directly into the composer, steer mid-run, or press `⌘.` to stop.
+- **Usage limits, context ring, and extensions.** Footer rings track each CLI's usage limits; the composer's context ring shows live token usage with **Compact** and **New session**. Each CLI's page in **Settings › Connections** manages its account, **Plugins**, **Connectors** (MCP servers), **Skills**, and **Browser access** (Playwright MCP) using the CLI's own commands.
+- **Local-first, private, no telemetry.** Umbratic has no account and collects no telemetry. Everything is stored locally in one folder (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows) in a WAL-mode SQLite database with automatic pre-migration backups (`backups/`) and automatic disk-space reclamation. Local app-to-engine WebSocket traffic is encrypted with AES-256-GCM.
 
 ## Install
 
-Download the latest release for macOS or Windows from [Releases](https://github.com/Potirniche-Carmine/umbratic-releases/releases). Umbratic updates itself from there.
+Download the latest release for macOS (Apple Silicon / Intel) or Windows (x64 / ARM64) from [Releases](https://github.com/Potirniche-Carmine/umbratic-releases/releases). Umbratic checks for updates automatically (when opened and every ten hours) and updates itself in-app.
 
-You need at least one of the four CLIs, installed and signed in. Umbratic shows which it found, installs one with its maker's own installer, starts the sign-in, and offers an update when the maker has a newer version. In a terminal they are:
+You need at least one of the four CLIs installed and signed in. Umbratic detects what is installed, installs missing CLIs using their official installers, handles sign-in, and notifies you of CLI updates:
 
 | CLI | Install | Sign in |
 |---|---|---|
@@ -32,22 +30,23 @@ You need at least one of the four CLIs, installed and signed in. Umbratic shows 
 | Antigravity | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | run `agy` once |
 | Grok Build | `curl -fsSL https://x.ai/cli/install.sh \| bash` | `grok login` |
 
-## Build it
+## Build and test
 
-Rust (the version in `rust-toolchain.toml`) and Node 20 or later; for the Mac app also Xcode.
+Requires Rust (version in `rust-toolchain.toml`) and Node 20 or later; Xcode for macOS, Visual Studio for Windows.
 
 ```sh
 npm install
-npm run preview          # the interface in a browser, against the real engine
-npm test                 # every check that runs without a Mac
+npm run preview          # browser preview against the real Rust engine
+npm test                 # typecheck, architecture checks, Rust, UI, native, and release tests
+cargo bench -p umbratic-engine --bench user_experience   # database & engine communication benchmarks
 ```
 
-On a Mac:
+On macOS:
 
 ```sh
 bash scripts/bootstrap-macos.sh   # once
 npm run macos                     # build and run
-npm run install:macos             # build and put Umbratic in /Applications
+npm run install:macos             # build and install to /Applications
 ```
 
 On Windows:
@@ -58,11 +57,24 @@ npm run build:windows                                                    # build
 npm run install:windows                                                  # build, install and launch
 ```
 
-`crates/umbratic-engine` is the engine (Rust), `packages/app` the interface (React Native), `macos` and `native` the Mac app, `apps/windows` the Windows app, `apps/web` the browser preview.
+### Diagnostic logging (opt-in)
+
+The engine runs quietly by default (`error` level only, no log files written, no telemetry). To enable verbose diagnostics when troubleshooting:
+
+- CLI flags: `--verbose` (`-v`), `--log-level <off|error|warn|info|debug|trace>`, `--log-file <path>`
+- Environment variables: `UMBRATIC_LOG=debug`, `UMBRATIC_LOG_FILE=1` (writes size-capped rotating logs to `<data>/logs/engine.log`) or a custom path
+
+### Repository layout
+
+- `crates/umbratic-engine` — Rust engine, SQLite storage, CLI orchestration, worktrees, and local MCP bridge
+- `packages/app` — React Native interface shared across desktop hosts and browser preview
+- `macos` and `native` — macOS desktop host and in-app updater
+- `apps/windows` — Windows desktop host and in-app updater
+- `apps/web` — dev-only browser preview
 
 ## Later
 
-Local models through llama.cpp, and syncing your chats between your devices with remote control of a team from another one.
+Local models through llama.cpp, and syncing chats between devices with remote control of a team.
 
 ## License
 

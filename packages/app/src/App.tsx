@@ -414,7 +414,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const connect = connecting || (!!snapshot && !signedIn);
   useEffect(() => { setPanelView({kind: 'roster'}); }, [activeWorkstreamId]);
   useEffect(() => { setFileRef(null); }, [folder?.id]);
-  useEffect(() => { updates.setAutomatic(settings.checkUpdates); }, [settings.checkUpdates]);
+  useEffect(() => { updates.setAutomatic(!!snapshot && settings.checkUpdates); }, [snapshot, settings.checkUpdates]);
   useEffect(() => { setKeepAwake(settings.keepAwake); }, [settings.keepAwake]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
 
