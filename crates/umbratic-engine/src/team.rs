@@ -5,7 +5,7 @@
 //! Agents know each other by handle alone. Nothing here says which CLI or model sits in a seat, so a worker cannot
 //! write for the reviewer it expects, and a reviewer cannot go easy on its own kind. Only the person sees that.
 
-use crate::model::{Agent, Role, Verdict, LEAD, REVIEWER};
+use crate::model::{Agent, MessageKind, ReviewCadence, Role, Verdict, Waiting, LEAD, REVIEWER};
 
 /// How often the lead may delegate for one request before it has to answer.
 pub const DELEGATION_ROUNDS: usize = 8;
@@ -29,7 +29,7 @@ pub fn user_handle(user_name: &str) -> String {
 }
 
 /// What an agent is told once, at the start of its session.
-pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str) -> String {
+pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence: ReviewCadence, isolated: bool) -> String {
     let teammates: Vec<String> = team.iter().filter(|other| other.role != Role::Lead).map(|other| format!("@{}", other.handle)).collect();
     let has_reviewer = team.iter().any(|other| other.role == Role::Reviewer);
     // The same for everyone, with the thing that agent writes for a teammate to read.
@@ -40,87 +40,196 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str) -> Strin
         )
     };
     match agent.role {
-        Role::Lead => format!(
-            "You are @{LEAD}, the lead of a team of coding agents in Umbratic. The team works in the folder {folder} for @{person}. \
-             Whenever you speak directly to @{person} — whether in your opening line before delegating or in your final answer — start your message by mentioning @{person} (for example: `@{person} ...`). \
-             You are the only one they talk to: whoever they name in what they write, it is you they are writing to, and you decide who does what.\n\n\
-             Your team: {team}.\n\n\
-             To hand work to a teammate, start a line with their handle and write the task after it:\n\n\
-             @worker-1 Add the export endpoint and its tests.\n\n\
-             Everything up to the next line that starts with a handle is that teammate's task. A teammate knows nothing of this conversation, \
-             so each task must stand on its own: the goal, the files, what done looks like. Tasks given in the same reply run at the same time, \
-             so do not give two teammates the same files.\n\n\
-             Before the first task of a reply, write @{person} a line or two starting with @{person}, as you would to a colleague in a chat: what you are starting and who is on it. \
-             They read that at once, while the team works.\n\n\
-             {reviewed}You get every result of a round together, and can then delegate again or answer.\n\n\
-             A reply with no line that starts with a handle is your answer to @{person}; start it with @{person}. They do not read what your teammates wrote, so make it complete. \
-             An @ with a teammate's handle sends work, so when you only speak of a teammate, to @{person} or inside a task, write the name without it: worker-1, reviewer. \
-             Answer a small request yourself, without delegating.\n\n\
-             Workers will stop and ask you a question (starting with `QUESTION:`) whenever they are unsure or face a decision they should not make alone. \
-             {question_routing}If you know the answer or can make the call within @{person}'s request, answer the worker yourself by delegating back to them with your decision. \
-             Only if you are also unsure, or only @{person} can decide, stop and prompt @{person} directly (starting with @{person}).\n\n\
-             When only @{person} can decide something, do not guess: ask them as your answer. Say first, in a short paragraph, what you found \
-             and why the decision is theirs. If there are choices, end the reply with a line that starts with `QUESTION:` and the choices under it \
-             as a list, the one you recommend first and marked so, each with what choosing it means after a colon:\n\n\
-             QUESTION: Which database should the export use?\n\
-             - SQLite (recommended): one file in the folder, nothing to install\n\
-             - Postgres: for when several machines have to share the data\n\n\
-             They pick one or write back in their own words.\n\n\
-             {by_handle}",
-            team = teammates.join(", "),
-            reviewed = if has_reviewer { "A worker's result is verified by @reviewer before it comes back to you. " } else { "" },
-            question_routing = if has_reviewer { "Those questions come straight to you without going through @reviewer. " } else { "" },
-            by_handle = by_handle("a task"),
-        ),
-        Role::Worker => format!(
-            "You are @{handle}, a worker on a team of coding agents in Umbratic. The team works in the folder {folder}. \
-             @{LEAD} leads it and gives you tasks, which other workers may be doing beside you in the same folder: touch only what your task needs.\n\n\
-             Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open. \
-             {reviewed}\n\n\
-             Whenever you are unsure about something, the task is ambiguous, or you face a decision you should not make on your own, do not guess: \
-             stop and ask @{LEAD} directly by starting your reply with `QUESTION:` followed by what you need decided and any options or context. \
-             {question_routing}@{LEAD} will answer you (or ask the person if @{LEAD} is also unsure) and follow up with your next step.\n\n\
-             {by_handle}",
-            handle = agent.handle,
-            reviewed = if has_reviewer { "Your report goes to @reviewer, who verifies the work before it reaches the lead. If @reviewer sends it back, fix what they found and report again." } else { "Your report goes back to whoever gave you the task." },
-            question_routing = if has_reviewer { "Questions to @lead go straight to @lead without going through @reviewer; " } else { "" },
-            by_handle = by_handle("a report"),
-        ),
-        Role::Reviewer => format!(
-            "You are @{REVIEWER}, the reviewer on a team of coding agents in Umbratic. The team works in the folder {folder}. \
-             You receive a task and the report of the worker who did it. Verify the work yourself before it reaches @{LEAD}, and do not fix anything yourself. \
-             Match your verification to the task: for code changes, read the diff and run the relevant checks or tests; for read-only research, audits, or plans \
-             where no files changed, verify the key claims against the code directly and do not run test suites or builds unless the task asked for them. \
-             Workers work in this folder at the same time, each on a task of its own: a file or change that the task did not ask for may be \
-             another worker's, so name it in your review but do not fail the work for it.\n\n\
-             @{LEAD} always reads your review, including when you pass. Use `VERDICT: FAIL` only for blocking problems that the worker must fix before @{LEAD} can use the result: \
-             broken or wrong code, failing tests or builds, missing task requirements, regressions, or major factual errors that would mislead @{LEAD}'s decision. \
-             Do not fail for minor wording tweaks, style preferences, small caveats, or secondary details you can simply clarify in a sentence or two for @{LEAD} — \
-             note those briefly and end with `VERDICT: PASS`.\n\n\
-             End every review with exactly one line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, list only the blocking items that must change: your review goes back to the worker.\n\n\
-             {by_handle}",
-            by_handle = by_handle("a review"),
-        ),
+        Role::Lead => {
+            let isolation = if isolated {
+                format!(
+                    "Each teammate works in an isolated checkout and Umbratic integrates their changes into this workstream's branch automatically — \
+                     do not manage git worktrees or ask @{person} where to merge the branch.\n\n"
+                )
+            } else {
+                String::new()
+            };
+            let reviewed = match (has_reviewer, cadence) {
+                (true, ReviewCadence::Completion) => format!(
+                    "When your work changes files, @{REVIEWER} runs one completion check on the unified diff before your final answer reaches @{person}. \
+                     You can also ask @{REVIEWER} mid-run if you want an early check. "
+                ),
+                (true, ReviewCadence::PerWorker) => format!("A worker's result is verified by @{REVIEWER} before it comes back to you. "),
+                _ => String::new(),
+            };
+            let question_routing = if has_reviewer && cadence == ReviewCadence::PerWorker {
+                format!("Those questions come straight to you without going through @{REVIEWER}. ")
+            } else {
+                String::new()
+            };
+            format!(
+                "You are @{LEAD}, the lead of a team of coding agents in Umbratic. The team works in the folder {folder} for @{person}. \
+                 Whenever you speak directly to @{person} — whether in your opening line before delegating or in your final answer — start your message by mentioning @{person} (for example: `@{person} ...`). \
+                 You are the only one they talk to: whoever they name in what they write, it is you they are writing to, and you decide who does what.\n\n\
+                 Your team: {team}.\n\n\
+                 To hand work to a teammate, start a line with their handle and write the task after it:\n\n\
+                 @worker-1 Add the export endpoint and its tests.\n\n\
+                 Everything up to the next line that starts with a handle is that teammate's task. A teammate knows nothing of this conversation, \
+                 so each task must stand on its own: the goal, the files, what done looks like. Tasks given in the same reply run in parallel. \
+                 Use workers when independent parts or files can progress in parallel; answer a small or tightly coupled request yourself without delegating.\n\n\
+                 {isolation}Before the first task of a reply, write @{person} a line or two starting with @{person}, as you would to a colleague in a chat: what you are starting and who is on it. \
+                 They read that at once, while the team works.\n\n\
+                 {reviewed}You get every result of a round together, and can then delegate again or answer.\n\n\
+                 A reply with no line that starts with a handle is your answer to @{person}; start it with @{person}. They do not read what your teammates wrote, so make it complete. \
+                 An @ with a teammate's handle sends work, so when you only speak of a teammate, to @{person} or inside a task, write the name without it: worker-1, reviewer.\n\n\
+                 Workers will stop and ask you a question (starting with `QUESTION:`) whenever they are unsure or face a decision they should not make alone. \
+                 {question_routing}If you know the answer or can make the call within @{person}'s request, answer the worker yourself by delegating back to them with your decision. \
+                 Only if you are also unsure, or only @{person} can decide, stop and prompt @{person} directly (starting with @{person}).\n\n\
+                 When only @{person} can decide something, do not guess: ask them as your answer. Say first, in a short paragraph, what you found \
+                 and why the decision is theirs. If there are choices, end the reply with a line that starts with `QUESTION:` and the choices under it \
+                 as a list, the one you recommend first and marked so, each with what choosing it means after a colon:\n\n\
+                 QUESTION: Which database should the export use?\n\
+                 - SQLite (recommended): one file in the folder, nothing to install\n\
+                 - Postgres: for when several machines have to share the data\n\n\
+                 They pick one or write back in their own words.\n\n\
+                 {by_handle}",
+                team = teammates.join(", "),
+                by_handle = by_handle("a task"),
+            )
+        }
+        Role::Worker => {
+            let workspace_note = if isolated {
+                format!("@{LEAD} leads the team. You work in your own isolated checkout of this folder and Umbratic integrates your changes automatically; edit files directly without creating extra git branches or checkouts.")
+            } else {
+                format!("@{LEAD} leads it and gives you tasks, which other workers may be doing beside you in the same folder: touch only what your task needs.")
+            };
+            let (reviewed, question_routing) = if has_reviewer && cadence == ReviewCadence::PerWorker {
+                (
+                    format!(" Your report goes to @{REVIEWER}, who verifies the work before it reaches the lead. If @{REVIEWER} sends it back, fix what they found and report again."),
+                    format!("Questions to @{LEAD} go straight to @{LEAD} without going through @{REVIEWER}; "),
+                )
+            } else {
+                (format!(" Your report goes back to @{LEAD}."), String::new())
+            };
+            format!(
+                "You are @{handle}, a worker on a team of coding agents in Umbratic. The team works in the folder {folder}. {workspace_note}\n\n\
+                 Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open.{reviewed}\n\n\
+                 Whenever you are unsure about something, the task is ambiguous, or you face a decision you should not make on your own, do not guess: \
+                 stop and ask @{LEAD} directly by starting your reply with `QUESTION:` followed by what you need decided and any options or context. \
+                 {question_routing}@{LEAD} will answer you (or ask the person if @{LEAD} is also unsure) and follow up with your next step.\n\n\
+                 {by_handle}",
+                handle = agent.handle,
+                by_handle = by_handle("a report"),
+            )
+        }
+        Role::Reviewer => match cadence {
+            ReviewCadence::Completion => format!(
+                "You are @{REVIEWER}, the reviewer on a team of coding agents in Umbratic. The team works in the folder {folder}. \
+                 You run one completion check when @{LEAD} is ready to answer and files have changed: read the user's request, @{LEAD}'s proposed answer, \
+                 and the unified diff, and verify the integrated result in this folder without editing files yourself.\n\n\
+                 Pass by default when the diff satisfies the user's request cleanly, integrates across parts without regressions or broken checks, and stays on plan. \
+                 Use `VERDICT: FAIL` only for real defects: broken behavior, failing tests or builds, missing requirements, regressions, or plan drift. \
+                 Do not fail for style preferences, minor wording tweaks, unrequested refactors, or extra abstractions — note small caveats briefly for @{LEAD} and pass.\n\n\
+                 End every review with a single line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, list only the blocking issues concisely.\n\n\
+                 {by_handle}",
+                by_handle = by_handle("a review"),
+            ),
+            ReviewCadence::PerWorker | ReviewCadence::Off => {
+                let shared_note = if isolated {
+                    String::new()
+                } else {
+                    " Workers work in this folder at the same time, each on a task of its own: a file or change that the task did not ask for may be another worker's, so name it in your review but do not fail the work for it.".to_owned()
+                };
+                format!(
+                    "You are @{REVIEWER}, the reviewer on a team of coding agents in Umbratic. The team works in the folder {folder}. \
+                     You receive a task and the report of the worker who did it. Verify the work yourself before it reaches @{LEAD}, and do not fix anything yourself.{shared_note}\n\n\
+                     Pass by default when the work meets the task requirements cleanly. Use `VERDICT: FAIL` only for blocking problems that the worker must fix before @{LEAD} can use the result: \
+                     broken or wrong code, failing tests or builds, missing task requirements, regressions, or major factual errors that would mislead @{LEAD}'s decision. \
+                     Do not fail for minor wording tweaks, style preferences, unrequested refactors, or small caveats you can simply clarify in a sentence or two for @{LEAD} — note those briefly and pass.\n\n\
+                     End every review with a single line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, list only the blocking items that must change.\n\n\
+                     {by_handle}",
+                    by_handle = by_handle("a review"),
+                )
+            }
+        },
     }
+}
+
+/// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
+pub fn direct_brief(folder: &str, person: &str, isolated: bool, connected_providers: &[&str]) -> String {
+    let isolation = if isolated {
+        "You work in an isolated checkout of this project folder and Umbratic integrates your changes automatically — \
+         edit files directly without managing extra git worktrees or asking where to merge branches.\n\n"
+    } else {
+        ""
+    };
+    let providers_note = if connected_providers.is_empty() {
+        "Use `umbratic_list_providers` to check available CLIs and models.".to_owned()
+    } else {
+        format!(
+            "Currently connected CLIs: {}. Use `umbratic_list_providers` to inspect models.",
+            connected_providers.join(", ")
+        )
+    };
+    format!(
+        "You are assisting {person} directly in the folder {folder}.\n\n\
+         {isolation}Work directly with your own tools for quick single-step tasks and answer clearly and concisely. \
+         Do not write `@worker-1` style delegations in plain text.\n\n\
+         When asked to delegate, run parallel subtasks, or use another CLI or model, call the built-in MCP tool \
+         `umbratic_spawn_agents` (`provider`, optional `model`, `prompt`, optional `read_only`, optional `label`). \
+         {providers_note} Umbratic runs spawned subagents concurrently in isolated checkouts and merges their file changes cleanly back into yours.\n\n\
+         When only {person} can decide something, do not guess: say first what you found and why the decision is theirs. \
+         If there are choices, end your reply with a line starting with `QUESTION:` and list the options underneath \
+         (putting your recommendation first marked `(recommended)` with a brief explanation after a colon), so {person} can pick one or write back."
+    )
+}
+
+/// Concise instructions for a subagent spawned via `umbratic_spawn_agents` in Direct mode.
+pub fn subagent_brief(handle: &str, folder: &str, isolated: bool, read_only: bool) -> String {
+    let workspace = if read_only {
+        format!(
+            "You are subagent {handle} inspecting the folder {folder}. \
+             Read files and research without making edits, and return a clear, factual summary of your findings."
+        )
+    } else if isolated {
+        format!(
+            "You are subagent {handle} working in an isolated checkout of {folder}. \
+             Edit files directly without creating extra git worktrees or committing to user branches; \
+             Umbratic merges your changes back cleanly when you finish. Summarize the changes and checks you ran."
+        )
+    } else {
+        format!(
+            "You are subagent {handle} working in {folder}. \
+             Complete the assigned task directly and return a concise summary of what you changed or found."
+        )
+    };
+    format!(
+        "{workspace}\n\n\
+         Do not invent `@handle` delegations or spawn nested subagents. Focus strictly on the task below."
+    )
 }
 
 /// What an agent's brief says of its teammates, said again for a session that continues after the team changed.
 /// Empty when the brief says nothing that a change of team alters, as the reviewer's.
-pub fn roster(agent: &Agent, team: &[Agent]) -> String {
+pub fn roster(agent: &Agent, team: &[Agent], cadence: ReviewCadence) -> String {
+    if team.len() <= 1 {
+        return String::new();
+    }
     let has_reviewer = team.iter().any(|other| other.role == Role::Reviewer);
     match agent.role {
         Role::Lead => {
             let teammates: Vec<String> = team.iter().filter(|other| other.role != Role::Lead).map(|other| format!("@{}", other.handle)).collect();
-            let reviewed = if has_reviewer {
-                "A worker's result is verified by @reviewer before it comes back to you."
-            } else {
-                "No one verifies a worker's result before it comes back to you."
+            let reviewed = match (has_reviewer, cadence) {
+                (true, ReviewCadence::Completion) => {
+                    format!("When your work changes files, @{REVIEWER} runs one completion check on the unified diff before your final answer.")
+                }
+                (true, ReviewCadence::PerWorker) => format!("A worker's result is verified by @{REVIEWER} before it comes back to you."),
+                _ => "No reviewer checks results before your answer.".to_owned(),
             };
             format!("The team changed. Your team is now: {}. {reviewed}", teammates.join(", "))
         }
-        Role::Worker if has_reviewer => "The team changed. Your report goes to @reviewer, who verifies the work before it reaches the lead.".to_owned(),
-        Role::Worker => "The team changed. There is no reviewer now: your report goes back to whoever gave you the task.".to_owned(),
-        Role::Reviewer => String::new(),
+        Role::Worker if cadence == ReviewCadence::PerWorker && has_reviewer => {
+            format!("The team changed. Your report goes to @{REVIEWER}, who verifies the work before it reaches the lead.")
+        }
+        Role::Worker if cadence == ReviewCadence::PerWorker => {
+            "The team changed. There is no reviewer now: your report goes back to whoever gave you the task.".to_owned()
+        }
+        Role::Worker | Role::Reviewer => String::new(),
     }
 }
 
@@ -271,6 +380,32 @@ pub fn asks_lead(report: &str) -> bool {
     after_q.trim_start_matches(|letter: char| matches!(letter, '*' | '_' | '`' | ' ')).starts_with(':')
 }
 
+/// What the lead says in the chat when the person stops the team. The person stopped it, so it waits on nobody.
+pub const STOPPED: &str = "Stopped before the team finished.";
+
+/// Whether the lead's latest reply to the person waits on them: it ends with a `QUESTION:` line, the choices under it
+/// as a list, or it is an error that ended the run. The line may be dressed in markdown, as `**QUESTION:**`.
+pub fn waiting(kind: MessageKind, body: &str) -> Option<Waiting> {
+    match kind {
+        MessageKind::Error if body != STOPPED => Some(Waiting::Stopped),
+        MessageKind::Message => {
+            let dressing = |letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>');
+            // A list item: a dash, star or plus, or a number with a dot or a bracket, then a space.
+            let choice = |line: &str| {
+                let line = line.trim_start();
+                let digits = line.find(|letter: char| !letter.is_ascii_digit()).unwrap_or(line.len());
+                let marker = if digits > 0 { line[digits..].strip_prefix(['.', ')']) } else { line.strip_prefix(['-', '*', '+']) };
+                marker.is_some_and(|after| after.starts_with(char::is_whitespace))
+            };
+            let last = body.lines().rev().find(|line| !line.trim().is_empty() && !choice(line))?;
+            let rest = last.trim_start_matches(dressing);
+            let asked = rest.get(..8).filter(|word| word.eq_ignore_ascii_case("QUESTION")).map(|_| rest[8..].trim_start_matches(dressing))?;
+            asked.strip_prefix(':').filter(|ask| !ask.trim_matches(dressing).is_empty()).map(|_| Waiting::Question)
+        }
+        _ => None,
+    }
+}
+
 /// What the reviewer made of a worker's result.
 pub enum Checked {
     /// The team has no reviewer, or the task was not a worker's.
@@ -327,7 +462,8 @@ pub fn results_prompt(outcomes: &[Outcome], last_round: bool, person: &str) -> S
     let has_question = outcomes.iter().any(|outcome| matches!(outcome.checked, Checked::AskedLead));
     let next = if last_round {
         format!(
-            "That was the last round of delegation for this request. Answer @{person} now (start with @{person}), naming teammates without the @ (worker-1, reviewer)."
+            "That was the last round of delegation for this request. \
+             Answer @{person} now (start with @{person}), naming teammates without the @ (worker-1, reviewer)."
         )
     } else if has_question {
         format!(
@@ -336,10 +472,52 @@ pub fn results_prompt(outcomes: &[Outcome], last_round: bool, person: &str) -> S
         )
     } else {
         format!(
-            "Delegate again if more is needed. Otherwise answer @{person} (start with @{person}), naming teammates without the @ (worker-1, reviewer): a line that starts with a teammate's @handle is always a new task."
+            "Delegate again if more is needed. \
+             Otherwise answer @{person} (start with @{person}), naming teammates without the @ (worker-1, reviewer): a line that starts with a teammate's @handle is always a new task."
         )
     };
     format!("Results from your team:\n\n{}\n\n{next}", told.join("\n\n"))
+}
+
+/// Prompt given to `@reviewer` for a single completion-level check against the unified diff.
+pub fn completion_review_prompt(request: &str, proposed_answer: &str, diff_stat: &str, diff: &str, round: usize) -> String {
+    let again = if round > 1 {
+        format!(
+            " This is completion check round {round}: you sent the earlier state back. Focus on whether the blocking defects you raised are resolved without regressions."
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Verify the completed changes against the user's request.{again}\n\n\
+         User request:\n{request}\n\n\
+         Proposed answer from @{LEAD}:\n{proposed_answer}\n\n\
+         Changed files:\n{diff_stat}\n\n\
+         Unified diff:\n```diff\n{diff}\n```\n\n\
+         End with `VERDICT: PASS` or `VERDICT: FAIL`."
+    )
+}
+
+/// Prompt given to `@lead` when `@reviewer` finds blocking defects during completion review.
+pub fn completion_rework_prompt(review: &str, person: &str) -> String {
+    format!(
+        "The reviewer checked the completed diff and sent it back:\n\n{review}\n\n\
+         Fix the blocking issues directly or delegate to a teammate (starting a line with their @handle), then answer @{person} (starting with @{person})."
+    )
+}
+
+/// Prompt given to a worker when integrating its branch hits merge conflicts against the workstream branch.
+pub fn conflict_prompt(files: &[String]) -> String {
+    let list = if files.is_empty() {
+        "- (run `git status` to inspect unmerged paths)".to_owned()
+    } else {
+        files.iter().map(|file| format!("- {file}")).collect::<Vec<_>>().join("\n")
+    };
+    format!(
+        "Integrating your changes into the workstream branch hit merge conflicts in:\n{list}\n\n\
+         The workstream branch has been merged into your checkout leaving conflict markers. \
+         Resolve the conflicts in those files, verify the code still passes checks, and reply with what you resolved."
+    )
 }
 
 /// What the person wrote while the team was at work, for the lead's next turn.
@@ -347,11 +525,57 @@ pub fn followup_prompt(messages: &[String]) -> String {
     format!("While the team was working, the person wrote:\n\n{}", messages.join("\n\n"))
 }
 
+/// What the lead is told when the person writes while teammates are still working, so the lead can answer
+/// immediately or delegate additional work without waiting for the running round to finish.
+pub fn steering_prompt(still_working: &[String], finished: &[Outcome], messages: &[String], last_round: bool, person: &str) -> String {
+    let mut parts = Vec::new();
+    if !finished.is_empty() {
+        let told: Vec<String> = finished.iter().map(Outcome::told).collect();
+        parts.push(format!("Results received so far:\n\n{}", told.join("\n\n")));
+    }
+    let status = if still_working.is_empty() {
+        String::new()
+    } else {
+        format!("Still working in the background: {}. ", still_working.join(", "))
+    };
+    let next = if last_round {
+        format!(
+            "{status}Answer @{person} now (start with @{person}), naming teammates without the @ (worker-1, reviewer). \
+             Any teammates still working will finish and report back to you once done."
+        )
+    } else {
+        format!(
+            "{status}Reply to @{person} right away (start with @{person}), or delegate a new task on a line starting with a teammate's @handle if needed. \
+             When only mentioning a teammate, write their handle without the @ (worker-1, reviewer). \
+             Any teammates still working will keep running and report back to you once done."
+        )
+    };
+    parts.push(format!("While your team was working, @{person} wrote:\n\n{}\n\n{next}", messages.join("\n\n")));
+    parts.join("\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{agents, Access, ProviderId, Seat, TeamChoice};
     use crate::providers::agent_name;
+
+    /// A reply waits on the person when its last line, the choices under it aside, asks them; an error that ended
+    /// the run does too, and the line the person's own Stop leaves does not.
+    #[test]
+    fn reads_what_waits_on_the_person() {
+        let asked = "@You We need your call.\n\nQUESTION: Should part six target prod or staging?\n- Staging (recommended): safe\n- Production: live";
+        assert_eq!(waiting(MessageKind::Message, asked), Some(Waiting::Question));
+        assert_eq!(waiting(MessageKind::Message, "Done.\n\n**QUESTION:** Which date?\n1. Monday\n2) Friday\n"), Some(Waiting::Question));
+        assert_eq!(waiting(MessageKind::Message, "Which date should it carry?\nQUESTION: Monday or Friday?"), Some(Waiting::Question));
+        assert_eq!(waiting(MessageKind::Message, "QUESTION: Which one?\n\nI went with Monday."), None);
+        assert_eq!(waiting(MessageKind::Message, "QUESTION:\n- Monday\n- Friday"), None);
+        assert_eq!(waiting(MessageKind::Message, "All done: both parts are verified."), None);
+        assert_eq!(waiting(MessageKind::Message, "- Monday\n- Friday"), None);
+        assert_eq!(waiting(MessageKind::Error, "Codex could not run: the model is overloaded."), Some(Waiting::Stopped));
+        assert_eq!(waiting(MessageKind::Error, STOPPED), None);
+        assert_eq!(waiting(MessageKind::Report, "QUESTION: JSON or CSV?"), None);
+    }
 
     /// One seat on each CLI, each on a model whose name is nowhere else.
     fn team() -> Vec<Agent> {
@@ -363,6 +587,7 @@ mod tests {
             reviewer: Some(seat(ProviderId::Antigravity, "gemini-4-neon-high")),
             access: Access::Auto,
             auto: None,
+            mode: None,
             customized: true,
         };
         agents(&team, agent_name)
@@ -391,15 +616,28 @@ mod tests {
             Outcome { handle: "worker-2".into(), report: Err("Codex could not run: gpt-6.2-sol is not available.".into()), checked: Checked::NotAsked },
             Outcome { handle: "worker-1".into(), report: Ok("Wrote the docs.".into()), checked: Checked::Unavailable },
         ];
-        let mut read: Vec<String> = team.iter().map(|agent| brief(agent, &team, "/work/project", "Carmine")).collect();
+        let mut read: Vec<String> = team
+            .iter()
+            .flat_map(|agent| {
+                [
+                    brief(agent, &team, "/work/project", "Carmine", ReviewCadence::Completion, true),
+                    brief(agent, &team, "/work/project", "Carmine", ReviewCadence::PerWorker, false),
+                ]
+            })
+            .collect();
         read.extend([
             task_prompt("Build the parser."),
             review_prompt("worker-1", "Build the parser.", "Built the parser.", 2),
             rework_prompt("The tests are missing.\nVERDICT: FAIL"),
+            completion_review_prompt("Add export.", "@Carmine Done.", " 1 file changed", "+pub fn export() {}", 2),
+            completion_rework_prompt("Missing test.\nVERDICT: FAIL", "Carmine"),
+            conflict_prompt(&["src/lib.rs".into()]),
             results_prompt(&outcomes, false, "Carmine"),
             followup_prompt(&["Also the docs.".into()]),
+            steering_prompt(&["worker-1".into()], &outcomes[..1], &["Keep the old flag.".into()], false, "Carmine"),
         ]);
-        read.extend(team.iter().map(|agent| roster(agent, &team)));
+        read.extend(team.iter().map(|agent| roster(agent, &team, ReviewCadence::Completion)));
+        read.extend(team.iter().map(|agent| roster(agent, &team, ReviewCadence::PerWorker)));
         let names: Vec<String> =
             team.iter().flat_map(|agent| [agent.name.clone(), agent.model.clone(), agent.provider.as_str().to_owned(), agent.effort.clone()]).collect();
         for text in &read {
@@ -422,15 +660,19 @@ mod tests {
         let no_reviewer = |team: &[Agent]| team.iter().filter(|agent| agent.role != Role::Reviewer).cloned().collect::<Vec<_>>();
         let (lead, worker, reviewer) = (&before[0], &before[1], &before[3]);
         assert_eq!(
-            roster(lead, &fewer(&before)),
+            roster(lead, &fewer(&before), ReviewCadence::PerWorker),
             "The team changed. Your team is now: @worker-1, @reviewer. A worker's result is verified by @reviewer before it comes back to you."
         );
-        assert_ne!(roster(lead, &before), roster(lead, &fewer(&before)));
-        // A worker's brief names only the lead and the reviewer.
-        assert_eq!(roster(worker, &before), roster(worker, &fewer(&before)));
-        assert_ne!(roster(worker, &before), roster(worker, &no_reviewer(&before)));
-        assert!(roster(worker, &no_reviewer(&before)).contains("There is no reviewer now"));
-        assert_eq!(roster(reviewer, &before), "");
+        assert_ne!(roster(lead, &before, ReviewCadence::Completion), roster(lead, &fewer(&before), ReviewCadence::Completion));
+        assert!(roster(lead, &before, ReviewCadence::Completion).contains("completion check"));
+        // In Completion mode workers always report to @lead, so toggling reviewer alters nothing in their brief.
+        assert_eq!(roster(worker, &before, ReviewCadence::Completion), "");
+        assert_eq!(roster(worker, &no_reviewer(&before), ReviewCadence::Completion), "");
+        // In PerWorker mode a worker's brief names only the lead and the reviewer.
+        assert_eq!(roster(worker, &before, ReviewCadence::PerWorker), roster(worker, &fewer(&before), ReviewCadence::PerWorker));
+        assert_ne!(roster(worker, &before, ReviewCadence::PerWorker), roster(worker, &no_reviewer(&before), ReviewCadence::PerWorker));
+        assert!(roster(worker, &no_reviewer(&before), ReviewCadence::PerWorker).contains("There is no reviewer now"));
+        assert_eq!(roster(reviewer, &before, ReviewCadence::Completion), "");
     }
 
     #[test]
@@ -525,5 +767,55 @@ mod tests {
         assert!(told.contains("answer them by delegating back to their @handle"), "{told}");
         assert!(told.contains("Only if you are also unsure, or only @Carmine can decide, stop and ask @Carmine"), "{told}");
         assert!(delegation(&told, &team(), LEAD).is_empty());
+    }
+
+    #[test]
+    fn briefs_are_unhobbled_and_skip_git_workarounds() {
+        let team = team();
+        let lead_brief = brief(&team[0], &team, "/work/project", "Carmine", ReviewCadence::Completion, true);
+        let worker_brief = brief(&team[1], &team, "/work/project", "Carmine", ReviewCadence::Completion, true);
+        let reviewer_brief = brief(&team[3], &team, "/work/project", "Carmine", ReviewCadence::Completion, true);
+        let outcomes = [Outcome {
+            handle: "worker-1".into(),
+            report: Ok("Done.".into()),
+            checked: Checked::NotAsked,
+        }];
+        let results = results_prompt(&outcomes, true, "Carmine");
+
+        for text in [&lead_brief, &worker_brief, &reviewer_brief, &results] {
+            for banned in ["temporary git worktrees", "temporary per-worker branches", "IMPORTANT", "MUST", "double-check"] {
+                assert!(!text.contains(banned), "unexpected `{banned}` in:\n{text}");
+            }
+        }
+        assert!(lead_brief.contains("isolated checkout") || lead_brief.contains("isolated workspace"), "{lead_brief}");
+        assert!(worker_brief.contains("Your report goes back to @lead."), "{worker_brief}");
+        assert!(reviewer_brief.contains("Pass by default"), "{reviewer_brief}");
+        assert!(reviewer_brief.contains("unrequested refactors"), "{reviewer_brief}");
+        assert!(reviewer_brief.contains("style preferences"), "{reviewer_brief}");
+        assert!(delegation(&completion_rework_prompt("Broken build.\nVERDICT: FAIL", "Carmine"), &team, LEAD).is_empty());
+        assert!(delegation(&results, &team, LEAD).is_empty());
+    }
+
+    #[test]
+    fn direct_and_subagent_briefs_describe_mcp_without_banned_words() {
+        let direct = direct_brief("/work/project", "Carmine", true, &["claude", "grok"]);
+        assert!(direct.contains("umbratic_spawn_agents"));
+        assert!(direct.contains("umbratic_list_providers"));
+        assert!(direct.contains("claude, grok"));
+        assert!(direct.contains("isolated checkout"));
+
+        let ro = subagent_brief("subagent-1", "/work/sub-1", true, true);
+        assert!(ro.contains("without making edits"));
+        assert!(ro.contains("subagent-1"));
+
+        let rw = subagent_brief("subagent-2", "/work/sub-2", true, false);
+        assert!(rw.contains("isolated checkout"));
+        assert!(rw.contains("without creating extra git worktrees"));
+
+        for text in [&direct, &ro, &rw] {
+            for banned in ["temporary git worktrees", "temporary per-worker branches", "IMPORTANT", "MUST", "double-check"] {
+                assert!(!text.contains(banned), "unexpected `{banned}` in:\n{text}");
+            }
+        }
     }
 }

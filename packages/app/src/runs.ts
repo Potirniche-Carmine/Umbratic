@@ -126,10 +126,15 @@ export function timeline(run: Run): Moment[] {
         else out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} finished`, handles: [message.from]});
         break;
       case 'review':
-        out.push({type: 'step', key: message.id, text: message.verdict === 'pass' ? `The reviewer passed ${roleLabel(to)}'s work` : `The reviewer sent ${roleLabel(to)}'s work back`, handles: [to]});
+        if (to === 'lead') {
+          out.push({type: 'step', key: message.id, text: message.verdict === 'pass' ? 'The reviewer passed the changes' : 'The reviewer sent the changes back', handles: ['reviewer']});
+        } else {
+          out.push({type: 'step', key: message.id, text: message.verdict === 'pass' ? `The reviewer passed ${roleLabel(to)}'s work` : `The reviewer sent ${roleLabel(to)}'s work back`, handles: [to]});
+        }
         break;
       case 'error':
-        if (message.from === 'reviewer' && led(to)) out.push({type: 'step', key: message.id, text: `The reviewer could not check ${roleLabel(to)}'s work`, handles: ['reviewer']});
+        if (message.from === 'reviewer' && to === 'lead') out.push({type: 'step', key: message.id, text: 'The reviewer could not check the changes', handles: ['reviewer']});
+        else if (message.from === 'reviewer' && led(to)) out.push({type: 'step', key: message.id, text: `The reviewer could not check ${roleLabel(to)}'s work`, handles: ['reviewer']});
         else out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} could not finish`, handles: [message.from]});
         break;
       default:
@@ -214,7 +219,9 @@ export function caption(message: Message, reader?: string): {text: string; tone:
       }
       return {text: reader && message.to.includes(reader) ? `Report from ${who(message.from)}` : `Report to ${others(message.to)}`, tone: 'plain'};
     case 'review': {
-      const review = message.from === reader ? `Review of ${others(message.to)}` : 'Review';
+      const review = message.from === reader
+        ? (message.to.includes('lead') ? 'Completion review' : `Review of ${others(message.to)}`)
+        : 'Review';
       return message.verdict === 'pass' ? {text: `${review} · Passed`, tone: 'pass'} : {text: `${review} · Sent back`, tone: 'fail'};
     }
     case 'error': return {text: 'Error', tone: 'error'};

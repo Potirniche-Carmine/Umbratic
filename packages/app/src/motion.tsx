@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState, type ReactNode} from 'react';
+import React, {useEffect, useRef, useSyncExternalStore, type ReactNode} from 'react';
 import {AccessibilityInfo, Animated, Easing, type StyleProp, type ViewStyle} from 'react-native';
 import {macos} from './host';
 
@@ -13,16 +13,22 @@ export const SPRING = {pressIn: 0.12, pressOut: 0.2, segment: 0.2, toggle: 0.2, 
 
 // Whether the person asked their computer for less motion: asked once, and heard of when it changes.
 let reduced = false;
-const motionListeners = new Set<(value: boolean) => void>();
+const motionListeners = new Set<() => void>();
 const notifyReduced = (value: boolean) => {
   if (reduced === value) return;
   reduced = value;
-  motionListeners.forEach(listener => listener(value));
+  motionListeners.forEach(listener => listener());
 };
 try {
   AccessibilityInfo.isReduceMotionEnabled().then(notifyReduced, () => undefined);
   AccessibilityInfo.addEventListener('reduceMotionChanged', notifyReduced);
 } catch { /* A host that cannot say moves as usual. */ }
+
+const subscribeReduced = (listener: () => void) => {
+  motionListeners.add(listener);
+  return () => { motionListeners.delete(listener); };
+};
+const getReduced = () => reduced;
 
 /** Whether movement is to be left out, and only fades kept. */
 export function reducedMotion(): boolean {
@@ -31,13 +37,7 @@ export function reducedMotion(): boolean {
 
 /** Subscribes to the system's Reduce Motion preference so animated components react live. */
 export function useReducedMotion(): boolean {
-  const [value, setValue] = useState(reduced);
-  useEffect(() => {
-    setValue(reduced);
-    motionListeners.add(setValue);
-    return () => { motionListeners.delete(setValue); };
-  }, []);
-  return value;
+  return useSyncExternalStore(subscribeReduced, getReduced, getReduced);
 }
 
 /**
@@ -49,11 +49,14 @@ export function spring(value: Animated.Value, toValue: number, response = 0.24, 
   return Animated.spring(value, {toValue, stiffness, damping: 2 * Math.sqrt(stiffness), mass: 1, useNativeDriver: native});
 }
 
-/** A value that follows `target` on that spring: a control's answer to the pointer. */
+/** A value that follows `target` on that spring: a control's answer to the pointer. Skips running a no-op spring on mount. */
 export function useSpring(target: number, response = 0.24, native = NATIVE_DRIVER): Animated.Value {
   const reduce = useReducedMotion();
   const value = useRef(new Animated.Value(target)).current;
+  const lastTarget = useRef(target);
   useEffect(() => {
+    if (lastTarget.current === target) return;
+    lastTarget.current = target;
     if (reduce) { value.setValue(target); return; }
     const moving = spring(value, target, response, native);
     moving.start();
@@ -112,8 +115,9 @@ function ArriveAnimated({children}: {children: ReactNode}) {
   const reduce = useReducedMotion();
   const shown = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    const arriving = Animated.timing(shown, {toValue: 1, duration: 160, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
-    arriving.start();
+    // Drive arrival in JS so a ScrollView child can never be stranded at native opacity 0 if a native driver batch drops.
+    const arriving = Animated.timing(shown, {toValue: 1, duration: 160, easing: EASE_OUT, useNativeDriver: false});
+    arriving.start(({finished}) => { if (!finished) shown.setValue(1); });
     return () => arriving.stop();
   }, [shown]);
   const rise = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [5, 0]});

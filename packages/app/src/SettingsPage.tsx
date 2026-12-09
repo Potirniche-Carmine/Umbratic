@@ -3,12 +3,14 @@ import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
+import {SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
-import {copyText, noFocusRing, openLink} from './host';
+import {copyText, desktop, getKeepAwakeLidClosed, macos, noFocusRing, onReturn, openLink, setKeepAwakeLidClosed} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
-import type {Extensions, FileView, ProviderId, Settings, Snapshot, Theme} from './protocol';
+import type {Extensions, FileView, Provider, ProviderId, Settings, Theme} from './protocol';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
+import {LANDING_MODES, REVIEW_CADENCES, formatCopyIgnored, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {ACCESS, MOST_WORKERS} from './team';
 import {themed, useTheme} from './theme';
@@ -34,11 +36,12 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export function SettingsPage({section, onSection, provider, onProvider, settings, error, snapshot, working, recording, onRecord, onSet, providers, extensions, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, providers, extensions, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
-  settings: Settings; error: string | null; snapshot: Snapshot;
+  settings: Settings; error: string | null;
+  providerList: Provider[]; version: string; dataPath: string;
   /** A team is at work somewhere: a restart to update asks first. */
   working: boolean;
   recording: Recording | null; onRecord: (id: string | null) => void;
@@ -57,52 +60,163 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
   const {colors} = useTheme(); const styles = useStyles();
   const scrollRef = useRef<ScrollView>(null);
   useEscape(onClose, active);
-  const opened = section === 'connections' ? snapshot.providers.find(item => item.id === provider) ?? null : null;
+  const opened = section === 'connections' ? providerList.find(item => item.id === provider) ?? null : null;
   useEscape(() => onProvider(null), active && !!opened);
   const pageKey = opened ? opened.id : section;
   useEffect(() => { scrollRef.current?.scrollTo({y: 0, animated: false}); }, [pageKey]);
   /** Why a change on a CLI's page did not take. */
   const [refused, setRefused] = useState<string | null>(null);
+  const [generalError, setGeneralError] = useState<string | null>(null);
+  const [lidAwake, setLidAwake] = useState(false);
+  const [lidBusy, setLidBusy] = useState(false);
+  const ignoredKey = formatCopyIgnored(settings.copyIgnored);
+  const [ignoredText, setIgnoredText] = useState(ignoredKey);
+  useEffect(() => { setIgnoredText(ignoredKey); }, [ignoredKey]);
+  const commitIgnored = useCallback(() => {
+    const parsed = parseCopyIgnored(ignoredText);
+    const same = parsed.length === settings.copyIgnored.length
+      && parsed.every((item, i) => item === settings.copyIgnored[i]);
+    if (!same) onSet({copyIgnored: parsed});
+    else setIgnoredText(formatCopyIgnored(parsed));
+  }, [ignoredText, settings.copyIgnored, onSet]);
   useEffect(() => {
     if (!refused) return;
     const timer = setTimeout(() => setRefused(null), 8000);
     return () => clearTimeout(timer);
   }, [refused]);
+  useEffect(() => {
+    if (!generalError) return;
+    const timer = setTimeout(() => setGeneralError(null), 6000);
+    return () => clearTimeout(timer);
+  }, [generalError]);
+  useEffect(() => {
+    if (!macos || !active || section !== 'general') return;
+    let current = true;
+    const sync = () => { getKeepAwakeLidClosed().then(on => { if (current) setLidAwake(on); }); };
+    sync();
+    const off = onReturn(sync);
+    return () => { current = false; off(); };
+  }, [active, section]);
+  useEffect(() => {
+    if (!settings.keepAwake) setLidAwake(false);
+  }, [settings.keepAwake]);
   const title = SECTION_LABELS.find(item => item.id === section)!.label;
   const choose = (next: SettingsSection) => { onRecord(null); onProvider(null); onSection(next); };
 
   let body: ReactNode = null;
   if (section === 'general') {
     const access = ACCESS.find(item => item.id === settings.access) ?? ACCESS[1];
+    const cadence = REVIEW_CADENCES.find(item => item.id === settings.reviewCadence) ?? REVIEW_CADENCES[0];
+    const landingMode = LANDING_MODES.find(item => item.id === settings.landingMode) ?? LANDING_MODES[0];
     const displayName = settings.userName.trim();
-    body = <Group>
-      <Row label="Your name" caption="Shown on your messages and in the top-right profile badge.">
-        <View style={styles.profileRow}>
-          <Avatar userName={displayName} size={24} />
-          <Text numberOfLines={1} style={styles.profileValue}>{displayName || 'You'}</Text>
-          {onEditProfile ? <Button label={displayName ? 'Change' : 'Set name'} onPress={onEditProfile} /> : null}
-        </View>
-      </Row>
-      <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
-        <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
-      </Row>
-      <Row label="Max review rounds" caption="How often the reviewer may send a worker's result back before the lead gets it unchecked.">
-        <Segmented label="Max review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />
-      </Row>
-      <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
-        <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
-      </Row>
-      <Row label="New teams start with" caption={access.means} lines={2} last>
-        <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
-      </Row>
-    </Group>;
+    body = <>
+      <Group>
+        <Row label="Your name" caption="Shown on your messages and at the foot of the folders.">
+          <View style={styles.profileRow}>
+            <Avatar userName={displayName} size={24} />
+            <Text numberOfLines={1} style={styles.profileValue}>{displayName || 'You'}</Text>
+            {onEditProfile ? <Button label={displayName ? 'Change' : 'Set name'} onPress={onEditProfile} /> : null}
+          </View>
+        </Row>
+        <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
+          <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
+        </Row>
+        {desktop ? <Row label="Keep computer awake" caption="Prevents idle sleep while Umbratic is open.">
+          <Switch label="Keep computer awake" value={settings.keepAwake} onChange={keepAwake => {
+            onSet({keepAwake});
+            if (!keepAwake && lidAwake) {
+              setLidAwake(false);
+              void setKeepAwakeLidClosed(false).catch(() => undefined);
+            }
+          }} />
+        </Row> : null}
+        {macos && settings.keepAwake ? <Row label="Also when lid is closed"
+          caption="Asks for administrator permission for this session. Restores sleep automatically if Umbratic quits, crashes, or battery drops to 15%. Keep your Mac ventilated.">
+          <Switch label="Also when lid is closed" value={lidAwake} disabled={lidBusy} onChange={next => {
+            if (lidBusy) return;
+            setLidBusy(true);
+            setGeneralError(null);
+            setKeepAwakeLidClosed(next).then(
+              on => { setLidAwake(on); setLidBusy(false); },
+              cause => {
+                setLidAwake(false);
+                setLidBusy(false);
+                setGeneralError(cause instanceof Error ? cause.message : String(cause));
+              },
+            );
+          }} />
+        </Row> : null}
+        <Row label="Browser access" caption="Let coding agents browse web pages with Playwright."
+          below={settings.browser.enabled ? <View style={styles.browserList}>
+            {providerList.map((item, index) => (
+              <View key={item.id} style={[styles.browserRow, index === providerList.length - 1 && styles.rowLast]}>
+                <Avatar provider={item.id} size={18} />
+                <Text selectable={false} numberOfLines={1} style={styles.browserName}>{item.name}</Text>
+                <Switch label={`Browser access for ${item.name}`} value={settings.browser[item.id]}
+                  onChange={on => onSet({browser: {...settings.browser, [item.id]: on}})} />
+              </View>
+            ))}
+          </View> : undefined}>
+          <Switch label="Browser access" value={settings.browser.enabled} onChange={enabled => onSet({browser: {...settings.browser, enabled}})} />
+        </Row>
+        <Row label="Expert mode" caption="Unlocks custom teams, Direct mode, access controls, context ring, and workspace settings." last>
+          <Switch label="Expert mode" value={settings.expert} onChange={expert => onSet({expert})} />
+        </Row>
+      </Group>
+      {settings.expert ? <>
+        <Text selectable={false} style={styles.groupTitle}>Expert</Text>
+        <Group>
+          <Row label="Show the lead’s context" caption="A compact ring next to the microphone, with Compact and New session.">
+            <Switch label="Show the lead’s context" value={settings.showContext} onChange={showContext => onSet({showContext})} />
+          </Row>
+          <Row label="Fresh session on new topic" caption="Start a fresh team session automatically when you switch to an unrelated task.">
+            <Switch label="Fresh session on new topic" value={settings.autoNewTopic} onChange={autoNewTopic => onSet({autoNewTopic})} />
+          </Row>
+          <Row label="Fresh session on new topic in Direct" caption="Also auto-reset Direct chats on an unrelated task (off by default).">
+            <Switch label="Fresh session on new topic in Direct" value={settings.autoNewTopicDirect} onChange={autoNewTopicDirect => onSet({autoNewTopicDirect})} />
+          </Row>
+          <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
+            <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
+          </Row>
+          <Row label="Review cadence" caption={cadence.means} lines={2}>
+            <Segmented label="Review cadence" value={settings.reviewCadence} options={REVIEW_CADENCES} onChange={reviewCadence => onSet({reviewCadence})} style={styles.cadence} />
+          </Row>
+          <Row label="Max review rounds" caption="How often the reviewer may send changes back before the lead finishes.">
+            <Segmented label="Max review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />
+          </Row>
+          <Row label="New teams start with" caption={access.means} lines={2}>
+            <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
+          </Row>
+          <Row label="Isolate workstreams" caption="Run each workstream and parallel worker in its own git worktree.">
+            <Switch label="Isolate workstreams" value={settings.worktrees} onChange={worktrees => onSet({worktrees})} />
+          </Row>
+          <Row label="When a task finishes" caption={landingMode.means} lines={2}>
+            <Segmented label="When a task finishes" value={settings.landingMode} options={LANDING_MODES} onChange={landingMode => onSet({landingMode})} style={styles.landing} />
+          </Row>
+          <Row label="Local files to copy" caption="Relative paths copied into fresh workspaces, separated by commas." last
+            below={<View style={styles.data}>
+              <SingleLineInput value={ignoredText} onChangeText={setIgnoredText} onBlur={commitIgnored} onSubmitEditing={commitIgnored}
+                placeholder=".env, .env.local" autoCapitalize="none" autoCorrect={false} accessibilityLabel="Local files to copy" />
+            </View>} />
+        </Group>
+      </> : null}
+    </>;
   } else if (opened) {
+    const browserOn = settings.browser.enabled && settings.browser[opened.id];
+    const toggleProviderBrowser = (next: boolean) => {
+      if (settings.browser.enabled) {
+        onSet({browser: {...settings.browser, [opened.id]: next}});
+      } else if (next) {
+        onSet({browser: {enabled: true, claude: false, codex: false, antigravity: false, grok: false, [opened.id]: true}});
+      }
+    };
     body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
+      browserEnabled={browserOn} onToggleBrowser={toggleProviderBrowser}
       onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />;
   } else if (section === 'connections') {
     body = <>
       <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
-      <ProviderList providers={snapshot.providers} {...providers} onOpen={onProvider} />
+      <ProviderList providers={providerList} {...providers} onOpen={onProvider} />
       <View style={[styles.footer, styles.afterList]}>
         <RefreshButton onRefresh={() => providers.onRefresh(true)} accessibilityLabel="Refresh coding agents and their updates" style={styles.look} />
       </View>
@@ -117,7 +231,7 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
     body = <Keyboard settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} />;
   } else if (section === 'updates') {
     body = <>
-      <Group><View style={styles.padded}><UpdateSettings version={snapshot.version} working={working} /></View></Group>
+      <Group><View style={styles.padded}><UpdateSettings version={version} working={working} /></View></Group>
       <Group>
         <Row label="Check for updates automatically" caption="Umbratic looks for a new version of itself and of the coding agents when it opens, then every five hours." last>
           <Switch label="Check for updates automatically" value={settings.checkUpdates} onChange={checkUpdates => onSet({checkUpdates})} />
@@ -129,11 +243,11 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
       <View style={styles.about}>
         <Logo style={styles.logo} />
         <Text style={styles.appName}>Umbratic</Text>
-        <Text selectable {...noFocusRing} style={styles.version}>Version {snapshot.version}</Text>
+        <Text selectable {...noFocusRing} style={styles.version}>Version {version}</Text>
       </View>
       <Group>
         <Row label="Data" caption="Everything Umbratic keeps (folders, workstreams, chats and settings) is in this one folder."
-          below={<View style={styles.data}><CommandBox command={snapshot.data} onCopy={() => copyText(snapshot.data)} label="the data folder's path" /></View>} />
+          below={<View style={styles.data}><CommandBox command={dataPath} onCopy={() => copyText(dataPath)} label="the data folder's path" /></View>} />
         <Row label="Releases" last>
           <Hoverable accessibilityRole="link" accessibilityLabel="Open Umbratic's releases on GitHub" onPress={() => openLink(RELEASES)}
             style={({hovered}) => [styles.link, hovered && {opacity: 0.7}]}>
@@ -170,13 +284,17 @@ export function SettingsPage({section, onSection, provider, onProvider, settings
             <Icon name="chevronRight" color={colors.faint} size={18} stroke={2} />
             <Text accessibilityRole="header" numberOfLines={1} style={[styles.title, styles.here]}>{opened.name}</Text>
           </View> : <Text accessibilityRole="header" style={styles.title}>{title}</Text>}
-          {!!(error ?? (opened && refused)) && <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error ?? refused}</Text>}
+          {!!(error ?? (section === 'general' && generalError) ?? (opened && refused)) && (
+            <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>
+              {error ?? (section === 'general' ? generalError : null) ?? refused}
+            </Text>
+          )}
         </View>
         {body}
       </View>
     </ScrollView>
   </View>;
-}
+});
 
 /** Rows in a rounded frame. */
 function Group({children}: {children: ReactNode}) {
@@ -314,6 +432,8 @@ const useStyles = themed(colors => StyleSheet.create({
   rounds: {width: 190},
   workers: {width: 290},
   access: {width: 290},
+  cadence: {width: 290},
+  landing: {width: 336},
   theme: {width: 230},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},
@@ -325,6 +445,9 @@ const useStyles = themed(colors => StyleSheet.create({
   data: {marginTop: 10},
   profileRow: {flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 260},
   profileValue: {fontSize: 13.5, color: colors.secondary, flexShrink: 1},
+  browserList: {marginTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  browserRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  browserName: {flex: 1, fontSize: 13.5, color: colors.text},
   link: {flexDirection: 'row', alignItems: 'center', gap: 5},
   linkText: {fontSize: 14, color: colors.text},
   shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},

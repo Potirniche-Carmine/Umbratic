@@ -1,5 +1,9 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useLayoutEffect, useState} from 'react';
 import {AppState, Clipboard, Linking, NativeEventEmitter, NativeModules, Platform, type ViewStyle} from 'react-native';
+
+export type ContextMenuItem =
+  | {separator: true}
+  | {id: string; label: string; destructive?: boolean; disabled?: boolean};
 
 /** What the desktop host (macOS or Windows) adds to React Native. In a browser it is absent and each call does nothing. */
 type UmbraticWindow = {
@@ -8,6 +12,14 @@ type UmbraticWindow = {
   setCursor?(kind: string): void;
   windowReady?(): void;
   startDictation?(): void;
+  scrollCaretIntoView?(): void;
+  copyImage?(uriOrPath: string): Promise<boolean>;
+  saveImage?(uriOrPath: string, suggestedName: string): Promise<boolean>;
+  showContextMenu?(items: ContextMenuItem[]): Promise<string | null>;
+  ackTerminate?(): void;
+  setKeepAwake?(awake: boolean): void;
+  setKeepAwakeLidClosed?(enabled: boolean): Promise<boolean>;
+  getKeepAwakeLidClosed?(): Promise<boolean>;
   addListener?(name: string): void;
   removeListeners?(count: number): void;
 };
@@ -22,7 +34,7 @@ export const web = Platform.OS === 'web';
 export const noFocusRing: object = desktop ? {enableFocusRing: false} : {};
 
 /** Room the title bar leaves at its left: the traffic lights macOS draws there, or a margin on Windows and in a browser. */
-export const TITLE_INSET = macos ? 78 : 14;
+export const TITLE_INSET = macos ? 86 : 14;
 
 let savedDragRegion: [number, number, number, number] = [0, 0, 0, 0];
 let dragSuspended = 0;
@@ -38,7 +50,7 @@ export function setDragRegion(x: number, y: number, width: number, height: numbe
  * sits over the window, so controls near the top edge receive clicks instead of being swallowed by the drag band.
  */
 export function useSuspendDragRegion(active: boolean) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active || !desktop) return;
     if (dragSuspended++ === 0) window_?.setDragRegion(0, 0, 0, 0);
     return () => {
@@ -143,6 +155,95 @@ export function copyText(text: string) {
   Clipboard.setString(text);
 }
 
+/** Scrolls the active multiline text view on macOS so a programmatically inserted newline stays visible. */
+export function scrollCaretIntoView() {
+  if (macos) window_?.scrollCaretIntoView?.();
+}
+
+/** Encodes a local filesystem path into a valid `file://` URI, escaping `#`, `?`, `%`, and spaces cleanly. */
+export function fileUri(pathOrUri: string): string {
+  if (!pathOrUri) return '';
+  if (pathOrUri.startsWith('data:') || pathOrUri.startsWith('http://') || pathOrUri.startsWith('https://')) return pathOrUri;
+  if (pathOrUri.startsWith('file://')) return pathOrUri;
+  const normalized = pathOrUri.replace(/\\/g, '/');
+  const encoded = normalized
+    .split('/')
+    .map((segment, index) => (index === 0 && /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment)))
+    .join('/');
+  return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+/** True when the desktop host can display an OS-native popup context menu (`NSMenu` on macOS, Win32 popup on Windows). */
+export function canShowNativeContextMenu(): boolean {
+  return desktop && typeof window_?.showContextMenu === 'function';
+}
+
+/** Shows a native OS context menu at the current pointer position, resolving to the chosen item id or null if dismissed. */
+export async function showNativeContextMenu(items: ContextMenuItem[]): Promise<string | null> {
+  if (!desktop || typeof window_?.showContextMenu !== 'function') return null;
+  return window_.showContextMenu(items).then(result => (typeof result === 'string' && result ? result : null), () => null);
+}
+
+/** Copies an image (file path, file:// URI, or data: URL) to the system clipboard as image data. */
+export async function copyImage(uriOrPath: string): Promise<boolean> {
+  if (!uriOrPath) return false;
+  if (desktop && typeof window_?.copyImage === 'function') {
+    return window_.copyImage(uriOrPath).then(Boolean, () => false);
+  }
+  if (web && typeof globalThis.fetch === 'function') {
+    try {
+      const response = await globalThis.fetch(uriOrPath);
+      const blob = await response.blob();
+      let pngBlob = blob;
+      if (blob.type !== 'image/png' && typeof document !== 'undefined' && typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0);
+          const converted = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
+          if (converted) pngBlob = converted;
+        }
+        bitmap.close?.();
+      }
+      const nav = globalThis.navigator as {clipboard?: {write?: (items: unknown[]) => Promise<void>}} | undefined;
+      const ClipboardItemCtor = (globalThis as {ClipboardItem?: new (items: Record<string, Blob>) => unknown}).ClipboardItem;
+      if (nav?.clipboard?.write && ClipboardItemCtor) {
+        await nav.clipboard.write([new ClipboardItemCtor({'image/png': pngBlob})]);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** Prompts to save an image to disk (native Save dialog on desktop, or browser download on web). */
+export async function saveImage(uriOrPath: string, suggestedName = ''): Promise<boolean> {
+  if (!uriOrPath) return false;
+  if (desktop && typeof window_?.saveImage === 'function') {
+    return window_.saveImage(uriOrPath, suggestedName).then(Boolean, () => false);
+  }
+  if (web && typeof document !== 'undefined') {
+    try {
+      const link = document.createElement('a');
+      link.href = uriOrPath;
+      link.download = suggestedName || 'image.png';
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function openLink(url: string) {
   Linking.openURL(url).catch(() => undefined);
 }
@@ -150,7 +251,7 @@ export function openLink(url: string) {
 /** Calls `back` each time the person comes back to Umbratic from another app, a terminal for one. Returns what stops it. */
 export function onReturn(back: () => void): () => void {
   const listening = AppState.addEventListener('change', state => { if (state === 'active') back(); });
-  const win = windows && window_
+  const win = desktop && window_
     ? new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
       'UmbraticWindowState',
       (event: {active?: boolean}) => { if (event?.active) back(); },
@@ -159,10 +260,53 @@ export function onReturn(back: () => void): () => void {
   return () => { listening.remove(); win?.remove(); };
 }
 
+/** Calls `blur` whenever the Umbratic window loses focus or the app moves to the background. */
+export function onWindowBlur(blur: () => void): () => void {
+  const listening = AppState.addEventListener('change', state => { if (state !== 'active') blur(); });
+  const win = desktop && window_
+    ? new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
+      'UmbraticWindowState',
+      (event: {active?: boolean}) => { if (event?.active === false) blur(); },
+    )
+    : null;
+  const onDomBlur = () => blur();
+  const onVisibility = () => { if (typeof document !== 'undefined' && document.visibilityState === 'hidden') blur(); };
+  if (web && typeof window !== 'undefined') {
+    window.addEventListener('blur', onDomBlur);
+    window.addEventListener('pagehide', onDomBlur);
+  }
+  if (web && typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibility);
+  }
+  return () => {
+    listening.remove();
+    win?.remove();
+    if (web && typeof window !== 'undefined') {
+      window.removeEventListener('blur', onDomBlur);
+      window.removeEventListener('pagehide', onDomBlur);
+    }
+    if (web && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
+  };
+}
+
+/** Runs `flush` before the native host terminates the app, acknowledging once flushed so quit waits only as needed. */
+export function onWillTerminate(flush: () => Promise<void> | void): () => void {
+  if (!desktop || !window_) return () => undefined;
+  const sub = new NativeEventEmitter(NativeModules.UmbraticWindow).addListener('UmbraticWillTerminate', () => {
+    Promise.resolve()
+      .then(() => flush())
+      .catch(() => undefined)
+      .finally(() => { window_?.ackTerminate?.(); });
+  });
+  return () => sub.remove();
+}
+
 /** A key pressed in a view: Shift, and Mod (⌘ on a Mac, Ctrl elsewhere) as the platform reports them. */
 export type KeyInfo = {key: string; shift: boolean; mod: boolean};
-/** A key a view wants: by name, or by name with Mod held ("Mod+Enter" sends when Enter makes a new line). */
-export type WantedKey = string | {key: string; mod: true};
+/** A key a view wants: by name, or by name with Mod or Shift held ("Mod+Enter" sends when Enter makes a new line). */
+export type WantedKey = string | {key: string; mod?: true; shift?: true};
 
 type NativeKey = {nativeEvent: {key?: string; code?: string; shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean}};
 
@@ -174,7 +318,9 @@ type NativeKey = {nativeEvent: {key?: string; code?: string; shiftKey?: boolean;
 export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean): object {
   if (macos) {
     return {
-      keyDownEvents: keys.map(key => (typeof key === 'string' ? {key} : {key: key.key, metaKey: true})),
+      keyDownEvents: keys.map(key => (typeof key === 'string'
+        ? {key}
+        : {key: key.key, ...(key.mod ? {metaKey: true} : {}), ...(key.shift ? {shiftKey: true} : {})})),
       onKeyDown: (event: NativeKey) => { handler(pressedKey(event)); },
     };
   }
@@ -182,10 +328,12 @@ export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean):
     return {
       keyDownEvents: keys.map(key => (typeof key === 'string'
         ? {code: key, handledEventPhase: 1}
-        : {code: key.key, ctrlKey: true, handledEventPhase: 1})),
+        : {code: key.key, ...(key.mod ? {ctrlKey: true} : {}), ...(key.shift ? {shiftKey: true} : {}), handledEventPhase: 1})),
       onKeyDownCapture: (event: NativeKey) => {
         const info = pressedKey(event);
-        const wanted = keys.some(key => (typeof key === 'string' ? key === info.key && !info.mod && !info.shift : key.key === info.key && info.mod && !info.shift));
+        const wanted = keys.some(key => (typeof key === 'string'
+          ? key === info.key && !info.mod && !info.shift
+          : key.key === info.key && !!key.mod === info.mod && !!key.shift === info.shift));
         if (wanted) handler(info);
       },
     };
@@ -194,7 +342,9 @@ export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean):
     return {
       onKeyDown: (event: {key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; preventDefault(): void; stopPropagation(): void}) => {
         const mod = event.metaKey || event.ctrlKey;
-        const wanted = keys.some(key => (typeof key === 'string' ? key === event.key : key.key === event.key && mod));
+        const wanted = keys.some(key => (typeof key === 'string'
+          ? key === event.key
+          : key.key === event.key && (!key.mod || mod) && (!key.shift || event.shiftKey)));
         if (wanted && handler({key: event.key, shift: event.shiftKey, mod})) { event.preventDefault(); event.stopPropagation(); }
       },
     };
@@ -262,6 +412,24 @@ export function startNativeDictation(): boolean {
   if (!desktop || typeof window_?.startDictation !== 'function') return false;
   window_.startDictation();
   return true;
+}
+
+/** Prevents or restores idle system sleep while Umbratic is open (macOS IOPMAssertion + NSProcessInfo, Windows SetThreadExecutionState). */
+export function setKeepAwake(awake: boolean) {
+  if (!desktop) return;
+  window_?.setKeepAwake?.(awake);
+}
+
+/** Checks whether the macOS closed-lid sleep watchdog is currently active in this session. */
+export function getKeepAwakeLidClosed(): Promise<boolean> {
+  if (!macos || typeof window_?.getKeepAwakeLidClosed !== 'function') return Promise.resolve(false);
+  return window_.getKeepAwakeLidClosed().then(Boolean, () => false);
+}
+
+/** Enables or disables the crash-safe macOS closed-lid sleep watchdog (asks for administrator permission when enabling). */
+export function setKeepAwakeLidClosed(enabled: boolean): Promise<boolean> {
+  if (!macos || typeof window_?.setKeepAwakeLidClosed !== 'function') return Promise.resolve(false);
+  return window_.setKeepAwakeLidClosed(enabled).then(Boolean);
 }
 
 /** Starts continuous browser speech recognition when on web; returns a stop callback or null if unsupported. */

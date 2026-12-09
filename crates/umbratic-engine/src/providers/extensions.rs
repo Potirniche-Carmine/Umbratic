@@ -8,30 +8,43 @@
 //! marketplace's list of plugins, in the folders the CLI keeps them in. Umbratic writes none of it down, and never
 //! reads out what a connector signs in with: its headers and its environment.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 
-use super::{clip, clip_end, facts, home, strip_ansi, Paths};
+use super::{clip, clip_end, facts, home, strip_ansi, Paths, Running};
 use crate::model::{Connector, ExtensionAction, ExtensionKind, Extensions, Plugin, ProviderId, Skill};
 
 /// An install downloads the plugin.
 const CHANGE: Duration = Duration::from_secs(180);
 /// Bringing the marketplaces up to date is not waited for longer: what the CLI already has of them is shown.
 const REFRESH: Duration = Duration::from_secs(20);
+/// Listing plugins (including remote/curated catalogues) should never stall indefinitely on a hung CLI.
+const PLUGINS_TIMEOUT: Duration = Duration::from_secs(25);
+/// Fallback local-only plugin listing timeout when `--available` fails or times out.
+const PLUGINS_LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Listing MCP connectors can probe remote servers; cap the wait so one slow server never blocks a CLI's page.
+const CONNECTORS_TIMEOUT: Duration = Duration::from_secs(12);
 const MOST: usize = 600;
 const WORDS: usize = 300;
 /// How many of the plugins a CLI's marketplaces offer its page starts with. A marketplace can offer thousands.
-const FIRST: usize = 40;
+const FIRST: usize = 25;
 const CATALOGUE: usize = 20_000;
 /// What a plugin is for is kept whole, to a length no description reaches.
 const ABOUT: usize = 2_000;
 /// Maximum characters retained from a skill or command markdown body.
 const SKILL_CONTENT: usize = 24_000;
-/// How many plugins' own manifests one listing opens.
-const MANIFESTS: usize = 2_000;
+/// How many plugins' own manifests one listing opens on disk (installed plugins plus the first offered page).
+const MANIFESTS: usize = 200;
 
 struct Ways {
     /// The arguments that list the plugins as JSON: with the ones a marketplace offers first, then without.
@@ -130,23 +143,42 @@ impl Said {
     }
 }
 
+/// Converts CLI bytes to a `String` without copying when already valid UTF-8 with no ANSI escapes.
+fn into_clean_string(bytes: Vec<u8>) -> String {
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    if text.as_bytes().contains(&0x1b) {
+        strip_ansi(&text)
+    } else {
+        text
+    }
+}
+
 /// Runs one of the CLI's own commands to its end, in the person's home so that no folder's settings come into it.
+/// Runs in its own process group on Unix so a timeout cleans up any child git/network helpers instead of leaving locks behind.
 async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Option<Duration>) -> Result<Said, String> {
     let mut command = paths.command(program);
-    command.args(arguments).current_dir(home()).env("NO_COLOR", "1");
+    command.args(arguments).current_dir(home()).env("NO_COLOR", "1").kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.spawn().map_err(|error| format!("it could not be started: {error}."))?;
+    let running = Running::of(&child);
     let output = match limit {
-        Some(limit) => match tokio::time::timeout(limit, command.output()).await {
+        Some(limit) => match tokio::time::timeout(limit, child.wait_with_output()).await {
             Err(_) => return Err("it did not answer in time.".to_owned()),
             Ok(result) => result,
         },
-        None => command.output().await,
+        None => child.wait_with_output().await,
     };
+    running.ended();
     match output {
         Err(error) => Err(format!("it could not be started: {error}.")),
         Ok(output) => Ok(Said {
             ok: output.status.success(),
-            out: strip_ansi(&String::from_utf8_lossy(&output.stdout)),
-            err: strip_ansi(&String::from_utf8_lossy(&output.stderr)),
+            out: into_clean_string(output.stdout),
+            err: into_clean_string(output.stderr),
         }),
     }
 }
@@ -157,45 +189,160 @@ pub struct Listed {
     pub plugins: Vec<Plugin>,
 }
 
-/// Everything the CLI lists, asked for at once. With `refresh`, the CLI first brings its copy of its marketplaces up
-/// to date, and one whose marketplaces then offer nothing because it knows none yet is given its maker's own: both
-/// are what the CLI does for itself when it is open in a terminal, which a CLI that only works in a team never is.
-pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed, String> {
+/// Lists plugins and local skills/commands without waiting on potentially slow remote MCP connector probes.
+pub async fn list_plugins_and_skills(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed, String> {
     let facts = facts(id);
     let ways = ways(id);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed.", facts.name))?;
-    let offered = async {
-        if let Some(arguments) = ways.refresh.filter(|_| refresh) {
-            // Offline, or a marketplace that is gone: what the CLI has is listed all the same.
-            let _ = say(paths, &program, arguments, Some(REFRESH)).await;
+    if let Some(arguments) = ways.refresh.filter(|_| refresh) {
+        // Offline, or a marketplace that is gone: what the CLI has is listed all the same.
+        let _ = say(paths, &program, arguments, Some(REFRESH)).await;
+    }
+    let mut listed = plugins(id, paths, &program).await;
+    if refresh && listed.2.is_none() && listed.0.iter().all(|plugin| plugin.installed) && add_marketplace(id, paths, &program).await {
+        listed = plugins(id, paths, &program).await;
+    }
+    let (mut plugins, plugin_folders, plugins_error) = listed;
+    plugins.shrink_to_fit();
+    for plugin in &mut plugins {
+        plugin.id.shrink_to_fit();
+        plugin.name.shrink_to_fit();
+        if let Some(text) = &mut plugin.from {
+            text.shrink_to_fit();
         }
-        let mut listed = plugins(id, paths, &program).await;
-        if refresh && listed.2.is_none() && listed.0.iter().all(|plugin| plugin.installed) && add_marketplace(id, paths, &program).await {
-            listed = plugins(id, paths, &program).await;
+        if let Some(text) = &mut plugin.version {
+            text.shrink_to_fit();
         }
-        listed
-    };
-    let ((plugins, plugin_folders, plugins_error), (connectors, connectors_error)) = tokio::join!(offered, connectors(id, paths, &program));
+        if let Some(text) = &mut plugin.description {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.author {
+            text.shrink_to_fit();
+        }
+        if let Some(text) = &mut plugin.link {
+            text.shrink_to_fit();
+        }
+    }
     let home = home();
     let skill_folders: Vec<PathBuf> = ways.skills.iter().map(|folder| home.join(folder)).collect();
     let command_folders: Vec<PathBuf> = ways.commands.iter().map(|folder| home.join(folder)).collect();
+    // Run directory traversal off Tokio's async worker threads, skipping markdown body copies (individual skill bodies
+    // are loaded lazily via `read_skill` only when a person inspects one).
+    let skills = tokio::task::spawn_blocking(move || discover_skills_inner(&skill_folders, &command_folders, &plugin_folders, false))
+        .await
+        .unwrap_or_default();
     // The installed ones lead the list.
     let offered = plugins.iter().filter(|plugin| !plugin.installed).count();
     let shown = plugins[..plugins.len() - offered + offered.min(FIRST)].to_vec();
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        // Return freed bulk JSON parsing pages from glibc thread arenas back to the OS.
+        libc::malloc_trim(0);
+    }
     Ok(Listed {
         shown: Extensions {
             provider: id,
             plugins: shown,
             offered,
             plugins_error,
-            connectors,
-            connectors_error,
-            skills: discover_skills(&skill_folders, &command_folders, &plugin_folders),
+            connectors: Vec::new(),
+            connectors_error: None,
+            skills,
             switches_plugins: ways.switches_plugins,
             switches_connectors: ways.switches_connectors,
         },
         plugins,
     })
+}
+
+/// Lists MCP connectors for one CLI. Can be run in parallel with `list_plugins_and_skills` so slow remote MCP health
+/// checks (such as `claude mcp list`) never delay showing plugins and skills.
+pub async fn list_connectors(id: ProviderId, paths: &Paths) -> Result<(Vec<Connector>, Option<String>), String> {
+    let facts = facts(id);
+    let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed.", facts.name))?;
+    Ok(connectors(id, paths, &program).await)
+}
+
+/// Everything the CLI lists, asked for at once. With `refresh`, the CLI first brings its copy of its marketplaces up
+/// to date, and one whose marketplaces then offer nothing because it knows none yet is given its maker's own: both
+/// are what the CLI does for itself when it is open in a terminal, which a CLI that only works in a team never is.
+pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed, String> {
+    let (listed, conn) = tokio::join!(list_plugins_and_skills(id, paths, refresh), list_connectors(id, paths));
+    let mut listed = listed?;
+    if let Ok((connectors, connectors_error)) = conn {
+        listed.shown.connectors = connectors;
+        listed.shown.connectors_error = connectors_error;
+    }
+    Ok(listed)
+}
+
+/// Reads the markdown body of one skill or command file on demand, validating that it sits inside a known CLI
+/// skill/command/plugin directory or matches a path discovered in the cached extensions list.
+pub fn read_skill(path: &str, allowed_paths: &[String]) -> Result<String, String> {
+    let target = Path::new(path.trim());
+    if !target.is_absolute() {
+        return Err("Skill path must be absolute.".to_owned());
+    }
+    let canonical = std::fs::canonicalize(target).map_err(|_| "That skill file could not be found.".to_owned())?;
+    let meta = std::fs::metadata(&canonical).map_err(|_| "That skill file could not be read.".to_owned())?;
+    if !meta.is_file() || meta.len() > (1 << 20) {
+        return Err("That file cannot be opened as a skill.".to_owned());
+    }
+    if !canonical.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+        return Err("Only Markdown skill files can be opened.".to_owned());
+    }
+    let home_dir = home();
+    let known_roots = [".claude", ".codex", ".agents", ".gemini", ".grok"];
+    let under_known_root = known_roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(home_dir.join(root)).ok())
+        .any(|root| canonical.starts_with(&root));
+    let listed_match = allowed_paths
+        .iter()
+        .filter_map(|known| std::fs::canonicalize(known).ok())
+        .any(|known| known == canonical);
+    if !under_known_root && !listed_match {
+        return Err("That file is outside the CLI skill folders.".to_owned());
+    }
+    let text = std::fs::read_to_string(&canonical).map_err(|error| format!("Could not read skill file: {error}."))?;
+    let (_, body) = split_frontmatter(&text);
+    Ok(clip_body(body, SKILL_CONTENT).unwrap_or_default())
+}
+
+/// Case-insensitive substring check that allocates zero strings for ASCII needles (the common case in plugin search).
+fn contains_ci(haystack: &str, needle_lower: &str, ascii_needle: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if ascii_needle {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let limit = hb.len() - nb.len();
+        let mut i = 0;
+        while i <= limit {
+            if hb[i].to_ascii_lowercase() == first && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..]) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn starts_with_ci(haystack: &str, needle_lower: &str, ascii_needle: bool) -> bool {
+    if ascii_needle {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        hb.len() >= nb.len() && hb[..nb.len()].eq_ignore_ascii_case(nb)
+    } else {
+        haystack.to_lowercase().starts_with(needle_lower)
+    }
 }
 
 /// The first `most` of the plugins that match what was typed, in the CLI's own order, which puts the ones most used
@@ -204,6 +351,7 @@ pub async fn list(id: ProviderId, paths: &Paths, refresh: bool) -> Result<Listed
 /// match.
 pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
     let query = query.trim().to_lowercase();
+    let ascii = query.is_ascii();
     let words: Vec<&str> = query.split_whitespace().collect();
     let mut found: Vec<(u8, &Plugin)> = plugins
         .iter()
@@ -211,15 +359,25 @@ pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
             if words.is_empty() {
                 return Some((0, plugin));
             }
-            let name = plugin.name.to_lowercase();
-            let rest =
-                [&plugin.from, &plugin.description, &plugin.author, &plugin.link].map(|text| text.as_deref().unwrap_or_default()).join(" ").to_lowercase();
-            if !words.iter().all(|word| name.contains(word) || rest.contains(word)) {
-                return None;
+            let in_other = |word: &str| {
+                [plugin.from.as_deref(), plugin.description.as_deref(), plugin.author.as_deref(), plugin.link.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| contains_ci(text, word, ascii))
+            };
+            let mut all_in_name = true;
+            for word in &words {
+                if contains_ci(&plugin.name, word, ascii) {
+                    continue;
+                }
+                all_in_name = false;
+                if !in_other(word) {
+                    return None;
+                }
             }
-            let rank = if name.starts_with(&query) {
+            let rank = if starts_with_ci(&plugin.name, &query, ascii) {
                 0
-            } else if words.iter().all(|word| name.contains(word)) {
+            } else if all_in_name {
                 1
             } else {
                 2
@@ -234,33 +392,107 @@ pub fn search(plugins: &[Plugin], query: &str, most: usize) -> Vec<Plugin> {
 /// Adds the maker's marketplace to a CLI that knows none. True when it was added.
 async fn add_marketplace(id: ProviderId, paths: &Paths, program: &Path) -> bool {
     let Some(source) = ways(id).marketplace else { return false };
-    let known = say(paths, program, &["plugin", "marketplace", "list", "--json"], None).await.ok().filter(|said| said.ok).and_then(|said| json_in(&said.out));
+    let known = say(paths, program, &["plugin", "marketplace", "list", "--json"], Some(PLUGINS_TIMEOUT))
+        .await
+        .ok()
+        .filter(|said| said.ok)
+        .and_then(|said| json_in(&said.out));
     if !known.is_some_and(|known| known.as_array().is_some_and(Vec::is_empty)) {
         return false;
     }
     say(paths, program, &["plugin", "marketplace", "add", source], Some(CHANGE)).await.is_ok_and(|said| said.ok)
 }
 
+/// Lists Codex plugins and marketplaces through `codex app-server`'s `plugin/list` JSON-RPC method, which reads the
+/// bundled, runtime, and curated remote catalogues in under a second without stalling like standalone `codex plugin list`.
+async fn codex_app_server_plugins(paths: &Paths, program: &Path) -> Option<(Vec<Found>, Vec<Market>)> {
+    let mut command = paths.command(program);
+    command
+        .args(["app-server"])
+        .current_dir(std::env::temp_dir())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().ok()?;
+    let running = Running::of(&child);
+    let (mut stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
+    let client = json!({"name": "umbratic", "version": env!("CARGO_PKG_VERSION")});
+    let payload = format!(
+        "{}\n{}\n{}\n",
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": client}}),
+        json!({"jsonrpc": "2.0", "method": "initialized"}),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "plugin/list", "params": {}}),
+    );
+    let reply_line = tokio::time::timeout(PLUGINS_TIMEOUT, async {
+        stdin.write_all(payload.as_bytes()).await.ok()?;
+        stdin.flush().await.ok()?;
+        let mut lines = AsyncBufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if !line.contains("\"id\":1") && !line.contains("\"id\": 1") {
+                continue;
+            }
+            if line.contains("\"result\"") {
+                return Some(line);
+            }
+            if line.contains("\"error\"") {
+                return None;
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    drop(stdin);
+    let _ = child.start_kill();
+    drop(running);
+    let line = reply_line?;
+    tokio::task::spawn_blocking(move || codex_app_server_plugins_in_text(&line)).await.ok().flatten()
+}
+
 async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>, Vec<PluginFolder>, Option<String>) {
+    if id == ProviderId::Codex {
+        if let Some((found, app_markets)) = codex_app_server_plugins(paths, program).await {
+            let (plugins, folders) = tokio::task::spawn_blocking(move || told_with_folders(id, found, &app_markets))
+                .await
+                .unwrap_or_default();
+            return (plugins, folders, None);
+        }
+    }
     let listing = async {
         let mut why = String::new();
-        for arguments in ways(id).plugins {
-            match say(paths, program, arguments, None).await {
-                Ok(said) if said.ok => match json_in(&said.out) {
-                    Some(listed) => return Ok(plugins_in(&listed)),
-                    // "No plugins installed." is a list too.
-                    None if said.out.trim().is_empty() || said.out.trim_start().to_lowercase().starts_with("no ") => return Ok(Vec::new()),
-                    None => why = "it listed them in a form Umbratic does not read.".to_owned(),
-                },
+        for (index, arguments) in ways(id).plugins.iter().enumerate() {
+            let limit = if index == 0 { PLUGINS_TIMEOUT } else { PLUGINS_LOCAL_TIMEOUT };
+            match say(paths, program, arguments, Some(limit)).await {
+                Ok(said) if said.ok => {
+                    let out = said.out;
+                    let parsed = tokio::task::spawn_blocking(move || plugins_in_text(&out)).await.ok().flatten();
+                    if let Some(found) = parsed {
+                        return Ok(found);
+                    }
+                    why = "it listed them in a form Umbratic does not read.".to_owned();
+                }
                 Ok(said) => why = said.reason(),
-                Err(error) => why = error,
+                Err(error) => {
+                    why = error;
+                    // Only bail early when the binary itself failed to start; on timeout, still try a local-only fallback.
+                    if why.starts_with("it could not be started:") {
+                        break;
+                    }
+                }
             }
         }
         Err(why)
     };
     match tokio::join!(listing, markets(id, paths, program)) {
         (Ok(found), markets) => {
-            let (plugins, folders) = told_with_folders(id, found, &markets);
+            // Manifest and marketplace catalogue JSONs can be large: parse them off the async runtime threads.
+            let (plugins, folders) = tokio::task::spawn_blocking(move || told_with_folders(id, found, &markets))
+                .await
+                .unwrap_or_default();
             (plugins, folders, None)
         }
         (Err(why), _) => (Vec::new(), Vec::new(), Some(why)),
@@ -280,7 +512,7 @@ async fn markets(id: ProviderId, paths: &Paths, program: &Path) -> Vec<Market> {
     if ways(id).catalogues.is_empty() {
         return Vec::new();
     }
-    let said = say(paths, program, &["plugin", "marketplace", "list", "--json"], None).await;
+    let said = say(paths, program, &["plugin", "marketplace", "list", "--json"], Some(PLUGINS_TIMEOUT)).await;
     said.ok().filter(|said| said.ok).and_then(|said| json_in(&said.out)).map(|listed| markets_in(&listed)).unwrap_or_default()
 }
 
@@ -407,32 +639,42 @@ fn told_with_folders(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> (
     let ways = ways(id);
     let mut listed: HashMap<String, Told> = HashMap::new();
     for market in markets {
-        let Some(catalogue) = market.root.as_ref().and_then(|root| ways.catalogues.iter().find_map(|name| json_at(&root.join(name), 16 << 20))) else {
+        let Some(entries) = market.root.as_ref().and_then(|root| ways.catalogues.iter().find_map(|name| catalogue_at(&root.join(name), 16 << 20))) else {
             continue;
         };
-        for entry in catalogue["plugins"].as_array().into_iter().flatten().take(CATALOGUE) {
-            let Some(name) = text_at(entry, &["name"]) else { continue };
-            let mut says = told(entry);
+        for entry in entries.into_iter().take(CATALOGUE) {
+            let Some(name) = non_empty(entry.name.as_deref()).map(str::to_owned) else { continue };
+            let is_local_source = entry.is_local_source;
+            let mut says = entry.into_told();
             // A plugin kept in the marketplace's own folder comes from where the marketplace does.
-            if says.link.is_none() && (entry["source"].is_string() || entry["source"]["source"] == "local") {
+            if says.link.is_none() && is_local_source {
                 says.link.clone_from(&market.link);
             }
             listed.insert(format!("{name}@{}", market.name), says);
         }
     }
     let mut opened = 0;
+    let mut offered_seen = 0;
     let mut enabled_folders = Vec::new();
     let plugins = found
         .into_iter()
         .map(|Found { mut plugin, folder, inside }| {
             let market = markets.iter().find(|market| plugin.from.as_deref() == Some(market.name.as_str()));
             let mut says = listed.remove(&plugin.id).unwrap_or_default();
+            if !plugin.installed {
+                offered_seen += 1;
+            }
+            // Only read per-plugin manifests on disk for installed plugins and the first visible offered page;
+            // marketplace catalogue entries above already cover offered plugins without thousands of file opens.
+            let should_open_manifest = plugin.installed || offered_seen <= FIRST;
             let folder = folder.and_then(|named| folder_of(&named, market)).or_else(|| plugin.installed.then(|| kept(id, &plugin)).flatten());
-            if let Some(ref folder) = folder {
-                if opened < MANIFESTS && (plugin.description.is_none() || says.author.is_none()) {
-                    opened += 1;
-                    if let Some(own) = ways.manifests.iter().find_map(|name| json_at(&folder.join(name), 1 << 20)).map(|manifest| told(&manifest)) {
-                        says = Told { description: says.description.or(own.description), author: own.author.or(says.author), link: says.link.or(own.link) };
+            if should_open_manifest {
+                if let Some(ref folder) = folder {
+                    if opened < MANIFESTS && (plugin.description.is_none() || says.author.is_none()) {
+                        opened += 1;
+                        if let Some(own) = ways.manifests.iter().find_map(|name| json_at(&folder.join(name), 1 << 20)).map(|manifest| told(&manifest)) {
+                            says = Told { description: says.description.or(own.description), author: own.author.or(says.author), link: says.link.or(own.link) };
+                        }
                     }
                 }
             }
@@ -455,17 +697,585 @@ fn told_of(id: ProviderId, found: Vec<Found>, markets: &[Market]) -> Vec<Plugin>
     told_with_folders(id, found, markets).0
 }
 
+/// Returns the JSON payload slice inside command output, skipping any leading non-JSON lines without copying.
+fn json_slice(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if text.starts_with('{') || text.starts_with('[') {
+        return Some(text);
+    }
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        if matches!(line.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
+            return Some(&text[offset..]);
+        }
+        offset += line.len();
+    }
+    None
+}
+
 /// The JSON in what a command printed, which may have a line of its own before it.
 fn json_in(text: &str) -> Option<Value> {
-    let text = text.trim();
-    serde_json::from_str(text).ok().or_else(|| {
-        let start = text.lines().position(|line| matches!(line.trim_start().chars().next(), Some('{' | '[')))?;
-        serde_json::from_str(&text.lines().skip(start).collect::<Vec<_>>().join("\n")).ok()
-    })
+    serde_json::from_str(json_slice(text)?).ok()
+}
+
+fn non_empty(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
 }
 
 fn text_at<'a>(entry: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| entry[*key].as_str()).map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn repository_str(text: &str) -> Option<String> {
+    link(text).or_else(|| {
+        let (owner, name) = text.trim().split_once('/')?;
+        (word(owner) && word(name)).then(|| format!("https://github.com/{owner}/{name}"))
+    })
+}
+
+/// Lenient string deserializer that ignores unexpected JSON types without allocating intermediate `Value` trees.
+fn lenient_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+fn lenient_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(Some(v)) }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+#[derive(Default)]
+struct RawAuthor(Option<String>);
+
+impl<'de> Deserialize<'de> for RawAuthor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawAuthor;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("author string or object")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawAuthor(non_empty(Some(v)).map(str::to_owned)))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                let trimmed_len = v.trim().len();
+                if trimmed_len == 0 {
+                    Ok(RawAuthor(None))
+                } else if trimmed_len == v.len() {
+                    Ok(RawAuthor(Some(v)))
+                } else {
+                    Ok(RawAuthor(Some(v.trim().to_owned())))
+                }
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut name = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "name" {
+                        name = map.next_value::<LenientStr>()?.0;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(RawAuthor(name.and_then(|s| non_empty(Some(&s)).map(str::to_owned))))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawAuthor(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientStr(Option<String>);
+
+impl<'de> Deserialize<'de> for LenientStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(LenientStr(lenient_string(deserializer)?))
+    }
+}
+
+#[derive(Default)]
+struct RawInterface {
+    short_description: Option<String>,
+    long_description: Option<String>,
+    developer_name: Option<String>,
+    website_url: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RawInterface {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawInterface;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("interface object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = RawInterface::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "shortDescription" => out.short_description = map.next_value::<LenientStr>()?.0,
+                        "longDescription" => out.long_description = map.next_value::<LenientStr>()?.0,
+                        "developerName" => out.developer_name = map.next_value::<LenientStr>()?.0,
+                        "websiteURL" => out.website_url = map.next_value::<LenientStr>()?.0,
+                        _ => { let _: IgnoredAny = map.next_value()?; }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawInterface::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct RawSource {
+    as_string: Option<String>,
+    source: Option<String>,
+    path: Option<String>,
+    url: Option<String>,
+    repo: Option<String>,
+    value: Option<String>,
+}
+
+impl RawSource {
+    fn within(&self) -> Option<&str> {
+        self.as_string
+            .as_deref()
+            .filter(|path| path.starts_with("./") || path.starts_with('/'))
+            .or_else(|| self.path.as_deref().filter(|_| self.source.as_deref() == Some("local")))
+    }
+
+    fn repository_link(&self) -> Option<String> {
+        [self.url.as_deref(), self.repo.as_deref(), self.value.as_deref()].into_iter().flatten().find_map(repository_str)
+    }
+
+    fn is_local(&self) -> bool {
+        self.as_string.is_some() || self.source.as_deref() == Some("local")
+    }
+}
+
+impl<'de> Deserialize<'de> for RawSource {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawSource;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("source string or object")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawSource { as_string: Some(v.to_owned()), ..Default::default() })
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawSource { as_string: Some(v), ..Default::default() })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = RawSource::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "source" | "type" => out.source = map.next_value::<LenientStr>()?.0,
+                        "path" => out.path = map.next_value::<LenientStr>()?.0,
+                        "url" => out.url = map.next_value::<LenientStr>()?.0,
+                        "repo" => out.repo = map.next_value::<LenientStr>()?.0,
+                        "value" => out.value = map.next_value::<LenientStr>()?.0,
+                        _ => { let _: IgnoredAny = map.next_value()?; }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawSource::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct RawRepositoryField {
+    as_string: Option<String>,
+    url: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RawRepositoryField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawRepositoryField;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("repository string or object")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField { as_string: Some(v.to_owned()), url: None })
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField { as_string: Some(v), url: None })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut url = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "url" {
+                        url = map.next_value::<LenientStr>()?.0;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(RawRepositoryField { as_string: None, url })
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawRepositoryField::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct CatalogueEntry {
+    name: Option<String>,
+    description: Option<String>,
+    author: Option<String>,
+    link: Option<String>,
+    is_local_source: bool,
+}
+
+impl CatalogueEntry {
+    fn into_told(self) -> Told {
+        Told { description: self.description, author: self.author, link: self.link }
+    }
+}
+
+fn catalogue_at(path: &Path, most: u64) -> Option<Vec<CatalogueEntry>> {
+    if std::fs::metadata(path).ok()?.len() > most {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    #[derive(Default)]
+    struct RawCatEntry {
+        name: Option<String>,
+        description: Option<String>,
+        author: RawAuthor,
+        interface: RawInterface,
+        homepage: Option<String>,
+        repository: RawRepositoryField,
+        source: RawSource,
+    }
+    impl<'de> Deserialize<'de> for RawCatEntry {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawCatEntry;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("catalogue plugin entry") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = RawCatEntry::default();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        match key.as_ref() {
+                            "name" => out.name = map.next_value::<LenientStr>()?.0,
+                            "description" => out.description = map.next_value::<LenientStr>()?.0,
+                            "author" => out.author = map.next_value()?,
+                            "interface" => out.interface = map.next_value()?,
+                            "homepage" => out.homepage = map.next_value::<LenientStr>()?.0,
+                            "repository" => out.repository = map.next_value()?,
+                            "source" => out.source = map.next_value()?,
+                            _ => { let _: IgnoredAny = map.next_value()?; }
+                        }
+                    }
+                    Ok(out)
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(RawCatEntry::default())
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    struct RawCat(Vec<CatalogueEntry>);
+    impl<'de> Deserialize<'de> for RawCat {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawCat;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("marketplace catalogue") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut plugins = Vec::new();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "plugins" {
+                            let entries: Vec<RawCatEntry> = map.next_value().unwrap_or_default();
+                            plugins.reserve(entries.len().min(CATALOGUE));
+                            for raw in entries.into_iter().take(CATALOGUE) {
+                                let pages = [
+                                    non_empty(raw.homepage.as_deref()).or_else(|| non_empty(raw.repository.as_string.as_deref())),
+                                    non_empty(raw.repository.url.as_deref()),
+                                    non_empty(raw.interface.website_url.as_deref()),
+                                ];
+                                let description = non_empty(raw.description.as_deref())
+                                    .or_else(|| non_empty(raw.interface.short_description.as_deref()))
+                                    .or_else(|| non_empty(raw.interface.long_description.as_deref()))
+                                    .map(about);
+                                let author = raw
+                                    .author
+                                    .0
+                                    .as_deref()
+                                    .or_else(|| non_empty(raw.interface.developer_name.as_deref()))
+                                    .map(|name| clip(name, 80));
+                                let link = raw.source.repository_link().or_else(|| pages.into_iter().flatten().find_map(link));
+                                let is_local_source = raw.source.is_local();
+                                plugins.push(CatalogueEntry { name: raw.name, description, author, link, is_local_source });
+                            }
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(RawCat(plugins))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    serde_json::from_reader::<_, RawCat>(reader).ok().map(|cat| cat.0)
+}
+
+#[derive(Default)]
+struct RawPluginEntry {
+    plugin_id: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    status: Option<String>,
+    installed: Option<bool>,
+    install_policy: Option<String>,
+    enabled: Option<bool>,
+    marketplace_name: Option<String>,
+    marketplace: Option<String>,
+    version: Option<String>,
+    local_version: Option<String>,
+    description: Option<String>,
+    install_path: Option<String>,
+    installation_path: Option<String>,
+    author: RawAuthor,
+    interface: RawInterface,
+    source: RawSource,
+}
+
+impl<'de> Deserialize<'de> for RawPluginEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawPluginEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("plugin entry object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = RawPluginEntry::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "pluginId" => out.plugin_id = map.next_value::<LenientStr>()?.0,
+                        "id" => out.id = map.next_value::<LenientStr>()?.0,
+                        "name" => out.name = map.next_value::<LenientStr>()?.0,
+                        "status" => out.status = map.next_value::<LenientStr>()?.0,
+                        "installed" => out.installed = lenient_bool_val(&mut map)?,
+                        "installPolicy" => out.install_policy = map.next_value::<LenientStr>()?.0,
+                        "enabled" => out.enabled = lenient_bool_val(&mut map)?,
+                        "marketplaceName" => out.marketplace_name = map.next_value::<LenientStr>()?.0,
+                        "marketplace" => out.marketplace = map.next_value::<LenientStr>()?.0,
+                        "version" => out.version = map.next_value::<LenientStr>()?.0,
+                        "localVersion" => out.local_version = map.next_value::<LenientStr>()?.0,
+                        "description" => out.description = map.next_value::<LenientStr>()?.0,
+                        "installPath" => out.install_path = map.next_value::<LenientStr>()?.0,
+                        "installationPath" => out.installation_path = map.next_value::<LenientStr>()?.0,
+                        "author" => out.author = map.next_value()?,
+                        "interface" => out.interface = map.next_value()?,
+                        "source" => out.source = map.next_value()?,
+                        _ => { let _: IgnoredAny = map.next_value()?; }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawPluginEntry::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientBool(Option<bool>);
+
+impl<'de> Deserialize<'de> for LenientBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(LenientBool(lenient_bool(deserializer)?))
+    }
+}
+
+fn lenient_bool_val<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<bool>, A::Error> {
+    Ok(map.next_value::<LenientBool>()?.0)
+}
+
+struct LenientEntryVec(Vec<RawPluginEntry>);
+
+impl<'de> Deserialize<'de> for LenientEntryVec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientEntryVec;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("plugin list array") }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(CATALOGUE));
+                while let Some(entry) = seq.next_element::<RawPluginEntry>()? {
+                    if entries.len() < CATALOGUE {
+                        entries.push(entry);
+                    }
+                }
+                Ok(LenientEntryVec(entries))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientEntryVec(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct RawPluginList {
+    installed: Vec<RawPluginEntry>,
+    available: Vec<RawPluginEntry>,
+}
+
+impl<'de> Deserialize<'de> for RawPluginList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawPluginList;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("plugin list array or object")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut installed = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(CATALOGUE));
+                while let Some(entry) = seq.next_element::<RawPluginEntry>()? {
+                    if installed.len() < CATALOGUE {
+                        installed.push(entry);
+                    }
+                }
+                Ok(RawPluginList { installed, available: Vec::new() })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut installed = Vec::new();
+                let mut available = Vec::new();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "installed" => installed = map.next_value::<LenientEntryVec>()?.0,
+                        "available" => available = map.next_value::<LenientEntryVec>()?.0,
+                        _ => { let _: IgnoredAny = map.next_value()?; }
+                    }
+                }
+                Ok(RawPluginList { installed, available })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 /// A plugin as a CLI's list has it.
@@ -477,50 +1287,217 @@ struct Found {
     inside: bool,
 }
 
-/// The plugins in a CLI's list. Claude Code and Codex print `{"installed": [...], "available": [...]}` or the
-/// installed ones alone, Antigravity an array; an entry is named by `pluginId`, `id` or `name`.
-fn plugins_in(listed: &Value) -> Vec<Found> {
-    let none = Vec::new();
-    let (installed, available) = match listed {
-        Value::Array(entries) => (entries, &none),
-        _ => (listed["installed"].as_array().unwrap_or(&none), listed["available"].as_array().unwrap_or(&none)),
-    };
-    let mut plugins: Vec<Found> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
-    for (entry, there) in installed.iter().map(|entry| (entry, true)).chain(available.iter().map(|entry| (entry, false))) {
-        let Some(id) = text_at(entry, &["pluginId", "id", "name"]) else { continue };
+/// Derives a marketplace's root directory from a `marketplace.json` path reported by `codex app-server`.
+fn marketplace_root_from_path(raw: &str) -> Option<PathBuf> {
+    let path = Path::new(raw.trim());
+    if !path.is_absolute() {
+        return None;
+    }
+    if path.file_name().and_then(|name| name.to_str()) == Some("marketplace.json") {
+        // Handles `<root>/.agents/plugins/marketplace.json` and `<root>/.claude-plugin/marketplace.json`.
+        let parent = path.parent()?;
+        if parent.file_name().and_then(|name| name.to_str()) == Some("plugins")
+            && parent.parent().and_then(|p| p.file_name()).and_then(|name| name.to_str()) == Some(".agents")
+        {
+            return parent.parent()?.parent().map(Path::to_path_buf);
+        }
+        if parent.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with('.')) {
+            return parent.parent().map(Path::to_path_buf);
+        }
+        return Some(parent.to_path_buf());
+    }
+    Some(path.to_path_buf())
+}
+
+/// Stream-parses a `codex app-server` `plugin/list` JSON-RPC reply line without allocating a `serde_json::Value` tree.
+fn codex_app_server_plugins_in_text(line: &str) -> Option<(Vec<Found>, Vec<Market>)> {
+    #[derive(Default)]
+    struct RawAppMarket {
+        name: Option<String>,
+        path: Option<String>,
+        plugins: Vec<RawPluginEntry>,
+    }
+    impl<'de> Deserialize<'de> for RawAppMarket {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawAppMarket;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("app-server marketplace") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = RawAppMarket::default();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        match key.as_ref() {
+                            "name" => out.name = map.next_value::<LenientStr>()?.0,
+                            "path" => out.path = map.next_value::<LenientStr>()?.0,
+                            "plugins" => out.plugins = map.next_value::<LenientEntryVec>()?.0,
+                            _ => { let _: IgnoredAny = map.next_value()?; }
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    #[derive(Default)]
+    struct RawAppResult {
+        has_marketplaces: bool,
+        marketplaces: Vec<RawAppMarket>,
+    }
+    impl<'de> Deserialize<'de> for RawAppResult {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawAppResult;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("app-server plugin/list result") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = RawAppResult::default();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "marketplaces" {
+                            out.has_marketplaces = true;
+                            out.marketplaces = map.next_value().unwrap_or_default();
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    #[derive(Default)]
+    struct RawAppReply {
+        result: Option<RawAppResult>,
+    }
+    impl<'de> Deserialize<'de> for RawAppReply {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RawAppReply;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("app-server json-rpc reply") }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = RawAppReply::default();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "result" {
+                            out.result = map.next_value().ok();
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    let reply = serde_json::from_str::<RawAppReply>(line.trim()).ok()?;
+    let result = reply.result.filter(|res| res.has_marketplaces)?;
+    let mut installed = Vec::new();
+    let mut available = Vec::new();
+    let mut markets = Vec::new();
+    for market in result.marketplaces {
+        let market_name = non_empty(market.name.as_deref()).map(str::to_owned);
+        if let Some(ref name) = market_name {
+            markets.push(Market {
+                name: name.clone(),
+                root: market.path.as_deref().and_then(marketplace_root_from_path),
+                link: None,
+            });
+        }
+        for mut entry in market.plugins {
+            if entry.marketplace_name.is_none() && entry.marketplace.is_none() {
+                entry.marketplace_name.clone_from(&market_name);
+            }
+            if entry.installed == Some(true) {
+                installed.push(entry);
+            } else if available.len() < CATALOGUE {
+                available.push(entry);
+            }
+        }
+    }
+    Some((plugins_from_raw(RawPluginList { installed, available }), markets))
+}
+
+/// Parses a CLI's plugin list directly into `Found` entries without materializing an intermediate `serde_json::Value` tree.
+fn plugins_in_text(text: &str) -> Option<Vec<Found>> {
+    if let Some(slice) = json_slice(text) {
+        if let Ok(raw) = serde_json::from_str::<RawPluginList>(slice) {
+            return Some(plugins_from_raw(raw));
+        }
+    }
+    // "No plugins installed." is a list too.
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.get(..3).is_some_and(|head| head.eq_ignore_ascii_case("no ")) {
+        return Some(Vec::new());
+    }
+    None
+}
+
+fn plugins_from_raw(raw: RawPluginList) -> Vec<Found> {
+    let total = raw.installed.len().saturating_add(raw.available.len()).min(CATALOGUE);
+    let mut plugins: Vec<Found> = Vec::with_capacity(total);
+    let mut at: HashMap<String, usize> = HashMap::with_capacity(total);
+    for (entry, there) in raw.installed.into_iter().map(|e| (e, true)).chain(raw.available.into_iter().map(|e| (e, false))) {
+        let Some(id) = non_empty(entry.plugin_id.as_deref())
+            .or_else(|| non_empty(entry.id.as_deref()))
+            .or_else(|| non_empty(entry.name.as_deref()))
+        else {
+            continue;
+        };
         // What is not a plugin's name is never put on a command line, so it is not offered. Claude Code also lists
         // what one run was started with and its skill folders, which are not installed or removed.
         if !plugin_id(id) || id.ends_with("@inline") || id.ends_with("@skills-dir") {
             continue;
         }
-        let installed = entry["installed"].as_bool().unwrap_or(there);
+        let status_str = non_empty(entry.status.as_deref()).map(str::to_ascii_lowercase);
+        // Grok Build prints a flat array whose items carry `"status": "available" | "installed" | "enabled" | "disabled"`.
+        let installed = entry.installed.unwrap_or_else(|| match status_str.as_deref() {
+            Some("available" | "not_installed" | "notinstalled" | "uninstalled") => false,
+            Some("installed" | "enabled" | "disabled") => true,
+            _ => there,
+        });
         // Codex also lists what a marketplace names and does not let anyone install.
-        if !installed && text_at(entry, &["installPolicy"]).is_some_and(|policy| policy.to_lowercase().replace(['_', '-', ' '], "") == "notavailable") {
+        if !installed
+            && non_empty(entry.install_policy.as_deref()).is_some_and(|policy| policy.to_lowercase().replace(['_', '-', ' '], "") == "notavailable")
+        {
             continue;
         }
         let (short, market) = id.split_once('@').map_or((id, None), |(short, market)| (short, Some(market)));
-        // `source` is the repository the plugin comes from, or its folder in its marketplace's own: Claude Code
-        // gives that folder as it is, Codex under `path`.
-        let source = &entry["source"];
-        let within = source
-            .as_str()
-            .filter(|path| path.starts_with("./") || path.starts_with('/'))
-            .or_else(|| source["path"].as_str().filter(|_| source["source"] == "local"));
+        let within = entry.source.within();
+        let enabled = installed && entry.enabled.unwrap_or_else(|| status_str.as_deref() != Some("disabled"));
+        let author = entry
+            .author
+            .0
+            .as_deref()
+            .or_else(|| non_empty(entry.interface.developer_name.as_deref()))
+            .map(|name| clip(name, 80));
         let plugin = Plugin {
             id: id.to_owned(),
-            name: text_at(entry, &["name"]).unwrap_or(short).to_owned(),
-            from: text_at(entry, &["marketplaceName", "marketplace"]).or(market).map(str::to_owned),
-            version: text_at(entry, &["version"]).filter(|version| *version != "unknown").map(str::to_owned),
-            description: text_at(entry, &["description"]).map(about),
-            author: told(entry).author,
-            link: repository(source),
+            name: non_empty(entry.name.as_deref()).unwrap_or(short).to_owned(),
+            from: non_empty(entry.marketplace_name.as_deref())
+                .or_else(|| non_empty(entry.marketplace.as_deref()))
+                .or(market)
+                .map(str::to_owned),
+            version: non_empty(entry.version.as_deref())
+                .or_else(|| non_empty(entry.local_version.as_deref()))
+                .filter(|version| *version != "unknown")
+                .map(str::to_owned),
+            description: non_empty(entry.description.as_deref())
+                .or_else(|| non_empty(entry.interface.short_description.as_deref()))
+                .or_else(|| non_empty(entry.interface.long_description.as_deref()))
+                .map(about),
+            author,
+            link: entry.source.repository_link().or_else(|| non_empty(entry.interface.website_url.as_deref()).and_then(link)),
             installed,
-            enabled: installed && entry["enabled"].as_bool().unwrap_or(true),
+            enabled,
             // What came with the CLI or was synced from an account is not the person's to uninstall.
             removable: installed && !matches!(market, Some("builtin" | "synced")),
         };
-        let folder = text_at(entry, &["installPath", "installationPath"]).or(within).map(str::to_owned);
+        let folder = non_empty(entry.install_path.as_deref())
+            .or_else(|| non_empty(entry.installation_path.as_deref()))
+            .or(within)
+            .map(str::to_owned);
         // Listed as installed and again as offered: one plugin, and the offer says what it is for.
         if let Some(known) = at.get(&plugin.id).map(|index| &mut plugins[*index]) {
             known.plugin.description = known.plugin.description.take().or(plugin.description);
@@ -540,21 +1517,28 @@ fn plugins_in(listed: &Value) -> Vec<Found> {
     plugins
 }
 
+#[cfg(test)]
+fn plugins_in(listed: &Value) -> Vec<Found> {
+    plugins_in_text(&listed.to_string()).unwrap_or_default()
+}
+
 async fn connectors(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Connector>, Option<String>) {
     // Antigravity's list is for a person to read and its form is not written down; its file is.
     if id == ProviderId::Antigravity {
-        return match std::fs::read_to_string(home().join(".gemini/config/mcp_config.json")) {
+        return tokio::task::spawn_blocking(|| match std::fs::read_to_string(home().join(".gemini/config/mcp_config.json")) {
             Err(_) => (Vec::new(), None),
             Ok(text) if text.trim().is_empty() => (Vec::new(), None),
             Ok(text) => match serde_json::from_str::<Value>(&text) {
                 Ok(listed) => (connectors_in(&listed), None),
                 Err(_) => (Vec::new(), Some("its mcp_config.json could not be read.".to_owned())),
             },
-        };
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), None));
     }
     let json = id != ProviderId::Claude;
     let arguments: &[&str] = if json { &["mcp", "list", "--json"] } else { &["mcp", "list"] };
-    match say(paths, program, arguments, None).await {
+    match say(paths, program, arguments, Some(CONNECTORS_TIMEOUT)).await {
         Ok(said) if said.ok && !json => (connectors_said(&said.out), None),
         Ok(said) if said.ok => match json_in(&said.out) {
             Some(listed) => (connectors_in(&listed), None),
@@ -739,6 +1723,15 @@ fn git_remote_link(start: &Path) -> Option<String> {
     None
 }
 
+fn git_remote_link_cached(start: &Path, cache: &mut HashMap<PathBuf, Option<String>>) -> Option<String> {
+    if let Some(found) = cache.get(start) {
+        return found.clone();
+    }
+    let found = git_remote_link(start);
+    cache.insert(start.to_path_buf(), found.clone());
+    found
+}
+
 /// Splits optional `---` YAML frontmatter from the remaining markdown body.
 fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -777,26 +1770,40 @@ fn clip_body(text: &str, limit: usize) -> Option<String> {
 }
 
 /// Discovers skills and commands from user folders and installed, enabled plugin folders, deduplicated by `(kind, name)`.
+#[cfg(test)]
 fn discover_skills(skill_folders: &[PathBuf], command_folders: &[PathBuf], plugin_folders: &[PluginFolder]) -> Vec<Skill> {
+    discover_skills_inner(skill_folders, command_folders, plugin_folders, true)
+}
+
+fn discover_skills_inner(skill_folders: &[PathBuf], command_folders: &[PathBuf], plugin_folders: &[PluginFolder], include_content: bool) -> Vec<Skill> {
     let mut skills = Vec::new();
     let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut git_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
 
     for folder in skill_folders {
-        gather_skills(folder, 1, None, &mut skills, &mut seen);
+        gather_skills(folder, 1, None, include_content, &mut git_cache, &mut skills, &mut seen);
     }
     for folder in command_folders {
-        gather_commands(folder, 1, "", None, &mut skills, &mut seen);
+        gather_commands(folder, 1, "", None, include_content, &mut git_cache, &mut skills, &mut seen);
     }
     for plugin in plugin_folders {
-        gather_skills(&plugin.folder.join("skills"), 1, Some(plugin), &mut skills, &mut seen);
-        gather_commands(&plugin.folder.join("commands"), 1, "", Some(plugin), &mut skills, &mut seen);
+        gather_skills(&plugin.folder.join("skills"), 1, Some(plugin), include_content, &mut git_cache, &mut skills, &mut seen);
+        gather_commands(&plugin.folder.join("commands"), 1, "", Some(plugin), include_content, &mut git_cache, &mut skills, &mut seen);
     }
 
     skills.sort_by(|a, b| (a.name.to_lowercase(), a.kind.as_deref()).cmp(&(b.name.to_lowercase(), b.kind.as_deref())));
     skills
 }
 
-fn gather_skills(folder: &Path, deeper: usize, plugin: Option<&PluginFolder>, skills: &mut Vec<Skill>, seen: &mut HashSet<(Option<String>, String)>) {
+fn gather_skills(
+    folder: &Path,
+    deeper: usize,
+    plugin: Option<&PluginFolder>,
+    include_content: bool,
+    git_cache: &mut HashMap<PathBuf, Option<String>>,
+    skills: &mut Vec<Skill>,
+    seen: &mut HashSet<(Option<String>, String)>,
+) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(|entry| entry.file_name());
@@ -816,7 +1823,7 @@ fn gather_skills(folder: &Path, deeper: usize, plugin: Option<&PluginFolder>, sk
         if let Ok(meta) = std::fs::metadata(&skill_file) {
             if meta.is_file() && meta.len() <= (1 << 20) {
                 if let Ok(text) = std::fs::read_to_string(&skill_file) {
-                    let mut skill = skill_in(&text, &dir_name, Some(&skill_file));
+                    let mut skill = skill_in_inner(&text, &dir_name, Some(&skill_file), include_content, Some(git_cache));
                     if let Some(plugin) = plugin {
                         skill.from = Some(plugin.name.clone());
                         skill.author = skill.author.or_else(|| plugin.author.clone());
@@ -832,16 +1839,19 @@ fn gather_skills(folder: &Path, deeper: usize, plugin: Option<&PluginFolder>, sk
         }
         // A folder of skills in the folder: the ones a CLI brings, or the ones synced from an account.
         if deeper > 0 {
-            gather_skills(&path, deeper - 1, plugin, skills, seen);
+            gather_skills(&path, deeper - 1, plugin, include_content, git_cache, skills, seen);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gather_commands(
     folder: &Path,
     deeper: usize,
     prefix: &str,
     plugin: Option<&PluginFolder>,
+    include_content: bool,
+    git_cache: &mut HashMap<PathBuf, Option<String>>,
     skills: &mut Vec<Skill>,
     seen: &mut HashSet<(Option<String>, String)>,
 ) {
@@ -860,7 +1870,7 @@ fn gather_commands(
         if path.is_dir() {
             if deeper > 0 {
                 let next_prefix = if prefix.is_empty() { file_name } else { format!("{prefix}:{file_name}") };
-                gather_commands(&path, deeper - 1, &next_prefix, plugin, skills, seen);
+                gather_commands(&path, deeper - 1, &next_prefix, plugin, include_content, git_cache, skills, seen);
             }
             continue;
         }
@@ -874,7 +1884,7 @@ fn gather_commands(
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(&file_name);
         let fallback = if prefix.is_empty() { stem.to_owned() } else { format!("{prefix}:{stem}") };
-        let mut skill = skill_in(&text, &fallback, Some(&path));
+        let mut skill = skill_in_inner(&text, &fallback, Some(&path), include_content, Some(git_cache));
         skill.kind = Some("command".to_owned());
         if let Some(plugin) = plugin {
             skill.from = Some(plugin.name.clone());
@@ -894,7 +1904,18 @@ fn skills_in(folders: &[PathBuf]) -> Vec<Skill> {
 }
 
 /// A skill from the head of its `SKILL.md` (frontmatter and markdown body) with git remote fallback.
+#[cfg(test)]
 fn skill_in(text: &str, folder: &str, path: Option<&Path>) -> Skill {
+    skill_in_inner(text, folder, path, true, None)
+}
+
+fn skill_in_inner(
+    text: &str,
+    folder: &str,
+    path: Option<&Path>,
+    include_content: bool,
+    git_cache: Option<&mut HashMap<PathBuf, Option<String>>>,
+) -> Skill {
     let (head, body) = split_frontmatter(text);
     let mut name = None;
     let mut description = None;
@@ -988,14 +2009,20 @@ fn skill_in(text: &str, folder: &str, path: Option<&Path>) -> Skill {
     }
 
     let author = author_fields.into_iter().flatten().next();
-    let link = link_fields.into_iter().flatten().next().or_else(|| path.and_then(|p| p.parent()).and_then(git_remote_link));
+    let link = link_fields.into_iter().flatten().next().or_else(|| {
+        let dir = path?.parent()?;
+        match git_cache {
+            Some(cache) => git_remote_link_cached(dir, cache),
+            None => git_remote_link(dir),
+        }
+    });
     Skill {
         name: name.unwrap_or_else(|| clip(folder, 80)),
         description,
         author,
         link,
         path: path.map(|p| p.display().to_string()),
-        content: clip_body(body, SKILL_CONTENT),
+        content: if include_content { clip_body(body, SKILL_CONTENT) } else { None },
         from: None,
         kind: Some("skill".to_owned()),
     }
@@ -1142,6 +2169,128 @@ pub async fn change(id: ProviderId, paths: &Paths, kind: ExtensionKind, action: 
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let said = say(paths, &program, &arguments, Some(CHANGE)).await.map_err(|why| format!("{} could not do that: {why}", facts.name))?;
     outcome(&said).map_err(|why| format!("{} could not do that: {why}", facts.name))
+}
+
+/// Command-line arguments that register Umbratic's managed Playwright MCP connector on CLIs without per-turn MCP flags.
+fn browser_add_arguments(id: ProviderId) -> Vec<String> {
+    let (command, args) = super::playwright_mcp_command();
+    let mut out: Vec<String> = match id {
+        ProviderId::Antigravity => vec!["mcp".into(), "add".into(), "-t".into(), "stdio".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
+        ProviderId::Grok => vec!["mcp".into(), "add".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
+        ProviderId::Claude | ProviderId::Codex => return Vec::new(),
+    };
+    out.push(command.to_owned());
+    out.extend(args.iter().map(|arg| (*arg).to_owned()));
+    out
+}
+
+/// Synchronizes Umbratic's managed Playwright MCP connector (`umbratic_browser`) for CLIs that lack per-turn MCP flags
+/// (Antigravity and Grok Build). Claude Code and Codex receive Playwright per-turn on their command lines and are
+/// untouched here. Returns `Ok(true)` when the CLI's connector list changed.
+pub async fn sync_browser(id: ProviderId, paths: &Paths, enabled: bool) -> Result<bool, String> {
+    if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+        return Ok(false);
+    }
+    let facts = facts(id);
+    let Some(program) = paths.find(facts.cli) else { return Ok(false) };
+    let (list, _) = connectors(id, paths, &program).await;
+    let existing = list.iter().find(|connector| connector.name == super::BROWSER_MCP_NAME);
+    if enabled {
+        if let Some(connector) = existing {
+            if connector.enabled {
+                return Ok(false);
+            }
+            if say(paths, &program, &["mcp", "enable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+                .await
+                .is_ok_and(|said| outcome(&said).is_ok())
+            {
+                return Ok(true);
+            }
+        }
+        let add = browser_add_arguments(id);
+        let args: Vec<&str> = add.iter().map(String::as_str).collect();
+        let said = say(paths, &program, &args, Some(CONNECTORS_TIMEOUT))
+            .await
+            .map_err(|why| format!("{} could not enable browser access: {why}", facts.name))?;
+        outcome(&said).map_err(|why| format!("{} could not enable browser access: {why}", facts.name))?;
+        Ok(true)
+    } else {
+        let Some(connector) = existing else { return Ok(false) };
+        if !connector.enabled {
+            return Ok(false);
+        }
+        if say(paths, &program, &["mcp", "disable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+            .await
+            .is_ok_and(|said| outcome(&said).is_ok())
+        {
+            return Ok(true);
+        }
+        let said = say(paths, &program, &["mcp", "remove", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+            .await
+            .map_err(|why| format!("{} could not disable browser access: {why}", facts.name))?;
+        outcome(&said).map_err(|why| format!("{} could not disable browser access: {why}", facts.name))?;
+        Ok(true)
+    }
+}
+
+/// Command-line arguments registering Umbratic's built-in `--mcp-bridge` connector for Antigravity and Grok Build.
+fn umbratic_add_arguments(id: ProviderId, binary: &str) -> Vec<String> {
+    match id {
+        ProviderId::Antigravity => vec![
+            "mcp".into(),
+            "add".into(),
+            "-t".into(),
+            "stdio".into(),
+            super::UMBRATIC_MCP_NAME.into(),
+            "--".into(),
+            binary.into(),
+            "--mcp-bridge".into(),
+        ],
+        ProviderId::Grok => vec![
+            "mcp".into(),
+            "add".into(),
+            super::UMBRATIC_MCP_NAME.into(),
+            "--".into(),
+            binary.into(),
+            "--mcp-bridge".into(),
+        ],
+        ProviderId::Claude | ProviderId::Codex => Vec::new(),
+    }
+}
+
+/// Ensures Umbratic's built-in Direct-mode subagent MCP connector (`umbratic`) is registered on CLIs that lack
+/// per-turn MCP flags (Antigravity and Grok Build). Claude Code and Codex receive `--mcp-bridge` per turn.
+pub async fn sync_umbratic_mcp(id: ProviderId, paths: &Paths) -> Result<bool, String> {
+    if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+        return Ok(false);
+    }
+    let binary = super::bridge_binary()?;
+    let facts = facts(id);
+    let Some(program) = paths.find(facts.cli) else { return Ok(false) };
+    let (list, _) = connectors(id, paths, &program).await;
+    if let Some(connector) = list.iter().find(|connector| connector.name == super::UMBRATIC_MCP_NAME) {
+        let same_target = connector.target.is_empty()
+            || (connector.target.contains(&binary) && connector.target.contains("--mcp-bridge"));
+        if same_target {
+            if connector.enabled {
+                return Ok(false);
+            }
+            if say(paths, &program, &["mcp", "enable", super::UMBRATIC_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+                .await
+                .is_ok_and(|said| outcome(&said).is_ok())
+            {
+                return Ok(true);
+            }
+        }
+        let _ = say(paths, &program, &["mcp", "remove", super::UMBRATIC_MCP_NAME], Some(CONNECTORS_TIMEOUT)).await;
+    }
+    let add = umbratic_add_arguments(id, &binary);
+    let args: Vec<&str> = add.iter().map(String::as_str).collect();
+    let said = say(paths, &program, &args, Some(CONNECTORS_TIMEOUT))
+        .await
+        .map_err(|why| format!("{} could not enable Umbratic subagents: {why}", facts.name))?;
+    outcome(&said).map_err(|why| format!("{} could not enable Umbratic subagents: {why}", facts.name))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1618,5 +2767,137 @@ mod tests {
         assert_eq!(outcome(&said(false, failed, "")).unwrap_err(), "Plugin \"nope\" not found in any marketplace");
         assert_eq!(outcome(&said(false, "", "error: no such server\n")).unwrap_err(), "error: no such server");
         assert!(outcome(&said(true, "Added.\n", "")).is_ok());
+    }
+
+    #[test]
+    fn read_skill_reads_allowed_markdown_and_rejects_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("SKILL.md");
+        std::fs::write(&skill, "---\nname: demo\n---\n# Demo\n\nBody text.\n").unwrap();
+        let skill_str = skill.display().to_string();
+
+        // Rejected when neither under a CLI home folder nor in the allowed skill list.
+        assert!(read_skill(&skill_str, &[]).is_err());
+        // Allowed when listed in the cached extensions paths.
+        assert_eq!(read_skill(&skill_str, std::slice::from_ref(&skill_str)).unwrap(), "# Demo\n\nBody text.");
+        // Non-markdown files are always rejected even if listed.
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "nope").unwrap();
+        let secret_str = secret.display().to_string();
+        assert!(read_skill(&secret_str, std::slice::from_ref(&secret_str)).is_err());
+    }
+
+    #[test]
+    fn grok_flat_plugin_array_respects_status_field() {
+        let grok = json!([
+            {"status": "available", "name": "vercel", "marketplace": "xAI Official", "description": "Vercel integration"},
+            {"status": "installed", "name": "git-tools", "marketplace": "xAI Official", "version": "1.0.0"},
+            {"status": "disabled", "name": "lint", "marketplace": "xAI Official", "version": "0.2.0"},
+        ]);
+        let plugins = read(&grok);
+        assert_eq!(plugins.iter().map(|p| (p.name.as_str(), p.installed, p.enabled)).collect::<Vec<_>>(), [
+            ("git-tools", true, true),
+            ("lint", true, false),
+            ("vercel", false, false),
+        ]);
+    }
+
+    #[test]
+    fn browser_add_arguments_for_antigravity_and_grok() {
+        let agy = browser_add_arguments(ProviderId::Antigravity);
+        assert_eq!(&agy[..6], ["mcp", "add", "-t", "stdio", super::super::BROWSER_MCP_NAME, "--"]);
+        assert!(agy.iter().any(|arg| arg == "@playwright/mcp@latest"));
+        assert!(agy.iter().any(|arg| arg == "--headless"));
+        assert!(agy.iter().any(|arg| arg == "--isolated"));
+
+        let grok = browser_add_arguments(ProviderId::Grok);
+        assert_eq!(&grok[..4], ["mcp", "add", super::super::BROWSER_MCP_NAME, "--"]);
+        assert!(grok.iter().any(|arg| arg == "@playwright/mcp@latest"));
+
+        assert!(browser_add_arguments(ProviderId::Claude).is_empty());
+        assert!(browser_add_arguments(ProviderId::Codex).is_empty());
+    }
+
+    #[test]
+    fn codex_app_server_plugin_list_parses_marketplaces_and_plugins() {
+        let reply = json!({
+            "id": 1,
+            "result": {
+                "marketplaces": [
+                    {
+                        "name": "openai-bundled",
+                        "path": "/tmp/codex-bundled/.agents/plugins/marketplace.json",
+                        "plugins": [
+                            {
+                                "id": "documents@openai-bundled",
+                                "name": "documents",
+                                "version": null,
+                                "localVersion": "26.1123",
+                                "installed": true,
+                                "enabled": true,
+                                "installPolicy": "AVAILABLE",
+                                "source": {"type": "local", "path": "/tmp/codex-bundled/plugins/documents"},
+                                "interface": {
+                                    "shortDescription": "Create and edit documents",
+                                    "developerName": "OpenAI",
+                                    "websiteURL": "https://openai.com/codex"
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "name": "openai-curated-remote",
+                        "path": null,
+                        "plugins": [
+                            {
+                                "id": "figma@openai-curated-remote",
+                                "name": "figma",
+                                "version": "1.2.0",
+                                "installed": false,
+                                "enabled": false,
+                                "installPolicy": "AVAILABLE",
+                                "source": {"type": "remote"},
+                                "interface": {"shortDescription": "Inspect Figma files"}
+                            },
+                            {
+                                "id": "blocked@openai-curated-remote",
+                                "name": "blocked",
+                                "installed": false,
+                                "installPolicy": "NOT_AVAILABLE"
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let (found, markets) = codex_app_server_plugins_in_text(&reply.to_string()).unwrap();
+        assert_eq!(markets.len(), 2);
+        assert_eq!(markets[0].root.as_deref(), Some(Path::new("/tmp/codex-bundled")));
+        assert_eq!(markets[1].root, None);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].plugin.id, "documents@openai-bundled");
+        assert!(found[0].plugin.installed && found[0].plugin.enabled);
+        assert_eq!(found[0].plugin.version.as_deref(), Some("26.1123"));
+        assert_eq!(found[0].plugin.description.as_deref(), Some("Create and edit documents"));
+        assert_eq!(found[0].plugin.author.as_deref(), Some("OpenAI"));
+        assert_eq!(found[0].plugin.link.as_deref(), Some("https://openai.com/codex"));
+        assert_eq!(found[0].folder.as_deref(), Some("/tmp/codex-bundled/plugins/documents"));
+        assert_eq!(found[1].plugin.id, "figma@openai-curated-remote");
+        assert!(!found[1].plugin.installed);
+        assert_eq!(found[1].plugin.from.as_deref(), Some("openai-curated-remote"));
+    }
+
+    #[test]
+    fn umbratic_mcp_add_arguments_cover_antigravity_and_grok() {
+        assert_eq!(
+            umbratic_add_arguments(ProviderId::Antigravity, "/opt/umbratic-engine"),
+            vec!["mcp", "add", "-t", "stdio", "umbratic", "--", "/opt/umbratic-engine", "--mcp-bridge"]
+        );
+        assert_eq!(
+            umbratic_add_arguments(ProviderId::Grok, "/opt/umbratic-engine"),
+            vec!["mcp", "add", "umbratic", "--", "/opt/umbratic-engine", "--mcp-bridge"]
+        );
+        assert!(umbratic_add_arguments(ProviderId::Claude, "/opt/umbratic-engine").is_empty());
+        assert!(umbratic_add_arguments(ProviderId::Codex, "/opt/umbratic-engine").is_empty());
     }
 }

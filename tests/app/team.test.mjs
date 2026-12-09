@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentSummary, effortLabel, effortsOf, leadWaitNote, seatOn, teamChoice, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, roleLabel, seatOn, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
-  install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, error: null});
+  install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
 const providers = [
-  provider('claude', [{id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
-  provider('antigravity', [{id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-plain', label: 'Gemini 4 Plain', efforts: []}]),
+  provider('claude', [{id: 'opus', label: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
+  provider('antigravity', [{id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-plain', label: 'Gemini 4 Plain', efforts: []}]),
+  provider('codex', [{id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: ['medium', 'high']}]),
+  provider('grok', [{id: 'grok-4.7', label: 'grok-4.7', efforts: ['low', 'medium', 'high']}]),
 ];
 const agent = (handle, role, provider, model, effort) => ({handle, role, name: provider, provider, model, effort});
-const team = {access: 'auto', auto: null, agents: [
+const team = {access: 'auto', auto: null, mode: 'custom', agents: [
   agent('lead', 'lead', 'claude', 'fable', 'max'),
   agent('worker-1', 'worker', 'claude', 'haiku', 'high'),
   agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon', 'xhigh'),
@@ -23,9 +25,22 @@ test('a team goes back to the engine with each seat\'s model and effort', () => 
     reviewer: {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'},
     access: 'auto',
     auto: null,
+    mode: 'custom',
   });
   const auto = {lead: 'codex', workers: null, reviewer: null, speed: 'fast'};
-  assert.deepEqual(teamChoice({...team, auto}).auto, auto);
+  assert.deepEqual(teamChoice({...team, auto, mode: 'auto'}).auto, auto);
+  assert.equal(teamChoice({...team, auto, mode: 'auto'}).mode, 'auto');
+  assert.equal(teamMode({auto: null}), 'custom');
+  assert.equal(teamMode({auto}), 'auto');
+  assert.equal(teamMode({auto: null, mode: 'direct'}), 'direct');
+  assert.deepEqual(teamChoice({access: 'auto', auto: null, mode: 'direct', agents: [team.agents[0]]}), {
+    lead: {provider: 'claude', model: 'fable', effort: 'max'},
+    workers: [],
+    reviewer: null,
+    access: 'auto',
+    auto: null,
+    mode: 'direct',
+  });
   assert.deepEqual(teamPillProviders(team), ['claude', 'claude', 'antigravity', 'antigravity']);
   assert.deepEqual(teamPillProviders({...team, agents: team.agents.map(item => ({...item, provider: 'grok'}))}), ['grok']);
 });
@@ -34,8 +49,18 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.deepEqual(effortsOf({provider: 'claude', model: 'haiku', effort: 'high'}, providers), ['low', 'high']);
   assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'}, providers), []);
   assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt', effort: 'default'}, providers), []);
-  assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'fable', effort: 'medium'});
+  assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'opus', effort: 'medium'});
+  assert.equal(agentModelName({...agent('lead', 'lead', 'claude', 'opus', 'xhigh'), name: 'Claude'}, providers), 'Claude Opus 5.5');
+  assert.equal(agentModelName({...agent('worker-1', 'worker', 'antigravity', 'gemini-4-hydrogen', 'high'), name: 'Antigravity'}, providers), 'Gemini 4 Hydrogen');
+  assert.equal(agentModelName({...agent('worker-2', 'worker', 'antigravity', 'default', 'default'), name: 'Antigravity'}, []), 'Gemini');
+  assert.equal(agentModelName({...agent('worker-3', 'worker', 'codex', 'gpt-6.2-sol', 'high'), name: 'Codex'}, providers), 'GPT-6.2 Sol');
+  assert.equal(agentModelName({...agent('reviewer', 'reviewer', 'grok', 'grok-4.7', 'medium'), name: 'Grok'}, providers), 'Grok 4.7');
+  assert.equal(authorModelName({role: 'lead', name: 'Claude', provider: 'claude'}, 'lead', team.agents, providers), 'Claude Fable');
+  assert.equal(authorModelName({role: 'worker', name: 'Antigravity', provider: 'antigravity'}, 'worker-2', team.agents, providers), 'Gemini 4 Neon');
+  assert.equal(agentEffortLabel({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Extra high');
+  assert.equal(agentEffortLabel({...agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), name: 'Antigravity'}, providers), null);
   assert.equal(agentSummary({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Claude Fable Extra');
+  assert.equal(agentSummary({...agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon', 'xhigh'), name: 'Antigravity'}, providers), 'Gemini 4 Neon Extra');
 });
 
 test('efforts read as words, also one a CLI adds later', () => {
@@ -53,4 +78,41 @@ test('leadWaitNote describes who the lead is waiting on during delegation', () =
   assert.equal(leadWaitNote(team.agents, {reviewer: active('reviewer')}, true), 'Waiting on reviewer');
   assert.equal(leadWaitNote(team.agents, {'worker-1': active('worker-1'), reviewer: active('reviewer')}, true), 'Waiting on workers and reviewer');
   assert.equal(leadWaitNote(singleWorkerAgents, {'worker-1': active('worker-1'), reviewer: active('reviewer')}, true), 'Waiting on worker and reviewer');
+});
+
+test('agentStatus abstracts raw tool notes into clean workflow states', () => {
+  const lead = {...team.agents[0], name: 'Claude'};
+  const worker = {...team.agents[1], name: 'Antigravity'};
+  const reviewer = {...team.agents[3], name: 'Antigravity'};
+  const active = (handle, note) => ({workstreamId: 'w1', handle, working: true, note});
+  const msg = (from, to, kind, body = '', extras = {}) => ({
+    id: `${from}-${kind}`, seq: 1, workstreamId: 'w1', runId: 'r1', from, to, kind, body, main: false, createdAt: 0, ...extras,
+  });
+
+  // Idle with no messages shows no redundant provider/CLI subtitle under the model name.
+  assert.deepEqual(agentStatus(lead, [], {}, false, null), {text: '', active: false});
+  assert.deepEqual(agentStatus(worker, [], {}, false, null), {text: '', active: false});
+
+  // Active turns never expose raw shell commands or tool names.
+  assert.deepEqual(agentStatus(worker, [], {'worker-1': active('worker-1', 'Running grok --prompt-json ...')}, true, null), {text: 'Working…', active: true});
+  assert.deepEqual(agentStatus(reviewer, [], {reviewer: active('reviewer', 'Using read_file')}, true, null), {text: 'Reviewing…', active: true});
+  assert.deepEqual(agentStatus(lead, [], {'worker-1': active('worker-1', 'Using edit_file')}, true, 'Waiting on workers'), {text: 'Waiting on workers', active: true});
+  assert.equal(agentWorkingLabel('lead', 'Waiting on reviewer'), 'Waiting on reviewer');
+  assert.equal(agentWorkingLabel('reviewer'), 'Reviewing…');
+  assert.equal(agentWorkingLabel('worker-1'), 'Working…');
+
+  // Workflow transitions from run messages.
+  assert.deepEqual(agentStatus(worker, [msg('lead', ['worker-1'], 'task', 'Do it')], {}, true, null), {text: 'Waiting…', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('worker-1', ['reviewer'], 'report', 'Ready')], {}, true, null), {text: 'Sent to review', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('reviewer', ['worker-1'], 'review', 'Looks good', {verdict: 'pass'})], {}, true, null), {text: 'Done', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('reviewer', ['worker-1'], 'review', 'Fix it', {verdict: 'fail'})], {}, true, null), {text: 'Reworking…', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('reviewer', ['worker-1'], 'review', 'Fix it', {verdict: 'fail'})], {}, false, null), {text: 'Sent back', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('worker-1', ['lead'], 'report', 'QUESTION: Which one?')], {}, true, null), {text: 'Asked lead', active: false});
+  assert.deepEqual(agentStatus(worker, [msg('worker-1', ['lead'], 'report', 'BLOCKED: Need API key')], {}, true, null), {text: 'Needs lead', active: false});
+  assert.deepEqual(agentStatus(reviewer, [msg('worker-1', ['reviewer'], 'report', 'Ready')], {}, true, null), {text: 'Waiting…', active: false});
+  assert.deepEqual(agentStatus(reviewer, [msg('reviewer', ['worker-1'], 'review', 'Good', {verdict: 'pass'})], {}, false, null), {text: 'Done', active: false});
+  assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'message', 'All done', {main: true})], {}, false, null), {text: 'Done', active: false});
+  assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'error', 'Stopped.', {main: true})], {}, false, null), {text: 'Stopped', active: false});
+  assert.equal(roleLabel('subagent-1'), 'Subagent 1');
+  assert.equal(roleLabel('subagent-12'), 'Subagent 12');
 });

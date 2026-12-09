@@ -7,6 +7,7 @@ You write to a lead. It splits the work between workers, a reviewer verifies wha
 ## How it works
 
 - **Folders and workstreams.** Add a folder on your computer and open workstreams in it. A workstream is a channel: one chat with one team, working in that folder.
+- **What needs you.** A workstream turns yellow when the lead asks you something or its run stopped, and blue when it has an answer you have not read. **Home** lists every one of them, across all your folders.
 - **A team.** Each workstream has a lead, workers and a reviewer. On **Auto** you choose only which of the CLIs you are signed in to leads, works and reviews, and how fast the team works: Umbratic puts the lead and the reviewer on that CLI's strongest model and the workers on its everyday one. On **Custom** you choose the CLI, the model and the reasoning effort for every seat, so Claude can lead while Codex and Antigravity do the work, or any other mix. A team on Auto has up to three workers, or the number in Settings, and one on Custom the workers you add; the lead decides how many of them a request needs.
 - **By role, not by name.** The agents know each other only as `@lead`, `@worker-1`, `@reviewer`. Which CLI and model sits in a seat is yours to see and is never told to the team, so nobody can write for the reviewer they expect.
 - **One request, start to finish.** The lead answers a small request itself. A larger one it hands out by starting a line with a teammate's handle, such as `@worker-1`, after telling you what it is starting. Workers run at the same time. Each worker's report goes to `@reviewer`, who checks the work and sends it back until it passes. Then everything returns to the lead, which answers you.
@@ -57,7 +58,7 @@ npm run build:windows                                                    # build
 npm run install:windows                                                  # build, install and launch
 ```
 
-`crates/umbratic-engine` is the engine (Rust), `packages/app` the interface (React Native), `macos` and `native` the Mac app, `apps/windows` the Windows app, `apps/web` the browser preview. `AGENTS.md` says how they fit together.
+`crates/umbratic-engine` is the engine (Rust), `packages/app` the interface (React Native), `macos` and `native` the Mac app, `apps/windows` the Windows app, `apps/web` the browser preview.
 
 ## Later
 

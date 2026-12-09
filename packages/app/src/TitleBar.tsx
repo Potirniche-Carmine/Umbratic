@@ -1,45 +1,38 @@
-import React, {useEffect, useRef, useState, type RefObject} from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
-import {Avatar, CircleDot} from './Avatar';
-import {themed, useTheme} from './theme';
-import {noFocusRing, setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
-import {Logo} from './Connect';
-import {Hoverable, IconButton, Tip} from './controls';
-import {Icon} from './Icon';
-import {measure, type Rect} from './Menu';
+import React, {memo, useEffect, useRef, useState} from 'react';
+import {StyleSheet, Text, View} from 'react-native';
+import {CircleDot} from './Avatar';
+import {Hoverable, Tip} from './controls';
+import {setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
+import {Icon, type IconName} from './Icon';
 import {useViewport} from './Portal';
+import {themed, useTheme} from './theme';
 import type {UpdateNotice} from './updateHost';
 
 const UPDATE = {available: 'Update available', ready: 'Update ready'};
 
-export const TITLE_HEIGHT = 58;
+export const TITLE_HEIGHT = 40;
 
 /** The empty stretch of the title bar. The native host treats it as the title bar: drag to move, double-click to zoom. */
 export function WindowDragSpace({layoutKey}: {layoutKey?: unknown}) {
   const styles = useStyles();
   const space = useRef<View>(null);
+  const lastRect = useRef<string>('');
   const {width, height} = useViewport();
-  const report = () => space.current?.measureInWindow((x, y, measuredWidth, measuredHeight) => setDragRegion(x, y, measuredWidth, measuredHeight));
+  const report = () => {
+    space.current?.measureInWindow((x, y, measuredWidth, measuredHeight) => {
+      const rx = Math.round(x);
+      const ry = Math.round(y);
+      const rw = Math.round(measuredWidth);
+      const rh = Math.round(measuredHeight);
+      const sig = `${rx},${ry},${rw},${rh}`;
+      if (sig === lastRect.current) return;
+      lastRect.current = sig;
+      setDragRegion(rx, ry, rw, rh);
+    });
+  };
   useEffect(() => { const frame = requestAnimationFrame(report); return () => cancelAnimationFrame(frame); }, [width, height, layoutKey]);
-  useEffect(() => () => setDragRegion(0, 0, 0, 0), []);
+  useEffect(() => () => { lastRect.current = ''; setDragRegion(0, 0, 0, 0); }, []);
   return <View ref={space} collapsable={false} style={styles.dragSpace} onLayout={report} />;
-}
-
-/** A name in the title bar that opens its menu. Drawn as a gray pill while the menu is open. */
-function NameButton({label, accessibilityLabel, open, onOpen, buttonRef}: {
-  label: string; accessibilityLabel: string; open: boolean; onOpen: (anchor: Rect) => void; buttonRef?: RefObject<View | null>;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const own = useRef<View>(null);
-  const ref = buttonRef ?? own;
-  const [hovered, setHovered] = useState(false);
-  return <Pressable ref={ref} {...noFocusRing} accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{expanded: open}}
-    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    onPress={() => { measure(ref).then(onOpen); }}
-    style={({pressed}) => [styles.name, (open || hovered) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-    <Text selectable={false} numberOfLines={1} style={styles.nameText}>{label}</Text>
-    <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
-  </Pressable>;
 }
 
 function WindowControls() {
@@ -61,80 +54,105 @@ function WindowControls() {
     <Hoverable accessibilityRole="button" accessibilityLabel="Close" onPress={() => windowCommand('close')}
       onHoverIn={() => setCloseHovered(true)} onHoverOut={() => setCloseHovered(false)}
       style={({hovered, pressed}) => [styles.captionButton, hovered && styles.closeHover, pressed && {opacity: 0.8}]}>
-      <Icon name="close" color={closeHovered ? '#ffffff' : colors.text} size={13} stroke={1.8} />
+      <Icon name="close" color={closeHovered ? colors.onCloseHover : colors.text} size={13} stroke={1.8} />
     </Hoverable>
   </View>;
 }
 
-/**
- * The logo, then the folder's name and the workstream's name, each opening its menu; the rest drags the window. At the
- * right end: notices, the team panel toggle, Settings, and the person's profile initials badge.
- */
-export function TitleBar({folderName, workstreamName, open, notice, switchTip, settingsTip, panelTip, panelOpen, settingsOpen, userName,
-  workstreamRef, update, onUpdate, onFolder, onWorkstream, onTogglePanel, onSettings, onProfile}: {
-  folderName: string | null; workstreamName: string | null; open: 'folder' | 'workstream' | null; notice?: string | null;
-  /** What the workstream's name says when the pointer rests on it, with its shortcut. */
-  switchTip?: string; settingsTip?: string; panelTip?: string;
-  panelOpen?: boolean; settingsOpen?: boolean; userName?: string;
-  workstreamRef?: RefObject<View | null>;
-  update?: UpdateNotice; onUpdate?: () => void;
-  onFolder: (anchor: Rect) => void; onWorkstream: (anchor: Rect) => void;
-  onTogglePanel?: () => void; onSettings?: () => void; onProfile?: () => void;
+/** Compact toolbar icon button used for navigation, search, and sidebar toggles. */
+function BarButton({icon, label, tip, active, disabled, size = 16, onPress}: {
+  icon: IconName; label: string; tip?: string; active?: boolean; disabled?: boolean; size?: number; onPress?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const workstreamButton = <NameButton label={workstreamName ?? 'New workstream'} accessibilityLabel={`Workstream ${workstreamName ?? 'none'}. Choose workstream`}
-    open={open === 'workstream'} onOpen={onWorkstream} buttonRef={workstreamRef} />;
+  const btn = <Hoverable accessibilityRole="button" accessibilityLabel={label}
+    accessibilityState={{disabled: !!disabled, selected: !!active}}
+    disabled={disabled} hitSlop={4} onPress={onPress}
+    style={({hovered, pressed}) => [
+      styles.barButton,
+      !disabled && hovered && {backgroundColor: colors.fill},
+      !disabled && pressed && {opacity: 0.72},
+    ]}>
+    {({hovered}) => <Icon name={icon} size={size} stroke={1.6}
+      color={disabled ? colors.faint : (hovered || active) ? colors.text : colors.secondary} />}
+  </Hoverable>;
+  return tip && !disabled ? <Tip text={tip}>{btn}</Tip> : btn;
+}
+
+/**
+ * Compact top bar: left sidebar toggle, back/forward history, quick search, clean `Project / Chat` breadcrumb,
+ * draggable empty span, notices, and the right team-sidebar toggle.
+ */
+export const TitleBar = memo(function TitleBar({
+  crumbs, notice, update, onUpdate,
+  sidebarOpen, onToggleSidebar, sidebarTip,
+  canBack = false, canForward = false, onBack, onForward,
+  onSearch, searchTip,
+  splitOpen, onToggleSplit, splitTip,
+  panelOpen, onTogglePanel, panelTip,
+}: {
+  crumbs: string[];
+  notice?: string | null;
+  update?: UpdateNotice; onUpdate?: () => void;
+  sidebarOpen?: boolean; onToggleSidebar?: () => void; sidebarTip?: string;
+  canBack?: boolean; canForward?: boolean; onBack?: () => void; onForward?: () => void;
+  onSearch?: () => void; searchTip?: string;
+  splitOpen?: boolean; onToggleSplit?: () => void; splitTip?: string;
+  panelOpen?: boolean; onTogglePanel?: () => void; panelTip?: string;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const hasNav = !!(onToggleSidebar || onBack || onForward || onSearch);
   return <View style={styles.bar}>
-    <Logo style={styles.logo} />
-    {folderName !== null && <>
-      <Text selectable={false} style={styles.slash}>/</Text>
-      <NameButton label={folderName} accessibilityLabel={`Folder ${folderName}. Choose folder`} open={open === 'folder'} onOpen={onFolder} />
-      <Text selectable={false} style={styles.slash}>/</Text>
-      {switchTip ? <Tip text={switchTip} style={styles.tip}>{workstreamButton}</Tip> : workstreamButton}
-    </>}
-    <WindowDragSpace layoutKey={`${folderName}/${workstreamName}/${notice}/${update}/${panelOpen}/${settingsOpen}/${userName}`} />
+    {hasNav ? <View style={styles.leftControls}>
+      {onToggleSidebar ? <BarButton icon={sidebarOpen ? 'panelLeftOpen' : 'panelLeft'} label={sidebarOpen ? 'Hide chats' : 'Show chats'}
+        tip={sidebarTip ?? (sidebarOpen ? 'Hide chats' : 'Show chats')} active={sidebarOpen} onPress={onToggleSidebar} /> : null}
+      {onBack ? <BarButton icon="arrowLeft" label="Back" tip="Back" disabled={!canBack} onPress={onBack} /> : null}
+      {onForward ? <BarButton icon="arrowRight" label="Forward" tip="Forward" disabled={!canForward} onPress={onForward} /> : null}
+      {onSearch ? <BarButton icon="search" label="Search chats" tip={searchTip ?? 'Search chats'} onPress={onSearch} /> : null}
+    </View> : null}
+    {crumbs.length > 0 ? <View style={[styles.crumbs, hasNav && styles.crumbsAfterNav]}>
+      {crumbs.map((crumb, index) => <React.Fragment key={index}>
+        {index > 0 ? <Text selectable={false} style={styles.slash}>/</Text> : null}
+        <Text selectable={false} numberOfLines={1} style={[styles.crumb, index < crumbs.length - 1 && styles.crumbParent]}>
+          {crumb}
+        </Text>
+      </React.Fragment>)}
+    </View> : null}
+    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onToggleSidebar}/${!!onToggleSplit}/${!!onTogglePanel}/${!!onSearch}`} />
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
     {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
       style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
       <CircleDot size={7} color={colors.unread} />
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Hoverable> : null}
-    <View style={styles.rightControls}>
-      {onTogglePanel && !panelOpen && folderName !== null ? <Tip text={panelTip ?? 'Show team panel'}>
-        <IconButton icon="panelRight" label="Show team panel" onPress={onTogglePanel} />
-      </Tip> : null}
-      {onSettings ? <Tip text={settingsTip ?? 'Settings'}>
-        <IconButton icon="settings" label="Settings" active={settingsOpen} onPress={onSettings} />
-      </Tip> : null}
-      {onProfile ? <Tip text={userName?.trim() ? `Profile: ${userName.trim()}` : 'Set your name'}>
-        <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel={userName?.trim() ? `Profile: ${userName.trim()}` : 'Set your name'} hitSlop={4} onPress={onProfile}
-          style={({hovered, pressed}) => [styles.profileButton, hovered && {opacity: 0.85}, pressed && {opacity: 0.7}]}>
-          <Avatar userName={userName} size={28} />
-        </Hoverable>
-      </Tip> : null}
-    </View>
+    {onToggleSplit || onTogglePanel ? <View style={styles.rightControls}>
+      {onToggleSplit ? <BarButton icon={splitOpen ? 'splitViewOpen' : 'splitView'} label={splitOpen ? 'Close split view' : 'Split view'}
+        tip={splitTip ?? (splitOpen ? 'Close split view' : 'Split view')} active={splitOpen} onPress={onToggleSplit} /> : null}
+      {onTogglePanel ? <BarButton icon={panelOpen ? 'panelRightOpen' : 'panelRight'} label={panelOpen ? 'Hide the team' : 'Show the team'}
+        tip={panelTip ?? (panelOpen ? 'Hide the team' : 'Show the team')} active={panelOpen} onPress={onTogglePanel} /> : null}
+    </View> : null}
     {windows ? <WindowControls /> : null}
   </View>;
-}
+});
 
 const useStyles = themed(colors => StyleSheet.create({
   bar: {height: TITLE_HEIGHT, flexDirection: 'row', alignItems: 'center', paddingLeft: TITLE_INSET, paddingRight: windows ? 0 : 14,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, backgroundColor: colors.bg},
-  logo: {width: 16, height: 20, marginLeft: TITLE_INSET > 20 ? 39 : 6, marginRight: 14},
-  slash: {fontSize: 17, color: colors.faint, marginHorizontal: 3},
-  name: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 30, paddingHorizontal: 9, borderRadius: 8, maxWidth: 260, flexShrink: 1},
-  nameText: {fontSize: 16, color: colors.title, flexShrink: 1},
+  leftControls: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0},
+  barButton: {width: 30, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
+  crumbs: {flexDirection: 'row', alignItems: 'center', minWidth: 0, flexShrink: 1},
+  crumbsAfterNav: {marginLeft: 18},
+  slash: {fontSize: 13.5, color: colors.faint, marginHorizontal: 6, flexShrink: 0},
+  crumb: {fontSize: 13.5, fontWeight: '500', color: colors.title, maxWidth: 280, flexShrink: 1},
+  crumbParent: {color: colors.secondary, fontWeight: '400'},
   dragSpace: {flex: 1, alignSelf: 'stretch', minWidth: 24},
   notice: {fontSize: 12, color: colors.muted},
-  tip: {flexShrink: 1, minWidth: 0},
-  update: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 26, paddingHorizontal: 10, marginLeft: 10, borderRadius: 13,
+  update: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 24, paddingHorizontal: 9, marginLeft: 8, borderRadius: 12,
     backgroundColor: colors.fill},
-  updateText: {fontSize: 12.5, fontWeight: '500', color: colors.text},
-  rightControls: {flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 10, marginRight: windows ? 6 : 0},
-  profileButton: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
+  updateText: {fontSize: 12, fontWeight: '500', color: colors.text},
+  rightControls: {flexDirection: 'row', alignItems: 'center', gap: 4, marginLeft: 8, marginRight: windows ? 6 : 0},
   captionGroup: {flexDirection: 'row', alignSelf: 'stretch', alignItems: 'stretch'},
   captionButton: {width: 46, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center'},
-  closeHover: {backgroundColor: '#c42b1c'},
+  closeHover: {backgroundColor: colors.closeHover},
   minGlyph: {width: 10, height: 1},
   maxGlyph: {width: 9, height: 9, borderWidth: 1},
   restoreGlyph: {width: 10, height: 10},

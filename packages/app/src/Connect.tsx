@@ -2,6 +2,7 @@ import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Path} from 'react-native-svg';
 import {CircleDot} from './Avatar';
+import {mono} from './colors';
 import {themed, useTheme} from './theme';
 import {AnimatedChevron, Button, CommandBox, Hoverable} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
@@ -79,7 +80,7 @@ export function RefreshButton({onRefresh, disabled, quiet, label = 'Refresh', ac
 
   const isDisabled = !!disabled || refreshing || cooldown > 0;
   const text = refreshing ? 'Refreshing…' : cooldown > 0 ? `${label} (${cooldown}s)` : label;
-  return <Hoverable press={0.97} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? text}
+  return <Hoverable accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? text}
     accessibilityState={{disabled: isDisabled}} disabled={isDisabled} onPress={press}
     style={({hovered, pressed}) => [
       styles.refreshBtn,
@@ -105,11 +106,25 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
   const {colors} = useTheme(); const styles = useStyles();
   const [code, setCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => { if (copyTimer.current !== undefined) clearTimeout(copyTimer.current); }, []);
   const busy = provider.busy;
-  const waitingForCode = busy === 'signingIn' && provider.needsCode;
+  const signInCode = busy === 'signingIn' ? provider.signInCode : null;
+  const waitingForCode = busy === 'signingIn' && provider.needsCode && !signInCode;
   useEffect(() => {
     if (!waitingForCode) { setCode(''); setSubmitting(false); }
   }, [waitingForCode]);
+  useEffect(() => {
+    if (!signInCode) setCopiedCode(false);
+  }, [signInCode]);
+  const copySignInCode = () => {
+    if (!signInCode) return;
+    copyText(signInCode);
+    setCopiedCode(true);
+    if (copyTimer.current !== undefined) clearTimeout(copyTimer.current);
+    copyTimer.current = setTimeout(() => setCopiedCode(false), 1600);
+  };
   const submitCode = () => {
     const trimmed = code.trim();
     if (!trimmed || submitting) return;
@@ -121,7 +136,8 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
   };
   const error = !busy && provider.error ? provider.error.replace(/\s+/g, ' ').trim() : null;
   const connected = !busy && !error && provider.signedIn;
-  const line = waitingForCode ? 'Finish in your browser, or paste the code below…'
+  const line = signInCode ? 'Confirm this code in your browser…'
+    : waitingForCode ? 'Finish in your browser, or paste the code below…'
     : busy ? BUSY[busy] : error ?? (provider.signedIn ? `Connected${provider.version ? ` · ${provider.version}` : ''}` : provider.installed ? 'Not signed in' : 'Not installed');
   let actions: React.ReactNode;
   if (busy) {
@@ -160,6 +176,13 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
       {({hovered}) => renderRow(hovered)}
     </Hoverable>
       : <View style={styles.provider}>{renderRow(false)}</View>}
+    {signInCode ? <View style={styles.codeRow}>
+      <View style={styles.deviceCodeBox}>
+        <Text selectable {...noFocusRing} accessibilityLabel={`Verification code ${signInCode}`} style={styles.deviceCodeText}>{signInCode}</Text>
+      </View>
+      <Button label={copiedCode ? 'Copied' : 'Copy'} icon={copiedCode ? 'check' : 'copy'} onPress={copySignInCode}
+        accessibilityLabel={`Copy verification code for ${provider.name}`} style={styles.codeCopy} />
+    </View> : null}
     {waitingForCode ? <View style={styles.codeRow}>
       <SingleLineInput autoFocus value={code} onChangeText={setCode} placeholder="Paste authentication code…"
         accessibilityLabel={`Authentication code for ${provider.name}`}
@@ -218,11 +241,11 @@ export function ProviderList({providers, onRefresh: _onRefresh, onOpen, ...actio
 }
 
 /** The logo, drawn in the theme's ink as crisp vector SVG across macOS, Windows, and web. */
-export function Logo({style}: {style?: StyleProp<ViewStyle>}) {
+export function Logo({style, color}: {style?: StyleProp<ViewStyle>; color?: string}) {
   const {colors} = useTheme();
   return <View style={style} accessibilityLabel="Umbratic" accessibilityRole="image">
     <Svg width="100%" height="100%" viewBox="0 0 813 1024">
-      <Path d={LOGO_PATH} fill={colors.logo} fillRule="evenodd" />
+      <Path d={LOGO_PATH} fill={color ?? colors.logo} fillRule="evenodd" />
     </Svg>
   </View>;
 }
@@ -244,26 +267,12 @@ export function Connect({providers, onContinue, ...actions}: {providers: Provide
   </ScrollView>;
 }
 
-/** After connecting, until there is a folder: one button that opens the folder browser. */
-export function NoFolder({onAdd}: {onAdd: () => void}) {
-  const styles = useStyles();
-  return <View style={styles.page}>
-    <View style={[styles.column, styles.center]}>
-      <Logo style={styles.logo} />
-      <Text style={[styles.title, styles.titleOnly]}>Add a folder for your team to work in</Text>
-      <Button label="Choose folder…" primary onPress={onAdd} style={styles.continue} />
-    </View>
-  </View>;
-}
-
 const useStyles = themed(colors => StyleSheet.create({
   page: {flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 32},
   // Wide enough for the longest install command on one line.
   column: {width: 620, maxWidth: '100%', alignItems: 'stretch'},
-  center: {alignItems: 'center'},
   logo: {width: 32, height: 40, alignSelf: 'center'},
   title: {fontSize: 20, fontWeight: '600', color: colors.text, textAlign: 'center', marginTop: 18, marginBottom: 22},
-  titleOnly: {marginBottom: 0},
   list: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, overflow: 'hidden'},
   // One height for every state: a button coming or going, or a longer line, moves nothing.
   providerWrap: {borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
@@ -271,6 +280,10 @@ const useStyles = themed(colors => StyleSheet.create({
   codeRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 54, paddingRight: 14, paddingBottom: 12},
   codeInput: {flex: 1, height: 32},
   codeSubmit: {height: 32, minWidth: 76},
+  deviceCodeBox: {flex: 1, height: 34, paddingHorizontal: 12, borderRadius: 8, backgroundColor: colors.code,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, justifyContent: 'center'},
+  deviceCodeText: {fontFamily: mono, fontSize: 15, fontWeight: '600', letterSpacing: 1.4, color: colors.text},
+  codeCopy: {height: 34, minWidth: 84},
   mark: {width: 30, height: 30, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, alignItems: 'center', justifyContent: 'center'},
   copy: {flex: 1, minWidth: 0, gap: 1},
   name: {fontSize: 15, lineHeight: 20, fontWeight: '500', color: colors.text},
@@ -290,5 +303,4 @@ const useStyles = themed(colors => StyleSheet.create({
   connectActions: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, marginTop: 22},
   connectRefresh: {height: 34},
   connectContinue: {paddingHorizontal: 22, height: 34},
-  continue: {alignSelf: 'center', marginTop: 22, paddingHorizontal: 22, height: 34},
 }));

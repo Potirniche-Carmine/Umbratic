@@ -335,6 +335,8 @@
 					Security,
 					"-framework",
 					CoreServices,
+					"-framework",
+					IOKit,
 					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = ai.umbratic.app;
@@ -367,6 +369,8 @@
 					Security,
 					"-framework",
 					CoreServices,
+					"-framework",
+					IOKit,
 					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = ai.umbratic.app;

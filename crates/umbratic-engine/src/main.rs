@@ -12,7 +12,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use umbratic_engine::engine::Engine;
 use umbratic_engine::link::Key;
-use umbratic_engine::{providers, server};
+use umbratic_engine::{mcp, providers, server};
 
 /// Where Umbratic keeps its data: `UMBRATIC_HOME`, or the system's place for an app's own files.
 fn data_folder() -> PathBuf {
@@ -30,6 +30,9 @@ fn data_folder() -> PathBuf {
 }
 
 async fn run() -> Result<(), String> {
+    if std::env::args().nth(1).as_deref() == Some("--mcp-bridge") {
+        return mcp::run_bridge().await;
+    }
     let mut arguments = std::env::args().skip(1);
     let (mut port, mut web, mut owned) = (0u16, None, false);
     while let Some(argument) = arguments.next() {
@@ -38,7 +41,8 @@ async fn run() -> Result<(), String> {
             "--port" => port = value()?.parse().map_err(|_| "--port takes a number.".to_owned())?,
             "--web" => web = Some(PathBuf::from(value()?)),
             "--owned" => owned = true,
-            _ => return Err(format!("Unknown option {argument}. Options: --port <n>, --web <folder>, --owned.")),
+            "--mcp-bridge" => return mcp::run_bridge().await,
+            _ => return Err(format!("Unknown option {argument}. Options: --port <n>, --web <folder>, --owned, --mcp-bridge.")),
         }
     }
     let key = Key::new();
@@ -128,9 +132,14 @@ async fn terminated() {
     std::future::pending().await
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let ended = run().await;
+fn main() -> ExitCode {
+    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("Failed to start Tokio runtime");
+    let ended = runtime.block_on(run());
     // Whatever the teams' CLIs were doing ends with the engine.
     providers::stop_all();
     match ended {

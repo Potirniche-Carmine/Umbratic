@@ -61,6 +61,8 @@ export type Provider = {
   /** A newer version than the installed one, when the last look for updates found one. */
   newer: string | null;
   signedIn: boolean;
+  /** True once this CLI has ever been connected on this computer, so a disconnected CLI stays easy to spot and reconnect. */
+  wasConnected: boolean;
   /** What it can run, its default first. Empty until it is installed. */
   models: Model[];
   /** The maker's installer as a terminal command: what "providers.install" runs, shown when that did not work. */
@@ -81,6 +83,8 @@ export type Provider = {
   link: string | null;
   /** True while `signingIn` when the CLI asks for an authentication code pasted from the browser. */
   needsCode: boolean;
+  /** A verification code the CLI showed during sign-in for the person to confirm or enter in their browser. */
+  signInCode: string | null;
   error: string | null;
   /** The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has. */
   limits: Limit[];
@@ -182,11 +186,13 @@ export type Speed = 'fast' | 'balanced' | 'thorough';
  */
 export type Auto = {lead: ProviderId | null; workers: ProviderId | null; reviewer: ProviderId | null; speed: Speed};
 
+export type TeamMode = 'auto' | 'custom' | 'direct';
+
 /**
  * What "workstreams.setTeam" takes. The seats are read only when the team is the person's own before and after: an
  * automatic team keeps the seats it had, and has them again once `auto` is null.
  */
-export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access; auto: Auto | null};
+export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access; auto: Auto | null; mode?: TeamMode | null};
 
 export type Agent = Seat & {
   /** What follows the @: "lead", "worker-1", "worker-2", "reviewer". */
@@ -210,6 +216,7 @@ export type Team = {
   access: Access;
   /** Set while the team is automatic. */
   auto: Auto | null;
+  mode: TeamMode;
   /** Set while the team is automatic and this workstream has already used Custom: the seats Custom will restore. */
   saved?: SavedSeats | null;
 };
@@ -231,6 +238,24 @@ export type ContextUsage = {
   hasSession: boolean;
 };
 
+export type LandingStatus = 'ready' | 'appliedLocal' | 'appliedPushed' | 'keptSeparate' | 'branchPushed' | 'conflict' | 'pushBlocked';
+
+export type LandingAction = 'apply' | 'applyAndPush' | 'push' | 'keep' | 'pushBranch' | 'resolveConflicts';
+
+export type LandingMode = 'ask' | 'applyLocal' | 'applyAndPush';
+
+export type Landing = {
+  status: LandingStatus;
+  runId: string;
+  branch: string;
+  baseBranch: string;
+  remoteLabel: string | null;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  error: string | null;
+};
+
 /** A channel inside a folder: one chat with one team. */
 export type Workstream = {
   id: string;
@@ -241,11 +266,33 @@ export type Workstream = {
   working: boolean;
   /** Replies to the person that have not been looked at. */
   unread: number;
+  /**
+   * Why it waits on the person, read from the lead's latest reply to them and cleared when they write back:
+   * `question` when the reply ends with a `QUESTION:` line, `stopped` when the run ended with an error.
+   */
+  waiting: 'question' | 'stopped' | null;
+  /** When the lead last replied to the person, in milliseconds since 1970. */
+  repliedAt: number | null;
   /** Live context usage of the lead's CLI session, kept in memory. */
   context?: ContextUsage | null;
+  /** Pending or completed end-of-task landing card for branch changes. */
+  landing?: Landing | null;
+  /** Optional per-workstream worktree override (`null` follows `settings.worktrees`). */
+  isolated?: boolean | null;
 };
 
 export type Theme = 'system' | 'light' | 'dark';
+
+export type ReviewCadence = 'completion' | 'perWorker' | 'off';
+
+/** Browser access through Playwright MCP: globally and for each CLI individually. */
+export type BrowserSettings = {
+  enabled: boolean;
+  claude: boolean;
+  codex: boolean;
+  antigravity: boolean;
+  grok: boolean;
+};
 
 /** What the person set in Settings. The engine keeps it with everything else. */
 export type Settings = {
@@ -262,12 +309,34 @@ export type Settings = {
   checkUpdates: boolean;
   /** The chords that differ from the shipped ones, by shortcut id. Null: the shortcut is off. */
   shortcuts: Record<string, string | null>;
-  /** Display name for the person's messages and top-right initials badge. Blank shows "You". */
+  /** Display name for the person's messages and their face at the foot of the rail. Blank shows "You". */
   userName: string;
   /** Saved horizontal width of the composer prompt box; null uses the default. */
   composerWidth: number | null;
   /** Saved horizontal width of the right-hand team panel; null uses the default. */
   panelWidth: number | null;
+  /** Saved width of the workstreams beside the folders, 200 to 400; null uses the default. */
+  sidebarWidth: number | null;
+  /** Show the lead's context ring in the chat's corner. */
+  showContext: boolean;
+  /** Prevent idle system sleep while Umbratic is open. */
+  keepAwake: boolean;
+  /** Browser access through Playwright MCP, globally and per CLI. */
+  browser: BrowserSettings;
+  /** Isolate workstreams and parallel workers in per-seat git worktrees. */
+  worktrees: boolean;
+  /** Relative paths or patterns of small local ignored files copied into fresh worktrees. */
+  copyIgnored: string[];
+  /** When the reviewer runs: once at completion, after each worker task, or off. */
+  reviewCadence: ReviewCadence;
+  /** How isolated workstream changes are landed when a run finishes. */
+  landingMode: LandingMode;
+  /** Unlocks custom teams, access controls, context ring, and workspace settings. */
+  expert: boolean;
+  /** Starts a fresh background CLI session when beginning an unrelated task in Team mode. */
+  autoNewTopic: boolean;
+  /** Also auto-resets background CLI sessions on unrelated tasks in Direct mode. */
+  autoNewTopicDirect: boolean;
 };
 
 export type Snapshot = {
@@ -277,6 +346,8 @@ export type Snapshot = {
   /** The workstream last opened, if it still exists. */
   current: string | null;
   settings: Settings;
+  /** Saved unsent composer drafts keyed by workstream id (only non-empty drafts). */
+  drafts: Record<string, string>;
   /** The person's home directory, where the folder browser starts. */
   home: string;
   /** The one folder Umbratic keeps its data in. */
@@ -298,6 +369,18 @@ export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error';
 /** Who wrote a message, kept with it because a team can change later. */
 export type Author = {name: string; role: Role; provider: ProviderId; model: string};
 
+/** An image attached to a message being sent: a `data:` URL or `file://` URL. */
+export type ImageAttachment = {
+  uri: string;
+  mediaType?: string;
+};
+
+/** An image stored with a message in Umbratic's data folder. */
+export type MessageImage = {
+  path: string;
+  mediaType: string;
+};
+
 export type Message = {
   id: string;
   workstreamId: string;
@@ -313,6 +396,8 @@ export type Message = {
   /** Shown in the main chat. The rest is the sub-agent threads of its run. */
   main: boolean;
   body: string;
+  /** Images attached to the message, kept in Umbratic's data folder. */
+  images?: MessageImage[];
   verdict: 'pass' | 'fail' | null;
   /** Null when `from` is "user". */
   author: Author | null;
@@ -370,7 +455,7 @@ export type Methods = {
   'providers.install': {params: {provider: ProviderId}; result: null};
   /** Runs the CLI's own update. Progress arrives in snapshots (`busy`, then `version` or `error`). */
   'providers.update': {params: {provider: ProviderId}; result: null};
-  /** Starts the CLI's own sign-in. Progress arrives in snapshots (`busy`, `link`, `needsCode`, `signedIn`, `error`). */
+  /** Starts the CLI's own sign-in. Progress arrives in snapshots (`busy`, `link`, `needsCode`, `signInCode`, `signedIn`, `error`). */
   'providers.signIn': {params: {provider: ProviderId}; result: null};
   /** Sends an authentication code from the browser to a CLI waiting for it during sign-in. */
   'providers.submitCode': {params: {provider: ProviderId; code: string}; result: null};
@@ -401,8 +486,10 @@ export type Methods = {
   /** Lists a directory, folders first. No path: the home directory. `files` also lists files. */
   'browse': {params: {path?: string; files?: boolean}; result: Browse};
   /** Reads a file inside one of the workspace folders for the in-app file viewer. */
-  'files.read': {params: {folderId: string; path: string}; result: FileView};
-  /** Adds a folder on disk to the list, with a first workstream named "Overview". `name` defaults to the folder's own. */
+  'files.read': {params: {folderId: string; path: string; workstreamId?: string}; result: FileView};
+  /** Reads the markdown body of a single skill or command file on demand. */
+  'skills.read': {params: {path: string}; result: string};
+  /** Adds a folder on disk to the list, with a first workstream named "Default". `name` defaults to the folder's own. */
   'folders.add': {params: {path: string; name?: string}; result: Folder};
   'folders.rename': {params: {id: string; name: string}; result: null};
   /** Takes it off the list with its workstreams. Nothing on disk is touched. */
@@ -412,25 +499,39 @@ export type Methods = {
   'workstreams.rename': {params: {id: string; name: string}; result: null};
   'workstreams.remove': {params: {id: string}; result: null};
   'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
+  /** Applies, pushes, or keeps separate a workstream's branch changes in plain English. */
+  'workstreams.land': {params: {id: string; action: LandingAction}; result: Workstream};
+  /** Sets or clears a workstream's per-workstream worktree isolation override (`null` follows `settings.worktrees`). */
+  'workstreams.setIsolation': {params: {id: string; isolated: boolean | null}; result: Workstream};
+  /** Saves or clears a workstream's unsent composer draft without broadcasting a snapshot. */
+  'workstreams.setDraft': {params: {id: string; body: string}; result: null};
   /** Compacts the workstream lead's CLI session using its CLI's own compaction command. */
   'workstreams.compact': {params: {id: string}; result: ContextUsage};
   /** Clears saved CLI sessions for a workstream so the next message starts fresh at 0% context. */
   'workstreams.newSession': {params: {id: string}; result: ContextUsage};
-  /** Its whole chat, oldest first, what its agents are doing, and the `last` tool each of them used. Makes it
-   * `current` and marks it read. */
-  'workstreams.open': {params: {id: string}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
-  /** Everything one agent did in a run, oldest first. */
-  'steps': {params: {workstreamId: string; runId: string; handle: string}; result: Step[]};
+  /** Its whole chat, oldest first, what its agents are doing, and optionally the `last` tool each of them used. Marks it
+   * read, and makes it `current` unless `setCurrent` is false (e.g. a secondary split pane). */
+  'workstreams.open': {params: {id: string; includeLast?: boolean; setCurrent?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
+  /** Everything one agent did in a run, oldest first. Optional `limit` and `beforeId` fetch the newest page cleanly. */
+  'steps': {params: {workstreamId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
+  /** Subscribes this window to live `step` events for one open agent log, or `{}` to silence step traffic when none is open. */
+  'steps.watch': {params: {workstreamId?: string; runId?: string; handle?: string}; result: null};
   /** Marks it read, for replies that arrive while it is on screen. */
   'workstreams.read': {params: {id: string}; result: null};
   /** The person writes in a workstream: to its lead, whoever the message names. */
-  'send': {params: {workstreamId: string; body: string}; result: Message};
+  'send': {params: {workstreamId: string; body: string; images?: ImageAttachment[]}; result: Message};
+  /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
+  'images.read': {params: {path: string}; result: string};
   /** Stops the team's work in a workstream. */
   'stop': {params: {workstreamId: string}; result: null};
 };
 
 export type Events = {
   snapshot: Snapshot;
+  /** Targeted update for a single workstream (team, name, or unread state) without re-sending the entire snapshot. */
+  workstream: Workstream;
+  /** Targeted update when settings change without altering automatic team seating. */
+  settings: Settings;
   message: Message;
   activity: Activity;
   /** Live context window usage update for a workstream's lead session. */

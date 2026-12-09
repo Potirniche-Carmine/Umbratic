@@ -461,8 +461,12 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam
       }
       break;
     case WM_ACTIVATE:
-      if (LOWORD(wParam) != WA_INACTIVE) umbratic::windows::NotifyWindowActive();
+      umbratic::windows::NotifyWindowActive(LOWORD(wParam) != WA_INACTIVE);
       break;
+    case WM_CLOSE:
+      umbratic::windows::NotifyWillTerminate();
+      DestroyWindow(window);
+      return 0;
     case WM_SETCURSOR:
       if (customCursor && LOWORD(lParam) == HTCLIENT) {
         ::SetCursor(customCursor);

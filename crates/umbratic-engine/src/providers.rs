@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::model::{Access, Account, Limit, Model, Provider, ProviderId, StepKind, DEFAULT};
+use crate::model::{Access, Account, Limit, MessageImage, Model, Provider, ProviderId, StepKind, DEFAULT};
 
 pub mod extensions;
 
@@ -129,6 +129,15 @@ pub fn home() -> PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Output from running `git` through `Paths`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitOutput {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 impl Paths {
     pub async fn resolve(ask_shell: bool) -> Paths {
         Paths { ask_shell, places: RwLock::new(Self::places(ask_shell).await) }
@@ -183,7 +192,7 @@ impl Paths {
 
     /// Runs a short command to its end: whether it succeeded, and what it printed.
     async fn output(&self, program: &Path, arguments: &[&str], limit: Duration) -> Option<(bool, String)> {
-        let run = self.command(program).args(arguments).stderr(Stdio::null()).output();
+        let run = self.command(program).args(arguments).env("NO_COLOR", "1").stderr(Stdio::null()).output();
         let output = tokio::time::timeout(limit, run).await.ok()?.ok()?;
         Some((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
     }
@@ -191,6 +200,34 @@ impl Paths {
     /// A long-running command with piped stdin and output, such as a CLI's sign-in.
     pub fn spawn(&self, program: &Path, arguments: &[&str]) -> std::io::Result<tokio::process::Child> {
         self.command(program).args(arguments).stdin(Stdio::piped()).spawn()
+    }
+
+    /// Runs `git` inside `dir` non-interactively with a 60-second timeout.
+    pub async fn git(&self, dir: &Path, args: &[&str]) -> Result<GitOutput, String> {
+        self.git_with_timeout(dir, args, Duration::from_secs(60)).await
+    }
+
+    /// Runs `git` inside `dir` non-interactively with the given timeout using the resolved PATH.
+    pub async fn git_with_timeout(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<GitOutput, String> {
+        let program = self.find("git").ok_or_else(|| "Git is not installed on this computer.".to_owned())?;
+        let mut command = self.command(&program);
+        command
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GCM_INTERACTIVE", "never")
+            .env("LC_ALL", "C");
+        let output = tokio::time::timeout(limit, command.output())
+            .await
+            .map_err(|_| "Git took too long to finish.".to_owned())?
+            .map_err(|error| format!("Git could not run: {error}."))?;
+        Ok(GitOutput {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }
 
@@ -265,6 +302,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         version: None,
         newer: None,
         signed_in: false,
+        was_connected: false,
         models: Vec::new(),
         install: facts.install.to_owned(),
         sign_in: facts.sign_in.to_owned(),
@@ -275,6 +313,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         busy: None,
         link: None,
         needs_code: false,
+        sign_in_code: None,
         error: None,
         limits: Vec::new(),
         tells_limits: tells_limits(id),
@@ -424,7 +463,7 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
         ProviderId::Claude => {
             let efforts = || ["low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec();
             Some(
-                [("opus", "Opus"), ("fable", "Fable"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                [("opus", "Opus 5.5"), ("fable", "Fable"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
                     .iter()
                     .map(|(id, label)| model(id, label, efforts(), None))
                     .collect(),
@@ -456,8 +495,14 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             (succeeded && !listed.is_empty()).then_some(listed)
         }
         // It prints who it is signed in as before it asks for its models, so what it printed counts even when the
-        // asking failed.
-        ProviderId::Grok => grok_models(&paths.output(program, &["models"], QUICK).await?.1),
+        // asking failed. Retry once if the first call timed out (for example right after waking from sleep).
+        ProviderId::Grok => {
+            let output = match paths.output(program, &["models"], QUICK).await {
+                Some(output) => Some(output),
+                None => paths.output(program, &["models"], QUICK).await,
+            };
+            grok_models(&output?.1)
+        }
     }
 }
 
@@ -473,23 +518,58 @@ pub fn context_window_for(provider: ProviderId, model: &str, catalog: &[Model]) 
         }
     }
     match provider {
-        ProviderId::Claude => 200_000,
+        ProviderId::Claude => {
+            if model.to_ascii_lowercase().contains("haiku") {
+                200_000
+            } else {
+                1_000_000
+            }
+        }
         ProviderId::Codex => 272_000,
         ProviderId::Antigravity => 1_000_000,
         ProviderId::Grok => 500_000,
     }
 }
 
+/// True when an agent error or status line says the CLI is no longer authenticated.
+pub fn is_auth_error(text: &str) -> bool {
+    let lower = strip_ansi(text).to_ascii_lowercase();
+    [
+        "not authenticated",
+        "not logged in",
+        "session expired",
+        "token expired",
+        "authentication expired",
+        "authentication required",
+        "please log in",
+        "run `grok login`",
+        "run grok login",
+        "invalid_grant",
+        "unauthorized",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// What `grok models` prints: a line on how it is signed in, then its models, each after a `-`, or after a `*` for
 /// its default, which comes first here. None when it is not signed in. It does not say which efforts a model takes;
 /// these are the ones every Grok model has.
 fn grok_models(text: &str) -> Option<Vec<Model>> {
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    if lines.next()? == "You are not authenticated." {
+    let clean = strip_ansi(text);
+    let lines: Vec<&str> = clean.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() || lines.iter().any(|line| is_auth_error(line)) {
         return None;
     }
+    let confirmed_auth = lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("you are logged in") || lower.starts_with("you are using ")
+    });
     let named = |line: &'_ str, mark: &str| line.strip_prefix(mark)?.split_whitespace().next().map(str::to_owned);
-    let mut listed: Vec<(bool, String)> = lines.filter_map(|line| named(line, "* ").map(|id| (false, id)).or(named(line, "- ").map(|id| (true, id)))).collect();
+    let mut listed: Vec<(bool, String)> =
+        lines.iter().skip(1).filter_map(|line| named(line, "* ").map(|id| (false, id)).or(named(line, "- ").map(|id| (true, id)))).collect();
+    if !confirmed_auth && listed.is_empty() {
+        return None;
+    }
     listed.sort_by_key(|(after, _)| *after);
     Some(
         listed
@@ -766,18 +846,24 @@ fn codex_limits(said: &Value) -> Option<Vec<Limit>> {
         let minutes = u32::try_from(window["windowDurationMins"].as_i64()?).ok()?;
         Some(Limit { minutes, used: window["usedPercent"].as_f64()?, resets_at: window["resetsAt"].as_i64(), label: None })
     };
-    let limits = said.get("rateLimits")?;
+    let limits = said
+        .get("rateLimits")
+        .filter(|v| v.is_object())
+        .or_else(|| said["rateLimitsByLimitId"].as_object().and_then(|by_id| by_id.get("codex").or_else(|| by_id.values().next())))?;
     let mut limits: Vec<Limit> = ["primary", "secondary"].iter().filter_map(|name| window(&limits[*name])).collect();
     limits.sort_by_key(|limit| limit.minutes);
     Some(limits)
 }
 
 /// The reply of Antigravity's `agy usage --json`: groups of models, each with five-hour and weekly buckets saying
-/// what fraction remains. Keeps the most-used bucket for each window across groups.
+/// what fraction remains. Only the Gemini groups count, since Antigravity's seats run on its Gemini models: the
+/// Claude and GPT models it also offers have their own pool, which says nothing of a Gemini seat's limit. Keeps the
+/// most-used bucket for each window across the Gemini groups.
 fn antigravity_limits(said: &Value) -> Option<Vec<Limit>> {
     let groups = said["command"]["data"]["groups"].as_array()?;
+    let gemini = groups.iter().filter(|group| group["name"].as_str().is_some_and(|name| name.to_lowercase().contains("gemini")));
     let mut by_window: Vec<Limit> = Vec::new();
-    for bucket in groups.iter().filter_map(|group| group["buckets"].as_array()).flatten() {
+    for bucket in gemini.filter_map(|group| group["buckets"].as_array()).flatten() {
         let minutes = match bucket["window"].as_str() {
             Some("5h") => 300,
             Some("weekly") => 10_080,
@@ -802,10 +888,10 @@ fn antigravity_limits(said: &Value) -> Option<Vec<Limit>> {
 /// The reply of Grok Build's billing request: one period, a week or a month, and how much of its allowance is used.
 fn grok_limits(said: &Value) -> Option<Vec<Limit>> {
     let config = if said["config"].is_object() { &said["config"] } else { &said["result"]["config"] };
-    let period = &config["currentPeriod"];
+    let period = if config["currentPeriod"].is_object() { &config["currentPeriod"] } else { &config["current_period"] };
     let minutes = if period["type"].as_str().is_some_and(|kind| kind.contains("MONTH")) { 43_200 } else { 10_080 };
     // A percentage of zero is left out of the reply, so a period without one has nothing used yet.
-    let used = match config["creditUsagePercent"].as_f64() {
+    let used = match config["creditUsagePercent"].as_f64().or_else(|| config["credit_usage_percent"].as_f64()) {
         Some(used) => used,
         None if period.is_object() => 0.0,
         None => return None,
@@ -870,6 +956,95 @@ pub struct Did {
     pub detail: Option<String>,
 }
 
+/// The MCP server name Umbratic uses for managed Playwright browser access so it never collides with a user's own
+/// manually-configured `playwright` connector.
+pub const BROWSER_MCP_NAME: &str = "umbratic_browser";
+
+/// The command and arguments that start Microsoft's Playwright MCP server in headless isolated mode so parallel
+/// workers do not collide on a shared browser profile or steal desktop focus.
+pub fn playwright_mcp_command() -> (&'static str, &'static [&'static str]) {
+    #[cfg(windows)]
+    {
+        ("cmd", &["/c", "npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated"])
+    }
+    #[cfg(not(windows))]
+    {
+        ("npx", &["-y", "@playwright/mcp@latest", "--headless", "--isolated"])
+    }
+}
+
+/// MCP server name registered for Umbratic's built-in Direct-mode subagent bridge.
+pub const UMBRATIC_MCP_NAME: &str = crate::mcp::SERVER_NAME;
+
+/// Ephemeral loopback bridge coordinates passed exclusively in child env vars during a Direct-mode run.
+#[derive(Clone, Copy)]
+pub struct BridgeEnv<'a> {
+    pub port: u16,
+    pub token: &'a str,
+}
+
+/// Resolves the executable path used for `umbratic-engine --mcp-bridge`, honoring `UMBRATIC_BRIDGE_BIN` in tests.
+pub fn bridge_binary() -> Result<String, String> {
+    if let Some(overridden) = std::env::var("UMBRATIC_BRIDGE_BIN").ok().filter(|value| !value.trim().is_empty()) {
+        return Ok(overridden);
+    }
+    let exe = std::env::current_exe().map_err(|error| format!("Could not locate umbratic-engine binary: {error}."))?;
+    exe.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "umbratic-engine path is not valid UTF-8.".to_owned())
+}
+
+fn toml_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Ensures the Playwright MCP config file exists inside Umbratic's own data folder (for Claude Code's `--mcp-config`)
+/// and returns its path. Nothing is ever written into a user's workspace folder.
+pub fn ensure_playwright_mcp_config(data_dir: &Path) -> Result<PathBuf, String> {
+    ensure_claude_mcp_config(data_dir, true, false)?
+        .ok_or_else(|| "Expected browser MCP configuration path.".to_owned())
+}
+
+/// Ensures a single Claude `--mcp-config` file exists inside Umbratic's data folder for the requested
+/// combination of Umbratic-managed MCP servers (browser and/or Direct-mode subagent bridge).
+pub fn ensure_claude_mcp_config(data_dir: &Path, browser: bool, umbratic: bool) -> Result<Option<PathBuf>, String> {
+    let filename = match (browser, umbratic) {
+        (false, false) => return Ok(None),
+        (true, false) => "playwright-mcp.json",
+        (false, true) => "umbratic-mcp.json",
+        (true, true) => "direct-mcp.json",
+    };
+    let path = data_dir.join(filename);
+    let mut servers = serde_json::Map::new();
+    if browser {
+        let (command, args) = playwright_mcp_command();
+        servers.insert(
+            BROWSER_MCP_NAME.to_owned(),
+            json!({
+                "command": command,
+                "args": args,
+            }),
+        );
+    }
+    if umbratic {
+        let binary = bridge_binary()?;
+        servers.insert(
+            UMBRATIC_MCP_NAME.to_owned(),
+            json!({
+                "command": binary,
+                "args": ["--mcp-bridge"],
+            }),
+        );
+    }
+    let config = json!({ "mcpServers": Value::Object(servers) });
+    let text = serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?;
+    let current = std::fs::read_to_string(&path).ok();
+    if current.as_deref() != Some(text.as_str()) {
+        std::fs::write(&path, text).map_err(|error| format!("Could not write MCP config {}: {error}.", path.display()))?;
+    }
+    Ok(Some(path))
+}
+
 /// One turn of one agent.
 pub struct Turn<'a> {
     pub provider: ProviderId,
@@ -881,6 +1056,13 @@ pub struct Turn<'a> {
     /// The CLI session to continue, or none to start one.
     pub session: Option<&'a str>,
     pub prompt: &'a str,
+    pub images: &'a [MessageImage],
+    /// Whether Playwright browser access is enabled for this turn's CLI.
+    pub browser: bool,
+    /// Path to Umbratic's generated Claude `--mcp-config` inside `UMBRATIC_HOME` (browser and/or subagent bridge).
+    pub browser_mcp_config: Option<&'a Path>,
+    /// Ephemeral Direct-mode subagent bridge credentials; `None` for Team turns and spawned subagents.
+    pub bridge: Option<BridgeEnv<'a>>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -900,38 +1082,78 @@ pub struct CompactReply {
     pub handoff: Option<String>,
 }
 
-/// The command line of a turn, and whether the prompt goes in on stdin.
-fn arguments(turn: &Turn) -> (Vec<String>, bool) {
+/// The command line of a turn, and what (if anything) goes in on stdin.
+fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
     let mut arguments: Vec<String> = Vec::new();
     let mut add = |words: &[&str]| arguments.extend(words.iter().map(|word| (*word).to_owned()));
     let model = (turn.model != DEFAULT && !turn.model.is_empty()).then_some(turn.model);
     let effort = (turn.effort != DEFAULT && plain(turn.effort)).then_some(turn.effort);
     let reasoning = effort.map(|effort| format!("model_reasoning_effort=\"{effort}\""));
+    let prompt_text = if turn.prompt.trim().is_empty() && !turn.images.is_empty() { "See attached image(s)." } else { turn.prompt };
     match turn.provider {
         ProviderId::Claude => {
             add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--permission-mode"]);
             add(&[match turn.access {
-                Access::Read => "manual",
+                Access::Read => "plan",
                 Access::Auto => "auto",
                 Access::Full => "bypassPermissions",
             }]);
+            if !turn.images.is_empty() {
+                add(&["--input-format", "stream-json"]);
+            }
             if let Some(model) = model {
                 add(&["--model", model]);
             }
             if let Some(effort) = effort {
                 add(&["--effort", effort]);
             }
+            if turn.browser || turn.bridge.is_some() {
+                if let Some(config) = turn.browser_mcp_config.and_then(|path| path.to_str()) {
+                    add(&["--mcp-config", config]);
+                }
+            }
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
             }
-            (arguments, true)
+            let stdin = if turn.images.is_empty() {
+                turn.prompt.to_owned()
+            } else {
+                let mut content = Vec::with_capacity(turn.images.len() + 1);
+                for image in turn.images {
+                    let data = encode_image(image)?;
+                    content.push(json!({
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": image.media_type, "data": data},
+                    }));
+                }
+                if !turn.prompt.trim().is_empty() {
+                    content.push(json!({"type": "text", "text": turn.prompt}));
+                }
+                format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": content}}))
+            };
+            Ok((arguments, Some(stdin)))
         }
         ProviderId::Codex => {
             add(&["exec", "--json", "--skip-git-repo-check", "--color", "never", "-c", "approval_policy=\"never\""]);
             match turn.access {
-                Access::Read => add(&["--sandbox", "read-only"]),
-                Access::Auto => add(&["--sandbox", "workspace-write"]),
-                Access::Full => add(&["--dangerously-bypass-approvals-and-sandbox"]),
+                Access::Read => {
+                    add(&["--sandbox", "read-only"]);
+                    if turn.session.is_some() {
+                        add(&["-c", "sandbox_mode=\"read-only\""]);
+                    }
+                }
+                Access::Auto => {
+                    add(&["--sandbox", "workspace-write"]);
+                    if turn.session.is_some() {
+                        add(&["-c", "sandbox_mode=\"workspace-write\""]);
+                    }
+                }
+                Access::Full => {
+                    add(&["--dangerously-bypass-approvals-and-sandbox"]);
+                    if turn.session.is_some() {
+                        add(&["-c", "sandbox_mode=\"danger-full-access\""]);
+                    }
+                }
             }
             if let Some(model) = model {
                 add(&["--model", model]);
@@ -939,19 +1161,59 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             if let Some(reasoning) = &reasoning {
                 add(&["-c", reasoning]);
             }
+            if turn.browser {
+                let (command, args) = playwright_mcp_command();
+                let args_toml = args.iter().map(|arg| format!("\"{arg}\"")).collect::<Vec<_>>().join(",");
+                let cmd_override = format!("mcp_servers.{BROWSER_MCP_NAME}.command=\"{command}\"");
+                let args_override = format!("mcp_servers.{BROWSER_MCP_NAME}.args=[{args_toml}]");
+                add(&["-c", &cmd_override, "-c", &args_override]);
+            }
+            if turn.bridge.is_some() {
+                let binary = toml_escape(&bridge_binary()?);
+                let cmd_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.command=\"{binary}\"");
+                let args_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.args=[\"--mcp-bridge\"]");
+                let env_override = format!(
+                    "mcp_servers.{UMBRATIC_MCP_NAME}.env_vars=[\"{}\",\"{}\"]",
+                    crate::mcp::ENV_PORT,
+                    crate::mcp::ENV_TOKEN
+                );
+                add(&["-c", &cmd_override, "-c", &args_override, "-c", &env_override]);
+            }
             // What applies to the whole run goes before `resume`; `-` reads the prompt from stdin.
             if let Some(session) = turn.session {
                 add(&["resume", session]);
             }
+            for image in turn.images {
+                add(&["-i", &image.path]);
+            }
             add(&["-"]);
-            (arguments, true)
+            Ok((arguments, Some(prompt_text.to_owned())))
         }
         ProviderId::Antigravity => {
-            add(&["-p", turn.prompt, "--output-format", "stream-json"]);
+            let prompt = if turn.images.is_empty() {
+                turn.prompt.to_owned()
+            } else {
+                let list = turn.images.iter().map(|image| format!("- {}", image.path)).collect::<Vec<_>>().join("\n");
+                if turn.prompt.trim().is_empty() {
+                    format!("Attached image(s):\n{list}")
+                } else {
+                    format!("{}\n\nAttached image(s):\n{list}", turn.prompt)
+                }
+            };
+            add(&["-p", &prompt, "--output-format", "stream-json"]);
             match turn.access {
                 Access::Read => add(&["--mode", "plan", "--sandbox"]),
                 Access::Auto => add(&["--mode", "auto", "--sandbox"]),
-                Access::Full => add(&["--dangerously-skip-permissions"]),
+                Access::Full => add(&["--mode", "auto", "--dangerously-skip-permissions"]),
+            }
+            let mut dirs = Vec::new();
+            for image in turn.images {
+                if let Some(dir) = Path::new(&image.path).parent().and_then(|parent| parent.to_str()) {
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                        add(&["--add-dir", dir]);
+                    }
+                }
             }
             if let Some(model) = model {
                 add(&["--model", model]);
@@ -962,17 +1224,47 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             if let Some(session) = turn.session {
                 add(&["--conversation", session]);
             }
-            (arguments, false)
+            Ok((arguments, None))
         }
         ProviderId::Grok => {
-            // One word with the prompt in it, so a prompt that starts with a dash is not read as an option.
-            add(&[&format!("--single={}", turn.prompt), "--output-format", "streaming-json"]);
+            if turn.images.is_empty() {
+                // One word with the prompt in it, so a prompt that starts with a dash is not read as an option.
+                add(&[&format!("--single={}", turn.prompt), "--output-format", "streaming-json"]);
+            } else {
+                // Avoid exceeding OS command-line argument limits (ARG_MAX) when multi-megabyte screenshots are attached.
+                let mut blocks = Vec::with_capacity(turn.images.len() + 1);
+                let mut encoded_bytes = 0usize;
+                let mut too_large = false;
+                for image in turn.images {
+                    let data = encode_image(image)?;
+                    encoded_bytes += data.len();
+                    if encoded_bytes > 180_000 {
+                        too_large = true;
+                        break;
+                    }
+                    blocks.push(json!({"type": "image", "data": data, "mimeType": image.media_type}));
+                }
+                if too_large {
+                    let list = turn.images.iter().map(|image| format!("- {}", image.path)).collect::<Vec<_>>().join("\n");
+                    let prompt = if turn.prompt.trim().is_empty() {
+                        format!("Attached image(s):\n{list}")
+                    } else {
+                        format!("{}\n\nAttached image(s):\n{list}", turn.prompt)
+                    };
+                    add(&[&format!("--single={prompt}"), "--output-format", "streaming-json"]);
+                } else {
+                    if !turn.prompt.trim().is_empty() {
+                        blocks.push(json!({"type": "text", "text": turn.prompt}));
+                    }
+                    add(&["--prompt-json", &Value::Array(blocks).to_string(), "--output-format", "streaming-json"]);
+                }
+            }
             // Headless, it refuses whatever would need a yes, so it is told to approve what its sandbox lets through.
+            // Both --permission-mode and --sandbox are named on every turn so a resumed session does not keep prior settings.
             match turn.access {
-                Access::Read => add(&["--sandbox", "read-only"]),
-                Access::Auto => add(&["--always-approve", "--sandbox", "workspace"]),
-                // Named, because a continued session otherwise keeps the sandbox it was started with.
-                Access::Full => add(&["--always-approve", "--sandbox", "off"]),
+                Access::Read => add(&["--permission-mode", "plan", "--sandbox", "read-only"]),
+                Access::Auto => add(&["--permission-mode", "auto", "--always-approve", "--sandbox", "workspace"]),
+                Access::Full => add(&["--permission-mode", "bypassPermissions", "--always-approve", "--sandbox", "off"]),
             }
             if let Some(model) = model {
                 add(&["--model", model]);
@@ -983,9 +1275,14 @@ fn arguments(turn: &Turn) -> (Vec<String>, bool) {
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
             }
-            (arguments, false)
+            Ok((arguments, None))
         }
     }
+}
+
+fn encode_image(image: &MessageImage) -> Result<String, String> {
+    let bytes = std::fs::read(&image.path).map_err(|error| format!("Could not read attached image {}: {error}.", image.path))?;
+    Ok(crate::store::encode_base64(&bytes))
 }
 
 /// What a turn has said so far.
@@ -1016,6 +1313,8 @@ struct Progress {
     grok_pending: Option<(String, Vec<Did>)>,
     /// The folder the turn works in. A path inside it is told from there.
     folder: PathBuf,
+    /// Requested model alias or id for this turn, used to match the main seat inside multi-model `modelUsage` maps.
+    model: String,
 }
 
 /// The most of a command's output that is kept: its end, where the result is.
@@ -1141,9 +1440,35 @@ fn u64_of(value: &Value, keys: &[&str]) -> u64 {
     keys.iter().find_map(|key| value[*key].as_u64()).unwrap_or(0)
 }
 
-/// Reads the first positive `contextWindow` reported inside a `modelUsage` object (Claude Code & Grok Build).
-fn model_usage_window(value: &Value) -> Option<u64> {
-    value.as_object()?.values().find_map(|entry| entry["contextWindow"].as_u64().filter(|&n| n > 0))
+/// Reads the primary model's `contextWindow` from a `modelUsage` object (Claude Code & Grok Build).
+/// When a CLI also invoked a smaller helper/sub-agent model (e.g. Haiku alongside Opus), matches `model_hint`
+/// first and otherwise picks the entry that consumed the most input tokens (not whichever key sorts first alphabetically).
+fn model_usage_window(value: &Value, model_hint: &str) -> Option<u64> {
+    let entries: Vec<(&str, u64, u64)> = value
+        .as_object()?
+        .iter()
+        .filter_map(|(name, entry)| {
+            let window = entry["contextWindow"].as_u64().filter(|&n| n > 0)?;
+            let tokens = u64_of(entry, &["inputTokens", "input_tokens"])
+                + u64_of(entry, &["cacheReadInputTokens", "cache_read_input_tokens"])
+                + u64_of(entry, &["cacheCreationInputTokens", "cache_creation_input_tokens"]);
+            Some((name.as_str(), window, tokens))
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let hint = model_hint.trim().to_ascii_lowercase();
+    if !hint.is_empty() && hint != DEFAULT {
+        if let Some((_, window, _)) = entries
+            .iter()
+            .filter(|(name, _, _)| name.to_ascii_lowercase().contains(&hint))
+            .max_by_key(|(_, window, tokens)| (*tokens, *window))
+        {
+            return Some(*window);
+        }
+    }
+    entries.iter().max_by_key(|(_, window, tokens)| (*tokens, *window)).map(|(_, window, _)| *window)
 }
 
 impl Progress {
@@ -1251,7 +1576,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             "result" => {
                 progress.session = text_of(&event["session_id"]).or(progress.session.take());
-                let window = model_usage_window(&event["modelUsage"]);
+                let window = model_usage_window(&event["modelUsage"], &progress.model);
                 if let Some(window) = window {
                     progress.record_window(window);
                 }
@@ -1483,7 +1808,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             "end" => {
                 progress.session = text_of(&event["sessionId"]).or(progress.session.take());
-                let window = model_usage_window(&event["modelUsage"]);
+                let window = model_usage_window(&event["modelUsage"], &progress.model);
                 if let Some(window) = window {
                     progress.record_window(window);
                 }
@@ -1606,7 +1931,8 @@ fn process_parents() -> Vec<(u32, u32)> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn process_parents() -> Vec<(u32, u32)> {
-    let Ok(output) = std::process::Command::new("ps").args(["-eo", "pid=,ppid="]).output() else { return Vec::new() };
+    let bin = if Path::new("/bin/ps").exists() { "/bin/ps" } else { "ps" };
+    let Ok(output) = std::process::Command::new(bin).args(["-eo", "pid=,ppid="]).output() else { return Vec::new() };
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
@@ -1643,6 +1969,7 @@ fn stop_groups(roots: &[u32]) {
             }
             for &id in roots {
                 libc::killpg(id as libc::pid_t, libc::SIGKILL);
+                libc::kill(id as libc::pid_t, libc::SIGKILL);
             }
         }
     }
@@ -1679,10 +2006,19 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     if !turn.folder.is_dir() {
         return Err(format!("The folder {} is not there.", turn.folder.display()));
     }
-    let (arguments, prompt_on_stdin) = arguments(&turn);
+    let (arguments, stdin_payload) = arguments(&turn)?;
     let mut command = paths.command(&program);
     command.args(arguments).current_dir(turn.folder);
-    if prompt_on_stdin {
+    if let Some(bridge) = turn.bridge {
+        command
+            .env(crate::mcp::ENV_PORT, bridge.port.to_string())
+            .env(crate::mcp::ENV_TOKEN, bridge.token);
+    } else {
+        command
+            .env_remove(crate::mcp::ENV_PORT)
+            .env_remove(crate::mcp::ENV_TOKEN);
+    }
+    if stdin_payload.is_some() {
         command.stdin(Stdio::piped());
     }
     #[cfg(unix)]
@@ -1690,9 +2026,9 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let mut child = command.spawn().map_err(|error| format!("{} could not be started: {error}.", facts.name))?;
     let running = Running::of(&child);
 
-    if let Some(mut stdin) = child.stdin.take() {
+    if let (Some(mut stdin), Some(payload)) = (child.stdin.take(), stdin_payload) {
         // A CLI that exits before reading its prompt says why on its own; that is what gets reported.
-        let _ = stdin.write_all(turn.prompt.as_bytes()).await;
+        let _ = stdin.write_all(payload.as_bytes()).await;
     }
     let mut complaints = child.stderr.take().expect("stderr is piped");
     let complaints = tokio::spawn(async move {
@@ -1701,7 +2037,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         text
     });
 
-    let mut progress = Progress { folder: turn.folder.to_owned(), ..Progress::default() };
+    let mut progress = Progress { folder: turn.folder.to_owned(), model: turn.model.to_owned(), ..Progress::default() };
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
@@ -1744,19 +2080,23 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact" };
-            let (arguments, prompt_on_stdin) = arguments(&turn);
+            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None };
+            let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = paths.command(&program);
-            command.args(arguments).current_dir(folder);
-            if prompt_on_stdin {
+            command
+                .args(arguments)
+                .current_dir(folder)
+                .env_remove(crate::mcp::ENV_PORT)
+                .env_remove(crate::mcp::ENV_TOKEN);
+            if stdin_payload.is_some() {
                 command.stdin(Stdio::piped());
             }
             #[cfg(unix)]
             command.process_group(0);
             let mut child = command.spawn().map_err(|error| format!("{} could not start compaction: {error}.", facts.name))?;
             let running = Running::of(&child);
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(b"/compact").await;
+            if let (Some(mut stdin), Some(payload)) = (child.stdin.take(), stdin_payload) {
+                let _ = stdin.write_all(payload.as_bytes()).await;
             }
             let mut complaints = child.stderr.take().expect("stderr is piped");
             let complaints = tokio::spawn(async move {
@@ -1764,7 +2104,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
                 let _ = complaints.read_to_string(&mut text).await;
                 text
             });
-            let mut progress = Progress { folder: folder.to_owned(), ..Progress::default() };
+            let mut progress = Progress { folder: folder.to_owned(), model: model.to_owned(), ..Progress::default() };
             let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
             let drain = async {
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -1849,7 +2189,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt };
+            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -2315,6 +2655,18 @@ mod tests {
             ]}
         ]}}});
         assert_eq!(antigravity_limits(&agy), Some(vec![limit(300, 2.4, Some(1_000_000_000)), limit(10_080, 1.1, Some(1_000_000_000))]));
+        // The Claude and GPT pool is left out even when it is the more used one.
+        let claude_used = json!({"command": {"name": "usage", "data": {"groups": [
+            {"name": "Claude and GPT models", "buckets": [
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.2, "reset_time": "2001-09-09T01:46:40Z"},
+                {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.1, "reset_time": "2001-09-09T01:46:40Z"}
+            ]},
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.989, "reset_time": "2001-09-09T01:46:40Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.976, "reset_time": "2001-09-09T01:46:40Z"}
+            ]}
+        ]}}});
+        assert_eq!(antigravity_limits(&claude_used), Some(vec![limit(300, 2.4, Some(1_000_000_000)), limit(10_080, 1.1, Some(1_000_000_000))]));
         assert_eq!(antigravity_limits(&json!({})), None);
 
         let grok = json!({"config": {"creditUsagePercent": 12.5, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2001-09-09T01:46:40Z"}}});
@@ -2379,22 +2731,44 @@ mod tests {
         assert_eq!(listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["grok-4.7", "grok-4.7-fast", "grok-4.6"]);
         // Signed in with a key, and its models could not be asked for: still signed in.
         assert_eq!(grok_models("You are using XAI_API_KEY.\n\n"), Some(Vec::new()));
+        // ANSI escapes are stripped cleanly and expired/unauthenticated outputs are rejected.
+        assert!(grok_models("\x1b[32mYou are logged in with grok.com.\x1b[0m\n  * grok-4.7 (default)\n").is_some());
         assert_eq!(grok_models("You are not authenticated.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n"), None);
+        assert_eq!(grok_models("Error: Session expired. Please run `grok login`.\n"), None);
+        assert_eq!(grok_models("Something unexpected happened.\n"), None);
         assert_eq!(grok_models(""), None);
+        assert!(is_auth_error("HTTP 401 Unauthorized: token expired"));
+        assert!(!is_auth_error("Connection reset by peer"));
     }
 
     #[test]
     fn command_lines() {
         let folder = Path::new("/work");
-        let turn = |provider, access, session| Turn { provider, model: "m", effort: DEFAULT, access, folder, session, prompt: "Do it." };
-        let line = |turn: Turn| arguments(&turn).0.join(" ");
+        let turn = |provider, access, session| Turn {
+            provider,
+            model: "m",
+            effort: DEFAULT,
+            access,
+            folder,
+            session,
+            prompt: "Do it.",
+            images: &[],
+            browser: false,
+            browser_mcp_config: None,
+            bridge: None,
+        };
+        let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
         assert_eq!(
             line(turn(ProviderId::Claude, Access::Auto, Some("s-1"))),
             "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --resume s-1"
         );
         assert_eq!(
             line(turn(ProviderId::Codex, Access::Auto, Some("t-1"))),
-            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model m resume t-1 -"
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write -c sandbox_mode=\"workspace-write\" --model m resume t-1 -"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Codex, Access::Read, Some("t-1"))),
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox read-only -c sandbox_mode=\"read-only\" --model m resume t-1 -"
         );
         assert_eq!(
             line(turn(ProviderId::Codex, Access::Read, None)),
@@ -2402,24 +2776,180 @@ mod tests {
         );
         assert_eq!(
             line(turn(ProviderId::Antigravity, Access::Full, Some("c-1"))),
-            "-p Do it. --output-format stream-json --dangerously-skip-permissions --model m --conversation c-1"
+            "-p Do it. --output-format stream-json --mode auto --dangerously-skip-permissions --model m --conversation c-1"
         );
         assert_eq!(
             line(turn(ProviderId::Grok, Access::Auto, Some("g-1"))),
-            "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --resume g-1"
+            "--single=Do it. --output-format streaming-json --permission-mode auto --always-approve --sandbox workspace --model m --resume g-1"
         );
-        assert_eq!(line(turn(ProviderId::Grok, Access::Read, None)), "--single=Do it. --output-format streaming-json --sandbox read-only --model m");
-        assert_eq!(line(turn(ProviderId::Grok, Access::Full, None)), "--single=Do it. --output-format streaming-json --always-approve --sandbox off --model m");
+        assert_eq!(
+            line(turn(ProviderId::Grok, Access::Read, None)),
+            "--single=Do it. --output-format streaming-json --permission-mode plan --sandbox read-only --model m"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Grok, Access::Full, None)),
+            "--single=Do it. --output-format streaming-json --permission-mode bypassPermissions --always-approve --sandbox off --model m"
+        );
         let default = Turn { model: DEFAULT, ..turn(ProviderId::Claude, Access::Read, None) };
-        assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode manual");
+        assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode plan");
+        assert_eq!(
+            line(turn(ProviderId::Claude, Access::Full, None)),
+            "-p --output-format stream-json --verbose --permission-prompts none --permission-mode bypassPermissions --model m"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Codex, Access::Full, Some("t-2"))),
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --dangerously-bypass-approvals-and-sandbox -c sandbox_mode=\"danger-full-access\" --model m resume t-2 -"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Antigravity, Access::Read, None)),
+            "-p Do it. --output-format stream-json --mode plan --sandbox --model m"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Antigravity, Access::Auto, None)),
+            "-p Do it. --output-format stream-json --mode auto --sandbox --model m"
+        );
+    }
+
+    #[test]
+    fn browser_mcp_arguments_and_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ensure_playwright_mcp_config(dir.path()).unwrap();
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let (expected_cmd, expected_args) = playwright_mcp_command();
+        assert_eq!(parsed["mcpServers"][BROWSER_MCP_NAME]["command"], expected_cmd);
+        assert_eq!(parsed["mcpServers"][BROWSER_MCP_NAME]["args"], json!(expected_args));
+
+        let folder = Path::new("/work");
+        let claude = arguments(&Turn {
+            provider: ProviderId::Claude,
+            model: "m",
+            effort: DEFAULT,
+            access: Access::Auto,
+            folder,
+            session: Some("s-1"),
+            prompt: "Browse.",
+            images: &[],
+            browser: true,
+            browser_mcp_config: Some(&cfg),
+            bridge: None,
+        })
+        .unwrap()
+        .0;
+        assert!(claude.windows(2).any(|w| w == ["--mcp-config", cfg.to_str().unwrap()]));
+
+        let codex = arguments(&Turn {
+            provider: ProviderId::Codex,
+            model: "m",
+            effort: DEFAULT,
+            access: Access::Auto,
+            folder,
+            session: Some("t-1"),
+            prompt: "Browse.",
+            images: &[],
+            browser: true,
+            browser_mcp_config: None,
+            bridge: None,
+        })
+        .unwrap()
+        .0;
+        let codex_joined = codex.join(" ");
+        assert!(codex_joined.contains(&format!("-c mcp_servers.{BROWSER_MCP_NAME}.command=\"{expected_cmd}\"")));
+        assert!(codex_joined.contains(&format!("-c mcp_servers.{BROWSER_MCP_NAME}.args=[")));
+        assert!(codex_joined.contains("@playwright/mcp@latest"));
+        assert!(codex_joined.contains("--headless"));
+        assert!(codex_joined.contains("--isolated"));
+        assert!(codex_joined.find("mcp_servers.").unwrap() < codex_joined.find("resume t-1").unwrap());
+    }
+
+    #[test]
+    fn direct_bridge_mcp_arguments_and_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(ensure_claude_mcp_config(dir.path(), false, false).unwrap(), None);
+
+        let bridge_only = ensure_claude_mcp_config(dir.path(), false, true).unwrap().unwrap();
+        assert_eq!(bridge_only.file_name().unwrap(), "umbratic-mcp.json");
+        let raw_only = std::fs::read_to_string(&bridge_only).unwrap();
+        assert!(!raw_only.contains(crate::mcp::ENV_TOKEN));
+        assert!(!raw_only.contains(crate::mcp::ENV_PORT));
+        let parsed_only: Value = serde_json::from_str(&raw_only).unwrap();
+        assert!(parsed_only["mcpServers"].get(BROWSER_MCP_NAME).is_none());
+        assert_eq!(parsed_only["mcpServers"][UMBRATIC_MCP_NAME]["args"], json!(["--mcp-bridge"]));
+
+        let both = ensure_claude_mcp_config(dir.path(), true, true).unwrap().unwrap();
+        assert_eq!(both.file_name().unwrap(), "direct-mcp.json");
+        let parsed_both: Value = serde_json::from_str(&std::fs::read_to_string(&both).unwrap()).unwrap();
+        assert!(parsed_both["mcpServers"].get(BROWSER_MCP_NAME).is_some());
+        assert!(parsed_both["mcpServers"].get(UMBRATIC_MCP_NAME).is_some());
+
+        let folder = Path::new("/work");
+        let bridge = Some(BridgeEnv { port: 43210, token: "ephemeral-token" });
+        let claude = arguments(&Turn {
+            provider: ProviderId::Claude,
+            model: "m",
+            effort: DEFAULT,
+            access: Access::Auto,
+            folder,
+            session: Some("s-1"),
+            prompt: "Coordinate.",
+            images: &[],
+            browser: false,
+            browser_mcp_config: Some(&bridge_only),
+            bridge,
+        })
+        .unwrap()
+        .0;
+        assert_eq!(claude.iter().filter(|arg| arg.as_str() == "--mcp-config").count(), 1);
+        assert!(claude.windows(2).any(|w| w == ["--mcp-config", bridge_only.to_str().unwrap()]));
+        assert!(!claude.join(" ").contains("ephemeral-token"));
+
+        let codex = arguments(&Turn {
+            provider: ProviderId::Codex,
+            model: "m",
+            effort: DEFAULT,
+            access: Access::Auto,
+            folder,
+            session: Some("t-1"),
+            prompt: "Coordinate.",
+            images: &[],
+            browser: false,
+            browser_mcp_config: None,
+            bridge,
+        })
+        .unwrap()
+        .0;
+        let codex_joined = codex.join(" ");
+        assert!(codex_joined.contains(&format!("mcp_servers.{UMBRATIC_MCP_NAME}.args=[\"--mcp-bridge\"]")));
+        assert!(codex_joined.contains(&format!(
+            "mcp_servers.{UMBRATIC_MCP_NAME}.env_vars=[\"{}\",\"{}\"]",
+            crate::mcp::ENV_PORT,
+            crate::mcp::ENV_TOKEN
+        )));
+        assert!(!codex_joined.contains("ephemeral-token"));
+        assert!(codex_joined.find("mcp_servers.").unwrap() < codex_joined.find("resume t-1").unwrap());
     }
 
     /// All four CLIs take an effort beside the model, and a word that is not an effort's name never reaches a command line.
     #[test]
     fn efforts() {
         let folder = Path::new("/work");
-        let line =
-            |provider, effort| arguments(&Turn { provider, model: "m", effort, access: Access::Auto, folder, session: None, prompt: "Do it." }).0.join(" ");
+        let line = |provider, effort| {
+            arguments(&Turn {
+                provider,
+                model: "m",
+                effort,
+                access: Access::Auto,
+                folder,
+                session: None,
+                prompt: "Do it.",
+                images: &[],
+                browser: false,
+                browser_mcp_config: None,
+                bridge: None,
+            })
+            .unwrap()
+            .0
+            .join(" ")
+        };
         assert_eq!(
             line(ProviderId::Claude, "xhigh"),
             "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --effort xhigh"
@@ -2431,9 +2961,62 @@ mod tests {
         assert_eq!(line(ProviderId::Antigravity, "high"), "-p Do it. --output-format stream-json --mode auto --sandbox --model m --effort high");
         assert_eq!(
             line(ProviderId::Grok, "high"),
-            "--single=Do it. --output-format streaming-json --always-approve --sandbox workspace --model m --effort high"
+            "--single=Do it. --output-format streaming-json --permission-mode auto --always-approve --sandbox workspace --model m --effort high"
         );
         assert!(!line(ProviderId::Codex, "high\" --oops").contains("oops"));
+    }
+
+    #[test]
+    fn image_inputs_for_every_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("shot.png");
+        let bytes = b"\x89PNG\r\n\x1a\ntest";
+        std::fs::write(&img_path, bytes).unwrap();
+        let images = [MessageImage { path: img_path.display().to_string(), media_type: "image/png".into() }];
+        let folder = Path::new("/work");
+        let turn = |provider, access, session, prompt| Turn {
+            provider,
+            model: "m",
+            effort: DEFAULT,
+            access,
+            folder,
+            session,
+            prompt,
+            images: &images,
+            browser: false,
+            browser_mcp_config: None,
+            bridge: None,
+        };
+
+        let (claude_args, claude_stdin) = arguments(&turn(ProviderId::Claude, Access::Auto, None, "Check this")).unwrap();
+        assert!(claude_args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        let parsed: Value = serde_json::from_str(claude_stdin.as_deref().unwrap().trim()).unwrap();
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["content"][0]["type"], "image");
+        assert_eq!(parsed["message"]["content"][0]["source"]["media_type"], "image/png");
+        assert_eq!(parsed["message"]["content"][0]["source"]["data"], crate::store::encode_base64(bytes));
+        assert_eq!(parsed["message"]["content"][1]["text"], "Check this");
+
+        let (codex_args, codex_stdin) = arguments(&turn(ProviderId::Codex, Access::Read, Some("s-1"), "")).unwrap();
+        assert!(codex_args.windows(2).any(|w| w == ["-i", img_path.to_str().unwrap()]));
+        assert_eq!(codex_args.last().map(String::as_str), Some("-"));
+        assert_eq!(codex_stdin.as_deref(), Some("See attached image(s)."));
+
+        let (agy_args, agy_stdin) = arguments(&turn(ProviderId::Antigravity, Access::Read, None, "Look")).unwrap();
+        assert!(agy_stdin.is_none());
+        assert!(agy_args.windows(2).any(|w| w == ["--add-dir", dir.path().to_str().unwrap()]));
+        let prompt_arg = &agy_args[agy_args.iter().position(|a| a == "-p").unwrap() + 1];
+        assert!(prompt_arg.contains(img_path.to_str().unwrap()));
+
+        let (grok_args, grok_stdin) = arguments(&turn(ProviderId::Grok, Access::Auto, None, "Look")).unwrap();
+        assert!(grok_stdin.is_none());
+        let json_idx = grok_args.iter().position(|a| a == "--prompt-json").unwrap();
+        let blocks: Value = serde_json::from_str(&grok_args[json_idx + 1]).unwrap();
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["mimeType"], "image/png");
+        assert_eq!(blocks[0]["data"], crate::store::encode_base64(bytes));
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "Look");
     }
 
     #[test]
@@ -2474,13 +3057,18 @@ mod tests {
                 }}),
                 json!({"type": "result", "session_id": "s-1", "result": "Done.",
                     "usage": {"input_tokens": 99_999},
-                    "modelUsage": {"claude-opus": {"contextWindow": 1_000_000}}}),
+                    "modelUsage": {
+                        "claude-haiku-4-5": {"contextWindow": 200_000, "inputTokens": 400},
+                        "claude-opus-4-6": {"contextWindow": 1_000_000, "inputTokens": 1200, "cacheReadInputTokens": 45_000}
+                    }}),
             ],
         );
         assert_eq!(
             claude.last_usage,
             Some(TurnUsage { context_tokens: 48_000, cached_tokens: 45_000, context_window: Some(1_000_000) })
         );
+        assert_eq!(context_window_for(ProviderId::Claude, "opus", &[]), 1_000_000);
+        assert_eq!(context_window_for(ProviderId::Claude, "haiku", &[]), 200_000);
 
         let (compacted, _) = feed(
             ProviderId::Claude,
@@ -2522,6 +3110,7 @@ mod tests {
         ];
         assert_eq!(context_window_for(ProviderId::Codex, "gpt-big", &catalog), 500_000);
         assert_eq!(context_window_for(ProviderId::Codex, DEFAULT, &catalog), 272_000);
-        assert_eq!(context_window_for(ProviderId::Claude, DEFAULT, &[]), 200_000);
+        assert_eq!(context_window_for(ProviderId::Claude, DEFAULT, &[]), 1_000_000);
+        assert_eq!(context_window_for(ProviderId::Claude, "haiku", &[]), 200_000);
     }
 }

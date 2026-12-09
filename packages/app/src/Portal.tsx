@@ -1,16 +1,16 @@
-import React, {createContext, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
+import React, {createContext, useContext, useId, useLayoutEffect, useMemo, useState, type ReactNode, type RefObject} from 'react';
 import {StyleSheet, View, useWindowDimensions} from 'react-native';
 
-export type Viewport = {width: number; height: number; offsetX: number; offsetY: number};
+export type Viewport = {width: number; height: number};
+export type Rect = {x: number; y: number; width: number; height: number};
 
 type Layers = {set: (key: string, node: ReactNode | null) => void};
 const PortalContext = createContext<Layers>({set: () => undefined});
-const ViewportContext = createContext<Viewport>({width: 1028, height: 636, offsetX: 0, offsetY: 0});
+const ViewportContext = createContext<Viewport>({width: 1028, height: 636});
 
 /**
  * Live logical dimensions of the app window, measured from the root container's own layout rather than relying solely
- * on Dimensions (which reports 0x0 on Windows System XAML Islands until resized). Also carries the portal layer's
- * window offset so popovers anchored via `measureInWindow` land cleanly even with Windows' top resize band.
+ * on Dimensions (which reports 0x0 on Windows System XAML Islands until resized).
  */
 export function useViewport(): Viewport {
   return useContext(ViewportContext);
@@ -22,9 +22,7 @@ export function useViewport(): Viewport {
  */
 export function PortalHost({children}: {children: ReactNode}) {
   const win = useWindowDimensions();
-  const root = useRef<View>(null);
   const [measured, setMeasured] = useState<{width: number; height: number}>({width: 0, height: 0});
-  const [offset, setOffset] = useState<{x: number; y: number}>({x: 0, y: 0});
   const [layers, setLayers] = useState<[string, ReactNode][]>([]);
   const [api] = useState<Layers>(() => ({
     set: (key, node) => setLayers(list => {
@@ -40,30 +38,48 @@ export function PortalHost({children}: {children: ReactNode}) {
   const viewport = useMemo<Viewport>(() => ({
     width: measured.width > 0 ? measured.width : (win.width > 0 ? win.width : 1028),
     height: measured.height > 0 ? measured.height : (win.height > 0 ? win.height : 636),
-    offsetX: offset.x,
-    offsetY: offset.y,
-  }), [measured.width, measured.height, win.width, win.height, offset.x, offset.y]);
+  }), [measured.width, measured.height, win.width, win.height]);
 
   const onLayout = (event: {nativeEvent: {layout: {width: number; height: number}}}) => {
     const {width, height} = event.nativeEvent.layout;
     if (width > 0 && height > 0) {
       setMeasured(prev => (prev.width === width && prev.height === height ? prev : {width, height}));
     }
-    root.current?.measureInWindow((x, y) => {
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        setOffset(prev => (prev.x === x && prev.y === y ? prev : {x, y}));
-      }
-    });
   };
 
   return <ViewportContext.Provider value={viewport}>
     <PortalContext.Provider value={api}>
-      <View ref={root} collapsable={false} style={styles.root} onLayout={onLayout}>
+      <View ref={node => { layer = node; }} collapsable={false} style={styles.root} onLayout={onLayout}>
         {children}
         {layers.map(([key, node]) => <View key={key} style={StyleSheet.absoluteFill} pointerEvents="box-none">{node}</View>)}
       </View>
     </PortalContext.Provider>
   </ViewportContext.Provider>;
+}
+
+/** The top layer, which the one PortalHost of the app draws, for `measure` to place an anchor in. */
+let layer: View | null = null;
+
+function inWindow(node: View | null): Promise<Rect> {
+  return new Promise(resolve => {
+    const target = node as (View & {measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void}) | null;
+    if (!target || typeof target.measureInWindow !== 'function') { resolve({x: 0, y: 0, width: 0, height: 0}); return; }
+    target.measureInWindow((x, y, width, height) => resolve({
+      x: Number.isFinite(x) ? x : 0,
+      y: Number.isFinite(y) ? y : 0,
+      width: Number.isFinite(width) ? width : 0,
+      height: Number.isFinite(height) ? height : 0,
+    }));
+  });
+}
+
+/**
+ * Where a view is in the top layer, for a popover to open beside it. Both are measured now, so the answer holds
+ * wherever the layer sits: below Windows' top resize band, or on a web page scrolled since the app was laid out.
+ */
+export function measure(ref: RefObject<View | null>): Promise<Rect> {
+  return Promise.all([inWindow(ref.current), inWindow(layer)]).then(([rect, origin]) => (
+    {x: rect.x - origin.x, y: rect.y - origin.y, width: rect.width, height: rect.height}));
 }
 
 /** Draws `children` in the window's top layer, in the order the portals opened. Handed over in a layout effect, so

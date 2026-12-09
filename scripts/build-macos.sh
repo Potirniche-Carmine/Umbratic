@@ -71,6 +71,7 @@ if [[ "$arch" == "$host_arch" ]]; then
   fi
   mkdir -p build/current
   mv "$stage_app" "$app"
+  find build -mindepth 1 -maxdepth 1 ! -name current ! -name .DS_Store -exec rm -rf {} +
 else
   rm -rf "$app"
   mv "$stage_app" "$app"

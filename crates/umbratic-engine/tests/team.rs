@@ -14,7 +14,12 @@ use umbratic_engine::engine::Engine;
 
 /// What a stand-in answers, written as the inside of a JSON string.
 const BRAIN: &str = r#"
+match_prompt="$prompt"
 case "$prompt" in
+  *'Context handoff from earlier in this workstream'*|*'Updates from another model while your session was paused'*)
+    match_prompt=$(printf '%s\n' "$prompt" | awk '!seen && $0=="---"{seen=1; buf=""; next} {buf = (buf=="" ? $0 : buf "\n" $0)} END{print buf}') ;;
+esac
+case "$match_prompt" in
   *'End with `VERDICT: PASS`'*)
     case "$prompt" in
       *'part three'*) reply='Part three cannot work as it was asked.\nVERDICT: FAIL' ;;
@@ -23,10 +28,13 @@ case "$prompt" in
     esac ;;
   *'Results from your team:'*'JSON or CSV'*) reply='@worker-1 Use JSON for part five.' ;;
   *'Results from your team:'*'prod or staging'*) reply='@You We need your call before continuing.\n\nQUESTION: Should part six target prod or staging?\n- Staging (recommended): safe to test first\n- Production: deploy live immediately' ;;
+  *'Results from your team:'*'Steered worker finished'*) reply='@You All finished after steering.' ;;
   *'Results from your team:'*'Built part five with JSON'*) reply='@You Part five is done with JSON.' ;;
   *'Results from your team:'*) reply='All done: both parts are verified.' ;;
+  *'While your team was working'*'Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
   *'sent it back'*'cannot work'*) reply='BLOCKED: the task has to change before this can pass.' ;;
   *'sent it back'*) reply='Did part one again, with tests. Fixed.' ;;
+  *'Task from'*'gated slow task'*) : > "$UMBRATIC_STAND_IN/gated.started"; while [ ! -f "$UMBRATIC_STAND_IN/gated.go" ]; do sleep 0.05; done; reply='Steered worker finished.' ;;
   *'Task from'*'Use JSON for part five'*) reply='Built part five with JSON.' ;;
   *'Task from'*'part five'*) reply='QUESTION: Should part five use JSON or CSV?' ;;
   *'Task from'*'part six'*) reply='QUESTION: Should part six target prod or staging?' ;;
@@ -35,10 +43,12 @@ case "$prompt" in
   *'Task from'*'part three'*) reply='Did part three.' ;;
   *'Task from'*'part four'*) echo "error: model gpt-stand-in is overloaded" >&2; exit 1 ;;
   *'Take your time'*) echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
+  *'Run gated task'*) reply='Starting worker-1.\n\n@worker-1 Do the gated slow task.' ;;
   *'Ship part three'*) reply='@worker-1 Do part three.' ;;
   *'Ship part four'*) reply='@worker-1 Do part four.' ;;
   *'Ship part five'*) reply='@worker-1 Do part five.' ;;
   *'Ship part six'*) reply='@worker-1 Do part six.' ;;
+  *'Ship part seven'*) echo "error: the stand-in lead is overloaded" >&2; exit 1 ;;
   *'Ship the feature'*) reply='Two parts, one each.\n\n@worker-1 Do part one.\n@worker-2 Do part two.' ;;
   *) reply='Hello.' ;;
 esac
@@ -207,6 +217,7 @@ case "$1" in
         *'"initialize"'*) echo '{"id":0,"result":{"userAgent":"stand-in"}}' ;;
         *account/rateLimits/read*) echo '{"method":"account/rateLimits/updated","params":{}}'; echo '{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":63,"windowDurationMins":300,"resetsAt":1900000000},"secondary":{"usedPercent":12,"windowDurationMins":10080,"resetsAt":1900400000}}}}' ;;
         *account/read*) echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"ada@example.com","planType":"plus"},"requiresOpenaiAuth":true}}' ;;
+        *plugin/list*) echo '{"id":1,"error":{"code":-32601,"message":"Method not found"}}' ;;
       esac
     done
     exit 0 ;;
@@ -455,14 +466,15 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     // It stays said when the window looks again and nothing about the CLI has changed.
     assert_eq!(ask(&engine, "providers.refresh", json!({})).await["providers"][1]["error"], failed["error"]);
 
-    // A folder comes with a first workstream; its team is put on three of the CLIs.
+    // A folder comes with a first workstream named "Default"; its team is put on three of the CLIs.
     ask(&engine, "folders.add", json!({"path": project})).await;
     let snapshot = ask(&engine, "snapshot", json!({})).await;
+    assert_eq!(snapshot["workstreams"][0]["name"], "Default");
     let workstream = snapshot["workstreams"][0]["id"].as_str().unwrap().to_owned();
     std::fs::write(state.join("folder"), snapshot["folders"][0]["path"].as_str().unwrap()).unwrap();
-    // That team is automatic: the lead on the best CLI that is signed in, on Fable because the account reports a
-    // limit for it, as many workers as Settings allows, which is three, on the best CLI for them, and the reviewer
-    // on another CLI than the lead's.
+    // That team is automatic: the lead on the best CLI that is signed in (on Opus at balanced speed), as many
+    // workers as Settings allows, which is three, on the best CLI for them, and the reviewer on another CLI than
+    // the lead's.
     let seats = |team: &Value| {
         let seat = |agent: &Value| ["handle", "provider", "model", "effort"].map(|field| agent[field].as_str().unwrap().to_owned()).join(" ");
         team["agents"].as_array().unwrap().iter().map(seat).collect::<Vec<_>>()
@@ -470,7 +482,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     let automatic = &snapshot["workstreams"][0]["team"];
     assert_eq!(automatic["auto"], json!({"lead": null, "workers": null, "reviewer": null, "speed": "balanced"}));
     let seated = seats(automatic);
-    assert_eq!((seated.len(), seated[0].as_str(), seated[4].as_str()), (5, "lead claude fable medium", "reviewer antigravity stand-in-pro default"));
+    assert_eq!((seated.len(), seated[0].as_str(), seated[4].as_str()), (5, "lead claude opus medium", "reviewer antigravity stand-in-pro default"));
     assert!(seated[1..4].iter().enumerate().all(|(index, seat)| *seat == format!("worker-{} antigravity stand-in-pro default", index + 1)), "{seated:?}");
     // Settings has the most workers of an automatic team.
     ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;
@@ -522,8 +534,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
             "reviewer claude haiku max",
         ]
     );
-    // Restore Auto access setting to `auto` for the run below.
+    // Restore Auto access setting to `auto` for the run below, and test per-worker review gating explicitly.
     ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
+    ask(&engine, "settings.set", json!({"reviewCadence": "perWorker"})).await;
 
     // One request: the lead says what it is starting and hands out two tasks, the reviewer sends the first back once,
     // and the answer comes last.
@@ -734,6 +747,15 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     assert!(verdicts(&messages, run, "worker-1").is_empty());
     assert!(messages.last().unwrap()["body"].as_str().unwrap().contains("QUESTION: Should part six target prod or staging?"));
 
+    // A run that ends in a question waits on the person until they answer it; a failed turn of the lead waits too.
+    let waiting = |snapshot: &Value| (snapshot["workstreams"][0]["waiting"].clone(), snapshot["workstreams"][0]["repliedAt"].clone());
+    assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("question"), messages.last().unwrap()["at"].clone()));
+    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Staging, please."})).await;
+    assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await).0, Value::Null);
+    let messages = request(&engine, &workstream, "Ship part seven").await;
+    assert_eq!(messages.last().unwrap()["kind"], "error");
+    assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("stopped"), messages.last().unwrap()["at"].clone()));
+
     // The fourth CLI takes its prompt inside an option and writes its answer in pieces; what it wrote after its last
     // tool is the answer, and its next turn continues its session.
     let on_grok = json!({
@@ -751,7 +773,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     );
     request(&engine, &workstream, "Hello once more").await;
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
-    for expected in ["grok --output-format streaming-json --sandbox read-only --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
+    for expected in ["grok --output-format streaming-json --permission-mode plan --sandbox read-only --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
     }
     assert_eq!(limits(&engine, 3).await, json!([{"minutes": 10080, "used": 88.5, "resetsAt": 1900000000}]));
@@ -783,7 +805,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         (messages.last().unwrap()["kind"].as_str(), messages.last().unwrap()["body"].as_str()),
         (Some("error"), Some("Stopped before the team finished."))
     );
-    assert_eq!(ask(&engine, "snapshot", json!({})).await["workstreams"][0]["working"], false);
+    // The person stopped it themselves, so it waits on nobody.
+    let snapshot = ask(&engine, "snapshot", json!({})).await;
+    assert_eq!((&snapshot["workstreams"][0]["working"], &snapshot["workstreams"][0]["waiting"]), (&json!(false), &Value::Null));
     for _ in 0..40 {
         if !alive(process) {
             break;
@@ -791,6 +815,40 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!alive(process), "the stopped turn's CLI is still running");
+
+    // Writing while workers are running wakes the lead immediately without waiting for the workers to finish,
+    // and the workers still complete and report back afterwards.
+    let gated_started = state.join("gated.started");
+    let gated_go = state.join("gated.go");
+    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Run gated task"})).await;
+    for _ in 0..100 {
+        if gated_started.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(gated_started.exists(), "gated worker did not start");
+    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Steer check"})).await;
+    let mut steered = false;
+    for _ in 0..100 {
+        let msgs = chat(&engine, &workstream).await;
+        if msgs.iter().any(|m| m["body"].as_str() == Some("@You Heard you while worker-1 is still running.")) {
+            steered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(steered, "lead did not answer steering message while worker was still running");
+    assert_eq!(ask(&engine, "snapshot", json!({})).await["workstreams"][0]["working"], json!(true));
+    std::fs::write(&gated_go, "go").unwrap();
+    for _ in 0..100 {
+        if ask(&engine, "snapshot", json!({})).await["workstreams"][0]["working"] == json!(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let messages = chat(&engine, &workstream).await;
+    assert_eq!(messages.last().unwrap()["body"].as_str(), Some("@You All finished after steering."));
 
     // A CLI's plugins, connectors and skills are its own: its own commands list and change them, for the person
     // and not for a folder. Which plugins there are is what its marketplaces say. An initial non-refresh ask lists

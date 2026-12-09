@@ -1,4 +1,4 @@
-import type {Access, Activity, Agent, Author, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice} from './protocol';
+import type {Access, Activity, Agent, Author, Message, Model, Provider, ProviderId, Seat, Speed, Team, TeamChoice, TeamMode} from './protocol';
 
 /** What a team may do on this computer: the choices of the team editor and of Settings, where `means` explains one. */
 export const ACCESS: {id: Access; label: string; means: string}[] = [
@@ -32,6 +32,8 @@ export function roleLabel(handle: string): string {
   if (known !== undefined) return known;
   const worker = /^worker-(\d+)$/.exec(handle);
   if (worker) return `Worker ${worker[1]}`;
+  const subagent = /^subagent-(\d+)$/.exec(handle);
+  if (subagent) return `Subagent ${subagent[1]}`;
   return handle;
 }
 
@@ -41,6 +43,11 @@ export function authorLabel(author: Author, handle: string): string {
 }
 
 const seat = (agent: Agent): Seat => ({provider: agent.provider, model: agent.model, effort: agent.effort});
+
+/** Resolves the effective team mode (`auto`, `custom`, `direct`) for current or legacy teams. */
+export function teamMode(team: Pick<Team, 'auto' | 'mode'>): TeamMode {
+  return team.mode ?? (team.auto ? 'auto' : 'custom');
+}
 
 /** What "workstreams.setTeam" takes, from the team a workstream has. */
 export function teamChoice(team: Team): TeamChoice {
@@ -52,6 +59,7 @@ export function teamChoice(team: Team): TeamChoice {
     reviewer: reviewer ? seat(reviewer) : null,
     access: team.access,
     auto: team.auto,
+    mode: teamMode(team),
   };
 }
 
@@ -125,16 +133,71 @@ export function effortLabel(effort: string): string {
   return EFFORTS[effort] ?? effort.charAt(0).toUpperCase() + effort.slice(1);
 }
 
-/** Clean human summary of an agent's provider, model and effort, e.g. "Claude Fable Extra" or "Grok 4.7 Medium". */
+const SLUG_EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max|ultra)$/i;
+
+/** Turns a raw CLI model slug like "grok-4.7" or "gemini-4-hydrogen-high" into a clean display name. */
+function formatModelSlug(slug: string): string {
+  const trimmed = slug.trim();
+  if (!trimmed || trimmed === DEFAULT) return '';
+  if (trimmed.includes(' ')) return trimmed;
+  if (/^gpt-/i.test(trimmed)) return `GPT-${trimmed.slice(4)}`;
+  if (/^grok-/i.test(trimmed)) {
+    const rest = trimmed.slice(5).replace(/-/g, ' ');
+    return `Grok ${rest.replace(/\b([a-z])/g, (_, ch: string) => ch.toUpperCase())}`;
+  }
+  if (/^gemini-/i.test(trimmed)) {
+    const base = trimmed.replace(SLUG_EFFORT_SUFFIX, '');
+    return base.split('-').map(part => (/^[a-z]/.test(part) ? part.charAt(0).toUpperCase() + part.slice(1) : part)).join(' ');
+  }
+  return trimmed;
+}
+
+/**
+ * Clean model-first display name for an agent, without doubling its role or saying "Antigravity":
+ * e.g. "Claude Opus", "Gemini 4 Hydrogen", "GPT-5.4", "Grok 4.7".
+ */
+export function agentModelName(agent: Pick<Agent, 'provider' | 'model' | 'name'>, providers: Provider[]): string {
+  const model = resolvedModel(agent, providers);
+  const rawLabel = model?.label?.trim() || (agent.model && agent.model !== DEFAULT ? agent.model.trim() : '');
+  const formatted = rawLabel ? formatModelSlug(rawLabel) : '';
+  if (formatted) {
+    if (agent.provider === 'claude') {
+      return formatted.toLowerCase().startsWith('claude') ? formatted : `Claude ${formatted}`;
+    }
+    return formatted;
+  }
+  if (agent.provider === 'antigravity') return 'Gemini';
+  return agent.name;
+}
+
+/** Display name for a chat message's author, matching the team seat when possible to show the model name. */
+export function authorModelName(author: Author, handle: string, agents: Agent[], providers: Provider[]): string {
+  const seat = agents.find(agent => agent.handle === handle && agent.provider === author.provider)
+    ?? agents.find(agent => agent.role === author.role && agent.provider === author.provider);
+  if (seat) return agentModelName(seat, providers);
+  const firstModel = providers.find(provider => provider.id === author.provider)?.models[0];
+  if (firstModel) return agentModelName({provider: author.provider, model: firstModel.id, name: author.name}, providers);
+  if (author.provider === 'antigravity') return 'Gemini';
+  return author.name;
+}
+
+/** Resolved effort word for an agent's seat (e.g. "High", "Extra high"), or null when the model has no effort setting. */
+export function agentEffortLabel(agent: Agent, providers: Provider[]): string | null {
+  const model = resolvedModel(agent, providers);
+  const effortId = agent.effort && agent.effort !== DEFAULT && (!model || model.efforts.includes(agent.effort))
+    ? agent.effort
+    : (model?.efforts.length ? preferredEffort(model.efforts) : '');
+  return effortId && effortId !== DEFAULT ? effortLabel(effortId) : null;
+}
+
+/** Clean human summary of an agent's model and effort, e.g. "Claude Fable Extra" or "Gemini 4 Neon Extra". */
 export function agentSummary(agent: Agent, providers: Provider[]): string {
   const model = resolvedModel(agent, providers);
-  const modelLabel = model?.label ?? (agent.model && agent.model !== DEFAULT ? agent.model : '');
   const effortId = agent.effort && agent.effort !== DEFAULT && (!model || model.efforts.includes(agent.effort))
     ? agent.effort
     : (model?.efforts.length ? preferredEffort(model.efforts) : '');
   const effortWord = effortId && effortId !== DEFAULT ? (SHORT_EFFORTS[effortId] ?? effortLabel(effortId)) : '';
-  const lead = modelLabel && modelLabel.toLowerCase().startsWith(agent.name.toLowerCase()) ? modelLabel : [agent.name, modelLabel].filter(Boolean).join(' ');
-  return [lead, effortWord].filter(Boolean).join(' ');
+  return [agentModelName(agent, providers), effortWord].filter(Boolean).join(' ');
 }
 
 /** While a workstream is running and the lead is waiting on sub-agents rather than taking its own turn, names who it waits on. */
@@ -152,4 +215,87 @@ export function leadWaitNote(agents: Agent[], activity: Record<string, Activity>
   if (activeReviewer) return 'Waiting on reviewer';
   if (activeWorkers.length > 1) return 'Waiting on workers';
   return workers.length > 1 ? `Waiting on ${roleLabel(activeWorkers[0].handle)}` : 'Waiting on worker';
+}
+
+const WORKER_QUESTION_RE = /^(?:[*_`#>\s]*)(?:@lead(?:[*_`#>:,—–\-\s]+))?QUESTION[*_` ]*:/i;
+const WORKER_BLOCKED_RE = /^\s*[*_`#>]*\s*BLOCKED\b/i;
+
+/** High-level live verb for an agent while it is actively taking a turn or waiting on teammates. */
+export function agentWorkingLabel(handle: string, leadWait?: string | null): string {
+  if (handle === 'lead') return leadWait || 'Working…';
+  if (handle === 'reviewer') return 'Reviewing…';
+  return 'Working…';
+}
+
+/**
+ * Clean high-level status for one agent in the Team panel: abstracts away raw CLI tools and commands into simple
+ * workflow states ("Working…", "Reviewing…", "Waiting…", "Sent to review", "Done", etc.).
+ */
+export function agentStatus(
+  agent: Agent,
+  messages: Message[],
+  activity: Record<string, Activity>,
+  working: boolean,
+  leadWait: string | null,
+): {text: string; active: boolean} {
+  let started = false;
+  for (const key in activity) {
+    if (activity[key]?.working) { started = true; break; }
+  }
+  const busy = working && (started ? !!activity[agent.handle]?.working : agent.handle === 'lead');
+
+  if (agent.role === 'lead') {
+    if (working && leadWait) return {text: leadWait, active: true};
+    if (busy || working) return {text: 'Working…', active: true};
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (msg.from === 'lead' && msg.main) {
+        if (msg.kind === 'error') return {text: msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish', active: false};
+        return {text: 'Done', active: false};
+      }
+    }
+    return {text: '', active: false};
+  }
+
+  if (agent.role === 'reviewer') {
+    if (busy) return {text: 'Reviewing…', active: true};
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (msg.main) continue;
+      if (msg.from === 'reviewer') {
+        if (msg.kind === 'error') return {text: msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish', active: false};
+        return {text: 'Done', active: false};
+      }
+      if (msg.to.includes('reviewer')) {
+        return {text: working ? 'Waiting…' : '', active: false};
+      }
+    }
+    return {text: '', active: false};
+  }
+
+  if (busy) return {text: 'Working…', active: true};
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.main) continue;
+    if (msg.from !== agent.handle && !msg.to.includes(agent.handle)) continue;
+    switch (msg.kind) {
+      case 'task':
+        return {text: working ? 'Waiting…' : '', active: false};
+      case 'report':
+        if (msg.to.includes('reviewer')) return {text: 'Sent to review', active: false};
+        if (msg.to.includes('lead')) {
+          if (WORKER_QUESTION_RE.test(msg.body)) return {text: 'Asked lead', active: false};
+          if (WORKER_BLOCKED_RE.test(msg.body)) return {text: 'Needs lead', active: false};
+        }
+        return {text: 'Done', active: false};
+      case 'review':
+        if (msg.verdict === 'pass') return {text: 'Done', active: false};
+        return {text: working ? 'Reworking…' : 'Sent back', active: false};
+      case 'error':
+        return {text: msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish', active: false};
+      default:
+        break;
+    }
+  }
+  return {text: '', active: false};
 }

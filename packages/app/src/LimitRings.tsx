@@ -1,72 +1,55 @@
 import React, {memo, useEffect, useRef, useState, type RefObject} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
-import Svg, {Circle} from 'react-native-svg';
+import {CircleDot} from './Avatar';
+import {brandColors} from './colors';
 import {themed, useTheme} from './theme';
-import {COMPOSER_WIDTH} from './Composer';
-import {Hoverable} from './controls';
+import {Hoverable, ProgressRing} from './controls';
 import {limitTitle, percent, resetLabel, shownLimit, usedAt} from './limits';
 import {Popover, measure, type Rect} from './Menu';
-import {useViewport} from './Portal';
-import type {Provider, ProviderId, Team} from './protocol';
+import type {Provider, ProviderId} from './protocol';
 import {ProviderMark} from './ProviderMark';
-import {teamProviders} from './team';
 
 const CARD = 236;
 /** From here on a limit is nearly used up, and its ring and bar say so in red. */
 const NEARLY = 90;
-
-/** Scales ring size cleanly with the available chat-tray width and current composer width. `floating` means the
- * composer stays centered and the rings sit at the lower-left corner; otherwise they sit beside the composer when
- * there is room without compressing it. On narrow windows the rings hide so the composer stays roomy. */
-export function ringMetrics(availableWidth: number, count: number, composerWidth = COMPOSER_WIDTH): {
-  size: number; gap: number; stroke: number; icon: number; floating: boolean; total: number;
-} | null {
-  if (!count || availableWidth < 680) return null;
-  for (const [minWidth, size, gap, stroke] of [[1240, 36, 9, 2.8], [1040, 32, 8, 2.6], [840, 28, 7, 2.4]] as const) {
-    if (availableWidth < minWidth) continue;
-    const total = count * size + (count - 1) * gap;
-    if (availableWidth >= composerWidth + 2 * (total + 24)) {
-      return {size, gap, stroke, icon: Math.round(size * 0.44), floating: true, total};
-    }
-  }
-  const size = availableWidth >= 820 ? 28 : 26;
-  const gap = 6;
-  const stroke = 2.3;
-  const total = count * size + (count - 1) * gap;
-  if (availableWidth - total - 56 >= 480) {
-    return {size, gap, stroke, icon: Math.round(size * 0.45), floating: false, total};
-  }
-  return null;
-}
+const SIZE = 32;
+const STROKE = 2.6;
 
 /** The colour a CLI's mark and ring are drawn in: its maker's, or the window's ink for a mark that is black. */
 function ink(provider: ProviderId, text: string): string {
-  return provider === 'claude' ? '#D97757' : provider === 'antigravity' ? '#4285F4' : text;
+  return provider === 'claude' ? brandColors.claude : provider === 'antigravity' ? brandColors.antigravityRing : text;
 }
 
-/** One CLI's mark inside a ring that is as full as its limit is used. An empty ring when the CLI has not said.
- * Pointing at it shows the rest, and pressing it opens the CLI's page in Settings. */
-const Ring = memo(function Ring({provider, now, size, stroke, icon, onHover, onOpen}: {
-  provider: Provider; now: number; size: number; stroke: number; icon: number;
+/** One CLI's mark inside a ring that is as full as its limit is used. An empty ring when the CLI has not said,
+ * and a red dot when a previously connected CLI is disconnected. Pointing at it shows the rest, and pressing it opens
+ * the CLI's page in Settings. */
+const Ring = memo(function Ring({provider, now, onHover, onOpen}: {
+  provider: Provider; now: number;
   onHover: (hovered: boolean, ref: RefObject<View | null>) => void; onOpen: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ringRef = useRef<View>(null);
-  const limit = shownLimit(provider.limits);
+  const disconnected = !provider.signedIn;
+  const limit = disconnected ? null : shownLimit(provider.limits);
   const used = limit ? usedAt(limit, now) : 0;
   const colour = ink(provider.id, colors.text);
-  const radius = (size - stroke) / 2;
-  const around = 2 * Math.PI * radius;
-  const label = limit ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used` : `${provider.name}: usage limit not reported`;
+  const label = disconnected
+    ? `${provider.name}: disconnected. Open its page to reconnect`
+    : limit
+      ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used. Open its page`
+      : `${provider.name}: usage limit not reported. Open its page`;
   return <View ref={ringRef} collapsable={false}>
-    <Hoverable press={0.94} accessibilityRole="button" accessibilityLabel={`${label}. Open its page`} onPress={onOpen}
-      onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={() => [styles.ring, {width: size, height: size}]}>
-      <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
-        <Circle cx={size / 2} cy={size / 2} r={radius} stroke={colors.hairline} strokeWidth={stroke} fill="none" />
-        {used > 0 && <Circle cx={size / 2} cy={size / 2} r={radius} stroke={used >= NEARLY ? colors.danger : colour} strokeWidth={stroke} fill="none"
-          strokeLinecap="round" strokeDasharray={`${around * Math.min(1, used / 100)} ${around}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />}
-      </Svg>
-      <ProviderMark provider={provider.id} size={icon} color={colour} />
+    <Hoverable accessibilityRole="button" accessibilityLabel={label} onPress={onOpen}
+      onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={({hovered}) => [styles.ring, hovered && {backgroundColor: colors.fill}]}>
+      <ProgressRing size={SIZE} stroke={STROKE} fraction={disconnected ? 0 : used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.hairline} style={StyleSheet.absoluteFill} />
+      <View style={disconnected ? styles.markDisconnected : undefined}>
+        <ProviderMark provider={provider.id} size={14} color={disconnected ? colors.muted : colour} />
+      </View>
+      {disconnected ? (
+        <View pointerEvents="none" style={[styles.disconnectedBadge, {backgroundColor: colors.panel}]}>
+          <CircleDot size={7} color={colors.danger} />
+        </View>
+      ) : null}
     </Hoverable>
   </View>;
 });
@@ -93,7 +76,16 @@ export function LimitBars({provider, now}: {provider: Provider; now: number}) {
 
 /** The card over the rings: the CLI's name over its limits, or why there are none to show. */
 function Details({provider, now}: {provider: Provider; now: number}) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
+  if (!provider.signedIn) {
+    return <View style={styles.details}>
+      <View style={styles.nameRow}>
+        <Text selectable={false} style={styles.name}>{provider.name}</Text>
+        <CircleDot size={7} color={colors.danger} />
+      </View>
+      <Text selectable={false} style={styles.none}>Disconnected. Click to reconnect.</Text>
+    </View>;
+  }
   return <View style={styles.details}>
     <Text selectable={false} style={styles.name}>{provider.name}</Text>
     {provider.limits.length ? <LimitBars provider={provider} now={now} /> : <Text selectable={false} style={styles.none}>
@@ -103,41 +95,37 @@ function Details({provider, now}: {provider: Provider; now: number}) {
 }
 
 /**
- * At the composer tray's lower left: a ring for each CLI on the open workstream's team, as full as its five-hour limit
- * is used, or its weekly one when it has no five-hour limit. Resting the pointer on a ring shows every window of its
- * limit in a card over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
- * Scales with the available tray width so it stays visible beside the composer without overlapping it.
+ * At the foot of the workstreams: a ring for each connected CLI (plus any previously connected CLI that is now
+ * disconnected, marked with a red dot so it is easy to reconnect). Resting the pointer on a ring shows every window
+ * of its limit in a card over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
  */
-export const LimitRings = memo(function LimitRings({team, providers, availableWidth, composerWidth, onAsk, onOpen}: {
-  team: Team; providers: Provider[];
-  /** Width of the composer footer tray; falls back to the window width. */
-  availableWidth?: number; composerWidth?: number; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
+export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
+  providers: Provider[]; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
 }) {
-  const viewport = useViewport();
   const styles = useStyles();
   const over = useRef<ProviderId | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
+  const active = providers.filter(provider => provider.signedIn || provider.wasConnected);
+  const hasTimedLimits = active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
   useEffect(() => {
+    if (!hasTimedLimits) return;
     const tick = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(tick);
-  }, []);
-  const active = teamProviders(team).map(id => providers.find(provider => provider.id === id)).filter((provider): provider is Provider => !!provider);
-  const metrics = ringMetrics(availableWidth ?? viewport.width, active.length, composerWidth);
-  if (!metrics) return null;
+  }, [hasTimedLimits]);
+  if (!active.length) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
-  const show = (id: ProviderId, ref: RefObject<View | null>) => {
+  const show = (provider: Provider, ref: RefObject<View | null>) => {
     setNow(Date.now());
-    onAsk(id);
+    if (provider.signedIn) onAsk(provider.id);
     // Measuring takes a moment: a pointer that has left the ring by then opens nothing.
-    measure(ref).then(anchor => { if (over.current === id) setShown({id, anchor}); });
+    measure(ref).then(anchor => { if (over.current === provider.id) setShown({id: provider.id, anchor}); });
   };
-  return <View style={[metrics.floating ? styles.floating : styles.inline, {gap: metrics.gap}]}>
-    {active.map(provider => <Ring key={provider.id} provider={provider} now={now}
-      size={metrics.size} stroke={metrics.stroke} icon={metrics.icon} onOpen={() => { setShown(null); onOpen(provider.id); }}
+  return <View style={styles.row}>
+    {active.map(provider => <Ring key={provider.id} provider={provider} now={now} onOpen={() => { setShown(null); onOpen(provider.id); }}
       onHover={(hovered, ref) => {
         over.current = hovered ? provider.id : over.current === provider.id ? null : over.current;
-        if (hovered) show(provider.id, ref); else setShown(current => (current?.id === provider.id ? null : current));
+        if (hovered) show(provider, ref); else setShown(current => (current?.id === provider.id ? null : current));
       }} />)}
     {shown && detailed && <Popover key={detailed.id} anchor={shown.anchor} width={CARD} above offset={10} label={`${detailed.name} usage limits`}
       passive onClose={() => setShown(null)}>
@@ -147,10 +135,12 @@ export const LimitRings = memo(function LimitRings({team, providers, availableWi
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  floating: {position: 'absolute', left: 18, bottom: 20, flexDirection: 'row', zIndex: 2},
-  inline: {flexDirection: 'row', alignItems: 'center', marginBottom: 8, flexShrink: 0},
-  ring: {alignItems: 'center', justifyContent: 'center'},
+  row: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8},
+  ring: {width: SIZE, height: SIZE, borderRadius: SIZE / 2, alignItems: 'center', justifyContent: 'center'},
+  markDisconnected: {opacity: 0.55},
+  disconnectedBadge: {position: 'absolute', top: -1, right: -1, width: 11, height: 11, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
   details: {paddingHorizontal: 14, paddingTop: 4, paddingBottom: 2, gap: 10},
+  nameRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
   windows: {gap: 10},
   name: {fontSize: 13, fontWeight: '600', color: colors.text},
   window: {gap: 5},

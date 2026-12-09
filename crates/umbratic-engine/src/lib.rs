@@ -4,9 +4,12 @@
 
 pub mod auto;
 pub mod engine;
+pub mod handoff;
 pub mod link;
+pub mod mcp;
 pub mod model;
 pub mod providers;
 pub mod server;
 pub mod store;
 pub mod team;
+pub mod worktrees;

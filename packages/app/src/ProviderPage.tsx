@@ -23,10 +23,14 @@ export type ExtensionActions = {
   /** The first `most` matches among everything the CLI's marketplaces offer, which can be thousands. */
   search: (provider: ProviderId, query: string, most: number) => Promise<Plugin[]>;
   change: (change: Extend) => Promise<Extensions>;
+  /** Loads a skill or command's full markdown body on demand when inspected. */
+  readSkill?: (path: string) => Promise<string>;
 };
 
 /** How many plugins a search shows, and how many **Show more** adds. */
-const MORE = 40;
+const MORE = 30;
+/** Rows painted on the first frame when opening a provider page or tab; remaining rows follow on the next animation frame. */
+const FIRST_FRAME_ROWS = 16;
 
 /** 3878 as 3,878. */
 const counted = (count: number) => String(count).replace(/\B(?=(\d{3})+$)/g, ',');
@@ -42,9 +46,9 @@ function skillWhose(skill: Skill): string | null {
   return skill.author ?? skill.from ?? null;
 }
 
-function skillFileView(skill: Skill): FileView {
+function skillFileView(skill: Skill, loadedContent?: string | null): FileView {
   const path = skill.path!;
-  const content = skill.content || skill.description || '';
+  const content = loadedContent || skill.content || skill.description || '';
   const name = path.split(/[/\\]/).pop() || path;
   const lines = content ? content.split('\n').length : 0;
   const size = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(content).length : content.length;
@@ -59,11 +63,13 @@ function skillFileView(skill: Skill): FileView {
  * The plugins on offer are whatever the CLI's marketplaces say: the page starts with the first of them, shows more
  * when asked, and the search looks through them all.
  */
-export function ProviderPage({provider, cached, actions, extensions, onAskLimits, onOpenFile, onError}: {
+export const ProviderPage = memo(function ProviderPage({provider, cached, actions, extensions, browserEnabled, onToggleBrowser, onAskLimits, onOpenFile, onError}: {
   provider: Provider;
   cached?: Extensions | null;
   actions: ProviderActions;
   extensions: ExtensionActions;
+  browserEnabled?: boolean;
+  onToggleBrowser?: (enabled: boolean) => void;
   onAskLimits: (id: ProviderId) => void;
   onOpenFile?: (file: FileView) => void;
   /** Says beside the page's title why a change did not take, or takes that away. */
@@ -88,6 +94,7 @@ export function ProviderPage({provider, cached, actions, extensions, onAskLimits
   const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [expanded, setExpanded] = useState(false);
   /** The last thing asked of the CLI: an answer to anything asked before it is out of date. */
   const asked = useRef(0);
   const cachedRef = useRef(cached);
@@ -96,6 +103,12 @@ export function ProviderPage({provider, cached, actions, extensions, onAskLimits
   listedRef.current = listed;
   const changingRef = useRef(changing);
   changingRef.current = changing;
+
+  useEffect(() => {
+    setExpanded(false);
+    const frame = requestAnimationFrame(() => setExpanded(true));
+    return () => cancelAnimationFrame(frame);
+  }, [id, tab]);
 
   useEffect(() => {
     if (!installed) { setListed(null); return; }
@@ -118,7 +131,7 @@ export function ProviderPage({provider, cached, actions, extensions, onAskLimits
   }, [extensions, id, installed, onError]);
 
   useEffect(() => {
-    if (installed && !cachedRef.current) void load(false);
+    if (installed && (!cachedRef.current || cachedRef.current.pluginsError)) void load(false);
   }, [installed, load]);
 
   useEffect(() => extensions.listen(next => { if (next.provider === id) { setListed(next); setFailed(null); } }), [extensions, id]);
@@ -128,10 +141,12 @@ export function ProviderPage({provider, cached, actions, extensions, onAskLimits
     if (needsLimits) onAskLimits(id);
   }, [needsLimits, onAskLimits, id]);
 
+  const hasLimitReset = provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null);
   useEffect(() => {
+    if (!hasLimitReset) return;
     const tick = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(tick);
-  }, []);
+  }, [hasLimitReset]);
 
   useEffect(() => () => onError(null), [onError]);
 
@@ -246,6 +261,8 @@ export function ProviderPage({provider, cached, actions, extensions, onAskLimits
     if (!rows.length) rows.push(<Note key="none">No skills yet.</Note>);
   }
 
+  const visibleRows = !expanded && rows.length > FIRST_FRAME_ROWS ? rows.slice(0, FIRST_FRAME_ROWS) : rows;
+
   const activePlugin = selectedPlugin
     ? (listed?.plugins.find(plugin => plugin.id === selectedPlugin.id)
       ?? found?.plugins.find(plugin => plugin.id === selectedPlugin.id)
@@ -267,6 +284,15 @@ export function ProviderPage({provider, cached, actions, extensions, onAskLimits
       </View> : null}
       {provider.limits.length ? <View style={styles.usage}><LimitBars provider={provider} now={now} /></View> : null}
     </View> : null}
+    {installed && onToggleBrowser ? <View style={[styles.list, styles.account]}>
+      <View style={styles.row}>
+        <View style={styles.copy}>
+          <Text style={styles.name}>Browser access</Text>
+          <Text style={styles.about}>Browse web pages with Playwright.</Text>
+        </View>
+        <Switch label={`Browser access for ${provider.name}`} value={!!browserEnabled} onChange={onToggleBrowser} />
+      </View>
+    </View> : null}
     {installed ? <>
       <View style={styles.bar}>
         <Segmented label={`What ${provider.name} has`} value={tab} options={TABS} onChange={setTab} style={styles.tabs} />
@@ -275,19 +301,19 @@ export function ProviderPage({provider, cached, actions, extensions, onAskLimits
           <RefreshButton onRefresh={refresh} disabled={!!changing} accessibilityLabel={`Refresh ${provider.name}'s plugins, connectors, skills and limits`} />
         </View>
       </View>
-      <View style={styles.list}>{rows}</View>
+      <View style={styles.list}>{visibleRows}</View>
     </> : null}
     {adding && <AddConnector provider={provider.name} onClose={closeAdding} onAdd={addConnector} />}
     {activePlugin && <PluginDetailDialog plugin={activePlugin} switches={!!listed?.switchesPlugins} changing={changing}
       onInstall={onInstallPlugin} onRemove={onRemovePlugin} onSwitch={onSwitchPlugin} onClose={closePlugin} />}
-    {selectedSkill && <SkillDetailDialog skill={selectedSkill} onOpenFile={onOpenFile} onClose={closeSkill} />}
+    {selectedSkill && <SkillDetailDialog skill={selectedSkill} onReadSkill={extensions.readSkill} onOpenFile={onOpenFile} onClose={closeSkill} />}
     {signingOut && <ConfirmDialog title={`Sign out of ${provider.name}?`} confirm="Sign out" onClose={() => setSigningOut(false)}
       body={`Agents on ${provider.agent} cannot work until you sign in again.`} onConfirm={() => actions.onSignOut(id)} />}
     {removing && <ConfirmDialog title={`Remove ${removing.name}?`} confirm="Remove" onClose={() => setRemoving(null)}
       body={`${provider.name} forgets where it is and what it signed in with.`}
       onConfirm={() => act(`remove:${removing.name}`, {kind: 'connector', action: 'remove', name: removing.name})} />}
   </>;
-}
+});
 
 /** A line in place of rows: the CLI is being asked, has nothing, or could not say. */
 function Note({children, danger}: {children: string; danger?: boolean}) {
@@ -341,7 +367,7 @@ const ConnectorRow = memo(function ConnectorRow({connector, switches, changing, 
   const status = connector.status ?? (connector.enabled ? null : 'Off');
   const word = status?.toLowerCase() ?? '';
   const dot = word.startsWith('connected') ? colors.pass : word.startsWith('failed') || word.startsWith('blocked') ? colors.danger
-    : word.startsWith('needs') || word.startsWith('pending') ? colors.working : colors.faint;
+    : word.startsWith('needs') || word.startsWith('pending') ? colors.waiting : colors.faint;
   return <View style={[styles.row, changing === `remove:${connector.name}` && styles.leaving]}>
     <View style={styles.copy}>
       <Text numberOfLines={1} style={styles.name}>{connector.name}</Text>
@@ -422,17 +448,30 @@ function PluginDetailDialog(props: Parameters<typeof PluginDetailDialogBody>[0])
   return <Portal><PluginDetailDialogBody {...props} /></Portal>;
 }
 
-function SkillDetailDialogBody({skill, onOpenFile, onClose}: {
-  skill: Skill; onOpenFile?: (file: FileView) => void; onClose: () => void;
+function SkillDetailDialogBody({skill, onReadSkill, onOpenFile, onClose}: {
+  skill: Skill; onReadSkill?: (path: string) => Promise<string>; onOpenFile?: (file: FileView) => void; onClose: () => void;
 }) {
   const styles = useStyles();
+  const [content, setContent] = useState<string | null>(skill.content ?? null);
+  const [loading, setLoading] = useState(() => !skill.content && !!skill.path && !!onReadSkill);
+  useEffect(() => {
+    if (skill.content) { setContent(skill.content); setLoading(false); return; }
+    if (!skill.path || !onReadSkill) { setContent(null); setLoading(false); return; }
+    let current = true;
+    setLoading(true);
+    onReadSkill(skill.path).then(
+      text => { if (current) { setContent(text || null); setLoading(false); } },
+      () => { if (current) setLoading(false); },
+    );
+    return () => { current = false; };
+  }, [skill.content, skill.path, onReadSkill]);
   const link = skill.link?.startsWith('https://') ? skill.link : null;
   const linkLabel = link ? (link.includes('github.com') ? 'Open on GitHub' : 'Open link') : null;
-  const canOpenFile = !!(skill.path && (skill.content || skill.description) && onOpenFile);
+  const canOpenFile = !!(skill.path && (content || skill.description) && onOpenFile);
   const actions = <>
     {link && linkLabel ? <Button label={linkLabel} icon="external" quiet onPress={() => openLink(link)} style={styles.footerLink} /> : null}
     {link ? <View style={styles.spring} /> : null}
-    {canOpenFile ? <Button label="Open file" icon="bookOpen" onPress={() => { onClose(); onOpenFile!(skillFileView(skill)); }} /> : null}
+    {canOpenFile ? <Button label="Open file" icon="bookOpen" onPress={() => { onClose(); onOpenFile!(skillFileView(skill, content)); }} /> : null}
     <Button label="Close" primary onPress={onClose} />
   </>;
   return <DialogSheet title={skill.name} onClose={onClose} style={styles.skillDialog} actions={actions}>
@@ -444,8 +483,9 @@ function SkillDetailDialogBody({skill, onOpenFile, onClose}: {
     {skill.path ? <Text selectable {...noFocusRing} style={styles.detailPath}>{skill.path}</Text> : null}
     <ScrollView {...noFocusRing} style={styles.skillScroll} contentContainerStyle={styles.detailScrollContent}>
       {skill.description ? <Text selectable {...noFocusRing} style={styles.detailLead}>{skill.description}</Text> : null}
-      {skill.content ? <Markdown body={skill.content} /> : null}
-      {!skill.description && !skill.content ? <Text style={styles.detailEmpty}>No details available.</Text> : null}
+      {loading && !content ? <Text style={styles.detailEmpty}>Loading…</Text> : null}
+      {content ? <Markdown body={content} /> : null}
+      {!loading && !skill.description && !content ? <Text style={styles.detailEmpty}>No details available.</Text> : null}
     </ScrollView>
   </DialogSheet>;
 }

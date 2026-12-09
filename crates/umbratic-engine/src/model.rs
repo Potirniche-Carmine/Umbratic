@@ -92,6 +92,8 @@ pub struct Provider {
     /// A newer version than the installed one, when the last look for updates found one.
     pub newer: Option<String>,
     pub signed_in: bool,
+    /// True once this CLI has ever been connected on this computer, so a disconnected CLI stays easy to spot and reconnect.
+    pub was_connected: bool,
     pub models: Vec<Model>,
     pub install: String,
     pub sign_in: String,
@@ -106,6 +108,8 @@ pub struct Provider {
     pub link: Option<String>,
     /// True while `signingIn` when the CLI asks for an authentication code pasted from the browser.
     pub needs_code: bool,
+    /// A verification code the CLI showed during sign-in for the person to confirm or enter in their browser.
+    pub sign_in_code: Option<String>,
     pub error: Option<String>,
     /// The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has.
     pub limits: Vec<Limit>,
@@ -252,6 +256,15 @@ pub struct Auto {
     pub speed: Speed,
 }
 
+/// How a workstream runs: automatic team, custom team, or direct single-CLI chat ("you are the Lead").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TeamMode {
+    Auto,
+    Custom,
+    Direct,
+}
+
 /// A team as the person chose it and as it is stored. While it is `auto`, `auto.rs` seats it and the seats here
 /// are the ones it goes back to when the person chooses them again (once `customized` is true).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -262,10 +275,19 @@ pub struct TeamChoice {
     pub access: Access,
     #[serde(default)]
     pub auto: Option<Auto>,
+    /// Explicit team mode (`auto`, `custom`, `direct`); legacy rows without it derive from `auto`.
+    #[serde(default)]
+    pub mode: Option<TeamMode>,
     /// True once this workstream has been switched to or edited in Custom mode, so returning to Custom restores
     /// these seats instead of starting fresh with a single worker.
     #[serde(default)]
     pub customized: bool,
+}
+
+impl TeamChoice {
+    pub fn resolved_mode(&self) -> TeamMode {
+        self.mode.unwrap_or(if self.auto.is_some() { TeamMode::Auto } else { TeamMode::Custom })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -291,6 +313,7 @@ pub struct Team {
     pub agents: Vec<Agent>,
     pub access: Access,
     pub auto: Option<Auto>,
+    pub mode: TeamMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<SavedSeats>,
 }
@@ -318,6 +341,66 @@ pub struct ContextUsage {
     pub has_session: bool,
 }
 
+/// Why a workstream waits on the person, read from the lead's latest reply to them (`team::waiting`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Waiting {
+    /// The reply ends with a `QUESTION:` line.
+    Question,
+    /// The run ended with an error: the lead's turn failed.
+    Stopped,
+}
+
+/// End-of-task landing card status when changes remain isolated on a workstream branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LandingStatus {
+    Ready,
+    AppliedLocal,
+    AppliedPushed,
+    KeptSeparate,
+    BranchPushed,
+    Conflict,
+    PushBlocked,
+}
+
+/// User-triggered or automatic landing actions for a workstream's branch changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LandingAction {
+    Apply,
+    ApplyAndPush,
+    Push,
+    Keep,
+    PushBranch,
+    ResolveConflicts,
+}
+
+/// How changes on a workstream's isolated branch are handled at the end of a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LandingMode {
+    #[default]
+    Ask,
+    ApplyLocal,
+    ApplyAndPush,
+}
+
+/// End-of-task landing summary and current integration status for a workstream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Landing {
+    pub status: LandingStatus,
+    pub run_id: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub remote_label: Option<String>,
+    pub files_changed: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workstream {
@@ -327,8 +410,16 @@ pub struct Workstream {
     pub team: Team,
     pub working: bool,
     pub unread: u32,
+    /// What the person has to answer before the team goes on. The person writing back clears it.
+    pub waiting: Option<Waiting>,
+    /// When the lead last replied to the person, in milliseconds since 1970.
+    pub replied_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<Landing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +429,50 @@ pub enum Theme {
     System,
     Light,
     Dark,
+}
+
+/// Browser access through Playwright MCP: a global switch plus per-CLI switches.
+/// Defaults to off globally while keeping every CLI opted in so enabling the global switch activates all CLIs
+/// immediately without losing per-CLI choices when toggled off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserSettings {
+    pub enabled: bool,
+    pub claude: bool,
+    pub codex: bool,
+    pub antigravity: bool,
+    pub grok: bool,
+}
+
+impl Default for BrowserSettings {
+    fn default() -> Self {
+        Self { enabled: false, claude: true, codex: true, antigravity: true, grok: true }
+    }
+}
+
+impl BrowserSettings {
+    pub fn provider_enabled(&self, id: ProviderId) -> bool {
+        match id {
+            ProviderId::Claude => self.claude,
+            ProviderId::Codex => self.codex,
+            ProviderId::Antigravity => self.antigravity,
+            ProviderId::Grok => self.grok,
+        }
+    }
+
+    pub fn active_for(&self, id: ProviderId) -> bool {
+        self.enabled && self.provider_enabled(id)
+    }
+}
+
+/// When the reviewer checks work: once at completion on the unified diff, after each worker task, or off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewCadence {
+    #[default]
+    Completion,
+    PerWorker,
+    Off,
 }
 
 /// What the person set in Settings. A field that was never stored has its value from `default`.
@@ -353,12 +488,34 @@ pub struct Settings {
     pub access: Access,
     pub check_updates: bool,
     pub shortcuts: BTreeMap<String, Option<String>>,
-    /// The person's display name for chat messages and the top-right profile badge. Blank shows "You".
+    /// The person's display name for chat messages and their face at the foot of the rail. Blank shows "You".
     pub user_name: String,
     /// Saved horizontal width of the composer prompt box in logical pixels; None uses the default width.
     pub composer_width: Option<u32>,
     /// Saved horizontal width of the right-hand team panel in logical pixels; None uses the default width.
     pub panel_width: Option<u32>,
+    /// Saved width of the workstreams beside the folders in logical pixels; None uses the default width.
+    pub sidebar_width: Option<u32>,
+    /// The lead's context ring in the chat's corner.
+    pub show_context: bool,
+    /// Prevent idle system sleep while Umbratic is open.
+    pub keep_awake: bool,
+    /// Browser access through Playwright MCP, globally and per CLI.
+    pub browser: BrowserSettings,
+    /// Isolate workstreams and parallel workers in per-seat git worktrees.
+    pub worktrees: bool,
+    /// Relative paths or patterns of small local ignored files (such as `.env`) copied into fresh worktrees.
+    pub copy_ignored: Vec<String>,
+    /// When the reviewer runs: once at completion, after each worker task, or off.
+    pub review_cadence: ReviewCadence,
+    /// How isolated workstream changes are landed when a run finishes.
+    pub landing_mode: LandingMode,
+    /// Unlocks custom teams, access controls, context ring, and workspace settings.
+    pub expert: bool,
+    /// Starts a fresh background CLI session when starting an unrelated task in Team mode.
+    pub auto_new_topic: bool,
+    /// Also auto-resets background CLI sessions on unrelated tasks in Direct mode.
+    pub auto_new_topic_direct: bool,
 }
 
 impl Settings {
@@ -371,6 +528,8 @@ impl Settings {
     const MAX_COMPOSER_WIDTH: u32 = 1200;
     const MIN_PANEL_WIDTH: u32 = 260;
     const MAX_PANEL_WIDTH: u32 = 540;
+    const MIN_SIDEBAR_WIDTH: u32 = 200;
+    const MAX_SIDEBAR_WIDTH: u32 = 400;
 
     /// Says what is wrong with settings the interface sent, if anything is.
     pub fn check(&self) -> Result<(), String> {
@@ -393,9 +552,25 @@ impl Settings {
                 return Err(format!("Team panel width must be between {} and {} pixels.", Self::MIN_PANEL_WIDTH, Self::MAX_PANEL_WIDTH));
             }
         }
+        if let Some(width) = self.sidebar_width {
+            if !(Self::MIN_SIDEBAR_WIDTH..=Self::MAX_SIDEBAR_WIDTH).contains(&width) {
+                return Err(format!("The workstreams can be between {} and {} pixels wide.", Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH));
+            }
+        }
         let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
         if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
             return Err("Those shortcuts cannot be kept.".to_owned());
+        }
+        if self.copy_ignored.len() > 32
+            || self.copy_ignored.iter().any(|entry| {
+                entry.trim().is_empty()
+                    || entry.chars().count() > 120
+                    || entry.contains('\0')
+                    || entry.starts_with(['/', '\\'])
+                    || entry.split(['/', '\\']).any(|seg| seg == "..")
+            })
+        {
+            return Err("Local files to copy must be up to 32 relative paths inside the folder.".to_owned());
         }
         Ok(())
     }
@@ -414,6 +589,17 @@ impl Default for Settings {
             user_name: String::new(),
             composer_width: None,
             panel_width: None,
+            sidebar_width: None,
+            show_context: false,
+            keep_awake: false,
+            browser: BrowserSettings::default(),
+            worktrees: true,
+            copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
+            review_cadence: ReviewCadence::Completion,
+            landing_mode: LandingMode::default(),
+            expert: false,
+            auto_new_topic: true,
+            auto_new_topic_direct: false,
         }
     }
 }
@@ -425,6 +611,7 @@ pub struct Snapshot {
     pub workstreams: Vec<Workstream>,
     pub current: Option<String>,
     pub settings: Settings,
+    pub drafts: BTreeMap<String, String>,
     pub home: String,
     pub data: String,
     pub version: String,
@@ -461,6 +648,21 @@ impl From<&Agent> for Author {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachment {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageImage {
+    pub path: String,
+    pub media_type: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -473,6 +675,8 @@ pub struct Message {
     pub kind: MessageKind,
     pub main: bool,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<MessageImage>,
     pub verdict: Option<Verdict>,
     pub author: Option<Author>,
     pub at: i64,
@@ -562,7 +766,9 @@ pub fn agents(team: &TeamChoice, name: impl Fn(ProviderId) -> String) -> Vec<Age
         effort: seat.effort.clone(),
     };
     let mut all = vec![seat(LEAD.into(), Role::Lead, &team.lead)];
-    all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
-    all.extend(team.reviewer.iter().map(|reviewer| seat(REVIEWER.into(), Role::Reviewer, reviewer)));
+    if team.resolved_mode() != TeamMode::Direct {
+        all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
+        all.extend(team.reviewer.iter().map(|reviewer| seat(REVIEWER.into(), Role::Reviewer, reviewer)));
+    }
     all
 }

@@ -2,7 +2,7 @@ import {Platform} from 'react-native';
 
 /** Every colour the interface draws with, light and dark side by side. The light one is taken from the design's
  * screenshot: a white window, warm light grays for fills, near-black text. Everything is a gray but what has to be
- * told at a glance: a team at work, an answer not yet read, a verdict, a danger, a name in a text that stands for
+ * told at a glance: a workstream that waits on the person, an answer not yet read, a verdict, a danger, a name in a text that stands for
  * something (a file, a teammate, you), and each CLI's own face. */
 export const lightColors = {
   bg: '#ffffff',
@@ -35,10 +35,15 @@ export const lightColors = {
   ink: '#1f1f1d',
   onInk: '#ffffff',
   user: '#2b2b2b',
+  onUser: '#ffffff',
+  closeHover: '#c42b1c',
+  onCloseHover: '#ffffff',
   /** The dot of a team at work. */
-  working: '#e6ad1a',
-  /** The dot of a workstream with an answer not yet read. */
-  unread: '#58a8ee',
+  working: '#adada7',
+  /** The dot of a workstream with an answer not yet read: the blue of a link. */
+  unread: '#1f6dc4',
+  /** The dot of a workstream that waits on the person: a question to answer, or a run that stopped. */
+  waiting: '#e6ad1a',
   code: '#f4f4f1',
   /** A name in a text that stands for something: a file, a teammate, the person an answer is for. */
   link: '#1f6dc4',
@@ -47,7 +52,9 @@ export const lightColors = {
   danger: '#c2372c',
   dangerTint: '#fdf0ee',
   pass: '#2f8a4a',
+  passTint: '#2f8a4a1a',
   fail: '#b26b12',
+  failTint: '#b26b121c',
   shadow: '#000000',
   backdrop: '#00000033',
   /** A switch that is off. */
@@ -72,6 +79,11 @@ export const lightColors = {
   lineHighlightBorder: '#3b82d6',
   /** The logo is drawn in this colour. */
   logo: '#1d1d1b',
+  /** Discord-style role colours for member names in the Team panel, readable on `panel`. */
+  roleUser: '#1f6dc4',
+  roleLead: '#a85a0a',
+  roleWorker: '#237a42',
+  roleReviewer: '#8338a8',
 };
 
 export type Colors = typeof lightColors;
@@ -101,15 +113,21 @@ export const darkColors: Colors = {
   ink: '#f2f2f0',
   onInk: '#1c1c1e',
   user: '#4a4a4c',
-  working: '#f0c33c',
-  unread: '#74b9f5',
+  onUser: '#ffffff',
+  closeHover: '#c42b1c',
+  onCloseHover: '#ffffff',
+  working: '#7d7d7a',
+  unread: '#7db9f2',
+  waiting: '#f0c33c',
   code: '#ffffff0f',
   link: '#7db9f2',
   mention: '#7db9f233',
   danger: '#ff6f61',
   dangerTint: '#ff6f611f',
   pass: '#5cc27a',
+  passTint: '#5cc27a1f',
   fail: '#e3a54e',
+  failTint: '#e3a54e24',
   shadow: '#000000',
   backdrop: '#00000080',
   track: '#ffffff29',
@@ -128,7 +146,28 @@ export const darkColors: Colors = {
   lineHighlight: '#62a8ee24',
   lineHighlightBorder: '#62a8ee',
   logo: '#ffffff',
+  roleUser: '#73b3f2',
+  roleLead: '#eab354',
+  roleWorker: '#62c983',
+  roleReviewer: '#c993f2',
 };
+
+/** Fixed official brand colours for each CLI's mark, badge, and limit ring (unchanged across light and dark). */
+export const brandColors = {
+  claude: '#D97757',
+  antigravityRing: '#4285F4',
+  antigravityBase: '#3B82F6',
+  antigravityGreen: '#26C260',
+  antigravityYellow: '#FFDC2A',
+  antigravityRed: '#F54336',
+  codexStop0: '#4A4E62',
+  codexStop55: '#232531',
+  codexStop100: '#141620',
+  grok: '#000000',
+  badgeLight: '#ffffff',
+  badgeDark: '#000000',
+  onBrand: '#ffffff',
+} as const;
 
 /** What words are set in, for where it has to be named inside code. */
 export const sans = Platform.select({web: 'system-ui, -apple-system, sans-serif', windows: 'Segoe UI', default: 'System'});

@@ -4,10 +4,12 @@
 import {mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {delimiter, join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import ts from 'typescript';
 
 const directory = new URL('./', import.meta.url);
+const nodeModules = fileURLToPath(new URL('../../node_modules', import.meta.url));
 const names = readdirSync(directory).filter(name => name.endsWith('.test.mjs')).sort();
 if (!names.length) throw new Error('No interface tests were found.');
 const stage = mkdtempSync(join(tmpdir(), 'umbratic-app-tests-'));
@@ -30,7 +32,8 @@ try {
     writeFileSync(path, text);
     return path;
   });
-  const result = spawnSync(process.execPath, ['--test', ...tests], {stdio: 'inherit'});
+  const nodePath = process.env.NODE_PATH ? `${nodeModules}${delimiter}${process.env.NODE_PATH}` : nodeModules;
+  const result = spawnSync(process.execPath, ['--test', ...tests], {stdio: 'inherit', env: {...process.env, NODE_PATH: nodePath}});
   if (result.error) throw result.error;
   status = result.status ?? 1;
 } finally {
