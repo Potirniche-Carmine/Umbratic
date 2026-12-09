@@ -566,9 +566,11 @@ impl Engine {
                 .get(&(lead.provider, lead.model.clone()))
                 .copied()
                 .unwrap_or_else(|| providers::context_window_for(lead.provider, &lead.model, catalog));
-            let has_session = data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead.provider.as_str()))
-                || handoffs.contains_key(&stored.id);
-            if let Some(kept) = contexts.get(&stored.id) {
+            // A Direct agent on another model than its sessions are for has none: its first message starts one.
+            let away = stored.left_model.is_some();
+            let has_session = !away
+                && (data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead.provider.as_str())) || handoffs.contains_key(&stored.id));
+            if let Some(kept) = contexts.get(&stored.id).filter(|_| !away) {
                 if kept.provider == lead.provider {
                     let mut usage = kept.usage.clone();
                     if usage.window == 0 || kept.model != lead.model {
@@ -1036,6 +1038,7 @@ impl Engine {
                 let prev_mode = kept.resolved_mode();
                 let next_mode = team.resolved_mode();
                 let prev_model = self.seat_model(&kept.lead);
+                let left_model = self.store.workstream(&id)?.left_model;
                 let kept_repairable = kept.workers.is_empty() || prev_mode == TeamMode::Direct || (prev_mode == TeamMode::Auto && kept.customized);
                 match (prev_mode, next_mode) {
                     // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
@@ -1108,13 +1111,19 @@ impl Engine {
                     }
                 }
                 self.store.set_team(&id, &team)?;
-                // A Direct agent starts blank on another model, also one of the same CLI or one it was on before: the
-                // CLI sessions the workstream has kept are dropped. Another effort alone goes on in the same session.
-                let switched_model = prev_mode == TeamMode::Direct && next_mode == TeamMode::Direct && prev_model != self.seat_model(&team.lead);
-                if (prev_mode == TeamMode::Direct) != (next_mode == TeamMode::Direct) || switched_model {
+                if (prev_mode == TeamMode::Direct) != (next_mode == TeamMode::Direct) {
                     self.store.clear_sessions(&id)?;
                     held(&self.handoffs).remove(&id);
                     held(&self.contexts).remove(&id);
+                } else if next_mode == TeamMode::Direct {
+                    // A Direct agent starts blank on another model, also one of the same CLI or one it was on before.
+                    // The sessions kept are dropped with the first message it gets there (`run`): until then they
+                    // stay those of the model it left, and put back on that one it goes on in them. Another effort
+                    // alone is no other model.
+                    let model = |(provider, model): (ProviderId, String)| format!("{}:{model}", provider.as_str());
+                    let now = model(self.seat_model(&team.lead));
+                    let left = left_model.unwrap_or_else(|| model(prev_model));
+                    self.store.set_left_model(&id, (left != now).then_some(left.as_str()))?;
                 }
                 let workstream = self.single_workstream(&id)?;
                 self.emit("workstream", &workstream);
@@ -2339,6 +2348,12 @@ impl Engine {
             context
         };
 
+        // A Direct agent put on another model than its sessions are for starts blank with this message.
+        if context.team_mode == TeamMode::Direct && self.store.workstream(&context.workstream_id).is_ok_and(|kept| kept.left_model.is_some()) {
+            let _ = self.store.clear_sessions(&context.workstream_id);
+            held(&self.handoffs).remove(&context.workstream_id);
+            held(&self.contexts).remove(&context.workstream_id);
+        }
         // A Direct agent reads a message that opens with `/context` without the command, and with the chat's summary.
         let said = if context.team_mode == TeamMode::Direct { handoff::after_context_command(&request) } else { None };
         let mut run_handoff = self.prepare_run_session(&context, said.unwrap_or(&request), !images.is_empty(), said.is_some()).await;
@@ -2827,7 +2842,7 @@ impl Engine {
         let settings = self.settings()?;
         let team_agents = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
         let lead = team_agents[0].clone();
-        let Some((session, _)) = self.store.session(id, LEAD, lead.provider)? else {
+        let Some((session, _)) = self.store.session(id, LEAD, lead.provider)?.filter(|_| stored.left_model.is_none()) else {
             return Err("There is no active lead session to compact yet.".to_owned());
         };
 

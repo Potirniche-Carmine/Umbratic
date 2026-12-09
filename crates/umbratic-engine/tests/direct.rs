@@ -291,6 +291,44 @@ async fn a_model_switch_starts_blank(engine: &Arc<Engine>, folder_id: &str, stat
     assert!(!brought.prompt.contains("Adjusted dark palette contrast tokens."));
 }
 
+/// Put on another model and back with nothing sent there, a Direct agent goes on in its session: the sessions are
+/// dropped by the first message another model gets.
+async fn a_switch_back_before_a_message_goes_on(engine: &Arc<Engine>, folder_id: &str, state: &Path) {
+    let ws = create_direct(engine, folder_id, "Back").await;
+    let first = turn(engine, state, &ws, ANALYZE).await;
+    assert_eq!((first.provider.as_str(), first.resumed), ("claude", false));
+
+    // On another CLI, then on another model of its own: neither has a session, and its own is not offered there.
+    let on_codex = direct_on(engine, &ws, "codex", "gpt-stand-in", "low").await;
+    assert_eq!(on_codex["context"]["hasSession"], false);
+    let on_fable = direct_on(engine, &ws, "claude", "fable", "default").await;
+    assert_eq!(on_fable["context"]["hasSession"], false);
+    let refused = engine.call("workstreams.compact", &json!({"id": ws})).await.unwrap_err();
+    assert_eq!(refused, "There is no active lead session to compact yet.");
+
+    // Back on the model it left, at another effort: the session is there, and the next message goes on in it.
+    let back = direct_on(engine, &ws, "claude", "opus", "high").await;
+    assert_eq!(back["context"]["hasSession"], true);
+    let same = turn(engine, state, &ws, "Carry on with the analysis").await;
+    assert_eq!((same.model.as_str(), same.resumed), ("opus", true));
+    assert_eq!(same.session, first.session);
+    assert!(!carries_summary(&same));
+
+    // Through two models to a third, with a message only there: that message starts blank.
+    direct_on(engine, &ws, "claude", "fable", "default").await;
+    direct_on(engine, &ws, "codex", "gpt-stand-in", "low").await;
+    let codex = turn(engine, state, &ws, IMPLEMENT).await;
+    assert_eq!((codex.provider.as_str(), codex.resumed), ("codex", false));
+    assert!(!carries_summary(&codex));
+
+    // And the model it left starts blank too, once another one was written to.
+    let again = direct_on(engine, &ws, "claude", "opus", "high").await;
+    assert_eq!(again["context"]["hasSession"], false);
+    let anew = turn(engine, state, &ws, SUMMARIZE).await;
+    assert_eq!((anew.provider.as_str(), anew.resumed), ("claude", false));
+    assert_ne!(anew.session, first.session);
+}
+
 /// With `bringChatOnSwitch` on, the first message after a switch carries the summary, and only that one.
 async fn the_setting_brings_the_chat_on_a_switch(engine: &Arc<Engine>, folder_id: &str, state: &Path) {
     let ws = create_direct(engine, folder_id, "Setting").await;
@@ -526,6 +564,7 @@ async fn direct_mode_blank_switch_context_and_topic_continuity_end_to_end() {
 
     // 2. A model switch starts blank, and the chat comes along only when asked for.
     a_model_switch_starts_blank(&engine, &folder_id, &state).await;
+    a_switch_back_before_a_message_goes_on(&engine, &folder_id, &state).await;
     the_setting_brings_the_chat_on_a_switch(&engine, &folder_id, &state).await;
     context_command_brings_the_chat(&engine, &folder_id, &state).await;
     context_command_is_read_while_the_agent_works(&engine, &folder_id, &state).await;
