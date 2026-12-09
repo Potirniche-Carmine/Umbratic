@@ -318,7 +318,7 @@ void UmbraticWindowModule::SaveImage(std::string uriOrPath, std::string suggeste
       return;
     }
     com_ptr<IShellItem> item;
-    if (FAILED(dialog->GetResult(&item))) {
+    if (FAILED(dialog->GetResult(item.put()))) {
       promise.Resolve(false);
       return;
     }
