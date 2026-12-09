@@ -1046,6 +1046,7 @@ pub fn ensure_claude_mcp_config(data_dir: &Path, browser: bool, umbratic: bool) 
 }
 
 /// One turn of one agent.
+#[derive(Clone, Copy)]
 pub struct Turn<'a> {
     pub provider: ProviderId,
     pub model: &'a str,

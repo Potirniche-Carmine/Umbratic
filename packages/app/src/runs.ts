@@ -47,13 +47,17 @@ export function subAgents(run: Run): string[] {
   return out;
 }
 
-/** One sub-agent's thread in a run: what it was handed, what it said, and what was said back to it. */
+/** One sub-agent's thread in a run: what it was handed, what it said, what was said back to it, and what the person
+ * wrote to it in the chat. */
 export function thread(run: Run, handle: string): Message[] {
   const out: Message[] = [];
   const messages = run.messages;
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
-    if (message.main) continue;
+    if (message.main) {
+      if (message.from === 'user' && led(handle) && message.to[0] === handle) out.push(message);
+      continue;
+    }
     if (message.from === handle || (message.to.length === 1 ? message.to[0] === handle : message.to.includes(handle))) {
       out.push(message);
     }

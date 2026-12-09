@@ -233,6 +233,32 @@ test('a Direct agent\'s work is its own steps with the lines about its subagents
   assert.deepEqual(workRows([], [], 0, null), []);
 });
 
+test('what the person writes to a subagent in the chat is part of that subagent\'s thread', () => {
+  const list = [
+    message('d', 'user', ['lead'], 'message', true),
+    message('d', 'lead', ['subagent-1'], 'task', false),
+    message('d', 'lead', ['subagent-2'], 'task', false),
+    message('d', 'user', ['subagent-2'], 'message', true),
+    message('d', 'subagent-2', ['lead'], 'report', false),
+    message('d', 'lead', ['user'], 'message', true),
+  ];
+  const [run] = groupRuns(list);
+  const ids = messages => messages.map(item => item.id);
+  assert.deepEqual(ids(thread(run, 'subagent-2')), [list[2].id, list[3].id, list[4].id]);
+  assert.deepEqual(ids(thread(run, 'subagent-1')), [list[1].id]);
+  assert.deepEqual(caption(list[3], 'subagent-2'), {text: 'You to Subagent 2', tone: 'plain'});
+  // It is still a message of the chat, and what the person wrote to the agent itself is in no thread.
+  assert.deepEqual(ids(timeline(run).filter(moment => moment.type === 'message').map(moment => moment.message)), [list[0].id, list[3].id, list[5].id]);
+  assert.deepEqual(subAgents(run), ['subagent-1', 'subagent-2']);
+  assert.deepEqual(thread(run, 'lead').filter(item => item.main), []);
+  // In its log the message stands between the turn it was written during and the turn that read it.
+  const did = (id, after) => ({id, workstreamId: 'w1', runId: 'd', handle: 'subagent-2', after, kind: 'tool', body: `step ${id}`, detail: null, at: id});
+  const log = agentLog(run, 'subagent-2', [did(1, list[2].seq), did(2, list[3].seq)]);
+  assert.deepEqual(log.map(item => (item.type === 'message' ? item.message.id : item.steps.map(step => step.body))), [
+    list[2].id, ['step 1'], list[3].id, ['step 2'], list[4].id,
+  ]);
+});
+
 test('how long work took reads in the two largest units that say it', () => {
   assert.equal(took(0), '1s');
   assert.equal(took(41_600), '42s');

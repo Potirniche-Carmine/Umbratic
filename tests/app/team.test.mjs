@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, modelLabel, roleLabel, seatOn, seatOnModel, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, roleLabel, seatOn, seatOnModel, subagentsAtWork, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
@@ -131,4 +131,32 @@ test('agentStatus abstracts raw tool notes into clean workflow states', () => {
   assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'error', 'Stopped.', {main: true})], {}, false, null), {text: 'Stopped', active: false});
   assert.equal(roleLabel('subagent-1'), 'Subagent 1');
   assert.equal(roleLabel('subagent-12'), 'Subagent 12');
+});
+
+test('the subagents at work are the ones the message box offers to write to', () => {
+  const grok = {name: 'Grok Build', role: 'worker', provider: 'grok', model: 'grok-4.7'};
+  const doing = (handle, working, author) => ({workstreamId: 'w1', handle, working, note: '', ...(author ? {author} : null)});
+  const atWork = subagentsAtWork({
+    lead: doing('lead', true),
+    'subagent-10': doing('subagent-10', true, grok),
+    'subagent-2': doing('subagent-2', true, {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt-6.2-sol'}),
+    'subagent-1': doing('subagent-1', false, grok),
+    'worker-1': doing('worker-1', true),
+    'subagent-3': doing('subagent-3', true),
+  }, providers);
+  // In the order they were started, each by the model it runs on; one whose model is not known yet by its number.
+  assert.deepEqual(atWork, [
+    {handle: 'subagent-2', number: '2', provider: 'codex', name: 'GPT-6.2 Sol'},
+    {handle: 'subagent-3', number: '3', provider: null, name: 'Subagent 3'},
+    {handle: 'subagent-10', number: '10', provider: 'grok', name: 'Grok 4.7'},
+  ]);
+  assert.deepEqual(subagentsAtWork({}, providers), []);
+  // What is typed after the @ narrows them by handle, number or model name.
+  const handles = typed => mentionsFor(atWork, typed).map(item => item.handle);
+  assert.deepEqual(handles(''), ['subagent-2', 'subagent-3', 'subagent-10']);
+  assert.deepEqual(handles('Sub'), ['subagent-2', 'subagent-3', 'subagent-10']);
+  assert.deepEqual(handles('subagent-1'), ['subagent-10']);
+  assert.deepEqual(handles('3'), ['subagent-3']);
+  assert.deepEqual(handles('gro'), ['subagent-10']);
+  assert.deepEqual(handles('nobody'), []);
 });

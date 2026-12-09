@@ -28,7 +28,7 @@ import {Sidebar, SIDEBAR_WIDTH, StatusDot} from './Sidebar';
 import {applyDropToSplit, clampSplitRatio, closeSplitPane, DEFAULT_SPLIT_RATIO, dropSideForPoint, pickSplitTarget, type Pane, type SplitRect, type SplitSide} from './split';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
-import {teamMode} from './team';
+import {subagentsAtWork, teamMode} from './team';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type Actions, type EngineProps} from './useEngine';
@@ -197,6 +197,10 @@ const ChatPane = memo(function ChatPane({
   const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
   const direct = teamMode(workstream.team) === 'direct';
   const stateDot = dot(workstream);
+  // The subagents at work, the same list for as long as they are the same ones: what each is doing changes all the time.
+  const atWork = subagentsAtWork(activity, providers);
+  const atWorkKey = atWork.map(item => `${item.handle} ${item.provider} ${item.name}`).join('\n');
+  const mentions = useMemo(() => atWork, [atWorkKey]);
 
   const activate = useCallback(() => onActivate(pane), [onActivate, pane]);
   const closePane = useCallback(() => onClosePane(pane), [onClosePane, pane]);
@@ -243,7 +247,7 @@ const ChatPane = memo(function ChatPane({
     <Composer ref={composerRef} key={wsId} workstream={workstream} context={context} providers={providers}
       sendWithEnter={settings.sendWithEnter} autoFocus={autoFocus}
       savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
-      tips={tips} leadActions={leadActions} onEnsureLeadActions={ensureLeadActions}
+      tips={tips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={ensureLeadActions}
       onSend={send} onStop={stop} onSetTeam={setTeam} onTeamEditor={teamEditor} onFocus={activate}
       expert={settings.expert}
       teamError={active ? teamError : null} onClearTeamError={onClearTeamError}

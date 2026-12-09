@@ -527,14 +527,17 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
             work.before = message.seq;
             work.ms = message.at - since;
           }
-          const last = blocks[blocks.length - 1];
+          // In Direct mode what the person writes while the agent works goes above that work, which stays one piece
+          // and is timed from where it began.
+          const at = direct && message.from === 'user' && open() ? blocks.length - 1 : blocks.length;
+          const last = blocks[at - 1];
           const parsedQuestion = message.author && message.kind === 'message' ? cachedQuestion(message.body) : null;
           before = {type: 'message', key: message.id, message, runId: run.id, asked: parsedQuestion, answer: null,
             head: !(last?.type === 'message' && last.message.from === message.from)};
-          blocks.push(before);
+          blocks.splice(at, 0, before);
           asked = !!parsedQuestion;
           if (message.from !== 'user') after = message.seq;
-          since = message.at;
+          if (at === blocks.length - 1) since = message.at;
         } else {
           const steps = open();
           if (steps) steps.steps.push(moment);

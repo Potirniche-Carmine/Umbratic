@@ -37,6 +37,32 @@ export function roleLabel(handle: string): string {
   return handle;
 }
 
+/** A Direct agent's subagent, by its handle: `subagent-2` is number 2. */
+export const SUBAGENT = /^subagent-(\d+)$/;
+
+/** A subagent the person can write to from the message box. */
+export type Mention = {handle: string; provider: ProviderId | null; name: string; number: string};
+
+/** The subagents at work, in the order they were started: what opens with the handle of one is written to it. */
+export function subagentsAtWork(activity: Record<string, Activity>, providers: Provider[]): Mention[] {
+  const out: Mention[] = [];
+  for (const doing of Object.values(activity)) {
+    const number = doing.working ? SUBAGENT.exec(doing.handle)?.[1] : undefined;
+    if (!number) continue;
+    out.push({
+      handle: doing.handle, number, provider: doing.author?.provider ?? null,
+      name: doing.author ? authorModelName(doing.author, doing.handle, [], providers) : roleLabel(doing.handle),
+    });
+  }
+  return out.sort((a, b) => Number(a.number) - Number(b.number));
+}
+
+/** Those of `mentions` an unfinished `@name` could still become: by handle, by number, or by the model's name. */
+export function mentionsFor(mentions: Mention[], typed: string): Mention[] {
+  const query = typed.toLowerCase();
+  return query ? mentions.filter(item => item.handle.includes(query) || item.name.toLowerCase().includes(query)) : mentions;
+}
+
 /** The same tag for a message's author, which keeps only the role: workers are told apart by the handle. */
 export function authorLabel(author: Author, handle: string): string {
   return author.role === 'worker' ? roleLabel(handle) : author.role === 'reviewer' ? 'Reviewer' : 'Lead';

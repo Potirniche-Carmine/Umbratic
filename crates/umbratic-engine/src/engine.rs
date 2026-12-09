@@ -225,6 +225,9 @@ struct Run {
     /// What the person wrote while the team was at work: wakes the lead immediately while waiting on workers,
     /// or feeds into the lead's next turn if the lead is already mid-turn.
     waiting: Vec<(String, Vec<MessageImage>)>,
+    /// What the person wrote to a Direct agent's subagent, by its handle, for the subagent's next turn. A handle is
+    /// here only while its subagent can still read what is put under it.
+    asked: HashMap<String, Vec<(String, Vec<MessageImage>)>>,
     /// Wakes the run loop immediately when the person sends a steering message while workers are running.
     steer: Arc<Notify>,
     /// Signals deterministic cancellation so Stop interrupts active turns and worker JoinSets promptly.
@@ -1690,11 +1693,22 @@ impl Engine {
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(workstream_id) {
-            // The team is at work: wake the lead immediately if it is waiting on teammates, else feed its next turn.
+            // The team is at work. What opens with the handle of a subagent at work is for that subagent's next turn;
+            // anything else wakes the lead immediately if it is waiting on teammates, else feeds its next turn.
             Some(run) => {
-                let message = self.store.post(written(workstream_id, &run.id, body, images.clone()))?;
-                run.waiting.push((body.to_owned(), images));
-                run.steer.notify_one();
+                let mut draft = written(workstream_id, &run.id, body, images.clone());
+                let subagent = team::addressed(body).filter(|handle| run.asked.contains_key(handle));
+                if let Some(handle) = &subagent {
+                    draft.to = vec![handle.clone()];
+                }
+                let message = self.store.post(draft)?;
+                match subagent.and_then(|handle| run.asked.get_mut(&handle)) {
+                    Some(inbox) => inbox.push((body.to_owned(), images)),
+                    None => {
+                        run.waiting.push((body.to_owned(), images));
+                        run.steer.notify_one();
+                    }
+                }
                 message
             }
             None => {
@@ -1731,7 +1745,7 @@ impl Engine {
                 let steer = Arc::new(Notify::new());
                 let cancel = Arc::new(Notify::new());
                 let task = tokio::spawn(self.clone().run(context, body.to_owned(), images, steer.clone(), cancel.clone()));
-                runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new(), steer, cancel });
+                runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new(), asked: HashMap::new(), steer, cancel });
                 message
             }
         };
@@ -1808,6 +1822,20 @@ impl Engine {
             held(&self.bridge_grants).retain(|_, grant| grant.context.workstream_id != workstream_id);
         }
         waiting
+    }
+
+    /// What the person wrote to a subagent since it last looked. With nothing there it stops listening: what is
+    /// written to it from then on is the lead's to read.
+    fn asked(&self, workstream_id: &str, run_id: &str, handle: &str) -> Vec<(String, Vec<MessageImage>)> {
+        let mut runs = held(&self.runs);
+        let Some(run) = runs.get_mut(workstream_id).filter(|run| run.id == run_id) else { return Vec::new() };
+        match run.asked.get_mut(handle) {
+            Some(inbox) if !inbox.is_empty() => std::mem::take(inbox),
+            _ => {
+                run.asked.remove(handle);
+                Vec::new()
+            }
+        }
     }
 
     fn has_waiting(&self, workstream_id: &str) -> bool {
@@ -3467,6 +3495,25 @@ impl Engine {
         crate::mcp::BridgeResponse { ok, text }
     }
 
+    /// One turn of a subagent, with what it does kept in its log. It ends when the run is stopped.
+    async fn subagent_turn(&self, context: &Context, agent: &Agent, turn: Turn<'_>, cancel: &Notify) -> Answer<providers::Reply> {
+        let after = self.store.newest(&context.workstream_id).unwrap_or(0);
+        tokio::select! {
+            biased;
+            _ = cancel.notified() => Err("Stopped before finishing.".to_owned()),
+            outcome = providers::run(self.paths(), turn, |heard| match heard {
+                Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
+                Heard::Did(did) => {
+                    if let Ok(step) = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, after, did.kind, &did.body, did.detail.as_deref()) {
+                        self.emit_step(&step);
+                    }
+                }
+                Heard::Limits(limits) => self.limits(agent.provider, limits, false),
+                Heard::Usage(_) => {}
+            }) => outcome,
+        }
+    }
+
     async fn run_mcp_subagent(
         self: Arc<Self>,
         context: Arc<Context>,
@@ -3486,6 +3533,25 @@ impl Engine {
                 self.engine.doing(self.ws_id, self.handle, None);
             }
         }
+        /// Where the person can write to the subagent, for as long as it works. What it has not read when it ends
+        /// is the lead's to read.
+        struct AskedGuard<'a> {
+            engine: &'a Engine,
+            ws_id: &'a str,
+            run_id: &'a str,
+            handle: &'a str,
+        }
+        impl Drop for AskedGuard<'_> {
+            fn drop(&mut self) {
+                let mut runs = held(&self.engine.runs);
+                let Some(run) = runs.get_mut(self.ws_id).filter(|run| run.id == self.run_id) else { return };
+                let unread = run.asked.remove(self.handle).unwrap_or_default();
+                if !unread.is_empty() {
+                    run.waiting.extend(unread);
+                    run.steer.notify_one();
+                }
+            }
+        }
 
         let label = spec
             .label
@@ -3502,6 +3568,16 @@ impl Engine {
         let _doing_guard = DoingGuard {
             engine: &self,
             ws_id: &context.workstream_id,
+            handle: &agent.handle,
+        };
+        // It can be written to from before it is shown at work, so whoever sees it working can already write to it.
+        if let Some(run) = held(&self.runs).get_mut(&context.workstream_id).filter(|run| run.id == context.run_id) {
+            run.asked.insert(agent.handle.clone(), Vec::new());
+        }
+        let _asked_guard = AskedGuard {
+            engine: &self,
+            ws_id: &context.workstream_id,
+            run_id: &context.run_id,
             handle: &agent.handle,
         };
         let starting_note = label.as_ref().map(|label| format!("Working on {label}…")).unwrap_or_default();
@@ -3533,8 +3609,8 @@ impl Engine {
             }
         }
 
-        let after = self.store.newest(&context.workstream_id).unwrap_or(0);
-        let turn = Turn {
+        // Its first turn. Those after it differ only in the session they continue and what they are told.
+        let first = Turn {
             provider: agent.provider,
             model: &agent.model,
             effort: &agent.effort,
@@ -3552,24 +3628,7 @@ impl Engine {
             self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
             return SubagentOutcome::err(&agent, label.as_deref(), &error);
         }
-        let reply = tokio::select! {
-            biased;
-            _ = cancel.notified() => {
-                let error = "Stopped before finishing.".to_owned();
-                self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
-                return SubagentOutcome::err(&agent, label.as_deref(), &error);
-            }
-            outcome = providers::run(self.paths(), turn, |heard| match heard {
-                Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
-                Heard::Did(did) => {
-                    if let Ok(step) = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, after, did.kind, &did.body, did.detail.as_deref()) {
-                        self.emit_step(&step);
-                    }
-                }
-                Heard::Limits(limits) => self.limits(agent.provider, limits, false),
-                Heard::Usage(_) => {}
-            }) => outcome,
-        };
+        let reply = self.subagent_turn(&context, &agent, first, &cancel).await;
 
         let reply = match reply {
             Ok(reply) => reply,
@@ -3595,6 +3654,29 @@ impl Engine {
         let mut final_report = reply.text;
         let mut sub_session = reply.session;
         let mut merge_note = "workspace shared".to_owned();
+
+        // What the person wrote to it meanwhile is its next turn, in the same session, until there is no more: its
+        // report to the lead says what was asked of it and what it did about it.
+        loop {
+            let written = self.asked(&context.workstream_id, &context.run_id, &agent.handle);
+            if written.is_empty() {
+                break;
+            }
+            let (bodies, images) = split_waiting(written);
+            let asked = bodies.join("\n\n");
+            let prompt = team::subagent_followup_prompt(&bodies);
+            let next = Turn { session: sub_session.as_deref(), prompt: &prompt, images: &images, ..first };
+            match self.subagent_turn(&context, &agent, next, &cancel).await {
+                Ok(reply) => {
+                    sub_session = reply.session.or(sub_session);
+                    final_report.push_str(&format!("\n\n[Note: the person wrote to {} while it worked: {asked}]\n\n{}", agent.handle, reply.text));
+                }
+                Err(error) => {
+                    final_report.push_str(&format!("\n\n[Note: the person wrote to {} while it worked, which it could not act on ({error}): {asked}]", agent.handle));
+                    break;
+                }
+            }
+        }
 
         if let (Some(wt), Some(w_dir)) = (&context.worktree, &seat_dir) {
             if access == Access::Read {
@@ -3640,37 +3722,8 @@ impl Engine {
                                     let _ = self.store.set_seat_state(&context.workstream_id, &agent.handle, SeatState::Dirty, None);
                                     if attempt < 2 {
                                         let conflict_prompt = team::conflict_prompt(&files);
-                                        let retry_after = self.store.newest(&context.workstream_id).unwrap_or(0);
-                                        let resolution = tokio::select! {
-                                            biased;
-                                            _ = cancel.notified() => Err("Stopped before finishing conflict resolution.".to_owned()),
-                                            outcome = providers::run(
-                                                self.paths(),
-                                                Turn {
-                                                    provider: agent.provider,
-                                                    model: &agent.model,
-                                                    effort: &agent.effort,
-                                                    access,
-                                                    folder: &cwd,
-                                                    session: sub_session.as_deref(),
-                                                    prompt: &conflict_prompt,
-                                                    images: &[],
-                                                    browser,
-                                                    browser_mcp_config: claude_mcp.as_deref(),
-                                                    bridge: None,
-                                                },
-                                                |heard| match heard {
-                                                    Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
-                                                    Heard::Did(did) => {
-                                                        if let Ok(step) = self.store.add_step(&context.workstream_id, &context.run_id, &agent.handle, retry_after, did.kind, &did.body, did.detail.as_deref()) {
-                                                            self.emit_step(&step);
-                                                        }
-                                                    }
-                                                    Heard::Limits(limits) => self.limits(agent.provider, limits, false),
-                                                    Heard::Usage(_) => {}
-                                                },
-                                            ) => outcome,
-                                        };
+                                        let next = Turn { session: sub_session.as_deref(), prompt: &conflict_prompt, ..first };
+                                        let resolution = self.subagent_turn(&context, &agent, next, &cancel).await;
                                         match resolution {
                                             Ok(reply) => {
                                                 sub_session = reply.session.or(sub_session);
@@ -4605,6 +4658,47 @@ mod tests {
         assert_ne!(in_folder[0]["id"], first_id);
     }
 
+    /// What opens with the handle of a subagent at work is that subagent's to read, once; anything else is the lead's.
+    #[tokio::test]
+    async fn a_message_that_opens_with_a_working_subagents_handle_is_for_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&scratch.path().join("data"), false).unwrap();
+        engine.ready().await;
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+        held(&engine.runs).insert(
+            id.clone(),
+            super::Run {
+                id: "r1".to_owned(),
+                task: tokio::spawn(async {}),
+                waiting: Vec::new(),
+                asked: [("subagent-1".to_owned(), Vec::new())].into(),
+                steer: std::sync::Arc::new(tokio::sync::Notify::new()),
+                cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+
+        let to_it = engine.send(&id, "@Subagent-1, use blue instead", &[]).unwrap();
+        assert_eq!(to_it.to, ["subagent-1"]);
+        assert!(to_it.main);
+        // One that is not at work, and one that is only spoken of, leave the message with the lead.
+        assert_eq!(engine.send(&id, "@subagent-2 use red", &[]).unwrap().to, ["lead"]);
+        assert_eq!(engine.send(&id, "What is @subagent-1 doing?", &[]).unwrap().to, ["lead"]);
+        assert_eq!(held(&engine.runs)[&id].waiting.len(), 2);
+
+        // Another run's subagent of the same name reads nothing of it.
+        assert!(engine.asked(&id, "r0", "subagent-1").is_empty());
+        let read = engine.asked(&id, "r1", "subagent-1");
+        assert_eq!(read.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["@Subagent-1, use blue instead"]);
+        // With nothing more to read it stops listening: the next one is the lead's.
+        assert!(engine.asked(&id, "r1", "subagent-1").is_empty());
+        assert_eq!(engine.send(&id, "@subagent-1 and add a test", &[]).unwrap().to, ["lead"]);
+        assert_eq!(held(&engine.runs)[&id].waiting.len(), 3);
+    }
+
     #[tokio::test]
     async fn set_team_refuses_active_run_and_allows_after_run_ends() {
         let scratch = tempfile::tempdir().unwrap();
@@ -4673,6 +4767,7 @@ mod tests {
                 id: "r1".to_owned(),
                 task,
                 waiting: Vec::new(),
+                asked: Default::default(),
                 steer: std::sync::Arc::new(tokio::sync::Notify::new()),
                 cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
@@ -4740,7 +4835,7 @@ mod tests {
         let handle = tokio::spawn(async move { wait.notified().await });
         held(&engine.runs).insert(
             id.clone(),
-            super::Run { id: "run-1".to_owned(), task: handle, waiting: Vec::new(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
+            super::Run { id: "run-1".to_owned(), task: handle, waiting: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
         );
         let refused = engine
             .call(
@@ -4915,7 +5010,7 @@ mod tests {
         let handle = tokio::spawn(async move { waiting.notified().await });
         held(&engine.runs).insert(
             ws2.clone(),
-            super::Run { id: "run-iso".to_owned(), task: handle, waiting: Vec::new(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
+            super::Run { id: "run-iso".to_owned(), task: handle, waiting: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
         );
         let no_wt = engine.call("settings.set", &json!({"worktrees": false})).await.unwrap();
         assert_eq!(no_wt["worktrees"], false);

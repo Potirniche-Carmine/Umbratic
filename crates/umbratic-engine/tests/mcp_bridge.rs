@@ -89,9 +89,22 @@ case "$1" in
 esac
 echo "codex $*" >> "$UMBRATIC_STAND_IN/calls.log"
 prompt=$(cat)
-printf 'port=%s\ntoken=%s\n' "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" > "$UMBRATIC_STAND_IN/subagent_codex.env"
-printf 'codex subagent wrote this\n' > codex_note.txt
-reply='Codex created codex_note.txt.'
+case " $* " in
+  *' resume '*)
+    # Its next turn, in the session of its first: what the person wrote to it meanwhile.
+    printf '%s' "$prompt" > "$UMBRATIC_STAND_IN/codex_followup.prompt"
+    printf 'codex subagent wrote this too\n' > codex_second.txt
+    reply='Codex created codex_second.txt.'
+    ;;
+  *)
+    printf 'port=%s\ntoken=%s\n' "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" > "$UMBRATIC_STAND_IN/subagent_codex.env"
+    printf 'codex subagent wrote this\n' > codex_note.txt
+    # It stays at work until the test has written to it.
+    waited=0
+    while [ ! -e "$UMBRATIC_STAND_IN/codex_go" ] && [ "$waited" -lt 400 ]; do sleep 0.05; waited=$((waited + 1)); done
+    reply='Codex created codex_note.txt.'
+    ;;
+esac
 printf '{"type":"thread.started","thread_id":"codex-%s"}\n' "$$"
 printf '{"type":"turn.started"}\n'
 printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"%s"}}\n' "$reply"
@@ -248,11 +261,29 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
         json!({"workstreamId": ws_id, "body": "Coordinate parallel grok, codex, and read-only claude subagents"}),
     )
     .await;
+
+    // While the Codex subagent is at work the person writes to it: that is its next turn, not the lead's.
+    let mut codex_at_work = false;
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let opened = ask(&engine, "workstreams.open", json!({"id": ws_id})).await;
+        codex_at_work = opened["activity"].as_array().unwrap().iter().any(|doing| doing["handle"] == "subagent-2" && doing["working"] == true);
+        if codex_at_work {
+            break;
+        }
+    }
+    assert!(codex_at_work, "the Codex subagent never started");
+    let written = ask(&engine, "send", json!({"workstreamId": ws_id, "body": "@subagent-2 Also create codex_second.txt"})).await;
+    assert_eq!(written["to"], json!(["subagent-2"]));
+    assert_eq!(written["main"], true);
+    std::fs::write(state.join("codex_go"), "").unwrap();
+
     let finished = wait_workstream_idle(&engine, &ws_id).await;
 
     // 1. Verify Landing card reflects merged changes from grok & codex while user's main folder stays clean.
     assert_eq!(finished["landing"]["status"], "ready");
-    assert!(finished["landing"]["filesChanged"].as_u64().unwrap() >= 2);
+    assert!(finished["landing"]["filesChanged"].as_u64().unwrap() >= 3);
+    assert!(!repo.join("codex_second.txt").exists());
     assert!(!repo.join("grok_note.txt").exists());
     assert!(!repo.join("codex_note.txt").exists());
     assert!(!repo.join("should_not_merge.txt").exists());
@@ -329,6 +360,25 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
         assert_eq!(report["author"]["provider"], provider);
         assert_eq!(report["main"], false);
     }
+
+    // What the person wrote to the Codex subagent was its next turn, in the session of its first: its report, and
+    // so what the lead was given, says what was asked and what it did about it. The lead had no turn of its own for it.
+    let followup = std::fs::read_to_string(state.join("codex_followup.prompt")).unwrap();
+    assert!(followup.contains("the person wrote to you directly"), "{followup}");
+    assert!(followup.contains("@subagent-2 Also create codex_second.txt"), "{followup}");
+    let codex_report = messages.iter().find(|m| m["kind"] == "report" && m["from"] == "subagent-2").unwrap()["body"].as_str().unwrap();
+    assert!(
+        codex_report.contains("[Note: the person wrote to subagent-2 while it worked: @subagent-2 Also create codex_second.txt]"),
+        "{codex_report}"
+    );
+    assert!(codex_report.starts_with("Codex created codex_note.txt."), "{codex_report}");
+    assert!(codex_report.ends_with("Codex created codex_second.txt."), "{codex_report}");
+    assert!(spawn_summary.contains("Codex created codex_second.txt."), "{spawn_summary}");
+    let calls = std::fs::read_to_string(state.join("calls.log")).unwrap();
+    let turns_of = |cli: &str| calls.lines().filter(|line| line.starts_with(cli)).count();
+    assert_eq!(turns_of("codex "), 2, "{calls}");
+    assert!(calls.lines().any(|line| line.starts_with("codex ") && line.contains(" resume codex-")), "{calls}");
+    assert_eq!(turns_of("claude "), 2, "{calls}");
 
     // 7. Verify bridge token is revoked immediately once the Direct run completes.
     let revoked_replies = run_bridge_cli(

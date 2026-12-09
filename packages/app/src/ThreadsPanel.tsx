@@ -12,7 +12,7 @@ import {Markdown} from './Markdown';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step, TeamMode} from './protocol';
 import {agentLog, caption, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
-import {agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
+import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 import {Did, useSteps, type StepsSource} from './Work';
 
@@ -353,7 +353,6 @@ const RosterMember = memo(function RosterMember({handle, role, provider, display
  * The team, grouped by role in Discord style: the person, the lead, the workers, and the reviewer. The subagents a
  * Direct agent started in its latest run follow it, each from the moment it is handed its task.
  */
-const SUBAGENT = /^subagent-(\d+)$/;
 
 const RosterView = memo(function RosterView({userName, agents, providers, direct, latestRun, activity, seen, working, leadWait, paused, onSelectAgent, onClose}: {
   userName?: string; agents: Agent[]; providers: Provider[]; direct?: boolean; latestRun: Run | null; activity: Record<string, Activity>; seen: Record<string, Activity>;
