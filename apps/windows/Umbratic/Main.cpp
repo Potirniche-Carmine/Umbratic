@@ -380,6 +380,37 @@ static void LayoutIsland(HWND window) {
   LayoutDragRegion(window);
 }
 
+static std::filesystem::path PlacementFile() {
+  return std::filesystem::path(to_hstring(umbratic::windows::DataDirectory()).c_str()) / L"window-placement.bin";
+}
+
+static void SavePlacement(HWND window) {
+  WINDOWPLACEMENT placement{sizeof(placement)};
+  if (!GetWindowPlacement(window, &placement)) return;
+  try {
+    std::ofstream file(PlacementFile(), std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<char const*>(&placement), sizeof(placement));
+  } catch (...) {}
+}
+
+// Puts the window where it was when it last closed and returns how to show it, or `show` when there is nothing to restore.
+static int RestorePlacement(HWND window, int show) {
+  WINDOWPLACEMENT placement{};
+  try {
+    std::ifstream file(PlacementFile(), std::ios::binary);
+    if (!file.read(reinterpret_cast<char*>(&placement), sizeof(placement))) return show;
+  } catch (...) { return show; }
+  if (placement.length != sizeof(placement)) return show;
+  // Skip a spot on a monitor that is no longer there.
+  if (!MonitorFromRect(&placement.rcNormalPosition, MONITOR_DEFAULTTONULL)) return show;
+  bool maximized = placement.showCmd == SW_SHOWMAXIMIZED || (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED));
+  placement.showCmd = SW_HIDE;
+  placement.flags = 0;
+  if (!SetWindowPlacement(window, &placement)) return show;
+  if (show == SW_SHOWMINIMIZED || show == SW_MINIMIZE || show == SW_SHOWMINNOACTIVE || show == SW_HIDE) return show;
+  return maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+}
+
 static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
   switch (message) {
     case WM_GETMINMAXINFO: {
@@ -433,6 +464,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam
       umbratic::windows::NotifyWindowActive(LOWORD(wParam) != WA_INACTIVE);
       break;
     case WM_CLOSE:
+      SavePlacement(window);
       umbratic::windows::NotifyWillTerminate();
       DestroyWindow(window);
       return 0;
@@ -604,6 +636,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     } else {
       SetWindowPos(window, nullptr, 0, 0, initialWidth, initialHeight, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
+    show = RestorePlacement(window, show);
 
     islandSurface = Controls::Grid{};
     island = DesktopWindowXamlSource{};
