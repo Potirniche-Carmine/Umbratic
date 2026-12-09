@@ -57,6 +57,10 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.equal(agentModelName({...agent('reviewer', 'reviewer', 'grok', 'grok-4.7', 'medium'), name: 'Grok'}, providers), 'Grok 4.7');
   assert.equal(authorModelName({role: 'lead', name: 'Claude', provider: 'claude'}, 'lead', team.agents, providers), 'Claude Fable');
   assert.equal(authorModelName({role: 'worker', name: 'Antigravity', provider: 'antigravity'}, 'worker-2', team.agents, providers), 'Gemini 4 Neon');
+  // An agent with no seat on the team, as a Direct agent's subagent, is named by the model it ran on.
+  assert.equal(authorModelName({role: 'worker', name: 'Grok Build', provider: 'grok', model: 'grok-4.7'}, 'subagent-1', [team.agents[0]], providers), 'Grok 4.7');
+  assert.equal(authorModelName({role: 'worker', name: 'Codex', provider: 'codex', model: 'gpt-6.2-sol'}, 'subagent-2', [team.agents[0]], providers), 'GPT-6.2 Sol');
+  assert.equal(authorModelName({role: 'worker', name: 'Grok Build', provider: 'grok', model: 'default'}, 'subagent-3', [team.agents[0]], []), 'Grok Build');
   assert.equal(agentEffortLabel({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Extra high');
   assert.equal(agentEffortLabel({...agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), name: 'Antigravity'}, providers), null);
   assert.equal(agentSummary({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Claude Fable Extra');
@@ -112,6 +116,11 @@ test('agentStatus abstracts raw tool notes into clean workflow states', () => {
   assert.deepEqual(agentStatus(reviewer, [msg('worker-1', ['reviewer'], 'report', 'Ready')], {}, true, null), {text: 'Waiting…', active: false});
   assert.deepEqual(agentStatus(reviewer, [msg('reviewer', ['worker-1'], 'review', 'Good', {verdict: 'pass'})], {}, false, null), {text: 'Done', active: false});
   assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'message', 'All done', {main: true})], {}, false, null), {text: 'Done', active: false});
+  // A subagent has no seat: its handle and a worker's role say how it stands.
+  const subagent = {handle: 'subagent-1', role: 'worker'};
+  assert.deepEqual(agentStatus(subagent, [msg('lead', ['subagent-1'], 'task', 'Look it up')], {'subagent-1': active('subagent-1', 'Working on research…')}, true, null), {text: 'Working…', active: true});
+  assert.deepEqual(agentStatus(subagent, [msg('lead', ['subagent-1'], 'task', 'Look it up'), msg('subagent-1', ['lead'], 'report', 'Found it')], {}, true, null), {text: 'Done', active: false});
+  assert.deepEqual(agentStatus(subagent, [msg('lead', ['subagent-1'], 'task', 'Look it up'), msg('subagent-1', ['lead'], 'error', 'Too many requests')], {}, true, null), {text: 'Could not finish', active: false});
   assert.deepEqual(agentStatus(lead, [msg('lead', ['user'], 'error', 'Stopped.', {main: true})], {}, false, null), {text: 'Stopped', active: false});
   assert.equal(roleLabel('subagent-1'), 'Subagent 1');
   assert.equal(roleLabel('subagent-12'), 'Subagent 12');

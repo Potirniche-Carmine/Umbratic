@@ -1760,6 +1760,7 @@ impl Engine {
                         handle: item.handle.clone(),
                         working: false,
                         note: String::new(),
+                        author: None,
                     });
                     false
                 } else {
@@ -3037,13 +3038,23 @@ impl Engine {
 
     /// Shows what an agent is doing, or with no note that it is done.
     fn doing(&self, workstream_id: &str, handle: &str, note: Option<String>) {
-        let now = Activity { workstream_id: workstream_id.to_owned(), handle: handle.to_owned(), working: note.is_some(), note: note.unwrap_or_default() };
+        self.doing_as(workstream_id, handle, note, None);
+    }
+
+    /// Shows what an agent is doing and, for one without a seat on the team, who it is. Once said, who it is stays
+    /// with what it does next.
+    fn doing_as(&self, workstream_id: &str, handle: &str, note: Option<String>, author: Option<Author>) {
+        let mut now =
+            Activity { workstream_id: workstream_id.to_owned(), handle: handle.to_owned(), working: note.is_some(), note: note.unwrap_or_default(), author };
         {
             let mut activity = held(&self.activity);
-            if activity.iter().any(|doing| doing.workstream_id == now.workstream_id && doing.handle == now.handle && doing.note == now.note && now.working) {
-                return;
+            if let Some(at) = activity.iter().position(|doing| doing.workstream_id == now.workstream_id && doing.handle == now.handle) {
+                if now.working && activity[at].note == now.note {
+                    return;
+                }
+                let before = activity.remove(at);
+                now.author = now.author.or(before.author);
             }
-            activity.retain(|doing| !(doing.workstream_id == now.workstream_id && doing.handle == now.handle));
             if now.working {
                 activity.push(now.clone());
             }
@@ -3494,7 +3505,7 @@ impl Engine {
             handle: &agent.handle,
         };
         let starting_note = label.as_ref().map(|label| format!("Working on {label}…")).unwrap_or_default();
-        self.doing(&context.workstream_id, &agent.handle, Some(starting_note));
+        self.doing_as(&context.workstream_id, &agent.handle, Some(starting_note), Some(Author::from(&agent)));
 
         let access = if spec.read_only { Access::Read } else { context.access };
         let cwd = match (&context.worktree, &seat_dir) {

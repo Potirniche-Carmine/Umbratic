@@ -2,44 +2,30 @@ import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 're
 import {Animated, PanResponder, Pressable, StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {Pulse} from './Chat';
-import {mono, type Colors} from './colors';
+import {type Colors} from './colors';
 import {AnimatedChevron, Hoverable} from './controls';
 import {useEscape} from './escape';
 import {FadingScroll} from './FadingScroll';
 import {copyText, cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
-import {FileLink, Markdown, namesFile} from './Markdown';
+import {Markdown} from './Markdown';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step, TeamMode} from './protocol';
-import {agentLog, caption, outputEnd, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
+import {agentLog, caption, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
 import {agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
+import {Did, useSteps, type StepsSource} from './Work';
 
 export const MIN_PANEL_WIDTH = 260;
 export const DEFAULT_PANEL_WIDTH = 300;
 export const MAX_PANEL_WIDTH = 540;
-/** The lines of a command, and of what it printed, that show before the rest is asked for. */
-const GIVEN_LINES = 4;
-const OUTPUT_LINES = 8;
-/** Steps fetched per page from the tail of an agent's run, keeping long runs instant on open. */
-const STEP_PAGE = 40;
 const EMPTY_MESSAGES: Message[] = [];
-const EMPTY_STEPS: Step[] = [];
 
 /** What the right-hand side panel is currently showing. */
 export type PanelView =
   | {kind: 'roster'}
   | {kind: 'threads'; runId: string}
   | {kind: 'agent'; handle: string; runId?: string; backToThreads?: boolean};
-
-/** Where an agent's steps come from: tail-paginated SQLite reads, LRU cache, and scoped live stream. */
-export type StepsSource = {
-  load: (runId: string, handle: string, options?: {limit?: number; beforeId?: number}) => Promise<Step[]>;
-  listen: (heard: (step: Step) => void) => () => void;
-  cached?: (runId: string, handle: string) => {steps: Step[]; hasMore: boolean} | null;
-  cache?: (runId: string, handle: string, steps: Step[], hasMore: boolean) => void;
-  watch?: (target: {runId: string; handle: string} | null) => void;
-};
 
 const NOBODY: Record<string, Activity> = {};
 
@@ -91,6 +77,16 @@ function leadLog(run: Run, steps: Step[]): LogItem[] {
   }
   work(Infinity);
   return items;
+}
+
+/** Who an agent is in a run: as what it wrote there says, else as the engine said when it set to work, else by its seat. */
+function whoIs(handle: string, run: Run | null, agents: Agent[], providers: Provider[], seen: Record<string, Activity>): {provider: Provider['id'] | null; name: string} {
+  const author = run?.messages.find(message => message.from === handle)?.author ?? seen[handle]?.author;
+  const agent = agents.find(item => item.handle === handle);
+  return {
+    provider: author?.provider ?? agent?.provider ?? null,
+    name: author ? authorModelName(author, handle, agents, providers) : (agent ? agentModelName(agent, providers) : roleLabel(handle)),
+  };
 }
 
 /** Finds the best run to display for `handle`: the requested run if it has activity, else the most recent relevant run. */
@@ -275,16 +271,17 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
     <View style={styles.panelBody}>
       {view.kind === 'threads' && threadsRun ? (
         <ThreadsView run={threadsRun} agents={agents} providers={providers} activity={working && threadsRun === latestRun ? activity : NOBODY}
+          seen={threadsRun === latestRun ? activity : NOBODY}
           paused={paused} onBack={goRoster} onSelectAgent={selectAgentFromThreads}
           onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : view.kind === 'agent' ? (
         <AgentView handle={view.handle} run={agentRun} agents={agents} providers={providers}
-          direct={direct}
+          seen={!agentRun || agentRun === latestRun ? activity : NOBODY} direct={direct}
           doingLabel={agentDoingLabel} steps={steps} paused={paused}
           backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (
-        <RosterView userName={userName} agents={agents} providers={providers} direct={direct} latestMessages={latestRun?.messages ?? EMPTY_MESSAGES} activity={liveActivity} working={working} leadWait={leadWait}
+        <RosterView userName={userName} agents={agents} providers={providers} direct={direct} latestRun={latestRun} activity={liveActivity} seen={activity} working={working} leadWait={leadWait}
           paused={paused} onSelectAgent={selectAgentFromRoster} onClose={onClose} />
       )}
     </View>
@@ -327,19 +324,20 @@ function RosterPerson({userName}: {userName?: string}) {
 }
 
 /** One agent's row in the panel: its face, its model name, an optional worker index tag, and its live workflow state. */
-const RosterMember = memo(function RosterMember({agent, displayName, seatBadge, active, statusText, paused, onSelect}: {
-  agent: Agent; displayName: string; seatBadge?: string; active: boolean; statusText: string; paused?: boolean; onSelect: (handle: string) => void;
+const RosterMember = memo(function RosterMember({handle, role, provider, displayName, seatBadge, active, statusText, paused, onSelect}: {
+  handle: string; role: Agent['role']; provider: Provider['id'] | null; displayName: string; seatBadge?: string; active: boolean; statusText: string; paused?: boolean;
+  onSelect: (handle: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const handlePress = useCallback(() => onSelect(agent.handle), [onSelect, agent.handle]);
-  return <Hoverable accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(agent.handle)}, ${displayName}`}
+  const handlePress = useCallback(() => onSelect(handle), [onSelect, handle]);
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(handle)}, ${displayName}`}
     onPress={handlePress}
     style={({hovered, pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
     {({hovered}) => <>
-      <Face provider={agent.provider} size={32} status={active ? 'working' : statusText === 'Waiting…' ? undefined : 'online'} ring={hovered ? colors.fill : colors.panel} paused={paused} />
+      <Face provider={provider} size={32} status={active ? 'working' : statusText === 'Waiting…' ? undefined : 'online'} ring={hovered ? colors.fill : colors.panel} paused={paused} />
       <View style={styles.memberBody}>
         <View style={styles.memberNameRow}>
-          <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(agent.role, colors)}]}>{displayName}</Text>
+          <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(role, colors)}]}>{displayName}</Text>
           {seatBadge ? <Text selectable={false} style={styles.memberSeat}>{seatBadge}</Text> : null}
         </View>
         {statusText ? <Text selectable={false} numberOfLines={1} style={active ? styles.memberActivityActive : styles.memberActivity}>{statusText}</Text> : null}
@@ -351,15 +349,22 @@ const RosterMember = memo(function RosterMember({agent, displayName, seatBadge, 
   </Hoverable>;
 });
 
-/** The team, grouped by role in Discord style: the person, the lead, the workers, and the reviewer. */
-const RosterView = memo(function RosterView({userName, agents, providers, direct, latestMessages, activity, working, leadWait, paused, onSelectAgent, onClose}: {
-  userName?: string; agents: Agent[]; providers: Provider[]; direct?: boolean; latestMessages: Message[]; activity: Record<string, Activity>; working: boolean; leadWait: string | null;
-  paused?: boolean; onSelectAgent: (handle: string) => void; onClose: () => void;
+/**
+ * The team, grouped by role in Discord style: the person, the lead, the workers, and the reviewer. The subagents a
+ * Direct agent started in its latest run follow it, each from the moment it is handed its task.
+ */
+const SUBAGENT = /^subagent-(\d+)$/;
+
+const RosterView = memo(function RosterView({userName, agents, providers, direct, latestRun, activity, seen, working, leadWait, paused, onSelectAgent, onClose}: {
+  userName?: string; agents: Agent[]; providers: Provider[]; direct?: boolean; latestRun: Run | null; activity: Record<string, Activity>; seen: Record<string, Activity>;
+  working: boolean; leadWait: string | null; paused?: boolean; onSelectAgent: (handle: string) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const latestMessages = latestRun?.messages ?? EMPTY_MESSAGES;
   const leads = agents.filter(agent => agent.role === 'lead');
   const workers = agents.filter(agent => agent.role === 'worker');
   const reviewers = agents.filter(agent => agent.role === 'reviewer');
+  const subagents = useMemo(() => (latestRun ? subAgents(latestRun).filter(handle => SUBAGENT.test(handle)) : []), [latestRun]);
   const multiWorkers = workers.length > 1;
 
   const renderAgent = (agent: Agent) => {
@@ -367,7 +372,15 @@ const RosterView = memo(function RosterView({userName, agents, providers, direct
     const displayName = agentModelName(agent, providers);
     const workerMatch = multiWorkers && agent.role === 'worker' ? /^worker-(\d+)$/.exec(agent.handle) : null;
     const seatBadge = workerMatch ? `#${workerMatch[1]}` : undefined;
-    return <RosterMember key={agent.handle} agent={agent} displayName={displayName} seatBadge={seatBadge} active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
+    return <RosterMember key={agent.handle} handle={agent.handle} role={agent.role} provider={agent.provider} displayName={displayName} seatBadge={seatBadge}
+      active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
+  };
+
+  const renderSubagent = (handle: string) => {
+    const status = agentStatus({handle, role: 'worker'}, latestMessages, activity, working, null);
+    const who = whoIs(handle, latestRun, agents, providers, seen);
+    return <RosterMember key={handle} handle={handle} role="worker" provider={who.provider} displayName={who.name} seatBadge={`#${SUBAGENT.exec(handle)?.[1]}`}
+      active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
   };
 
   const renderSection = (label: string, count: number, children: React.ReactNode, first = false) => (
@@ -389,6 +402,7 @@ const RosterView = memo(function RosterView({userName, agents, providers, direct
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.rosterContent}>
       {renderSection('YOU', 1, <RosterPerson userName={userName} />, true)}
       {leads.length > 0 ? renderSection(direct ? 'AGENT' : 'LEAD', leads.length, leads.map(renderAgent)) : null}
+      {subagents.length > 0 ? renderSection('SUBAGENTS', subagents.length, subagents.map(renderSubagent)) : null}
       {workers.length > 0 ? renderSection('WORKERS', workers.length, workers.map(renderAgent)) : null}
       {reviewers.length > 0 ? renderSection('REVIEWER', reviewers.length, reviewers.map(renderAgent)) : null}
     </FadingScroll>
@@ -431,24 +445,15 @@ const SubAgentCard = memo(function SubAgentCard({handle, runId, provider, name, 
 });
 
 /** Every sub-agent's thread for one delegated run, each in its own card. */
-const ThreadsView = memo(function ThreadsView({run, agents, providers, activity, paused, onBack, onSelectAgent, onOpenFile, onDismiss}: {
-  run: Run; agents: Agent[]; providers: Provider[]; activity: Record<string, Activity>; paused?: boolean;
+const ThreadsView = memo(function ThreadsView({run, agents, providers, activity, seen, paused, onBack, onSelectAgent, onOpenFile, onDismiss}: {
+  run: Run; agents: Agent[]; providers: Provider[]; activity: Record<string, Activity>; seen: Record<string, Activity>; paused?: boolean;
   onBack: () => void; onSelectAgent: (handle: string, runId: string) => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const cards = useMemo(() => subAgents(run).map(handle => {
-    const written = run.messages.find(message => message.from === handle)?.author;
-    const agent = agents.find(item => item.handle === handle);
-    const name = written
-      ? authorModelName(written, handle, agents, providers)
-      : (agent ? agentModelName(agent, providers) : roleLabel(handle));
-    return {
-      handle,
-      provider: written?.provider ?? agent?.provider ?? null,
-      name,
-      messages: thread(run, handle),
-    };
-  }), [run, agents, providers]);
+  const cards = useMemo(
+    () => subAgents(run).map(handle => ({handle, ...whoIs(handle, run, agents, providers, seen), messages: thread(run, handle)})),
+    [run, agents, providers, seen],
+  );
   return <>
     <View style={styles.top}>
       <View style={styles.backTitle}>
@@ -470,17 +475,13 @@ const ThreadsView = memo(function ThreadsView({run, agents, providers, activity,
 });
 
 /** One agent: its model name, role tag, effort, and full interleaved thread + tool activity log. */
-const AgentView = memo(function AgentView({handle, run, agents, providers, direct, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
-  handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; direct?: boolean; doingLabel?: string; steps: StepsSource;
+const AgentView = memo(function AgentView({handle, run, agents, providers, seen, direct, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
+  handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; seen: Record<string, Activity>; direct?: boolean; doingLabel?: string; steps: StepsSource;
   paused?: boolean; backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const styles = useStyles();
   const agent = agents.find(item => item.handle === handle);
-  const written = run?.messages.find(message => message.from === handle)?.author;
-  const provider = written?.provider ?? agent?.provider ?? null;
-  const displayName = written
-    ? authorModelName(written, handle, agents, providers)
-    : (agent ? agentModelName(agent, providers) : roleLabel(handle));
+  const {provider, name: displayName} = whoIs(handle, run, agents, providers, seen);
   const effort = agent ? agentEffortLabel(agent, providers) : null;
 
   return <>
@@ -574,129 +575,6 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
   </View>;
 });
 
-function mergeSteps(existing: Step[], incoming: Step[]): Step[] {
-  if (!incoming.length) return existing;
-  if (!existing.length) return incoming;
-  const byId = new Map<number, Step>();
-  for (let i = 0; i < existing.length; i++) byId.set(existing[i].id, existing[i]);
-  let changed = false;
-  for (let i = 0; i < incoming.length; i++) {
-    const step = incoming[i];
-    if (!byId.has(step.id)) {
-      byId.set(step.id, step);
-      changed = true;
-    }
-  }
-  if (!changed) return existing;
-  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
-}
-
-/**
- * Loads an agent's tool steps by default from the tail (`STEP_PAGE` at a time), hydrating instantly from the client
- * LRU cache, subscribing to the scoped live stream on the engine socket, and loading earlier pages on demand.
- */
-function useSteps(source: StepsSource, runId: string, handle: string): {
-  steps: Step[]; loading: boolean; hasMore: boolean; loadingEarlier: boolean; loadEarlier: () => void;
-} {
-  const initial = source.cached?.(runId, handle) ?? null;
-  const [steps, setSteps] = useState<Step[]>(() => initial?.steps ?? EMPTY_STEPS);
-  const [hasMore, setHasMore] = useState<boolean>(() => initial?.hasMore ?? false);
-  const [loading, setLoading] = useState<boolean>(() => !initial);
-  const [loadingEarlier, setLoadingEarlier] = useState(false);
-  const stepsRef = useRef(steps);
-  stepsRef.current = steps;
-  const hasMoreRef = useRef(hasMore);
-  hasMoreRef.current = hasMore;
-
-  useEffect(() => {
-    let wanted = true;
-    const hit = source.cached?.(runId, handle) ?? null;
-    if (hit) {
-      stepsRef.current = hit.steps;
-      hasMoreRef.current = hit.hasMore;
-      setSteps(hit.steps);
-      setHasMore(hit.hasMore);
-      setLoading(false);
-    } else {
-      stepsRef.current = EMPTY_STEPS;
-      hasMoreRef.current = false;
-      setSteps(EMPTY_STEPS);
-      setHasMore(false);
-      setLoading(true);
-    }
-    setLoadingEarlier(false);
-
-    source.watch?.({runId, handle});
-
-    const queued: Step[] = [];
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
-    const apply = (next: Step[], nextHasMore: boolean) => {
-      stepsRef.current = next;
-      hasMoreRef.current = nextHasMore;
-      setSteps(next);
-      setHasMore(nextHasMore);
-      source.cache?.(runId, handle, next, nextHasMore);
-    };
-    const flush = () => {
-      flushTimer = null;
-      if (!wanted || !queued.length) return;
-      const batch = queued.splice(0, queued.length);
-      const next = mergeSteps(stepsRef.current, batch);
-      if (next !== stepsRef.current) apply(next, hasMoreRef.current);
-    };
-    const off = source.listen(step => {
-      if (step.runId !== runId || step.handle !== handle) return;
-      queued.push(step);
-      if (flushTimer === null) flushTimer = setTimeout(flush, 150);
-    });
-
-    source.load(runId, handle, {limit: STEP_PAGE + 1}).then(raw => {
-      if (!wanted) return;
-      const fetchedHasMore = raw.length > STEP_PAGE;
-      const page = fetchedHasMore ? raw.slice(raw.length - STEP_PAGE) : raw;
-      const existing = stepsRef.current;
-      // If more than a full page arrived while this agent wasn't open, reset to the contiguous tail so there is never a gap.
-      const gapped = existing.length > 0 && page.length > 0 && fetchedHasMore && existing[existing.length - 1].id < page[0].id;
-      const base = gapped ? page : mergeSteps(existing, page);
-      const liveBatch = queued.splice(0, queued.length);
-      const merged = mergeSteps(base, liveBatch);
-      const nextHasMore = gapped ? fetchedHasMore : (hasMoreRef.current || fetchedHasMore);
-      apply(merged, nextHasMore);
-      setLoading(false);
-    }, () => {
-      if (wanted) setLoading(false);
-    });
-
-    return () => {
-      wanted = false;
-      off();
-      source.watch?.(null);
-      if (flushTimer !== null) clearTimeout(flushTimer);
-    };
-  }, [source, runId, handle]);
-
-  const loadEarlier = useCallback(() => {
-    const oldest = stepsRef.current[0]?.id;
-    if (loadingEarlier || oldest === undefined) return;
-    setLoadingEarlier(true);
-    source.load(runId, handle, {limit: STEP_PAGE + 1, beforeId: oldest}).then(raw => {
-      const olderHasMore = raw.length > STEP_PAGE;
-      const page = olderHasMore ? raw.slice(raw.length - STEP_PAGE) : raw;
-      const next = mergeSteps(stepsRef.current, page);
-      stepsRef.current = next;
-      hasMoreRef.current = olderHasMore;
-      setSteps(next);
-      setHasMore(olderHasMore);
-      source.cache?.(runId, handle, next, olderHasMore);
-      setLoadingEarlier(false);
-    }, () => {
-      setLoadingEarlier(false);
-    });
-  }, [source, runId, handle, loadingEarlier]);
-
-  return {steps, loading, hasMore, loadingEarlier, loadEarlier};
-}
-
 /**
  * One agent's full details in a run: its messages (tasks, reports, reviews) interleaved with its tool activity log
  * by default, hydrated from cache and tail-paginated so opening any agent stays fast.
@@ -741,71 +619,6 @@ const AgentLog = memo(function AgentLog({run, handle, doingLabel, steps: source,
       <Text selectable={false} numberOfLines={1} style={styles.nowText}>{doingLabel}</Text>
     </View> : null}
   </FadingScroll>;
-});
-
-/** One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. */
-const Did = memo(function Did({step, onOpenFile}: {step: Step; onOpenFile?: (path: string) => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} onFilePress={onOpenFile} />;
-  if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
-  const detailLines = step.detail ? step.detail.split('\n').map(line => line.trim()).filter(Boolean) : [];
-  const detailFiles = onOpenFile && detailLines.length > 0 && detailLines.length <= 20 && detailLines.every(namesFile) ? detailLines : null;
-  const bodyMatch = !detailFiles && onOpenFile ? /^(Reading|Editing|Writing)\s+(.+)$/.exec(step.body.trim()) : null;
-  const bodyFile = bodyMatch && namesFile(bodyMatch[2]) ? {verb: bodyMatch[1], path: bodyMatch[2]} : null;
-  return <View style={styles.tool}>
-    <View style={styles.node}><View style={styles.nodeDot} /></View>
-    {bodyFile && onOpenFile
-      ? <Text selectable {...noFocusRing} style={styles.toolText}>
-        {`${bodyFile.verb} `}
-        <FileLink code={bodyFile.path} onPress={onOpenFile} style={styles.toolFile} />
-      </Text>
-      : <Text selectable {...noFocusRing} style={styles.toolText}>{step.body}</Text>}
-    {step.detail ? (detailFiles && onOpenFile
-      ? <View style={styles.detailFiles}>
-        {detailFiles.map((file, index) => (
-          <Hoverable key={index} accessibilityRole="link" accessibilityLabel={`Open ${file}`}
-            onPress={() => onOpenFile(file)}
-            style={({hovered, pressed}) => [styles.detailFileRow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-            <Icon name="file" color={colors.link} size={12} />
-            <Text selectable={false} numberOfLines={1} style={styles.detailFileText}>{file}</Text>
-          </Hoverable>
-        ))}
-      </View>
-      : <Mono text={step.detail} most={GIVEN_LINES} />) : null}
-  </View>;
-});
-
-/** Slices the first `most` lines of `text` and counts total lines without allocating a full split array. */
-function outputStart(text: string, most: number): {text: string; lines: number; cut: boolean} {
-  let newlines = 0;
-  let cutPos = -1;
-  let scan = 0;
-  while (scan < text.length) {
-    const next = text.indexOf('\n', scan);
-    if (next < 0) break;
-    newlines++;
-    if (newlines === most && cutPos < 0) cutPos = next;
-    scan = next + 1;
-  }
-  const lines = newlines + 1;
-  return cutPos >= 0 ? {text: text.slice(0, cutPos), lines, cut: true} : {text, lines, cut: false};
-}
-
-/** A command, or what one printed. A long one shows `most` lines, its last with `end`, and a line that opens the rest. */
-const Mono = memo(function Mono({text, most, end, boxed}: {text: string; most: number; end?: boolean; boxed?: boolean}) {
-  const styles = useStyles();
-  const [whole, setWhole] = useState(false);
-  const clipped = useMemo(() => (end ? outputEnd(text, most) : outputStart(text, most)), [text, most, end]);
-  const shown = whole || !clipped.cut ? text : clipped.text;
-  const more = clipped.cut ? <Hoverable accessibilityRole="button" hitSlop={6} onPress={() => setWhole(now => !now)}
-    style={({hovered, pressed}) => [styles.more, hovered && {opacity: 0.8}, pressed && {opacity: 0.6}]}>
-    <Text selectable={false} style={styles.moreText}>{whole ? 'Show less' : `Show all ${clipped.lines} lines`}</Text>
-  </Hoverable> : null;
-  return <View style={boxed ? styles.box : styles.monoWrap}>
-    {end ? more : null}
-    <Text selectable {...noFocusRing} style={[styles.mono, boxed && styles.printed]}>{shown}</Text>
-    {end ? null : more}
-  </View>;
 });
 
 const useStyles = themed(colors => StyleSheet.create({
@@ -872,21 +685,6 @@ const useStyles = themed(colors => StyleSheet.create({
     paddingHorizontal: 12, paddingVertical: 10, overflow: 'hidden'},
   reviewEntryCard: {borderLeftWidth: 3, borderColor: colors.inputBorder},
   work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
-  tool: {gap: 3, minWidth: 0, maxWidth: '100%'},
-  node: {position: 'absolute', left: -20.5, top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
-  nodeDot: {width: 7, height: 7, borderRadius: 3.5, borderWidth: 1.5, borderColor: colors.faint, backgroundColor: colors.panel},
-  toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary, flexShrink: 1},
-  toolFile: {lineHeight: 19},
-  detailFiles: {gap: 2, alignItems: 'flex-start', minWidth: 0, maxWidth: '100%'},
-  detailFileRow: {flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%', paddingHorizontal: 6, paddingVertical: 2, marginLeft: -6, borderRadius: 6},
-  detailFileText: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.link, flexShrink: 1},
-  said: {fontSize: 13, lineHeight: 19, color: colors.secondary},
-  monoWrap: {minWidth: 0, maxWidth: '100%'},
-  mono: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.muted, flexShrink: 1},
-  box: {width: '100%', minWidth: 0, backgroundColor: colors.code, borderRadius: 9, paddingHorizontal: 11, paddingVertical: 8, gap: 4, overflow: 'hidden'},
-  printed: {color: colors.secondary},
-  more: {alignSelf: 'flex-start'},
-  moreText: {fontSize: 12, lineHeight: 17, color: colors.muted, fontWeight: '500'},
   now: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 20},
   nowText: {fontSize: 13, color: colors.muted, flexShrink: 1},
 }));

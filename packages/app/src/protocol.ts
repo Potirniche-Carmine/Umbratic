@@ -427,6 +427,8 @@ export type Activity = {
   working: boolean;
   /** A few words: "Thinking", "Running npm test", "Editing src/app.ts". Empty when idle. */
   note: string;
+  /** Who is at work, for an agent with no seat on the team: a subagent, which no message names until it reports. */
+  author?: Author | null;
 };
 
 export type BrowseEntry = {name: string; path: string; folder: boolean};
@@ -510,8 +512,8 @@ export type Methods = {
   'workstreams.open': {params: {id: string; includeLast?: boolean; setCurrent?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
   /** Everything one agent did in a run, oldest first. Optional `limit` and `beforeId` fetch the newest page cleanly. */
   'steps': {params: {workstreamId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
-  /** Subscribes this window to live `step` events for one open agent log, or `{}` to silence step traffic when none is open. */
-  'steps.watch': {params: {workstreamId?: string; runId?: string; handle?: string}; result: null};
+  /** Subscribes this window to live `step` events for the agent logs it has open, and to none of them with no targets. */
+  'steps.watch': {params: {targets?: {workstreamId: string; runId: string; handle: string}[]}; result: null};
   /** Marks it read, for replies that arrive while it is on screen. */
   'workstreams.read': {params: {id: string}; result: null};
   /** The person writes in a workstream: to its lead, whoever the message names. */

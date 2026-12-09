@@ -175,10 +175,8 @@ export function authorModelName(author: Author, handle: string, agents: Agent[],
   const seat = agents.find(agent => agent.handle === handle && agent.provider === author.provider)
     ?? agents.find(agent => agent.role === author.role && agent.provider === author.provider);
   if (seat) return agentModelName(seat, providers);
-  const firstModel = providers.find(provider => provider.id === author.provider)?.models[0];
-  if (firstModel) return agentModelName({provider: author.provider, model: firstModel.id, name: author.name}, providers);
-  if (author.provider === 'antigravity') return 'Gemini';
-  return author.name;
+  // No seat is its own: a subagent, or an agent of a team since changed. It is named by the model it ran on.
+  return agentModelName({provider: author.provider, model: author.model || DEFAULT, name: author.name}, providers);
 }
 
 /** Resolved effort word for an agent's seat (e.g. "High", "Extra high"), or null when the model has no effort setting. */
@@ -232,7 +230,7 @@ export function agentWorkingLabel(handle: string, leadWait?: string | null): str
  * workflow states ("Working…", "Reviewing…", "Waiting…", "Sent to review", "Done", etc.).
  */
 export function agentStatus(
-  agent: Agent,
+  agent: Pick<Agent, 'handle' | 'role'>,
   messages: Message[],
   activity: Record<string, Activity>,
   working: boolean,

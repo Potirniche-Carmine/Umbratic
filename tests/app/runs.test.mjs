@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, groupRuns, names, outputEnd, question, recommended, review, reviewBody, subAgents, thread, threadBody, timeline} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, groupRuns, names, outputEnd, question, recommended, review, reviewBody, subAgents, thread, threadBody, timeline, took, workRows} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -202,4 +202,42 @@ test('completion-level reviews targeting lead show clean timeline steps and capt
   assert.deepEqual(caption(list[3], 'reviewer'), {text: 'Completion review · Sent back', tone: 'fail'});
   assert.deepEqual(caption(list[6], 'reviewer'), {text: 'Completion review · Passed', tone: 'pass'});
   assert.deepEqual(caption(list[6], 'lead'), {text: 'Review · Passed', tone: 'pass'});
+});
+
+test('a Direct agent\'s work is its own steps with the lines about its subagents where they fell', () => {
+  const list = [
+    message('w', 'user', ['lead'], 'message', true, {at: 1000}),
+    message('w', 'lead', ['subagent-1'], 'task', false, {at: 3000}),
+    message('w', 'lead', ['subagent-2'], 'task', false, {at: 3000}),
+    message('w', 'subagent-1', ['lead'], 'report', false, {at: 6000}),
+    message('w', 'subagent-2', ['lead'], 'error', false, {at: 7000}),
+    message('w', 'lead', ['user'], 'message', true, {at: 9000}),
+  ];
+  const [run] = groupRuns(list);
+  const lines = timeline(run).filter(moment => moment.type === 'step');
+  assert.deepEqual(lines.map(line => [line.text, line.at]), [
+    ['Subagent 1 and Subagent 2 started', 3000], ['Subagent 1 finished', 6000], ['Subagent 2 could not finish', 7000],
+  ]);
+  const first = list[0].seq;
+  const answer = list[5].seq;
+  const did = (id, at, after = first) => ({id, workstreamId: 'w1', runId: 'w', handle: 'lead', after, kind: 'tool', body: `step ${id}`, detail: null, at});
+  const steps = [did(1, 2000), did(2, 3000), did(3, 8000), did(4, 9500, answer)];
+  const told = rows => rows.map(row => (row.type === 'did' ? row.step.body : row.line.text));
+  // A step told at the moment a line was written comes first: the tool that started the subagents, then that they started.
+  assert.deepEqual(told(workRows(lines, steps, 0, answer)), [
+    'step 1', 'step 2', 'Subagent 1 and Subagent 2 started', 'Subagent 1 finished', 'Subagent 2 could not finish', 'step 3',
+  ]);
+  // What the agent does after it wrote is the work that follows, which goes on while nothing ends it.
+  assert.deepEqual(told(workRows([], steps, answer, null)), ['step 4']);
+  assert.deepEqual(told(workRows(lines, [], 0, null)), ['Subagent 1 and Subagent 2 started', 'Subagent 1 finished', 'Subagent 2 could not finish']);
+  assert.deepEqual(workRows([], [], 0, null), []);
+});
+
+test('how long work took reads in the two largest units that say it', () => {
+  assert.equal(took(0), '1s');
+  assert.equal(took(41_600), '42s');
+  assert.equal(took(60_000), '1m');
+  assert.equal(took(134_000), '2m 14s');
+  assert.equal(took(3_600_000), '1h');
+  assert.equal(took(3_780_000 + 20_000), '1h 3m');
 });
