@@ -2820,13 +2820,15 @@ mod tests {
 
     #[test]
     fn codex_app_server_plugin_list_parses_marketplaces_and_plugins() {
+        // A path counts as absolute on Windows only with a drive before it.
+        let root = if cfg!(windows) { "C:/codex-bundled" } else { "/tmp/codex-bundled" };
         let reply = json!({
             "id": 1,
             "result": {
                 "marketplaces": [
                     {
                         "name": "openai-bundled",
-                        "path": "/tmp/codex-bundled/.agents/plugins/marketplace.json",
+                        "path": format!("{root}/.agents/plugins/marketplace.json"),
                         "plugins": [
                             {
                                 "id": "documents@openai-bundled",
@@ -2836,7 +2838,7 @@ mod tests {
                                 "installed": true,
                                 "enabled": true,
                                 "installPolicy": "AVAILABLE",
-                                "source": {"type": "local", "path": "/tmp/codex-bundled/plugins/documents"},
+                                "source": {"type": "local", "path": format!("{root}/plugins/documents")},
                                 "interface": {
                                     "shortDescription": "Create and edit documents",
                                     "developerName": "OpenAI",
@@ -2872,7 +2874,7 @@ mod tests {
         });
         let (found, markets) = codex_app_server_plugins_in_text(&reply.to_string()).unwrap();
         assert_eq!(markets.len(), 2);
-        assert_eq!(markets[0].root.as_deref(), Some(Path::new("/tmp/codex-bundled")));
+        assert_eq!(markets[0].root.as_deref(), Some(Path::new(root)));
         assert_eq!(markets[1].root, None);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].plugin.id, "documents@openai-bundled");
@@ -2881,7 +2883,7 @@ mod tests {
         assert_eq!(found[0].plugin.description.as_deref(), Some("Create and edit documents"));
         assert_eq!(found[0].plugin.author.as_deref(), Some("OpenAI"));
         assert_eq!(found[0].plugin.link.as_deref(), Some("https://openai.com/codex"));
-        assert_eq!(found[0].folder.as_deref(), Some("/tmp/codex-bundled/plugins/documents"));
+        assert_eq!(found[0].folder, Some(format!("{root}/plugins/documents")));
         assert_eq!(found[1].plugin.id, "figma@openai-curated-remote");
         assert!(!found[1].plugin.installed);
         assert_eq!(found[1].plugin.from.as_deref(), Some("openai-curated-remote"));

@@ -1584,6 +1584,8 @@ mod tests {
         assert!(paths.git(dir, &["init", "-b", branch]).await.unwrap().success);
         assert!(paths.git(dir, &["config", "user.name", "Tester"]).await.unwrap().success);
         assert!(paths.git(dir, &["config", "user.email", "tester@example.com"]).await.unwrap().success);
+        // Git for Windows turns line endings into CRLF on checkout unless told otherwise; the tests compare bytes.
+        assert!(paths.git(dir, &["config", "core.autocrlf", "false"]).await.unwrap().success);
         std::fs::write(dir.join("README.md"), "hello\n").unwrap();
         std::fs::write(dir.join(".gitignore"), ".env\nnode_modules/\n").unwrap();
         assert!(paths.git(dir, &["add", "."]).await.unwrap().success);
