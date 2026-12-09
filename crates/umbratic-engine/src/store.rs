@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use crate::model::{Author, Folder, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Settings, Step, StepKind, TeamChoice, Verdict, Waiting, LEAD};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatState {
@@ -74,6 +74,9 @@ pub struct StoredWorkstream {
     pub landing: Option<Landing>,
     /// Highest message `seq` before the latest manual `New session` or auto-topic reset.
     pub session_boundary_seq: i64,
+    /// The model the kept CLI sessions are for, while a Direct agent sits on another one and was sent nothing there
+    /// yet: put back on it, the agent goes on in them, and a message to any other model drops them.
+    pub left_model: Option<String>,
 }
 
 /// Everything `Engine::snapshot` needs from SQLite, loaded under one connection lock.
@@ -124,7 +127,7 @@ macro_rules! workstream_select {
            r.kind, r.at,
            case when exists (select 1 from messages u where u.workstream_id = w.id and u.main = 1 and u.sender = 'user' and u.seq > r.seq)
              then null else r.body end,
-           w.draft, w.branch, w.base_branch, w.base_commit, w.landing, w.session_boundary_seq
+           w.draft, w.branch, w.base_branch, w.base_commit, w.landing, w.session_boundary_seq, w.left_model
          from workstreams w left join messages r on r.rowid =
            (select m.rowid from messages m where m.workstream_id = w.id and m.main = 1 and m.sender <> 'user' order by m.seq desc limit 1)"
     };
@@ -147,6 +150,7 @@ struct WorkstreamRow {
     base_commit: Option<String>,
     landing: Option<String>,
     session_boundary_seq: i64,
+    left_model: Option<String>,
 }
 
 /// A message about to be stored: the store gives it its id, place and time.
@@ -470,6 +474,14 @@ impl Store {
                 }
                 db.execute_batch("pragma user_version = 9;").map_err(failed)?;
             }
+            if version < 10 {
+                let has_left: bool =
+                    db.query_row("select count(*) from pragma_table_info('workstreams') where name = 'left_model'", [], |row| row.get(0)).map_err(failed)?;
+                if !has_left {
+                    db.execute_batch("alter table workstreams add column left_model text").map_err(failed)?;
+                }
+                db.execute_batch("pragma user_version = 10;").map_err(failed)?;
+            }
         }
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
         reader
@@ -575,11 +587,12 @@ impl Store {
             base_commit: row.get(11)?,
             landing: row.get(12)?,
             session_boundary_seq: row.get(13)?,
+            left_model: row.get(14)?,
         })
     }
 
     fn workstream_from(row: WorkstreamRow) -> Result<StoredWorkstream> {
-        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, landing, session_boundary_seq } =
+        let WorkstreamRow { id, folder_id, name, team, unread, reply_kind, replied_at, unanswered, draft, branch, base_branch, base_commit, landing, session_boundary_seq, left_model } =
             row;
         let team = serde_json::from_str(&team).map_err(|_| format!("The team of the workstream {name} could not be read."))?;
         // Written back to, a reply waits on nobody: then its words are not read.
@@ -598,6 +611,7 @@ impl Store {
             base_commit,
             landing: landing.and_then(|raw| serde_json::from_str(&raw).ok()),
             session_boundary_seq,
+            left_model,
         })
     }
 
@@ -1339,12 +1353,33 @@ impl Store {
             .map_err(failed)
     }
 
-    /// Removes every agent's saved CLI session for a workstream so the next turn starts a fresh conversation.
+    /// Removes every agent's saved CLI session for a workstream so the next turn starts a fresh conversation. With no
+    /// sessions kept, there is no model they are for either.
     pub fn clear_sessions(&self, workstream_id: &str) -> Result<()> {
         let mut inner = self.lock();
         inner.db.prepare_cached("delete from sessions where workstream_id = ?1").map_err(failed)?.execute([workstream_id]).map_err(failed)?;
+        inner.db.prepare_cached("update workstreams set left_model = null where id = ?1").map_err(failed)?.execute([workstream_id]).map_err(failed)?;
         if let Some(cached) = inner.snapshot.as_mut() {
-            Arc::make_mut(cached).lead_sessions.remove(workstream_id);
+            let snap = Arc::make_mut(cached);
+            snap.lead_sessions.remove(workstream_id);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == workstream_id) {
+                ws.left_model = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the model a workstream's sessions are for while its Direct agent sits on another one, or forgets it.
+    pub fn set_left_model(&self, id: &str, model: Option<&str>) -> Result<()> {
+        let mut inner = self.lock();
+        inner.db.prepare_cached("update workstreams set left_model = ?2 where id = ?1").map_err(failed)?.execute(params![id, model]).map_err(failed)?;
+        if let Some(cached) = inner.snapshot.as_mut() {
+            let snap = Arc::make_mut(cached);
+            if let Some(ws) = snap.workstreams.iter_mut().find(|ws| ws.id == id) {
+                ws.left_model = model.map(str::to_owned);
+            } else {
+                inner.snapshot = None;
+            }
         }
         Ok(())
     }
@@ -1976,6 +2011,7 @@ mod tests {
         let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(store.workstream("w1").unwrap().session_boundary_seq, 0);
+        assert_eq!(store.workstream("w1").unwrap().left_model, None);
         assert_eq!(
             store.session_info("w1", LEAD, ProviderId::Claude).unwrap(),
             Some(StoredSession { session: "claude-s1".to_owned(), roster: None, last_seq: 0, since_seq: 0 })
@@ -1998,6 +2034,18 @@ mod tests {
         store.set_session("w1", LEAD, ProviderId::Codex, None, "").unwrap();
         assert_eq!(store.session_info("w1", LEAD, ProviderId::Codex).unwrap(), None);
         assert_eq!(store.session_info("w1", LEAD, ProviderId::Claude).unwrap().map(|s| s.session), Some("claude-s1".to_owned()));
+
+        // The model the sessions are for is kept while the agent sits on another, and goes with the sessions.
+        store.set_left_model("w1", Some("claude:opus")).unwrap();
+        assert_eq!(store.workstream("w1").unwrap().left_model.as_deref(), Some("claude:opus"));
+        assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].left_model.as_deref(), Some("claude:opus"));
+        store.set_left_model("w1", None).unwrap();
+        assert_eq!(store.workstream("w1").unwrap().left_model, None);
+        store.set_left_model("w1", Some("claude:opus")).unwrap();
+        store.clear_sessions("w1").unwrap();
+        assert_eq!(store.workstream("w1").unwrap().left_model, None);
+        assert_eq!(store.snapshot_data("settings", "current").unwrap().workstreams[0].left_model, None);
+        assert_eq!(store.session_info("w1", LEAD, ProviderId::Claude).unwrap(), None);
 
         store.set_handoff("w1", 7, "summary text", ProviderId::Claude).unwrap();
         let stored_handoff = store.handoff("w1").unwrap().unwrap();
