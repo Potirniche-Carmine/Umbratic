@@ -5,7 +5,7 @@
 //! reused.
 //! Installing is the maker's own installer and updating the CLI's own `update`: Umbratic downloads nothing itself.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 
 use crate::model::{Access, Account, Limit, MessageImage, Model, Provider, ProviderId, StepKind, DEFAULT};
 
@@ -1082,6 +1083,108 @@ pub struct Turn<'a> {
     pub browser_mcp_config: Option<&'a Path>,
     /// Ephemeral Direct-mode subagent bridge credentials; `None` for Team turns and spawned subagents.
     pub bridge: Option<BridgeEnv<'a>>,
+    /// Where the person writes to the turn while it runs, for a CLI that reads as it goes.
+    pub live: Option<&'a Steering>,
+}
+
+/// What the person writes to a turn while it runs. Claude Code reads it at the next step of its turn, or as a turn
+/// of its own when this one was already ending or waits for a command it left in the background, and says when it has.
+#[derive(Default)]
+pub struct Steering(Mutex<Steered>);
+
+#[derive(Default)]
+struct Steered {
+    /// Where the running CLI reads from, until it has answered with nothing of its own still running.
+    to: Option<mpsc::UnboundedSender<String>>,
+    /// Whether the running CLI has answered, and said nothing since.
+    answered: bool,
+    /// Whether a command the running CLI left in the background is still at it.
+    background: bool,
+    /// What was written and the CLI has not said it read, oldest first.
+    unread: VecDeque<(String, Vec<MessageImage>)>,
+    /// What was written to a CLI that ended without reading it.
+    lost: Vec<(String, Vec<MessageImage>)>,
+    /// What the CLI read.
+    read: Vec<String>,
+    /// How many messages the running CLI said it read. The first is the prompt it was started with.
+    heard: usize,
+}
+
+impl Steering {
+    /// Whether a CLI reads what is written to it while its turn runs.
+    pub fn takes(provider: ProviderId) -> bool {
+        provider == ProviderId::Claude
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Steered> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Writes `said` to the running turn, for what the person wrote in `body`. False when no CLI is reading: the
+    /// message is for the next turn.
+    pub fn write(&self, said: &str, body: &str, images: &[MessageImage]) -> bool {
+        let mut state = self.state();
+        let Some(to) = &state.to else { return false };
+        let Ok(line) = claude_message(said, images) else { return false };
+        if to.send(line).is_err() {
+            return false;
+        }
+        state.unread.push_back((body.to_owned(), images.to_vec()));
+        true
+    }
+
+    /// A CLI starts reading. What one before it never read is not this one's to read.
+    fn open(&self) -> mpsc::UnboundedReceiver<String> {
+        let (to, from) = mpsc::unbounded_channel();
+        let mut state = self.state();
+        let unread: Vec<_> = state.unread.drain(..).collect();
+        state.lost.extend(unread);
+        (state.to, state.heard, state.answered, state.background) = (Some(to), 0, false, false);
+        from
+    }
+
+    /// What the running CLI says of itself. True for a message it says it read, which is no part of its answer.
+    /// Once it has answered with nothing of its own still running it is written to no more: what it was written
+    /// too late for that answer it answers next, and then ends. One that waits for a command it left in the
+    /// background reads on, and answers what it is written at once.
+    fn hears(&self, event: &Value) -> bool {
+        let mut state = self.state();
+        match event["type"].as_str() {
+            Some("user") if event["isReplay"] == true => {
+                state.heard += 1;
+                if state.heard > 1 {
+                    if let Some((body, _)) = state.unread.pop_front() {
+                        state.read.push(body);
+                    }
+                }
+                return true;
+            }
+            Some("assistant") => state.answered = false,
+            Some("result") => state.answered = true,
+            Some("system") if event["subtype"] == "background_tasks_changed" => {
+                state.background = event["tasks"].as_array().is_some_and(|tasks| !tasks.is_empty());
+            }
+            _ => return false,
+        }
+        if state.answered && !state.background {
+            state.to = None;
+        }
+        false
+    }
+
+    /// The CLI is written to no more: it answers what it was already written, and ends.
+    fn close(&self) {
+        self.state().to = None;
+    }
+
+    /// The turn is over. What the person wrote that no CLI read, and what one did read.
+    pub fn end(&self) -> (Vec<(String, Vec<MessageImage>)>, Vec<String>) {
+        let mut state = self.state();
+        state.to = None;
+        let mut unread = std::mem::take(&mut state.lost);
+        unread.extend(state.unread.drain(..));
+        (unread, std::mem::take(&mut state.read))
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1117,8 +1220,13 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 Access::Auto => "auto",
                 Access::Full => "bypassPermissions",
             }]);
-            if !turn.images.is_empty() {
+            // A turn that is written to as it runs reads messages one a line, and says each one it has read.
+            let streamed = turn.live.is_some() || !turn.images.is_empty();
+            if streamed {
                 add(&["--input-format", "stream-json"]);
+            }
+            if turn.live.is_some() {
+                add(&["--replay-user-messages"]);
             }
             if let Some(model) = model {
                 add(&["--model", model]);
@@ -1134,22 +1242,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
             }
-            let stdin = if turn.images.is_empty() {
-                turn.prompt.to_owned()
-            } else {
-                let mut content = Vec::with_capacity(turn.images.len() + 1);
-                for image in turn.images {
-                    let data = encode_image(image)?;
-                    content.push(json!({
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": image.media_type, "data": data},
-                    }));
-                }
-                if !turn.prompt.trim().is_empty() {
-                    content.push(json!({"type": "text", "text": turn.prompt}));
-                }
-                format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": content}}))
-            };
+            let stdin = if streamed { claude_message(turn.prompt, turn.images)? } else { turn.prompt.to_owned() };
             Ok((arguments, Some(stdin)))
         }
         ProviderId::Codex => {
@@ -1222,7 +1315,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             add(&["-p", &prompt, "--output-format", "stream-json"]);
             match turn.access {
                 Access::Read => add(&["--mode", "plan", "--sandbox"]),
-                Access::Auto => add(&["--mode", "auto", "--sandbox"]),
+                Access::Auto => add(&["--mode", "auto", "--sandbox", "--settings", &antigravity_settings(turn.folder)]),
                 Access::Full => add(&["--mode", "auto", "--dangerously-skip-permissions"]),
             }
             let mut dirs = Vec::new();
@@ -1297,6 +1390,58 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             Ok((arguments, None))
         }
     }
+}
+
+/// A message as Claude Code reads one from its streamed input: a line of JSON, its pictures before its words.
+fn claude_message(text: &str, images: &[MessageImage]) -> Result<String, String> {
+    let mut content = Vec::with_capacity(images.len() + 1);
+    for image in images {
+        let data = encode_image(image)?;
+        content.push(json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": image.media_type, "data": data},
+        }));
+    }
+    if !text.trim().is_empty() {
+        content.push(json!({"type": "text", "text": text}));
+    }
+    Ok(format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": content}})))
+}
+
+/// What Antigravity is told for a turn that may change the folder. Its Auto mode is not there for every account,
+/// and without it a headless turn is refused each command it would have to ask about: so a command goes ahead
+/// unasked inside its sandbox. The sandbox hides what is outside the folder, where a worktree's repository keeps
+/// its history, so that is allowed by name.
+fn antigravity_settings(folder: &Path) -> String {
+    let mut settings = json!({"toolPermission": "proceed-in-sandbox"});
+    if let Some(history) = history_outside(folder) {
+        settings["permissions"] = json!({"allow": [format!("write_file({})", history.display().to_string().replace('\\', "/"))]});
+    }
+    settings.to_string()
+}
+
+/// The folder a repository keeps its history in, when that is not inside `folder`: a worktree's is in the
+/// repository it is of, and a folder inside a repository has it above itself.
+fn history_outside(folder: &Path) -> Option<PathBuf> {
+    let (at, marker) = folder.ancestors().map(|at| (at, at.join(".git"))).find(|(_, marker)| marker.exists())?;
+    if marker.is_dir() {
+        return (at != folder).then_some(marker);
+    }
+    // A worktree's `.git` is a file naming its own folder in the repository's, which names the repository's.
+    let named = std::fs::read_to_string(&marker).ok()?;
+    let own = at.join(named.lines().find_map(|line| line.strip_prefix("gitdir:"))?.trim());
+    let shared = std::fs::read_to_string(own.join("commondir")).map(|shared| own.join(shared.trim())).unwrap_or(own);
+    let mut history = PathBuf::new();
+    for part in shared.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                history.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => history.push(part),
+        }
+    }
+    Some(history)
 }
 
 fn encode_image(image: &MessageImage) -> Result<String, String> {
@@ -1617,7 +1762,15 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 if event["is_error"].as_bool() == Some(true) {
                     progress.error = text_of(&event["result"]).or(text_of(&event["subtype"]));
                 } else {
-                    progress.text = Some(event["result"].as_str().unwrap_or_default().to_owned());
+                    // A turn written to after its answer answers again: the answers are one reply, in their order.
+                    let said = event["result"].as_str().unwrap_or_default();
+                    progress.did.retain(|did| did.kind != StepKind::Text || !said.contains(&did.body));
+                    progress.text = Some(match progress.text.take().filter(|before| !before.trim().is_empty()) {
+                        Some(before) => format!("{before}
+
+{said}"),
+                        None => said.to_owned(),
+                    });
                 }
                 None
             }
@@ -1764,10 +1917,16 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         progress.record_usage(total, cached, window);
                     }
                 }
-                if result["status"].as_str() == Some("SUCCESS") {
-                    progress.text = Some(result["response"].as_str().unwrap_or_default().to_owned());
-                } else {
+                // Headless, a tool it would have to ask about is refused it: with nothing said after, that is why.
+                let refused: Vec<&str> =
+                    result["denied_actions"].as_array().into_iter().flatten().filter_map(|action| action["display_name"].as_str()).collect();
+                let said = result["response"].as_str().unwrap_or_default();
+                if result["status"].as_str() != Some("SUCCESS") {
                     progress.error = text_of(&result["error"]).or(text_of(&result["status"])).or(Some("The turn failed.".to_owned()));
+                } else if said.trim().is_empty() && !refused.is_empty() {
+                    progress.error = Some(format!("its CLI did not allow it to use {}.", refused.join(", ")));
+                } else {
+                    progress.text = Some(said.to_owned());
                 }
                 None
             }
@@ -2125,9 +2284,21 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let running = Running::of(&child);
 
     // Feed stdin concurrently so large payloads (e.g. pasted screenshots) can never deadlock against child stdout/stderr.
+    // A turn that is written to as it runs keeps reading until it is written to no more.
+    let live = turn.live.filter(|_| Steering::takes(turn.provider));
+    let mut written = live.map(Steering::open);
     let stdin_task = match (child.stdin.take(), stdin_payload) {
         (Some(mut stdin), Some(payload)) => Some(tokio::spawn(async move {
-            let _ = stdin.write_all(payload.as_bytes()).await;
+            let mut reading = stdin.write_all(payload.as_bytes()).await.is_ok();
+            while reading {
+                let Some(line) = (match written.as_mut() {
+                    Some(written) => written.recv().await,
+                    None => None,
+                }) else {
+                    break;
+                };
+                reading = stdin.write_all(line.as_bytes()).await.is_ok() && stdin.flush().await.is_ok();
+            }
             let _ = stdin.shutdown().await;
         })),
         _ => None,
@@ -2151,10 +2322,15 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         if !trimmed.starts_with('{') {
             continue;
         }
-        if turn.provider == ProviderId::Claude && is_skippable_claude_user_line(trimmed, progress.commands.is_empty()) {
+        // A message the CLI says it read is one of its `user` lines too, and is not skipped.
+        let read_one = live.is_some() && trimmed.contains(r#""isReplay":true"#);
+        if turn.provider == ProviderId::Claude && !read_one && is_skippable_claude_user_line(trimmed, progress.commands.is_empty()) {
             continue;
         }
         let Ok(event) = serde_json::from_str::<Value>(trimmed) else { continue };
+        if live.is_some_and(|live| live.hears(&event)) {
+            continue;
+        }
         if let Some(doing) = read(turn.provider, &event, &mut progress) {
             if last_doing.as_deref() != Some(doing.as_str()) {
                 last_doing = Some(doing.clone());
@@ -2182,6 +2358,9 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     }
     if !pending_did.is_empty() {
         heard(Heard::Did(pending_did));
+    }
+    if let Some(live) = live {
+        live.close();
     }
     if let Some(task) = stdin_task {
         let _ = task.await;
@@ -2220,7 +2399,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None };
+            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -2341,7 +2520,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None };
+            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -2667,6 +2846,17 @@ mod tests {
         );
         assert_eq!(notes, ["Run the tests", "Editing app.ts", "Writing"]);
         assert_eq!((progress.text.as_deref(), progress.session.as_deref(), progress.error), (Some("Done."), Some("s-1"), None));
+
+        // Written to after its answer, it answers again: the two are one reply, and neither is a step of the work.
+        let again = [
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "Built it."}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "Built it.", "session_id": "s-1"}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/work/a.md"}}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "Renamed it too."}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "Renamed it too.", "session_id": "s-1"}),
+        ];
+        assert_eq!(feed(ProviderId::Claude, &again).0.text.as_deref(), Some("Built it.\n\nRenamed it too."));
+        assert_eq!(steps(ProviderId::Claude, &again), [(StepKind::Tool, "Reading a.md".to_owned(), None)]);
     }
 
     #[test]
@@ -2718,6 +2908,14 @@ mod tests {
             &[json!({"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "", "error": "authentication required"}})],
         );
         assert_eq!(failed.error.as_deref(), Some("authentication required"));
+        // Real agy 1.5.27 on an account without its Auto mode: a refused command leaves no answer, and the result says
+        // what was refused.
+        let (refused, _) = feed(
+            ProviderId::Antigravity,
+            &[json!({"event": "result", "result": {"conversation_id": id, "status": "SUCCESS", "response": "", "num_turns": 1,
+                "denied_actions": [{"action": "command", "display_name": "Bash"}]}})],
+        );
+        assert_eq!((refused.error.as_deref(), refused.text), (Some("its CLI did not allow it to use Bash."), None));
     }
 
     /// The lines are the ones in Grok Build's guide to `grok -p --output-format streaming-json`, with a tool between
@@ -2922,6 +3120,7 @@ mod tests {
             browser: false,
             browser_mcp_config: None,
             bridge: None,
+            live: None,
         };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
         assert_eq!(
@@ -2972,8 +3171,105 @@ mod tests {
         );
         assert_eq!(
             line(turn(ProviderId::Antigravity, Access::Auto, None)),
-            "-p Do it. --output-format stream-json --mode auto --sandbox --model m"
+            "-p Do it. --output-format stream-json --mode auto --sandbox --settings {\"toolPermission\":\"proceed-in-sandbox\"} --model m"
         );
+    }
+
+    /// A turn the person can write to as it runs: Claude Code is given its messages a line each and says each one
+    /// it read. What it never read is for the next turn.
+    #[test]
+    fn written_to_as_it_runs() {
+        let steering = Steering::default();
+        // No CLI reads yet.
+        assert!(!steering.write("said early", "early", &[]));
+        let turn = Turn {
+            provider: ProviderId::Claude,
+            model: "m",
+            effort: DEFAULT,
+            access: Access::Auto,
+            folder: Path::new("/work"),
+            session: Some("s-1"),
+            prompt: "Do it.",
+            images: &[],
+            browser: false,
+            browser_mcp_config: None,
+            bridge: None,
+            live: Some(&steering),
+        };
+        let (arguments, stdin) = arguments(&turn).unwrap();
+        assert_eq!(
+            arguments.join(" "),
+            "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --input-format stream-json --replay-user-messages --model m --resume s-1"
+        );
+        let prompt: Value = serde_json::from_str(stdin.as_deref().unwrap().trim()).unwrap();
+        assert_eq!(prompt, json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "Do it."}]}}));
+
+        let mut written = steering.open();
+        assert!(steering.write("said one", "one", &[]));
+        assert!(steering.write("said two", "two", &[]));
+        let line: Value = serde_json::from_str(written.try_recv().unwrap().trim()).unwrap();
+        assert_eq!(line["message"]["content"], json!([{"type": "text", "text": "said one"}]));
+        // The first message it says it read is the prompt it was started with, the next the person's first.
+        let read_one = json!({"type": "user", "isReplay": true});
+        assert!(steering.hears(&read_one) && steering.hears(&read_one));
+        // Once it has answered it is written to no more.
+        assert!(!steering.hears(&json!({"type": "result", "result": "Done."})));
+        assert!(!steering.write("said three", "three", &[]));
+        assert!(written.try_recv().is_ok() && written.try_recv().is_err());
+        let (unread, read) = steering.end();
+        assert_eq!(unread.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["two"]);
+        assert_eq!(read, ["one"]);
+
+        // A CLI that ended without reading what it was written leaves it unread, whatever the next one reads.
+        let _first = steering.open();
+        assert!(steering.write("said four", "four", &[]));
+        let _second = steering.open();
+        assert!(steering.write("said five", "five", &[]));
+        assert!(steering.hears(&read_one) && steering.hears(&read_one));
+        let (unread, read) = steering.end();
+        assert_eq!(unread.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["four"]);
+        assert_eq!(read, ["five"]);
+
+        // One that answered while a command it left in the background still runs reads on, until that has ended
+        // and it has answered again.
+        let background = |tasks: Value| json!({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks});
+        let _waiting = steering.open();
+        steering.hears(&background(json!([{"task_id": "b1"}])));
+        steering.hears(&json!({"type": "result", "result": "It runs."}));
+        assert!(steering.write("said six", "six", &[]));
+        steering.hears(&json!({"type": "assistant"}));
+        steering.hears(&background(json!([])));
+        assert!(steering.write("said seven", "seven", &[]));
+        steering.hears(&json!({"type": "result", "result": "It ended."}));
+        assert!(!steering.write("said eight", "eight", &[]));
+        // One whose command ends after its answer is written to no more: it says so, and ends.
+        let _waiting = steering.open();
+        steering.hears(&background(json!([{"task_id": "b2"}])));
+        steering.hears(&json!({"type": "result", "result": "It runs."}));
+        steering.hears(&background(json!([])));
+        assert!(!steering.write("said nine", "nine", &[]));
+    }
+
+    /// Antigravity's sandbox is told where a worktree's repository keeps its history, outside the folder.
+    #[test]
+    fn antigravity_reaches_a_worktrees_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, worktree) = (dir.path().join("repo"), dir.path().join("trees").join("team"));
+        let own = repo.join(".git").join("worktrees").join("team");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(own.join("commondir"), "../..\n").unwrap();
+        std::fs::write(worktree.join(".git"), format!("gitdir: {}\n", own.display().to_string().replace('\\', "/"))).unwrap();
+
+        assert_eq!(history_outside(&repo), None);
+        assert_eq!(history_outside(&repo.join("docs")), Some(repo.join(".git")));
+        assert_eq!(history_outside(&worktree), Some(repo.join(".git")));
+        assert_eq!(history_outside(&worktree.join("src")), Some(repo.join(".git")));
+        assert_eq!(antigravity_settings(&repo), r#"{"toolPermission":"proceed-in-sandbox"}"#);
+        let settings: Value = serde_json::from_str(&antigravity_settings(&worktree)).unwrap();
+        let history = repo.join(".git").display().to_string().replace('\\', "/");
+        assert_eq!(settings, json!({"toolPermission": "proceed-in-sandbox", "permissions": {"allow": [format!("write_file({history})")]}}));
     }
 
     #[test]
@@ -2998,6 +3294,7 @@ mod tests {
             browser: true,
             browser_mcp_config: Some(&cfg),
             bridge: None,
+            live: None,
         })
         .unwrap()
         .0;
@@ -3015,6 +3312,7 @@ mod tests {
             browser: true,
             browser_mcp_config: None,
             bridge: None,
+            live: None,
         })
         .unwrap()
         .0;
@@ -3061,6 +3359,7 @@ mod tests {
             browser: false,
             browser_mcp_config: Some(&bridge_only),
             bridge,
+            live: None,
         })
         .unwrap()
         .0;
@@ -3080,6 +3379,7 @@ mod tests {
             browser: false,
             browser_mcp_config: None,
             bridge,
+            live: None,
         })
         .unwrap()
         .0;
@@ -3111,6 +3411,7 @@ mod tests {
                 browser: false,
                 browser_mcp_config: None,
                 bridge: None,
+                live: None,
             })
             .unwrap()
             .0
@@ -3124,7 +3425,10 @@ mod tests {
             line(ProviderId::Codex, "high"),
             "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model m -c model_reasoning_effort=\"high\" -"
         );
-        assert_eq!(line(ProviderId::Antigravity, "high"), "-p Do it. --output-format stream-json --mode auto --sandbox --model m --effort high");
+        assert_eq!(
+            line(ProviderId::Antigravity, "high"),
+            "-p Do it. --output-format stream-json --mode auto --sandbox --settings {\"toolPermission\":\"proceed-in-sandbox\"} --model m --effort high"
+        );
         assert_eq!(
             line(ProviderId::Grok, "high"),
             "--single=Do it. --output-format streaming-json --permission-mode auto --always-approve --sandbox workspace --model m --effort high"
@@ -3152,6 +3456,7 @@ mod tests {
             browser: false,
             browser_mcp_config: None,
             bridge: None,
+            live: None,
         };
 
         let (claude_args, claude_stdin) = arguments(&turn(ProviderId::Claude, Access::Auto, None, "Check this")).unwrap();

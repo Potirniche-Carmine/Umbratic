@@ -28,7 +28,7 @@ use crate::model::{
     LandingAction, LandingMode, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, ReviewCadence, Role, SavedSeats, Settings,
     Snapshot, Team, TeamChoice, TeamMode, Theme, Verdict, Waiting, Workstream, DEFAULT, LEAD, USER,
 };
-use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Turn, TurnUsage};
+use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Steering, Turn, TurnUsage};
 use crate::store::{random_id, Draft, SeatState, Store};
 use crate::team::{self, Checked, Outcome, Task};
 use crate::worktrees::{self, ActiveWorktree, FolderBaseline, MergeOutcome};
@@ -298,9 +298,13 @@ type Seat = (String, String);
 struct Run {
     id: String,
     task: JoinHandle<()>,
-    /// What the person wrote while the team was at work: wakes the lead immediately while waiting on workers,
-    /// or feeds into the lead's next turn if the lead is already mid-turn.
+    /// What the person wrote while the team was at work, for the lead's next turn: it wakes a lead that is waiting
+    /// on workers, unless messages are queued.
     waiting: Vec<(String, Vec<MessageImage>)>,
+    /// The lead's turn, while its CLI reads what the person writes as it goes.
+    live: Option<Arc<Steering>>,
+    /// What the person wrote that the lead read while its turn ran.
+    steered: Vec<String>,
     /// What the person wrote to a Direct agent's subagent, by its handle, for the subagent's next turn. A handle is
     /// here only while its subagent can still read what is put under it.
     asked: HashMap<String, Vec<(String, Vec<MessageImage>)>>,
@@ -1852,8 +1856,9 @@ impl Engine {
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(workstream_id) {
-            // The team is at work. What opens with the handle of a subagent at work is for that subagent's next turn;
-            // anything else wakes the lead immediately if it is waiting on teammates, else feeds its next turn.
+            // The team is at work. What opens with the handle of a subagent at work is for that subagent's next turn.
+            // Anything else is the lead's: its CLI reads it as its turn runs if it can, a lead waiting on teammates
+            // is woken by it, and otherwise it is what the lead reads next. With messages queued it is always next.
             Some(run) => {
                 let mut draft = written(workstream_id, &run.id, body, images.clone());
                 let subagent = team::addressed(body).filter(|handle| run.asked.contains_key(handle));
@@ -1864,8 +1869,18 @@ impl Engine {
                 match subagent.and_then(|handle| run.asked.get_mut(&handle)) {
                     Some(inbox) => inbox.push((body.to_owned(), images)),
                     None => {
-                        run.waiting.push((body.to_owned(), images));
-                        run.steer.notify_one();
+                        let queued = settings.queue_messages;
+                        // A Direct agent reads `/context` with the chat's summary, which only its next turn brings.
+                        let summarized = stored.team.resolved_mode() == TeamMode::Direct && handoff::after_context_command(body).is_some();
+                        let read = !queued
+                            && !summarized
+                            && run.live.as_ref().is_some_and(|live| live.write(&team::followup_prompt(&[body.to_owned()]), body, &images));
+                        if !read {
+                            run.waiting.push((body.to_owned(), images));
+                            if !queued {
+                                run.steer.notify_one();
+                            }
+                        }
                     }
                 }
                 message
@@ -1906,7 +1921,10 @@ impl Engine {
                 let steer = Arc::new(Notify::new());
                 let cancel = Arc::new(Notify::new());
                 let task = tokio::spawn(self.clone().run(context, body.to_owned(), images, steer.clone(), cancel.clone()));
-                runs.insert(workstream_id.to_owned(), Run { id: run_id, task, waiting: Vec::new(), asked: HashMap::new(), steer, cancel });
+                runs.insert(
+                    workstream_id.to_owned(),
+                    Run { id: run_id, task, waiting: Vec::new(), live: None, steered: Vec::new(), asked: HashMap::new(), steer, cancel },
+                );
                 message
             }
         };
@@ -1968,9 +1986,28 @@ impl Engine {
         self.changed();
     }
 
-    /// Takes any messages the person wrote while the team was at work without ending the run.
+    /// Takes any messages the person wrote while the team was at work without ending the run. Queued, they stay
+    /// where they are until the run has its answer.
     fn take_waiting(&self, workstream_id: &str) -> Vec<(String, Vec<MessageImage>)> {
+        if self.queues() {
+            return Vec::new();
+        }
         held(&self.runs).get_mut(workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default()
+    }
+
+    /// What the person wrote that the lead read while its turn ran, as it joins the request the work is checked against.
+    fn steered(&self, workstream_id: &str) -> String {
+        let read = held(&self.runs).get_mut(workstream_id).map(|run| std::mem::take(&mut run.steered)).unwrap_or_default();
+        if read.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nFollow-up:\n{}", read.join("\n\n"))
+        }
+    }
+
+    /// Whether what the person writes while the team works waits for the run's answer.
+    fn queues(&self) -> bool {
+        self.settings().is_ok_and(|settings| settings.queue_messages)
     }
 
     /// Ends a run, unless the person wrote meanwhile: then that is what the lead reads next.
@@ -2513,7 +2550,7 @@ impl Engine {
         loop {
             let lead_images = std::mem::take(&mut images);
             let turn_handoff = run_handoff.take();
-            let tasks = match self
+            let turned = self
                 .lead_turn(
                     &context,
                     &prompt,
@@ -2522,8 +2559,9 @@ impl Engine {
                     rounds,
                     &cancel,
                 )
-                .await
-            {
+                .await;
+            original_request.push_str(&self.steered(&context.workstream_id));
+            let tasks = match turned {
                 LeadTurnResult::Cancelled => return,
                 LeadTurnResult::Delegated(tasks) => tasks,
                 LeadTurnResult::Error => {
@@ -2657,7 +2695,9 @@ impl Engine {
                     finished_now.sort_by_key(|o| context.team.iter().position(|a| a.handle == o.handle));
                     let still = unique_in_team_order(&active_handles, &context.team);
                     let steer_prompt = team::steering_prompt(&still, &finished_now, &bodies, rounds >= team::DELEGATION_ROUNDS, &context.person);
-                    match self.lead_turn(&context, &steer_prompt, &steer_images, None, rounds, &cancel).await {
+                    let turned = self.lead_turn(&context, &steer_prompt, &steer_images, None, rounds, &cancel).await;
+                    original_request.push_str(&self.steered(&context.workstream_id));
+                    match turned {
                         LeadTurnResult::Cancelled => {
                             in_flight.shutdown().await;
                             return;
@@ -3123,6 +3163,9 @@ impl Engine {
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
         let _working = Working::start(self, &context.workstream_id, &agent.handle);
+        // The lead's CLI may read what the person writes while this turn runs.
+        let live = (agent.handle == LEAD && Steering::takes(agent.provider)).then(|| Live::start(self, context));
+        let steering = live.as_ref().map(|live| live.steering.as_ref());
         let (session, told) =
             self.store.session(&context.workstream_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
         // If a prior compaction produced a handoff summary for the lead, fold it into the first turn of the fresh session.
@@ -3209,6 +3252,7 @@ impl Engine {
                 browser,
                 browser_mcp_config: browser_mcp_ref,
                 bridge: bridge_env,
+                live: steering,
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
@@ -3814,6 +3858,7 @@ impl Engine {
             browser,
             browser_mcp_config: claude_mcp.as_deref(),
             bridge: None,
+            live: None,
         };
         if !held(&self.runs).contains_key(&context.workstream_id) {
             let error = "Stopped before finishing.".to_owned();
@@ -3954,6 +3999,38 @@ fn split_waiting(waiting: Vec<(String, Vec<MessageImage>)>) -> (Vec<String>, Vec
 }
 
 /// An agent shown as working for as long as its turn lasts, however the turn ends.
+/// The lead's turn while its CLI reads what the person writes as it goes. When the turn is over, what was written
+/// and never read is what the lead reads next.
+struct Live<'a> {
+    engine: &'a Engine,
+    workstream_id: &'a str,
+    run_id: &'a str,
+    steering: Arc<Steering>,
+}
+
+impl<'a> Live<'a> {
+    fn start(engine: &'a Engine, context: &'a Context) -> Self {
+        let steering = Arc::new(Steering::default());
+        if let Some(run) = held(&engine.runs).get_mut(&context.workstream_id).filter(|run| run.id == context.run_id) {
+            run.live = Some(steering.clone());
+        }
+        Live { engine, workstream_id: &context.workstream_id, run_id: &context.run_id, steering }
+    }
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        let (unread, read) = self.steering.end();
+        let mut runs = held(&self.engine.runs);
+        let Some(run) = runs.get_mut(self.workstream_id).filter(|run| run.id == self.run_id) else { return };
+        run.live = None;
+        run.steered.extend(read);
+        if !unread.is_empty() {
+            run.waiting.splice(0..0, unread);
+        }
+    }
+}
+
 struct Working<'a> {
     engine: &'a Engine,
     workstream_id: &'a str,
@@ -4768,6 +4845,8 @@ mod tests {
                 id: "r1".to_owned(),
                 task: tokio::spawn(async {}),
                 waiting: Vec::new(),
+                live: None,
+                steered: Vec::new(),
                 asked: [("subagent-1".to_owned(), Vec::new())].into(),
                 steer: std::sync::Arc::new(tokio::sync::Notify::new()),
                 cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -4790,6 +4869,47 @@ mod tests {
         assert!(engine.asked(&id, "r1", "subagent-1").is_empty());
         assert_eq!(engine.send(&id, "@subagent-1 and add a test", &[]).unwrap().to, ["lead"]);
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 3);
+    }
+
+    /// With messages queued, what is written during a run wakes nobody and is not taken by the work under way: it is
+    /// there when the run has its answer.
+    #[tokio::test]
+    async fn a_queued_message_waits_for_the_runs_answer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&scratch.path().join("data"), false).unwrap();
+        engine.ready().await;
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+        let steer = std::sync::Arc::new(tokio::sync::Notify::new());
+        held(&engine.runs).insert(
+            id.clone(),
+            super::Run {
+                id: "r1".to_owned(),
+                task: tokio::spawn(async {}),
+                waiting: Vec::new(),
+                live: None,
+                steered: Vec::new(),
+                asked: Default::default(),
+                steer: steer.clone(),
+                cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+        let woken = || async { tokio::time::timeout(std::time::Duration::from_millis(20), steer.notified()).await.is_ok() };
+
+        // As it comes, a message steers: the lead is woken and reads it with the work under way.
+        engine.send(&id, "use blue", &[]).unwrap();
+        assert!(woken().await);
+        assert_eq!(engine.take_waiting(&id).len(), 1);
+
+        assert_eq!(engine.call("settings.set", &json!({"queueMessages": true})).await.unwrap()["queueMessages"], true);
+        engine.send(&id, "and then add a test", &[]).unwrap();
+        assert!(!woken().await);
+        assert!(engine.take_waiting(&id).is_empty());
+        let left = engine.finish(&id);
+        assert_eq!(left.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["and then add a test"]);
     }
 
     #[tokio::test]
@@ -4860,6 +4980,8 @@ mod tests {
                 id: "r1".to_owned(),
                 task,
                 waiting: Vec::new(),
+                live: None,
+                steered: Vec::new(),
                 asked: Default::default(),
                 steer: std::sync::Arc::new(tokio::sync::Notify::new()),
                 cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -4928,7 +5050,7 @@ mod tests {
         let handle = tokio::spawn(async move { wait.notified().await });
         held(&engine.runs).insert(
             id.clone(),
-            super::Run { id: "run-1".to_owned(), task: handle, waiting: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
+            super::Run { id: "run-1".to_owned(), task: handle, waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
         );
         let refused = engine
             .call(
@@ -5103,7 +5225,7 @@ mod tests {
         let handle = tokio::spawn(async move { waiting.notified().await });
         held(&engine.runs).insert(
             ws2.clone(),
-            super::Run { id: "run-iso".to_owned(), task: handle, waiting: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
+            super::Run { id: "run-iso".to_owned(), task: handle, waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
         );
         let no_wt = engine.call("settings.set", &json!({"worktrees": false})).await.unwrap();
         assert_eq!(no_wt["worktrees"], false);

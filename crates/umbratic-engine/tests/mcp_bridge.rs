@@ -22,13 +22,14 @@ case "$1" in
     esac
     exit 0 ;;
 esac
-case "$*" in *--input-format*)
+case "$*" in *--no-session-persistence*)
   echo '{"type":"system","subtype":"init","session_id":"asked"}'
   while read -r line; do
     case "$line" in *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"limits","response":{"subscription_type":"max","rate_limits_available":false}}}' ;; esac
   done
   exit 0 ;;
 esac
+streamed=; case "$*" in *--input-format*) streamed=1 ;; esac
 
 echo "claude $*" >> "$UMBRATIC_STAND_IN/calls.log"
 session="claude-$$"
@@ -42,7 +43,13 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-prompt=$(cat)
+if [ -n "$streamed" ]; then
+  # Written to as it runs, it is given its prompt as one line of JSON, and more lines after it.
+  IFS= read -r line
+  prompt=$(printf '%s\n' "$line" | awk '{ bs = "\\"; s = substr($0, index($0, "\"text\":\"") + 8); gsub(/\\\\/, "\001", s); gsub(/\\"/, "\002", s); sub(/".*/, "", s); gsub(/\\n/, "\n", s); gsub(/\\t/, "\t", s); gsub(/\002/, "\"", s); n = split(s, part, "\001"); s = part[1]; for (i = 2; i <= n; i++) s = s bs part[i]; printf "%s", s }')
+else
+  prompt=$(cat)
+fi
 
 case "$prompt" in
   *'You are subagent '*)

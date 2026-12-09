@@ -337,6 +337,8 @@ export type Settings = {
   autoNewTopicDirect: boolean;
   /** On Direct, the first message after switching models carries a summary of the chat so far. */
   bringChatOnSwitch: boolean;
+  /** What is written while the team works waits for the run's answer, instead of steering it. */
+  queueMessages: boolean;
   /** The effort last chosen for a model on Direct, by `provider/model`: what `@` offers that model at. */
   efforts: Record<string, string>;
 };

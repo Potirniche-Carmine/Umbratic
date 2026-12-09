@@ -177,6 +177,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           <Row label="Bring the chat when switching models" caption="In Direct, send a summary of the chat with your first message to another model (off by default).">
             <Switch label="Bring the chat when switching models" value={settings.bringChatOnSwitch} onChange={bringChatOnSwitch => onSet({bringChatOnSwitch})} />
           </Row>
+          <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it (off by default).">
+            <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
+          </Row>
           <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
             <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
           </Row>

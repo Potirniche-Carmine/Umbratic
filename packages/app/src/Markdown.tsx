@@ -21,8 +21,8 @@ type Block =
 /** Blocks fill their parent container cleanly instead of pinching wide screens into a narrow strip. */
 const FENCE = /^\s*```([\w.+-]*)/;
 const LIST_ITEM = /^\s*([-*+]|\d+[.)])\s+(.*)$/;
-const HAS_INLINE = /[`*_[@]/;
-const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n]*?_)|(\[[^\]\n]+\]\([^)\s]+\))|(@[\p{L}][\p{L}\p{N}_-]*)/gu;
+const HAS_INLINE = /[`*_[@<]/;
+const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n]*?_)|(\[[^\]\n]+\]\([^)\s]+\))|(@[\p{L}][\p{L}\p{N}_-]*)|(<(kbd|code|b|strong|i|em)>[^\n]+?<\/\8>)/gu;
 const WORD_BEFORE = /[\p{L}\p{N}_]/u;
 const CODE_EDGE = <Text style={{fontFamily: sans}}> </Text>;
 
@@ -282,6 +282,17 @@ export function inline(
       out.push(<Text key={id} style={styles.italic}>{inner}</Text>);
     } else if (match[5]) {
       out.push(token.slice(1, token.indexOf('](')));
+    } else if (match[7]) {
+      // What a reply writes as HTML: a key or code as code, the rest as bold or italic.
+      const tag = match[8];
+      const body = token.slice(tag.length + 2, -tag.length - 3);
+      if (tag === 'kbd' || tag === 'code') {
+        out.push(<Text key={id} style={styles.code}>{CODE_EDGE}{body}{CODE_EDGE}</Text>);
+      } else {
+        const inner = inline(body, styles, `${id}.`, onMentionPress, personHandle, onFilePress);
+        INLINE.lastIndex = nextIndex;
+        out.push(<Text key={id} style={tag === 'b' || tag === 'strong' ? styles.bold : styles.italic}>{inner}</Text>);
+      }
     } else if (isTeamHandle) {
       out.push(onMentionPress
         ? <MentionLink key={id} label={mentioned(token)} handle={mentionName} onPress={onMentionPress} styles={styles} />

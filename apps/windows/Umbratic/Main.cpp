@@ -632,9 +632,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
       initialHeight = (std::min)(initialHeight, workH);
       int x = monitor.rcWork.left + (workW - initialWidth) / 2;
       int y = monitor.rcWork.top + (workH - initialHeight) / 2;
-      SetWindowPos(window, nullptr, x, y, initialWidth, initialHeight, SWP_NOZORDER | SWP_FRAMECHANGED);
+      // Placed without being activated: a window activated while hidden is not activated again when shown, and would
+      // keep the keyboard to itself instead of handing it to the island.
+      SetWindowPos(window, nullptr, x, y, initialWidth, initialHeight, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     } else {
-      SetWindowPos(window, nullptr, 0, 0, initialWidth, initialHeight, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+      SetWindowPos(window, nullptr, 0, 0, initialWidth, initialHeight, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
     show = RestorePlacement(window, show);
 

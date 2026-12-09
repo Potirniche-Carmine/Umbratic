@@ -516,6 +516,8 @@ pub struct Settings {
     pub auto_new_topic_direct: bool,
     /// On Direct, the first message after switching models carries a summary of the chat so far.
     pub bring_chat_on_switch: bool,
+    /// What is written while the team works waits for the run's answer, instead of steering it.
+    pub queue_messages: bool,
     /// The effort last chosen for a model on Direct, by `provider/model`: what the message box offers that model at.
     pub efforts: BTreeMap<String, String>,
 }
@@ -609,6 +611,7 @@ impl Default for Settings {
             auto_new_topic: true,
             auto_new_topic_direct: false,
             bring_chat_on_switch: false,
+            queue_messages: false,
             efforts: BTreeMap::new(),
         }
     }

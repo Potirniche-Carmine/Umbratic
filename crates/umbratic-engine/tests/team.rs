@@ -177,17 +177,24 @@ case "$1" in
     echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "ada@example.com", "subscriptionType": null}'; exit 0 ;;
   update) echo 9.9.10 > "$UMBRATIC_STAND_IN/claude-version"; echo "Updated to 9.9.10"; exit 0 ;;
 esac
-case "$*" in *--input-format*)
+case "$*" in *--no-session-persistence*)
   echo '{"type":"system","subtype":"init","session_id":"asked"}'
   while read -r line; do
     case "$line" in *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"limits","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":30,"utilization_precise":30.5,"resets_at":"2030-03-17T17:46:40+00:00"},"seven_day":{"utilization":6,"resets_at":"2030-03-22T08:53:20Z"},"model_scoped":[{"display_name":"Fable","utilization":21,"resets_at":"2030-03-22T08:53:20Z"}]}}}}' ;; esac
   done
   exit 0 ;;
 esac
+streamed=; case "$*" in *--input-format*) streamed=1 ;; esac
 echo "claude $*" >> "$UMBRATIC_STAND_IN/calls"
 session=claude-$$
 while [ $# -gt 0 ]; do [ "$1" = --resume ] && session=$2; shift; done
-prompt=$(cat)
+if [ -n "$streamed" ]; then
+  # Written to as it runs, it is given its prompt as one line of JSON, and more lines after it.
+  IFS= read -r line
+  prompt=$(printf '%s\n' "$line" | awk '{ bs = "\\"; s = substr($0, index($0, "\"text\":\"") + 8); gsub(/\\\\/, "\001", s); gsub(/\\"/, "\002", s); sub(/".*/, "", s); gsub(/\\n/, "\n", s); gsub(/\\t/, "\t", s); gsub(/\002/, "\"", s); n = split(s, part, "\001"); s = part[1]; for (i = 2; i <= n; i++) s = s bs part[i]; printf "%s", s }')
+else
+  prompt=$(cat)
+fi
 printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 . "$UMBRATIC_STAND_IN/brain"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
