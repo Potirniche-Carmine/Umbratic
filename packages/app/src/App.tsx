@@ -149,7 +149,6 @@ type ChatPaneProps = {
   runs: Run[];
   loading: boolean;
   activity: Record<string, Activity>;
-  steps: StepsSource;
   context: ContextUsage | null;
   providers: Provider[];
   settings: Settings;
@@ -183,7 +182,7 @@ type ChatPaneProps = {
 
 /** One chat + composer pane. In single view it renders with zero header chrome; in split view it adds a quiet header bar. */
 const ChatPane = memo(function ChatPane({
-  pane, flex = 1, split, active, workstream, folder, folderPrefix, messages, runs, loading, activity, steps, context,
+  pane, flex = 1, split, active, workstream, folder, folderPrefix, messages, runs, loading, activity, context,
   providers, settings, paused, autoFocus, tips, extensionsByProvider, error, teamError, composerRef,
   onActivate, onClosePane, onSend, onStop, onLand, onSetTeam, onCompact, onNewSession,
   onOpenThreads, onOpenAgent, onOpenFile, onReadImage, onPickFile, onPickFolder,
@@ -238,7 +237,7 @@ const ChatPane = memo(function ChatPane({
       </Hoverable>
     </View> : null}
     <Chat workstreamId={wsId} working={workstream.working} agents={workstream.team.agents} messages={messages} runs={runs}
-      landing={workstream.landing} providers={providers} activity={activity} steps={steps} userName={settings.userName} direct={direct} paused={paused} loading={loading}
+      landing={workstream.landing} providers={providers} activity={activity} userName={settings.userName} direct={direct} paused={paused} loading={loading}
       onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={onReadImage} />
     {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
     {active && error ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
@@ -426,13 +425,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const activeRuns = effectiveActivePane === 'secondary' && secondaryWorkstream ? secondaryRuns : primaryRuns;
   const activeActivity = activeWorkstreamId ? (activityById[activeWorkstreamId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;
 
-  // A workstream's steps, for its chat and for the panel beside it. A new source each time the workstream or reconnect
+  // The active workstream's steps, for the panel beside it. A new source each time the workstream or reconnect
   // generation changes: an open log asks for its steps again.
-  const primaryStepsId = workstream?.id;
-  const secondaryStepsId = secondaryWorkstream?.id;
-  const primarySteps = useMemo(() => stepsOf(actions, primaryStepsId), [actions, reloads, primaryStepsId]);
-  const secondarySteps = useMemo(() => stepsOf(actions, secondaryStepsId), [actions, reloads, secondaryStepsId]);
-  const stepsSource = effectiveActivePane === 'secondary' && secondaryWorkstream ? secondarySteps : primarySteps;
+  const stepsSource = useMemo(() => stepsOf(actions, activeWorkstreamId ?? undefined), [actions, reloads, activeWorkstreamId]);
 
   const notice = status === 'reconnecting' ? 'Reconnecting…' : null;
   const close = useCallback(() => setDialog(null), []);
@@ -788,7 +783,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             runs={primaryRuns}
             loading={!!loadingById[workstream.id]}
             activity={activityById[workstream.id] ?? EMPTY_ACTIVITY}
-            steps={primarySteps}
             context={liveContexts[workstream.id] ?? workstream.context ?? null}
             providers={snapshot.providers}
             settings={settings}
@@ -833,7 +827,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
               runs={secondaryRuns}
               loading={!!loadingById[secondaryWorkstream.id]}
               activity={activityById[secondaryWorkstream.id] ?? EMPTY_ACTIVITY}
-              steps={secondarySteps}
               context={liveContexts[secondaryWorkstream.id] ?? secondaryWorkstream.context ?? null}
               providers={snapshot.providers}
               settings={settings}
