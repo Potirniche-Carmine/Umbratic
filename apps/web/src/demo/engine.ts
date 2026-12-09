@@ -78,7 +78,7 @@ export class Engine {
     userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
     browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
     worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask', expert: false,
-    autoNewTopic: true, autoNewTopicDirect: false, bringChatOnSwitch: false, ...shown};
+    autoNewTopic: true, autoNewTopicDirect: false, bringChatOnSwitch: false, efforts: {}, ...shown};
   private ids = 0;
   private stepId = 0;
   private quiet = false;

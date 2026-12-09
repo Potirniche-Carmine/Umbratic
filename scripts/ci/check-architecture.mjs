@@ -462,10 +462,10 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     }
   }
 
-  // 4. Updater & release distribution files must reference only Potirniche-Carmine/umbratic-releases.
+  // 4. Updater & release distribution files must reference only Potirniche-Carmine/umbratic-releases. Settings
+  //    names no address of its own, and must not gain the source repo's.
   const releaseFiles = [
     'packages/app/src/updates.ts',
-    'packages/app/src/SettingsPage.tsx',
     'native/macos/UMUpdater.mm',
     'native/shared/UpdateRelease.h',
     'apps/windows/Umbratic/Updater/update-core.psm1',
@@ -473,10 +473,10 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     'scripts/release/local-release.mjs',
     'scripts/windows/setup.iss',
   ];
-  for (const rel of releaseFiles) {
+  for (const rel of [...releaseFiles, 'packages/app/src/SettingsPage.tsx']) {
     if (!existsSync(join(root, rel))) continue;
     const text = read(root, rel);
-    if (!text.includes('Potirniche-Carmine/umbratic-releases')) {
+    if (releaseFiles.includes(rel) && !text.includes('Potirniche-Carmine/umbratic-releases')) {
       errors.push(`${rel} must reference Potirniche-Carmine/umbratic-releases.`);
     }
     if (/Potirniche-Carmine\/Umbratic\b/.test(text)) {

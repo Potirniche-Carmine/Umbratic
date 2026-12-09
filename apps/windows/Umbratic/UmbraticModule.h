@@ -14,6 +14,7 @@ void StopEngine();
 std::string DataDirectory();
 std::filesystem::path LocalAppData();
 bool HandleShortcut(MSG const& message);
+bool HandlePaste(MSG const& message);
 
 struct PackageProvider : winrt::implements<PackageProvider, winrt::Microsoft::ReactNative::IReactPackageProvider> {
   void CreatePackage(winrt::Microsoft::ReactNative::IReactPackageBuilder const& builder) noexcept;
@@ -46,6 +47,8 @@ struct UmbraticWindowModule {
   void CopyImage(std::string uriOrPath, winrt::Microsoft::ReactNative::ReactPromise<bool> promise) noexcept;
   REACT_METHOD(SaveImage, L"saveImage")
   void SaveImage(std::string uriOrPath, std::string suggestedName, winrt::Microsoft::ReactNative::ReactPromise<bool> promise) noexcept;
+  REACT_METHOD(OpenFolder, L"openFolder")
+  void OpenFolder(std::string path) noexcept;
   REACT_METHOD(AckTerminate, L"ackTerminate")
   void AckTerminate() noexcept;
   REACT_METHOD(AddListener, L"addListener")

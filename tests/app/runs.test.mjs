@@ -83,11 +83,24 @@ test('an answer that ends with a question and its choices is read as one', () =>
   assert.deepEqual(question('Both would work.\n\nQUESTION: Which database should the export use?\n- SQLite (recommended)\n- Postgres\n'),
     {before: 'Both would work.', ask: 'Which database should the export use?', choices: plain('SQLite (recommended)', 'Postgres')});
   assert.deepEqual(question('**QUESTION:** Ship it now?\n\n1. **Yes**\n2. No, wait for the tests'), {before: '', ask: 'Ship it now?', choices: plain('Yes', 'No, wait for the tests')});
-  // Anything else is an answer like any other: no choices, one choice, or more written after them.
+  // No agent is told how to ask: a line that ends in a question mark, in bold or not, with the choices under it.
+  assert.deepEqual(question('The question tool is not available here.\n\n**Should the export be CSV or JSON?**\n\n1. CSV\n2. JSON\n'),
+    {before: 'The question tool is not available here.', ask: 'Should the export be CSV or JSON?', choices: plain('CSV', 'JSON')});
+  assert.deepEqual(question('@You Both would work. Which `database` do you want?\n- SQLite\n- Postgres'),
+    {before: '', ask: '@You Both would work. Which `database` do you want?', choices: plain('SQLite', 'Postgres')});
+  // What is set in under a choice is the rest of what choosing it means.
+  assert.deepEqual(question('Which database?\n- **SQLite**\n  One file in the folder.\n  Nothing to install.\n- Postgres: several machines\n  can share it').choices,
+    [{label: 'SQLite', detail: 'One file in the folder. Nothing to install.'}, {label: 'Postgres', detail: 'Several machines can share it'}]);
+  // Anything else is an answer like any other: no choices, one choice, more written after them, a list under a
+  // title or under a line that asks nothing, and lines between the question and its choices.
   assert.equal(question('QUESTION: Which database?'), null);
   assert.equal(question('QUESTION: Which database?\n- SQLite'), null);
   assert.equal(question('QUESTION: Which database?\n- SQLite\n- Postgres\n\nTell me when you know.'), null);
-  assert.equal(question('The question: which database?\n- SQLite\n- Postgres'), null);
+  assert.equal(question('## What changed?\n- The parser\n- Its tests'), null);
+  assert.equal(question('What changed:\n- The parser\n- Its tests'), null);
+  assert.equal(question('Done. Want me to commit it?'), null);
+  assert.equal(question('Which one?\n    let x = 1;\n- CSV\n- JSON'), null);
+  assert.equal(question('- SQLite\n- Postgres'), null);
   assert.equal(chosen('SQLite (recommended)'), 'SQLite');
   assert.equal(chosen('Postgres'), 'Postgres');
   assert.equal(recommended('SQLite (recommended)'), true);

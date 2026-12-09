@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, modelPicks, modelPicksFor, roleLabel, seatOn, seatOnModel, subagentsAtWork, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, modelOffers, modelPicks, modelPicksFor, roleLabel, seatOn, seatOnModel, subagentsAtWork, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
@@ -171,7 +171,7 @@ test('on Direct the message box offers every model of the connected CLIs for @',
   const picks = modelPicks({provider: 'claude', model: 'fable'}, connected);
   // A row to a model, CLI by CLI as the team editor lists them, without the CLI that is not signed in.
   assert.deepEqual(picks.map(item => item.name), ['Claude Opus 5.5', 'Claude Fable', 'Claude Haiku', 'GPT-6.2 Sol', 'Grok 4.7']);
-  assert.deepEqual(picks[3], {provider: 'codex', model: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', cli: 'Codex', current: false});
+  assert.deepEqual(picks[3], {provider: 'codex', model: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', cli: 'Codex', effort: 'medium', efforts: ['medium', 'high'], current: false});
   assert.deepEqual(picks.filter(item => item.current).map(item => item.model), ['fable']);
   // A seat left on its CLI's default is on the first model listed.
   assert.deepEqual(modelPicks({provider: 'claude', model: 'default'}, connected).filter(item => item.current).map(item => item.model), ['opus']);
@@ -186,4 +186,32 @@ test('on Direct the message box offers every model of the connected CLIs for @',
   assert.deepEqual(names('codex'), ['GPT-6.2 Sol']);
   assert.deepEqual(names('GrokBuild'), ['Grok 4.7']);
   assert.deepEqual(names('gemini'), []);
+});
+
+test('@ offers a model at an effort, and at each of its efforts once the name is that model alone', () => {
+  const lead = {provider: 'claude', model: 'fable', effort: 'max'};
+  const efforts = picks => Object.fromEntries(picks.map(item => [item.model, item.effort]));
+  // A model has the effort the agent is on when it takes it, and else a concrete one of its own.
+  assert.deepEqual(efforts(modelPicks(lead, providers)), {opus: 'max', fable: 'max', haiku: 'high', 'gemini-4-hydrogen': 'high',
+    'gemini-4-neon': 'high', 'gemini-4-plain': 'default', 'gpt-6.2-sol': 'medium', 'grok-4.7': 'medium'});
+  // The effort last chosen for a model comes first, while that model still takes it; the open model keeps its own.
+  const last = {[effortKey({provider: 'antigravity', model: 'gemini-4-neon'})]: 'xhigh', 'claude/opus': 'low', 'claude/fable': 'low', 'claude/haiku': 'max'};
+  const picks = modelPicks(lead, providers, last);
+  assert.deepEqual(efforts(picks), {opus: 'low', fable: 'max', haiku: 'high', 'gemini-4-hydrogen': 'high',
+    'gemini-4-neon': 'xhigh', 'gemini-4-plain': 'default', 'gpt-6.2-sol': 'medium', 'grok-4.7': 'medium'});
+  assert.deepEqual(seatOnModel(lead, 'antigravity', 'gemini-4-neon', providers, last), {provider: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh'});
+
+  // Several models: one row each. One model: a row to each effort it takes, the one it would have had marked.
+  assert.deepEqual(modelOffers(picks, 'gemini').map(item => `${item.model} ${item.effort}`),
+    ['gemini-4-hydrogen high', 'gemini-4-neon xhigh', 'gemini-4-plain default']);
+  const neon = modelOffers(picks, 'neon');
+  assert.deepEqual(neon.map(item => item.effort), ['low', 'high', 'xhigh']);
+  assert.deepEqual(neon.map(item => !!item.preferred), [false, false, true]);
+  assert.ok(neon.every(item => item.model === 'gemini-4-neon' && !item.current));
+  // The model the agent is on: the effort it has there is the one marked, and the only one that is the current.
+  const fable = modelOffers(picks, 'fable');
+  assert.deepEqual(fable.filter(item => item.current).map(item => item.effort), ['max']);
+  assert.deepEqual(fable.filter(item => item.preferred).map(item => item.effort), ['max']);
+  // A model with no effort to choose stays one row.
+  assert.deepEqual(modelOffers(picks, 'plain').map(item => item.effort), ['default']);
 });

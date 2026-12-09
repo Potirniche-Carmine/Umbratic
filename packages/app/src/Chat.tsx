@@ -79,7 +79,7 @@ export function Pulse({size = 7, color, paused = false}: {size?: number; color?:
 }
 
 /**
- * The choices under a question of the lead's. Pressing one sends it as the person's answer. Once the person
+ * The choices under a question an agent asked. Pressing one sends it as the person's answer. Once the person
  * has answered, by a choice or in their own words, the choices stay as they were asked, with the one taken marked.
  */
 function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string | null; onChoose?: (choice: string) => void}) {
@@ -328,7 +328,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
       </View> : (showCopy ? <MessageCopyButton body={message.body} onKeepVisible={setKeepCopy} floating /> : null)}
       {asked ? <>
         {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
-        <Text selectable {...noFocusRing} style={[styles.ask, !!asked.before && styles.askAfter]}>{asked.ask}</Text>
+        <Markdown body={asked.ask} style={asked.before ? styles.askAfter : styles.ask} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
       </> : (message.kind === 'error'
         ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
@@ -649,7 +649,7 @@ const useStyles = themed(colors => StyleSheet.create({
   thumbPress: {borderRadius: 8},
   thumb: {width: 80, height: 80, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
-  askAfter: {marginTop: 14},
+  askAfter: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text, marginTop: 14},
   choices: {width: '100%', maxWidth: 620, marginTop: 10, borderRadius: 12, overflow: 'hidden',
     backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   choice: {flexDirection: 'row', alignItems: 'flex-start', gap: 11, paddingHorizontal: 14, paddingVertical: 11},

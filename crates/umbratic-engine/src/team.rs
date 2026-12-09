@@ -42,14 +42,6 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence:
     };
     match agent.role {
         Role::Lead => {
-            let isolation = if isolated {
-                format!(
-                    "Each teammate works in an isolated checkout and Umbratic integrates their changes into this workstream's branch automatically — \
-                     do not manage git worktrees or ask @{person} where to merge the branch.\n\n"
-                )
-            } else {
-                String::new()
-            };
             let reviewed = match (has_reviewer, cadence) {
                 (true, ReviewCadence::Completion) => format!(
                     "When your work changes files, @{REVIEWER} runs one completion check on the unified diff before your final answer reaches @{person}. \
@@ -73,21 +65,13 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence:
                  Everything up to the next line that starts with a handle is that teammate's task. A teammate knows nothing of this conversation, \
                  so each task must stand on its own: the goal, the files, what done looks like. Tasks given in the same reply run in parallel. \
                  Use workers when independent parts or files can progress in parallel; answer a small or tightly coupled request yourself without delegating.\n\n\
-                 {isolation}Before the first task of a reply, write @{person} a line or two starting with @{person}, as you would to a colleague in a chat: what you are starting and who is on it. \
+                 Before the first task of a reply, write @{person} a line or two starting with @{person}, as you would to a colleague in a chat: what you are starting and who is on it. \
                  They read that at once, while the team works.\n\n\
                  {reviewed}You get every result of a round together, and can then delegate again or answer.\n\n\
                  A reply with no line that starts with a handle is your answer to @{person}; start it with @{person}. They do not read what your teammates wrote, so make it complete. \
                  An @ with a teammate's handle sends work, so when you only speak of a teammate, to @{person} or inside a task, write the name without it: worker-1, reviewer.\n\n\
-                 Workers will stop and ask you a question (starting with `QUESTION:`) whenever they are unsure or face a decision they should not make alone. \
-                 {question_routing}If you know the answer or can make the call within @{person}'s request, answer the worker yourself by delegating back to them with your decision. \
-                 Only if you are also unsure, or only @{person} can decide, stop and prompt @{person} directly (starting with @{person}).\n\n\
-                 When only @{person} can decide something, do not guess: ask them as your answer. Say first, in a short paragraph, what you found \
-                 and why the decision is theirs. If there are choices, end the reply with a line that starts with `QUESTION:` and the choices under it \
-                 as a list, the one you recommend first and marked so, each with what choosing it means after a colon:\n\n\
-                 QUESTION: Which database should the export use?\n\
-                 - SQLite (recommended): one file in the folder, nothing to install\n\
-                 - Postgres: for when several machines have to share the data\n\n\
-                 They pick one or write back in their own words.\n\n\
+                 A worker that has something to ask you before it finishes replies with `QUESTION:` and what it asks, in place of a report. \
+                 {question_routing}To answer, give that worker its task again with your answer in it.\n\n\
                  {by_handle}",
                 team = teammates.join(", "),
                 by_handle = by_handle("a task"),
@@ -95,7 +79,7 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence:
         }
         Role::Worker => {
             let workspace_note = if isolated {
-                format!("@{LEAD} leads the team. You work in your own isolated checkout of this folder and Umbratic integrates your changes automatically; edit files directly without creating extra git branches or checkouts.")
+                format!("@{LEAD} leads it and gives you tasks.")
             } else {
                 format!("@{LEAD} leads it and gives you tasks, which other workers may be doing beside you in the same folder: touch only what your task needs.")
             };
@@ -110,9 +94,8 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence:
             format!(
                 "You are @{handle}, a worker on a team of coding agents in Umbratic. The team works in the folder {folder}. {workspace_note}\n\n\
                  Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open.{reviewed}\n\n\
-                 Whenever you are unsure about something, the task is ambiguous, or you face a decision you should not make on your own, do not guess: \
-                 stop and ask @{LEAD} directly by starting your reply with `QUESTION:` followed by what you need decided and any options or context. \
-                 {question_routing}@{LEAD} will answer you (or ask the person if @{LEAD} is also unsure) and follow up with your next step.\n\n\
+                 To ask @{LEAD} something before you finish, start your reply with `QUESTION:` and what you ask. \
+                 {question_routing}@{LEAD} answers with your task again.\n\n\
                  {by_handle}",
                 handle = agent.handle,
                 by_handle = by_handle("a report"),
@@ -167,10 +150,7 @@ pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str]) ->
          Do not write `@worker-1` style delegations in plain text.\n\n\
          When asked to delegate, run parallel subtasks, or use another CLI or model, call the built-in MCP tool \
          `umbratic_spawn_agents` (`provider`, optional `model`, `prompt`, optional `read_only`, optional `label`). \
-         {providers_note} Spawned subagents work at the same time in this same folder, so give them parts that do not touch the same files.\n\n\
-         When only {person} can decide something, do not guess: say first what you found and why the decision is theirs. \
-         If there are choices, end your reply with a line starting with `QUESTION:` and list the options underneath \
-         (putting your recommendation first marked `(recommended)` with a brief explanation after a colon), so {person} can pick one or write back."
+         {providers_note} Spawned subagents work at the same time in this same folder, so give them parts that do not touch the same files."
     )
 }
 
@@ -391,27 +371,51 @@ pub fn asks_lead(report: &str) -> bool {
 /// What the lead says in the chat when the person stops the team. The person stopped it, so it waits on nobody.
 pub const STOPPED: &str = "Stopped before the team finished.";
 
-/// Whether the lead's latest reply to the person waits on them: it ends with a `QUESTION:` line, the choices under it
-/// as a list, or it is an error that ended the run. The line may be dressed in markdown, as `**QUESTION:**`.
+/// Whether the lead's latest reply to the person waits on them: it asks them something, or it is an error that ended
+/// the run.
 pub fn waiting(kind: MessageKind, body: &str) -> Option<Waiting> {
     match kind {
         MessageKind::Error if body != STOPPED => Some(Waiting::Stopped),
-        MessageKind::Message => {
-            let dressing = |letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>');
-            // A list item: a dash, star or plus, or a number with a dot or a bracket, then a space.
-            let choice = |line: &str| {
-                let line = line.trim_start();
-                let digits = line.find(|letter: char| !letter.is_ascii_digit()).unwrap_or(line.len());
-                let marker = if digits > 0 { line[digits..].strip_prefix(['.', ')']) } else { line.strip_prefix(['-', '*', '+']) };
-                marker.is_some_and(|after| after.starts_with(char::is_whitespace))
-            };
-            let last = body.lines().rev().find(|line| !line.trim().is_empty() && !choice(line))?;
-            let rest = last.trim_start_matches(dressing);
-            let asked = rest.get(..8).filter(|word| word.eq_ignore_ascii_case("QUESTION")).map(|_| rest[8..].trim_start_matches(dressing))?;
-            asked.strip_prefix(':').filter(|ask| !ask.trim_matches(dressing).is_empty()).map(|_| Waiting::Question)
-        }
+        MessageKind::Message if asks_person(body) => Some(Waiting::Question),
         _ => None,
     }
+}
+
+/// Whether a reply asks the person something, read from how it ends, as the agent wrote it: with a line that ends in
+/// a question mark and two choices or more under it as a list, or with a `QUESTION:` line, with choices under it or
+/// none. Either line may be dressed in markdown, as `**Which one?**`; a heading is a title, and asks nothing. The
+/// chat draws the same replies with their choices to pick from.
+fn asks_person(body: &str) -> bool {
+    let dressing = |letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>');
+    // A line set in under a list item is more of that item.
+    let set_in = |line: &str| line.starts_with("  ") || line.starts_with('\t');
+    // A list item: a dash, star or plus, or a number with a dot or a bracket, then a space and what it says.
+    let choice = |line: &str| {
+        let line = line.strip_prefix(' ').unwrap_or(line);
+        let digits = line.find(|letter: char| !letter.is_ascii_digit()).unwrap_or(line.len());
+        let marker = if digits > 0 { line[digits..].strip_prefix(['.', ')']) } else { line.strip_prefix(['-', '*', '+']) };
+        marker.is_some_and(|after| after.starts_with([' ', '\t']) && !after.trim().is_empty())
+    };
+    let mut choices = 0;
+    // Lines set in with no choice over them yet: they stand between the question and its choices.
+    let mut loose = false;
+    for line in body.lines().rev().filter(|line| !line.trim().is_empty()) {
+        if set_in(line) {
+            loose = true;
+        } else if choice(line) {
+            (choices, loose) = (choices + 1, false);
+        } else {
+            let rest = line.trim_start_matches(dressing);
+            let labelled = rest
+                .get(..8)
+                .filter(|word| word.eq_ignore_ascii_case("QUESTION"))
+                .and_then(|_| rest[8..].trim_start_matches(dressing).strip_prefix(':'))
+                .is_some_and(|ask| !ask.trim_matches(dressing).is_empty());
+            let asks = !line.trim_start().starts_with('#') && line.trim_end_matches(dressing).ends_with(['?', '\u{ff1f}']);
+            return !loose && (labelled || (asks && choices >= 2));
+        }
+    }
+    false
 }
 
 /// What the reviewer made of a worker's result.
@@ -568,10 +572,24 @@ mod tests {
     use crate::model::{agents, Access, ProviderId, Seat, TeamChoice};
     use crate::providers::agent_name;
 
-    /// A reply waits on the person when its last line, the choices under it aside, asks them; an error that ended
-    /// the run does too, and the line the person's own Stop leaves does not.
+    /// A reply waits on the person when it ends with a question and its choices, or with a `QUESTION:` line; an
+    /// error that ended the run does too, and the line the person's own Stop leaves does not.
     #[test]
     fn reads_what_waits_on_the_person() {
+        // As a CLI writes one unasked: a question, in bold or not, and the choices under it.
+        let raw = "The question tool isn't available here.\n\n**Should the export be CSV or JSON?**\n\n1. CSV\n2. JSON";
+        assert_eq!(waiting(MessageKind::Message, raw), Some(Waiting::Question));
+        let detailed = "Which database should the export use?\n- **SQLite**\n  One file in the folder.\n- **Postgres**\n  For several machines.\n";
+        assert_eq!(waiting(MessageKind::Message, detailed), Some(Waiting::Question));
+        // Not a question: one choice, words after the choices, a list under a title or under a line that asks nothing,
+        // and a question with nothing to pick from.
+        assert_eq!(waiting(MessageKind::Message, "Ship it now?\n- Yes"), None);
+        assert_eq!(waiting(MessageKind::Message, "CSV or JSON?\n1. CSV\n2. JSON\n\nI went with CSV."), None);
+        assert_eq!(waiting(MessageKind::Message, "## What changed?\n- The parser\n- Its tests"), None);
+        assert_eq!(waiting(MessageKind::Message, "What changed:\n- The parser\n- Its tests"), None);
+        assert_eq!(waiting(MessageKind::Message, "Done. Want me to commit it?"), None);
+        assert_eq!(waiting(MessageKind::Message, "Which one?\n    let x = 1;\n- CSV\n- JSON"), None);
+
         let asked = "@You We need your call.\n\nQUESTION: Should part six target prod or staging?\n- Staging (recommended): safe\n- Production: live";
         assert_eq!(waiting(MessageKind::Message, asked), Some(Waiting::Question));
         assert_eq!(waiting(MessageKind::Message, "Done.\n\n**QUESTION:** Which date?\n1. Monday\n2) Friday\n"), Some(Waiting::Question));
@@ -810,7 +828,14 @@ mod tests {
                 assert!(!text.contains(banned), "unexpected `{banned}` in:\n{text}");
             }
         }
-        assert!(lead_brief.contains("isolated checkout") || lead_brief.contains("isolated workspace"), "{lead_brief}");
+        // What an agent's CLI does with git is its own: no brief speaks of a checkout, a branch or a merge, and none
+        // says how to ask the person something.
+        for text in [&lead_brief, &worker_brief, &reviewer_brief] {
+            for gone in ["isolated", "checkout", "worktree", "branch", "merge", "git", "(recommended)", "do not guess"] {
+                assert!(!text.contains(gone), "unexpected `{gone}` in:\n{text}");
+            }
+        }
+        assert!(!lead_brief.contains("QUESTION: "), "{lead_brief}");
         assert!(worker_brief.contains("Your report goes back to @lead."), "{worker_brief}");
         assert!(reviewer_brief.contains("Pass by default"), "{reviewer_brief}");
         assert!(reviewer_brief.contains("unrequested refactors"), "{reviewer_brief}");
@@ -837,7 +862,7 @@ mod tests {
 
         // They work in the folder itself: nothing tells them of a copy of it, or of what Umbratic would do with one.
         for text in [&direct, &ro, &rw] {
-            for gone in ["isolated", "checkout", "worktree", "merge"] {
+            for gone in ["isolated", "checkout", "worktree", "merge", "QUESTION", "(recommended)", "do not guess"] {
                 assert!(!text.contains(gone), "unexpected `{gone}` in:\n{text}");
             }
         }

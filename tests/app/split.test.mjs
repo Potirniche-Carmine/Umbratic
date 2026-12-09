@@ -24,6 +24,18 @@ test('pickSplitTarget prefers the next chat in the same folder, then falls back 
   assert.equal(pickSplitTarget([{id: 'only', folderId: 'f1'}], 'only', 'f1'), null);
 });
 
+test('pickSplitTarget brings back the chat split view showed last, while it is still there', () => {
+  const list = [
+    {id: 'a1', folderId: 'f1'},
+    {id: 'a2', folderId: 'f1'},
+    {id: 'b1', folderId: 'f2'},
+  ];
+  assert.equal(pickSplitTarget(list, 'a1', 'f1', 'b1'), 'b1');
+  assert.equal(pickSplitTarget(list, 'a1', 'f1', 'a1'), 'a2');
+  assert.equal(pickSplitTarget(list, 'a1', 'f1', 'gone'), 'a2');
+  assert.equal(pickSplitTarget([{id: 'only', folderId: 'f1'}], 'only', 'f1', 'gone'), null);
+});
+
 test('dropSideForPoint detects left half, right half, and outside clicks', () => {
   const rect = {x: 300, y: 40, width: 800, height: 600};
   assert.equal(dropSideForPoint(299, 200, rect), null);

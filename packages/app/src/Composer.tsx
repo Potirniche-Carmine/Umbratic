@@ -4,7 +4,7 @@ import {Avatar, AvatarStack, CircleFill} from './Avatar';
 import {ContextRing} from './ContextRing';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
-import {canDictate, cursorStyle, desktop, fileUri, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, pressedKey, scrollCaretIntoView, secondaryProps, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
+import {canDictate, cursorStyle, desktop, fileUri, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, onPastedImages, pressedKey, scrollCaretIntoView, secondaryProps, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
@@ -15,7 +15,7 @@ import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import {commandsFor, type Command} from './commands';
 import type {ContextUsage, ImageAttachment, Provider, ProviderId, Skill, TeamChoice, Workstream} from './protocol';
-import {agentModelName, mentionsFor, modelPicks, modelPicksFor, seatOnModel, teamChoice, teamMode, teamPillProviders, type Mention, type ModelPick} from './team';
+import {agentModelName, effortLabel, mentionsFor, modelOffers, modelPicks, teamChoice, teamMode, teamPillProviders, type Efforts, type Mention, type ModelPick} from './team';
 import {TeamEditor} from './TeamEditor';
 
 export const COMPOSER_WIDTH = 860;
@@ -43,6 +43,8 @@ export type ComposerProps = {
   /** The subagents at work: a draft that starts with `@` offers them, and what opens with one's handle is written to it.
    * On Direct, while nobody works, `@` offers the models of the connected CLIs instead, and `/` Umbratic's commands. */
   mentions?: Mention[];
+  /** The effort last chosen for each model on Direct: what `@` offers a model at. */
+  efforts?: Efforts;
   /** Enabled skills and slash commands of the team's lead provider, shown under `+ -> Actions`. */
   leadActions?: Skill[];
   /** Lazily loads lead actions if background preloading has not cached the lead CLI yet. */
@@ -249,13 +251,19 @@ type Offer =
 const OFFERS = {subagent: 'Subagents at work', model: 'Models', command: 'Commands'};
 const OFFER_ROW = 29;
 const OFFER_ROWS = 8;
+/** A model's row has its effort at its right, and is as much wider. */
+const OFFER_WIDTH = {subagent: 252, model: 300, command: 252};
 
 /** How an offer reads: whose face it has, its name, what stands at its right, and what a screen reader says of it. */
 function offerRow(offer: Offer): {provider?: ProviderId | null; name: string; tail?: string; label: string} {
   switch (offer.kind) {
     case 'subagent': return {provider: offer.mention.provider, name: offer.mention.name, tail: `#${offer.mention.number}`,
       label: `Write to ${offer.mention.name}, subagent ${offer.mention.number}`};
-    case 'model': return {provider: offer.model.provider, name: offer.model.name, label: `Switch to ${offer.model.name}`};
+    case 'model': {
+      const effort = offer.model.efforts.length ? effortLabel(offer.model.effort) : undefined;
+      return {provider: offer.model.provider, name: offer.model.name, tail: effort,
+        label: `Switch to ${offer.model.name}${effort ? `, ${effort} effort` : ''}`};
+    }
     case 'command': return {name: offer.command.name, tail: offer.command.hint, label: `${offer.command.name}, ${offer.command.hint}`};
   }
 }
@@ -272,7 +280,7 @@ function OfferMenu({anchor, offers, picked, onPick, onClose}: {
     list.current?.scrollTo({y: Math.max(0, (picked - OFFER_ROWS + 2) * OFFER_ROW), animated: false});
   }, [picked]);
   return <Portal>
-    <PopoverSheet above anchor={anchor} width={252} offset={8} label={OFFERS[offers[0].kind]} onClose={onClose} style={styles.plusMenu}>
+    <PopoverSheet above anchor={anchor} width={OFFER_WIDTH[offers[0].kind]} offset={8} label={OFFERS[offers[0].kind]} onClose={onClose} style={styles.plusMenu}>
       <ScrollView ref={list} {...noFocusRing} style={styles.offers} keyboardShouldPersistTaps="handled">
         {offers.map((offer, index) => {
           const row = offerRow(offer);
@@ -300,7 +308,7 @@ function OfferMenu({anchor, offers, picked, onPick, onClose}: {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   workstream, context, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, showContext, expert, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor, onFocus,
+  onPickFile, onPickFolder, mentions, efforts, leadActions, onEnsureLeadActions, showContext, expert, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor, onFocus,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -631,6 +639,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (pasted.length) appendImages(pasted);
   }, [appendImages]);
 
+  // On Windows the host hands over a pasted picture: it goes to the message box the caret is in.
+  useEffect(() => onPastedImages(pasted => { if (input.current?.isFocused()) appendImages(pasted); }), [appendImages]);
+
   useEffect(() => {
     if (!web) return;
     const node = input.current as unknown as {
@@ -708,6 +719,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   // While the draft is only an unfinished @name or /name, what it could be is offered over the box: on Direct a command
   // for `/`, and for `@` the models of the connected CLIs while nobody works; the subagents at work for `@` otherwise.
+  // A model is offered at an effort, and at each of its efforts once the name can only be that model.
   const naming = NAMING.exec(draft);
   const named = naming?.[1];
   const leadSeat = teamChoice(workstream.team).lead;
@@ -718,17 +730,21 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       return onDirect ? commandsFor(draft).map(command => ({kind: 'command' as const, key: command.name, command})) : [];
     }
     if (switching) {
-      return modelPicksFor(modelPicks(leadSeat, providers), named).map(model => ({kind: 'model' as const, key: `${model.provider} ${model.model}`, model}));
+      return modelOffers(modelPicks(leadSeat, providers, efforts), named)
+        .map(model => ({kind: 'model' as const, key: `${model.provider} ${model.model} ${model.effort}`, model}));
     }
     return mentions?.length ? mentionsFor(mentions, named).map(mention => ({kind: 'subagent' as const, key: mention.handle, mention})) : [];
-  }, [draft, named, onDirect, switching, leadSeat.provider, leadSeat.model, providers, mentions]);
+  }, [draft, named, onDirect, switching, leadSeat.provider, leadSeat.model, leadSeat.effort, providers, efforts, mentions]);
   const offering = offered.length > 0 && !mentionsClosed;
   const picked = Math.min(mentionPicked, offered.length - 1);
   const typing = named !== undefined || /^\s*\//.test(draft);
   useEffect(() => {
     if (!typing) setMentionsClosed(false);
   }, [typing]);
-  useEffect(() => { setMentionPicked(0); }, [named, offered[0]?.kind]);
+  // The arrows start from the first offer, or among one model's efforts from the one Enter would have taken anyway.
+  useEffect(() => {
+    setMentionPicked(Math.max(0, offered.findIndex(offer => offer.kind === 'model' && offer.model.preferred)));
+  }, [named, offered[0]?.kind]);
   useEffect(() => {
     if (!offering) { setMentionAnchor(null); setMentionPicked(0); return; }
     let open = true;
@@ -743,13 +759,14 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setDraft(next);
     requestAnimationFrame(() => input.current?.focus());
   };
-  /** A subagent's handle or a command is written into the box to go on from; a model is switched to, and the box is
-   * empty again. */
+  /** A subagent's handle or a command is written into the box to go on from; a model is switched to, at the effort
+   * its row names, and the box is empty again. */
   const take = (offer: Offer) => {
     if (offer.kind === 'subagent') return write(`@${offer.mention.handle} `);
     if (offer.kind === 'command') return write(`${offer.command.name} `);
     if (!offer.model.current) {
-      onSetTeam({...teamChoice(workstream.team), lead: seatOnModel(leadSeat, offer.model.provider, offer.model.model, providers)});
+      const {provider, model, effort} = offer.model;
+      onSetTeam({...teamChoice(workstream.team), lead: {provider, model, effort}});
     }
     write('');
   };

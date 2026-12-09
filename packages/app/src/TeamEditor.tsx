@@ -270,7 +270,7 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
   const activeEffort = efforts.includes(seat.effort) ? seat.effort : preferredEffort(efforts);
   const modelOptions = useMemo<Option[]>(() => {
     const models = providers.find(provider => provider.id === seat.provider)?.models ?? [];
-    return models.length ? models.map(model => ({id: model.id, label: model.label})) : [{id: seat.model, label: seat.model || 'Unavailable'}];
+    return models.length ? models.map(model => ({id: model.id, label: modelLabel(model)})) : [{id: seat.model, label: seat.model || 'Unavailable'}];
   }, [providers, seat.provider, seat.model]);
   const effortOptions = useMemo<Option[]>(() => efforts.map(effort => ({id: effort, label: effortLabel(effort)})), [efforts]);
   const commit = useCallback((next: Seat) => {
@@ -299,51 +299,6 @@ const SeatRow = memo(function SeatRow({label, seat, providers, providerOptions, 
       ? <Select label={`${label} effort`} value={activeEffort} options={effortOptions} disabled={disabled} panelRef={panelRef} onCloseOuter={onCloseOuter} onChange={onEffort} style={styles.effort} />
       : <View style={styles.effort} />}
     <View style={styles.remove}>{removable && <IconButton icon="close" label={`Remove ${label}`} size={14} disabled={disabled} onPress={onRemove} style={styles.removeButton} />}</View>
-  </View>;
-});
-
-/**
- * The one agent of a Direct workstream: every model of every connected CLI at once, a row to a CLI, and under them the
- * efforts the chosen model takes. A click chooses, with no menu to open first.
- */
-const DirectPicker = memo(function DirectPicker({seat, providers, disabled, onSet}: {
-  seat: Seat; providers: Provider[]; disabled?: boolean; onSet: (seat: Seat) => void;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const activeModel = resolvedModel(seat, providers)?.id ?? seat.model;
-  const efforts = useMemo(() => effortsOf(seat, providers), [seat, providers]);
-  const activeEffort = efforts.includes(seat.effort) ? seat.effort : preferredEffort(efforts);
-  const effortOptions = useMemo(() => efforts.map(effort => ({id: effort, label: effortLabel(effort)})), [efforts]);
-  return <View>
-    {providers.filter(provider => provider.signedIn && provider.models.length > 0).map(provider => (
-      <View key={provider.id} style={styles.pickRow}>
-        <View style={styles.pickWho}>
-          <Avatar provider={provider.id} size={20} />
-          <Text selectable={false} numberOfLines={1} style={styles.role}>{provider.agent}</Text>
-        </View>
-        <View accessibilityRole="radiogroup" accessibilityLabel={`${provider.agent} models`} style={styles.picks}>
-          {provider.models.map(model => {
-            const chosen = provider.id === seat.provider && model.id === activeModel;
-            return <Hoverable key={model.id} accessibilityRole="radio" accessibilityLabel={`${provider.agent} ${modelLabel(model)}`}
-              accessibilityState={{checked: chosen, disabled: !!disabled}} disabled={disabled}
-              onPress={() => { if (!chosen) onSet(seatOnModel(seat, provider.id, model.id, providers)); }}
-              style={({hovered, pressed}) => [
-                styles.pick,
-                chosen ? {backgroundColor: colors.menuSelected} : hovered && !disabled && {backgroundColor: colors.fill},
-                pressed && !disabled && {opacity: 0.75},
-                disabled && styles.disabled,
-              ]}>
-              <Text selectable={false} numberOfLines={1} style={[styles.pickText, chosen && styles.pickTextOn]}>{modelLabel(model)}</Text>
-            </Hoverable>;
-          })}
-        </View>
-      </View>
-    ))}
-    {efforts.length > 0 ? <>
-      <View style={styles.rule} />
-      <Text selectable={false} style={styles.heading}>Effort</Text>
-      <Segmented label="Effort" value={activeEffort} options={effortOptions} disabled={disabled} onChange={effort => onSet({...seat, model: activeModel, effort})} />
-    </> : null}
   </View>;
 });
 
@@ -534,7 +489,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
         }} />
       <AnimatedModeBody mode={mode}>
         {mode === 'auto' ? autoBody : mode === 'direct' ? (
-          <DirectPicker seat={choice.lead} providers={providers} disabled={working} onSet={onSetLead} />
+          <SeatRow label="Agent" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
         ) : <>
           <View>
             <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
@@ -589,7 +544,8 @@ function TeamEditorPortal({store}: {store: PropsStore<TeamEditorProps>}) {
  * chooses only which of their connected CLIs leads, works and reviews, and how fast the team works: the engine
  * chooses each model, which is named beside its CLI. On **Custom** they choose the lead, the workers and the
  * reviewer, each a provider, a model and an effort. On **Direct** a single agent answers directly without workers
- * or a reviewer. Every change is saved at once when nobody is working.
+ * or a reviewer, chosen as a seat of Custom is: its CLI, then one of that CLI's models, then an effort that model
+ * takes. Every change is saved at once when nobody is working.
  */
 export const TeamEditor = memo(function TeamEditor(props: TeamEditorProps) {
   const store = useRef<PropsStore<TeamEditorProps> | null>(null);
@@ -603,13 +559,6 @@ const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingHorizontal: 12, paddingVertical: 12, backgroundColor: colors.raised, borderColor: colors.inputBorder},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: ROW_HEIGHT},
   role: {width: 86, fontSize: 13, fontWeight: '500', color: colors.text},
-  // A CLI's models wrap under one another beside its name, which stays level with the first of them.
-  pickRow: {flexDirection: 'row', alignItems: 'flex-start', gap: 8, minHeight: ROW_HEIGHT, paddingVertical: 4},
-  pickWho: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 26},
-  picks: {flex: 1, minWidth: 0, flexDirection: 'row', flexWrap: 'wrap', gap: 4},
-  pick: {height: 26, paddingHorizontal: 9, borderRadius: 6, justifyContent: 'center'},
-  pickText: {fontSize: 12.5, color: colors.secondary},
-  pickTextOn: {color: colors.text, fontWeight: '500'},
   mode: {marginBottom: 8},
   model: {flex: 1, minWidth: 0, fontSize: 13, color: colors.muted},
   remove: {width: 24, alignItems: 'center'},

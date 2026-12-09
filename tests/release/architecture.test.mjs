@@ -40,7 +40,8 @@ test('contract parity catches drift between model.rs, protocol.ts, and engine.rs
 
     // Add an unmatched field in model.rs -> caught immediately.
     const modelPath = join(dir, 'crates/umbratic-engine/src/model.rs');
-    writeFileSync(modelPath, readFileSync(modelPath, 'utf8').replace('pub path: String,\n}', 'pub path: String,\n    pub ghost_field: bool,\n}'));
+    // A Windows checkout has CRLF line ends: the field is found either way.
+    writeFileSync(modelPath, readFileSync(modelPath, 'utf8').replace(/\r\n/g, '\n').replace('pub path: String,\n}', 'pub path: String,\n    pub ghost_field: bool,\n}'));
     const fieldErrors = checkContractParity(dir);
     assert.ok(fieldErrors.some(msg => msg.includes('ghost_field')), fieldErrors.join('\n'));
 

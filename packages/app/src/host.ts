@@ -15,6 +15,7 @@ type UmbraticWindow = {
   scrollCaretIntoView?(): void;
   copyImage?(uriOrPath: string): Promise<boolean>;
   saveImage?(uriOrPath: string, suggestedName: string): Promise<boolean>;
+  openFolder?(path: string): void;
   showContextMenu?(items: ContextMenuItem[]): Promise<string | null>;
   ackTerminate?(): void;
   setKeepAwake?(awake: boolean): void;
@@ -244,8 +245,27 @@ export async function saveImage(uriOrPath: string, suggestedName = ''): Promise<
   return false;
 }
 
+/**
+ * Calls `pasted` with the images Ctrl+V finds on the clipboard while a text field has the focus. Windows alone: its
+ * text field pastes only text, so the host reads the clipboard itself. Returns what stops it.
+ */
+export function onPastedImages(pasted: (images: {uri: string; mediaType?: string}[]) => void): () => void {
+  if (!windows || !window_) return () => undefined;
+  const listening = new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
+    'UmbraticPaste',
+    (event: {images?: {uri: string; mediaType?: string}[]}) => { if (event?.images?.length) pasted(event.images); },
+  );
+  return () => listening.remove();
+}
+
 export function openLink(url: string) {
   Linking.openURL(url).catch(() => undefined);
+}
+
+/** Shows a folder of this computer in File Explorer or the Finder. */
+export function openFolder(path: string) {
+  if (windows) window_?.openFolder?.(path);
+  else if (macos) openLink(fileUri(path));
 }
 
 /** Calls `back` each time the person comes back to Umbratic from another app, a terminal for one. Returns what stops it. */

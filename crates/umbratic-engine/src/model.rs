@@ -516,12 +516,16 @@ pub struct Settings {
     pub auto_new_topic_direct: bool,
     /// On Direct, the first message after switching models carries a summary of the chat so far.
     pub bring_chat_on_switch: bool,
+    /// The effort last chosen for a model on Direct, by `provider/model`: what the message box offers that model at.
+    pub efforts: BTreeMap<String, String>,
 }
 
 impl Settings {
     pub const MOST_REVIEW_ROUNDS: usize = 5;
     pub const MOST_WORKERS: usize = 8;
     const MOST_SHORTCUTS: usize = 64;
+    const MOST_EFFORTS: usize = 256;
+    const LONGEST_MODEL: usize = 160;
     const LONGEST_CHORD: usize = 40;
     const LONGEST_NAME: usize = 80;
     const MIN_COMPOSER_WIDTH: u32 = 440;
@@ -560,6 +564,10 @@ impl Settings {
         let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
         if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
             return Err("Those shortcuts cannot be kept.".to_owned());
+        }
+        let named = |text: &str, longest: usize| !text.is_empty() && text.len() <= longest;
+        if self.efforts.len() > Self::MOST_EFFORTS || !self.efforts.iter().all(|(model, effort)| named(model, Self::LONGEST_MODEL) && named(effort, Self::LONGEST_CHORD)) {
+            return Err("Those efforts cannot be kept.".to_owned());
         }
         if self.copy_ignored.len() > 32
             || self.copy_ignored.iter().any(|entry| {
@@ -601,6 +609,7 @@ impl Default for Settings {
             auto_new_topic: true,
             auto_new_topic_direct: false,
             bring_chat_on_switch: false,
+            efforts: BTreeMap::new(),
         }
     }
 }

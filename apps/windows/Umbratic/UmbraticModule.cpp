@@ -4,6 +4,9 @@
 #include "../../../native/shared/UpdateRelease.h"
 #include <fstream>
 #include <shlobj.h>
+#include <shlwapi.h>
+#include <wincodec.h>
+#include <cwctype>
 #include <winrt/Windows.ApplicationModel.h>
 
 using namespace winrt;
@@ -36,6 +39,22 @@ static std::vector<uint8_t> DecodeBase64(std::string_view input) {
       bits -= 8;
       out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFF));
     }
+  }
+  return out;
+}
+
+static std::string EncodeBase64(std::vector<uint8_t> const& bytes) {
+  static constexpr char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve((bytes.size() + 2) / 3 * 4);
+  for (size_t i = 0; i < bytes.size(); i += 3) {
+    uint32_t chunk = static_cast<uint32_t>(bytes[i]) << 16;
+    if (i + 1 < bytes.size()) chunk |= static_cast<uint32_t>(bytes[i + 1]) << 8;
+    if (i + 2 < bytes.size()) chunk |= bytes[i + 2];
+    out.push_back(table[(chunk >> 18) & 63]);
+    out.push_back(table[(chunk >> 12) & 63]);
+    out.push_back(i + 1 < bytes.size() ? table[(chunk >> 6) & 63] : '=');
+    out.push_back(i + 2 < bytes.size() ? table[chunk & 63] : '=');
   }
   return out;
 }
@@ -339,6 +358,16 @@ void UmbraticWindowModule::SaveImage(std::string uriOrPath, std::string suggeste
   });
 }
 
+// Only a folder: nothing this is handed can run a program.
+void UmbraticWindowModule::OpenFolder(std::string path) noexcept {
+  context.UIDispatcher().Post([path = std::move(path)]() {
+    std::filesystem::path folder(to_hstring(path).c_str());
+    std::error_code missing;
+    if (!std::filesystem::is_directory(folder, missing)) return;
+    ShellExecuteW(mainWindow, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  });
+}
+
 void UmbraticWindowModule::AckTerminate() noexcept {
   terminateAcked.store(true);
 }
@@ -368,6 +397,104 @@ void NotifyWillTerminate() {
     }
     if (!terminateAcked.load()) Sleep(10);
   }
+}
+
+static bool TextFocused(Windows::UI::Xaml::XamlRoot const& root) {
+  auto focus = Windows::UI::Xaml::Input::FocusManager::GetFocusedElement(root);
+  return focus && (focus.try_as<Windows::UI::Xaml::Controls::TextBox>() ||
+    focus.try_as<Windows::UI::Xaml::Controls::RichEditBox>() ||
+    focus.try_as<Windows::UI::Xaml::Controls::PasswordBox>());
+}
+
+// How many of `size` bytes are the PNG: the clipboard hands over a block that can be longer than the file in it.
+static size_t PngLength(uint8_t const* bytes, size_t size) {
+  static constexpr uint8_t signature[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  if (size < sizeof(signature) || memcmp(bytes, signature, sizeof(signature)) != 0) return 0;
+  size_t at = sizeof(signature);
+  while (at + 12 <= size) {
+    size_t length = (static_cast<size_t>(bytes[at]) << 24) | (static_cast<size_t>(bytes[at + 1]) << 16) | (static_cast<size_t>(bytes[at + 2]) << 8) | bytes[at + 3];
+    bool last = memcmp(bytes + at + 4, "IEND", 4) == 0;
+    if (length > size - at - 12) return 0;
+    at += length + 12;
+    if (last) return at;
+  }
+  return 0;
+}
+
+// A bitmap of the clipboard as a PNG file's bytes: what a screenshot is there as.
+static std::vector<uint8_t> PngFromBitmap(HBITMAP bitmap) {
+  std::vector<uint8_t> out;
+  com_ptr<IStream> stream;
+  stream.attach(SHCreateMemStream(nullptr, 0));
+  com_ptr<IWICImagingFactory> factory;
+  com_ptr<IWICBitmap> source;
+  com_ptr<IWICBitmapEncoder> encoder;
+  com_ptr<IWICBitmapFrameEncode> frame;
+  if (!bitmap || !stream || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return out;
+  if (FAILED(factory->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapIgnoreAlpha, source.put()))) return out;
+  if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put())) || FAILED(encoder->Initialize(stream.get(), WICBitmapEncoderNoCache))) return out;
+  if (FAILED(encoder->CreateNewFrame(frame.put(), nullptr)) || FAILED(frame->Initialize(nullptr))) return out;
+  if (FAILED(frame->WriteSource(source.get(), nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit())) return out;
+  STATSTG stat{};
+  LARGE_INTEGER start{};
+  if (FAILED(stream->Stat(&stat, STATFLAG_NONAME)) || !stat.cbSize.QuadPart || FAILED(stream->Seek(start, STREAM_SEEK_SET, nullptr))) return out;
+  out.resize(static_cast<size_t>(stat.cbSize.QuadPart));
+  ULONG read{};
+  if (FAILED(stream->Read(out.data(), static_cast<ULONG>(out.size()), &read)) || read != out.size()) out.clear();
+  return out;
+}
+
+// The images on the clipboard, each as the message box attaches one: a picture as a PNG in a data URL, and an image
+// file copied in File Explorer by its path.
+static JSValueArray ClipboardImages() {
+  JSValueArray images;
+  if (!OpenClipboard(mainWindow)) return images;
+  std::vector<uint8_t> png;
+  UINT pngFormat = RegisterClipboardFormatW(L"PNG");
+  if (HANDLE data = IsClipboardFormatAvailable(pngFormat) ? GetClipboardData(pngFormat) : nullptr) {
+    if (auto const* bytes = static_cast<uint8_t const*>(GlobalLock(data))) {
+      png.assign(bytes, bytes + PngLength(bytes, GlobalSize(data)));
+      GlobalUnlock(data);
+    }
+  }
+  if (png.empty() && IsClipboardFormatAvailable(CF_BITMAP)) png = PngFromBitmap(static_cast<HBITMAP>(GetClipboardData(CF_BITMAP)));
+  if (!png.empty()) {
+    images.push_back(JSValueObject{{"uri", "data:image/png;base64," + EncodeBase64(png)}, {"mediaType", "image/png"}});
+  } else if (auto drop = static_cast<HDROP>(IsClipboardFormatAvailable(CF_HDROP) ? GetClipboardData(CF_HDROP) : nullptr)) {
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    for (UINT index = 0; index < count; ++index) {
+      std::wstring path(DragQueryFileW(drop, index, nullptr, 0), L'\0');
+      DragQueryFileW(drop, index, path.data(), static_cast<UINT>(path.size() + 1));
+      auto extension = std::filesystem::path(path).extension().wstring();
+      std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+      if (extension == L".png" || extension == L".jpg" || extension == L".jpeg" || extension == L".gif" || extension == L".webp") {
+        images.push_back(JSValueObject{{"uri", to_string(path)}});
+      }
+    }
+  }
+  CloseClipboard();
+  return images;
+}
+
+// Ctrl+V or Shift+Insert in a text field with a picture on the clipboard and no text: the field would paste nothing,
+// so the picture goes to the interface, which attaches it to the message being written.
+bool HandlePaste(MSG const& message) {
+  if (message.message != WM_KEYDOWN) return false;
+  bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+  bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+  bool paste = (message.wParam == 'V' && control && !shift) || (message.wParam == VK_INSERT && shift && !control);
+  if (!paste || (GetKeyState(VK_MENU) & 0x8000)) return false;
+  if (GetAncestor(message.hwnd, GA_ROOT) != mainWindow || GetForegroundWindow() != mainWindow || !windowContext.Handle()) return false;
+  if (IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_TEXT)) return false;
+  if (!IsClipboardFormatAvailable(RegisterClipboardFormatW(L"PNG")) && !IsClipboardFormatAvailable(CF_BITMAP) && !IsClipboardFormatAvailable(CF_HDROP)) return false;
+  auto root = XamlUIService::GetXamlRoot(windowContext.Properties().Handle());
+  if (!root || !TextFocused(root)) return false;
+  // A key held down pastes once.
+  if (message.lParam & (1LL << 30)) return true;
+  auto images = ClipboardImages();
+  if (images.empty()) return false;
+  windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticPaste", JSValueObject{{"images", std::move(images)}});
+  return true;
 }
 
 bool HandleShortcut(MSG const& message) {
@@ -415,10 +542,7 @@ bool HandleShortcut(MSG const& message) {
   if (!windowContext.Handle()) return false;
   auto root = XamlUIService::GetXamlRoot(windowContext.Properties().Handle());
   if (!root) return false;
-  auto focus = Windows::UI::Xaml::Input::FocusManager::GetFocusedElement(root);
-  bool editing = focus && (focus.try_as<Windows::UI::Xaml::Controls::TextBox>() ||
-    focus.try_as<Windows::UI::Xaml::Controls::RichEditBox>() ||
-    focus.try_as<Windows::UI::Xaml::Controls::PasswordBox>());
+  bool editing = TextFocused(root);
   bool typing = !recordingShortcut && editing && std::find(typingShortcuts.begin(), typingShortcuts.end(), chord) != typingShortcuts.end();
   if (!recordingShortcut && !typing && (std::find(shortcuts.begin(), shortcuts.end(), chord) == shortcuts.end() || (editing && chord != "Escape"))) {
     return false;

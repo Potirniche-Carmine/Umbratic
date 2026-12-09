@@ -63,21 +63,37 @@ export function mentionsFor(mentions: Mention[], typed: string): Mention[] {
   return query ? mentions.filter(item => item.handle.includes(query) || item.name.toLowerCase().includes(query)) : mentions;
 }
 
-/** A model the person can put a Direct agent on from the message box. `current` is the one it is on. */
-export type ModelPick = {provider: ProviderId; model: string; name: string; cli: string; current: boolean};
+/** A model the person can put a Direct agent on from the message box, and the effort it would have there. `current`
+ * is the one the agent is on. Among the efforts of one model, `preferred` is the one Enter takes untouched. */
+export type ModelPick = {
+  provider: ProviderId; model: string; name: string; cli: string; effort: string; efforts: string[]; current: boolean; preferred?: boolean;
+};
+
+/** The efforts last chosen on Direct, each by its model: `Settings.efforts`. */
+export type Efforts = Record<string, string>;
+
+/** What an effort last chosen is kept under. */
+export function effortKey(seat: Pick<Seat, 'provider' | 'model'>): string {
+  return `${seat.provider}/${seat.model}`;
+}
 
 /** Every model of each connected CLI, as the team editor lists them: on Direct, while nobody works, a draft that
- * starts with `@` offers them. */
-export function modelPicks(lead: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): ModelPick[] {
+ * starts with `@` offers them. Each is offered at the effort `seatOnModel` gives it. */
+export function modelPicks(lead: Pick<Seat, 'provider' | 'model'> & {effort?: string}, providers: Provider[], last: Efforts = {}): ModelPick[] {
   const active = resolvedModel(lead, providers)?.id ?? lead.model;
+  const seat = {provider: lead.provider, model: active, effort: lead.effort ?? DEFAULT};
   const out: ModelPick[] = [];
   for (const provider of providers) {
     if (!provider.signedIn) continue;
     for (const model of provider.models) {
+      const current = provider.id === lead.provider && model.id === active;
       out.push({
         provider: provider.id, model: model.id, cli: provider.name,
         name: agentModelName({provider: provider.id, model: model.id, name: provider.agent}, providers),
-        current: provider.id === lead.provider && model.id === active,
+        // The model the agent is on is offered at the effort it has there.
+        effort: seatOnModel(seat, provider.id, model.id, providers, current ? {} : last).effort,
+        efforts: model.efforts,
+        current,
       });
     }
   }
@@ -93,6 +109,18 @@ export function modelPicksFor(picks: ModelPick[], typed: string): ModelPick[] {
   return query
     ? picks.filter(item => squashed(item.name).includes(query) || item.model.toLowerCase().includes(query) || squashed(item.cli).includes(query))
     : picks;
+}
+
+/**
+ * What `@name` offers on Direct: the models the name could still be, each at the effort it would have. Once the name
+ * can only be one model, that model at each effort it takes instead, so the effort is chosen in the same list; the
+ * one a model row would have taken is `preferred`.
+ */
+export function modelOffers(picks: ModelPick[], typed: string): ModelPick[] {
+  const left = modelPicksFor(picks, typed);
+  const [only] = left;
+  if (left.length !== 1 || only.efforts.length < 2) return left;
+  return only.efforts.map(effort => ({...only, effort, current: only.current && effort === only.effort, preferred: effort === only.effort}));
 }
 
 /** The same tag for a message's author, which keeps only the role: workers are told apart by the handle. */
@@ -172,11 +200,13 @@ export function seatOn(provider: Provider): Seat {
   return {provider: provider.id, model: first?.id ?? '', effort: preferredEffort(first?.efforts ?? [])};
 }
 
-/** A seat moved to a model: it keeps its effort when that model takes it too, else takes a concrete default effort. */
-export function seatOnModel(seat: Seat, provider: ProviderId, model: string, providers: Provider[]): Seat {
+/** A seat moved to a model: at the effort chosen `last` for that model, else it keeps its effort, each when the
+ * model takes it, else it takes a concrete default effort. */
+export function seatOnModel(seat: Seat, provider: ProviderId, model: string, providers: Provider[], last: Efforts = {}): Seat {
   const next = {provider, model, effort: seat.effort};
   const efforts = effortsOf(next, providers);
-  return efforts.includes(seat.effort) ? next : {...next, effort: preferredEffort(efforts)};
+  const kept = [last[effortKey(next)], seat.effort].find(effort => effort !== undefined && efforts.includes(effort));
+  return {...next, effort: kept ?? preferredEffort(efforts)};
 }
 
 /** A model's name where its CLI is named beside it: "Opus 5.5", "GPT-6.2 Sol", "Grok 4.7". */

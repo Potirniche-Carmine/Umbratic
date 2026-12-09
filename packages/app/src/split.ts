@@ -15,14 +15,17 @@ export function clampSplitRatio(ratio: number): number {
 }
 
 /**
- * Picks a sensible second workstream when toggling Split view on: prefers the next chat in the same folder,
- * wrapping around, then falls back to another folder's workstream. Returns null if only one workstream exists.
+ * The chat Split view opens beside the open one: the one it showed `last`, while that is still there, so that off and
+ * on again changes nothing. Otherwise the next chat in the same folder, going round, then one of another folder.
+ * Null when there is only one workstream.
  */
 export function pickSplitTarget(
   workstreams: readonly Pick<Workstream, 'id' | 'folderId'>[],
   primaryId: string,
   folderId: string | null,
+  last: string | null = null,
 ): string | null {
+  if (last && last !== primaryId && workstreams.some(item => item.id === last)) return last;
   if (folderId) {
     const inFolder = workstreams.filter(item => item.folderId === folderId);
     if (inFolder.length > 1) {

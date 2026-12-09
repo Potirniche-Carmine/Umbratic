@@ -28,14 +28,14 @@ import {Sidebar, SIDEBAR_WIDTH, StatusDot} from './Sidebar';
 import {applyDropToSplit, clampSplitRatio, closeSplitPane, DEFAULT_SPLIT_RATIO, dropSideForPoint, pickSplitTarget, type Pane, type SplitRect, type SplitSide} from './split';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
-import {subagentsAtWork, teamMode} from './team';
+import {DEFAULT, effortKey, subagentsAtWork, teamMode} from './team';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type Actions, type EngineProps} from './useEngine';
 import type {StepsSource} from './Work';
 
 type DialogState =
-  | {kind: 'newWorkstream'; split?: boolean}
+  | {kind: 'newWorkstream'}
   | {kind: 'renameWorkstream' | 'removeWorkstream'; workstream: Workstream}
   | {kind: 'renameFolder' | 'removeFolder'; folder: Folder}
   | {kind: 'profile'}
@@ -246,7 +246,7 @@ const ChatPane = memo(function ChatPane({
     <Composer ref={composerRef} key={wsId} workstream={workstream} context={context} providers={providers}
       sendWithEnter={settings.sendWithEnter} autoFocus={autoFocus}
       savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
-      tips={tips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={ensureLeadActions}
+      tips={tips} mentions={mentions} efforts={settings.efforts} leadActions={leadActions} onEnsureLeadActions={ensureLeadActions}
       onSend={send} onStop={stop} onSetTeam={setTeam} onTeamEditor={teamEditor} onFocus={activate}
       expert={settings.expert}
       teamError={active ? teamError : null} onClearTeamError={onClearTeamError}
@@ -543,22 +543,15 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     setActivePane('primary');
   }, [workstreamId, secondaryId, actions]);
 
+  // Split view is a switch. Off closes the chat at the right and leaves the one at the left as it is; on brings back
+  // the chat that was there, or the next one of the folder the first time.
+  const splitWith = useRef<string | null>(null);
+  if (secondaryId) splitWith.current = secondaryId;
+  const canSplit = !!workstreamId && (!!secondaryId || (allWorkstreams?.length ?? 0) > 1);
   const onToggleSplit = useCallback(() => {
-    if (!snapshot || !workstreamId) return;
-    if (secondaryId) {
-      const next = closeSplitPane(workstreamId, secondaryId, effectiveActivePane === 'secondary' ? 'primary' : 'secondary');
-      actions.setSplit(next.primaryId, null);
-      setActivePane('primary');
-      return;
-    }
-    const target = pickSplitTarget(snapshot.workstreams, workstreamId, folderId);
-    if (target) {
-      actions.openSecondary(target);
-      setActivePane('secondary');
-    } else if (folder) {
-      setDialog({kind: 'newWorkstream', split: true});
-    }
-  }, [snapshot, workstreamId, secondaryId, effectiveActivePane, folderId, folder, actions]);
+    if (!allWorkstreams || !workstreamId) return;
+    actions.openSecondary(secondaryId ? null : pickSplitTarget(allWorkstreams, workstreamId, folderId, splitWith.current));
+  }, [allWorkstreams, workstreamId, secondaryId, folderId, actions]);
 
   const onOpenSide = useCallback((id: string) => {
     if (!workstreamId || id === workstreamId) return;
@@ -705,7 +698,16 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onSendInPane = useCallback((wsId: string, body: string, images?: ImageAttachment[]) => actions.send(body, images, wsId), [actions]);
   const onStopInPane = useCallback((wsId: string) => actions.stop(wsId), [actions]);
   const onLandInPane = useCallback((wsId: string, action: LandingAction) => actions.land(wsId, action), [actions]);
-  const onSetTeamInPane = useCallback((wsId: string, team: TeamChoice) => actions.setTeam(wsId, team), [actions]);
+  const effortsRef = useRef(settings.efforts);
+  effortsRef.current = settings.efforts;
+  const onSetTeamInPane = useCallback((wsId: string, team: TeamChoice) => {
+    actions.setTeam(wsId, team);
+    // The effort a model is put on in Direct is the one `@` offers that model at from then on.
+    const {lead} = team;
+    if (team.mode === 'direct' && lead.model && lead.effort !== DEFAULT && effortsRef.current[effortKey(lead)] !== lead.effort) {
+      actions.setSettings({efforts: {...effortsRef.current, [effortKey(lead)]: lead.effort}});
+    }
+  }, [actions]);
   const onCompactInPane = useCallback((wsId: string) => actions.compactSession(wsId), [actions]);
   const onNewSessionInPane = useCallback((wsId: string) => actions.newSession(wsId), [actions]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
@@ -756,7 +758,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome) {
-    body = <Home folders={snapshot.folders} workstreams={snapshot.workstreams} onOpen={onOpenWorkstream} onMarkRead={onMarkAllRead} onAddFolder={browseFolders} />;
+    body = <Home folders={snapshot.folders} workstreams={snapshot.workstreams} providers={snapshot.providers}
+      onOpen={onOpenWorkstream} onMarkRead={onMarkAllRead} onAddFolder={browseFolders} />;
   } else if (folder) {
     const primaryFolder = workstream ? (foldersById.get(workstream.folderId) ?? folder) : folder;
     const secondaryFolder = secondaryWorkstream ? (foldersById.get(secondaryWorkstream.folderId) ?? null) : null;
@@ -905,7 +908,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       searchTip={tip('Search chats', 'workstream.switch')}
       splitOpen={isSplit}
       splitTip={tip(isSplit ? 'Close split view' : 'Split view', 'chat.split')}
-      onToggleSplit={inMain && !settingsAt && workstream ? onToggleSplit : undefined}
+      onToggleSplit={inMain && !settingsAt && canSplit ? onToggleSplit : undefined}
       panelOpen={panelOpen}
       panelTip={tip(panelOpen ? 'Hide the team' : 'Show the team', 'threads.toggle')}
       update={update} onUpdate={onOpenUpdates}
@@ -959,12 +962,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     </Portal> : null}
 
     {dialog?.kind === 'newWorkstream' && folder && <PromptDialog title="New workstream" placeholder="Name" confirm="Create" onClose={close}
-      onSubmit={name => {
-        const split = !!dialog.split;
-        actions.createWorkstream(folder.id, name, {split}).then(createdId => {
-          if (split && createdId) setActivePane('secondary');
-        });
-      }} />}
+      onSubmit={name => { void actions.createWorkstream(folder.id, name); }} />}
     {dialog?.kind === 'renameWorkstream' && <PromptDialog title="Rename workstream" initial={dialog.workstream.name} confirm="Rename" onClose={close}
       onSubmit={name => actions.renameWorkstream(dialog.workstream.id, name)} />}
     {dialog?.kind === 'removeWorkstream' && <ConfirmDialog title={`Remove ${dialog.workstream.name}?`} confirm="Remove" onClose={close}

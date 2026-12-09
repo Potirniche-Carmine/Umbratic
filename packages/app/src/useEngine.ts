@@ -14,7 +14,7 @@ export const DEFAULT_SETTINGS: Settings = {
   shortcuts: {}, userName: '', composerWidth: null, panelWidth: null, sidebarWidth: null, showContext: false, keepAwake: false,
   browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
   worktrees: true, copyIgnored: ['.env', '.env.local', '.env.development'], reviewCadence: 'completion', landingMode: 'ask', expert: false,
-  autoNewTopic: true, autoNewTopicDirect: false, bringChatOnSwitch: false,
+  autoNewTopic: true, autoNewTopicDirect: false, bringChatOnSwitch: false, efforts: {},
 };
 
 const MAX_MESSAGE_CACHE = 8;
@@ -261,6 +261,8 @@ function sameSettings(a: Settings, b: Settings): boolean {
     || ab.antigravity !== bb.antigravity || ab.grok !== bb.grok) {
     return false;
   }
+  const ae = Object.keys(a.efforts), be = Object.keys(b.efforts);
+  if (ae.length !== be.length || ae.some(key => a.efforts[key] !== b.efforts[key])) return false;
   const ak = Object.keys(a.shortcuts), bk = Object.keys(b.shortcuts);
   if (ak.length !== bk.length) return false;
   for (let i = 0; i < ak.length; i++) {
@@ -808,12 +810,11 @@ export function useEngine(props: EngineProps | undefined) {
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
     onExtensions(heard: (listed: Extensions) => void): () => void { return engine ? engine.on('extensions', heard) : () => undefined; },
-    async createWorkstream(folder: string, name: string, options?: {split?: boolean}) {
+    async createWorkstream(folder: string, name: string) {
       try {
         const created = await call('workstreams.create', {folderId: folder, name});
         await refresh();
-        if (options?.split && openRef.current) openSecondary(created.id);
-        else open(created.id);
+        open(created.id);
         return created.id;
       } catch (cause) {
         fail(cause);

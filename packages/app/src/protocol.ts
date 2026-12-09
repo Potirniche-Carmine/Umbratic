@@ -268,7 +268,7 @@ export type Workstream = {
   unread: number;
   /**
    * Why it waits on the person, read from the lead's latest reply to them and cleared when they write back:
-   * `question` when the reply ends with a `QUESTION:` line, `stopped` when the run ended with an error.
+   * `question` when the reply ends with a question and its choices, `stopped` when the run ended with an error.
    */
   waiting: 'question' | 'stopped' | null;
   /** When the lead last replied to the person, in milliseconds since 1970. */
@@ -337,6 +337,8 @@ export type Settings = {
   autoNewTopicDirect: boolean;
   /** On Direct, the first message after switching models carries a summary of the chat so far. */
   bringChatOnSwitch: boolean;
+  /** The effort last chosen for a model on Direct, by `provider/model`: what `@` offers that model at. */
+  efforts: Record<string, string>;
 };
 
 export type Snapshot = {

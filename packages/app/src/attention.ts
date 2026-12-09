@@ -18,7 +18,7 @@ export function summary(workstreams: Workstream[]): 'waiting' | 'unread' | null 
   return workstreams.some(workstream => workstream.unread > 0) ? 'unread' : null;
 }
 
-/** Yellow or blue: what Home lists. */
+/** Yellow or blue: what waits to be looked at. */
 export function outstanding(workstream: Workstream): boolean {
   return !!workstream.waiting || workstream.unread > 0;
 }
@@ -28,10 +28,38 @@ export function readable(workstream: Workstream): boolean {
   return !workstream.waiting && workstream.unread > 0;
 }
 
-/** Home's list: what waits on the person, then what is unread, each with the newest reply first. */
-export function homeOrder(workstreams: Workstream[]): Workstream[] {
-  return workstreams.filter(outstanding).sort((a, b) =>
-    Number(!a.waiting) - Number(!b.waiting) || (b.repliedAt ?? 0) - (a.repliedAt ?? 0));
+/** One of Home's lists. */
+export type HomeSection = {id: 'waiting' | 'unread' | 'working' | 'recent'; title: string; workstreams: Workstream[]};
+
+/** How many workstreams Home's last list goes back. */
+const RECENT = 6;
+
+/**
+ * Home's lists, each workstream in the first one it fits and a list left out while it is empty: what waits on the
+ * person, what is unread, whose team is at work, and the ones last replied in. All but the working ones have the
+ * newest reply first.
+ */
+export function homeSections(workstreams: Workstream[]): HomeSection[] {
+  const newest = (a: Workstream, b: Workstream) => (b.repliedAt ?? 0) - (a.repliedAt ?? 0);
+  const quiet = workstreams.filter(workstream => !outstanding(workstream));
+  const sections: HomeSection[] = [
+    {id: 'waiting', title: 'Needs you', workstreams: workstreams.filter(workstream => workstream.waiting).sort(newest)},
+    {id: 'unread', title: 'Unread', workstreams: workstreams.filter(readable).sort(newest)},
+    {id: 'working', title: 'Working', workstreams: quiet.filter(workstream => workstream.working)},
+    {id: 'recent', title: 'Recent', workstreams: quiet.filter(workstream => !workstream.working && workstream.repliedAt).sort(newest).slice(0, RECENT)},
+  ];
+  return sections.filter(section => section.workstreams.length > 0);
+}
+
+/** What a row of Home says beside a workstream: why it waits on the person, or that its changes are still to be placed. */
+export function homeNote(workstream: Workstream): string | null {
+  if (workstream.waiting) return workstream.waiting === 'question' ? 'Question' : 'Stopped';
+  switch (workstream.landing?.status) {
+    case 'ready': return 'Changes ready';
+    case 'conflict': return 'Conflict';
+    case 'pushBlocked': return 'Upload blocked';
+    default: return null;
+  }
 }
 
 /** Every workstream as the folders list them, folder by folder. */

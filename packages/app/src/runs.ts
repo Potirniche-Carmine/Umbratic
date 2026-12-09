@@ -168,51 +168,54 @@ export function timeline(run: Run): Moment[] {
   return out;
 }
 
-const HAS_QUESTION = /question:/i;
-const QUESTION = /^[*_\s]*QUESTION:[*_\s]*(.*?)[*_\s]*$/i;
-const CHOICE = /^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$/;
+const QUESTION = /^[*_`#>\s]*QUESTION[*_`#>\s]*:[*_`\s]*(.*?)[*_`\s]*$/i;
+/** A line that asks: one that ends in a question mark, in bold or not. A heading is a title, and asks nothing. */
+const ASKS = /^(?!\s*#)[*_`>\s]*(.*[?\uff1f])[*_`\s]*$/;
+const CHOICE = /^ ?(?:[-*+]|\d+[.)])[ \t]+(.*\S)\s*$/;
+/** A line set in under a list item: more of that item. */
+const SET_IN = /^(?: {2}|\t)/;
 
 /** One choice under a question: what the person picks, and what picking it means, when the lead said. */
 export type Choice = {label: string; detail: string};
 
-/** `SQLite (recommended): one file, nothing to install`, with the label in bold or not and a dash for the colon. */
-function choiceOf(text: string): Choice {
+/**
+ * `SQLite (recommended): one file, nothing to install`, with the label in bold or not and a dash for the colon.
+ * `more` is what the agent set in under the item: the rest of what choosing it means.
+ */
+function choiceOf(text: string, more: string): Choice {
   // What follows a colon is written small; under its label it stands alone, so it starts as a sentence does.
-  const detail = (words: string) => words.trim().replace(/^\p{Ll}/u, letter => letter.toUpperCase());
+  const detail = (...words: string[]) => words.map(word => word.trim()).filter(Boolean).join(' ').replace(/^\p{Ll}/u, letter => letter.toUpperCase());
   const bold = /^\*\*(.+?)\*\*\s*(?:[:\u2014\u2013-]\s*)?(.*)$/.exec(text);
-  if (bold) return {label: bold[1].replace(/:$/, '').trim(), detail: detail(bold[2])};
+  if (bold) return {label: bold[1].replace(/:$/, '').trim(), detail: detail(bold[2], more)};
   const split = /^(.+?)(?::\s+|\s+[\u2014\u2013-]\s+)(.+)$/.exec(text);
-  return split ? {label: split[1].trim(), detail: detail(split[2])} : {label: text, detail: ''};
+  return split ? {label: split[1].trim(), detail: detail(split[2], more)} : {label: text, detail: detail(more)};
 }
 
 /**
- * A question the lead ends its answer with, as it is told to: a line that starts with `QUESTION:` and the
- * choices under it as a list. `before` is what the answer says above the question: why it is asked. Null for an
- * answer that ends any other way, which is drawn as it was written.
+ * A question an agent ends its answer with, read as it wrote it: a line that ends in a question mark, or that starts
+ * with `QUESTION:`, and two choices or more under it as a list, with nothing after them. `before` is what the answer
+ * says above the question: why it is asked. Null for an answer that ends any other way, which is drawn as it was
+ * written. The engine reads the same, for the workstream's yellow dot.
  */
 export function question(body: string): {before: string; ask: string; choices: Choice[]} | null {
-  if (body.length < 10 || !HAS_QUESTION.test(body)) return null;
-  const normalized = body.indexOf('\r') >= 0 ? body.replace(/\r\n?/g, '\n') : body;
-  const lines = normalized.split('\n');
-  let at = lines.length - 1;
-  let matched: RegExpExecArray | null = null;
-  while (at >= 0) {
-    matched = QUESTION.exec(lines[at]);
-    if (matched) break;
-    at--;
-  }
-  if (!matched) return null;
-  const ask = matched[1];
-  if (!ask) return null;
+  if (body.length < 10) return null;
+  const lines = (body.indexOf('\r') >= 0 ? body.replace(/\r\n?/g, '\n') : body).split('\n');
+  // Up from the end, over the choices and what is set in under each, to the line that leads into them.
   const choices: Choice[] = [];
-  for (let i = at + 1; i < lines.length; i++) {
-    const line = lines[i];
+  let more: string[] = [];
+  let at = lines.length - 1;
+  for (; at >= 0; at--) {
+    const line = lines[at];
     if (!line.trim()) continue;
+    if (SET_IN.test(line)) { more.unshift(line.trim()); continue; }
     const choice = CHOICE.exec(line);
-    if (!choice) return null;
-    choices.push(choiceOf(choice[1]));
+    if (!choice) break;
+    choices.unshift(choiceOf(choice[1], more.join(' ')));
+    more = [];
   }
-  if (choices.length < 2) return null;
+  if (at < 0 || choices.length < 2 || more.length) return null;
+  const ask = (QUESTION.exec(lines[at]) ?? ASKS.exec(lines[at]))?.[1];
+  if (!ask) return null;
   return {before: lines.slice(0, at).join('\n').trim(), ask, choices};
 }
 

@@ -5,7 +5,7 @@ import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
-import {copyText, desktop, getKeepAwakeLidClosed, macos, noFocusRing, onReturn, openLink, setKeepAwakeLidClosed} from './host';
+import {copyText, desktop, getKeepAwakeLidClosed, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import type {Extensions, FileView, Provider, ProviderId, Settings, Theme} from './protocol';
@@ -26,7 +26,6 @@ const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
 const ROUNDS = [1, 2, 3, 4, 5].map(id => ({id, label: String(id)}));
 const WORKERS = Array.from({length: MOST_WORKERS}, (_, index) => ({id: index + 1, label: String(index + 1)}));
-const RELEASES = 'https://github.com/Potirniche-Carmine/umbratic-releases/releases';
 
 /** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
 export type Recording = {id: string; refusal: string | null};
@@ -249,14 +248,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Text selectable {...noFocusRing} style={styles.version}>Version {version}</Text>
       </View>
       <Group>
-        <Row label="Data" caption="Everything Umbratic keeps (folders, workstreams, chats and settings) is in this one folder."
-          below={<View style={styles.data}><CommandBox command={dataPath} onCopy={() => copyText(dataPath)} label="the data folder's path" /></View>} />
-        <Row label="Releases" last>
-          <Hoverable accessibilityRole="link" accessibilityLabel="Open Umbratic's releases on GitHub" onPress={() => openLink(RELEASES)}
-            style={({hovered}) => [styles.link, hovered && {opacity: 0.7}]}>
-            <Text style={styles.linkText}>github.com/Potirniche-Carmine/umbratic-releases</Text>
-            <Icon name="external" color={colors.muted} size={13} />
-          </Hoverable>
+        <Row label="Data" last
+          below={<View style={styles.data}><CommandBox command={dataPath} onCopy={() => copyText(dataPath)} label="the data folder's path" /></View>}>
+          {desktop ? <Button label="Open folder" icon="folder" onPress={() => openFolder(dataPath)} /> : null}
         </Row>
       </Group>
     </>;
@@ -451,8 +445,6 @@ const useStyles = themed(colors => StyleSheet.create({
   browserList: {marginTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   browserRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   browserName: {flex: 1, fontSize: 13.5, color: colors.text},
-  link: {flexDirection: 'row', alignItems: 'center', gap: 5},
-  linkText: {fontSize: 14, color: colors.text},
   shortcutRight: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0},
   reset: {width: 24, height: 24},
   record: {minWidth: 128, height: 30, borderRadius: 8, paddingHorizontal: 6, alignItems: 'flex-end', justifyContent: 'center',

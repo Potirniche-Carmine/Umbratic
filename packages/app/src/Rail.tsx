@@ -29,19 +29,23 @@ const Tile = memo(function Tile({id, label, tip, selected, open, ghost, icon, lo
     () => (onSecondaryId && id !== undefined ? () => { measure(ref).then(anchor => onSecondaryId(id, anchor)); } : undefined),
     [onSecondaryId, id],
   );
-  return <Tip text={tip} right>
-    <Hoverable ref={ref} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{selected}} onPress={press} {...secondaryProps(secondary)}
-      style={({hovered, pressed}) => [styles.tile, ghost && styles.ghost,
-        (hovered || open) && {backgroundColor: ghost ? colors.fill : colors.menuSelected},
-        selected && {backgroundColor: colors.ink}, pressed && {opacity: 0.8}]}>
-      {({hovered}) => <>
-        {logo ? <Logo style={styles.logo} color={selected ? colors.onInk : hovered || open ? colors.text : colors.logo} /> : null}
-        {icon ? <Icon name={icon} color={hovered || open ? colors.text : colors.muted} size={icon === 'settings' ? 19 : 18} /> : null}
-        {initials ? <Text selectable={false} style={[styles.initials, (hovered || open) && {color: colors.text}, selected && {color: colors.onInk}]}>{initials}</Text> : null}
-        {dot ? <CircleDot size={16} ringWidth={2.5} ring={colors.panel} color={dot === 'waiting' ? colors.waiting : colors.unread} style={styles.dot} /> : null}
-      </>}
-    </Hoverable>
-  </Tip>;
+  // The dot sits over the square's corner, half outside it. It is drawn beside the square and not in it, in a box
+  // that holds both: Windows cuts off whatever a button draws past its own edge.
+  return <View style={styles.slot}>
+    <Tip text={tip} right>
+      <Hoverable ref={ref} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{selected}} onPress={press} {...secondaryProps(secondary)}
+        style={({hovered, pressed}) => [styles.tile, ghost && styles.ghost,
+          (hovered || open) && {backgroundColor: ghost ? colors.fill : colors.menuSelected},
+          selected && {backgroundColor: colors.ink}, pressed && {opacity: 0.8}]}>
+        {({hovered}) => <>
+          {logo ? <Logo style={styles.logo} color={selected ? colors.onInk : hovered || open ? colors.text : colors.logo} /> : null}
+          {icon ? <Icon name={icon} color={hovered || open ? colors.text : colors.muted} size={icon === 'settings' ? 19 : 18} /> : null}
+          {initials ? <Text selectable={false} style={[styles.initials, (hovered || open) && {color: colors.text}, selected && {color: colors.onInk}]}>{initials}</Text> : null}
+        </>}
+      </Hoverable>
+    </Tip>
+    {dot ? <CircleDot size={16} ringWidth={2.5} ring={colors.panel} color={dot === 'waiting' ? colors.waiting : colors.unread} style={styles.dot} /> : null}
+  </View>;
 });
 
 /**
@@ -133,12 +137,14 @@ const useStyles = themed(colors => StyleSheet.create({
   folders: {flex: 1},
   list: {alignItems: 'center', gap: 10, paddingTop: 12, paddingBottom: 10},
   foot: {alignItems: 'center', gap: 10, paddingTop: 10, paddingBottom: 12},
+  // Six points wider than the square at its top, left and right, and taking the room of the square alone.
+  slot: {width: 52, height: 46, marginTop: -6, marginHorizontal: -6, paddingTop: 6, alignItems: 'center'},
   tile: {width: 40, height: 40, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
   ghost: {backgroundColor: 'transparent'},
   logo: {width: 17, height: 21},
   divider: {width: 24, height: StyleSheet.hairlineWidth, backgroundColor: colors.hairline, marginVertical: 2},
   initials: {fontSize: 13.5, fontWeight: '600', color: colors.secondary},
-  dot: {position: 'absolute', top: -5.5, right: -5.5},
+  dot: {position: 'absolute', top: 0.5, right: 0.5},
   face: {width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center'},
   menu: {paddingVertical: 6},
 }));

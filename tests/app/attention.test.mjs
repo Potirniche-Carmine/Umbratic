@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {dot, folderInitials, homeOrder, inFolderOrder, jumpList, nextWaiting, outstanding, readable, since, summary} from '../../packages/app/src/attention.ts';
+import {dot, folderInitials, homeNote, homeSections, inFolderOrder, jumpList, nextWaiting, outstanding, readable, since, summary} from '../../packages/app/src/attention.ts';
 import {configureDraftSaver, draftOf, draftsVersion, flushDrafts, hasDraft, hydrateDrafts, keepDraft, markDraftCleared, subscribeDrafts} from '../../packages/app/src/drafts.ts';
 
 const workstream = (id, more = {}) => ({id, folderId: 'f1', name: id, team: {agents: []}, working: false, unread: 0, waiting: null, repliedAt: null, ...more});
@@ -29,16 +29,38 @@ test('reading clears blue, but a question or a stop stays until the person write
   assert.equal(outstanding(workstream('a', {working: true})), false);
 });
 
-test('Home lists what waits first, then what is unread, each newest first', () => {
+test('Home lists what waits, what is unread, what works and what is recent, each workstream once', () => {
   const list = [
     workstream('old-unread', {unread: 1, repliedAt: 100}),
     workstream('quiet', {repliedAt: 900}),
+    workstream('never', {}),
     workstream('old-question', {waiting: 'question', repliedAt: 200}),
     workstream('new-unread', {unread: 3, repliedAt: 800}),
     workstream('working', {working: true, repliedAt: 950}),
+    workstream('working-unread', {working: true, unread: 1, repliedAt: 50}),
+    workstream('older-quiet', {repliedAt: 300}),
     workstream('new-stop', {waiting: 'stopped', unread: 1, repliedAt: 700}),
   ];
-  assert.deepEqual(homeOrder(list).map(item => item.id), ['new-stop', 'old-question', 'new-unread', 'old-unread']);
+  assert.deepEqual(homeSections(list).map(section => [section.title, section.workstreams.map(item => item.id)]), [
+    ['Needs you', ['new-stop', 'old-question']],
+    ['Unread', ['new-unread', 'old-unread', 'working-unread']],
+    ['Working', ['working']],
+    ['Recent', ['quiet', 'older-quiet']],
+  ]);
+  // A list with nothing in it is left out, and Recent goes back six workstreams.
+  assert.deepEqual(homeSections([workstream('never')]), []);
+  const many = Array.from({length: 9}, (_, index) => workstream(`w${index}`, {repliedAt: index + 1}));
+  assert.deepEqual(homeSections(many).map(section => [section.id, section.workstreams.map(item => item.id)]),
+    [['recent', ['w8', 'w7', 'w6', 'w5', 'w4', 'w3']]]);
+});
+
+test('a row of Home says why a workstream waits, or that its changes are still to be placed', () => {
+  assert.equal(homeNote(workstream('a')), null);
+  assert.equal(homeNote(workstream('a', {waiting: 'question'})), 'Question');
+  assert.equal(homeNote(workstream('a', {waiting: 'stopped', landing: {status: 'ready'}})), 'Stopped');
+  assert.equal(homeNote(workstream('a', {landing: {status: 'ready'}})), 'Changes ready');
+  assert.equal(homeNote(workstream('a', {landing: {status: 'conflict'}})), 'Conflict');
+  assert.equal(homeNote(workstream('a', {landing: {status: 'appliedLocal'}})), null);
 });
 
 test('the next waiting workstream goes round every folder in the rail order, skipping the open one', () => {
