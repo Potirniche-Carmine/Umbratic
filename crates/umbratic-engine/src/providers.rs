@@ -2319,6 +2319,15 @@ fn is_skippable_claude_user_line(trimmed: &str, commands_empty: bool) -> bool {
     rest.starts_with(r#""type":"user""#) || rest.starts_with(r#""type": "user""#)
 }
 
+/// What an agent is doing, said only as the kind of work: thinking, writing, or working with its tools. Which
+/// tool and on what is in its log.
+fn gist(doing: String) -> String {
+    match doing.as_str() {
+        "Thinking" | "Writing" => doing,
+        _ => "Working".to_owned(),
+    }
+}
+
 /// Runs one turn to its end. `heard` gets what the agent is doing as it goes, batched things it did, and what its CLI
 /// says of its limits.
 pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) -> Result<Reply, String> {
@@ -2396,7 +2405,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         if live.is_some_and(|live| live.hears(&event)) {
             continue;
         }
-        if let Some(doing) = read(turn.provider, &event, &mut progress) {
+        if let Some(doing) = read(turn.provider, &event, &mut progress).map(gist) {
             if last_doing.as_deref() != Some(doing.as_str()) {
                 last_doing = Some(doing.clone());
                 heard(Heard::Doing(doing));
@@ -2652,6 +2661,14 @@ mod tests {
         }
         told.extend(progress.rest());
         told.into_iter().map(|did| (did.kind, did.body, did.detail)).collect()
+    }
+
+    #[test]
+    fn live_notes_say_only_the_kind_of_work() {
+        assert_eq!(gist("Thinking".to_owned()), "Thinking");
+        assert_eq!(gist("Writing".to_owned()), "Writing");
+        assert_eq!(gist("Running rg -n TODO".to_owned()), "Working");
+        assert_eq!(gist("Using read_file".to_owned()), "Working");
     }
 
     /// An answer is the reply and no step of the log, however long it is: a long one is kept cut short as a step.
