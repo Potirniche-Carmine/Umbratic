@@ -54,16 +54,38 @@ if (manifest.generator !== 'umbratic-collect-notices-v1' || manifest.cargoTarget
 JAVASCRIPT
 # Sign the final bundle (nested code first), then notarize and staple it when asked. Nothing in the app
 # changes after this point.
+printf 'Signing Umbratic (%s)…\n' "$arch"
 node scripts/macos/sign-app.mjs "$stage/Umbratic.app" --json > "$stage/signing.json"
 if [[ -n "${UMBRATIC_NOTARY_PROFILE:-}" ]]; then
+  printf 'Notarizing Umbratic (%s) with Apple (profile: %s)…\n' "$arch" "$UMBRATIC_NOTARY_PROFILE"
   node scripts/macos/notarize-app.mjs "$stage/Umbratic.app" --json > "$stage/notarization.json"
 else
   printf '{"status":"Not requested","stapled":false,"assessment":"not checked"}\n' > "$stage/notarization.json"
 fi
+printf 'Creating packages for %s…\n' "$arch"
 COPYFILE_DISABLE=1 tar -czf "dist/packages/Umbratic-macos-$arch.tar.gz" -C "$stage" Umbratic.app
 # Lay the installer window out with dmgbuild: the app on the left, the Applications shortcut on the right and
 # dmgbuild's arrow between them. The tool is kept in an ignored local environment so nothing is installed
 # system-wide. dmgbuild 2 creates the image with `diskutil image` rather than deprecated hdiutil verbs.
+# Serialize dmg-tools setup and DMG mounting so arm64 and x64 packaging can run in parallel safely.
+dmg_lock="$PWD/.build/.dmg-build.lock"
+dmg_lock_held=0
+release_dmg_lock() {
+  if [[ "$dmg_lock_held" == 1 ]]; then rm -rf "$dmg_lock"; dmg_lock_held=0; fi
+}
+trap release_dmg_lock EXIT
+trap 'release_dmg_lock; exit 130' INT
+trap 'release_dmg_lock; exit 143' TERM
+while ! mkdir "$dmg_lock" 2>/dev/null; do
+  holder="$(cat "$dmg_lock/pid" 2>/dev/null || true)"
+  if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
+    rm -rf "$dmg_lock"
+    continue
+  fi
+  sleep 0.2
+done
+dmg_lock_held=1
+printf '%s\n' "$$" > "$dmg_lock/pid"
 dmg_tools="$PWD/.build/dmg-tools"
 dmgbuild_version=2.0.0
 if [[ "$("$dmg_tools/bin/python" -c 'import importlib.metadata as m; print(m.version("dmgbuild"))' 2>/dev/null)" != "$dmgbuild_version" ]]; then
@@ -74,6 +96,7 @@ fi
 rm -f "dist/packages/Umbratic-macos-$arch.dmg"
 "$dmg_tools/bin/dmgbuild" -s scripts/macos/dmg-settings.py -D "app=$stage/Umbratic.app" \
   Umbratic "dist/packages/Umbratic-macos-$arch.dmg" >/dev/null
+release_dmg_lock
 for extension in tar.gz dmg; do
   (cd dist/packages && shasum -a 256 "Umbratic-macos-$arch.$extension" > "Umbratic-macos-$arch.$extension.sha256")
 done

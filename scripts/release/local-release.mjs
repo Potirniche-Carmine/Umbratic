@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
@@ -15,7 +15,7 @@ const defaultNotaryProfile = 'Umbratic';
 const fallbackNotaryProfiles = ['Umbratic', 'Relua'];
 const sourceMarker = /<!-- umbratic-source: ([a-f0-9]{40}) -->/;
 
-export const help = `Usage: npm run release -- VERSION [--arch arm64|x64] [--skip-build] [--no-upload] [--unsigned] [--publish]
+export const help = `Usage: npm run release -- VERSION [--arch arm64|x64] [--skip-build] [--rebuild] [--no-upload] [--unsigned] [--publish]
 
 Builds Umbratic for both CPU types of this computer's system (macOS or Windows), checks each
 package, and adds the installers and update archives to the draft release vVERSION in
@@ -27,6 +27,7 @@ Run it from a clean checkout of main or release/VERSION, with the commit pushed,
 release notes in docs/releases/VERSION.md.
 --arch        build and upload one CPU type only
 --skip-build  upload the packages this command already built for this version and commit
+--rebuild     rebuild packages even if they were already built for this version and commit
 --no-upload   build and check the packages without contacting GitHub
 --unsigned    build development packages without signing or notarization
 --publish     make the draft public once all ${releaseAssetNames.length} files are present
@@ -43,7 +44,7 @@ export function parseArgs(args) {
   const options = {};
   for (let index = 0; index < args.length; index++) {
     const value = args[index];
-    const flag = {'--publish': 'publish', '--skip-build': 'skipBuild', '--no-upload': 'noUpload', '--unsigned': 'unsigned'}[value];
+    const flag = {'--publish': 'publish', '--skip-build': 'skipBuild', '--rebuild': 'rebuild', '--no-upload': 'noUpload', '--unsigned': 'unsigned'}[value];
     if (flag) { assert.ok(!options[flag], `Repeated option: ${value}`); options[flag] = true; }
     else if (value === '--arch') {
       assert.ok(!options.architecture && architectures.includes(args[++index]), 'Use --arch arm64 or --arch x64, once.');
@@ -56,6 +57,7 @@ export function parseArgs(args) {
   }
   assert.ok(options.version, 'Provide the version to release, such as 1.2.3.');
   assert.ok(!(options.publish && options.noUpload), '--publish cannot be combined with --no-upload.');
+  assert.ok(!(options.skipBuild && options.rebuild), '--skip-build cannot be combined with --rebuild.');
   return options;
 }
 
@@ -73,6 +75,28 @@ function execute(program, args, {cwd, env, capture = false} = {}) {
   if (result.error) throw new Error(`Could not run ${program}: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`${program} ${args[0] ?? ''} failed${capture ? `: ${(result.stderr || result.stdout).trim().slice(-4000)}` : '.'}`);
   return result.stdout ?? '';
+}
+
+function executeAsync(program, args, {cwd, env, capture = false} = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(program, args, {cwd, env: {...process.env, ...env}, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit'});
+    let stdout = '', stderr = '';
+    if (capture) {
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+    }
+    child.on('error', error => reject(new Error(`Could not run ${program}: ${error.message}`)));
+    child.on('close', (status, signal) => {
+      if (status !== 0) {
+        const detail = capture ? `: ${(stderr || stdout).trim().slice(-4000)}` : signal ? ` (signal ${signal}).` : '.';
+        reject(new Error(`${program} ${args[0] ?? ''} failed${detail}`));
+      } else {
+        resolvePromise(stdout);
+      }
+    });
+  });
 }
 
 // The certificate and notary credentials stay in the keychain; only their names are passed on.
@@ -109,23 +133,13 @@ function windowsSigning(run, root) {
 
 const unsignedEnvironment = {UMBRATIC_MACOS_SIGN_IDENTITY: undefined, UMBRATIC_NOTARY_PROFILE: undefined};
 
-function buildTarget(target, first, {root, run, staging, signing, signed}) {
+function buildWindowsTarget(target, first, {root, run, signed}) {
   const architecture = target.split('-')[1];
-  if (target.startsWith('macos-')) {
-    // The checks run once, with the first build.
-    const quick = first ? {} : {UMBRATIC_SKIP_TESTS: '1'};
-    // The build signs ad hoc; packaging signs the final bundle with the Developer ID and notarizes it.
-    run('bash', ['scripts/build-macos.sh'], {cwd: root, env: {UMBRATIC_BUILD_ARCH: architecture, UMBRATIC_RELEASE: '1', ...quick, ...unsignedEnvironment}});
-    run('bash', ['scripts/package-macos.sh'], {cwd: root, env: {UMBRATIC_PACKAGE_ARCH: architecture, ...signing}});
-    const packages = packageDirectory(root, target);
-    run('bash', ['scripts/ci/verify-macos-install.sh', join(packages, `Umbratic-${target}.dmg`), join(packages, `Umbratic-${target}.tar.gz`), join(staging, `verify-${target}`)], {cwd: root});
-  } else {
-    const env = {...windowsEnv(), UMBRATIC_RELEASE: '1'}, sign = signed ? ['-Sign'] : [];
-    const script = (name, extra = []) => run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', `scripts/windows/${name}.ps1`, '-Architecture', architecture, ...extra], {cwd: root, env});
-    script('build', first ? [] : ['-SkipNpmInstall', '-SkipTests']);
-    script('package', sign);
-    script('setup', sign);
-  }
+  const env = {...windowsEnv(), UMBRATIC_RELEASE: '1'}, sign = signed ? ['-Sign'] : [];
+  const script = (name, extra = []) => run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', `scripts/windows/${name}.ps1`, '-Architecture', architecture, ...extra], {cwd: root, env});
+  script('build', first ? [] : ['-SkipNpmInstall', '-SkipTests']);
+  script('package', sign);
+  script('setup', sign);
 }
 
 function checkedPackages(root, target) {
@@ -138,8 +152,15 @@ function checkedPackages(root, target) {
   });
 }
 
-export function release(options, dependencies = {}) {
+function hasMatchingPackage(root, target, stampPath, identity) {
+  if (!existsSync(stampPath) || readFileSync(stampPath, 'utf8') !== identity) return false;
+  try { checkedPackages(root, target); return true; }
+  catch { return false; }
+}
+
+export async function release(options, dependencies = {}) {
   const root = dependencies.root ?? repositoryRoot, run = dependencies.run ?? execute, log = dependencies.log ?? console.log;
+  const runAsync = dependencies.runAsync ?? (dependencies.run ? async (...args) => dependencies.run(...args) : executeAsync);
   const platform = dependencies.platform ?? process.platform;
   const targets = localTargets(platform, options.architecture);
   const current = checkVersion(root), tag = `v${options.version}`;
@@ -166,8 +187,20 @@ export function release(options, dependencies = {}) {
   let existing = options.noUpload ? null : draft();
 
   const mac = platform === 'darwin', signed = !options.unsigned;
+  const stamp = target => join(root, '.build/release-stamps', `${target}.json`);
+  const identity = JSON.stringify({version: options.version, commit, signed});
+  const toBuild = [];
+  for (const target of targets) {
+    if (options.skipBuild) {
+      assert.ok(existsSync(stamp(target)) && readFileSync(stamp(target), 'utf8') === identity, `No ${signed ? 'signed ' : ''}${target} package was built for ${tag} at this commit. Run again without --skip-build.`);
+    } else if (!options.rebuild && hasMatchingPackage(root, target, stamp(target), identity)) {
+      log(`Reusing ${target} package from this commit.`);
+    } else {
+      toBuild.push(target);
+    }
+  }
   // Unsigned packages ignore any signing settings in the environment.
-  const signing = signed && !options.skipBuild
+  const signing = signed && toBuild.length
     ? (mac ? macSigning(run, dependencies.env ?? process.env) : windowsSigning(run, root))
     : unsignedEnvironment;
   if (!signed && options.publish) log(mac ? 'These Mac packages are not signed; macOS will refuse to open them on other Macs.'
@@ -175,18 +208,43 @@ export function release(options, dependencies = {}) {
   const staging = join(root, '.build', `release-${options.version}-${Date.now()}`);
   mkdirSync(staging, {recursive: true});
   try {
-    const stamp = target => join(root, '.build/release-stamps', `${target}.json`);
-    const identity = JSON.stringify({version: options.version, commit, signed});
-    targets.forEach((target, index) => {
-      if (options.skipBuild) {
-        assert.ok(existsSync(stamp(target)) && readFileSync(stamp(target), 'utf8') === identity, `No ${signed ? 'signed ' : ''}${target} package was built for ${tag} at this commit. Run again without --skip-build.`);
-      } else {
+    if (mac) {
+      // Build each CPU sequentially so Xcode and Cargo do not contend, and start packaging + notarizing
+      // as soon as each build finishes so Apple notarizes both architectures concurrently.
+      const pendingPackages = [];
+      let buildError = null;
+      try {
+        for (const [index, target] of toBuild.entries()) {
+          const architecture = target.split('-')[1];
+          log(`Building ${target}…`);
+          // The checks run once, with the first build.
+          const quick = index === 0 ? {} : {UMBRATIC_SKIP_TESTS: '1'};
+          // The build signs ad hoc; packaging signs the final bundle with the Developer ID and notarizes it.
+          await runAsync('bash', ['scripts/build-macos.sh'], {cwd: root, env: {UMBRATIC_BUILD_ARCH: architecture, UMBRATIC_RELEASE: '1', ...quick, ...unsignedEnvironment}});
+          log(`Packaging ${target}…`);
+          pendingPackages.push((async () => {
+            await runAsync('bash', ['scripts/package-macos.sh'], {cwd: root, env: {UMBRATIC_PACKAGE_ARCH: architecture, ...signing}});
+            const packages = packageDirectory(root, target);
+            await runAsync('bash', ['scripts/ci/verify-macos-install.sh', join(packages, `Umbratic-${target}.dmg`), join(packages, `Umbratic-${target}.tar.gz`), join(staging, `verify-${target}`)], {cwd: root});
+            mkdirSync(join(root, '.build/release-stamps'), {recursive: true});
+            writeFileSync(stamp(target), identity);
+          })());
+        }
+      } catch (error) {
+        buildError = error;
+      }
+      const settled = await Promise.allSettled(pendingPackages);
+      if (buildError) throw buildError;
+      const failed = settled.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    } else {
+      for (const [index, target] of toBuild.entries()) {
         log(`Building ${target}…`);
-        buildTarget(target, index === 0, {root, run, staging, signing, signed});
+        buildWindowsTarget(target, index === 0, {root, run, signed});
         mkdirSync(join(root, '.build/release-stamps'), {recursive: true});
         writeFileSync(stamp(target), identity);
       }
-    });
+    }
     const packages = targets.flatMap(target => checkedPackages(root, target));
     if (options.noUpload) {
       for (const item of packages) log(item.file);
@@ -230,7 +288,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const args = process.argv.slice(2);
     if (!args.length || args.some(value => ['--help', '-h'].includes(value))) console.log(help);
-    else release(parseArgs(args));
+    else await release(parseArgs(args));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

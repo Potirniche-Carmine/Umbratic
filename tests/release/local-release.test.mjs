@@ -113,13 +113,15 @@ function fixture(t) {
     state.verified.push(basename(args[1]));
     return '';
   };
-  state.go = (options = {}, system = 'darwin') => release({version, ...options}, {root, run, platform: system, env: {}, log: line => state.logs.push(line)});
+  state.go = (options = {}, system = 'darwin', extra = {}) => release({version, ...options}, {root, run, platform: system, env: {}, log: line => state.logs.push(line), ...extra});
+  state.run = run;
   return state;
 }
 
 test('arguments and platform targets', () => {
   assert.deepEqual(parseArgs(['1.2.3', '--publish', '--unsigned', '--arch', 'x64']), {version: '1.2.3', publish: true, unsigned: true, architecture: 'x64'});
-  for (const args of [[], ['v1.2.3'], ['1.2.3', '1.2.4'], ['1.2.3', '--arch', 'x86'], ['1.2.3', '--force'], ['1.2.3', '--publish', '--no-upload']])
+  assert.deepEqual(parseArgs(['1.2.3', '--rebuild']), {version: '1.2.3', rebuild: true});
+  for (const args of [[], ['v1.2.3'], ['1.2.3', '1.2.4'], ['1.2.3', '--arch', 'x86'], ['1.2.3', '--force'], ['1.2.3', '--publish', '--no-upload'], ['1.2.3', '--skip-build', '--rebuild']])
     assert.throws(() => parseArgs(args));
   assert.deepEqual(localTargets('darwin'), ['macos-arm64', 'macos-x64']);
   assert.deepEqual(localTargets('darwin', 'x64'), ['macos-x64']);
@@ -138,9 +140,9 @@ test('the release holds both macOS and Windows builds without .sha256 sidecars',
   ]);
 });
 
-test('Mac and Windows upload to the same draft; publishing waits until all 8 files exist', t => {
+test('Mac and Windows upload to the same draft; publishing waits until all 8 files exist', async t => {
   const state = fixture(t);
-  const macResult = state.go({}, 'darwin');
+  const macResult = await state.go({}, 'darwin');
   assert.equal(macResult.published, false);
   assert.equal(macResult.missing.length, 4);
   assert.ok(macResult.missing.every(name => name.includes('windows-')));
@@ -149,10 +151,10 @@ test('Mac and Windows upload to the same draft; publishing waits until all 8 fil
   // The tag is the release repository's own: the source commit is named in the notes, not tagged there.
   assert.ok(!state.created.includes('--target'));
   assert.equal(state.created[state.created.indexOf('--title') + 1], `Umbratic ${state.tag}`);
-  assert.throws(() => state.go({skipBuild: true, publish: true}, 'darwin'), /still needs .*windows-arm64/);
+  await assert.rejects(() => state.go({skipBuild: true, publish: true}, 'darwin'), /still needs .*windows-arm64/);
   assert.equal(state.release.isDraft, true);
 
-  const winResult = state.go({}, 'win32');
+  const winResult = await state.go({}, 'win32');
   assert.equal(winResult.published, false);
   assert.deepEqual(winResult.missing, []);
   assert.deepEqual(state.release.assets.map(asset => asset.name).sort(), [...releaseAssetNames].sort());
@@ -163,69 +165,134 @@ test('Mac and Windows upload to the same draft; publishing waits until all 8 fil
     ['windows', true], ['windows', true],
   ]);
 
-  assert.equal(state.go({skipBuild: true, publish: true}, 'win32').published, true);
-  assert.throws(() => state.go({skipBuild: true}, 'darwin'), /already published/);
+  assert.equal((await state.go({skipBuild: true, publish: true}, 'win32')).published, true);
+  await assert.rejects(() => state.go({skipBuild: true}, 'darwin'), /already published/);
   // Temporary release staging is cleaned up and never leaves release folders inside build/.
   assert.equal(existsSync(join(state.root, 'build')), false);
   assert.deepEqual(readdirSync(join(state.root, '.build')).filter(name => name.startsWith('release-') && name !== 'release-stamps'), []);
 });
 
-test('stops before building on a wrong version, missing notes, uncommitted changes, another branch or another commit', t => {
+test('stops before building on a wrong version, missing notes, uncommitted changes, another branch or another commit', async t => {
   const state = fixture(t);
-  assert.throws(() => release({version: '9.9.9'}, {root: state.root, run: () => assert.fail('must not run'), platform: 'darwin'}), /version:prepare -- 9\.9\.9/);
+  await assert.rejects(() => release({version: '9.9.9'}, {root: state.root, run: () => assert.fail('must not run'), platform: 'darwin'}), /version:prepare -- 9\.9\.9/);
   const notes = join(state.root, `docs/releases/${state.version}.md`);
   writeFileSync(notes, '\n');
-  assert.throws(() => state.go(), /release notes/);
+  await assert.rejects(() => state.go(), /release notes/);
   writeFileSync(notes, 'Notes\n');
   state.dirty = '?? stray.txt\n';
-  assert.throws(() => state.go(), /Commit your changes/);
+  await assert.rejects(() => state.go(), /Commit your changes/);
   state.dirty = '';
   state.branch = 'feature/x';
-  assert.throws(() => state.go(), /from main or release\//);
+  await assert.rejects(() => state.go(), /from main or release\//);
   state.branch = `release/${state.version}`;
-  state.go({architecture: 'arm64'});
+  await state.go({architecture: 'arm64'});
   state.commit = 'd'.repeat(40);
-  assert.throws(() => state.go({}, 'win32'), /started from commit/);
-  assert.throws(() => state.go({skipBuild: true, noUpload: true}), /Run again without --skip-build/);
+  await assert.rejects(() => state.go({}, 'win32'), /started from commit/);
+  await assert.rejects(() => state.go({skipBuild: true, noUpload: true}), /Run again without --skip-build/);
   assert.equal(state.builds.length, 1);
 });
 
-test('a commit GitHub does not have yet is not released', t => {
+test('a commit GitHub does not have yet is not released', async t => {
   const state = fixture(t);
   state.pushed = false;
-  assert.throws(() => state.go(), /Push main first/);
+  await assert.rejects(() => state.go(), /Push main first/);
   assert.equal(state.release, null);
 });
 
-test('--no-upload never contacts GitHub on macOS or Windows', t => {
+test('--no-upload never contacts GitHub on macOS or Windows', async t => {
   const state = fixture(t);
-  const mac = state.go({noUpload: true, architecture: 'x64'}, 'darwin');
+  const mac = await state.go({noUpload: true, architecture: 'x64'}, 'darwin');
   assert.equal(mac.uploaded, false);
   assert.deepEqual(mac.packages.map(item => item.name), packageNames('macos-x64'));
-  const win = state.go({noUpload: true, architecture: 'arm64', unsigned: true}, 'win32');
+  const win = await state.go({noUpload: true, architecture: 'arm64', unsigned: true}, 'win32');
   assert.equal(win.uploaded, false);
   assert.deepEqual(win.packages.map(item => item.name), packageNames('windows-arm64'));
   assert.equal(state.release, null);
   assert.deepEqual(state.writes, []);
 });
 
-test('Mac and Windows releases are signed unless a development package is requested', t => {
+test('Mac and Windows releases are signed unless a development package is requested', async t => {
   const state = fixture(t);
   state.profiles = new Set();
-  assert.throws(() => state.go({noUpload: true}, 'darwin'), /notarytool store-credentials Umbratic/);
+  await assert.rejects(() => state.go({noUpload: true}, 'darwin'), /notarytool store-credentials Umbratic/);
   // Falls back cleanly to an existing Relua notarytool profile when Umbratic is not stored separately.
   state.profiles = new Set(['Relua']);
-  state.go({noUpload: true, architecture: 'arm64'}, 'darwin');
+  await state.go({noUpload: true, architecture: 'arm64'}, 'darwin');
   assert.deepEqual(state.signing, [['A'.repeat(40), 'Relua']]);
   state.signing = []; state.builds = [];
   state.profiles = new Set(['Umbratic']); state.identities = '     0 valid identities found\n';
-  assert.throws(() => state.go({noUpload: true}, 'darwin'), /No Developer ID Application certificate/);
+  await assert.rejects(() => state.go({noUpload: true}, 'darwin'), /No Developer ID Application certificate/);
   state.windowsSignOk = false;
-  assert.throws(() => state.go({noUpload: true}, 'win32'), /az login/);
+  await assert.rejects(() => state.go({noUpload: true}, 'win32'), /az login/);
   assert.equal(state.builds.length, 0);
-  state.go({noUpload: true, unsigned: true, architecture: 'arm64'}, 'darwin');
-  state.go({noUpload: true, unsigned: true, architecture: 'arm64'}, 'win32');
+  await state.go({noUpload: true, unsigned: true, architecture: 'arm64'}, 'darwin');
+  await state.go({noUpload: true, unsigned: true, architecture: 'arm64'}, 'win32');
   assert.deepEqual(state.signing, [[undefined, undefined], ['windows', false]]);
-  assert.throws(() => state.go({noUpload: true, skipBuild: true, architecture: 'arm64'}, 'darwin'), /No signed macos-arm64 package/);
-  assert.throws(() => state.go({noUpload: true, skipBuild: true, architecture: 'arm64'}, 'win32'), /No signed windows-arm64 package/);
+  await assert.rejects(() => state.go({noUpload: true, skipBuild: true, architecture: 'arm64'}, 'darwin'), /No signed macos-arm64 package/);
+  await assert.rejects(() => state.go({noUpload: true, skipBuild: true, architecture: 'arm64'}, 'win32'), /No signed windows-arm64 package/);
+});
+
+test('macOS packaging overlaps across architectures while builds stay sequential', async t => {
+  const state = fixture(t);
+  const events = [];
+  let activePackages = 0, maxActivePackages = 0, activeBuilds = 0, maxActiveBuilds = 0;
+  let releaseArm64Package;
+  const arm64PackageGate = new Promise(resolve => { releaseArm64Package = resolve; });
+  const runAsync = async (program, args, settings) => {
+    if (program === 'bash' && args[0] === 'scripts/build-macos.sh') {
+      const arch = settings.env.UMBRATIC_BUILD_ARCH;
+      activeBuilds++; maxActiveBuilds = Math.max(maxActiveBuilds, activeBuilds);
+      events.push(`build-start:${arch}`);
+      await new Promise(resolve => setImmediate(resolve));
+      const output = state.run(program, args, settings);
+      events.push(`build-end:${arch}`);
+      activeBuilds--;
+      return output;
+    }
+    if (program === 'bash' && args[0] === 'scripts/package-macos.sh') {
+      const arch = settings.env.UMBRATIC_PACKAGE_ARCH;
+      activePackages++; maxActivePackages = Math.max(maxActivePackages, activePackages);
+      events.push(`package-start:${arch}`);
+      if (arch === 'arm64') await arm64PackageGate;
+      else releaseArm64Package();
+      const output = state.run(program, args, settings);
+      events.push(`package-end:${arch}`);
+      activePackages--;
+      return output;
+    }
+    return state.run(program, args, settings);
+  };
+  await state.go({noUpload: true}, 'darwin', {runAsync});
+  assert.equal(maxActiveBuilds, 1);
+  assert.equal(maxActivePackages, 2);
+  assert.ok(events.indexOf('package-start:arm64') < events.indexOf('build-start:x64'));
+  assert.ok(events.indexOf('package-start:x64') < events.indexOf('package-end:arm64'));
+});
+
+test('retries reuse already-built targets for the same commit unless --rebuild is passed or files are missing', async t => {
+  const state = fixture(t);
+  let failX64Package = true;
+  const runAsync = async (program, args, settings) => {
+    if (program === 'bash' && args[0] === 'scripts/package-macos.sh' && settings.env.UMBRATIC_PACKAGE_ARCH === 'x64' && failX64Package) {
+      throw new Error('x64 notarization failed');
+    }
+    return state.run(program, args, settings);
+  };
+  await assert.rejects(() => state.go({noUpload: true}, 'darwin', {runAsync}), /x64 notarization failed/);
+  assert.deepEqual(state.packaged, ['macos-arm64']);
+  // On retry, arm64 is reused automatically and only x64 is built and packaged.
+  failX64Package = false;
+  state.builds = []; state.packaged = []; state.logs = [];
+  await state.go({noUpload: true}, 'darwin', {runAsync});
+  assert.deepEqual(state.packaged, ['macos-x64']);
+  assert.ok(state.logs.some(line => line.includes('Reusing macos-arm64 package from this commit.')));
+  // Removing a packaged file invalidates reuse for that target only.
+  rmSync(join(packageDirectory(state.root, 'macos-arm64'), 'Umbratic-macos-arm64.dmg'));
+  state.builds = []; state.packaged = [];
+  await state.go({noUpload: true}, 'darwin', {runAsync});
+  assert.deepEqual(state.packaged, ['macos-arm64']);
+  // --rebuild forces both architectures to rebuild even when stamps match.
+  state.builds = []; state.packaged = [];
+  await state.go({noUpload: true, rebuild: true}, 'darwin', {runAsync});
+  assert.deepEqual(state.packaged, ['macos-arm64', 'macos-x64']);
 });
