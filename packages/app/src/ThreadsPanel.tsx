@@ -14,7 +14,7 @@ import type {Activity, Agent, Message, Provider, Step, TeamMode} from './protoco
 import {agentLog, caption, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
 import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
-import {Steps, useSteps, type StepsSource} from './Work';
+import {Steps, useNote, useSteps, type StepsSource} from './Work';
 
 export const MIN_PANEL_WIDTH = 260;
 export const DEFAULT_PANEL_WIDTH = 300;
@@ -192,8 +192,9 @@ const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth
  * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
  * user-resizable width without dimming or covering the conversation.
  */
-export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs, agents, mode, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
+export const ThreadsPanel = memo(function ThreadsPanel({open, workstreamId, view, width, runs, agents, mode, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
   open: boolean;
+  workstreamId: string;
   view: PanelView;
   width: number;
   runs: Run[];
@@ -263,13 +264,13 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, view, width, runs,
           paused={paused} onBack={goRoster} onSelectAgent={selectAgentFromThreads}
           onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : view.kind === 'agent' ? (
-        <AgentView handle={view.handle} run={agentRun} agents={agents} providers={providers}
+        <AgentView workstreamId={workstreamId} handle={view.handle} run={agentRun} agents={agents} providers={providers}
           seen={!agentRun || agentRun === latestRun ? activity : NOBODY} direct={direct}
           doingLabel={agentDoingLabel} steps={steps} paused={paused}
           backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (
-        <RosterView userName={userName} agents={agents} providers={providers} direct={direct} latestRun={latestRun} activity={liveActivity} seen={activity} working={working} leadWait={leadWait}
+        <RosterView workstreamId={workstreamId} userName={userName} agents={agents} providers={providers} direct={direct} latestRun={latestRun} activity={liveActivity} seen={activity} working={working} leadWait={leadWait}
           paused={paused} onSelectAgent={selectAgentFromRoster} onClose={onClose} />
       )}
     </View>
@@ -312,17 +313,20 @@ function RosterPerson({userName}: {userName?: string}) {
 }
 
 /** One agent's row in the panel: its face, its model name, an optional worker index tag, and its live workflow state. */
-const RosterMember = memo(function RosterMember({handle, role, provider, displayName, seatBadge, active, statusText, paused, onSelect}: {
-  handle: string; role: Agent['role']; provider: Provider['id'] | null; displayName: string; seatBadge?: string; active: boolean; statusText: string; paused?: boolean;
+const RosterMember = memo(function RosterMember({workstreamId, handle, role, provider, displayName, seatBadge, active, statusText: status, paused, onSelect}: {
+  workstreamId: string; handle: string; role: Agent['role']; provider: Provider['id'] | null; displayName: string; seatBadge?: string; active: boolean; statusText: string; paused?: boolean;
   onSelect: (handle: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  // An agent at work says what it is doing in its own words; until it has, and when it is not, the line is its state.
+  const note = useNote(workstreamId, handle);
+  const statusText = (active && note) || status;
   const handlePress = useCallback(() => onSelect(handle), [onSelect, handle]);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(handle)}, ${displayName}`}
     onPress={handlePress}
     style={({hovered, pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
     {({hovered}) => <>
-      <Face provider={provider} size={32} status={active ? 'working' : statusText === 'Waiting…' ? undefined : 'online'} ring={hovered ? colors.fill : colors.panel} paused={paused} />
+      <Face provider={provider} size={32} status={active ? 'working' : status === 'Waiting…' ? undefined : 'online'} ring={hovered ? colors.fill : colors.panel} paused={paused} />
       <View style={styles.memberBody}>
         <View style={styles.memberNameRow}>
           <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(role, colors)}]}>{displayName}</Text>
@@ -342,8 +346,8 @@ const RosterMember = memo(function RosterMember({handle, role, provider, display
  * Direct agent started in its latest run follow it, each from the moment it is handed its task.
  */
 
-const RosterView = memo(function RosterView({userName, agents, providers, direct, latestRun, activity, seen, working, leadWait, paused, onSelectAgent, onClose}: {
-  userName?: string; agents: Agent[]; providers: Provider[]; direct?: boolean; latestRun: Run | null; activity: Record<string, Activity>; seen: Record<string, Activity>;
+const RosterView = memo(function RosterView({workstreamId, userName, agents, providers, direct, latestRun, activity, seen, working, leadWait, paused, onSelectAgent, onClose}: {
+  workstreamId: string; userName?: string; agents: Agent[]; providers: Provider[]; direct?: boolean; latestRun: Run | null; activity: Record<string, Activity>; seen: Record<string, Activity>;
   working: boolean; leadWait: string | null; paused?: boolean; onSelectAgent: (handle: string) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -359,14 +363,14 @@ const RosterView = memo(function RosterView({userName, agents, providers, direct
     const displayName = agentModelName(agent, providers);
     const workerMatch = multiWorkers && agent.role === 'worker' ? /^worker-(\d+)$/.exec(agent.handle) : null;
     const seatBadge = workerMatch ? `#${workerMatch[1]}` : undefined;
-    return <RosterMember key={agent.handle} handle={agent.handle} role={agent.role} provider={agent.provider} displayName={displayName} seatBadge={seatBadge}
+    return <RosterMember key={agent.handle} workstreamId={workstreamId} handle={agent.handle} role={agent.role} provider={agent.provider} displayName={displayName} seatBadge={seatBadge}
       active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
   };
 
   const renderSubagent = (handle: string) => {
     const status = agentStatus({handle, role: 'worker'}, latestMessages, activity, working, null);
     const who = whoIs(handle, latestRun, agents, providers, seen);
-    return <RosterMember key={handle} handle={handle} role="worker" provider={who.provider} displayName={who.name} seatBadge={`#${SUBAGENT.exec(handle)?.[1]}`}
+    return <RosterMember key={handle} workstreamId={workstreamId} handle={handle} role="worker" provider={who.provider} displayName={who.name} seatBadge={`#${SUBAGENT.exec(handle)?.[1]}`}
       active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
   };
 
@@ -462,8 +466,8 @@ const ThreadsView = memo(function ThreadsView({run, agents, providers, activity,
 });
 
 /** One agent: its model name, role tag, effort, and full interleaved thread + tool activity log. */
-const AgentView = memo(function AgentView({handle, run, agents, providers, seen, direct, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
-  handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; seen: Record<string, Activity>; direct?: boolean; doingLabel?: string; steps: StepsSource;
+const AgentView = memo(function AgentView({workstreamId, handle, run, agents, providers, seen, direct, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
+  workstreamId: string; handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; seen: Record<string, Activity>; direct?: boolean; doingLabel?: string; steps: StepsSource;
   paused?: boolean; backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const styles = useStyles();
@@ -489,10 +493,10 @@ const AgentView = memo(function AgentView({handle, run, agents, providers, seen,
       </View>
     </View>
     {run
-      ? <AgentLog key={`${run.id}:${handle}`} run={run} handle={handle} doingLabel={doingLabel} steps={steps} paused={paused} onOpenFile={onOpenFile} />
+      ? <AgentLog key={`${run.id}:${handle}`} workstreamId={workstreamId} run={run} handle={handle} doingLabel={doingLabel} steps={steps} paused={paused} onOpenFile={onOpenFile} />
       : <View style={styles.emptyAgent}>
         {doingLabel
-          ? <View style={styles.now}><Pulse paused={paused} /><Text selectable={false} style={styles.nowText}>{doingLabel}</Text></View>
+          ? <Now workstreamId={workstreamId} handle={handle} label={doingLabel} paused={paused} />
           : <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this workstream.</Text>}
       </View>}
   </>;
@@ -566,8 +570,18 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
  * One agent's full details in a run: its messages (tasks, reports, reviews) interleaved with its tool activity log
  * by default, hydrated from cache and tail-paginated so opening any agent stays fast.
  */
-const AgentLog = memo(function AgentLog({run, handle, doingLabel, steps: source, paused, onOpenFile}: {
-  run: Run; handle: string; doingLabel?: string; steps: StepsSource; paused?: boolean; onOpenFile?: (path: string) => void;
+/** The last line of an agent's log while it works: what it is doing, in its own words once it has said. */
+const Now = memo(function Now({workstreamId, handle, label, paused}: {workstreamId: string; handle: string; label: string; paused?: boolean}) {
+  const styles = useStyles();
+  const note = useNote(workstreamId, handle);
+  return <View style={styles.now}>
+    <Pulse paused={paused} />
+    <Text selectable={false} numberOfLines={1} style={styles.nowText}>{note || label}</Text>
+  </View>;
+});
+
+const AgentLog = memo(function AgentLog({workstreamId, run, handle, doingLabel, steps: source, paused, onOpenFile}: {
+  workstreamId: string; run: Run; handle: string; doingLabel?: string; steps: StepsSource; paused?: boolean; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const {steps, loading, hasMore, loadingEarlier, loadEarlier} = useSteps(source, run.id, handle);
@@ -601,10 +615,7 @@ const AgentLog = memo(function AgentLog({run, handle, doingLabel, steps: source,
       : <View key={item.key} style={styles.work}>
         <Steps steps={item.steps} onOpenFile={onOpenFile} />
       </View>))}
-    {doingLabel ? <View style={styles.now}>
-      <Pulse paused={paused} />
-      <Text selectable={false} numberOfLines={1} style={styles.nowText}>{doingLabel}</Text>
-    </View> : null}
+    {doingLabel ? <Now workstreamId={workstreamId} handle={handle} label={doingLabel} paused={paused} /> : null}
   </FadingScroll>;
 });
 

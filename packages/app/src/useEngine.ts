@@ -2,6 +2,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
 import {onWillTerminate, onWindowBlur} from './host';
+import {keepNotes, tellNote} from './notes';
 import type {Activity, Agent, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, Provider, ProviderId, Role, SavedSeats, Seat, Settings, Snapshot, Step, Team, TeamChoice, Theme, Workstream} from './protocol';
 import {reconcileSplit} from './split';
 
@@ -459,6 +460,7 @@ export function useEngine(props: EngineProps | undefined) {
         rememberMessages(id, merged);
         return {...prev, [id]: merged};
       });
+      keepNotes(id, result.activity);
       const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
       setActivityById(prev => {
         const currentAct = prev[id] ?? EMPTY_ACTIVITY;
@@ -669,6 +671,7 @@ export function useEngine(props: EngineProps | undefined) {
       }),
       engine.on('activity', item => {
         const wsId = item.workstreamId;
+        tellNote(wsId, item);
         if (wsId !== openRef.current && wsId !== secondaryRef.current) return;
         setActivityById(prev => {
           const map = prev[wsId] ?? EMPTY_ACTIVITY;

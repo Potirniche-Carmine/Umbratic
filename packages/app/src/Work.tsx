@@ -1,10 +1,11 @@
-import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {mono} from './colors';
 import {Hoverable} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {FileLink, Markdown, namesFile} from './Markdown';
+import {listenNotes, noteOf} from './notes';
 import type {Step} from './protocol';
 import {outputEnd, stepRows} from './runs';
 import {themed, useTheme} from './theme';
@@ -29,6 +30,11 @@ export type StepsSource = {
   /** Asks for the log's live steps for as long as it is on screen. Returns what stops them. */
   watch?: (target: {runId: string; handle: string}) => () => void;
 };
+
+/** What an agent is doing right now, in its own words: empty while it is not at work, or has not said. */
+export function useNote(workstreamId: string | null | undefined, handle: string): string {
+  return useSyncExternalStore(listenNotes, () => noteOf(workstreamId, handle), () => '');
+}
 
 function mergeSteps(existing: Step[], incoming: Step[]): Step[] {
   if (!incoming.length) return existing;

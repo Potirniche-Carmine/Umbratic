@@ -512,13 +512,20 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             (succeeded && !listed.is_empty()).then_some(listed)
         }
         // It prints who it is signed in as before it asks for its models, so what it printed counts even when the
-        // asking failed. Retry once if the first call timed out (for example right after waking from sleep).
+        // asking failed. Retry once if the first call timed out (for example right after waking from sleep). That
+        // list has the models' ids alone: their names and the efforts each takes it tells a program that embeds it.
         ProviderId::Grok => {
-            let output = match paths.output(program, &["models"], QUICK).await {
+            let request = [json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})];
+            let (output, replies) = tokio::join!(paths.output(program, &["models"], QUICK), converse(paths, program, &["agent", "--no-leader", "stdio"], &request));
+            let output = match output {
                 Some(output) => Some(output),
                 None => paths.output(program, &["models"], QUICK).await,
             };
-            grok_models(&output?.1)
+            let mut listed = grok_models(&output?.1)?;
+            if let Some(said) = replied(&replies, 0) {
+                grok_told(&mut listed, said);
+            }
+            Some(listed)
         }
     }
 }
@@ -597,8 +604,8 @@ pub fn is_auth_error(text: &str) -> bool {
 }
 
 /// What `grok models` prints: a line on how it is signed in, then its models, each after a `-`, or after a `*` for
-/// its default, which comes first here. None when it is not signed in. It does not say which efforts a model takes;
-/// these are the ones every Grok model has.
+/// its default, which comes first here. None when it is not signed in. It does not say what a model is called or
+/// which efforts it takes: `grok_told` has those.
 fn grok_models(text: &str) -> Option<Vec<Model>> {
     let clean = strip_ansi(text);
     let lines: Vec<&str> = clean.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
@@ -619,9 +626,24 @@ fn grok_models(text: &str) -> Option<Vec<Model>> {
     Some(
         listed
             .into_iter()
-            .map(|(_, id)| Model { label: id.clone(), id, efforts: ["low", "medium", "high"].map(str::to_owned).to_vec(), context_window: None })
+            .map(|(_, id)| Model { label: id.clone(), id, efforts: Vec::new(), context_window: None })
             .collect(),
     )
+}
+
+/// What Grok Build tells of its models in its answer to the first request of a program that embeds it: the name of
+/// each and the efforts it takes, as its own model picker has them. It lists the efforts strongest first; they are
+/// kept weakest first, as the other CLIs list theirs.
+fn grok_told(listed: &mut [Model], said: &Value) {
+    let Some(told) = said["_meta"]["modelState"]["availableModels"].as_array() else { return };
+    for model in listed {
+        let Some(entry) = told.iter().find(|entry| entry["modelId"].as_str() == Some(model.id.as_str())) else { continue };
+        if let Some(name) = entry["name"].as_str().filter(|name| !name.is_empty()) {
+            model.label = name.to_owned();
+        }
+        let efforts = entry["_meta"]["reasoningEfforts"].as_array().map(Vec::as_slice).unwrap_or_default();
+        model.efforts = efforts.iter().rev().filter_map(|effort| effort["value"].as_str()).filter(|effort| plain(effort)).map(str::to_owned).collect();
+    }
 }
 
 /// Parses `agy models` into base models with separate reasoning efforts. Slugs like `gemini-4-neon-high`
@@ -3193,7 +3215,27 @@ mod tests {
         let listed =
             grok_models("You are logged in with grok.com.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n").unwrap();
         assert_eq!(listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["grok-4.6", "grok-4.5"]);
-        assert_eq!(listed[0].efforts, ["low", "medium", "high"]);
+        // That list names no efforts: none is made up for a model.
+        assert!(listed[0].efforts.is_empty());
+        // The names and the efforts are the ones version 1.0.106 gives in its answer to `initialize`, each model its own.
+        let effort = |value: &str, label: &str, default: bool| json!({"id": value, "value": value, "label": label, "description": "As the menu says it.", "default": default});
+        let said = json!({"protocolVersion": 1, "_meta": {"agentVersion": "1.0.106", "modelState": {"currentModelId": "grok-4.6", "availableModels": [
+            {"modelId": "grok-4.6", "name": "Grok 4.6", "_meta": {"totalContextTokens": 256000, "supportsReasoningEffort": true, "reasoningEffort": "high",
+                "reasoningEfforts": [effort("xhigh", "Extra High", false), effort("high", "High", true), effort("medium", "Medium", false), effort("low", "Low", false)]}},
+            {"modelId": "grok-4.5", "name": "Grok 4.5", "_meta": {"supportsReasoningEffort": true, "reasoningEffort": "high",
+                "reasoningEfforts": [effort("high", "High", true), effort("medium", "Medium", false), effort("low", "Low", false)]}},
+            {"modelId": "grok-unlisted", "name": "Not in the list", "_meta": {}},
+        ]}}});
+        let mut told = listed.clone();
+        grok_told(&mut told, &said);
+        assert_eq!(
+            told.iter().map(|model| (model.id.as_str(), model.label.as_str(), model.efforts.join(" "))).collect::<Vec<_>>(),
+            [("grok-4.6", "Grok 4.6", "low medium high xhigh".to_owned()), ("grok-4.5", "Grok 4.5", "low medium high".to_owned())]
+        );
+        // An answer that says nothing of the models leaves them as they were listed.
+        let mut untold = listed.clone();
+        grok_told(&mut untold, &json!({"protocolVersion": 1}));
+        assert_eq!(untold, listed);
         // Its default comes first, wherever it lists it.
         let listed = grok_models("You are logged in with grok.com.\n\nAvailable models:\n  - grok-4.7-fast\n  * grok-4.7 (default)\n  - grok-4.6\n").unwrap();
         assert_eq!(listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["grok-4.7", "grok-4.7-fast", "grok-4.6"]);

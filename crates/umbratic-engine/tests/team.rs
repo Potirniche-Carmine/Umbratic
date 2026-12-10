@@ -279,7 +279,7 @@ case "$1" in
   agent)
     while read -r line; do
       case "$line" in
-        *'"initialize"'*) echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}' ;;
+        *'"initialize"'*) echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"_meta":{"agentVersion":"9.9.9","modelState":{"currentModelId":"grok-stand-in","availableModels":[{"modelId":"grok-stand-in","name":"Grok Stand-in","_meta":{"totalContextTokens":256000,"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"xhigh","value":"xhigh","label":"Extra High","default":false},{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}},{"modelId":"grok-small","name":"Grok Small","_meta":{"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}}]}}}}' ;;
         *_x.ai/billing*) echo '{"jsonrpc":"2.0","id":1,"result":{"config":{"creditUsagePercent":88.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2030-03-17T17:46:40Z"}},"subscription_tier":"SuperGrok"}}' ;;
       esac
     done
@@ -450,6 +450,9 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     assert_eq!(providers[2]["models"][0]["efforts"], json!([]));
     assert_eq!((&providers[3]["name"], &providers[3]["version"]), (&json!("Grok Build"), &json!("9.9.9")));
     assert_eq!(models(3), ["grok-stand-in", "grok-small"]);
+    // Grok Build's names and efforts are the ones it tells a program that embeds it, each model its own.
+    assert_eq!(providers[3]["models"][0], json!({"id": "grok-stand-in", "label": "Grok Stand-in", "efforts": ["low", "medium", "high", "xhigh"]}));
+    assert_eq!(providers[3]["models"][1]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(providers[3]["models"][1]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
 

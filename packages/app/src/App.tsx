@@ -870,7 +870,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           dragState.side === 'left' ? styles.dropLeft : styles.dropRight,
         ]} /> : null}
       </View>
-      {activeWorkstream && <ThreadsPanel open={panelOpen} paused={!!settingsAt} view={panelView} width={panelWidth} runs={activeRuns} agents={activeWorkstream.team.agents}
+      {activeWorkstream && <ThreadsPanel open={panelOpen} workstreamId={activeWorkstream.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={activeRuns} agents={activeWorkstream.team.agents}
         mode={teamMode(activeWorkstream.team)}
         userName={settings.userName}
         providers={snapshot.providers} activity={activeActivity}

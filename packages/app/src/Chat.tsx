@@ -16,6 +16,7 @@ import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Pro
 import {commanded} from './commands';
 import {chosen, groupRuns, modelStarts, names, question, recommended, timeline, took, type Choice, type Moment, type Run} from './runs';
 import {agentModelName, authorModelName, roleLabel} from './team';
+import {useNote} from './Work';
 import {TITLE_HEIGHT} from './TitleBar';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
@@ -416,8 +417,8 @@ const StepLine = memo(function StepLine({step, runId, onOpenThreads, onOpenAgent
 });
 
 /** Who is at work now, abstracted to a quiet status line as the last line of the newest run. */
-const LiveLine = memo(function LiveLine({runId, activity, agents, providers, direct, paused, onOpenAgent, onOpenThreads}: {
-  runId: string; activity: Record<string, Activity>; agents: Agent[]; providers?: Provider[]; direct?: boolean; paused?: boolean;
+const LiveLine = memo(function LiveLine({workstreamId, runId, activity, agents, providers, direct, paused, onOpenAgent, onOpenThreads}: {
+  workstreamId: string | null; runId: string; activity: Record<string, Activity>; agents: Agent[]; providers?: Provider[]; direct?: boolean; paused?: boolean;
   onOpenAgent: (handle: string, runId?: string) => void; onOpenThreads: (runId: string) => void;
 }) {
   const known = new Set(agents.map(agent => agent.handle));
@@ -427,14 +428,16 @@ const LiveLine = memo(function LiveLine({runId, activity, agents, providers, dir
     .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
   const busy = [...agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle), ...extraBusy];
   const showSubagents = Boolean(direct && extraBusy.length > 0);
-  const text = showSubagents
-    ? `${names(extraBusy)} ${extraBusy.length === 1 ? 'is' : 'are'} working…`
-    : busy.length > 1 ? `${names(busy)} are working…`
-      : direct && agents[0] ? `${agentModelName(agents[0], providers ?? [])} is working…`
-        : busy.length ? (busy[0] === 'reviewer' ? 'Reviewer is reviewing…' : `${roleLabel(busy[0])} is working…`)
-          : 'Lead is working…';
   const busyFirst = showSubagents ? extraBusy[0] : (busy[0] ?? 'lead');
   const many = showSubagents ? extraBusy.length > 1 : busy.length > 1;
+  // One agent at work says what it is doing in its own words; several are only named.
+  const note = useNote(workstreamId, many ? '' : busyFirst);
+  const who = showSubagents ? names(extraBusy)
+    : many ? names(busy)
+      : direct && agents[0] ? agentModelName(agents[0], providers ?? [])
+        : roleLabel(busyFirst);
+  const text = note ? `${who} · ${note}`
+    : `${who} ${many ? 'are' : 'is'} ${!showSubagents && !direct && busyFirst === 'reviewer' ? 'reviewing' : 'working'}…`;
   const onPress = useCallback(() => (many ? onOpenThreads(runId) : onOpenAgent(busyFirst, runId)), [many, busyFirst, runId, onOpenThreads, onOpenAgent]);
   return <Line live paused={paused} text={text} onPress={onPress} />;
 });
@@ -443,15 +446,15 @@ const LiveLine = memo(function LiveLine({runId, activity, agents, providers, dir
  * In Direct mode, the agent's work between two messages, as one line: that it is working while it goes on, and how
  * long it worked once what it wrote is in. The line opens what it did in the Team panel.
  */
-const Work = memo(function Work({runId, ms, live, activity, agents, providers, paused, onOpenThreads, onOpenAgent}: {
-  runId: string; ms: number; live: boolean; activity: Record<string, Activity>; agents: Agent[]; providers: Provider[]; paused?: boolean;
+const Work = memo(function Work({workstreamId, runId, ms, live, activity, agents, providers, paused, onOpenThreads, onOpenAgent}: {
+  workstreamId: string | null; runId: string; ms: number; live: boolean; activity: Record<string, Activity>; agents: Agent[]; providers: Provider[]; paused?: boolean;
   onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
 }) {
   const styles = useStyles();
   const open = useCallback(() => onOpenAgent('lead', runId), [onOpenAgent, runId]);
   return <View style={styles.steps}>
     {live
-      ? <LiveLine runId={runId} activity={activity} agents={agents} providers={providers} direct paused={paused}
+      ? <LiveLine workstreamId={workstreamId} runId={runId} activity={activity} agents={agents} providers={providers} direct paused={paused}
         onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} />
       : <Line text={`Worked for ${took(ms)}`} onPress={open} />}
   </View>;
@@ -625,7 +628,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
           if (direct) {
-            return <Work key={block.key} runId={block.runId} ms={block.ms} live={block.live} activity={activity} agents={agents}
+            return <Work key={block.key} workstreamId={workstreamId} runId={block.runId} ms={block.ms} live={block.live} activity={activity} agents={agents}
               providers={providers} paused={paused} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
           }
           return <View key={block.key} style={styles.steps}>
@@ -633,7 +636,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
               const stepEl = <StepLine key={step.key} step={step} runId={block.runId} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
               return shouldArrive(step.key) ? <Arrive key={step.key} fresh>{stepEl}</Arrive> : stepEl;
             })}
-            {block.live ? <LiveLine runId={block.runId} activity={activity} agents={agents} providers={providers} direct={direct} paused={paused}
+            {block.live ? <LiveLine workstreamId={workstreamId} runId={block.runId} activity={activity} agents={agents} providers={providers} direct={direct} paused={paused}
               onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} /> : null}
           </View>;
         })}
