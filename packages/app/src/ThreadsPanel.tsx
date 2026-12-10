@@ -14,7 +14,7 @@ import type {Activity, Agent, Message, Provider, Step, TeamMode} from './protoco
 import {agentLog, caption, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
 import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
-import {Did, useSteps, type StepsSource} from './Work';
+import {Steps, useSteps, type StepsSource} from './Work';
 
 export const MIN_PANEL_WIDTH = 260;
 export const DEFAULT_PANEL_WIDTH = 300;
@@ -41,7 +41,8 @@ const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, size = 1
 });
 
 /** Full activity log for the lead, including tool steps and incoming reports in order while hiding the user prompt,
- * delegated tasks/reviewer handoffs (shown in those agents' own views), and the final answer already shown in chat. */
+ * delegated tasks/reviewer handoffs (shown in those agents' own views), and what the lead wrote to the person, which
+ * the chat shows. */
 function leadLog(run: Run, steps: Step[]): LogItem[] {
   const did = steps.filter(step => step.runId === run.id && step.handle === 'lead').sort((a, b) => a.id - b.id);
   const relevant = run.messages.filter(message => {
@@ -49,14 +50,6 @@ function leadLog(run: Run, steps: Step[]): LogItem[] {
     if (message.from === 'lead' && !message.main && (message.kind === 'task' || message.to.includes('reviewer'))) return false;
     return message.from === 'lead' || message.to.includes('lead');
   });
-  let lastLeadReplyIndex = -1;
-  for (let i = relevant.length - 1; i >= 0; i--) {
-    const msg = relevant[i];
-    if (msg.from === 'lead' && msg.main && msg.kind === 'message') {
-      lastLeadReplyIndex = i;
-      break;
-    }
-  }
   const items: LogItem[] = [];
   let next = 0;
   let last = 'start';
@@ -65,14 +58,9 @@ function leadLog(run: Run, steps: Step[]): LogItem[] {
     while (next < did.length && did[next].after < before) next++;
     if (next > from) items.push({type: 'work', key: `after-${last}`, steps: did.slice(from, next)});
   };
-  for (let i = 0; i < relevant.length; i++) {
-    const message = relevant[i];
+  for (const message of relevant) {
     work(message.seq);
-    if (i === lastLeadReplyIndex) {
-      last = message.id;
-      continue;
-    }
-    items.push({type: 'message', message});
+    if (!(message.from === 'lead' && message.main)) items.push({type: 'message', message});
     last = message.id;
   }
   work(Infinity);
@@ -611,7 +599,7 @@ const AgentLog = memo(function AgentLog({run, handle, doingLabel, steps: source,
         <Entry message={item.message} reader={handle} onOpenFile={onOpenFile} />
       </View>
       : <View key={item.key} style={styles.work}>
-        {item.steps.map(step => <Did key={step.id} step={step} onOpenFile={onOpenFile} />)}
+        <Steps steps={item.steps} onOpenFile={onOpenFile} />
       </View>))}
     {doingLabel ? <View style={styles.now}>
       <Pulse paused={paused} />

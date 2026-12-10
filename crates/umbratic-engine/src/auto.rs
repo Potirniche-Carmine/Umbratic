@@ -52,7 +52,7 @@ pub struct Connected<'a> {
 /// it bills it to usage credits without asking: an account that has it reports a usage limit of its own for it.
 fn included(connected: Connected, model: &Model) -> bool {
     let limited = || connected.limits.iter().filter_map(|limit| limit.label.as_deref()).any(|label| label.to_lowercase().contains("fable"));
-    connected.id != Claude || model.id != "fable" || limited()
+    connected.id != Claude || !model.id.contains("fable") || limited()
 }
 
 /// The effort a speed means on a model: low, medium or high, or the nearest of them the model takes.

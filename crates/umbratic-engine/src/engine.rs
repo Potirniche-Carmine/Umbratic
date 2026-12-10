@@ -3087,7 +3087,7 @@ impl Engine {
             return Err("Wait for the team to finish before compacting.".to_owned());
         }
         let takes = |provider: &Provider| {
-            provider.id == lead.provider && provider.models.iter().any(|model| model.id == lead.model && model.efforts.contains(&lead.effort))
+            provider.id == lead.provider && crate::model::listed(&provider.models, &lead.model).is_some_and(|model| model.efforts.contains(&lead.effort))
         };
         let effort = if held(&self.providers).iter().any(takes) { lead.effort.as_str() } else { DEFAULT };
         let compact_cwd = if settings.worktrees && stored.team.resolved_mode() != TeamMode::Direct {
@@ -3199,7 +3199,7 @@ impl Engine {
         let retold = retold.as_deref();
         // An effort the seat's model does not take, because the model was changed since, is left to the model.
         let takes = |provider: &Provider| {
-            provider.id == agent.provider && provider.models.iter().any(|model| model.id == agent.model && model.efforts.contains(&agent.effort))
+            provider.id == agent.provider && crate::model::listed(&provider.models, &agent.model).is_some_and(|model| model.efforts.contains(&agent.effort))
         };
         let effort = if held(&self.providers).iter().any(takes) { agent.effort.as_str() } else { DEFAULT };
         let told = AtomicBool::new(false);
@@ -3265,10 +3265,23 @@ impl Engine {
                 browser_mcp_config: browser_mcp_ref,
                 bridge: bridge_env,
                 live: steering,
+                teammates: agent.handle == LEAD && context.team_mode != TeamMode::Direct && context.team.iter().any(|other| other.role == Role::Worker),
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
                 Heard::Did(batch) => {
+                    // What a team's lead writes to the person as it works is a message in the chat, there as it is
+                    // written, and no step of the lead's log. A Direct agent's work is in the chat already.
+                    let to_person = |did: &providers::Did| {
+                        agent.handle == LEAD
+                            && context.team_mode != TeamMode::Direct
+                            && did.kind == crate::model::StepKind::Text
+                            && team::to_person(&did.body, &context.person)
+                    };
+                    let (said, batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(to_person);
+                    for said in &said {
+                        self.say(context, LEAD, &[USER], MessageKind::Message, true, &said.body, None);
+                    }
                     // A workstream removed while its team worked has nowhere to keep this.
                     if let Ok(steps) = self.store.add_steps_batch(&context.workstream_id, &context.run_id, &agent.handle, after, batch) {
                         for step in &steps {
@@ -3871,6 +3884,7 @@ impl Engine {
             browser_mcp_config: claude_mcp.as_deref(),
             bridge: None,
             live: None,
+            teammates: false,
         };
         if !held(&self.runs).contains_key(&context.workstream_id) {
             let error = "Stopped before finishing.".to_owned();

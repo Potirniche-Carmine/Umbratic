@@ -214,10 +214,12 @@ export function modelLabel(model: Model): string {
   return formatModelSlug(model.label || model.id) || model.id;
 }
 
-/** The model a seat points to, resolving any legacy "default" to the provider's first listed model. */
+/** The model a seat points to, resolving any legacy "default" to the provider's first listed model. A seat kept by
+ * a model's short name means the model its CLI lists by the whole one: "fable" for "claude-fable-5-2[1m]". */
 export function resolvedModel(seat: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): Model | undefined {
   const models = providers.find(provider => provider.id === seat.provider)?.models ?? [];
-  return models.find(model => model.id === seat.model) ?? (seat.model === DEFAULT || !seat.model ? models[0] : undefined);
+  if (seat.model === DEFAULT || !seat.model) return models.find(model => model.id === seat.model) ?? models[0];
+  return models.find(model => model.id === seat.model) ?? models.find(model => model.id.split(/[^a-z0-9]+/i).includes(seat.model));
 }
 
 /** The efforts a seat's model takes. */

@@ -1,4 +1,5 @@
 import type {Agent, Message, Provider, Step} from './protocol';
+import {namesFile} from './syntax';
 import {agentModelName, authorModelName, roleLabel} from './team';
 
 /** Everything one request set off, in the order it was written. */
@@ -375,4 +376,40 @@ export function outputEnd(output: string, most: number): {text: string; lines: n
     scan = next + 1;
   }
   return {text: output.slice(cutPos + 1), lines: newlines + 1, cut: true};
+}
+
+/** A step of an agent's log, with what its command printed when it ran one. */
+export type StepRow = {step: Step; output?: Step};
+
+/** Whether a tool step ran a command: it says so, or was given something that is not a list of files. */
+function ranCommand(step: Step): boolean {
+  if (step.body.startsWith('Running ')) return true;
+  return !!step.detail && !step.detail.split('\n').every(line => !line.trim() || namesFile(line.trim()));
+}
+
+/**
+ * An agent's steps as its log draws them: what a command printed goes with the command. A CLI tells a command, then
+ * what it printed; commands it ran side by side it tells together, and then what each printed in the same order.
+ */
+export function stepRows(steps: Step[]): StepRow[] {
+  const rows: StepRow[] = [];
+  let at = 0;
+  while (at < steps.length) {
+    if (steps[at].kind !== 'output') {
+      rows.push({step: steps[at++]});
+      continue;
+    }
+    let end = at;
+    while (end < steps.length && steps[end].kind === 'output') end++;
+    // The tools told just before, which have nothing printed yet.
+    let from = rows.length;
+    while (from > 0 && rows[from - 1].step.kind === 'tool' && !rows[from - 1].output) from--;
+    const tools = rows.slice(from);
+    const commands = tools.filter(row => ranCommand(row.step));
+    const takers = (commands.length >= end - at ? commands : tools).slice(at - end);
+    for (const row of takers) row.output = steps[at++];
+    // What nothing in sight printed, as the first of a page of a long log, stands alone.
+    while (at < end) rows.push({step: steps[at++]});
+  }
+  return rows;
 }

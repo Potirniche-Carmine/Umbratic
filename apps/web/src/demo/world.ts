@@ -18,9 +18,9 @@ function provider(id: ProviderId, name: string, agent: string, cli: string, mode
 export const PROVIDERS: Provider[] = [
   provider('claude', 'Claude Code', 'Claude', 'claude', [
     model('opus', 'Opus 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max')),
-    model('fable', 'Fable', efforts('low', 'medium', 'high', 'xhigh', 'max')),
-    model('sonnet', 'Sonnet', efforts('low', 'medium', 'high', 'xhigh', 'max')),
-    model('haiku', 'Haiku', efforts('low', 'medium', 'high', 'xhigh', 'max')),
+    model('fable', 'Fable 5.2', efforts('low', 'medium', 'high', 'xhigh', 'max')),
+    model('sonnet', 'Sonnet 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max')),
+    model('haiku', 'Haiku 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max')),
   ], [{minutes: 300, used: 22, resetsAt: hours(3)}, {minutes: 10080, used: 38, resetsAt: hours(70)},
     {minutes: 10080, used: 17, resetsAt: hours(70), label: 'Fable weekly limit'}]),
   provider('codex', 'Codex', 'Codex', 'codex', [

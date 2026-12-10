@@ -687,6 +687,7 @@ fn bench_cli_stream() {
                 browser_mcp_config: None,
                 bridge: None,
                 live: None,
+                teammates: false,
             };
             let reply = providers::run(&paths, turn, |heard| {
                 if let Heard::Did(batch) = heard {

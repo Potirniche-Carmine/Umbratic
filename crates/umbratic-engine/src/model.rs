@@ -45,6 +45,14 @@ pub struct Model {
     pub context_window: Option<u64>,
 }
 
+/// The model of `models` a seat's `id` means: the one with that id, or else the one whose id has it as a word. A
+/// seat kept from before its CLI listed the model by its whole id still says the short one, which the CLI takes
+/// too: "fable" for "claude-fable-5-2[1m]".
+pub fn listed<'a>(models: &'a [Model], id: &str) -> Option<&'a Model> {
+    let word = |model: &&Model| !id.is_empty() && model.id.split(|letter: char| !letter.is_ascii_alphanumeric()).any(|part| part == id);
+    models.iter().find(|model| model.id == id).or_else(|| models.iter().find(word))
+}
+
 /// What the engine is doing with a CLI now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

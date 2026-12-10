@@ -180,7 +180,13 @@ esac
 case "$*" in *--no-session-persistence*)
   echo '{"type":"system","subtype":"init","session_id":"asked"}'
   while read -r line; do
-    case "$line" in *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"limits","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":30,"utilization_precise":30.5,"resets_at":"2030-03-17T17:46:40+00:00"},"seven_day":{"utilization":6,"resets_at":"2030-03-22T08:53:20Z"},"model_scoped":[{"display_name":"Fable","utilization":21,"resets_at":"2030-03-22T08:53:20Z"}]}}}}' ;; esac
+    case "$line" in
+
+      *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"limits","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":30,"utilization_precise":30.5,"resets_at":"2030-03-17T17:46:40+00:00"},"seven_day":{"utilization":6,"resets_at":"2030-03-22T08:53:20Z"},"model_scoped":[{"display_name":"Fable","utilization":21,"resets_at":"2030-03-22T08:53:20Z"}]}}}}' ;;
+
+      *initialize*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Use the default model (currently Opus 5.5) · $4/$20 per Mtok","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus","description":"Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"claude-fable-5-2[1m]","resolvedModel":"claude-fable-5-2","displayName":"Fable","description":"Fable 5.2 · Most capable for your hardest and longest-running tasks","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet","description":"Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku","description":"Haiku 5.5 · Fastest for quick answers","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]}]}}}' ;;
+
+    esac
   done
   exit 0 ;;
 esac
@@ -437,8 +443,10 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
             {"id": "gpt-small", "label": "GPT Small", "efforts": ["low"]},
         ])
     );
-    assert_eq!(models(0), ["opus", "fable", "sonnet", "haiku"]);
-    assert_eq!(providers[0]["models"][3], json!({"id": "haiku", "label": "Haiku", "efforts": ["low", "medium", "high", "xhigh", "max"]}));
+    // Claude Code's are the ones it says it offers the account, by the names it gives them, its default first.
+    assert_eq!(models(0), ["opus", "claude-fable-5-2[1m]", "sonnet", "haiku"]);
+    assert_eq!(providers[0]["models"][1]["label"], "Fable 5.2");
+    assert_eq!(providers[0]["models"][3], json!({"id": "haiku", "label": "Haiku 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"]}));
     assert_eq!(providers[2]["models"][0]["efforts"], json!([]));
     assert_eq!((&providers[3]["name"], &providers[3]["version"]), (&json!("Grok Build"), &json!("9.9.9")));
     assert_eq!(models(3), ["grok-stand-in", "grok-small"]);

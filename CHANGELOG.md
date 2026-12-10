@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.1](docs/releases/0.1.1.md)
+
+- Claude Code's models are now the ones your Claude Code lists itself, under its own names for them (such as **Opus 5.5** and **Fable 5.2**), each with the efforts it says the model takes. A model it offers your account is there to pick for a seat, and after `@` on **Direct**, without waiting for an Umbratic update.
+- A table an agent writes shows as a table, with its columns lined up, instead of rows of `|`. Lists inside lists are indented, task lists show their boxes, and quotes, rules, struck-through text and links show as they were written; a link opens in your browser.
+- What the lead writes to you while it is still working shows in the chat when it writes it, not only once it has finished. The lead's view in the **Team** panel shows its steps only: what it wrote to you is in the chat and is not repeated there, and a long answer is no longer listed there a second time as a step.
+- A lead on Claude Code that has workers hands work to them, where you can follow each one in the **Team** panel, instead of to Claude Code's own sub-agents, whose work Umbratic could not show.
+- In an agent's log in the **Team** panel, a command is one line. Click it for the start of the command and the end of what it printed, click it again for all of both, and once more to fold it away.
+- A long file opened from the chat scrolls steadily: with **Wrap** on, the scroll bar no longer moves up and down as lines come into view, and with **Wrap** off the sideways scroll bar keeps its size.
+
 ## [0.1.0](docs/releases/0.1.0.md)
 
 Umbratic is a new app from this version on: a team of coding agents in one chat. The earlier Umbratic does not update to it.

@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {columnWeights, parseBlocks, tableCells} from '../../packages/app/src/markdownBlocks.ts';
+
+test('a pipe table becomes a table block with its header, alignments and cells', () => {
+  const blocks = parseBlocks([
+    '| Term | What it is in the code |',
+    '|---|---|',
+    '| Customer | Tenant row with a parent tree and a generated `customer_key` |',
+    '| Ledger | Database servers of three build types |',
+  ].join('\n'));
+  assert.deepEqual(blocks, [{
+    type: 'table', align: [null, null], header: ['Term', 'What it is in the code'],
+    rows: [['Customer', 'Tenant row with a parent tree and a generated `customer_key`'], ['Ledger', 'Database servers of three build types']],
+  }]);
+});
+
+test('a table takes alignments, optional end pipes, escaped pipes, and short or long rows', () => {
+  const [table] = parseBlocks('a | b | c | d\n:--- | :---: | ---: | ---\n`x \\| y` | 2\n1 | 2 | 3 | 4 | 5');
+  assert.deepEqual(table.align, ['left', 'center', 'right', null]);
+  assert.deepEqual(table.rows, [['`x | y`', '2', '', ''], ['1', '2', '3', '4']]);
+  assert.deepEqual(tableCells('| a \\| b | c |'), ['a | b', 'c']);
+});
+
+test('a table right under a paragraph line ends the paragraph, and ends itself at a blank or pipeless line', () => {
+  assert.deepEqual(parseBlocks('Here is the map:\n| A | B |\n|---|---|\n| 1 | 2 |\nAfter it.').map(b => b.type), ['paragraph', 'table', 'paragraph']);
+  assert.deepEqual(parseBlocks('| A | B |\n|---|---|\n| 1 | 2 |\n\n| 3 | 4 |').map(b => b.type), ['table', 'paragraph']);
+});
+
+test('pipes in ordinary prose are not a table', () => {
+  assert.deepEqual(parseBlocks('Run `a | b` and pick yes | no.\nThen carry on.'), [{type: 'paragraph', text: 'Run `a | b` and pick yes | no.\nThen carry on.'}]);
+  // A delimiter row with a different number of cells does not make a table.
+  assert.deepEqual(parseBlocks('a | b | c\n---|---').map(b => b.type), ['paragraph']);
+});
+
+test('column weights follow the longest text, clamped, and ignore a link address', () => {
+  const {weight, word} = columnWeights({header: ['Id', 'Text'], rows: [['1', `[x](https://example.com/${'p'.repeat(80)})`], ['2', 'a'.repeat(100)]]});
+  assert.deepEqual(weight, [4, 36]);
+  assert.equal(word[0], 2);
+});
+
+test('nested list items keep their depth from leading spaces or tabs', () => {
+  const [list] = parseBlocks('- one\n  - two\n    - three\n  - back\n- top\n\t- tabbed\n   1. numbered');
+  assert.equal(list.type, 'list');
+  assert.deepEqual(list.items.map(i => [i.marker, i.text, i.depth]), [
+    ['•', 'one', 0], ['•', 'two', 1], ['•', 'three', 2], ['•', 'back', 1], ['•', 'top', 0], ['•', 'tabbed', 1], ['1.', 'numbered', 1],
+  ]);
+});
+
+test('an ordered list keeps its numbers as written and takes bullet sub-items', () => {
+  const blocks = parseBlocks('1. first\n   - detail\n3) third');
+  assert.deepEqual(blocks, [{type: 'list', ordered: true, items: [
+    {marker: '1.', text: 'first', depth: 0}, {marker: '•', text: 'detail', depth: 1}, {marker: '3.', text: 'third', depth: 0},
+  ]}]);
+});
+
+test('task items carry an open or done box', () => {
+  const [list] = parseBlocks('- [ ] write tests\n- [x] fix tables\n- [X] done too\n- [link](x) not a task');
+  assert.deepEqual(list.items.map(i => i.task), [false, true, true, undefined]);
+  assert.deepEqual(list.items.map(i => i.text), ['write tests', 'fix tables', 'done too', '[link](x) not a task']);
+});
+
+test('quote lines join into one quote, and a blank line ends it', () => {
+  assert.deepEqual(parseBlocks('> first **bold**\n> second\n>\n> > nested\n\n> another'), [
+    {type: 'quote', text: 'first **bold**\nsecond\n\nnested'}, {type: 'quote', text: 'another'},
+  ]);
+});
+
+test('rules, setext headings, and list items are told apart', () => {
+  assert.deepEqual(parseBlocks('Intro\n\n---\n\nAfter').map(b => b.type), ['paragraph', 'rule', 'paragraph']);
+  assert.deepEqual(parseBlocks('* * *\n___\n***'), [{type: 'rule'}, {type: 'rule'}, {type: 'rule'}]);
+  assert.deepEqual(parseBlocks('Title\n---'), [{type: 'heading', text: 'Title', level: 2}]);
+  assert.deepEqual(parseBlocks('Title\n==='), [{type: 'heading', text: 'Title', level: 1}]);
+  assert.deepEqual(parseBlocks('- item\n---').map(b => b.type), ['list', 'rule']);
+  assert.deepEqual(parseBlocks('## Two\n#### Four').map(b => b.level), [2, 4]);
+});
+
+test('fences open with ``` or ~~~ and close only on a run at least as long', () => {
+  assert.deepEqual(parseBlocks('~~~py\nprint(1)\n~~~'), [{type: 'code', text: 'print(1)', lang: 'py'}]);
+  assert.deepEqual(parseBlocks('````md\n```js\nx\n```\n````\nafter'), [{type: 'code', text: '```js\nx\n```', lang: 'md'}, {type: 'paragraph', text: 'after'}]);
+  assert.deepEqual(parseBlocks('```\nopen while streaming'), [{type: 'code', text: 'open while streaming', lang: undefined}]);
+});
+
+test('a details fold shows its summary as a heading and drops its tags', () => {
+  assert.deepEqual(parseBlocks('<details>\n<summary>More</summary>\n\nHidden text\n</details>'), [
+    {type: 'heading', text: 'More', level: 4}, {type: 'paragraph', text: 'Hidden text'},
+  ]);
+});
+
+test('the shapes that parsed before still parse the same way', () => {
+  assert.deepEqual(parseBlocks('Hello\nworld\n\n# Title #\n\n```ts\nconst a = 1;\n```\n- a\n- b\n  carried on\n\n1. one\n2. two'), [
+    {type: 'paragraph', text: 'Hello\nworld'},
+    {type: 'heading', text: 'Title', level: 1},
+    {type: 'code', text: 'const a = 1;', lang: 'ts'},
+    {type: 'list', ordered: false, items: [{marker: '•', text: 'a', depth: 0}, {marker: '•', text: 'b carried on', depth: 0}]},
+    {type: 'list', ordered: true, items: [{marker: '1.', text: 'one', depth: 0}, {marker: '2.', text: 'two', depth: 0}]},
+  ]);
+  assert.deepEqual(parseBlocks('\\# not a heading\n\\- not an item'), [{type: 'paragraph', text: '\\# not a heading\n\\- not an item'}]);
+});

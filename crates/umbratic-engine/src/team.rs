@@ -304,6 +304,14 @@ pub fn opening(text: &str, team: &[Agent], from: &str) -> String {
     before.join("\n").trim().to_owned()
 }
 
+/// Whether what the lead wrote is for the person: it opens with their handle, as its brief has it write to them.
+pub fn to_person(text: &str, person: &str) -> bool {
+    let start = text.trim_start_matches(|letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '>'));
+    let Some(after) = start.strip_prefix('@') else { return false };
+    let named = after.get(..person.len()).is_some_and(|name| !name.is_empty() && name.eq_ignore_ascii_case(person));
+    named && !after[person.len()..].starts_with(|letter: char| letter.is_alphanumeric() || matches!(letter, '_' | '-'))
+}
+
 /// The reviewer's verdict: the last `VERDICT:` line of the review. A review without one has not passed.
 pub fn verdict(review: &str) -> Verdict {
     let marked = review.lines().rev().find_map(|line| {
@@ -617,6 +625,21 @@ mod tests {
             customized: true,
         };
         agents(&team, agent_name)
+    }
+
+    /// What the lead writes on the way is for the person when it opens with their handle, and only then.
+    #[test]
+    fn tells_what_is_written_to_the_person() {
+        assert!(to_person("@You All three reports are in; I'm spot-checking them.", "You"));
+        assert!(to_person("  **@you** — nearly there", "You"));
+        assert!(to_person("@Carmine: the build passes.", "Carmine"));
+        assert!(to_person("@José, done.", "José"));
+        // A longer name, a teammate, a mention further on, and words that are no handle.
+        assert!(!to_person("@Younger is not you.", "You"));
+        assert!(!to_person("@worker-1 Do part one.", "You"));
+        assert!(!to_person("Telling @You later.", "You"));
+        assert!(!to_person("Looking at the parser first.", "You"));
+        assert!(!to_person("@", "You") && !to_person("", "You"));
     }
 
     #[test]

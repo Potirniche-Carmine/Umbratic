@@ -48,7 +48,7 @@ test('a team goes back to the engine with each seat\'s model and effort', () => 
 test('a seat offers the efforts its model takes, and a new seat picks a concrete model and effort', () => {
   assert.deepEqual(effortsOf({provider: 'claude', model: 'haiku', effort: 'high'}, providers), ['low', 'high']);
   assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'}, providers), []);
-  assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt', effort: 'default'}, providers), []);
+  assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt-5', effort: 'default'}, providers), []);
   assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'opus', effort: 'medium'});
   // Picking a model, on the same CLI or another, keeps the effort when the model takes it and else takes a concrete one.
   assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'high'}, 'claude', 'haiku', providers), {provider: 'claude', model: 'haiku', effort: 'high'});
@@ -76,6 +76,23 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.equal(agentEffortLabel({...agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), name: 'Antigravity'}, providers), null);
   assert.equal(agentSummary({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Claude Fable Extra');
   assert.equal(agentSummary({...agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon', 'xhigh'), name: 'Antigravity'}, providers), 'Gemini 4 Neon Extra');
+});
+
+test('a seat kept by a model\'s short name is on the model its CLI lists by the whole one', () => {
+  const listed = [provider('claude', [{id: 'opus', label: 'Opus 5.5', efforts: ['low', 'high']}, {id: 'claude-fable-5-2[1m]', label: 'Fable 5.2', efforts: ['low', 'max']},
+    {id: 'claude-mythos-5-2', label: 'Mythos 5.2', efforts: ['max']}])];
+  const on = model => ({...agent('lead', 'lead', 'claude', model, 'max'), name: 'Claude'});
+  assert.equal(agentModelName(on('fable'), listed), 'Claude Fable 5.2');
+  assert.equal(agentModelName(on('claude-fable-5-2[1m]'), listed), 'Claude Fable 5.2');
+  assert.equal(agentModelName(on('claude-mythos-5-2'), listed), 'Claude Mythos 5.2');
+  assert.deepEqual(effortsOf({provider: 'claude', model: 'fable', effort: 'max'}, listed), ['low', 'max']);
+  assert.equal(agentSummary(on('fable'), listed), 'Claude Fable 5.2 Max');
+  // The model picker marks it as the one the seat is on, and every listed model is offered.
+  const picks = modelPicks({provider: 'claude', model: 'fable'}, listed);
+  assert.deepEqual(picks.map(item => [item.name, item.current]), [['Claude Opus 5.5', false], ['Claude Fable 5.2', true], ['Claude Mythos 5.2', false]]);
+  // A name no listed model has stays as it was kept.
+  assert.equal(agentModelName(on('sonnet'), listed), 'Claude sonnet');
+  assert.deepEqual(effortsOf({provider: 'claude', model: 'sonnet', effort: 'max'}, listed), []);
 });
 
 test('efforts read as words, also one a CLI adds later', () => {

@@ -135,7 +135,8 @@ test('release doc check enforces CHANGELOG and docs/releases/<version>.md headin
   const dir = copySubset(['package.json', 'CHANGELOG.md', 'docs/releases']);
   try {
     assert.deepEqual(checkReleaseDocs(dir), []);
-    writeFileSync(join(dir, 'CHANGELOG.md'), readFileSync(join(dir, 'CHANGELOG.md'), 'utf8') + '\n- Extra unmatched bullet.\n');
+    // Under the first heading, which is this version's: a bullet at the end would be an earlier version's.
+    writeFileSync(join(dir, 'CHANGELOG.md'), readFileSync(join(dir, 'CHANGELOG.md'), 'utf8').replace(/^(## \[.*)$/m, '$1\n\n- Extra unmatched bullet.'));
     const driftErrors = checkReleaseDocs(dir);
     assert.ok(driftErrors.some(msg => msg.includes('out of lockstep')), driftErrors.join('\n'));
 

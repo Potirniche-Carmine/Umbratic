@@ -6,12 +6,16 @@ import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {FileLink, Markdown, namesFile} from './Markdown';
 import type {Step} from './protocol';
-import {outputEnd} from './runs';
+import {outputEnd, stepRows} from './runs';
 import {themed, useTheme} from './theme';
 
 /** The lines of a command, and of what it printed, that show before the rest is asked for. */
 const GIVEN_LINES = 4;
 const OUTPUT_LINES = 8;
+/** A command of this many letters wraps past `GIVEN_LINES` lines in a narrow panel. */
+const GIVEN_LETTERS = 140;
+/** How much of a command and of what it printed shows: none of it, the start of it, or all of it. */
+type Shown = 'none' | 'some' | 'all';
 /** Steps fetched per page from the tail of an agent's run, keeping long runs instant on open. */
 const STEP_PAGE = 40;
 const EMPTY_STEPS: Step[] = [];
@@ -149,14 +153,44 @@ export function useSteps(source: StepsSource, runId: string, handle: string): {
   return {steps, loading, hasMore, loadingEarlier, loadEarlier};
 }
 
-/** One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. A tool's
- * node sits on the line down its log. */
-export const Did = memo(function Did({step, onOpenFile}: {step: Step; onOpenFile?: (path: string) => void}) {
+/** An agent's steps, in the order it took them. */
+export const Steps = memo(function Steps({steps, onOpenFile}: {steps: Step[]; onOpenFile?: (path: string) => void}) {
+  const rows = useMemo(() => stepRows(steps), [steps]);
+  return <>{rows.map(row => <Did key={row.step.id} step={row.step} output={row.output} onOpenFile={onOpenFile} />)}</>;
+});
+
+/**
+ * One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. A tool's
+ * node sits on the line down its log. A command is one line until it is pressed: then it shows with the start of
+ * itself and the end of what it printed, and pressed again, with all of both.
+ */
+const Did = memo(function Did({step, output, onOpenFile}: {step: Step; output?: Step; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
+  const [shown, setShown] = useState<Shown>('none');
   if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} onFilePress={onOpenFile} />;
   if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
   const detailLines = step.detail ? step.detail.split('\n').map(line => line.trim()).filter(Boolean) : [];
   const detailFiles = onOpenFile && detailLines.length > 0 && detailLines.length <= 20 && detailLines.every(namesFile) ? detailLines : null;
+  const command = detailFiles ? null : step.detail;
+  if (command || output) {
+    const long = (!!command && (command.length > GIVEN_LETTERS || outputStart(command, GIVEN_LINES).cut))
+      || (!!output && outputEnd(output.body, OUTPUT_LINES).cut);
+    return <View style={styles.tool}>
+      <View style={styles.node}><View style={styles.nodeDot} /></View>
+      <Hoverable accessibilityRole="button" accessibilityState={{expanded: shown !== 'none'}}
+        onPress={() => setShown(now => (now === 'none' ? 'some' : now === 'some' && long ? 'all' : 'none'))}
+        style={({hovered, pressed}) => [styles.fold, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+        <Text selectable={false} numberOfLines={shown === 'none' ? 2 : undefined} style={styles.toolText}>{step.body}</Text>
+        <Icon name={shown === 'none' ? 'chevronRight' : 'chevronDown'} color={colors.faint} size={11} />
+      </Hoverable>
+      {shown !== 'none' && command
+        ? <Text selectable {...noFocusRing} numberOfLines={shown === 'some' ? GIVEN_LINES : undefined} style={styles.mono}>{command}</Text>
+        : null}
+      {shown !== 'none' && output
+        ? <Mono text={output.body} most={OUTPUT_LINES} end boxed whole={shown === 'all'} onWhole={whole => setShown(whole ? 'all' : 'some')} />
+        : null}
+    </View>;
+  }
   const bodyMatch = !detailFiles && onOpenFile ? /^(Reading|Editing|Writing)\s+(.+)$/.exec(step.body.trim()) : null;
   const bodyFile = bodyMatch && namesFile(bodyMatch[2]) ? {verb: bodyMatch[1], path: bodyMatch[2]} : null;
   return <View style={styles.tool}>
@@ -167,18 +201,16 @@ export const Did = memo(function Did({step, onOpenFile}: {step: Step; onOpenFile
         <FileLink code={bodyFile.path} onPress={onOpenFile} style={styles.toolFile} />
       </Text>
       : <Text selectable {...noFocusRing} style={styles.toolText}>{step.body}</Text>}
-    {step.detail ? (detailFiles && onOpenFile
-      ? <View style={styles.detailFiles}>
-        {detailFiles.map((file, index) => (
-          <Hoverable key={index} accessibilityRole="link" accessibilityLabel={`Open ${file}`}
-            onPress={() => onOpenFile(file)}
-            style={({hovered, pressed}) => [styles.detailFileRow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-            <Icon name="file" color={colors.link} size={12} />
-            <Text selectable={false} numberOfLines={1} style={styles.detailFileText}>{file}</Text>
-          </Hoverable>
-        ))}
-      </View>
-      : <Mono text={step.detail} most={GIVEN_LINES} />) : null}
+    {detailFiles && onOpenFile ? <View style={styles.detailFiles}>
+      {detailFiles.map((file, index) => (
+        <Hoverable key={index} accessibilityRole="link" accessibilityLabel={`Open ${file}`}
+          onPress={() => onOpenFile(file)}
+          style={({hovered, pressed}) => [styles.detailFileRow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          <Icon name="file" color={colors.link} size={12} />
+          <Text selectable={false} numberOfLines={1} style={styles.detailFileText}>{file}</Text>
+        </Hoverable>
+      ))}
+    </View> : null}
   </View>;
 });
 
@@ -198,13 +230,17 @@ function outputStart(text: string, most: number): {text: string; lines: number; 
   return cutPos >= 0 ? {text: text.slice(0, cutPos), lines, cut: true} : {text, lines, cut: false};
 }
 
-/** A command, or what one printed. A long one shows `most` lines, its last with `end`, and a line that opens the rest. */
-const Mono = memo(function Mono({text, most, end, boxed}: {text: string; most: number; end?: boolean; boxed?: boolean}) {
+/** What a command printed. A long one shows `most` lines, its last with `end`, and a line that opens the rest: by
+ * itself, or as `whole` and `onWhole` have it when the step it belongs to keeps how much shows. */
+const Mono = memo(function Mono({text, most, end, boxed, whole: held, onWhole}: {
+  text: string; most: number; end?: boolean; boxed?: boolean; whole?: boolean; onWhole?: (whole: boolean) => void;
+}) {
   const styles = useStyles();
-  const [whole, setWhole] = useState(false);
+  const [own, setOwn] = useState(false);
+  const whole = held ?? own;
   const clipped = useMemo(() => (end ? outputEnd(text, most) : outputStart(text, most)), [text, most, end]);
   const shown = whole || !clipped.cut ? text : clipped.text;
-  const more = clipped.cut ? <Hoverable accessibilityRole="button" hitSlop={6} onPress={() => setWhole(now => !now)}
+  const more = clipped.cut ? <Hoverable accessibilityRole="button" hitSlop={6} onPress={() => (onWhole ? onWhole(!whole) : setOwn(!whole))}
     style={({hovered, pressed}) => [styles.more, hovered && {opacity: 0.8}, pressed && {opacity: 0.6}]}>
     <Text selectable={false} style={styles.moreText}>{whole ? 'Show less' : `Show all ${clipped.lines} lines`}</Text>
   </Hoverable> : null;
@@ -221,6 +257,8 @@ const useStyles = themed(colors => StyleSheet.create({
   nodeDot: {width: 7, height: 7, borderRadius: 3.5, borderWidth: 1.5, borderColor: colors.faint, backgroundColor: colors.panel},
   toolText: {fontSize: 13, lineHeight: 19, color: colors.secondary, flexShrink: 1},
   toolFile: {lineHeight: 19},
+  // The line of a command, which opens it: as wide as its words, on a ground of its own when pointed at.
+  fold: {flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start', maxWidth: '100%', paddingHorizontal: 6, marginLeft: -6, borderRadius: 6},
   detailFiles: {gap: 2, alignItems: 'flex-start', minWidth: 0, maxWidth: '100%'},
   detailFileRow: {flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%', paddingHorizontal: 6, paddingVertical: 2, marginLeft: -6, borderRadius: 6},
   detailFileText: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.link, flexShrink: 1},

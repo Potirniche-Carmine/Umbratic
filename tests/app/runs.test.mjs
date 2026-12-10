@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, groupRuns, modelStarts, names, outputEnd, question, recommended, review, reviewBody, subAgents, thread, threadBody, timeline, took} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, groupRuns, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepRows, subAgents, thread, threadBody, timeline, took} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -180,6 +180,28 @@ test('a review is shown without its verdict line, and a long output by its end',
   assert.equal(reviewBody('**VERDICT: FAIL** - the tests break'), '**VERDICT: FAIL** - the tests break');
   assert.deepEqual(outputEnd('a\nb\nc', 3), {text: 'a\nb\nc', lines: 3, cut: false});
   assert.deepEqual(outputEnd('a\nb\nc\nd', 3), {text: 'b\nc\nd', lines: 4, cut: true});
+});
+
+test('what a command printed goes with the command in an agent\'s log', () => {
+  let id = 0;
+  const did = (kind, body, detail) => ({id: ++id, workstreamId: 'w', runId: 'r', handle: 'lead', after: 1, kind, body, ...(detail ? {detail} : {})});
+  const told = steps => stepRows(steps).map(row => (row.output ? `${row.step.body} > ${row.output.body}` : row.step.body));
+  // One command, then what it printed; a step that printed nothing stays as it is.
+  assert.deepEqual(told([did('text', 'Looking.'), did('tool', 'List the files', 'ls -la'), did('output', 'note.txt'), did('tool', 'Reading note.txt', 'docs/note.txt')]),
+    ['Looking.', 'List the files > note.txt', 'Reading note.txt']);
+  // Commands run side by side are told together, then what each printed in the same order.
+  assert.deepEqual(told([did('tool', 'Show status', 'git status'), did('tool', 'Show diff', 'git diff'), did('output', 'clean'), did('output', 'no diff')]),
+    ['Show status > clean', 'Show diff > no diff']);
+  // A file read beside a command printed nothing: the output is the command's, whichever was told first.
+  assert.deepEqual(told([did('tool', 'Running npm test'), did('tool', 'Reading a.ts', 'src/a.ts'), did('output', '3 passed')]),
+    ['Running npm test > 3 passed', 'Reading a.ts']);
+  assert.deepEqual(told([did('tool', 'Reading a.ts', 'src/a.ts'), did('tool', 'Run the tests', 'npm test'), did('output', '3 passed')]),
+    ['Reading a.ts', 'Run the tests > 3 passed']);
+  // A tool this program does not know that printed something keeps it, and what no step in sight printed stands alone.
+  assert.deepEqual(told([did('tool', 'Using Sandbox'), did('output', 'ready')]), ['Using Sandbox > ready']);
+  assert.deepEqual(told([did('output', 'tail of an earlier page'), did('tool', 'Show status', 'git status'), did('output', 'clean'), did('output', 'extra')]),
+    ['tail of an earlier page', 'Show status > clean', 'extra']);
+  assert.deepEqual(stepRows([]), []);
 });
 
 test('threadBody strips redundant routing mentions on reports and tasks while preserving inline content', () => {

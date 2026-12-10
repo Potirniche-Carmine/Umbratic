@@ -1,6 +1,6 @@
 {
   "name": "umbratic",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A team of coding agents in one chat: a lead, workers and a reviewer, run through the Claude Code, Codex, Antigravity and Grok Build CLIs.",
   "private": true,
   "license": "UNLICENSED",

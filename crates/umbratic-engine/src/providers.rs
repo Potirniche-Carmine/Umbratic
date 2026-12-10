@@ -477,16 +477,14 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
         context_window,
     };
     match id {
-        // Claude Code names its newest models by these aliases and has no command that lists them: the one it uses
-        // by default first, as the other CLIs list theirs. Each takes the efforts of `claude --effort`.
+        // Claude Code has no command that lists its models: it says them to a program that embeds it, in its answer
+        // to the first thing such a program asks. A session that is sent no message, so no turn starts.
         ProviderId::Claude => {
-            let efforts = || ["low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec();
-            Some(
-                [("opus", "Opus 5.5"), ("fable", "Fable"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
-                    .iter()
-                    .map(|(id, label)| model(id, label, efforts(), None))
-                    .collect(),
-            )
+            let arguments =
+                ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config"];
+            let request = [json!({"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}})];
+            let replies = converse(paths, program, &arguments, &request).await;
+            replied(&replies, 0).and_then(claude_models)
         }
         ProviderId::Codex => {
             let mut catalog = paths.output(program, &["debug", "models"], QUICK).await;
@@ -525,10 +523,38 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
     }
 }
 
+/// The models in Claude Code's answer to `initialize`, which are those its own model picker offers the account:
+/// each by the value the CLI takes for it, with the name and the efforts the CLI gives it. Its entry for "whatever
+/// the default is" gives way to the model it stands for, which goes first, as the other CLIs list theirs.
+fn claude_models(said: &Value) -> Option<Vec<Model>> {
+    let entries: Vec<&Value> = said["models"].as_array()?.iter().filter(|entry| entry["value"].as_str().is_some_and(|id| !id.is_empty())).collect();
+    let model = |entry: &Value| {
+        let id = entry["value"].as_str().unwrap_or_default();
+        let name = entry["displayName"].as_str().filter(|name| !name.is_empty()).unwrap_or(id);
+        // "Opus 5.5 · Best for everyday, complex tasks": what it says of a model opens with the model's whole name.
+        let whole = entry["description"].as_str().and_then(|about| about.split_once(" · ")).map(|(whole, _)| whole.trim());
+        let efforts = entry["supportedEffortLevels"].as_array().map(Vec::as_slice).unwrap_or_default();
+        Model {
+            id: id.to_owned(),
+            label: whole.filter(|whole| whole.starts_with(name)).unwrap_or(name).to_owned(),
+            efforts: efforts.iter().filter_map(Value::as_str).filter(|effort| plain(effort)).map(str::to_owned).collect(),
+            context_window: None,
+        }
+    };
+    let default = entries.iter().position(|entry| entry["value"] == DEFAULT);
+    let stands_for = default.and_then(|at| entries[at]["resolvedModel"].as_str());
+    let same = entries.iter().position(|entry| entry["value"] != DEFAULT && stands_for.is_some() && entry["resolvedModel"].as_str() == stands_for);
+    // Listed under no name of its own, the default stays as the entry that names it.
+    let first = same.or(default);
+    let rest = entries.iter().enumerate().filter(|(at, entry)| Some(*at) != first && (same.is_none() || entry["value"] != DEFAULT));
+    let models: Vec<Model> = first.map(|at| model(entries[at])).into_iter().chain(rest.map(|(_, entry)| model(entry))).collect();
+    (!models.is_empty()).then_some(models)
+}
+
 /// Best known context window capacity in tokens for a provider and model: prefers the CLI's own catalog value,
 /// falling back to the maker's standard window until a turn reports `contextWindow` directly.
 pub fn context_window_for(provider: ProviderId, model: &str, catalog: &[Model]) -> u64 {
-    if let Some(found) = catalog.iter().find(|entry| entry.id == model).and_then(|entry| entry.context_window) {
+    if let Some(found) = crate::model::listed(catalog, model).and_then(|entry| entry.context_window) {
         return found;
     }
     if model.is_empty() || model == DEFAULT {
@@ -1085,6 +1111,9 @@ pub struct Turn<'a> {
     pub bridge: Option<BridgeEnv<'a>>,
     /// Where the person writes to the turn while it runs, for a CLI that reads as it goes.
     pub live: Option<&'a Steering>,
+    /// Whether the agent leads teammates it hands work to. A CLI with sub-agents of its own runs without them then:
+    /// work it hands on goes to the team, where the person sees who does it.
+    pub teammates: bool,
 }
 
 /// What the person writes to a turn while it runs. Claude Code reads it at the next step of its turn, or as a turn
@@ -1233,6 +1262,10 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             }
             if let Some(effort) = effort {
                 add(&["--effort", effort]);
+            }
+            // Its tools that start a sub-agent, as it has named them from one version to the next.
+            if turn.teammates {
+                add(&["--disallowedTools", "Task,Agent,Workflow"]);
             }
             if turn.browser || turn.bridge.is_some() {
                 if let Some(config) = turn.browser_mcp_config.and_then(|path| path.to_str()) {
@@ -1577,7 +1610,17 @@ impl Progress {
         self.told();
         self.flush_grok_pending(self.error.is_some());
         let answer = self.text.as_deref().filter(|_| self.error.is_none()).unwrap_or_default();
-        std::mem::take(&mut self.did).into_iter().filter(|did| did.kind != StepKind::Text || !answer.contains(&did.body)).collect()
+        std::mem::take(&mut self.did).into_iter().filter(|did| !did.said_in(answer)).collect()
+    }
+}
+
+impl Did {
+    /// Whether this is something the agent wrote that its `answer` says too. A long one is kept cut short, with an
+    /// ellipsis for the rest: it is the answer's when the answer has what was kept. An ellipsis the agent wrote
+    /// itself is part of what it wrote.
+    fn said_in(&self, answer: &str) -> bool {
+        let cut = self.body.chars().count() > TEXT_STEP_CAP;
+        self.kind == StepKind::Text && answer.contains(if cut { self.body.strip_suffix('…').unwrap_or(&self.body) } else { &self.body })
     }
 }
 
@@ -1764,7 +1807,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 } else {
                     // A turn written to after its answer answers again: the answers are one reply, in their order.
                     let said = event["result"].as_str().unwrap_or_default();
-                    progress.did.retain(|did| did.kind != StepKind::Text || !said.contains(&did.body));
+                    progress.did.retain(|did| !did.said_in(said));
                     progress.text = Some(match progress.text.take().filter(|before| !before.trim().is_empty()) {
                         Some(before) => format!("{before}
 
@@ -2399,7 +2442,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None };
+            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -2520,7 +2563,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None };
+            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -2587,6 +2630,36 @@ mod tests {
         }
         told.extend(progress.rest());
         told.into_iter().map(|did| (did.kind, did.body, did.detail)).collect()
+    }
+
+    /// An answer is the reply and no step of the log, however long it is: a long one is kept cut short as a step.
+    #[test]
+    fn a_long_answer_is_no_step() {
+        let long = format!("@You Here is the report.\n\n{}", "A line of the report. ".repeat(600));
+        assert!(long.chars().count() > TEXT_STEP_CAP);
+        let wrote = |text: &str| json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": text}]}});
+        let told = steps(
+            ProviderId::Claude,
+            &[
+                wrote("@You Looking into it."),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/work/a.rs"}}]}}),
+                wrote(&long),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": long.trim(), "session_id": "s-1"}),
+            ],
+        );
+        let kinds: Vec<(StepKind, &str)> = told.iter().map(|(kind, body, _)| (*kind, body.as_str())).collect();
+        assert_eq!(kinds, [(StepKind::Text, "@You Looking into it."), (StepKind::Tool, "Reading a.rs")]);
+        // An ellipsis the agent wrote itself is its own: the step stays, though the answer starts the same way.
+        let told = steps(
+            ProviderId::Claude,
+            &[
+                wrote("Checking the parser…"),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/work/a.rs"}}]}}),
+                wrote("Checking the parser found nothing."),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": "Checking the parser found nothing.", "session_id": "s-1"}),
+            ],
+        );
+        assert_eq!(told[0], (StepKind::Text, "Checking the parser…".to_owned(), None));
     }
 
     /// Claude Code's lines are the ones version 2.1.337 writes; the others are the shapes in their makers' documentation
@@ -3085,6 +3158,37 @@ mod tests {
     }
 
     #[test]
+    fn claude_models_listed() {
+        let entry = |value: &str, resolved: &str, name: &str, about: &str, efforts: &[&str]| {
+            json!({"value": value, "resolvedModel": resolved, "displayName": name, "description": about, "supportsEffort": true, "supportedEffortLevels": efforts})
+        };
+        let all = ["low", "medium", "high", "xhigh", "max"];
+        // What Claude Code answers `initialize` with, and a model only some accounts have.
+        let said = json!({"models": [
+            entry("default", "claude-opus-5-5", "Default (recommended)", "Use the default model (currently Opus 5.5) · $4/$20 per Mtok", &all),
+            entry("claude-fable-5-2[1m]", "claude-fable-5-2", "Fable", "Fable 5.2 · Most capable for your hardest and longest-running tasks", &all),
+            entry("opus", "claude-opus-5-5", "Opus", "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok", &all),
+            entry("claude-mythos-5-2", "claude-mythos-5-2", "Mythos", "Mythos 5.2 · For approved organizations", &["high", "max"]),
+            entry("haiku", "claude-haiku-5-5", "Haiku", "Fastest for quick answers", &[]),
+        ]});
+        let listed = claude_models(&said).unwrap();
+        let told: Vec<(&str, &str)> = listed.iter().map(|model| (model.id.as_str(), model.label.as_str())).collect();
+        // Every model it lists, by the name its own picker shows, the one it uses by default first.
+        assert_eq!(told, [("opus", "Opus 5.5"), ("claude-fable-5-2[1m]", "Fable 5.2"), ("claude-mythos-5-2", "Mythos 5.2"), ("haiku", "Haiku")]);
+        assert_eq!((listed[0].efforts.as_slice(), listed[2].efforts.as_slice(), listed[3].efforts.is_empty()), (&all.map(str::to_owned)[..], &["high".to_owned(), "max".to_owned()][..], true));
+        // A default that no other entry names stays, first, and runs as the CLI's default.
+        let alone = json!({"models": [said["models"][1].clone(), entry("default", "claude-next-6", "Default (recommended)", "Use the default model", &all)]});
+        let told: Vec<String> = claude_models(&alone).unwrap().into_iter().map(|model| format!("{} {}", model.id, model.label)).collect();
+        assert_eq!(told, ["default Default (recommended)", "claude-fable-5-2[1m] Fable 5.2"]);
+        // An answer without models is no list, and nothing stands in for it.
+        assert_eq!(claude_models(&json!({"commands": []})), None);
+        assert_eq!(claude_models(&json!({"models": []})), None);
+        // A seat kept by a model's short name still means the model the CLI lists by its whole one.
+        let found = |id: &str| crate::model::listed(&listed, id).map(|model| model.id.as_str());
+        assert_eq!((found("fable"), found("opus"), found("mythos"), found("sonnet"), found("")), (Some("claude-fable-5-2[1m]"), Some("opus"), Some("claude-mythos-5-2"), None, None));
+    }
+
+    #[test]
     fn grok_models_listed() {
         let listed =
             grok_models("You are logged in with grok.com.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n").unwrap();
@@ -3121,6 +3225,7 @@ mod tests {
             browser_mcp_config: None,
             bridge: None,
             live: None,
+            teammates: false,
         };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
         assert_eq!(
@@ -3157,6 +3262,13 @@ mod tests {
         );
         let default = Turn { model: DEFAULT, ..turn(ProviderId::Claude, Access::Read, None) };
         assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode plan");
+        // A lead with teammates runs without Claude Code's own sub-agents, and the other CLIs as they are.
+        let leading = |provider| Turn { teammates: true, ..turn(provider, Access::Auto, None) };
+        assert_eq!(
+            line(leading(ProviderId::Claude)),
+            "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --disallowedTools Task,Agent,Workflow"
+        );
+        assert_eq!(line(leading(ProviderId::Codex)), line(turn(ProviderId::Codex, Access::Auto, None)));
         assert_eq!(
             line(turn(ProviderId::Claude, Access::Full, None)),
             "-p --output-format stream-json --verbose --permission-prompts none --permission-mode bypassPermissions --model m"
@@ -3195,6 +3307,7 @@ mod tests {
             browser_mcp_config: None,
             bridge: None,
             live: Some(&steering),
+            teammates: false,
         };
         let (arguments, stdin) = arguments(&turn).unwrap();
         assert_eq!(
@@ -3295,6 +3408,7 @@ mod tests {
             browser_mcp_config: Some(&cfg),
             bridge: None,
             live: None,
+            teammates: false,
         })
         .unwrap()
         .0;
@@ -3313,6 +3427,7 @@ mod tests {
             browser_mcp_config: None,
             bridge: None,
             live: None,
+            teammates: false,
         })
         .unwrap()
         .0;
@@ -3360,6 +3475,7 @@ mod tests {
             browser_mcp_config: Some(&bridge_only),
             bridge,
             live: None,
+            teammates: false,
         })
         .unwrap()
         .0;
@@ -3380,6 +3496,7 @@ mod tests {
             browser_mcp_config: None,
             bridge,
             live: None,
+            teammates: false,
         })
         .unwrap()
         .0;
@@ -3412,6 +3529,7 @@ mod tests {
                 browser_mcp_config: None,
                 bridge: None,
                 live: None,
+                teammates: false,
             })
             .unwrap()
             .0
@@ -3457,6 +3575,7 @@ mod tests {
             browser_mcp_config: None,
             bridge: None,
             live: None,
+            teammates: false,
         };
 
         let (claude_args, claude_stdin) = arguments(&turn(ProviderId::Claude, Access::Auto, None, "Check this")).unwrap();

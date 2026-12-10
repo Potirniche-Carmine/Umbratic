@@ -1,5 +1,5 @@
-import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, FlatList, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent, type TextStyle, type ViewStyle} from 'react-native';
+import React, {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {Animated, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent, type TextStyle, type ViewStyle} from 'react-native';
 import {mono} from './colors';
 import {Button, Hoverable} from './controls';
 import {useEscape} from './escape';
@@ -15,6 +15,44 @@ import {themed, useTheme} from './theme';
 const LINE_HEIGHT = 20;
 const VIRTUALIZE_AT = 120;
 const OVERSCAN = 25;
+const BODY_PAD = 10;
+const GUTTER_GAP = 12;
+const ROW_PAD_RIGHT = 16;
+const CHAR_WIDTH_FALLBACK = 13 * 0.6;
+const PROBE_TEXT = '0'.repeat(80);
+// Browsers put tab stops every 8 characters; native text puts them closer.
+const TAB_CELLS = web ? 8 : 4;
+
+function isWide(code: number): boolean {
+  return (code >= 0x1100 && code <= 0x115f) || (code >= 0x2e80 && code <= 0x303e) || (code >= 0x3041 && code <= 0x33ff)
+    || (code >= 0x3400 && code <= 0x4dbf) || (code >= 0x4e00 && code <= 0x9fff) || (code >= 0xa000 && code <= 0xa4cf)
+    || (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe30 && code <= 0xfe4f)
+    || (code >= 0xff00 && code <= 0xff60) || (code >= 0xffe0 && code <= 0xffe6) || (code >= 0x1f300 && code <= 0x1faff)
+    || (code >= 0x20000 && code <= 0x3fffd);
+}
+
+// Monospace cells a line takes: a tab runs to the next tab stop, and East Asian wide characters and emoji take two, so
+// the height and width worked out from it are not short.
+function lineCells(tokens: Token[]): number {
+  let cells = 0;
+  for (const token of tokens) for (const char of token.text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code === 9) cells += TAB_CELLS - (cells % TAB_CELLS);
+    else if ((code >= 0x300 && code < 0x370) || code === 0x200d || (code >= 0xfe00 && code <= 0xfe0f)) continue;
+    else cells += code >= 0x1100 && isWide(code) ? 2 : 1;
+  }
+  return cells;
+}
+
+// Index of the row that holds y, given the rows' tops (offsets[n] is the total height).
+function rowAt(offsets: Float64Array, y: number): number {
+  let lo = 0, hi = Math.max(0, offsets.length - 2);
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (offsets[mid] <= y) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -33,8 +71,9 @@ type FileViewerProps = {
 
 type FileViewerStyles = ReturnType<typeof useStyles>;
 
-const CodeRow = memo(function CodeRow({lineNo, tokens, highlighted, gutterWidth, wrap, styles}: {
+const CodeRow = memo(function CodeRow({lineNo, tokens, highlighted, gutterWidth, wrap, styles, onMeasure}: {
   lineNo: number; tokens: Token[]; highlighted: boolean; gutterWidth: number; wrap: boolean; styles: FileViewerStyles;
+  onMeasure?: (lineNo: number, event: LayoutChangeEvent) => void;
 }) {
   const styleFor = (kind: TokenKind) => {
     switch (kind) {
@@ -50,7 +89,7 @@ const CodeRow = memo(function CodeRow({lineNo, tokens, highlighted, gutterWidth,
       default: return undefined;
     }
   };
-  return <View style={[styles.row, highlighted && styles.rowHighlighted]}>
+  return <View style={[styles.row, highlighted && styles.rowHighlighted]} onLayout={onMeasure && (event => onMeasure(lineNo, event))}>
     {highlighted ? <View style={styles.highlightBar} /> : null}
     <View style={[styles.gutter, {width: gutterWidth}]}>
       <Text selectable={false} style={[styles.lineNumber, highlighted && styles.lineNumberHighlighted]}>{lineNo}</Text>
@@ -65,6 +104,110 @@ const CodeRow = memo(function CodeRow({lineNo, tokens, highlighted, gutterWidth,
   </View>;
 });
 
+// Word-wrapped code for long files, drawing only the rows near the view. Rows wrap to different heights, so each row
+// counts as its measured height once it has been on screen and as an estimate from its length until then; the spacers
+// above and below come from those heights, so the scroll height is about right from the start and only moves by what
+// an estimate missed.
+function WrappedCode({tokenized, cells, charWidth, fallbackWidth, viewHeight, gutterWidth, targetStart, targetEnd, styles}: {
+  tokenized: Token[][]; cells: Int32Array; charWidth: number; fallbackWidth: number; viewHeight: number; gutterWidth: number;
+  targetStart?: number; targetEnd?: number; styles: FileViewerStyles;
+}) {
+  const scroll = useRef<ScrollView>(null);
+  const [sheetWidth, setSheetWidth] = useState(0);
+  const [top, setTop] = useState(0);
+  const [version, setVersion] = useState(0);
+  // A height is kept with the width it was measured at, so after a resize it is ignored rather than trusted.
+  const measured = useMemo(() => ({height: new Float64Array(tokenized.length), width: new Float64Array(tokenized.length)}), [tokenized]);
+  const rowWidth = sheetWidth || fallbackWidth;
+  const cols = Math.max(1, Math.floor((rowWidth - gutterWidth - GUTTER_GAP - ROW_PAD_RIGHT) / (charWidth || CHAR_WIDTH_FALLBACK)));
+  // Rebuilt when the width changes or `version` says a batch of rows measured differently from what was assumed.
+  const offsets = useMemo(() => {
+    const out = new Float64Array(cells.length + 1);
+    for (let i = 0; i < cells.length; i++) {
+      const known = measured.height[i] > 0 && Math.abs(measured.width[i] - rowWidth) < 0.5;
+      out[i + 1] = out[i] + (known ? measured.height[i] : LINE_HEIGHT * Math.max(1, Math.ceil(cells[i] / cols)));
+    }
+    return out;
+  }, [cells, cols, measured, rowWidth, version]);
+  const live = useRef({offsets, top, y: 0, frame: 0});
+  live.current.offsets = offsets;
+  live.current.top = top;
+  useEffect(() => () => cancelAnimationFrame(live.current.frame), []);
+
+  const onRowLayout = useCallback((lineNo: number, event: LayoutChangeEvent) => {
+    const {width, height} = event.nativeEvent.layout;
+    const i = lineNo - 1, state = live.current;
+    if (i >= measured.height.length) return;
+    measured.height[i] = height;
+    measured.width[i] = width;
+    // A row as tall as assumed changes nothing; the others are applied together once a frame, so a burst of row
+    // layouts costs one render.
+    if (Math.abs(state.offsets[i + 1] - state.offsets[i] - height) < 0.5 || state.frame) return;
+    state.frame = requestAnimationFrame(() => { state.frame = 0; setVersion(v => v + 1); });
+  }, [measured]);
+
+  const onSheetLayout = useCallback((event: LayoutChangeEvent) => {
+    const width = event.nativeEvent.layout.width;
+    setSheetWidth(prev => (Math.abs(prev - width) < 0.5 ? prev : width));
+  }, []);
+
+  // Rows change state only when the top row has moved by a few, not on every scroll event.
+  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const state = live.current;
+    state.y = event.nativeEvent.contentOffset.y;
+    const row = rowAt(state.offsets, state.y - BODY_PAD);
+    if (Math.abs(row - state.top) >= 4) { state.top = row; setTop(row); }
+  }, []);
+
+  // When heights above the view change (rows drawn for the first time, or a resize), keep the line being read in place.
+  // Browsers already do this for a scrolled element, so only native apps move the scroll here.
+  const shown = useRef<Float64Array | null>(null);
+  useLayoutEffect(() => {
+    const prev = shown.current, state = live.current;
+    shown.current = offsets;
+    if (web || !prev || prev === offsets || prev.length !== offsets.length || state.y <= BODY_PAD) return;
+    const anchor = rowAt(prev, state.y - BODY_PAD);
+    const delta = offsets[anchor] - prev[anchor];
+    if (Math.abs(delta) < 0.5) return;
+    state.y += delta;
+    scroll.current?.scrollTo({y: state.y, animated: false});
+    const row = rowAt(offsets, state.y - BODY_PAD);
+    if (row !== state.top) { state.top = row; setTop(row); }
+  }, [offsets]);
+
+  // Jump to the target line once the width and the font's character width are known, so the estimate is right.
+  const jumped = useRef(false);
+  useEffect(() => {
+    if (jumped.current || !targetStart || !sheetWidth || !charWidth) return;
+    jumped.current = true;
+    const state = live.current;
+    const row = Math.max(0, Math.min(state.offsets.length - 2, targetStart - 5));
+    state.y = state.offsets[row];
+    state.top = row;
+    setTop(row);
+    requestAnimationFrame(() => scroll.current?.scrollTo({y: state.y, animated: false}));
+  }, [targetStart, sheetWidth, charWidth]);
+
+  const count = cells.length;
+  const first = Math.min(top, Math.max(0, count - 1));
+  const start = Math.max(0, first - OVERSCAN);
+  const end = Math.min(count, rowAt(offsets, offsets[first] + viewHeight) + 1 + OVERSCAN);
+  const rows = [];
+  for (let index = start; index < end; index++) {
+    const lineNo = index + 1;
+    const highlighted = !!targetStart && lineNo >= targetStart && lineNo <= (targetEnd ?? targetStart);
+    rows.push(<CodeRow key={lineNo} lineNo={lineNo} tokens={tokenized[index]} highlighted={highlighted} gutterWidth={gutterWidth} wrap styles={styles} onMeasure={onRowLayout} />);
+  }
+  return <ScrollView ref={scroll} onScroll={onScroll} scrollEventThrottle={16} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing}
+    style={styles.fill} contentContainerStyle={styles.bodyContent}>
+    <View style={styles.codeSheet} onLayout={onSheetLayout}>
+      {start > 0 ? <View style={{height: offsets[start]}} /> : null}
+      {rows}
+      {end < count ? <View style={{height: offsets[count] - offsets[end]}} /> : null}
+    </View>
+  </ScrollView>;
+}
+
 function FileViewerSheet({folderId, workstreamId, reference, load, directFile, onClose}: FileViewerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -76,9 +219,9 @@ function FileViewerSheet({folderId, workstreamId, reference, load, directFile, o
   const [copied, setCopied] = useState<'code' | 'path' | null>(null);
   const [bodySize, setBodySize] = useState<{width: number; height: number}>({width: 0, height: 0});
   const [noWrapScrollY, setNoWrapScrollY] = useState(0);
+  const [charWidth, setCharWidth] = useState(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const verticalScroll = useRef<ScrollView>(null);
-  const flatList = useRef<FlatList<Token[]>>(null);
   const contentOpacity = useRef(new Animated.Value(directFile ? 1 : 0)).current;
   const wasLoading = useRef(!directFile);
 
@@ -129,14 +272,15 @@ function FileViewerSheet({folderId, workstreamId, reference, load, directFile, o
     setBodySize(prev => (prev.width === width && prev.height === height ? prev : {width, height}));
   }, []);
 
+  const onProbeLayout = useCallback((event: LayoutChangeEvent) => {
+    const width = event.nativeEvent.layout.width / PROBE_TEXT.length;
+    if (width > 0) setCharWidth(prev => (Math.abs(prev - width) < 0.01 ? prev : width));
+  }, []);
+
   const lang = useMemo(() => detectLanguage(file?.name ?? parsed.path), [file?.name, parsed.path]);
   const tokenized = useMemo(() => (file && !file.binary ? tokenizeCode(file.content, lang) : []), [file, lang]);
-  const maxLineChars = useMemo(() => {
-    if (!file || file.binary) return 0;
-    let max = 0;
-    for (const line of file.content.split('\n')) if (line.length > max) max = line.length;
-    return max;
-  }, [file]);
+  const cells = useMemo(() => Int32Array.from(tokenized, lineCells), [tokenized]);
+  const maxCells = useMemo(() => cells.reduce((max, value) => (value > max ? value : max), 0), [cells]);
   const virtualized = tokenized.length > VIRTUALIZE_AT;
 
   useEffect(() => {
@@ -144,11 +288,11 @@ function FileViewerSheet({folderId, workstreamId, reference, load, directFile, o
   }, [file]);
 
   useEffect(() => {
-    if (!file || file.binary || !parsed.line) return;
+    // Long wrapped files jump to the line themselves, from their row heights.
+    if (!file || file.binary || !parsed.line || (wrap && virtualized)) return;
     const offset = Math.max(0, (parsed.line - 5) * LINE_HEIGHT);
     const frame = requestAnimationFrame(() => {
-      if (wrap && virtualized) flatList.current?.scrollToOffset({offset, animated: false});
-      else verticalScroll.current?.scrollTo({y: offset, animated: false});
+      verticalScroll.current?.scrollTo({y: offset, animated: false});
       if (!wrap) setNoWrapScrollY(offset);
     });
     return () => cancelAnimationFrame(frame);
@@ -182,21 +326,16 @@ function FileViewerSheet({folderId, workstreamId, reference, load, directFile, o
     setNoWrapScrollY(prev => (Math.abs(y - prev) >= LINE_HEIGHT * 4 ? y : prev));
   }, [virtualized]);
 
-  const renderFlatItem = useCallback(({item, index}: {item: Token[]; index: number}) => {
-    const lineNo = index + 1;
-    const highlighted = !!targetStart && lineNo >= targetStart && lineNo <= (targetEnd ?? targetStart);
-    return <CodeRow lineNo={lineNo} tokens={item} highlighted={highlighted} gutterWidth={gutterWidth} wrap styles={styles} />;
-  }, [targetStart, targetEnd, gutterWidth, styles]);
-
-  const keyExtractor = useCallback((_: Token[], index: number) => String(index + 1), []);
+  // Long unwrapped files draw only some rows, so the sheet gets a fixed width from the longest line: sized by the rows
+  // on screen it would change, and the horizontal scroll bar with it, as rows come and go.
+  const noWrapWidth = Math.max(bodyWidth, Math.ceil(maxCells * (charWidth || CHAR_WIDTH_FALLBACK)) + gutterWidth + GUTTER_GAP + ROW_PAD_RIGHT + 24);
 
   const codeRows = useMemo(() => {
     if (wrap && virtualized) return null;
     if (!wrap && virtualized) {
       const start = Math.max(0, Math.floor(noWrapScrollY / LINE_HEIGHT) - OVERSCAN);
       const end = Math.min(tokenized.length, Math.ceil((noWrapScrollY + bodyHeight) / LINE_HEIGHT) + OVERSCAN);
-      const minNoWrapWidth = Math.max(bodyWidth, Math.ceil(maxLineChars * 8.1) + gutterWidth + 40);
-      return <View style={[styles.codeSheetNoWrap, {minWidth: minNoWrapWidth}]}>
+      return <View style={[styles.codeSheetNoWrap, {width: noWrapWidth}]}>
         {start > 0 ? <View style={{height: start * LINE_HEIGHT}} /> : null}
         {tokenized.slice(start, end).map((tokens, idx) => {
           const lineNo = start + idx + 1;
@@ -213,7 +352,7 @@ function FileViewerSheet({folderId, workstreamId, reference, load, directFile, o
         return <CodeRow key={lineNo} lineNo={lineNo} tokens={tokens} highlighted={highlighted} gutterWidth={gutterWidth} wrap={wrap} styles={styles} />;
       })}
     </View>;
-  }, [tokenized, virtualized, noWrapScrollY, bodyHeight, bodyWidth, maxLineChars, targetStart, targetEnd, gutterWidth, wrap, styles]);
+  }, [tokenized, virtualized, noWrapScrollY, bodyHeight, noWrapWidth, targetStart, targetEnd, gutterWidth, wrap, styles]);
 
   return <>
     <FadeBackdrop style={StyleSheet.absoluteFill}>
@@ -268,12 +407,14 @@ function FileViewerSheet({folderId, workstreamId, reference, load, directFile, o
         </View> : file?.binary ? <View style={styles.stateBox}>
           <Text selectable={false} style={styles.stateText}>{`Binary file (${formatBytes(file.size)}) cannot be previewed as text.`}</Text>
         </View> : <View style={styles.body} onLayout={onBodyLayout}>
+          {/* One hidden line of the code font, to learn its character width. */}
+          <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.probe}>
+            <Text selectable={false} style={styles.codeLine} onLayout={onProbeLayout}>{PROBE_TEXT}</Text>
+          </View>
           <Animated.View style={[styles.fill, {opacity: contentOpacity}]}>
             {wrap && virtualized ? (
-              <FlatList ref={flatList} data={tokenized} renderItem={renderFlatItem} keyExtractor={keyExtractor}
-                initialNumToRender={45} maxToRenderPerBatch={25} windowSize={5}
-                horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing}
-                style={styles.fill} contentContainerStyle={styles.bodyContent} />
+              <WrappedCode key={reference} tokenized={tokenized} cells={cells} charWidth={charWidth} fallbackWidth={bodyWidth} viewHeight={bodyHeight}
+                gutterWidth={gutterWidth} targetStart={targetStart} targetEnd={targetEnd} styles={styles} />
             ) : wrap ? (
               <ScrollView ref={verticalScroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing}
                 style={styles.fill} contentContainerStyle={styles.bodyContent}>
@@ -289,7 +430,7 @@ function FileViewerSheet({folderId, workstreamId, reference, load, directFile, o
                 style={styles.fill} contentContainerStyle={styles.horizontalOuter}>
                 <ScrollView ref={verticalScroll} onScroll={onNoWrapScroll} scrollEventThrottle={32}
                   horizontal={false} showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator {...noFocusRing}
-                  style={{height: bodyHeight, minWidth: bodyWidth, flexGrow: 0, flexShrink: 0}}
+                  style={{height: bodyHeight, minWidth: bodyWidth, flexGrow: 0, flexShrink: 0, ...(virtualized ? {width: noWrapWidth} : {})}}
                   contentContainerStyle={styles.bodyContentNoWrap}>
                   {codeRows}
                 </ScrollView>
@@ -339,16 +480,17 @@ const useStyles = themed(colors => StyleSheet.create({
   stateText: {fontSize: 13.5, color: colors.muted, textAlign: 'center'},
   body: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
   fill: {flex: 1, minWidth: 0},
-  bodyContent: {paddingVertical: 10, minWidth: '100%'},
-  bodyContentNoWrap: {paddingVertical: 10, minWidth: '100%', alignSelf: 'flex-start', ...(web ? ({width: 'max-content'} as unknown as ViewStyle) : {})},
+  probe: {position: 'absolute', left: 0, top: 0, width: 2000, flexDirection: 'row', alignItems: 'flex-start', opacity: 0},
+  bodyContent: {paddingVertical: BODY_PAD, minWidth: '100%'},
+  bodyContentNoWrap: {paddingVertical: BODY_PAD, minWidth: '100%', alignSelf: 'flex-start', ...(web ? ({width: 'max-content'} as unknown as ViewStyle) : {})},
   horizontalOuter: {minWidth: '100%'},
   codeSheet: {width: '100%', minWidth: 0},
   codeSheetNoWrap: {minWidth: '100%', ...(web ? ({width: 'max-content'} as unknown as ViewStyle) : {})},
-  row: {flexDirection: 'row', alignItems: 'flex-start', minHeight: LINE_HEIGHT, paddingRight: 16},
+  row: {flexDirection: 'row', alignItems: 'flex-start', minHeight: LINE_HEIGHT, paddingRight: ROW_PAD_RIGHT},
   rowHighlighted: {backgroundColor: colors.lineHighlight},
   highlightBar: {position: 'absolute', left: 0, top: 0, bottom: 0, width: 2.5, backgroundColor: colors.lineHighlightBorder, zIndex: 1},
   gutter: {paddingRight: 12, paddingLeft: 8, alignItems: 'flex-end', justifyContent: 'flex-start', flexShrink: 0,
-    borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, marginRight: 12},
+    borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, marginRight: GUTTER_GAP},
   lineNumber: {fontFamily: mono, fontSize: 12, lineHeight: LINE_HEIGHT, color: colors.faint, fontVariant: ['tabular-nums']},
   lineNumberHighlighted: {color: colors.link, fontWeight: '600'},
   codeLine: {fontFamily: mono, fontSize: 13, lineHeight: LINE_HEIGHT, color: colors.text},

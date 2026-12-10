@@ -1,152 +1,37 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono, sans} from './colors';
-import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor, web} from './host';
+import {copyText, cursorStyle, hoverProps, noFocusRing, openLink, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
+import {columnWeights, parseBlocks, type Block} from './markdownBlocks';
 import {detectLanguage, namesFile, tokenColor, tokenizeCode} from './syntax';
 import {themed, useTheme} from './theme';
 
 /**
- * The part of Markdown agents write in chat, drawn with plain Text: paragraphs, **bold**, *italic*, `code` on a gray
- * ground, a file's name or path in blue without one, fenced code, lists, headings as bold lines, links as their
- * text, and a teammate's @handle in blue on a blue ground, which opens what it did. Written here rather than taken from a library so
- * it stays small and draws the same on every host.
+ * The part of Markdown agents write in chat, drawn with plain Text: paragraphs, **bold**, *italic*, ~~struck~~, `code`
+ * on a gray ground, a file's name or path in blue without one, fenced code, nested and task lists, quotes, rules,
+ * headings, pipe tables, links that open in the browser, and a teammate's @handle in blue on a blue ground, which
+ * opens what it did. Written here rather than taken from a library so it stays small and draws the same on every host.
  */
-type Block =
-  | {type: 'paragraph'; text: string}
-  | {type: 'heading'; text: string}
-  | {type: 'code'; text: string; lang?: string}
-  | {type: 'list'; ordered: boolean; items: {marker: string; text: string}[]};
+export {parseBlocks};
 
-/** Blocks fill their parent container cleanly instead of pinching wide screens into a narrow strip. */
-const FENCE = /^\s*```([\w.+-]*)/;
-const LIST_ITEM = /^\s*([-*+]|\d+[.)])\s+(.*)$/;
-const HAS_INLINE = /[`*_[@<]/;
-const INLINE = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n]*?_)|(\[[^\]\n]+\]\([^)\s]+\))|(@[\p{L}][\p{L}\p{N}_-]*)|(<(kbd|code|b|strong|i|em)>[^\n]+?<\/\8>)/gu;
-const WORD_BEFORE = /[\p{L}\p{N}_]/u;
+const HAS_INLINE = /[`*_[@<&~\\]|:\/\//;
+// 1 escape, 2 code, 3 bold italic, 4 bold, 5 struck, 6 *italic*, 7 _italic_, 8 link or image, 9 address, 10 @handle,
+// 11 HTML pair (12 its tag), 13 <br>, 14 entity.
+const INLINE = /(\\[!-\/:-@\[-`{-~])|(``[^\n]+?``|`[^`\n]+`)|(\*\*\*[^*\s][^\n]*?\*\*\*)|(\*\*[^\n]+?\*\*|__[^_\s][^\n]*?__)|(~~[^~\n]+?~~)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n]*?_)|(!?\[[^\]\n]*\]\([^)\s]+(?:\s+"[^"\n]*")?\))|(<https?:\/\/[^>\s]+>|https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]*_~])|(@[\p{L}][\p{L}\p{N}_-]*)|(<(kbd|code|b|strong|i|em|s|del)>[^\n]+?<\/\12>)|(<br\s*\/?>)|(&(?:amp|lt|gt|quot|apos|nbsp|#\d{1,6}|#[xX][0-9a-fA-F]{1,6});)/gu;
+const WORD = /[\p{L}\p{N}_]/u;
+const ENTITIES: Record<string, string> = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' '};
+const OPENS_IN_BROWSER = /^(?:https?|mailto):/i;
 const CODE_EDGE = <Text style={{fontFamily: sans}}> </Text>;
-
-export function parseBlocks(source: string): Block[] {
-  const text = source.indexOf('\r') >= 0 ? source.replace(/\r\n?/g, '\n') : source;
-  const total = text.length;
-  const blocks: Block[] = [];
-  let paraText: string | null = null;
-  let prevBlank = true;
-  const flush = () => { if (paraText !== null) { blocks.push({type: 'paragraph', text: paraText}); paraText = null; } };
-  let pos = 0;
-  while (pos <= total) {
-    let nl = text.indexOf('\n', pos);
-    if (nl < 0) nl = total;
-    let lead = pos;
-    while (lead < nl) {
-      const c = text.charCodeAt(lead);
-      if (c !== 32 && c !== 9) break;
-      lead++;
-    }
-    if (lead === nl) {
-      flush();
-      prevBlank = true;
-      pos = nl + 1;
-      continue;
-    }
-    const first = text.charCodeAt(lead);
-    if (first === 96 && lead + 2 < nl && text.charCodeAt(lead + 1) === 96 && text.charCodeAt(lead + 2) === 96) {
-      const line = text.slice(pos, nl);
-      const fence = FENCE.exec(line);
-      if (fence) {
-        flush();
-        const lang = fence[1]?.trim() || undefined;
-        let codeStart = nl + 1;
-        let codeEnd = total;
-        let nextPos = total + 1;
-        let scan = codeStart;
-        while (scan <= total) {
-          let end = text.indexOf('\n', scan);
-          if (end < 0) end = total;
-          let fl = scan;
-          while (fl < end && (text.charCodeAt(fl) === 32 || text.charCodeAt(fl) === 9)) fl++;
-          if (fl + 2 < end && text.charCodeAt(fl) === 96 && text.charCodeAt(fl + 1) === 96 && text.charCodeAt(fl + 2) === 96) {
-            codeEnd = scan > codeStart ? scan - 1 : codeStart;
-            nextPos = end + 1;
-            break;
-          }
-          scan = end + 1;
-        }
-        blocks.push({type: 'code', text: codeStart <= codeEnd ? text.slice(codeStart, codeEnd) : '', lang});
-        prevBlank = false;
-        pos = nextPos;
-        continue;
-      }
-    }
-    if (first === 35 && lead - pos <= 3) {
-      let hashes = lead;
-      while (hashes < nl && hashes - lead < 6 && text.charCodeAt(hashes) === 35) hashes++;
-      if (hashes < nl && (text.charCodeAt(hashes) === 32 || text.charCodeAt(hashes) === 9)) {
-        let start = hashes + 1;
-        while (start < nl && (text.charCodeAt(start) === 32 || text.charCodeAt(start) === 9)) start++;
-        let end = nl;
-        while (end > start && (text.charCodeAt(end - 1) === 32 || text.charCodeAt(end - 1) === 9)) end--;
-        let stripped = end;
-        while (stripped > start && text.charCodeAt(stripped - 1) === 35) stripped--;
-        if (stripped < end) {
-          let beforeHash = stripped;
-          while (beforeHash > start && (text.charCodeAt(beforeHash - 1) === 32 || text.charCodeAt(beforeHash - 1) === 9)) beforeHash--;
-          end = beforeHash;
-        }
-        flush();
-        blocks.push({type: 'heading', text: text.slice(start, end)});
-        prevBlank = false;
-        pos = nl + 1;
-        continue;
-      }
-    }
-    if (first === 45 || first === 42 || first === 43) {
-      const after = lead + 1;
-      if (after < nl && (text.charCodeAt(after) === 32 || text.charCodeAt(after) === 9)) {
-        let textStart = after + 1;
-        while (textStart < nl && (text.charCodeAt(textStart) === 32 || text.charCodeAt(textStart) === 9)) textStart++;
-        flush();
-        const last = blocks[blocks.length - 1];
-        const entry = {marker: '•', text: text.slice(textStart, nl)};
-        if (last?.type === 'list' && !last.ordered) last.items.push(entry);
-        else blocks.push({type: 'list', ordered: false, items: [entry]});
-        prevBlank = false;
-        pos = nl + 1;
-        continue;
-      }
-    } else if (first >= 48 && first <= 57) {
-      const item = LIST_ITEM.exec(text.slice(pos, nl));
-      if (item) {
-        flush();
-        const last = blocks[blocks.length - 1];
-        const entry = {marker: item[1].replace(')', '.'), text: item[2]};
-        if (last?.type === 'list' && last.ordered) last.items.push(entry);
-        else blocks.push({type: 'list', ordered: true, items: [entry]});
-        prevBlank = false;
-        pos = nl + 1;
-        continue;
-      }
-    }
-    // A line under a list item that is indented carries the item on.
-    const last = blocks[blocks.length - 1];
-    if (paraText === null && lead > pos && last?.type === 'list' && !prevBlank) {
-      last.items[last.items.length - 1].text += ` ${text.slice(lead, nl).trimEnd()}`;
-      prevBlank = false;
-      pos = nl + 1;
-      continue;
-    }
-    const line = text.slice(pos, nl);
-    paraText = paraText === null ? line : `${paraText}\n${line}`;
-    prevBlank = false;
-    pos = nl + 1;
-  }
-  flush();
-  return blocks;
-}
+const BULLETS = ['•', '◦', '▪'];
+// Padding cannot reach a line inside a nested Text, so a sub-item is pushed in by spaces that do not break.
+const LEVEL_INDENT = ' '.repeat(4);
+const RULE = '─'.repeat(8);
 
 type InlineStyles = {
   code: TextStyle; codeEdge: TextStyle; file: TextStyle; fileCursor: TextStyle; fileHovered: TextStyle; filePressed: TextStyle;
-  bold: TextStyle; italic: TextStyle; mention: TextStyle; mentionCursor: TextStyle; mentionHovered: TextStyle;
+  bold: TextStyle; italic: TextStyle; boldItalic: TextStyle; struck: TextStyle; link: TextStyle; linkHovered: TextStyle;
+  mention: TextStyle; mentionCursor: TextStyle; mentionHovered: TextStyle;
 };
 
 export {namesFile};
@@ -170,7 +55,7 @@ export function userHandle(userName?: string): string {
 }
 
 /** A handle as it stands on its ground: with a space at each end that does not break from it. */
-export const mentioned = (handle: string) => `\u00a0${handle}\u00a0`;
+export const mentioned = (handle: string) => ` ${handle} `;
 
 function hasWebSelection(): boolean {
   if (!web) return false;
@@ -178,9 +63,8 @@ function hasWebSelection(): boolean {
   return (scope.getSelection?.()?.toString().length ?? 0) > 0;
 }
 
-const FileLinkInner = memo(function FileLinkInner({code, onPress, style, styles}: {
-  code: string; onPress: (path: string) => void; style?: StyleProp<TextStyle>; styles: InlineStyles;
-}) {
+/** A pointer, an underline on hover and a dimming while pressed, for any run of text that opens something. */
+function usePressLook() {
   const [bits, setBits] = useState(0);
   const hovered = web && (bits & 1) !== 0;
   const pressed = (bits & 2) !== 0;
@@ -190,15 +74,22 @@ const FileLinkInner = memo(function FileLinkInner({code, onPress, style, styles}
   }, []);
   // RCTVirtualTextView / RCTTextView on react-native-macos do not implement setOnMouseEnter:/setOnMouseLeave:;
   // cursorStyle('pointer') already sets the native pointer cursor on macOS without attaching View hover handlers.
-  const webHover: object = web ? hoverProps(onHover) : {};
-  const webPress: object = web
-    ? {onPointerDown: () => setBits(b => b | 2), onPointerUp: () => setBits(b => b & ~2), onPointerCancel: () => setBits(b => b & ~2)}
-    : {};
+  const props: object = {
+    ...(web ? hoverProps(onHover) : {}),
+    ...(web ? {onPointerDown: () => setBits(b => b | 2), onPointerUp: () => setBits(b => b & ~2), onPointerCancel: () => setBits(b => b & ~2)} : {}),
+    onPressIn: () => setBits(b => b | 2), onPressOut: () => setBits(b => b & ~2),
+  };
+  return {hovered, pressed, props};
+}
+
+const FileLinkInner = memo(function FileLinkInner({code, onPress, style, styles}: {
+  code: string; onPress: (path: string) => void; style?: StyleProp<TextStyle>; styles: InlineStyles;
+}) {
+  const {hovered, pressed, props} = usePressLook();
   const textStyle = !hovered && !pressed
     ? (style ? [styles.fileCursor, style] : styles.fileCursor)
     : [styles.fileCursor, style, hovered && styles.fileHovered, pressed && styles.filePressed];
-  return <Text {...webHover} {...webPress} onPress={() => { if (!hasWebSelection()) onPress(code); }}
-    onPressIn={() => setBits(b => b | 2)} onPressOut={() => setBits(b => b & ~2)}
+  return <Text {...props} onPress={() => { if (!hasWebSelection()) onPress(code); }}
     accessibilityRole="link" accessibilityLabel={`Open ${code}`}
     style={textStyle}>
     {code}
@@ -211,31 +102,43 @@ export function FileLink({code, onPress, style}: {code: string; onPress: (path: 
   return <FileLinkInner code={code} onPress={onPress} style={style} styles={styles} />;
 }
 
+/** A link's text: an address opens in the browser, a file's path opens the file. Never fires while text is being selected. */
+const LinkText = memo(function LinkText({target, onOpen, styles, children}: {
+  target: string; onOpen: (target: string) => void; styles: InlineStyles; children: ReactNode;
+}) {
+  const {hovered, pressed, props} = usePressLook();
+  return <Text {...props} onPress={() => { if (!hasWebSelection()) onOpen(target); }}
+    accessibilityRole="link" accessibilityLabel={target}
+    style={!hovered && !pressed ? styles.link : [styles.link, hovered && styles.linkHovered, pressed && styles.filePressed]}>
+    {children}
+  </Text>;
+});
+
+function openAddress(url: string) {
+  try { openLink(url); } catch { /* a link the system cannot open does nothing */ }
+}
+
 /** Inline clickable teammate @handle mention with pointer cursor and subtle hover/press feedback. */
 const MentionLink = memo(function MentionLink({label, handle, onPress, styles}: {
   label: string; handle: string; onPress: (handle: string) => void; styles: InlineStyles;
 }) {
-  const [bits, setBits] = useState(0);
-  const hovered = web && (bits & 1) !== 0;
-  const pressed = (bits & 2) !== 0;
-  useHoverCursor('pointer', hovered);
-  const onHover = useCallback((next: boolean) => {
-    setBits(b => (next ? (b | 1) : 0));
-  }, []);
-  const webHover: object = web ? hoverProps(onHover) : {};
-  const webPress: object = web
-    ? {onPointerDown: () => setBits(b => b | 2), onPointerUp: () => setBits(b => b & ~2), onPointerCancel: () => setBits(b => b & ~2)}
-    : {};
+  const {hovered, pressed, props} = usePressLook();
   const textStyle = !hovered && !pressed
     ? styles.mentionCursor
     : [styles.mentionCursor, hovered && styles.mentionHovered, pressed && styles.filePressed];
-  return <Text {...webHover} {...webPress} onPress={() => { if (!hasWebSelection()) onPress(handle); }}
-    onPressIn={() => setBits(b => b | 2)} onPressOut={() => setBits(b => b & ~2)}
+  return <Text {...props} onPress={() => { if (!hasWebSelection()) onPress(handle); }}
     accessibilityRole="button" accessibilityLabel={`Inspect ${handle}`}
     style={textStyle}>
     {label}
   </Text>;
 });
+
+function entity(token: string): string {
+  const name = token.slice(1, -1);
+  if (name.charCodeAt(0) !== 35) return ENTITIES[name] ?? token;
+  const code = name[1] === 'x' || name[1] === 'X' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+  return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : token;
+}
 
 /** The runs of a line of text, each drawn with its style. */
 export function inline(
@@ -249,50 +152,82 @@ export function inline(
   if (!HAS_INLINE.test(text)) return [text];
   const out: ReactNode[] = [];
   const personLower = personHandle?.toLowerCase();
+  // A link's own text opens no file of its own, so a link is never a press inside a press.
+  const nested = (inner: string, id: string, next: number, inLink = false) => {
+    const nodes = inline(inner, styles, `${id}.`, onMentionPress, personHandle, inLink ? undefined : onFilePress);
+    INLINE.lastIndex = next;
+    return nodes;
+  };
   let at = 0;
   INLINE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = INLINE.exec(text)) !== null) {
     const start = match.index;
     const token = match[0];
-    // An @ inside a word (an e-mail address) is not a mention; an _ inside a word is not italic.
-    if ((match[6] || match[4]) && start > 0 && WORD_BEFORE.test(text[start - 1])) continue;
-    const mentionName = match[6] ? token.slice(1).toLowerCase() : '';
-    const isTeamHandle = !!match[6] && HANDLE.test(mentionName);
-    const isPersonHandle = !!match[6] && !isTeamHandle && (mentionName === 'you' || (!!personLower && mentionName === personLower));
-    if (match[6] && !isTeamHandle && !isPersonHandle) continue;
+    const end = start + token.length;
+    // An @ inside a word (an e-mail address) is not a mention; an _ inside a word (snake_case) is not emphasis.
+    if (match[10] && start > 0 && WORD.test(text[start - 1])) continue;
+    if ((match[7] || match[4]?.charCodeAt(0) === 95) && ((start > 0 && WORD.test(text[start - 1])) || (end < text.length && WORD.test(text[end])))) {
+      INLINE.lastIndex = start + 1;
+      continue;
+    }
+    const mentionName = match[10] ? token.slice(1).toLowerCase() : '';
+    const isTeamHandle = !!match[10] && HANDLE.test(mentionName);
+    const isPersonHandle = !!match[10] && !isTeamHandle && (mentionName === 'you' || (!!personLower && mentionName === personLower));
+    if (match[10] && !isTeamHandle && !isPersonHandle) continue;
     if (start > at) out.push(text.slice(at, start));
     const id = `${key}${start}`;
-    const nextIndex = INLINE.lastIndex;
+    const next = INLINE.lastIndex;
     if (match[1]) {
-      const code = token.slice(1, -1);
+      out.push(token[1]);
+    } else if (match[2]) {
+      let code = token.charCodeAt(1) === 96 ? token.slice(2, -2) : token.slice(1, -1);
+      if (code.length > 2 && code[0] === ' ' && code[code.length - 1] === ' ') code = code.slice(1, -1);
       // A background ends where its letters do, so code gets a narrow space of its own ground at each end.
       out.push(namesFile(code)
         ? (onFilePress
           ? <FileLinkInner key={id} code={code} onPress={onFilePress} styles={styles} />
           : <Text key={id} style={styles.file}>{code}</Text>)
         : <Text key={id} style={styles.code}>{CODE_EDGE}{code}{CODE_EDGE}</Text>);
-    } else if (match[2]) {
-      const inner = inline(token.slice(2, -2), styles, `${id}.`, onMentionPress, personHandle, onFilePress);
-      INLINE.lastIndex = nextIndex;
-      out.push(<Text key={id} style={styles.bold}>{inner}</Text>);
-    } else if (match[3] || match[4]) {
-      const inner = inline(token.slice(1, -1), styles, `${id}.`, onMentionPress, personHandle, onFilePress);
-      INLINE.lastIndex = nextIndex;
-      out.push(<Text key={id} style={styles.italic}>{inner}</Text>);
+    } else if (match[3]) {
+      out.push(<Text key={id} style={styles.boldItalic}>{nested(token.slice(3, -3), id, next)}</Text>);
+    } else if (match[4]) {
+      out.push(<Text key={id} style={styles.bold}>{nested(token.slice(2, -2), id, next)}</Text>);
     } else if (match[5]) {
-      out.push(token.slice(1, token.indexOf('](')));
-    } else if (match[7]) {
-      // What a reply writes as HTML: a key or code as code, the rest as bold or italic.
-      const tag = match[8];
+      out.push(<Text key={id} style={styles.struck}>{nested(token.slice(2, -2), id, next)}</Text>);
+    } else if (match[6] || match[7]) {
+      out.push(<Text key={id} style={styles.italic}>{nested(token.slice(1, -1), id, next)}</Text>);
+    } else if (match[8]) {
+      // A link draws as its text; an image, which a chat cannot show, as its description, linked to the picture.
+      const image = token.charCodeAt(0) === 33;
+      const split = token.indexOf('](');
+      const label = token.slice(image ? 2 : 1, split);
+      const address = token.slice(split + 2, -1).trim().split(/\s/)[0];
+      const opensFile = !OPENS_IN_BROWSER.test(address) && !!onFilePress && namesFile(address);
+      if (OPENS_IN_BROWSER.test(address) || opensFile) {
+        out.push(<LinkText key={id} target={address} styles={styles} onOpen={opensFile ? onFilePress! : openAddress}>
+          {label ? nested(label, id, next, true) : address}
+        </LinkText>);
+      } else {
+        out.push(<React.Fragment key={id}>{nested(label || address, id, next)}</React.Fragment>);
+      }
+    } else if (match[9]) {
+      const address = token.charCodeAt(0) === 60 ? token.slice(1, -1) : token;
+      out.push(<LinkText key={id} target={address} styles={styles} onOpen={openAddress}>{address}</LinkText>);
+    } else if (match[11]) {
+      // What a reply writes as HTML: a key or code as code, the rest as bold, italic or struck.
+      const tag = match[12];
       const body = token.slice(tag.length + 2, -tag.length - 3);
       if (tag === 'kbd' || tag === 'code') {
         out.push(<Text key={id} style={styles.code}>{CODE_EDGE}{body}{CODE_EDGE}</Text>);
       } else {
-        const inner = inline(body, styles, `${id}.`, onMentionPress, personHandle, onFilePress);
-        INLINE.lastIndex = nextIndex;
-        out.push(<Text key={id} style={tag === 'b' || tag === 'strong' ? styles.bold : styles.italic}>{inner}</Text>);
+        const look = tag === 'b' || tag === 'strong' ? styles.bold : tag === 's' || tag === 'del' ? styles.struck : styles.italic;
+        out.push(<Text key={id} style={look}>{nested(body, id, next)}</Text>);
       }
+    } else if (match[13]) {
+      out.push('\n');
+    } else if (match[14]) {
+      out.push(entity(token));
     } else if (isTeamHandle) {
       out.push(onMentionPress
         ? <MentionLink key={id} label={mentioned(token)} handle={mentionName} onPress={onMentionPress} styles={styles} />
@@ -300,7 +235,7 @@ export function inline(
     } else {
       out.push(<Text key={id} style={styles.mention}>{mentioned(token)}</Text>);
     }
-    at = start + token.length;
+    at = end;
   }
   if (at === 0) return [text];
   if (at < text.length) out.push(text.slice(at));
@@ -351,16 +286,50 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
   </View>;
 }
 
-type ProseBlock = Exclude<Block, {type: 'code'}>;
-type Section = {type: 'prose'; blocks: ProseBlock[]} | {type: 'code'; text: string; lang?: string};
+type TableBlock = Extract<Block, {type: 'table'}>;
+type ProseBlock = Exclude<Block, {type: 'code'} | TableBlock>;
+type Section =
+  | {type: 'prose'; blocks: ProseBlock[]}
+  | {type: 'code'; text: string; lang?: string}
+  | {type: 'table'; table: TableBlock; weight: number[]; word: number[]};
+/** The size, height and colour of the text a caller asks for, which a table's cells take as prose does. */
+type Metrics = {fontSize?: number; lineHeight?: number; color?: TextStyle['color']};
+type Press = {person: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void};
 
-/** Groups contiguous prose blocks (paragraphs, headings, lists) so native text selection spans across them in one drag. */
+/**
+ * A pipe table, in a View because its columns need one: each cell wraps within its column, whose share of the width
+ * follows the longest text in it. No horizontal ScrollView, for the reason CodeBlock gives.
+ */
+function Table({section, marginTop, metrics, press, sectionIndex}: {
+  section: Extract<Section, {type: 'table'}>; marginTop: number; metrics: Metrics; press: Press; sectionIndex: number;
+}) {
+  const styles = useStyles();
+  const {table, weight, word} = section;
+  const size = metrics.fontSize ?? 14;
+  const cellText = [styles.cellText, metrics];
+  const rows = [table.header, ...table.rows];
+  return <View style={[styles.table, {marginTop}]}>
+    {rows.map((row, r) => <View key={r} style={r === 0 ? styles.tableHead : styles.tableRow}>
+      {row.map((cell, c) => <View key={c} style={[styles.tableCell, {flexGrow: weight[c], minWidth: Math.min(word[c] * size * 0.6 + 16, 96)}]}>
+        <Text selectable {...noFocusRing} style={[cellText, r === 0 && styles.bold, table.align[c] ? {textAlign: table.align[c]!} : null]}>
+          {inline(cell, styles, `${sectionIndex}.${r}.${c}.`, press.onMentionPress, press.person, press.onFilePress)}
+        </Text>
+      </View>)}
+    </View>)}
+  </View>;
+}
+
+/** Groups contiguous prose blocks (paragraphs, headings, lists, quotes) so native text selection spans across them in one drag. */
 function groupSections(blocks: Block[]): Section[] {
   const sections: Section[] = [];
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
     if (block.type === 'code') {
       sections.push({type: 'code', text: block.text, lang: block.lang});
+      continue;
+    }
+    if (block.type === 'table') {
+      sections.push({type: 'table', table: block, ...columnWeights(block)});
       continue;
     }
     const last = sections[sections.length - 1];
@@ -394,12 +363,15 @@ function renderProseBlocks(
   sectionIndex: number,
   styles: ReturnType<typeof useStyles>,
   style: StyleProp<TextStyle>,
-  person: string,
-  onMentionPress?: (handle: string) => void,
-  onFilePress?: (path: string) => void,
+  metrics: Metrics,
+  press: Press,
 ): ReactNode[] {
+  const {person, onMentionPress, onFilePress} = press;
   const children: ReactNode[] = [];
   const listStyle = style ? [styles.listText, style] : styles.listText;
+  // A top heading is a step larger than the body, but no taller than the line it sits on, which a nested Text cannot change.
+  const size = metrics.fontSize ?? 15;
+  const headingSize = Math.max(size, Math.min(Math.round(size * 1.2), Math.floor((metrics.lineHeight ?? 22) / 1.25)));
   for (let index = 0; index < blocks.length; index++) {
     const block = blocks[index];
     if (index > 0) {
@@ -411,14 +383,30 @@ function renderProseBlocks(
       const nodes = inline(block.text, styles, prefix, onMentionPress, person, onFilePress);
       for (let n = 0; n < nodes.length; n++) children.push(nodes[n]);
     } else if (block.type === 'heading') {
-      children.push(<Text key={`h${index}`} style={styles.bold}>{inline(block.text, styles, prefix, onMentionPress, person, onFilePress)}</Text>);
+      children.push(<Text key={`h${index}`} style={block.level <= 2 ? [styles.bold, {fontSize: headingSize}] : styles.bold}>
+        {inline(block.text, styles, prefix, onMentionPress, person, onFilePress)}
+      </Text>);
+    } else if (block.type === 'quote') {
+      const lines = block.text.split('\n');
+      children.push(<Text key={`q${index}`} style={styles.quote}>
+        {lines.map((line, row) => <React.Fragment key={row}>
+          {row > 0 ? '\n' : null}
+          <Text style={styles.quoteBar}>{'▎ '}</Text>
+          {inline(line, styles, `${prefix}${row}.`, onMentionPress, person, onFilePress)}
+        </React.Fragment>)}
+      </Text>);
+    } else if (block.type === 'rule') {
+      children.push(<Text key={`r${index}`} style={styles.rule}>{RULE}</Text>);
     } else {
       const items = block.items;
       for (let row = 0; row < items.length; row++) {
         if (row > 0) children.push('\n');
         const item = items[row];
+        const bullet = item.marker === '•' ? BULLETS[item.depth % BULLETS.length] : item.marker;
+        const box = item.task === undefined ? '' : item.task ? '☑' : '☐';
+        const mark = !box ? bullet : item.marker === '•' ? box : `${bullet} ${box}`;
         children.push(<Text key={`l${index}.${row}`} style={listStyle}>
-          {`${block.ordered ? item.marker : '•'} `}
+          {`${item.depth ? LEVEL_INDENT.repeat(item.depth) : ''}${mark} `}
           {inline(item.text, styles, `${prefix}${row}.`, onMentionPress, person, onFilePress)}
         </Text>);
       }
@@ -433,8 +421,17 @@ export const Markdown = memo(function Markdown({body, style, userName, onMention
   const styles = useStyles();
   const sections = sectionsOf(body);
   const person = userHandle(userName);
+  const press: Press = {person, onMentionPress, onFilePress};
+  const metrics = useMemo<Metrics>(() => {
+    const flat = StyleSheet.flatten(style) as TextStyle | undefined;
+    const picked: Metrics = {};
+    if (flat?.fontSize !== undefined) picked.fontSize = flat.fontSize;
+    if (flat?.lineHeight !== undefined) picked.lineHeight = flat.lineHeight;
+    if (flat?.color !== undefined) picked.color = flat.color;
+    return picked;
+  }, [style]);
   if (sections.length === 1 && sections[0].type === 'prose') {
-    const children = renderProseBlocks(sections[0].blocks, 0, styles, style, person, onMentionPress, onFilePress);
+    const children = renderProseBlocks(sections[0].blocks, 0, styles, style, metrics, press);
     return <Text selectable {...noFocusRing} style={style ? [styles.proseText, style] : styles.proseText}>{children}</Text>;
   }
   return <View style={styles.root}>
@@ -443,8 +440,11 @@ export const Markdown = memo(function Markdown({body, style, userName, onMention
       if (section.type === 'code') {
         return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap} />;
       }
+      if (section.type === 'table') {
+        return <Table key={sectionIndex} section={section} marginTop={gap} metrics={metrics} press={press} sectionIndex={sectionIndex} />;
+      }
       const baseStyle = gap === 0 ? styles.proseText : styles.proseTextGap;
-      const children = renderProseBlocks(section.blocks, sectionIndex, styles, style, person, onMentionPress, onFilePress);
+      const children = renderProseBlocks(section.blocks, sectionIndex, styles, style, metrics, press);
       return <Text key={sectionIndex} selectable {...noFocusRing} style={style ? [baseStyle, style] : baseStyle}>{children}</Text>;
     })}
   </View>;
@@ -456,6 +456,8 @@ const useStyles = themed(colors => StyleSheet.create({
   proseTextGap: {fontSize: 15, lineHeight: 22, color: colors.text, flexShrink: 1, minWidth: 0, maxWidth: 860, marginTop: 10},
   bold: {fontWeight: '600'},
   italic: {fontStyle: 'italic'},
+  boldItalic: {fontWeight: '600', fontStyle: 'italic'},
+  struck: {textDecorationLine: 'line-through'},
   code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text, borderRadius: 4},
   // A space in the font of the words around the code, which is narrower than one of the code's own.
   codeEdge: {fontFamily: sans},
@@ -463,9 +465,14 @@ const useStyles = themed(colors => StyleSheet.create({
   fileCursor: {fontFamily: mono, fontSize: 13, color: colors.link, ...(cursorStyle('pointer') as TextStyle)},
   fileHovered: {textDecorationLine: 'underline', backgroundColor: colors.mention, borderRadius: 4},
   filePressed: {opacity: 0.72},
+  link: {color: colors.link, ...(cursorStyle('pointer') as TextStyle)},
+  linkHovered: {textDecorationLine: 'underline'},
   mention: {color: colors.link, backgroundColor: colors.mention, fontWeight: '600', borderRadius: 4},
   mentionCursor: {color: colors.link, backgroundColor: colors.mention, fontWeight: '600', borderRadius: 4, ...(cursorStyle('pointer') as TextStyle)},
   mentionHovered: {textDecorationLine: 'underline'},
+  quote: {color: colors.muted},
+  quoteBar: {color: colors.faint},
+  rule: {color: colors.faint},
   codeBlock: {backgroundColor: colors.code, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden'},
   codeBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 12, paddingRight: 6, paddingTop: 5, paddingBottom: 2},
   codeLang: {fontSize: 11, fontWeight: '500', color: colors.muted, textTransform: 'lowercase'},
@@ -476,4 +483,9 @@ const useStyles = themed(colors => StyleSheet.create({
   codeText: {fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.text},
   // A list sits a step smaller than the paragraph that leads into it, as in the design.
   listText: {fontSize: 14.5, lineHeight: 21},
+  table: {borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden', maxWidth: 860, minWidth: 0},
+  tableHead: {flexDirection: 'row', backgroundColor: colors.code},
+  tableRow: {flexDirection: 'row', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
+  tableCell: {flexBasis: 0, flexShrink: 1, paddingHorizontal: 8, paddingVertical: 5},
+  cellText: {fontSize: 14, lineHeight: 20, color: colors.text},
 }));

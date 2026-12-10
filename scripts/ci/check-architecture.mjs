@@ -556,7 +556,7 @@ export function checkReleaseDocs(root = repositoryRoot) {
 
 const ALLOWED_MARKDOWN = new Set(['README.md', 'AGENTS.md', 'CHANGELOG.md']);
 const ALLOWED_RELEASE_NOTE = /^docs\/releases\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.md$/;
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'target', 'build', 'dist', 'Pods', 'vendor']);
+const IGNORED_DIRS = new Set(['.git', 'node_modules', 'target', 'build', '.build', 'dist', 'Pods', 'vendor']);
 
 function listMarkdownFiles(dir, root) {
   const out = [];
