@@ -10,6 +10,9 @@
 - In an agent's log in the **Team** panel, a command is one line. Click it for the start of the command and the end of what it printed, click it again for all of both, and once more to fold it away.
 - A long file opened from the chat scrolls steadily: with **Wrap** on, the scroll bar no longer moves up and down as lines come into view, and with **Wrap** off the sideways scroll bar keeps its size.
 - On Windows, a drag that starts in a message's text no longer stops at the end of its paragraph: it carries on through the code blocks and tables after it and into the next messages, and back again as you move back up. The same goes for the steps of an agent's log in the **Team** panel. Drag past the top or bottom of the chat and it scrolls on. <kbd>Ctrl</kbd><kbd>C</kbd> copies all of it from top to bottom, each block on a line of its own, a right-click on it offers **Copy**, and a click anywhere clears it.
+- A screenshot or other image you sent with a message shows above the message's text in the chat, not under it.
+- The team can be changed while it works. Open the team under the message box and choose as before: **Auto**, **Custom** or **Direct**, the CLIs and models, **Speed** and **Access**. **Changes apply after this turn.** stands under them: the team at work finishes as it is, and what you chose is the team from your next message on, also for a message that was already waiting.
+- In an agent's log in the **Team** panel, a long message such as a worker's report shows its first lines, with **Show all** under it and **Show less** to fold it again. The lead's log no longer draws every report in full each time it opens, which made the panel slow to open and close while the lead worked.
 
 ## [0.1.0](docs/releases/0.1.0.md)
 

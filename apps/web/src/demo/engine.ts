@@ -137,7 +137,9 @@ export class Engine {
     const context = item.team.mode === 'direct'
       ? {used: 0, window: 200_000, cached: 0, compacting: false, hasSession: false}
       : null;
-    return {id: item.id, folderId: item.folderId, name: item.name, team: item.team, working: item.working, unread: item.unread,
+    return {id: item.id, folderId: item.folderId, name: item.name, team: item.team,
+      ...(item.pendingTeam ? {pendingTeam: item.pendingTeam} : null),
+      working: item.working, unread: item.unread,
       waiting: item.waiting, repliedAt: item.repliedAt, context, landing: item.landing ?? null};
   }
 
@@ -265,6 +267,10 @@ export class Engine {
     kept.timers = [];
     kept.working = false;
     kept.run = null;
+    if (kept.pendingTeam) {
+      kept.team = kept.pendingTeam;
+      kept.pendingTeam = null;
+    }
     const waiting = kept.queue.shift();
     if (waiting) { this.start(kept, waiting.runId, waiting.body); return; }
     this.changed();
@@ -287,6 +293,10 @@ export class Engine {
     kept.working = false;
     kept.run = null;
     this.say(kept, runId, 'lead', ['user'], 'error', true, STOPPED, null, Date.now());
+    if (kept.pendingTeam) {
+      kept.team = kept.pendingTeam;
+      kept.pendingTeam = null;
+    }
     this.changed();
   }
 
@@ -388,8 +398,12 @@ export class Engine {
       case 'workstreams.setTeam': {
         const {id, team} = params as Methods['workstreams.setTeam']['params'];
         const kept = this.find(id);
-        if (kept.working) throw new Error('Wait for the team to finish before changing the team.');
-        kept.team = this.team(team, kept.team);
+        if (kept.working) {
+          kept.pendingTeam = this.team(team, kept.pendingTeam ?? kept.team);
+        } else {
+          kept.team = this.team(team, kept.team);
+          kept.pendingTeam = null;
+        }
         this.changed();
         return this.view(kept);
       }

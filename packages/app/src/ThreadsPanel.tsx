@@ -11,7 +11,7 @@ import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step, TeamMode} from './protocol';
-import {agentLog, caption, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
+import {agentLog, caption, firstLines, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
 import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 import {Steps, useNote, useSteps, type StepsSource} from './Work';
@@ -528,13 +528,17 @@ function EntryCopyButton({body, label, onKeepVisible}: {body: string; label: str
   </Pressable>;
 }
 
-/** One message of a thread: a line saying what it is, with reviews highlighted by a distinct badge and verdict pill. */
+/** One message of a thread: a line saying what it is, with reviews highlighted by a distinct badge and verdict pill.
+ * A long one shows its first lines until it is opened. */
 const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Message; reader: string; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const [keepCopy, setKeepCopy] = useState(false);
   const said = caption(message, reader);
   const body = threadBody(message);
+  const first = useMemo(() => firstLines(body), [body]);
+  const [whole, setWhole] = useState(false);
+  const shown = first !== null && !whole ? first : body;
   const isReview = message.kind === 'review';
   const passed = message.verdict === 'pass';
   const failed = said.tone === 'error';
@@ -562,7 +566,13 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
       )}
       {showCopy ? <EntryCopyButton body={body} label={said.text} onKeepVisible={setKeepCopy} /> : null}
     </View>
-    {body ? <Markdown body={body} style={failed ? styles.bodyFailed : styles.body} onFilePress={onOpenFile} /> : null}
+    {shown ? <Markdown body={shown} style={failed ? styles.bodyFailed : styles.body} onFilePress={onOpenFile} /> : null}
+    {first !== null ? (
+      <Hoverable accessibilityRole="button" onPress={() => setWhole(now => !now)}
+        style={({hovered: over, pressed}) => [styles.logToggle, over && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+        <Text selectable={false} style={styles.logToggleText}>{whole ? 'Show less' : 'Show all'}</Text>
+      </Hoverable>
+    ) : null}
   </View>;
 });
 

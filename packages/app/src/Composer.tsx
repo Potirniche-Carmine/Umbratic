@@ -994,7 +994,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
     {offering && mentionAnchor && <OfferMenu anchor={mentionAnchor} offers={offered} picked={picked} onPick={take} onClose={closeMentions} />}
-    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.team} providers={providers} working={working} error={teamError}
+    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.pendingTeam ?? workstream.team} providers={providers} working={working} error={teamError}
       expert={expert} onChange={onSetTeam} onClose={closeTeam} />}
   </View>;
 }));

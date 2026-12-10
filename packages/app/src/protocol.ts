@@ -262,6 +262,8 @@ export type Workstream = {
   folderId: string;
   name: string;
   team: Team;
+  /** Team change queued while a run is active, shown in the picker and applied once the current turn ends. */
+  pendingTeam?: Team | null;
   /** Its team is at work now. */
   working: boolean;
   /** Replies to the person that have not been looked at. */

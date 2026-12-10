@@ -307,6 +307,27 @@ export function threadBody(message: Message): string {
   return trimmed;
 }
 
+const WHOLE_LINES = 24;
+const WHOLE_CHARS = 2000;
+const FIRST_LINES = 12;
+const FIRST_CHARS = 1200;
+
+/**
+ * The first lines of a long message, as an agent's log shows it until it is opened: null for one short enough to
+ * show whole. A report can run to thousands of words, and a log draws every message in it when it opens.
+ */
+export function firstLines(body: string): string | null {
+  const lines = body.split('\n');
+  if (lines.length <= WHOLE_LINES && body.length <= WHOLE_CHARS) return null;
+  let cut = lines.slice(0, FIRST_LINES).join('\n');
+  if (cut.length > FIRST_CHARS) {
+    const line = cut.lastIndexOf('\n', FIRST_CHARS);
+    const word = cut.lastIndexOf(' ', FIRST_CHARS);
+    cut = cut.slice(0, line > 0 ? line : word > 0 ? word : FIRST_CHARS);
+  }
+  return `${cut.trimEnd()}\n\n…`;
+}
+
 /** A part of an agent's log: a message of its thread, or what it did between two of them. `key` is the same for
  * as long as the work is in the log. */
 export type LogItem = {type: 'message'; message: Message} | {type: 'work'; key: string; steps: Step[]};

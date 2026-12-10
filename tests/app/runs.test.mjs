@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, groupRuns, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepRows, subAgents, thread, threadBody, timeline, took} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, firstLines, groupRuns, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepRows, subAgents, thread, threadBody, timeline, took} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -304,4 +304,18 @@ test('on Direct a line names the model where it starts in the chat', () => {
   assert.deepEqual(modelStarts(groupRuns([asked('g'), aside, answered('g', 'claude', 'opus')]), on('claude', 'opus'), providers), {runs: {}, next: null});
   assert.deepEqual(modelStarts([], on('claude', 'opus'), providers), {runs: {}, next: null});
   assert.deepEqual(modelStarts(groupRuns([asked('h')]), on('claude', 'opus'), providers), {runs: {}, next: null});
+});
+
+test('a long message of a log is cut to its first lines, a short one is whole', () => {
+  assert.equal(firstLines('Done.\n\nAll checks pass.'), null);
+  assert.equal(firstLines(Array.from({length: 24}, (_, at) => `line ${at}`).join('\n')), null);
+  const many = Array.from({length: 40}, (_, at) => `line ${at}`).join('\n');
+  assert.equal(firstLines(many), `${Array.from({length: 12}, (_, at) => `line ${at}`).join('\n')}\n\n…`);
+  // Few lines, each long: cut at the end of a line, or of a word in a line that is too long by itself.
+  const wide = Array.from({length: 5}, (_, at) => `${at} ${'word '.repeat(120)}`.trimEnd()).join('\n');
+  const cut = firstLines(wide);
+  assert.ok(cut.length <= 1203 && cut.endsWith('word\n\n…'));
+  assert.equal(cut.split("\n").length, 3);
+  const one = firstLines('word '.repeat(600));
+  assert.ok(one.length <= 1203 && one.endsWith('word\n\n…'));
 });

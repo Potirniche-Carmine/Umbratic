@@ -230,6 +230,11 @@ function sameLanding(a: Landing | null | undefined, b: Landing | null | undefine
     && a.error === b.error;
 }
 
+function sameOptionalTeam(a: Team | null | undefined, b: Team | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return sameTeam(a, b);
+}
+
 function sameWorkstream(a: Workstream, b: Workstream): boolean {
   return a.id === b.id
     && a.folderId === b.folderId
@@ -240,7 +245,8 @@ function sameWorkstream(a: Workstream, b: Workstream): boolean {
     && a.repliedAt === b.repliedAt
     && sameContext(a.context, b.context)
     && sameLanding(a.landing, b.landing)
-    && sameTeam(a.team, b.team);
+    && sameTeam(a.team, b.team)
+    && sameOptionalTeam(a.pendingTeam, b.pendingTeam);
 }
 
 function sameSettings(a: Settings, b: Settings): boolean {
@@ -582,7 +588,9 @@ export function useEngine(props: EngineProps | undefined) {
     // Ignore stale broadcast team updates while a newer `workstreams.setTeam` RPC is still in flight.
     const pendingTeam = pendingTeamsRef.current[updated.id];
     const keepTeam = pendingTeam && pendingTeam.ticket !== fromPendingTicket;
-    const incoming: Workstream = keepTeam ? {...updated, team: prev.team} : updated;
+    const incoming: Workstream = keepTeam
+      ? {...updated, team: prev.team, ...(updated.working ? {pendingTeam: prev.pendingTeam} : {pendingTeam: null})}
+      : updated;
     if (sameWorkstream(prev, incoming)) return;
     const merged: Workstream = sameAgents(prev.team.agents, incoming.team.agents)
       ? {...incoming, team: {...incoming.team, agents: prev.team.agents}}
@@ -709,7 +717,12 @@ export function useEngine(props: EngineProps | undefined) {
       ...snapshot,
       workstreams: snapshot.workstreams.map(item => {
         const pendingTeam = pendingTeams[item.id];
-        return pendingTeam ? {...item, team: optimisticTeam(item, pendingTeam.choice, snapshot.providers)} : item;
+        if (!pendingTeam) return item;
+        if (item.working) {
+          const base = item.pendingTeam ? {...item, team: item.pendingTeam} : item;
+          return {...item, pendingTeam: optimisticTeam(base, pendingTeam.choice, snapshot.providers)};
+        }
+        return {...item, team: optimisticTeam(item, pendingTeam.choice, snapshot.providers)};
       }),
     };
   }, [snapshot, pendingTeams]);
@@ -827,10 +840,6 @@ export function useEngine(props: EngineProps | undefined) {
     renameWorkstream(id: string, name: string) { call('workstreams.rename', {id, name}).catch(fail); },
     removeWorkstream(id: string) { call('workstreams.remove', {id}).then(refresh, fail); },
     setTeam(id: string, team: TeamChoice) {
-      if (snapshotRef.current?.workstreams.find(item => item.id === id)?.working) {
-        setTeamError('Wait for the team to finish before changing the team.');
-        return;
-      }
       const ticket = ++teamTicket.current;
       latestTeamTickets.current[id] = ticket;
       setTeamError(null);

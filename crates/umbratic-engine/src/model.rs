@@ -416,6 +416,9 @@ pub struct Workstream {
     pub folder_id: String,
     pub name: String,
     pub team: Team,
+    /// Queued team change while a run is active, shown in the picker and applied when the current turn ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_team: Option<Team>,
     pub working: bool,
     pub unread: u32,
     /// What the person has to answer before the team goes on. The person writing back clears it.

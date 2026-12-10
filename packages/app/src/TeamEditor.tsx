@@ -328,12 +328,9 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
   const mode: TeamMode = teamMode(team);
   const choiceRef = useRef(choice);
   choiceRef.current = choice;
-  const workingRef = useRef(working);
-  workingRef.current = working;
   const lastAuto = useRef<Auto>(choice.auto ?? {lead: null, workers: null, reviewer: null, speed: 'balanced'});
   if (choice.auto) lastAuto.current = choice.auto;
   const update = useCallback((next: Partial<TeamChoice>) => {
-    if (workingRef.current) return;
     const merged: TeamChoice = {...choiceRef.current, ...next};
     choiceRef.current = merged;
     if (merged.auto) lastAuto.current = merged.auto;
@@ -433,7 +430,6 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
     update({workers: current.map((item, at) => (at === index ? next : item))});
   }, [update]);
   const onRemoveWorker = useCallback((index: number) => {
-    if (workingRef.current) return;
     const current = choiceRef.current.workers;
     if (current.length <= 1) return;
     setWorkerRows(prev => {
@@ -464,7 +460,7 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
         return agent && <View key={id} style={styles.row}>
           <Avatar provider={agent.provider} size={20} />
           <Text selectable={false} numberOfLines={1} style={styles.role}>{label}</Text>
-          <Select compact label={`${label} provider`} value={agent.provider} options={providerOptions} menu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onChange={provider => setAuto({[id]: provider as ProviderId})} />
+          <Select compact label={`${label} provider`} value={agent.provider} options={providerOptions} menu={providerMenu} panelRef={panelRef} onCloseOuter={onClose} onChange={provider => setAuto({[id]: provider as ProviderId})} />
           <Text selectable={false} numberOfLines={1} style={styles.model}>{resolvedModel(agent, providers)?.label ?? ''}</Text>
         </View>;
       })}
@@ -472,14 +468,14 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
     <View>
       <View style={styles.rule} />
       <Text selectable={false} style={styles.heading}>Speed</Text>
-      <Segmented label="Speed" value={auto.speed} options={SPEEDS} disabled={working} onChange={speed => setAuto({speed})} />
+      <Segmented label="Speed" value={auto.speed} options={SPEEDS} onChange={speed => setAuto({speed})} />
     </View>
   </> : null;
 
   return <PopoverSheet anchor={anchor} above width={560} offset={10} label="Team" onClose={onClose} style={styles.panel}>
     <View ref={panelRef} collapsable={false}>
     {showModeSwitch ? <>
-      <Segmented label="Team" value={mode} options={MODES} disabled={working} style={styles.mode}
+      <Segmented label="Team" value={mode} options={MODES} style={styles.mode}
         onChange={next => {
           if (next === mode) return;
           reviewerFresh.current = false;
@@ -489,21 +485,21 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
         }} />
       <AnimatedModeBody mode={mode}>
         {mode === 'auto' ? autoBody : mode === 'direct' ? (
-          <SeatRow label="Agent" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
+          <SeatRow label="Agent" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
         ) : <>
           <View>
-            <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
+            <SeatRow label="Lead" seat={choice.lead} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetLead} />
             {workerRows.map(row => (
               <CollapsibleRow key={row.id} open={!row.exiting} enterFromZero={row.fresh} onCollapsed={() => dropWorkerRow(row.id)}>
                 <SeatRow label={row.label} seat={row.seat} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu}
-                  disabled={working} index={row.activeIndex} removable={!row.exiting && choice.workers.length > 1}
+                  index={row.activeIndex} removable={!row.exiting && choice.workers.length > 1}
                   panelRef={panelRef} onCloseOuter={onClose}
                   onSetIndex={onSetWorker} onRemoveIndex={onRemoveWorker} />
               </CollapsibleRow>
             ))}
             {/* At the most workers a team can have the button stays, dimmed, so the rows under it keep their place. */}
             <View style={styles.add}>
-              <Button label="Add worker" icon="plus" quiet disabled={working || choice.workers.length >= MOST_WORKERS}
+              <Button label="Add worker" icon="plus" quiet disabled={choice.workers.length >= MOST_WORKERS}
                 accessibilityLabel={choice.workers.length >= MOST_WORKERS ? `Add worker. A team has at most ${MOST_WORKERS}` : 'Add worker'}
                 onPress={() => update({workers: [...choiceRef.current.workers, choiceRef.current.workers[choiceRef.current.workers.length - 1] ?? firstSeat()]})} />
             </View>
@@ -511,13 +507,13 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
           <View>
             <View style={styles.rule} />
             <View style={styles.reviewer}>
-              <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} disabled={working} onChange={on => {
+              <Toggle label="A reviewer checks workers' results" value={!!choice.reviewer} onChange={on => {
                 reviewerFresh.current = true;
                 update({reviewer: on ? reviewerSeat() : null});
               }} />
             </View>
             {lastReviewer.current && <CollapsibleRow open={!!choice.reviewer} enterFromZero={reviewerFresh.current}>
-              <SeatRow label="Reviewer" seat={choice.reviewer ?? lastReviewer.current} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} disabled={working} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetReviewer} />
+              <SeatRow label="Reviewer" seat={choice.reviewer ?? lastReviewer.current} providers={providers} providerOptions={providerOptions} providerMenu={providerMenu} panelRef={panelRef} onCloseOuter={onClose} onSet={onSetReviewer} />
             </CollapsibleRow>}
           </View>
         </>}
@@ -526,9 +522,9 @@ function TeamEditorBody({anchor, team, providers, working = false, error, expert
     {showAccess ? <>
       <View style={styles.rule} />
       <Text selectable={false} style={styles.heading}>Access</Text>
-      <Segmented label="Access" value={choice.access} options={ACCESS} disabled={working} onChange={access => update({access})} />
+      <Segmented label="Access" value={choice.access} options={ACCESS} onChange={access => update({access})} />
     </> : null}
-    {working ? <Text selectable={false} style={styles.locked}>Available once the team finishes.</Text> : null}
+    {working ? <Text selectable={false} style={styles.locked}>Changes apply after this turn.</Text> : null}
     {error ? <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>{error}</Text> : null}
     </View>
   </PopoverSheet>;
@@ -545,7 +541,7 @@ function TeamEditorPortal({store}: {store: PropsStore<TeamEditorProps>}) {
  * chooses each model, which is named beside its CLI. On **Custom** they choose the lead, the workers and the
  * reviewer, each a provider, a model and an effort. On **Direct** a single agent answers directly without workers
  * or a reviewer, chosen as a seat of Custom is: its CLI, then one of that CLI's models, then an effort that model
- * takes. Every change is saved at once when nobody is working.
+ * takes. Changes made while the team works apply once the current turn ends.
  */
 export const TeamEditor = memo(function TeamEditor(props: TeamEditorProps) {
   const store = useRef<PropsStore<TeamEditorProps> | null>(null);

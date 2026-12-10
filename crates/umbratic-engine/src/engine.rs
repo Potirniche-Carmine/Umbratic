@@ -6,9 +6,11 @@
 //! it; all results of a round go back to the lead together; a reply with no task in it is the answer.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::io::Read;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -205,8 +207,8 @@ pub struct Engine {
     bridge_sync_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes extension listings/refreshes per CLI so manual refreshes never collide with background preloads.
     extension_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
-    /// Serializes `workstreams.setTeam` edits per workstream so rapid Access/Auto toggles apply strictly in order.
-    team_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes `workstreams.setTeam` edits and pending-team application per workstream.
+    team_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Serializes worker->`team/` snapshots and merges per workstream (`merge_lock` -> `turns[(ws, lead)]`).
     merge_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes lazy `reviewer/` worktree setup + review turns per workstream in `PerWorker` mode.
@@ -312,6 +314,8 @@ struct Run {
     steer: Arc<Notify>,
     /// Signals deterministic cancellation so Stop interrupts active turns and worker JoinSets promptly.
     cancel: Arc<Notify>,
+    /// Team change requested while this run is in flight, applied once the run finishes or stops.
+    pending_team: Option<TeamChoice>,
 }
 
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
@@ -663,6 +667,18 @@ impl Engine {
         self.emit_context(workstream_id, &updated);
     }
 
+    fn build_team(choice: &TeamChoice, connected_list: &[auto::Connected<'_>], max_workers: usize) -> Team {
+        let seated = auto::seated(choice, connected_list, max_workers);
+        let seated_agents = agents(&seated, providers::agent_name);
+        let mode = choice.resolved_mode();
+        let saved = (mode != TeamMode::Custom && choice.customized).then(|| SavedSeats {
+            lead: choice.lead.clone(),
+            workers: choice.workers.clone(),
+            reviewer: choice.reviewer.clone(),
+        });
+        Team { agents: seated_agents, access: seated.access, auto: seated.auto, mode, saved }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_workstream(
         stored: &crate::store::StoredWorkstream,
@@ -670,13 +686,14 @@ impl Engine {
         providers: &[Provider],
         connected_list: &[auto::Connected<'_>],
         working: bool,
+        pending: Option<&TeamChoice>,
         handoffs: &HashMap<String, String>,
         contexts: &HashMap<String, KeptContext>,
         observed_windows: &HashMap<(ProviderId, String), u64>,
     ) -> Workstream {
-        let team = auto::seated(&stored.team, connected_list, data.settings.max_workers);
-        let seated_agents = agents(&team, providers::agent_name);
-        let context = seated_agents.first().map(|lead| {
+        let team = Self::build_team(&stored.team, connected_list, data.settings.max_workers);
+        let pending_team = pending.map(|choice| Self::build_team(choice, connected_list, data.settings.max_workers));
+        let context = team.agents.first().map(|lead| {
             let catalog = providers.iter().find(|known| known.id == lead.provider).map(|known| known.models.as_slice()).unwrap_or_default();
             let fallback_window = observed_windows
                 .get(&(lead.provider, lead.model.clone()))
@@ -698,15 +715,10 @@ impl Engine {
             }
             ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
         });
-        let mode = stored.team.resolved_mode();
-        let saved = (mode != TeamMode::Custom && stored.team.customized).then(|| SavedSeats {
-            lead: stored.team.lead.clone(),
-            workers: stored.team.workers.clone(),
-            reviewer: stored.team.reviewer.clone(),
-        });
         Workstream {
             working,
-            team: Team { agents: seated_agents, access: team.access, auto: team.auto, mode, saved },
+            team,
+            pending_team,
             id: stored.id.clone(),
             folder_id: stored.folder_id.clone(),
             name: stored.name.clone(),
@@ -721,13 +733,19 @@ impl Engine {
     fn single_workstream(&self, id: &str) -> Answer<Workstream> {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let stored = data.workstreams.iter().find(|ws| ws.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())?;
-        let working = held(&self.runs).contains_key(id);
+        let (working, pending) = {
+            let runs = held(&self.runs);
+            match runs.get(id) {
+                Some(run) => (true, run.pending_team.clone()),
+                None => (false, None),
+            }
+        };
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
         let handoffs = held(&self.handoffs);
         let contexts = held(&self.contexts);
         let observed_windows = held(&self.observed_windows);
-        Ok(Self::build_workstream(stored, &data, &providers, &connected_list, working, &handoffs, &contexts, &observed_windows))
+        Ok(Self::build_workstream(stored, &data, &providers, &connected_list, working, pending.as_ref(), &handoffs, &contexts, &observed_windows))
     }
 
     fn snapshot(&self) -> Answer<Snapshot> {
@@ -743,7 +761,8 @@ impl Engine {
         if repaired {
             data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         }
-        let working: HashSet<String> = held(&self.runs).keys().cloned().collect();
+        let active: HashMap<String, Option<TeamChoice>> =
+            held(&self.runs).iter().map(|(id, run)| (id.clone(), run.pending_team.clone())).collect();
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
         let handoffs = held(&self.handoffs);
@@ -752,7 +771,20 @@ impl Engine {
         let workstreams: Vec<Workstream> = data
             .workstreams
             .iter()
-            .map(|stored| Self::build_workstream(stored, &data, &providers, &connected_list, working.contains(&stored.id), &handoffs, &contexts, &observed_windows))
+            .map(|stored| {
+                let entry = active.get(&stored.id);
+                Self::build_workstream(
+                    stored,
+                    &data,
+                    &providers,
+                    &connected_list,
+                    entry.is_some(),
+                    entry.and_then(|pending| pending.as_ref()),
+                    &handoffs,
+                    &contexts,
+                    &observed_windows,
+                )
+            })
             .collect();
         drop(observed_windows);
         drop(contexts);
@@ -884,6 +916,120 @@ impl Engine {
             }
         }
         Ok(settings)
+    }
+
+    fn validate_team_choice(team: &TeamChoice) -> Answer<()> {
+        if team.resolved_mode() != TeamMode::Direct && (team.workers.is_empty() || team.workers.len() > Settings::MOST_WORKERS) {
+            return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
+        }
+        Ok(())
+    }
+
+    /// Resolves an incoming `TeamChoice` against `kept` (either the stored team or an already-queued pending team).
+    fn resolve_team_choice(&self, kept: &TeamChoice, mut team: TeamChoice) -> Answer<TeamChoice> {
+        let prev_mode = kept.resolved_mode();
+        let next_mode = team.resolved_mode();
+        let kept_repairable = kept.workers.is_empty() || prev_mode == TeamMode::Direct || (prev_mode == TeamMode::Auto && kept.customized);
+        match (prev_mode, next_mode) {
+            // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
+            (TeamMode::Auto, TeamMode::Auto) => {
+                team = TeamChoice { access: team.access, mode: Some(TeamMode::Auto), auto: team.auto.or_else(|| kept.auto.clone()), ..kept.clone() };
+            }
+            // Switching Custom -> Auto: remember the custom seats (including legacy teams that predate `customized`).
+            (TeamMode::Custom, TeamMode::Auto) => {
+                team = TeamChoice { access: team.access, mode: Some(TeamMode::Auto), auto: Some(team.auto.unwrap_or_default()), customized: true, ..kept.clone() };
+            }
+            // Switching Direct -> Auto: use provided auto choices or remembered/default automatic configuration.
+            (TeamMode::Direct, TeamMode::Auto) => {
+                team = TeamChoice {
+                    access: team.access,
+                    mode: Some(TeamMode::Auto),
+                    auto: Some(team.auto.unwrap_or_else(|| kept.auto.clone().unwrap_or_default())),
+                    ..kept.clone()
+                };
+            }
+            // Switching Auto -> Custom: restore previously customized seats, or start fresh from the active
+            // automatic seats with a single worker on first use.
+            (TeamMode::Auto, TeamMode::Custom) => {
+                if kept.customized {
+                    team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..kept.clone() };
+                } else {
+                    let mut seeded = self.seated(kept, 1);
+                    seeded.workers.truncate(1);
+                    team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..seeded };
+                }
+            }
+            // Switching Direct -> Custom: restore previously customized seats, or seed 1 worker from auto choices.
+            (TeamMode::Direct, TeamMode::Custom) => {
+                if kept.customized {
+                    team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..kept.clone() };
+                } else {
+                    let auto_basis = TeamChoice { mode: Some(TeamMode::Auto), auto: Some(kept.auto.clone().unwrap_or_default()), ..kept.clone() };
+                    let mut seeded = self.seated(&auto_basis, 1);
+                    seeded.workers.truncate(1);
+                    team = TeamChoice { lead: kept.lead.clone(), access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..seeded };
+                }
+            }
+            // Editing Custom seats directly: keep the person's seats and mark as customized.
+            (TeamMode::Custom, TeamMode::Custom) => {
+                team.mode = Some(TeamMode::Custom);
+                team.auto = None;
+                team.customized = true;
+            }
+            // Switching Custom -> Direct: preserve saved custom seats while allowing lead/access updates.
+            (TeamMode::Custom, TeamMode::Direct) => {
+                team = TeamChoice { lead: team.lead, access: team.access, mode: Some(TeamMode::Direct), auto: None, customized: true, ..kept.clone() };
+            }
+            // Switching Auto -> Direct or updating Direct seat/access.
+            (TeamMode::Auto | TeamMode::Direct, TeamMode::Direct) => {
+                team = TeamChoice { lead: team.lead, access: team.access, mode: Some(TeamMode::Direct), auto: None, ..kept.clone() };
+            }
+        }
+        // Automatic teams and restored legacy rows (including older Custom rows saved with `workers: []`)
+        // must never block Access or mode edits; repair an empty worker list automatically outside Direct mode.
+        if next_mode != TeamMode::Direct && (team.auto.is_some() || kept_repairable) {
+            if team.workers.is_empty() {
+                let fallback = self.seated(&team, 1).workers.into_iter().next().unwrap_or_else(|| team.lead.clone());
+                team.workers.push(fallback);
+            } else if team.workers.len() > Settings::MOST_WORKERS {
+                team.workers.truncate(Settings::MOST_WORKERS);
+            }
+        }
+        Self::validate_team_choice(&team)?;
+        Ok(team)
+    }
+
+    fn commit_team_choice(&self, id: &str, stored: &crate::store::StoredWorkstream, team: &TeamChoice) -> Answer<()> {
+        Self::validate_team_choice(team)?;
+        let prev_mode = stored.team.resolved_mode();
+        let next_mode = team.resolved_mode();
+        self.store.set_team(id, team)?;
+        if (prev_mode == TeamMode::Direct) != (next_mode == TeamMode::Direct) {
+            self.store.clear_sessions(id)?;
+            held(&self.handoffs).remove(id);
+            held(&self.contexts).remove(id);
+        } else if next_mode == TeamMode::Direct {
+            // A Direct agent starts blank on another model, also one of the same CLI or one it was on before.
+            // The sessions kept are dropped with the first message it gets there (`run`): until then they
+            // stay those of the model it left, and put back on that one it goes on in them. Another effort
+            // alone is no other model.
+            let prev_model = self.seat_model(&stored.team.lead);
+            let model = |(provider, model): (ProviderId, String)| format!("{}:{model}", provider.as_str());
+            let now = model(self.seat_model(&team.lead));
+            let left = stored.left_model.clone().unwrap_or_else(|| model(prev_model));
+            self.store.set_left_model(id, (left != now).then_some(left.as_str()))?;
+        }
+        Ok(())
+    }
+
+    fn apply_pending_team(&self, id: &str, pending: TeamChoice) -> bool {
+        let result = self.store.workstream(id).and_then(|stored| self.commit_team_choice(id, &stored, &pending));
+        if let Err(error) = result {
+            eprintln!("Umbratic: could not apply pending team for {id}: {error}");
+            false
+        } else {
+            true
+        }
     }
 
     /// Tells every window what there is now.
@@ -1151,103 +1297,23 @@ impl Engine {
             "workstreams.setTeam" => {
                 let id: String = given(params, "id")?;
                 let lock = held(&self.team_locks).entry(id.clone()).or_default().clone();
-                let _edit = lock.lock().await;
-                if held(&self.runs).contains_key(&id) {
-                    return Err("Wait for the team to finish before changing the team.".to_owned());
-                }
-                let mut team: TeamChoice = given(params, "team")?;
+                let _edit = held(&lock);
+                let incoming: TeamChoice = given(params, "team")?;
                 let stored = self.store.workstream(&id)?;
-                let kept = stored.team;
-                let prev_mode = kept.resolved_mode();
-                let next_mode = team.resolved_mode();
-                let prev_model = self.seat_model(&kept.lead);
-                let left_model = stored.left_model;
-                let kept_repairable = kept.workers.is_empty() || prev_mode == TeamMode::Direct || (prev_mode == TeamMode::Auto && kept.customized);
-                match (prev_mode, next_mode) {
-                    // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
-                    (TeamMode::Auto, TeamMode::Auto) => {
-                        team = TeamChoice { access: team.access, mode: Some(TeamMode::Auto), auto: team.auto.or(kept.auto), ..kept };
-                    }
-                    // Switching Custom -> Auto: remember the custom seats (including legacy teams that predate `customized`).
-                    (TeamMode::Custom, TeamMode::Auto) => {
-                        team = TeamChoice { access: team.access, mode: Some(TeamMode::Auto), auto: Some(team.auto.unwrap_or_default()), customized: true, ..kept };
-                    }
-                    // Switching Direct -> Auto: use provided auto choices or remembered/default automatic configuration.
-                    (TeamMode::Direct, TeamMode::Auto) => {
-                        team = TeamChoice {
-                            access: team.access,
-                            mode: Some(TeamMode::Auto),
-                            auto: Some(team.auto.unwrap_or_else(|| kept.auto.unwrap_or_default())),
-                            ..kept
-                        };
-                    }
-                    // Switching Auto -> Custom: restore previously customized seats, or start fresh from the active
-                    // automatic seats with a single worker on first use.
-                    (TeamMode::Auto, TeamMode::Custom) => {
-                        if kept.customized {
-                            team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..kept };
-                        } else {
-                            let mut seeded = self.seated(&kept, 1);
-                            seeded.workers.truncate(1);
-                            team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..seeded };
+                let active_pending = held(&self.runs).get(&id).map(|run| run.pending_team.clone());
+                match active_pending {
+                    Some(existing) => {
+                        let resolved = self.resolve_team_choice(existing.as_ref().unwrap_or(&stored.team), incoming)?;
+                        if let Some(run) = held(&self.runs).get_mut(&id) {
+                            run.pending_team = Some(resolved);
                         }
                     }
-                    // Switching Direct -> Custom: restore previously customized seats, or seed 1 worker from auto choices.
-                    (TeamMode::Direct, TeamMode::Custom) => {
-                        if kept.customized {
-                            team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..kept };
-                        } else {
-                            let auto_basis = TeamChoice { mode: Some(TeamMode::Auto), auto: Some(kept.auto.clone().unwrap_or_default()), ..kept.clone() };
-                            let mut seeded = self.seated(&auto_basis, 1);
-                            seeded.workers.truncate(1);
-                            team = TeamChoice { lead: kept.lead, access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..seeded };
-                        }
-                    }
-                    // Editing Custom seats directly: keep the person's seats and mark as customized.
-                    (TeamMode::Custom, TeamMode::Custom) => {
-                        team.mode = Some(TeamMode::Custom);
-                        team.auto = None;
-                        team.customized = true;
-                    }
-                    // Switching Custom -> Direct: preserve saved custom seats while allowing lead/access updates.
-                    (TeamMode::Custom, TeamMode::Direct) => {
-                        team = TeamChoice { lead: team.lead, access: team.access, mode: Some(TeamMode::Direct), auto: None, customized: true, ..kept };
-                    }
-                    // Switching Auto -> Direct or updating Direct seat/access.
-                    (TeamMode::Auto | TeamMode::Direct, TeamMode::Direct) => {
-                        team = TeamChoice { lead: team.lead, access: team.access, mode: Some(TeamMode::Direct), auto: None, ..kept };
+                    None => {
+                        let resolved = self.resolve_team_choice(&stored.team, incoming)?;
+                        self.commit_team_choice(&id, &stored, &resolved)?;
                     }
                 }
-                // Automatic teams and restored legacy rows (including older Custom rows saved with `workers: []`)
-                // must never block Access or mode edits; repair an empty worker list automatically outside Direct mode.
-                if next_mode != TeamMode::Direct {
-                    if team.auto.is_some() || kept_repairable {
-                        if team.workers.is_empty() {
-                            let fallback = self.seated(&team, 1).workers.into_iter().next().unwrap_or_else(|| team.lead.clone());
-                            team.workers.push(fallback);
-                        } else if team.workers.len() > Settings::MOST_WORKERS {
-                            team.workers.truncate(Settings::MOST_WORKERS);
-                        }
-                    }
-                    if team.workers.is_empty() || team.workers.len() > Settings::MOST_WORKERS {
-                        return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
-                    }
-                }
-                self.store.set_team(&id, &team)?;
-                if (prev_mode == TeamMode::Direct) != (next_mode == TeamMode::Direct) {
-                    self.store.clear_sessions(&id)?;
-                    held(&self.handoffs).remove(&id);
-                    held(&self.contexts).remove(&id);
-                } else if next_mode == TeamMode::Direct {
-                    // A Direct agent starts blank on another model, also one of the same CLI or one it was on before.
-                    // The sessions kept are dropped with the first message it gets there (`run`): until then they
-                    // stay those of the model it left, and put back on that one it goes on in them. Another effort
-                    // alone is no other model.
-                    let model = |(provider, model): (ProviderId, String)| format!("{}:{model}", provider.as_str());
-                    let now = model(self.seat_model(&team.lead));
-                    let left = left_model.unwrap_or_else(|| model(prev_model));
-                    self.store.set_left_model(&id, (left != now).then_some(left.as_str()))?;
-                }
+                drop(_edit);
                 let workstream = self.single_workstream(&id)?;
                 self.emit("workstream", &workstream);
                 answer(workstream)
@@ -1849,9 +1915,6 @@ impl Engine {
         let stored = self.store.workstream(workstream_id)?;
         let folder = self.store.folder(&stored.folder_id)?;
         let settings = self.settings()?;
-        let team = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
-        let review_rounds = settings.review_rounds;
-        let person = team::user_handle(&settings.user_name);
         let images = self.store.save_images(workstream_id, attachments)?;
 
         let mut runs = held(&self.runs);
@@ -1888,42 +1951,13 @@ impl Engine {
             None => {
                 let run_id = random_id(8);
                 let message = self.store.post(written(workstream_id, &run_id, body, images.clone()))?;
-                let folder_path = PathBuf::from(folder.path);
-                let context = Arc::new(Context {
-                    workstream_id: workstream_id.to_owned(),
-                    run_id: run_id.clone(),
-                    team_cwd: folder_path.clone(),
-                    folder: folder_path,
-                    worktree: None,
-                    team,
-                    team_mode: stored.team.resolved_mode(),
-                    access: stored.team.access,
-                    browser: settings.browser,
-                    review_rounds,
-                    review_cadence: settings.review_cadence,
-                    landing_mode: settings.landing_mode,
-                    copy_ignored: settings.copy_ignored,
-                    // A Direct agent works in the folder itself, and does there what git it is asked for.
-                    want_worktrees: settings.worktrees && stored.team.resolved_mode() != TeamMode::Direct,
-                    auto_new_topic: settings.auto_new_topic,
-                    auto_new_topic_direct: settings.auto_new_topic_direct,
-                    bring_chat_on_switch: settings.bring_chat_on_switch,
-                    was_waiting_question: stored.waiting == Some(Waiting::Question),
-                    session_boundary_seq: stored.session_boundary_seq,
-                    user_msg_seq: message.seq,
-                    workstream_name: stored.name,
-                    stored_branch: stored.branch,
-                    stored_base_branch: stored.base_branch,
-                    stored_base_commit: stored.base_commit,
-                    person,
-                    bridge: None,
-                });
+                let context = self.context(stored, PathBuf::from(folder.path), &settings, run_id.clone(), message.seq);
                 let steer = Arc::new(Notify::new());
                 let cancel = Arc::new(Notify::new());
                 let task = tokio::spawn(self.clone().run(context, body.to_owned(), images, steer.clone(), cancel.clone()));
                 runs.insert(
                     workstream_id.to_owned(),
-                    Run { id: run_id, task, waiting: Vec::new(), live: None, steered: Vec::new(), asked: HashMap::new(), steer, cancel },
+                    Run { id: run_id, task, waiting: Vec::new(), live: None, steered: Vec::new(), asked: HashMap::new(), steer, cancel, pending_team: None },
                 );
                 message
             }
@@ -1934,15 +1968,106 @@ impl Engine {
         Ok(message)
     }
 
+    /// What a run knows from its start: the team as it is now, and the settings it works by.
+    fn context(&self, stored: crate::store::StoredWorkstream, folder_path: PathBuf, settings: &Settings, run_id: String, user_msg_seq: i64) -> Arc<Context> {
+        let team = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
+        Arc::new(Context {
+            workstream_id: stored.id,
+            run_id,
+            team_cwd: folder_path.clone(),
+            folder: folder_path,
+            worktree: None,
+            team,
+            team_mode: stored.team.resolved_mode(),
+            access: stored.team.access,
+            browser: settings.browser.clone(),
+            review_rounds: settings.review_rounds,
+            review_cadence: settings.review_cadence,
+            landing_mode: settings.landing_mode,
+            copy_ignored: settings.copy_ignored.clone(),
+            // A Direct agent works in the folder itself, and does there what git it is asked for.
+            want_worktrees: settings.worktrees && stored.team.resolved_mode() != TeamMode::Direct,
+            auto_new_topic: settings.auto_new_topic,
+            auto_new_topic_direct: settings.auto_new_topic_direct,
+            bring_chat_on_switch: settings.bring_chat_on_switch,
+            was_waiting_question: stored.waiting == Some(Waiting::Question),
+            session_boundary_seq: stored.session_boundary_seq,
+            user_msg_seq,
+            workstream_name: stored.name,
+            stored_branch: stored.branch,
+            stored_base_branch: stored.base_branch,
+            stored_base_commit: stored.base_commit,
+            person: team::user_handle(&settings.user_name),
+            bridge: None,
+        })
+    }
+
+    /// Goes on with what the person wrote meanwhile as the team they chose while the last one worked. It is the
+    /// same run, with its seats, mode and access read anew. `land` puts up what the team before changed, as a run
+    /// that ended there would.
+    fn restart(
+        self: Arc<Self>,
+        before: Arc<Context>,
+        waiting: Vec<(String, Vec<MessageImage>)>,
+        land: bool,
+        steer: Arc<Notify>,
+        cancel: Arc<Notify>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let workstream_id = &before.workstream_id;
+            held(&self.bridge_grants).retain(|_, grant| &grant.context.workstream_id != workstream_id);
+            if let (true, Some(wt)) = (land, &before.worktree) {
+                self.finalize_run_landing(&before, wt).await;
+            }
+            let context = (|| -> Answer<Arc<Context>> {
+                let stored = self.store.workstream(workstream_id)?;
+                let folder = self.store.folder(&stored.folder_id)?;
+                let settings = self.settings()?;
+                // This part of the run starts at the first message of those it has not answered.
+                let written = self.store.messages(workstream_id)?.into_iter().rev().filter(|message| message.from == USER).nth(waiting.len().saturating_sub(1));
+                let user_msg_seq = written.map_or(before.user_msg_seq, |message| message.seq);
+                Ok(self.context(stored, PathBuf::from(folder.path), &settings, before.run_id.clone(), user_msg_seq))
+            })();
+            match context {
+                Ok(context) => {
+                    self.changed();
+                    let (bodies, images) = split_waiting(waiting);
+                    self.clone().run(context, bodies.join("\n\n"), images, steer, cancel).await;
+                }
+                Err(error) => {
+                    self.say_with_snapshot(&before, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
+                    let _ = self.finish(workstream_id);
+                    self.changed();
+                }
+            }
+        })
+    }
+
     /// Stops a workstream's team. `say` leaves a line in the chat where the work was cut off.
     async fn stop(&self, workstream_id: &str, say: bool) {
-        let Some(run) = held(&self.runs).remove(workstream_id) else { return };
+        let (mut run, lead_author) = {
+            let edit_lock = held(&self.team_locks).entry(workstream_id.to_owned()).or_default().clone();
+            let _edit = held(&edit_lock);
+            let Some(mut run) = held(&self.runs).remove(workstream_id) else { return };
+            let lead_author = if say {
+                self.store
+                    .workstream(workstream_id)
+                    .ok()
+                    .map(|stored| Author::from(&agents(&self.seated(&stored.team, 1), providers::agent_name).remove(0)))
+            } else {
+                None
+            };
+            if let Some(pending) = run.pending_team.take() {
+                self.apply_pending_team(workstream_id, pending);
+            }
+            (run, lead_author)
+        };
         run.cancel.notify_waiters();
         held(&self.bridge_grants).retain(|_, grant| grant.context.workstream_id != workstream_id);
         run.task.abort();
         // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle. Bound the wait so Stop
         // can never hang the interface even if a subprocess takes a moment to unwind.
-        let _ = tokio::time::timeout(Duration::from_secs(3), run.task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut run.task).await;
         let cleared: Vec<Activity> = {
             let mut activity = held(&self.activity);
             let mut removed = Vec::new();
@@ -1965,8 +2090,7 @@ impl Engine {
         for idle in cleared {
             self.emit("activity", &idle);
         }
-        if let (true, Ok(stored)) = (say, self.store.workstream(workstream_id)) {
-            let lead = agents(&self.seated(&stored.team, 1), providers::agent_name).remove(0);
+        if let Some(author) = lead_author {
             let draft = Draft {
                 workstream_id,
                 run_id: &run.id,
@@ -1977,7 +2101,7 @@ impl Engine {
                 body: team::STOPPED,
                 images: Vec::new(),
                 verdict: None,
-                author: Some(Author::from(&lead)),
+                author: Some(author),
             };
             if let Ok(message) = self.store.post(draft) {
                 self.emit("message", &message);
@@ -2010,18 +2134,27 @@ impl Engine {
         self.settings().is_ok_and(|settings| settings.queue_messages)
     }
 
-    /// Ends a run, unless the person wrote meanwhile: then that is what the lead reads next.
-    fn finish(&self, workstream_id: &str) -> Vec<(String, Vec<MessageImage>)> {
-        let mut runs = held(&self.runs);
-        let waiting = runs.get_mut(workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
+    /// Ends a run, unless the person wrote meanwhile: then that is what the lead reads next. A team the person chose
+    /// while it worked is the team from here on. `true` says there is such a team and more to read, so the run has to
+    /// go on as that team (`restart`).
+    fn finish(&self, workstream_id: &str) -> (Vec<(String, Vec<MessageImage>)>, bool) {
+        let edit_lock = held(&self.team_locks).entry(workstream_id.to_owned()).or_default().clone();
+        let _edit = held(&edit_lock);
+        let (waiting, pending, finished) = {
+            let mut runs = held(&self.runs);
+            let (waiting, pending) =
+                runs.get_mut(workstream_id).map(|run| (std::mem::take(&mut run.waiting), run.pending_team.take())).unwrap_or_default();
+            let finished = if waiting.is_empty() { runs.remove(workstream_id) } else { None };
+            (waiting, pending, finished)
+        };
         if waiting.is_empty() {
-            let finished = runs.remove(workstream_id);
-            drop(runs);
             held(&self.bridge_grants).retain(|_, grant| grant.context.workstream_id != workstream_id);
             let keep_run = finished.as_ref().map(|run| run.id.as_str());
             let _ = self.store.prune_steps(workstream_id, keep_run, 4_000);
         }
-        waiting
+        let changed = pending.is_some_and(|team| self.apply_pending_team(workstream_id, team));
+        let restart = changed && !waiting.is_empty();
+        (waiting, restart)
     }
 
     /// What the person wrote to a subagent since it last looked. With nothing there it stops listening: what is
@@ -2448,16 +2581,21 @@ impl Engine {
         }
         impl Drop for RunGuard {
             fn drop(&mut self) {
+                let edit_lock = held(&self.engine.team_locks).entry(self.workstream_id.clone()).or_default().clone();
+                let _edit = held(&edit_lock);
                 let removed = {
                     let mut runs = held(&self.engine.runs);
                     if runs.get(&self.workstream_id).is_some_and(|run| run.id == self.run_id) {
-                        runs.remove(&self.workstream_id);
-                        true
+                        runs.remove(&self.workstream_id)
                     } else {
-                        false
+                        None
                     }
                 };
-                if removed {
+                if let Some(mut run) = removed {
+                    if let Some(pending) = run.pending_team.take() {
+                        self.engine.apply_pending_team(&self.workstream_id, pending);
+                    }
+                    drop(_edit);
                     self.engine.changed();
                 }
             }
@@ -2577,10 +2715,11 @@ impl Engine {
                 LeadTurnResult::Cancelled => return,
                 LeadTurnResult::Delegated(tasks) => tasks,
                 LeadTurnResult::Error => {
-                    let waiting = self.finish(&context.workstream_id);
-                    if waiting.is_empty() {
-                        return self.changed();
-                    }
+                    let waiting = match self.finish(&context.workstream_id) {
+                        (waiting, _) if waiting.is_empty() => return self.changed(),
+                        (waiting, true) => return self.clone().restart(context.clone(), waiting, false, steer.clone(), cancel.clone()).await,
+                        (waiting, false) => waiting,
+                    };
                     self.changed();
                     let (bodies, next_images) = split_waiting(waiting);
                     original_request = bodies.join("\n\n");
@@ -2656,10 +2795,11 @@ impl Engine {
                             self.finalize_run_landing(&context, wt).await;
                         }
                     }
-                    let waiting = self.finish(&context.workstream_id);
-                    if waiting.is_empty() {
-                        return self.changed();
-                    }
+                    let waiting = match self.finish(&context.workstream_id) {
+                        (waiting, _) if waiting.is_empty() => return self.changed(),
+                        (waiting, true) => return self.clone().restart(context.clone(), waiting, !answer_waits, steer.clone(), cancel.clone()).await,
+                        (waiting, false) => waiting,
+                    };
                     self.changed();
                     let (bodies, next_images) = split_waiting(waiting);
                     original_request = bodies.join("\n\n");
@@ -2749,10 +2889,11 @@ impl Engine {
             }
 
             if completed.is_empty() {
-                let waiting = self.finish(&context.workstream_id);
-                if waiting.is_empty() {
-                    return self.changed();
-                }
+                let waiting = match self.finish(&context.workstream_id) {
+                    (waiting, _) if waiting.is_empty() => return self.changed(),
+                    (waiting, true) => return self.clone().restart(context.clone(), waiting, false, steer.clone(), cancel.clone()).await,
+                    (waiting, false) => waiting,
+                };
                 let (bodies, next_images) = split_waiting(waiting);
                 original_request = bodies.join("\n\n");
                 if let Some(wt) = &context.worktree {
@@ -4876,6 +5017,7 @@ mod tests {
                 asked: [("subagent-1".to_owned(), Vec::new())].into(),
                 steer: std::sync::Arc::new(tokio::sync::Notify::new()),
                 cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
+                pending_team: None,
             },
         );
 
@@ -4988,6 +5130,7 @@ mod tests {
                 asked: Default::default(),
                 steer: steer.clone(),
                 cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
+                pending_team: None,
             },
         );
         let woken = || async { tokio::time::timeout(std::time::Duration::from_millis(20), steer.notified()).await.is_ok() };
@@ -5002,7 +5145,7 @@ mod tests {
         assert!(!woken().await);
         assert!(engine.take_waiting(&id).is_empty());
         let left = engine.finish(&id);
-        assert_eq!(left.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["and then add a test"]);
+        assert_eq!(left.0.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["and then add a test"]);
     }
 
     #[tokio::test]
@@ -5065,7 +5208,7 @@ mod tests {
             "auto": {"lead": null, "workers": null, "reviewer": "grok", "speed": "thorough"},
         });
 
-        // While a run is active on the workstream, changing team settings is refused.
+        // While a run is active on the workstream, changing team settings queues it as pending without changing the active team.
         let task = tokio::spawn(async {});
         held(&engine.runs).insert(
             id.clone(),
@@ -5078,21 +5221,22 @@ mod tests {
                 asked: Default::default(),
                 steer: std::sync::Arc::new(tokio::sync::Notify::new()),
                 cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
+                pending_team: None,
             },
         );
-        let err = engine.call("workstreams.setTeam", &json!({"id": id, "team": next_team})).await.unwrap_err();
-        assert!(err.contains("Wait for the team to finish"), "unexpected error: {err}");
+        let queued = engine.call("workstreams.setTeam", &json!({"id": id, "team": next_team})).await.unwrap();
+        assert_eq!(queued["working"], true);
+        assert_eq!(queued["team"]["access"], "auto");
+        assert_eq!(queued["pendingTeam"]["access"], "full");
+        assert_eq!(queued["pendingTeam"]["auto"]["reviewer"], "grok");
+        assert_eq!(queued["pendingTeam"]["auto"]["speed"], "thorough");
 
-        // Once the run finishes via `finish()`, team settings can be changed again and the next snapshot reflects them.
-        assert!(engine.finish(&id).is_empty());
-        let updated = engine.call("workstreams.setTeam", &json!({"id": id, "team": next_team})).await.unwrap();
-        assert_eq!(updated["team"]["access"], "full");
-        assert_eq!(updated["team"]["auto"]["reviewer"], "grok");
-        assert_eq!(updated["team"]["auto"]["speed"], "thorough");
-
+        // Once the run finishes via `finish()`, the pending team is applied and `pendingTeam` clears.
+        assert!(engine.finish(&id).0.is_empty());
         let after = engine.call("snapshot", &json!({})).await.unwrap();
         let ws = after["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
         assert_eq!(ws["working"], false);
+        assert!(ws.get("pendingTeam").is_none());
         assert_eq!(ws["team"]["access"], "full");
         assert_eq!(ws["team"]["auto"]["reviewer"], "grok");
         assert_eq!(ws["team"]["auto"]["speed"], "thorough");
@@ -5137,35 +5281,199 @@ mod tests {
         assert_eq!(edited["team"]["auto"]["speed"], "thorough");
         assert_eq!(edited["team"]["auto"]["lead"], "codex");
 
-        // While the workstream has an active run, changing the team or access is refused.
+        // While the workstream has an active run, editing team/access succeeds as a pending team and applies when the run ends.
         let cancel = super::Arc::new(super::Notify::new());
         let wait = cancel.clone();
         let handle = tokio::spawn(async move { wait.notified().await });
         held(&engine.runs).insert(
             id.clone(),
-            super::Run { id: "run-1".to_owned(), task: handle, waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
+            super::Run { id: "run-1".to_owned(), task: handle, waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone(), pending_team: None },
         );
-        let refused = engine
-            .call(
-                "workstreams.setTeam",
-                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": null, "access": "read", "auto": {"lead": "codex", "workers": null, "reviewer": null, "speed": "fast"}}}),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(refused, "Wait for the team to finish before changing the team.");
-
-        // Once nobody is working, team & access edits succeed again immediately.
-        held(&engine.runs).remove(&id);
-        cancel.notify_waiters();
-        let allowed = engine
+        let queued = engine
             .call(
                 "workstreams.setTeam",
                 &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": null, "access": "read", "auto": {"lead": "codex", "workers": null, "reviewer": null, "speed": "fast"}}}),
             )
             .await
             .unwrap();
-        assert_eq!(allowed["team"]["access"], "read");
-        assert_eq!(allowed["team"]["auto"]["speed"], "fast");
+        assert_eq!(queued["team"]["access"], "full");
+        assert_eq!(queued["team"]["auto"]["speed"], "thorough");
+        assert_eq!(queued["pendingTeam"]["access"], "read");
+        assert_eq!(queued["pendingTeam"]["auto"]["speed"], "fast");
+
+        assert!(engine.finish(&id).0.is_empty());
+        cancel.notify_waiters();
+        let after = engine.call("snapshot", &json!({})).await.unwrap();
+        let ws = after["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
+        assert_eq!(ws["team"]["access"], "read");
+        assert_eq!(ws["team"]["auto"]["speed"], "fast");
+        assert!(ws.get("pendingTeam").is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_team_preserves_sessions_last_edit_wins_and_applies_on_finish_stop_and_invalid() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+        for provider in held(&engine.providers).iter_mut() {
+            provider.signed_in = true;
+        }
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+
+        // Seed a session, handoff, and context on the active Auto team.
+        let lead_provider: ProviderId = serde_json::from_value(snap["workstreams"][0]["team"]["agents"][0]["provider"].clone()).unwrap();
+        engine.store.set_session(&id, crate::model::LEAD, lead_provider, Some("sess-1"), "r1").unwrap();
+        held(&engine.handoffs).insert(id.clone(), "handoff".to_owned());
+        held(&engine.contexts).insert(
+            id.clone(),
+            super::KeptContext {
+                provider: lead_provider,
+                model: "default".to_owned(),
+                usage: crate::model::ContextUsage { used: 100, window: 200_000, cached: 0, compacting: false, has_session: true },
+            },
+        );
+
+        let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
+        let codex = json!({"provider": "codex", "model": "default", "effort": "default"});
+        let cancel = super::Arc::new(super::Notify::new());
+        let wait = cancel.clone();
+        held(&engine.runs).insert(
+            id.clone(),
+            super::Run { id: "r1".to_owned(), task: tokio::spawn(async move { wait.notified().await }), waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone(), pending_team: None },
+        );
+
+        // 1. Multiple edits during a run: Auto -> Custom (adds worker) -> Direct.
+        // Running team, sessions, handoff, and context must remain intact while the run is active.
+        let first = engine
+            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "auto", "auto": null, "mode": "custom"}}))
+            .await
+            .unwrap();
+        assert_eq!(first["team"]["mode"], "auto");
+        assert_eq!(first["pendingTeam"]["mode"], "custom");
+
+        let second = engine
+            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": dummy, "workers": [dummy, codex], "reviewer": null, "access": "full", "auto": null, "mode": "custom"}}))
+            .await
+            .unwrap();
+        assert_eq!(second["pendingTeam"]["agents"].as_array().unwrap().iter().filter(|a| a["role"] == "worker").count(), 2);
+
+        let third = engine
+            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": codex, "workers": [dummy, codex], "reviewer": null, "access": "read", "auto": null, "mode": "direct"}}))
+            .await
+            .unwrap();
+        assert_eq!(third["team"]["mode"], "auto");
+        assert_eq!(third["pendingTeam"]["mode"], "direct");
+        assert_eq!(third["pendingTeam"]["agents"][0]["provider"], "codex");
+        assert_eq!(third["pendingTeam"]["access"], "read");
+        assert!(engine.store.has_session(&id, crate::model::LEAD, lead_provider).unwrap());
+        assert!(held(&engine.handoffs).contains_key(&id));
+        assert!(held(&engine.contexts).contains_key(&id));
+
+        // 2. When the run ends, the last change wins, sessions/handoff/context clear for Direct, and workstream broadcasts.
+        assert!(engine.finish(&id).0.is_empty());
+        cancel.notify_waiters();
+        let ended = engine.call("snapshot", &json!({})).await.unwrap();
+        let ws_ended = ended["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
+        assert_eq!(ws_ended["working"], false);
+        assert_eq!(ws_ended["team"]["mode"], "direct");
+        assert_eq!(ws_ended["team"]["agents"][0]["provider"], "codex");
+        assert_eq!(ws_ended["team"]["access"], "read");
+        assert!(ws_ended.get("pendingTeam").is_none());
+        assert!(!engine.store.has_session(&id, crate::model::LEAD, lead_provider).unwrap());
+        assert!(!held(&engine.handoffs).contains_key(&id));
+        assert!(!held(&engine.contexts).contains_key(&id));
+        // Saved custom seats from edit 2 were preserved even through Direct!
+        assert_eq!(engine.store.workstream(&id).unwrap().team.workers.len(), 2);
+
+        // 3. Stop also applies the pending team (after posting STOPPED with the running team's lead).
+        let cancel2 = super::Arc::new(super::Notify::new());
+        let wait2 = cancel2.clone();
+        held(&engine.runs).insert(
+            id.clone(),
+            super::Run { id: "r2".to_owned(), task: tokio::spawn(async move { wait2.notified().await }), waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel2.clone(), pending_team: None },
+        );
+        engine
+            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "full", "auto": {"lead": "claude", "workers": null, "reviewer": null, "speed": "fast"}, "mode": "auto"}}))
+            .await
+            .unwrap();
+        engine.stop(&id, true).await;
+        let after_stop = engine.call("snapshot", &json!({})).await.unwrap();
+        let ws_stop = after_stop["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
+        assert_eq!(ws_stop["working"], false);
+        assert_eq!(ws_stop["team"]["mode"], "auto");
+        assert_eq!(ws_stop["team"]["access"], "full");
+        assert_eq!(ws_stop["team"]["auto"]["speed"], "fast");
+        assert!(ws_stop.get("pendingTeam").is_none());
+
+        // 4. An invalid pending team at finish keeps the old team and does not crash.
+        held(&engine.runs).insert(
+            id.clone(),
+            super::Run {
+                id: "r3".to_owned(),
+                task: tokio::spawn(async {}),
+                waiting: Vec::new(),
+                live: None,
+                steered: Vec::new(),
+                asked: Default::default(),
+                steer: super::Arc::new(super::Notify::new()),
+                cancel: super::Arc::new(super::Notify::new()),
+                pending_team: Some(TeamChoice {
+                    lead: crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
+                    workers: Vec::new(),
+                    reviewer: None,
+                    access: Access::Read,
+                    auto: None,
+                    mode: Some(crate::model::TeamMode::Custom),
+                    customized: true,
+                }),
+            },
+        );
+        assert!(engine.finish(&id).0.is_empty());
+        let after_invalid = engine.call("snapshot", &json!({})).await.unwrap();
+        let ws_invalid = after_invalid["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
+        assert_eq!(ws_invalid["working"], false);
+        assert_eq!(ws_invalid["team"]["mode"], "auto");
+        assert_eq!(ws_invalid["team"]["access"], "full");
+        assert!(ws_invalid.get("pendingTeam").is_none());
+
+        // 5. With a message queued, the run goes on: the pending team is applied, and `finish` says the run has to
+        // go on as that team.
+        assert_eq!(engine.call("settings.set", &json!({"queueMessages": true})).await.unwrap()["queueMessages"], true);
+        held(&engine.runs).insert(
+            id.clone(),
+            super::Run {
+                id: "r4".to_owned(),
+                task: tokio::spawn(async {}),
+                waiting: Vec::new(),
+                live: None,
+                steered: Vec::new(),
+                asked: Default::default(),
+                steer: super::Arc::new(super::Notify::new()),
+                cancel: super::Arc::new(super::Notify::new()),
+                pending_team: None,
+            },
+        );
+        engine.send(&id, "next task", &[]).unwrap();
+        engine
+            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": codex, "workers": [dummy], "reviewer": null, "access": "read", "auto": null, "mode": "direct"}}))
+            .await
+            .unwrap();
+        let (queued_waiting, restart) = engine.finish(&id);
+        assert_eq!(queued_waiting.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["next task"]);
+        assert!(restart);
+        assert!(held(&engine.runs).get(&id).is_some_and(|run| run.id == "r4" && run.pending_team.is_none()));
+        assert_eq!(engine.store.workstream(&id).unwrap().team.resolved_mode(), crate::model::TeamMode::Direct);
+
+        // Without a pending team, a queued message is read by the same team.
+        engine.send(&id, "one more", &[]).unwrap();
+        let (queued_waiting, restart) = engine.finish(&id);
+        assert_eq!(queued_waiting.len(), 1);
+        assert!(!restart);
     }
 
     #[tokio::test]
@@ -5318,7 +5626,7 @@ mod tests {
         let handle = tokio::spawn(async move { waiting.notified().await });
         held(&engine.runs).insert(
             ws2.clone(),
-            super::Run { id: "run-iso".to_owned(), task: handle, waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone() },
+            super::Run { id: "run-iso".to_owned(), task: handle, waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone(), pending_team: None },
         );
         let no_wt = engine.call("settings.set", &json!({"worktrees": false})).await.unwrap();
         assert_eq!(no_wt["worktrees"], false);

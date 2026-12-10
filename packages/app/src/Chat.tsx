@@ -358,6 +358,11 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         </Text>
         {showCopy ? <MessageCopyButton body={message.body} onKeepVisible={setKeepCopy} /> : null}
       </View> : (showCopy ? <MessageCopyButton body={message.body} onKeepVisible={setKeepCopy} floating /> : null)}
+      {message.images?.length ? (
+        <View style={[styles.thumbs, !!message.body && styles.thumbsBefore]}>
+          {message.images.map((image, index) => <MessageThumb key={`${image.path}-${index}`} image={image} onReadImage={onReadImage} onPreview={onPreviewImage} />)}
+        </View>
+      ) : null}
       {asked ? <>
         {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         <Markdown body={asked.ask} style={asked.before ? styles.askAfter : styles.ask} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />
@@ -368,11 +373,6 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
           {command ? <Text selectable={false} style={styles.command}>{mentioned(command.command)}</Text> : null}
           {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         </>)}
-      {message.images?.length ? (
-        <View style={[styles.thumbs, !!message.body && styles.thumbsAfter]}>
-          {message.images.map((image, index) => <MessageThumb key={`${image.path}-${index}`} image={image} onReadImage={onReadImage} onPreview={onPreviewImage} />)}
-        </View>
-      ) : null}
     </View>
   </View>;
 });
@@ -679,7 +679,7 @@ const useStyles = themed(colors => StyleSheet.create({
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
   thumbs: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
-  thumbsAfter: {marginTop: 8},
+  thumbsBefore: {marginBottom: 8},
   thumbPress: {borderRadius: 8},
   thumb: {width: 80, height: 80, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
