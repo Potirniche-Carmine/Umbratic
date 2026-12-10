@@ -3,6 +3,7 @@ import {Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, 
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
+import {SingleLineInput} from './Dialog';
 import {copyText, cursorStyle, fileUri, hoverProps, noFocusRing, secondaryProps, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu, suggestedImageName} from './ImageLightbox';
@@ -79,8 +80,31 @@ export function Pulse({size = 7, color, paused = false}: {size?: number; color?:
 }
 
 /**
- * The choices under a question an agent asked. Pressing one sends it as the person's answer. Once the person
- * has answered, by a choice or in their own words, the choices stay as they were asked, with the one taken marked.
+ * The last row under a question, an agent's or the one about a run's changes: the person's answer in their own
+ * words, sent as their message with Return or a press on the mark.
+ */
+function OtherChoice({onSend}: {onSend: (body: string) => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [text, setText] = useState('');
+  const body = text.trim();
+  const send = () => {
+    if (!body) return;
+    setText('');
+    onSend(body);
+  };
+  return <View style={[styles.choice, styles.choiceRule, styles.other]}>
+    <Hoverable accessibilityRole="button" accessibilityLabel="Send your own answer" disabled={!body} onPress={send} hitSlop={6} style={() => styles.otherMark}>
+      {({hovered}) => <CircleFill size={16} fill="transparent" stroke={body && hovered ? colors.text : colors.faint} strokeWidth={1.5} />}
+    </Hoverable>
+    <SingleLineInput value={text} onChangeText={setText} onSubmitEditing={send} placeholder="Other" accessibilityLabel="Other"
+      style={styles.otherBox} inputStyle={styles.otherField} />
+  </View>;
+}
+
+/**
+ * The choices under a question an agent asked. Pressing one sends it as the person's answer, and so does what they
+ * write under Other. Once the person has answered, by a choice or in their own words, the choices stay as they were
+ * asked, with the one taken marked.
  */
 function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string | null; onChoose?: (choice: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -121,11 +145,17 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
         </>}
       </Hoverable>;
     })}
+    {open && onChoose ? <OtherChoice onSend={onChoose} /> : null}
   </View>;
 }
 
-/** End-of-task landing choice card rendered directly below the run that produced branch changes. */
-function LandingCard({landing, onLand}: {landing: Landing; onLand?: (action: LandingAction) => Promise<unknown> | void}) {
+/**
+ * End-of-task landing choice card rendered directly below the run that produced branch changes. While it asks, what
+ * the person writes under Other goes to the lead as their message.
+ */
+function LandingCard({landing, onLand, onSend}: {
+  landing: Landing; onLand?: (action: LandingAction) => Promise<unknown> | void; onSend?: (body: string) => void;
+}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [busy, setBusy] = useState(false);
   const mounted = useRef(true);
@@ -181,6 +211,7 @@ function LandingCard({landing, onLand}: {landing: Landing; onLand?: (action: Lan
           </>}
         </Hoverable>;
       })}
+      {view.other && onSend && !busy ? <OtherChoice onSend={onSend} /> : null}
     </View>
   </View>;
 }
@@ -608,7 +639,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
         })}
         {landing && at === anchoredIndex ? (() => {
           const cardKey = `landing-${landing.runId}`;
-          const cardEl = <LandingCard key={cardKey} landing={landing} onLand={onLand} />;
+          const cardEl = <LandingCard key={cardKey} landing={landing} onLand={onLand} onSend={onSend} />;
           return shouldArrive(cardKey) ? <Arrive key={cardKey} fresh>{cardEl}</Arrive> : cardEl;
         })() : null}
       </View>)}
@@ -664,6 +695,11 @@ const useStyles = themed(colors => StyleSheet.create({
   choiceBadgeDim: {backgroundColor: colors.tag},
   choiceBadgeText: {fontSize: 11, lineHeight: 15, fontWeight: '600', color: colors.link},
   choiceDetail: {fontSize: 13, lineHeight: 19, color: colors.secondary},
+  // The row to write in: as tall as a choice of one line, its field bare.
+  other: {alignItems: 'center', paddingVertical: 10},
+  otherMark: {width: 16, height: 16, alignItems: 'center', justifyContent: 'center', flexShrink: 0},
+  otherBox: {flex: 1, height: 22, borderWidth: 0, borderRadius: 0, paddingHorizontal: 0, backgroundColor: 'transparent'},
+  otherField: {fontWeight: '500'},
   // A line down from the face of the message that set the team to work, with a node on it for each step.
   steps: {marginLeft: FACE / 2 - 0.5, paddingTop: 8, paddingLeft: GUTTER - FACE / 2 - 0.5, borderLeftWidth: 1, borderColor: colors.hairline},
   step: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, alignSelf: 'flex-start', maxWidth: '100%'},

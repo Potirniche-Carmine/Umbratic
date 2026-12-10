@@ -13,6 +13,8 @@ export type LandingView = {
   summary: string;
   error: string | null;
   options: LandingOption[];
+  /** Whether the card asks, so the person may answer in their own words instead: what they write goes to the lead. */
+  other: boolean;
 };
 
 export function formatDiffSummary(filesChanged: number, insertions: number, deletions: number): string {
@@ -49,7 +51,7 @@ export function landingView(landing: Landing): LandingView {
         label: 'Keep separate',
         detail: `Leave your project folder unchanged on branch ${landing.branch}`,
       });
-      return {heading: 'Where should these changes go?', summary, error: null, options};
+      return {heading: 'Where should these changes go?', summary, error: landing.error, options, other: true};
     }
 
     case 'appliedLocal': {
@@ -67,7 +69,7 @@ export function landingView(landing: Landing): LandingView {
           detail: `Upload ${landing.baseBranch} to ${landing.remoteLabel}`,
         });
       }
-      return {heading: null, summary, error: null, options};
+      return {heading: null, summary, error: null, options, other: false};
     }
 
     case 'appliedPushed':
@@ -75,6 +77,7 @@ export function landingView(landing: Landing): LandingView {
         heading: null,
         summary,
         error: null,
+        other: false,
         options: [
           {
             label: 'Applied and uploaded',
@@ -89,6 +92,7 @@ export function landingView(landing: Landing): LandingView {
         heading: null,
         summary,
         error: null,
+        other: false,
         options: [
           {
             label: 'Uploaded separate branch',
@@ -118,7 +122,7 @@ export function landingView(landing: Landing): LandingView {
           detail: `Upload ${landing.branch} to ${landing.remoteLabel}`,
         });
       }
-      return {heading: null, summary, error: null, options};
+      return {heading: null, summary, error: null, options, other: false};
     }
 
     case 'conflict': {
@@ -155,7 +159,7 @@ export function landingView(landing: Landing): LandingView {
               detail: `Leave your project folder unchanged on branch ${landing.branch}`,
             },
           ];
-      return {heading: null, summary, error: landing.error, options};
+      return {heading: null, summary, error: landing.error, options, other: true};
     }
 
     case 'pushBlocked':
@@ -163,6 +167,7 @@ export function landingView(landing: Landing): LandingView {
         heading: null,
         summary,
         error: landing.error,
+        other: true,
         options: [
           {
             action: 'pushBranch',

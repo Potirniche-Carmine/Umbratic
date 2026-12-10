@@ -337,6 +337,13 @@ pub async fn inspect_repo(paths: &Paths, folder: &Path) -> Result<Option<RepoInf
     }))
 }
 
+/// The branch the person's folder is on, or none when it is on no branch.
+pub async fn folder_branch(paths: &Paths, repo_root: &Path) -> Option<String> {
+    let out = paths.git(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await.ok()?;
+    let branch = out.stdout.trim();
+    (out.success && !branch.is_empty()).then(|| branch.to_owned())
+}
+
 async fn detect_remote_name(paths: &Paths, root: &Path, branch: Option<&str>) -> Result<Option<String>, String> {
     if let Some(branch) = branch {
         let key = format!("branch.{branch}.remote");
@@ -501,6 +508,12 @@ pub async fn ensure_team_worktree(
         return Ok(None);
     };
     let t_dir = team_dir(data_dir, ws_id);
+    // The team's changes are for the branch the folder is on now, whichever it was on when the workstream began. A
+    // folder on no branch keeps the one remembered.
+    let base_branch = match stored_base_branch {
+        Some(stored) if info.detached => stored.to_owned(),
+        _ => info.base_branch.clone(),
+    };
 
     if t_dir.exists() && is_git_worktree(paths, &t_dir).await {
         if let Some(branch) = stored_branch {
@@ -512,14 +525,18 @@ pub async fn ensure_team_worktree(
                         return Err(git_err("Could not switch the workstream workspace to its branch", &checkout));
                     }
                 }
+                let base_commit = stored_base_commit.unwrap_or(&info.base_commit).to_owned();
+                if stored_base_branch != Some(base_branch.as_str()) {
+                    store.set_workstream_git(ws_id, branch, &base_branch, &base_commit)?;
+                }
                 let run_base_commit = rev_parse(paths, &t_dir, "HEAD").await?;
                 return Ok(Some(ActiveWorktree {
                     repo_root: info.root,
                     rel_prefix: info.rel_prefix,
                     team_dir: t_dir,
                     branch: branch.to_owned(),
-                    base_branch: stored_base_branch.unwrap_or(&info.base_branch).to_owned(),
-                    base_commit: stored_base_commit.unwrap_or(&info.base_commit).to_owned(),
+                    base_branch,
+                    base_commit,
                     run_base_commit,
                 }));
             }
@@ -542,11 +559,7 @@ pub async fn ensure_team_worktree(
         if !added.success {
             return Err(git_err("Could not prepare the workstream workspace", &added));
         }
-        (
-            branch,
-            stored_base_branch.unwrap_or(&info.base_branch).to_owned(),
-            stored_base_commit.unwrap_or(&info.base_commit).to_owned(),
-        )
+        (branch, base_branch, stored_base_commit.unwrap_or(&info.base_commit).to_owned())
     } else {
         let branch = allocate_branch(paths, &info.root, ws_name, ws_id).await?;
         let added = paths
@@ -1386,8 +1399,24 @@ async fn local_files_in_the_way(paths: &Paths, repo_root: &Path, base_ref: &str,
     Ok(standing)
 }
 
-/// Applies the workstream branch (`branch`) into the user's starting branch (`base_branch`) inside `repo_root`,
-/// never leaving conflict markers in `repo_root` on failure.
+/// The card to show in place of acting on `current`, when the person's folder is on another branch than the one the
+/// card names: it asks again, naming the branch the folder is on.
+pub async fn moved(paths: &Paths, repo_root: &Path, current: &Landing) -> Option<Landing> {
+    let now = folder_branch(paths, repo_root).await?;
+    (now != current.base_branch).then(|| asked_again(current, now))
+}
+
+fn asked_again(current: &Landing, now: String) -> Landing {
+    Landing {
+        status: LandingStatus::Ready,
+        error: Some(format!("Your folder is on {now} now, not on {}.", current.base_branch)),
+        base_branch: now,
+        ..current.clone()
+    }
+}
+
+/// Applies the workstream branch (`branch`) to the branch the person's folder is on (`base_branch`) inside
+/// `repo_root`, never switching the folder to another branch and never leaving conflict markers in it on failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_to_base(
     paths: &Paths,
@@ -1399,6 +1428,14 @@ pub async fn apply_to_base(
     copy_ignored: &[String],
     mut current: Landing,
 ) -> Result<Landing, String> {
+    let Some(now) = folder_branch(paths, repo_root).await else {
+        current.status = LandingStatus::Conflict;
+        current.error = Some("Your folder is not on a branch right now. Switch it to a branch, then try Apply again.".to_owned());
+        return Ok(current);
+    };
+    if now != base_branch {
+        return Ok(asked_again(&current, now));
+    }
     current.remote_label = live_remote_label(paths, repo_root, Some(base_branch)).await;
     if is_git_worktree(paths, team_dir).await {
         snapshot_seat(paths, team_dir, None, "umbratic: final edits", copy_ignored).await?;
@@ -1416,25 +1453,6 @@ pub async fn apply_to_base(
         current.status = LandingStatus::Conflict;
         current.error = Some("Your folder has unsaved changes. Save or undo them first, then try Apply again.".to_owned());
         return Ok(current);
-    }
-
-    let sym = paths.git(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
-    if !sym.success || sym.stdout.trim().is_empty() {
-        current.status = LandingStatus::Conflict;
-        current.error = Some(format!(
-            "Your folder is not on a branch right now. Switch back to {base_branch} in your folder, then try Apply again."
-        ));
-        return Ok(current);
-    }
-    if sym.stdout.trim() != base_branch {
-        let checkout = paths.git(repo_root, &["checkout", "--no-overwrite-ignore", base_branch]).await?;
-        if !checkout.success {
-            current.status = LandingStatus::Conflict;
-            current.error = Some(format!(
-                "Could not switch your folder to {base_branch}. Make sure no uncommitted files block switching branches, then try again."
-            ));
-            return Ok(current);
-        }
     }
 
     let branch_ref = format!("refs/heads/{branch}");
@@ -1894,6 +1912,25 @@ mod tests {
         assert_eq!(detached.status, LandingStatus::Conflict);
         assert!(detached.error.as_deref().unwrap().contains("not on a branch"));
 
+        // A folder on another branch than the card names is asked about again, with that branch named: nothing is
+        // applied, and the folder stays on the branch it is on.
+        assert!(paths.git(&repo, &["checkout", "-b", "feature/next", "main"]).await.unwrap().success);
+        let asked = apply_to_base(&paths, &repo, &wt.team_dir, "Feature", &wt.branch, &wt.base_branch, &[".env".into()], summary.clone())
+            .await
+            .unwrap();
+        assert_eq!((asked.status, asked.base_branch.as_str()), (LandingStatus::Ready, "feature/next"));
+        assert_eq!(asked.error.as_deref(), Some("Your folder is on feature/next now, not on main."));
+        assert!(!repo.join("added.txt").exists());
+        assert_eq!(folder_branch(&paths, &repo).await.as_deref(), Some("feature/next"));
+
+        // Applied to the branch the folder is on, which it stays on: main is left as it was.
+        let applied = apply_to_base(&paths, &repo, &wt.team_dir, "Feature", &wt.branch, "feature/next", &[".env".into()], asked).await.unwrap();
+        assert_eq!(applied.status, LandingStatus::AppliedLocal);
+        assert_eq!(applied.error, None);
+        assert_eq!(std::fs::read_to_string(repo.join("added.txt")).unwrap(), "one\ntwo\n");
+        assert_eq!(folder_branch(&paths, &repo).await.as_deref(), Some("feature/next"));
+        assert!(!paths.git(&repo, &["cat-file", "-e", "main:added.txt"]).await.unwrap().success);
+
         // Switch back to main and apply cleanly (fast-forward).
         assert!(paths.git(&repo, &["checkout", "main"]).await.unwrap().success);
         let applied = apply_to_base(&paths, &repo, &wt.team_dir, "Feature", &wt.branch, &wt.base_branch, &[".env".into()], summary.clone())
@@ -1902,6 +1939,25 @@ mod tests {
         assert_eq!(applied.status, LandingStatus::AppliedLocal);
         assert_eq!(applied.error, None);
         assert_eq!(std::fs::read_to_string(repo.join("added.txt")).unwrap(), "one\ntwo\n");
+
+        // The next run is for the branch the folder is on then, and the workstream remembers it.
+        let again = |stored: crate::store::StoredWorkstream| {
+            let (paths, store, data, repo, ws) = (&paths, &store, &data, &repo, &ws);
+            async move {
+                let (branch, base_branch, base_commit) = (stored.branch.as_deref(), stored.base_branch.as_deref(), stored.base_commit.as_deref());
+                ensure_team_worktree(paths, store, data, repo, ws, "Feature", branch, base_branch, base_commit, Access::Auto, &[".env".into()])
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        assert_eq!(store.workstream(&ws).unwrap().base_branch.as_deref(), Some("main"));
+        assert!(paths.git(&repo, &["checkout", "feature/next"]).await.unwrap().success);
+        assert_eq!(again(store.workstream(&ws).unwrap()).await.base_branch, "feature/next");
+        assert_eq!(store.workstream(&ws).unwrap().base_branch.as_deref(), Some("feature/next"));
+        // A folder on no branch keeps the one remembered.
+        assert!(paths.git(&repo, &["checkout", "--detach", "HEAD"]).await.unwrap().success);
+        assert_eq!(again(store.workstream(&ws).unwrap()).await.base_branch, "feature/next");
     }
 
     #[cfg(unix)]

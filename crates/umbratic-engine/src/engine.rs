@@ -2119,7 +2119,8 @@ impl Engine {
             Some(landing) => Some(landing),
             None => match (stored.branch.as_deref(), stored.base_branch.as_deref(), stored.base_commit.as_deref()) {
                 (Some(branch), Some(base_branch), Some(base_commit)) => {
-                    worktrees::landing_summary(paths, &repo_root, branch, base_branch, base_commit, "").await?
+                    let now = worktrees::folder_branch(paths, &repo_root).await;
+                    worktrees::landing_summary(paths, &repo_root, branch, now.as_deref().unwrap_or(base_branch), base_commit, "").await?
                 }
                 _ => None,
             },
@@ -2184,24 +2185,31 @@ impl Engine {
                     Ok(None)
                 }
                 LandingAction::ResolveConflicts => {
-                    match worktrees::prepare_conflict_resolution(paths, &team_dir, &repo_root, &landing.base_branch, &settings.copy_ignored).await? {
-                        worktrees::ConflictPrep::Clean => {
-                            let branch = landing.branch.clone();
-                            let base_branch = landing.base_branch.clone();
-                            landing = worktrees::apply_to_base(
-                                paths,
-                                &repo_root,
-                                &team_dir,
-                                &stored.name,
-                                &branch,
-                                &base_branch,
-                                &settings.copy_ignored,
-                                landing,
-                            )
-                            .await?;
-                            Ok(None)
+                    // A folder that has moved to another branch is asked about again, before anything of the
+                    // branch the card named is merged into the team's work.
+                    if let Some(asked) = worktrees::moved(paths, &repo_root, &landing).await {
+                        landing = asked;
+                        Ok(None)
+                    } else {
+                        match worktrees::prepare_conflict_resolution(paths, &team_dir, &repo_root, &landing.base_branch, &settings.copy_ignored).await? {
+                            worktrees::ConflictPrep::Clean => {
+                                let branch = landing.branch.clone();
+                                let base_branch = landing.base_branch.clone();
+                                landing = worktrees::apply_to_base(
+                                    paths,
+                                    &repo_root,
+                                    &team_dir,
+                                    &stored.name,
+                                    &branch,
+                                    &base_branch,
+                                    &settings.copy_ignored,
+                                    landing,
+                                )
+                                .await?;
+                                Ok(None)
+                            }
+                            worktrees::ConflictPrep::NeedsTeam { files } => Ok(Some((files, landing.base_branch.clone()))),
                         }
-                        worktrees::ConflictPrep::NeedsTeam { files } => Ok(Some((files, landing.base_branch.clone()))),
                     }
                 }
             }
@@ -2220,6 +2228,10 @@ impl Engine {
             return self.single_workstream(id);
         }
 
+        // The branch of the folder the changes are for is kept with them: it may be another than the last run's.
+        if stored.base_branch.as_deref() != Some(landing.base_branch.as_str()) {
+            self.store.set_workstream_git(id, &landing.branch, &landing.base_branch, stored.base_commit.as_deref().unwrap_or_default())?;
+        }
         self.store.set_workstream_landing(id, Some(&landing))?;
         let workstream = self.single_workstream(id)?;
         self.emit("workstream", &workstream);
@@ -4869,6 +4881,73 @@ mod tests {
         assert!(engine.asked(&id, "r1", "subagent-1").is_empty());
         assert_eq!(engine.send(&id, "@subagent-1 and add a test", &[]).unwrap().to, ["lead"]);
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 3);
+    }
+
+    /// A workstream's changes are for the branch its folder is on. Found on another than the card names, the folder
+    /// is asked about again with that branch named, and applying leaves it on that branch.
+    #[tokio::test]
+    async fn changes_go_to_the_branch_the_folder_is_on() {
+        use crate::model::{Landing, LandingStatus};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::start(&scratch.path().join("data"), false).unwrap();
+        engine.ready().await;
+        let paths = engine.paths();
+        let git = |args: &'static [&'static str]| {
+            let project = &project;
+            async move {
+                let out = paths.git(project, args).await.unwrap();
+                assert!(out.success, "git {args:?}: {}", out.stderr);
+                out.stdout.trim().to_owned()
+            }
+        };
+        git(&["init", "-b", "main"]).await;
+        git(&["config", "user.name", "Tester"]).await;
+        git(&["config", "user.email", "tester@example.com"]).await;
+        git(&["config", "core.autocrlf", "false"]).await;
+        std::fs::write(project.join("notes.txt"), "Notes\n").unwrap();
+        git(&["add", "."]).await;
+        git(&["commit", "--no-verify", "-m", "initial"]).await;
+        let main = git(&["rev-parse", "main"]).await;
+        // The team's work on its own branch, and the folder since moved from main to a branch of the person's.
+        git(&["checkout", "-b", "umbratic/default"]).await;
+        std::fs::write(project.join("notes.txt"), "Notes\nhello\n").unwrap();
+        git(&["commit", "--no-verify", "-am", "work"]).await;
+        git(&["checkout", "-b", "feature/next", "main"]).await;
+
+        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+        engine.store.set_workstream_git(&id, "umbratic/default", "main", &main).unwrap();
+        let landing = Landing {
+            status: LandingStatus::Ready,
+            run_id: "r1".to_owned(),
+            branch: "umbratic/default".to_owned(),
+            base_branch: "main".to_owned(),
+            remote_label: None,
+            files_changed: 1,
+            insertions: 1,
+            deletions: 0,
+            error: None,
+        };
+        engine.store.set_workstream_landing(&id, Some(&landing)).unwrap();
+
+        let asked = engine.call("workstreams.land", &json!({"id": id, "action": "apply"})).await.unwrap();
+        assert_eq!(asked["landing"]["status"], "ready");
+        assert_eq!(asked["landing"]["baseBranch"], "feature/next");
+        assert_eq!(asked["landing"]["error"], "Your folder is on feature/next now, not on main.");
+        assert_eq!(std::fs::read_to_string(project.join("notes.txt")).unwrap(), "Notes\n");
+
+        let applied = engine.call("workstreams.land", &json!({"id": id, "action": "apply"})).await.unwrap();
+        assert_eq!(applied["landing"]["status"], "appliedLocal");
+        assert_eq!(applied["landing"]["baseBranch"], "feature/next");
+        assert_eq!(applied["landing"]["error"], Value::Null);
+        assert_eq!(std::fs::read_to_string(project.join("notes.txt")).unwrap(), "Notes\nhello\n");
+        assert_eq!(git(&["symbolic-ref", "--short", "HEAD"]).await, "feature/next");
+        assert_eq!(git(&["rev-parse", "main"]).await, main);
+        assert_eq!(engine.store.workstream(&id).unwrap().base_branch.as_deref(), Some("feature/next"));
     }
 
     /// With messages queued, what is written during a run wakes nobody and is not taken by the work under way: it is

@@ -57,6 +57,22 @@ test('ready state puts Apply to your folder first as Recommended, Apply and uplo
   );
 });
 
+test('the branch named is the one the folder is on, and a card that asks takes an answer in their own words', () => {
+  const ready = landingView({...base, status: 'ready', baseBranch: 'feature/next'});
+  assert.equal(ready.options[0].detail, 'Update feature/next in your project folder');
+  assert.equal(ready.error, null);
+  // Asked again, once the folder was found on another branch than the card named.
+  const moved = landingView({...base, status: 'ready', baseBranch: 'feature/next', error: 'Your folder is on feature/next now, not on main.'});
+  assert.equal(moved.error, 'Your folder is on feature/next now, not on main.');
+  assert.equal(moved.heading, 'Where should these changes go?');
+
+  const asks = status => landingView({...base, status, error: status === 'ready' ? null : 'Could not apply cleanly.'}).other;
+  assert.deepEqual(
+    ['ready', 'conflict', 'pushBlocked', 'appliedLocal', 'appliedPushed', 'keptSeparate', 'branchPushed'].map(asks),
+    [true, true, true, false, false, false, false],
+  );
+});
+
 test('appliedLocal keeps Applied checked and offers one-click Upload only when a remote exists', () => {
   const withRemote = landingView({...base, status: 'appliedLocal'});
   assert.equal(withRemote.options[0].taken, true);
