@@ -28,8 +28,8 @@
     <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>windowsapp.lib;CoreMessaging.lib;shlwapi.lib;ole32.lib;shell32.lib;advapi32.lib;dwmapi.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
     <Manifest><AdditionalManifestFiles>Application.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles></Manifest>
   </ItemDefinitionGroup>
-  <ItemGroup><ClCompile Include="AutolinkedNativeModules.g.cpp"/><ClCompile Include="Main.cpp"/><ClCompile Include="UmbraticModule.cpp"/><ClCompile Include="UmbraticUpdater.cpp"/></ItemGroup>
-  <ItemGroup><ClInclude Include="pch.h"/><ClInclude Include="UmbraticModule.h"/><ClInclude Include="UmbraticVersion.h"/><ClInclude Include="UpdatePolicy.h"/></ItemGroup>
+  <ItemGroup><ClCompile Include="AutolinkedNativeModules.g.cpp"/><ClCompile Include="Main.cpp"/><ClCompile Include="Selection.cpp"/><ClCompile Include="UmbraticModule.cpp"/><ClCompile Include="UmbraticUpdater.cpp"/></ItemGroup>
+  <ItemGroup><ClInclude Include="pch.h"/><ClInclude Include="Selection.h"/><ClInclude Include="UmbraticModule.h"/><ClInclude Include="UmbraticVersion.h"/><ClInclude Include="UpdatePolicy.h"/></ItemGroup>
   <ItemGroup><ResourceCompile Include="Umbratic.rc"/></ItemGroup>
   <ItemGroup><Content Include="Bundle\**\*"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory><DeploymentContent>true</DeploymentContent></Content></ItemGroup>
   <ItemGroup><Content Include="Updater\**\*"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory><DeploymentContent>true</DeploymentContent></Content></ItemGroup>

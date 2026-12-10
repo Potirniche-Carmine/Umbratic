@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "UmbraticModule.h"
+#include "Selection.h"
 #include "UmbraticVersion.h"
 #include "AutolinkedNativeModules.g.h"
 #include <cmath>
@@ -686,6 +687,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     umbratic::windows::ApplyAppearance(appearance);
     islandSurface.Children().Append(root);
     island.Content(islandSurface);
+    umbratic::windows::AttachSelection(islandSurface);
     // Size the XAML Island window before LoadInstance so React Native's DeviceInfo reads real non-zero dimensions.
     LayoutIsland(window);
     XamlUIService::SetXamlRoot(host.InstanceSettings().Properties(), islandSurface.XamlRoot());
@@ -725,7 +727,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     MSG message{};
     auto native2 = island.as<IDesktopWindowXamlSourceNative2>();
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-      if (umbratic::windows::HandleShortcut(message) || umbratic::windows::HandlePaste(message)) continue;
+      if (umbratic::windows::HandleCopy(message) || umbratic::windows::HandleShortcut(message) || umbratic::windows::HandlePaste(message)) continue;
       BOOL handled{};
       native2->PreTranslateMessage(&message, &handled);
       if (!handled) { TranslateMessage(&message); DispatchMessageW(&message); }
@@ -736,6 +738,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     // Signal the engine to exit first so its shutdown overlaps with XAML and JS teardown.
     SignalEngineShutdown();
+    umbratic::windows::DetachSelection();
     appearanceRoot = nullptr;
     selectionBrush = nullptr;
     island.Content(nullptr);

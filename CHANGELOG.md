@@ -9,6 +9,7 @@
 - A lead on Claude Code that has workers hands work to them, where you can follow each one in the **Team** panel, instead of to Claude Code's own sub-agents, whose work Umbratic could not show.
 - In an agent's log in the **Team** panel, a command is one line. Click it for the start of the command and the end of what it printed, click it again for all of both, and once more to fold it away.
 - A long file opened from the chat scrolls steadily: with **Wrap** on, the scroll bar no longer moves up and down as lines come into view, and with **Wrap** off the sideways scroll bar keeps its size.
+- On Windows, a drag that starts in a message's text no longer stops at the end of its paragraph: it carries on through the code blocks and tables after it and into the next messages, and back again as you move back up. The same goes for the steps of an agent's log in the **Team** panel. Drag past the top or bottom of the chat and it scrolls on. <kbd>Ctrl</kbd><kbd>C</kbd> copies all of it from top to bottom, each block on a line of its own, a right-click on it offers **Copy**, and a click anywhere clears it.
 
 ## [0.1.0](docs/releases/0.1.0.md)
 
