@@ -94,11 +94,11 @@ test('does not call incomplete or malformed payloads up to date', () => {
 
 test('requests the public list of releases without credentials and takes the highest published version', async () => {
   let calls = 0;
-  // In no particular order, as releases tagged on one commit come: the highest published version wins, whatever GitHub calls latest.
+  // In no particular order: the highest published version wins, whatever GitHub calls latest.
   const listed = [release('v1.1.0'), release('v1.3.0'), release('v1.2.0'), release('v2.0.0', {draft: true}), release('v1.9.0', {prerelease: true}), release('v1.4.0-rc.1'), release('nightly')];
   const result = await checkForUpdates(build, {fetch: async (url, options) => {
     calls++;
-    assert.equal(url, 'https://api.github.com/repos/Potirniche-Carmine/umbratic-releases/releases?per_page=100');
+    assert.equal(url, 'https://api.github.com/repos/Potirniche-Carmine/Umbratic/releases?per_page=100');
     assert.equal(url, releasesEndpoint);
     assert.equal(options.headers.Accept, 'application/vnd.github+json');
     assert.equal(options.headers['User-Agent'], 'Umbratic');

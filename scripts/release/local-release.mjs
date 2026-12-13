@@ -7,9 +7,8 @@ import {fileURLToPath} from 'node:url';
 import {packageNames, releaseAssetNames} from './release.mjs';
 import {checkVersion, repositoryRoot, validateVersion} from './version.mjs';
 
-// The downloads are GitHub Releases of a public repository apart from the private source, tagged vX.Y.Z; nothing
-// else is pushed there.
-export const distributionRepository = 'Potirniche-Carmine/umbratic-releases';
+// Releases are GitHub Releases of the source repository itself, tagged vX.Y.Z.
+export const distributionRepository = 'Potirniche-Carmine/Umbratic';
 const architectures = ['arm64', 'x64'];
 const defaultNotaryProfile = 'Umbratic';
 const fallbackNotaryProfiles = ['Umbratic', 'Relua'];
@@ -194,11 +193,11 @@ export function release(options, dependencies = {}) {
     }
 
     if (!existing) {
-      // The draft names the commit it was built from, which the other computer checks out: GitHub must already have it.
-      assert.ok(git(['branch', '--remotes', '--contains', commit]), `Push ${branch} first: ${tag} is built from commit ${commit.slice(0, 7)}, which GitHub does not have yet.`);
+      // Publishing creates the tag at this commit, so GitHub must already have it.
+      assert.ok(git(['branch', '--remotes', '--contains', commit]), `Push ${branch} first: GitHub tags ${tag} at commit ${commit.slice(0, 7)}, which it does not have yet.`);
       const body = join(staging, 'notes.md');
       writeFileSync(body, `${readFileSync(notesFile, 'utf8').trimEnd()}\n\n<!-- umbratic-source: ${commit} -->\n`);
-      gh(['release', 'create', tag, '--draft', '--title', `Umbratic ${tag}`, '--notes-file', body]);
+      gh(['release', 'create', tag, '--draft', '--target', commit, '--title', `Umbratic ${tag}`, '--notes-file', body]);
     }
     log(`Uploading ${packages.length} files to the ${tag} draft…`);
     gh(['release', 'upload', tag, ...packages.map(item => item.file), '--clobber']);

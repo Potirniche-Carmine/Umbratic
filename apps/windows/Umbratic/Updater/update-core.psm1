@@ -195,7 +195,7 @@ function Get-ReleaseSelection($Release, [string]$Tag, [string]$Architecture) {
     $name = "Umbratic-windows-$Architecture.zip"
     $assets = @($Release.assets | Where-Object { $_.name -ceq $name -and $_.state -ceq 'uploaded' })
     if ($assets.Count -ne 1 -or [long]$assets[0].size -le 0 -or [long]$assets[0].size -gt 536870912) { throw 'A valid update download is not available for this computer.' }
-    $base = 'https://github.com/Potirniche-Carmine/umbratic-releases/releases/download/' + [Uri]::EscapeDataString($Tag) + '/'
+    $base = 'https://github.com/Potirniche-Carmine/Umbratic/releases/download/' + [Uri]::EscapeDataString($Tag) + '/'
     if ($assets[0].browser_download_url -cne ($base + $name)) { throw 'The update download address is invalid.' }
     $digest = $null
     if ($assets[0].digest) {

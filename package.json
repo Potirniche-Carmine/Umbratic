@@ -3,7 +3,7 @@
   "version": "0.1.1",
   "description": "A team of coding agents in one chat: a lead, workers and a reviewer, run through the Claude Code, Codex, Antigravity and Grok Build CLIs.",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/Potirniche-Carmine/Umbratic.git"

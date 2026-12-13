@@ -1,63 +1,21 @@
-Umbratic Proprietary Software License
+MIT License
 
-Copyright (c) 2026 the Umbratic rights holders. All rights reserved, except for
-rights expressly granted below or under applicable third-party licenses.
-Umbratic is a product name; it does not identify a separate incorporated entity.
+Copyright (c) 2026 Umbratic contributors
 
-1. Free application use
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-The rights holders grant you a non-exclusive, worldwide, royalty-free license
-to install and run official Umbratic application binaries for lawful personal,
-educational, nonprofit, and commercial purposes. You may keep backup copies
-and deploy unmodified official binaries within your organization. No purchase
-is required to use the application.
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-2. Ownership and restrictions
-
-The application and original proprietary source code remain the property of
-their respective rights holders. Except as permitted by this license, a
-separate written permission, applicable law, or the licenses described in
-section 3, you may not copy or modify source code, create derivative works,
-redistribute or sell the application, sublicense it, or reverse engineer,
-decompile, or disassemble it. Receiving access to source code does not grant
-a right to use, modify, or distribute that source code. You may link others
-to the official download location. This license grants no trademark rights.
-
-3. Other licenses and existing rights
-
-This license does not revoke or restrict permissions previously granted
-under another license. Components covered by separate licenses remain
-governed by those licenses and their accompanying notices, which take
-precedence for those components. Required notices must accompany their
-distribution. Rights that applicable law does not allow to be restricted
-are unaffected.
-
-4. Your content, other software and optional services
-
-You retain ownership of your code, files, messages, and other content. This
-license grants the rights holders no ownership of it. The command-line tools
-that Umbratic runs for you are provided by their makers under their own
-terms; this license covers none of them. Optional paid plans and services
-are separate from this free application license and require their own agreed
-terms. A payment does not transfer source-code ownership or grant additional
-redistribution rights.
-
-5. Warranty and liability
-
-To the extent permitted by applicable law, the software is provided as is,
-without warranties of merchantability, fitness for a particular purpose, or
-noninfringement. No promise is made that it is error-free or suitable for a
-particular workflow. Keep backups of important work. To the extent permitted
-by law, the rights holders are not liable for indirect or consequential
-losses arising from its use. Nothing excludes liability or consumer rights
-that cannot lawfully be excluded, or overrides an express paid-service
-commitment agreed separately.
-
-6. Breach and versions
-
-If you materially breach this license, your rights under this license may
-be terminated to the extent permitted by law. Termination does not remove
-independent rights under section 3. The license supplied with a version
-applies to that version; later terms do not retroactively remove rights
-already granted. No future features, updates, or paid services are promised
-by this license.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

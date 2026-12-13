@@ -112,7 +112,7 @@ test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leaka
     const cargoPath = join(dir, 'crates/umbratic-engine/Cargo.toml');
     writeFileSync(cargoPath, readFileSync(cargoPath, 'utf8') + '\nreqwest = "0.12"\n');
     const updatesPath = join(dir, 'packages/app/src/updates.ts');
-    writeFileSync(updatesPath, readFileSync(updatesPath, 'utf8').replace('Potirniche-Carmine/umbratic-releases', 'Potirniche-Carmine/Umbratic'));
+    writeFileSync(updatesPath, readFileSync(updatesPath, 'utf8').replace('Potirniche-Carmine/Umbratic', 'Potirniche-Carmine/umbratic-releases'));
 
     const worktreesPath = join(dir, 'crates/umbratic-engine/src/worktrees.rs');
     writeFileSync(
@@ -125,7 +125,7 @@ test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leaka
     assert.ok(errors.some(msg => msg.includes('worktree prune')), errors.join('\n'));
     assert.ok(errors.some(msg => msg.includes('127.0.0.1')), errors.join('\n'));
     assert.ok(errors.some(msg => msg.includes('reqwest')), errors.join('\n'));
-    assert.ok(errors.some(msg => msg.includes('Potirniche-Carmine/Umbratic')), errors.join('\n'));
+    assert.ok(errors.some(msg => msg.includes('Potirniche-Carmine/umbratic-releases')), errors.join('\n'));
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }

@@ -19,7 +19,7 @@ Write to a lead agent, or work directly with any model. In team mode, the lead s
 
 ## Install
 
-Download the latest release for macOS (Apple Silicon / Intel) or Windows (x64 / ARM64) from [Releases](https://github.com/Potirniche-Carmine/umbratic-releases/releases). Umbratic checks for updates automatically (when opened and every ten hours) and updates itself in-app.
+Download the latest release for macOS (Apple Silicon / Intel) or Windows (x64 / ARM64) from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic checks for updates automatically (when opened and every ten hours) and updates itself in-app.
 
 You need at least one of the four CLIs installed and signed in. Umbratic detects what is installed, installs missing CLIs using their official installers, handles sign-in, and notifies you of CLI updates:
 
@@ -78,4 +78,4 @@ Local models through llama.cpp, and syncing chats between devices with remote co
 
 ## License
 
-[Proprietary software license](LICENSE). Official Umbratic application binaries are free for personal and commercial use. Third-party components keep their own licenses.
+[MIT](LICENSE)

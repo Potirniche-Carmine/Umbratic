@@ -7,7 +7,7 @@
 // - Engine binds only to 127.0.0.1, keeps the launch key out of files/logs/CLI args, and adds no HTTP client crates
 // - CLI execution stays inside `providers.rs` / `providers/extensions.rs`
 // - Engine removes folders only through `remove_own_folder`, and never prunes the person's git worktrees
-// - Updater and release scripts point only to `Potirniche-Carmine/umbratic-releases`
+// - Updater and release scripts point only to `Potirniche-Carmine/Umbratic`
 // - `CHANGELOG.md` and `docs/releases/<version>.md` match the package version
 import {existsSync, readdirSync, readFileSync} from 'node:fs';
 import {join, relative, resolve} from 'node:path';
@@ -462,8 +462,8 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     }
   }
 
-  // 4. Updater & release distribution files must reference only Potirniche-Carmine/umbratic-releases. Settings
-  //    names no address of its own, and must not gain the source repo's.
+  // 4. Updater & release distribution files must reference only Potirniche-Carmine/Umbratic, never the retired
+  //    umbratic-releases repository.
   const releaseFiles = [
     'packages/app/src/updates.ts',
     'native/macos/UMUpdater.mm',
@@ -476,11 +476,11 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
   for (const rel of [...releaseFiles, 'packages/app/src/SettingsPage.tsx']) {
     if (!existsSync(join(root, rel))) continue;
     const text = read(root, rel);
-    if (releaseFiles.includes(rel) && !text.includes('Potirniche-Carmine/umbratic-releases')) {
-      errors.push(`${rel} must reference Potirniche-Carmine/umbratic-releases.`);
+    if (releaseFiles.includes(rel) && !text.includes('Potirniche-Carmine/Umbratic')) {
+      errors.push(`${rel} must reference Potirniche-Carmine/Umbratic.`);
     }
-    if (/Potirniche-Carmine\/Umbratic\b/.test(text)) {
-      errors.push(`${rel} must not point updates/releases at the private source repo Potirniche-Carmine/Umbratic.`);
+    if (/Potirniche-Carmine\/umbratic-releases\b/.test(text)) {
+      errors.push(`${rel} must not point updates/releases at the retired Potirniche-Carmine/umbratic-releases repo.`);
     }
   }
 
