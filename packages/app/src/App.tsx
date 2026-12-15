@@ -27,7 +27,7 @@ import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
-import {openTaskOf, taskThread, withWaitingTasks} from './tasks';
+import {openTaskOf, pausedLine, taskThread, withWaitingTasks} from './tasks';
 import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksWhileTyping, type ShortcutEvent} from './shortcuts';
 import {Sidebar, SIDEBAR_WIDTH} from './Sidebar';
 import {ThemeProvider, themed, useTheme} from './theme';
@@ -558,7 +558,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           onCompact={onCompact} onNewSession={onNewChat} onTogglePanel={onTogglePanel} />
           : <ChannelHeader channel={channel} panelOpen={panelOpen} panelTip={panelTip} notesOpen={panelOpen && panelView.kind === 'notes'}
             onBrowseFolder={onBrowseFolder} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
-        <Chat channelId={channel.id} working={channel.working} agents={agents} messages={messages} runs={runs} tasks={tasks}
+        <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
           landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
           onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onReadImage={actions.readImage} />
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}

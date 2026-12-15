@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {needsYou, notesCount, openTaskOf, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
+import {clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
   withWaitingTasks, workingWho} from '../../packages/app/src/tasks.ts';
 
 const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
@@ -84,4 +84,46 @@ test('the Notes count shows only once they are near the most they hold', () => {
   assert.equal(notesCount(''), null);
   assert.equal(notesCount('x'.repeat(7000)), null);
   assert.equal(notesCount('x'.repeat(7412)), '7,412 / 8,000');
+});
+
+test('a time reads as a clock says it, with its weekday when it is not today', () => {
+  const today = new Date(2026, 11, 15, 9, 0).getTime();
+  assert.equal(clockTime(new Date(2026, 11, 15, 15, 40).getTime(), today), '3:40 PM');
+  assert.equal(clockTime(new Date(2026, 11, 15, 0, 5).getTime(), today), '12:05 AM');
+  assert.equal(clockTime(new Date(2026, 11, 15, 12, 0).getTime(), today), '12:00 PM');
+  assert.equal(clockTime(new Date(2026, 11, 16, 9, 5).getTime(), today), 'Wednesday 9:05 AM');
+});
+
+const clis = [{id: 'claude', name: 'Claude Code'}, {id: 'codex', name: 'Codex'}, {id: 'grok', name: 'Grok Build'}];
+
+test('a task paused at a usage limit says until when; any other says its word', () => {
+  const now = new Date(2026, 11, 15, 9, 0).getTime();
+  const at = new Date(2026, 11, 15, 15, 40).getTime();
+  assert.equal(taskStatusLabel({status: 'paused', resumesAt: at}, now), 'Paused until 3:40 PM');
+  assert.equal(taskStatusLabel({status: 'paused', resumesAt: null}, now), 'Paused');
+  assert.equal(taskStatusLabel({status: 'working', resumesAt: null}, now), 'Working');
+  assert.equal(statusWord('paused'), 'Paused');
+  // A paused task is still open, and its worker is still on it.
+  assert.equal(taskOpen({status: 'paused'}), true);
+  assert.equal(openTaskOf([task('1', {status: 'paused'})], 'worker-1')?.id, '1');
+  assert.equal(taskNeedsYou({status: 'paused'}), false);
+});
+
+test('a paused channel says until when, and whose limits', () => {
+  const now = new Date(2026, 11, 15, 9, 0).getTime();
+  const at = new Date(2026, 11, 15, 15, 40).getTime();
+  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['claude', 'codex']}, clis, now), 'Paused until 3:40 PM · Claude Code and Codex limits');
+  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['codex']}, clis, now), 'Paused until 3:40 PM · Codex limit');
+  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['claude', 'codex', 'grok']}, clis, now), 'Paused until 3:40 PM · Claude Code, Codex and Grok Build limits');
+  assert.equal(pausedLine({pausedUntil: null, pausedBy: []}, clis, now), null);
+  // It waits on no one: no needs-you dot for a task that waits in it either.
+  const paused = channel('a', {pausedUntil: at, pausedBy: ['claude']});
+  assert.equal(withWaitingTasks([paused], {a: [task('1', {status: 'waiting'})]})[0].waiting, null);
+});
+
+test('a moved line names where the work went and until when the CLI it left is at its limit', () => {
+  const now = new Date(2026, 11, 15, 9, 0).getTime();
+  const until = new Date(2026, 11, 15, 15, 40).getTime();
+  assert.equal(movedLine(JSON.stringify({from: 'claude', to: 'codex', until}), clis, now), 'Moved to Codex: Claude Code is at its limit until 3:40 PM.');
+  assert.equal(movedLine(JSON.stringify({from: 'codex', to: 'grok', until: null}), clis, now), 'Moved to Grok Build: Codex is at its limit.');
 });

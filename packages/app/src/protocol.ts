@@ -24,8 +24,9 @@
 export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok';
 
 /** Something a CLI can run. `efforts` are the reasoning efforts it takes, lowest first; empty when it has none to choose.
- * `fast`: it has a fast mode. */
-export type Model = {id: string; label: string; efforts: string[]; contextWindow?: number; fast: boolean};
+ * `fast`: it has a fast mode. `default`: the CLI says it is its default model; false for every model of a CLI that does
+ * not say. */
+export type Model = {id: string; label: string; efforts: string[]; contextWindow?: number; fast: boolean; default: boolean};
 
 /** One window of a CLI's usage limit, as the CLI itself reports it. */
 export type Limit = {
@@ -64,7 +65,7 @@ export type Provider = {
   signedIn: boolean;
   /** True once this CLI has ever been connected on this computer, so a disconnected CLI stays easy to spot and reconnect. */
   wasConnected: boolean;
-  /** What it can run, its default first. Empty until it is installed. */
+  /** What it can run, the one it marks `default` first. Empty until it is installed. */
   models: Model[];
   /** The maker's installer as a terminal command: what "providers.install" runs, shown when that did not work. */
   install: string;
@@ -91,6 +92,8 @@ export type Provider = {
   limits: Limit[];
   /** Whether the CLI reports its limits to other programs at all. */
   tellsLimits: boolean;
+  /** Until when it is at a usage limit, in milliseconds since 1970: a turn stopped at the limit. Null while it has room. */
+  limitedUntil: number | null;
 };
 
 /** Something a CLI's plugin system has: installed on this computer, or offered by a marketplace the CLI knows. */
@@ -283,6 +286,10 @@ export type Channel = {
   landing?: Landing | null;
   /** What the channel's lead keeps in mind between sessions: decisions, preferences, what is where. Empty on a DM. */
   notes: string;
+  /** Until when its lead is paused at a usage limit no CLI had room past, in milliseconds since 1970. */
+  pausedUntil: number | null;
+  /** The CLIs whose limits paused it. */
+  pausedBy: ProviderId[];
   /** Milliseconds since 1970. */
   createdAt: number;
 };
@@ -356,7 +363,9 @@ export type Snapshot = {
  * - `review`: the reviewer's verdict on the team's finished work (`to` is the lead, `verdict` is set).
  * - `error`: a turn that could not run or failed.
  */
-export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error';
+/** `moved`: a quiet line in a task's thread, its work moved to another CLI at a usage limit; its body is
+ * `{"from": ProviderId, "to": ProviderId, "until": number | null}` (`until` in milliseconds since 1970). */
+export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error' | 'moved';
 
 /** Who wrote a message, kept with it because a team can change later. */
 export type Author = {name: string; role: Role; provider: ProviderId; model: string};
@@ -400,8 +409,9 @@ export type Message = {
 };
 
 /** Where a task of a channel stands. `working` lasts until the lead finishes it, after its worker reported; `waiting`
- * is a worker's question, a merge that hit conflicts, or changes git would not apply; `failed` is a worker's turn that failed. */
-export type TaskStatus = 'working' | 'waiting' | 'done' | 'failed' | 'stopped';
+ * is a worker's question, a merge that hit conflicts, or changes git would not apply; `failed` is a worker's turn that failed;
+ * `paused` waits for a usage limit to reset and goes on by itself at `resumesAt`. */
+export type TaskStatus = 'working' | 'waiting' | 'done' | 'failed' | 'stopped' | 'paused';
 
 /** Work a channel's lead handed to one worker seat, with the thread it is talked over in. */
 export type Task = {
@@ -424,6 +434,8 @@ export type Task = {
   rootSeq: number;
   /** Where its changes went, once a writing task is done; null before, and for one that changed nothing. */
   landing: TaskLanding | null;
+  /** When a paused task goes on by itself, in milliseconds since 1970. */
+  resumesAt: number | null;
   /** Milliseconds since 1970. */
   createdAt: number;
   updatedAt: number;

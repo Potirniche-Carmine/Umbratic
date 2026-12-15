@@ -46,6 +46,9 @@ pub struct Model {
     /// The model has a fast mode. Whether the account may use it is the CLI's to say when it runs.
     #[serde(default)]
     pub fast: bool,
+    /// The CLI says this is its default model. False for every model of a CLI that does not say.
+    #[serde(default)]
+    pub default: bool,
 }
 
 /// The model of `models` a seat's `id` means: the one with that id, or else the one whose id has it as a word. A
@@ -126,6 +129,9 @@ pub struct Provider {
     pub limits: Vec<Limit>,
     /// Whether the CLI reports its limits to other programs at all.
     pub tells_limits: bool,
+    /// Until when it is at a usage limit, in milliseconds since 1970: a turn stopped at the limit, or a window of it
+    /// reached 100. None while it has room.
+    pub limited_until: Option<i64>,
 }
 
 /// Something a CLI's plugin system has: installed on this computer, or offered by a marketplace the CLI knows.
@@ -407,6 +413,10 @@ pub struct Channel {
     pub landing: Option<Landing>,
     /// What the channel's lead keeps in mind between sessions: decisions, preferences, what is where. Empty on a DM.
     pub notes: String,
+    /// Until when its lead is paused at a usage limit, in milliseconds since 1970: no CLI could take its turn.
+    pub paused_until: Option<i64>,
+    /// The CLIs whose limits paused it.
+    pub paused_by: Vec<ProviderId>,
     pub created_at: i64,
 }
 
@@ -587,6 +597,9 @@ pub enum MessageKind {
     Report,
     Review,
     Error,
+    /// A quiet line in a task's thread: its work moved to another CLI at a usage limit. Its body is
+    /// `{"from": ProviderId, "to": ProviderId, "until": ms}`.
+    Moved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,6 +671,8 @@ pub enum TaskStatus {
     /// Its worker's turn failed.
     Failed,
     Stopped,
+    /// Its worker's CLI is at a usage limit and no other could take it on: it goes on by itself at `resumes_at`.
+    Paused,
 }
 
 /// Work the lead handed to one worker seat, with the thread it is talked over in.
@@ -683,6 +698,8 @@ pub struct Task {
     pub root_seq: i64,
     /// Where its changes went once it was done: a writing task's, on the branch the person's folder is on.
     pub landing: Option<TaskLanding>,
+    /// When a paused task goes on, in milliseconds since 1970.
+    pub resumes_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }

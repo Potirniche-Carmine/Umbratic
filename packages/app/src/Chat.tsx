@@ -15,7 +15,7 @@ import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
 import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
 import {chosen, groupRuns, modelStarts, names, question, recommended, took, type Choice, type Run} from './runs';
-import {placeTasks, repliesLabel, statusWord, workingWho} from './tasks';
+import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
 import {agentModelName, authorModelName, roleLabel} from './team';
 import {useNote} from './Work';
@@ -342,15 +342,16 @@ function useNow(): number {
   return now;
 }
 
-/** Where a task stands: a pulse while it works, the yellow dot while it waits on the person, else a word. */
-export const TaskStatusMark = memo(function TaskStatusMark({status, paused}: {status: Task['status']; paused?: boolean}) {
+/** Where a task stands: a pulse while it works, the yellow dot while it waits on the person, else a word or two. */
+export const TaskStatusMark = memo(function TaskStatusMark({task, paused}: {task: Pick<Task, 'status' | 'resumesAt'>; paused?: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
+  const status = task.status;
   return <View style={styles.taskStatus}>
     {status === 'working' ? <Pulse size={6} paused={paused} />
       : status === 'waiting' ? <CircleDot size={7} color={colors.waiting} /> : null}
     <Text selectable={false} numberOfLines={1}
       style={[styles.taskStatusText, status === 'waiting' && {color: colors.text}, status === 'failed' && {color: colors.danger}]}>
-      {statusWord(status)}
+      {taskStatusLabel(task)}
     </Text>
   </View>;
 });
@@ -360,14 +361,14 @@ const TaskRow = memo(function TaskRow({task, name, now, paused, onOpen}: {
   task: Task; name: string; now: number; paused?: boolean; onOpen: (taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  return <Hoverable accessibilityRole="button" accessibilityLabel={`Task ${task.id}: ${task.title}. ${statusWord(task.status)}. Open the thread`}
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`Task ${task.id}: ${task.title}. ${taskStatusLabel(task)}. Open the thread`}
     onPress={() => onOpen(task.id)}
     style={({hovered, pressed}) => [styles.taskRow, hovered && styles.taskRowHovered, pressed && {opacity: 0.72}]}>
     <Avatar provider={task.author.provider} size={16} />
     <Text selectable={false} numberOfLines={1} style={styles.taskWho}>{name}</Text>
     <Text selectable={false} numberOfLines={1} style={styles.taskTitle}>{task.title}</Text>
     <Text selectable={false} numberOfLines={1} style={[styles.taskReplies, {color: colors.link}]}>{repliesLabel(task.replies)}</Text>
-    <TaskStatusMark status={task.status} paused={paused} />
+    <TaskStatusMark task={task} paused={paused} />
     <Text selectable={false} numberOfLines={1} style={styles.taskTime}>{since(task.updatedAt, now)}</Text>
   </Hoverable>;
 });
@@ -537,8 +538,10 @@ const NO_TASKS: Task[] = [];
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenTask, onOpenFile, onReadImage}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenTask, onOpenFile, onReadImage}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
+  /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
+  limitLine?: string | null;
   /** A DM's landing card. */
   landing?: Landing | null;
   /** What the line under a channel's finished task does. */
@@ -709,6 +712,7 @@ export const Chat = memo(function Chat({channelId, working, agents, messages, ru
         })() : null}
       </View>)}
       {nextModel ? <ModelLine name={nextModel} last /> : null}
+      {limitLine && !working ? <View style={styles.steps}><Line text={limitLine} /></View> : null}
     </View>
     {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} onClose={closePreview} /> : null}
   </ScrollView>;

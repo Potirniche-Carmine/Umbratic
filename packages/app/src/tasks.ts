@@ -1,4 +1,4 @@
-import type {Channel, Message, Step, Task, TaskStatus} from './protocol';
+import type {Channel, Message, Provider, ProviderId, Step, Task, TaskStatus} from './protocol';
 import {roleLabel} from './team';
 
 /** Tasks in the order they were started: by their number in the channel. */
@@ -35,11 +35,49 @@ export function taskThread(messages: Message[], taskId: string): Message[] {
   return out;
 }
 
-const WORDS: Record<TaskStatus, string> = {working: 'Working', waiting: 'Waiting', done: 'Done', failed: 'Failed', stopped: 'Stopped'};
+const WORDS: Record<TaskStatus, string> = {working: 'Working', waiting: 'Waiting', done: 'Done', failed: 'Failed', stopped: 'Stopped', paused: 'Paused'};
 
 /** A task's status in one word, as its row and its thread say it. */
 export function statusWord(status: TaskStatus): string {
   return WORDS[status] ?? status;
+}
+
+const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/** A time of day as a clock says it, "3:40 PM", with its weekday first when it is not today: "Tuesday 9:05 AM". */
+export function clockTime(ms: number, now = Date.now()): string {
+  const at = new Date(ms);
+  const hours = at.getHours();
+  const time = `${hours % 12 || 12}:${String(at.getMinutes()).padStart(2, '0')} ${hours < 12 ? 'AM' : 'PM'}`;
+  return new Date(now).toDateString() === at.toDateString() ? time : `${DAYS[at.getDay()]} ${time}`;
+}
+
+/** What a task's row and its thread say of where it stands: "Paused until 3:40 PM" for one paused at a usage limit. */
+export function taskStatusLabel(task: Pick<Task, 'status' | 'resumesAt'>, now = Date.now()): string {
+  return task.status === 'paused' && task.resumesAt ? `Paused until ${clockTime(task.resumesAt, now)}` : statusWord(task.status);
+}
+
+/** CLI names joined as a sentence says them: "Claude Code", "Claude Code and Codex", "Claude Code, Codex and Grok". */
+function names(ids: ProviderId[], providers: Pick<Provider, 'id' | 'name'>[]): string {
+  const all = ids.map(id => providers.find(provider => provider.id === id)?.name ?? id);
+  return all.length > 1 ? `${all.slice(0, -1).join(', ')} and ${all[all.length - 1]}` : all.join('');
+}
+
+/** The line at the foot of a channel whose lead is paused at usage limits: "Paused until 3:40 PM · Claude Code and Codex limits". */
+export function pausedLine(channel: Pick<Channel, 'pausedUntil' | 'pausedBy'>, providers: Pick<Provider, 'id' | 'name'>[], now = Date.now()): string | null {
+  if (!channel.pausedUntil) return null;
+  const until = `Paused until ${clockTime(channel.pausedUntil, now)}`;
+  if (!channel.pausedBy.length) return until;
+  return `${until} · ${names(channel.pausedBy, providers)} ${channel.pausedBy.length === 1 ? 'limit' : 'limits'}`;
+}
+
+/** A `moved` message as its thread says it: "Moved to Codex: Claude Code is at its limit until 3:40 PM." */
+export function movedLine(body: string, providers: Pick<Provider, 'id' | 'name'>[], now = Date.now()): string {
+  let moved: {from?: ProviderId; to?: ProviderId; until?: number | null} = {};
+  try { moved = JSON.parse(body) ?? {}; } catch { /* an unreadable body reads as a move with no names */ }
+  const to = moved.to ? names([moved.to], providers) : 'another CLI';
+  const from = moved.from ? names([moved.from], providers) : 'Its CLI';
+  return `Moved to ${to}: ${from} is at its limit${moved.until ? ` until ${clockTime(moved.until, now)}` : ''}.`;
 }
 
 /** "Task 3". */
@@ -79,18 +117,18 @@ export function needsYou(channel: Pick<Channel, 'waiting'>, tasks: Task[] | unde
 export function withWaitingTasks(channels: Channel[], tasksById: Record<string, Task[]>): Channel[] {
   let changed = false;
   const out = channels.map(channel => {
-    if (channel.waiting || !needsYou(channel, tasksById[channel.id])) return channel;
+    if (channel.waiting || channel.pausedUntil || !needsYou(channel, tasksById[channel.id])) return channel;
     changed = true;
     return {...channel, waiting: 'question' as const};
   });
   return changed ? out : channels;
 }
 
-/** The task a worker is on now, if any: its newest one that is working or waiting. */
+/** The task a worker is on now, if any: its newest one that is working, waiting or paused. */
 export function openTaskOf(tasks: Task[] | undefined, handle: string): Task | null {
   let found: Task | null = null;
   for (const task of tasks ?? []) {
-    if (task.handle !== handle || (task.status !== 'working' && task.status !== 'waiting')) continue;
+    if (task.handle !== handle || !['working', 'waiting', 'paused'].includes(task.status)) continue;
     if (!found || byNumber(task, found) > 0) found = task;
   }
   return found;

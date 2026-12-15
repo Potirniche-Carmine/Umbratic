@@ -10,7 +10,7 @@ import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import type {Activity, Agent, Message, Provider, Step, Task} from './protocol';
 import {firstLines, threadBody} from './runs';
-import {stepsByMessage, taskName, taskOpen, taskRun, replyPlaceholder} from './tasks';
+import {movedLine, stepsByMessage, taskName, taskOpen, taskRun, replyPlaceholder} from './tasks';
 import {authorModelName, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 import {Face, PanelHeaderButton} from './ThreadsPanel';
@@ -72,6 +72,12 @@ const ThreadMessage = memo(function ThreadMessage({message, name, provider, user
     </View>
   </View>;
 });
+
+/** Where a task's work moved to another CLI at a usage limit: one quiet line between its messages. */
+function MovedLine({message, providers}: {message: Message; providers: Provider[]}) {
+  const styles = useStyles();
+  return <Text selectable numberOfLines={2} style={styles.moved}>{movedLine(message.body, providers)}</Text>;
+}
 
 /** The last line of a working task's thread: who is at it now and what it is doing, which opens its steps so far. */
 function NowLine({channelId, handle, steps, paused, onOpenFile}: {
@@ -162,7 +168,7 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
         </View>
       </View>
       <View style={styles.actions}>
-        {working ? <Hoverable accessibilityRole="button" accessibilityLabel={`Stop ${taskName(task)}`} onPress={() => onStop(task.id)}
+        {working || task.status === 'paused' ? <Hoverable accessibilityRole="button" accessibilityLabel={`Stop ${taskName(task)}`} onPress={() => onStop(task.id)}
           style={({hovered, pressed}) => [styles.stop, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
           <View style={styles.stopSquare} />
           <Text selectable={false} style={styles.stopText}>Stop</Text>
@@ -172,10 +178,10 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
     </View>
     <View style={styles.heading}>
       <Text selectable numberOfLines={2} style={styles.title}>{`${taskName(task)} · ${task.title}`}</Text>
-      <TaskStatusMark status={task.status} paused={paused} />
+      <TaskStatusMark task={task} paused={paused} />
     </View>
     <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" startAtEnd follow={working} contentContainerStyle={styles.scrollBody}>
-      {messages.map(message => <ThreadMessage key={message.id} message={message} name={nameOf(message)} provider={providerOf(message)}
+      {messages.map(message => message.kind === 'moved' ? <MovedLine key={message.id} message={message} providers={providers} /> : <ThreadMessage key={message.id} message={message} name={nameOf(message)} provider={providerOf(message)}
         userName={userName} onOpenFile={onOpenFile}
         steps={message.from === task.handle ? workerSteps.byMessage[message.id] : message.from === 'reviewer' ? reviewerSteps.byMessage[message.id] : undefined} />)}
       {now ? <View style={styles.nowRow}>
@@ -220,6 +226,7 @@ const useStyles = themed(colors => StyleSheet.create({
   logText: {fontSize: 12, fontWeight: '500', color: colors.muted, flexShrink: 1},
   work: {marginLeft: 4, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
   nowRow: {paddingLeft: 31},
+  moved: {fontSize: 12, lineHeight: 17, color: colors.muted, paddingLeft: 31},
   replyWrap: {paddingHorizontal: 12, paddingTop: 8, paddingBottom: 12},
   reply: {flexDirection: 'row', alignItems: 'flex-end', gap: 6, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder,
     backgroundColor: colors.raised, paddingLeft: 11, paddingRight: 5, paddingVertical: 5},

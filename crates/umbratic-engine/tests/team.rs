@@ -502,19 +502,20 @@ async fn whole_run() {
     assert_eq!(
         providers[1]["models"],
         json!([
-            {"id": "gpt-stand-in", "label": "GPT Stand-in", "efforts": ["low", "high"], "fast": false},
-            {"id": "gpt-small", "label": "GPT Small", "efforts": ["low"], "fast": false},
+            {"id": "gpt-stand-in", "label": "GPT Stand-in", "efforts": ["low", "high"], "fast": false, "default": false},
+            {"id": "gpt-small", "label": "GPT Small", "efforts": ["low"], "fast": false, "default": false},
         ])
     );
     // Claude Code's are the ones it says it offers the account, by the names it gives them, its default first.
     assert_eq!(models(0), ["opus", "claude-fable-5-2[1m]", "sonnet", "haiku"]);
     assert_eq!(providers[0]["models"][1]["label"], "Fable 5.2");
-    assert_eq!(providers[0]["models"][3], json!({"id": "haiku", "label": "Haiku 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"], "fast": false}));
+    assert_eq!(providers[0]["models"][3], json!({"id": "haiku", "label": "Haiku 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"], "fast": false, "default": false}));
+    assert_eq!(providers[0]["models"][0]["default"], true);
     assert_eq!(providers[2]["models"][0]["efforts"], json!([]));
     assert_eq!((&providers[3]["name"], &providers[3]["version"]), (&json!("Grok Build"), &json!("9.9.9")));
     assert_eq!(models(3), ["grok-stand-in", "grok-small"]);
     // Grok Build's names and efforts are the ones it tells a program that embeds it, each model its own.
-    assert_eq!(providers[3]["models"][0], json!({"id": "grok-stand-in", "label": "Grok Stand-in", "efforts": ["low", "medium", "high", "xhigh"], "fast": false}));
+    assert_eq!(providers[3]["models"][0], json!({"id": "grok-stand-in", "label": "Grok Stand-in", "efforts": ["low", "medium", "high", "xhigh"], "fast": false, "default": true}));
     assert_eq!(providers[3]["models"][1]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(providers[3]["models"][1]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
@@ -552,8 +553,9 @@ async fn whole_run() {
     assert_eq!((&created["name"], &created["kind"]), (&json!("general"), &json!("channel")));
     let channel = created["id"].as_str().unwrap().to_owned();
     std::fs::write(state.join("folder"), project.display().to_string()).unwrap();
-    // That team starts on Auto: the lead on the best CLI that is signed in (on Opus at a balanced effort), one worker
-    // on the best CLI for it, and the reviewer on another CLI than the lead's.
+    // That team starts on Auto, each seat on its CLI's own default at its default effort: the lead on the first CLI of
+    // its order with room, the one worker on the CLI with the most room, and the reviewer on a CLI that neither is on.
+    // Claude Code says which model is its default; Antigravity and Codex do not, and pick theirs themselves.
     let seats = |team: &Value| {
         let seat = |agent: &Value| ["handle", "provider", "model", "effort"].map(|field| agent[field].as_str().unwrap().to_owned()).join(" ");
         team["agents"].as_array().unwrap().iter().map(seat).collect::<Vec<_>>()
@@ -561,7 +563,7 @@ async fn whole_run() {
     let automatic = ask(&engine, "snapshot", json!({})).await["team"].clone();
     assert_eq!(
         seats(&automatic),
-        ["lead claude opus medium", "worker-1 antigravity stand-in-pro default", "reviewer antigravity stand-in-pro default"]
+        ["lead claude opus default", "worker-1 antigravity default default", "reviewer codex default default"]
     );
     assert!(automatic["agents"].as_array().unwrap().iter().all(|agent| agent["auto"] == true));
     assert_eq!(automatic["access"], "auto");
@@ -571,10 +573,10 @@ async fn whole_run() {
     assert_eq!(
         seats(&mixed),
         [
-            "lead claude opus medium",
-            "worker-1 antigravity stand-in-pro default",
+            "lead claude opus default",
+            "worker-1 antigravity default default",
             "worker-2 grok grok-small low",
-            "reviewer antigravity stand-in-pro default"
+            "reviewer codex default default"
         ]
     );
     assert_eq!(mixed["agents"].as_array().unwrap().iter().map(|agent| agent["auto"] == true).collect::<Vec<_>>(), [true, true, false, true]);

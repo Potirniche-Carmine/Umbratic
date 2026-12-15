@@ -6,18 +6,19 @@ import {output, text, tool, type Changes, type Script} from './script';
 export const HOME = '/Users/you';
 
 const efforts = (...names: string[]) => names;
-const model = (id: string, label: string, takes: string[], fast = false): Model => ({id, label, efforts: takes, fast});
+const model = (id: string, label: string, takes: string[], fast = false, marked = false): Model => ({id, label, efforts: takes, fast, default: marked});
 
 const hours = (count: number) => Math.round(Date.now() / 1000) + count * 3600;
 
 function provider(id: ProviderId, name: string, agent: string, cli: string, models: Model[], limits: Provider['limits']): Provider {
   return {id, name, agent, cli, installed: true, version: null, newer: null, signedIn: true, wasConnected: true, models, install: '', signIn: '', canSignIn: true,
-    canSignOut: true, account: null, planLink: null, busy: null, link: null, needsCode: false, signInCode: null, error: null, limits, tellsLimits: true};
+    canSignOut: true, account: null, planLink: null, busy: null, link: null, needsCode: false, signInCode: null, error: null, limits, tellsLimits: true,
+    limitedUntil: null};
 }
 
 export const PROVIDERS: Provider[] = [
   provider('claude', 'Claude Code', 'Claude', 'claude', [
-    model('opus', 'Opus 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max'), true),
+    model('opus', 'Opus 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max'), true, true),
     model('fable', 'Fable 5.2', efforts('low', 'medium', 'high', 'xhigh', 'max')),
     model('sonnet', 'Sonnet 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max')),
     model('haiku', 'Haiku 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max')),
@@ -32,7 +33,7 @@ export const PROVIDERS: Provider[] = [
     model('gemini-4-neon', 'Gemini 4 Neon', efforts('low', 'high', 'xhigh')),
   ], [{minutes: 300, used: 31, resetsAt: hours(2)}]),
   provider('grok', 'Grok Build', 'Grok', 'grok', [
-    model('grok-4.7', 'grok-4.7', efforts('low', 'medium', 'high')),
+    model('grok-4.7', 'grok-4.7', efforts('low', 'medium', 'high'), false, true),
     model('grok-4.7-fast', 'grok-4.7-fast', efforts('low', 'medium', 'high')),
   ], [{minutes: 10080, used: 12, resetsAt: hours(130)}]),
 ];
@@ -268,6 +269,8 @@ export type Past = {body: string; script: Script; at: number};
 
 /** A channel or a DM chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
 export type Start = {id: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean; notes?: string;
+  /** A lead paused at these CLIs' usage limits, going on this many minutes from now. */
+  paused?: {by: ProviderId[]; minutes: number};
   /** A run that is under way as the page opens, started this many milliseconds before. */
   live?: {body: string; script: Script; started: number}};
 
@@ -281,6 +284,7 @@ const discountCode: Script = {
     'worker-2': 'Add `POST /api/discounts/check`: it takes `{code}` and answers `{valid, percentOff}` from the `discounts` table. Apply the discount again when the order is placed, so the price the customer pays never comes from the browser. Add tests.',
   },
   titles: {'worker-1': 'Discount field in checkout', 'worker-2': 'Check discount codes on the server'},
+  moves: {'worker-2': {from: 'claude', to: 'codex'}},
   workers: {
     'worker-1': [{
       does: [tool('Reading src/checkout/Checkout.tsx'), tool('Writing src/checkout/DiscountField.tsx'), tool('Editing src/checkout/Checkout.tsx'),
@@ -605,6 +609,20 @@ const onboarding: Script = {
   },
 };
 
+const lateFees: Script = {
+  lead: {
+    does: [tool('Reading src/invoices.rs'), tool('Searching for "due_date"', 'rg -n "due_date" src')],
+    says: '@You On it: @worker-1 adds the late fee to overdue invoices, with tests.',
+  },
+  tasks: {'worker-1': 'Add a late fee of 1.5% a month to invoices 30 days past `due_date`, in `src/invoices.rs`. Show it as its own line on the invoice. Add tests in `tests/invoices.rs`.'},
+  titles: {'worker-1': 'Late fees on overdue invoices'},
+  workers: {'worker-1': [{
+    does: [tool('Reading src/invoices.rs'), tool('Editing src/invoices.rs'), tool('Writing tests/invoices.rs')],
+    says: '',
+  }]},
+  pauses: {'worker-1': 38},
+};
+
 const said = (says: string, ...does: ReturnType<typeof tool>[]): Script => ({lead: {does, says}});
 
 const receiptsAnswer = said('When the payment provider calls `src/server/payments/webhook.ts`, the order is marked paid. No email goes out yet: there is a `sendEmail` helper in `src/server/email.ts`, but nothing calls it for receipts.',
@@ -630,6 +648,8 @@ export const CHANNELS: Start[] = [
   {id: 'trail-app', name: 'trail-app', folder: 'trail-app',
     past: [{body: 'How do offline maps work in this app right now?', script: offlineQuestion, at: ago(60 * 26)}],
     live: {body: 'Make the first screen explain the app in three swipes, then ask for location.', script: onboarding, started: 3000}},
+  {id: 'invoice-api', name: 'invoice-api', folder: 'invoice-api', paused: {by: ['claude', 'codex'], minutes: 38},
+    past: [{body: 'Add late fees to overdue invoices.', script: lateFees, at: ago(20)}]},
   {id: 'dm-skus', name: 'Regex for SKUs', folder: null, model: opus,
     past: [{body: 'A regex for our SKUs: three capitals, a dash, four digits, and maybe a dash and two more.', script: skuAnswer, at: ago(60 * 24 * 5)}]},
   {id: 'dm-tiles', name: 'Tile cache size', folder: 'trail-app', model: opus,

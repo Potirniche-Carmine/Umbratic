@@ -1,6 +1,8 @@
 // What a team says and does in the demo: one request's run, written out. The demo engine (`engine.ts`) plays it
 // beat by beat, the way the engine's turns arrive from the CLIs, so the interface draws it as it draws a real one.
 
+import type {ProviderId} from '../../../../packages/app/src/protocol';
+
 /** One thing an agent does in a turn, as a CLI says it: a tool it used, what a command printed, or words on the way. */
 export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: string};
 
@@ -31,6 +33,10 @@ export type Script = {
   slow?: Record<string, number>;
   /** What each task changed, landed as it is done. */
   changes?: Record<string, Changes>;
+  /** A task whose work moved to another CLI at a usage limit partway through its first turn: from which, to which. */
+  moves?: Record<string, {from: ProviderId; to: ProviderId}>;
+  /** A task that stops at a usage limit after its first turn's steps, and goes on this many minutes from now. */
+  pauses?: Record<string, number>;
   answer?: Turn;
 };
 
@@ -46,6 +52,8 @@ export type Beat =
   | {at: number; type: 'post'; from: string; to: string[]; kind: 'message' | 'report' | 'review'; main: boolean; body: string; verdict: 'pass' | 'fail' | null; task?: string}
   | {at: number; type: 'task'; task: string; handle: string; title: string; body: string}
   | {at: number; type: 'status'; task: string; status: 'done' | 'waiting'; changes?: Changes}
+  | {at: number; type: 'moved'; task: string; from: ProviderId; to: ProviderId}
+  | {at: number; type: 'paused'; task: string; minutes: number}
   | {at: number; type: 'done'};
 
 /** How long a step takes to show, by kind: long enough to read along, short enough to watch a whole run. */
@@ -111,6 +119,15 @@ export function beats(script: Script, workers: string[], reviewer: boolean): Bea
     const start = Math.max(from, free.get(who) ?? 0);
     const end = turn(out, who, start, turnOf.does.map(did => ({...did, body: named(did.body)})), index ? 'Reading the review' : 'Reading the task',
       key, script.slow?.[key] ?? 1);
+    const moved = index ? undefined : script.moves?.[key];
+    if (moved) out.push({at: Math.round((start + end) / 2), type: 'moved', task: key, ...moved});
+    const paused = index ? undefined : script.pauses?.[key];
+    if (paused) {
+      out.push({at: end, type: 'idle', handle: who, task: key}, {at: end + 1, type: 'paused', task: key, minutes: paused});
+      free.set(who, end + 1);
+      last = Math.max(last, end);
+      return;
+    }
     out.push({at: end, type: 'post', from: who, to: ['lead'], kind: 'report', main: false, body: named(turnOf.says), verdict: null, task: key},
       {at: end, type: 'idle', handle: who, task: key});
     free.set(who, end + 1);
@@ -137,8 +154,8 @@ export function beats(script: Script, workers: string[], reviewer: boolean): Bea
     else work(report.key, report.index + 1, end + 400);
   }
 
-  // A task that waits on the person holds the lead's answer until it is done.
-  if (!script.waits?.length) {
+  // A task that waits on the person, or on a usage limit, holds the lead's answer until it is done.
+  if (!script.waits?.length && !script.pauses) {
     const answer = script.answer ?? {does: [], says: 'Done.'};
     at = turn(out, 'lead', last + 500, answer.does, 'Reading the results');
     out.push({at, type: 'post', from: 'lead', to: ['user'], kind: 'message', main: true, body: named(answer.says), verdict: null},

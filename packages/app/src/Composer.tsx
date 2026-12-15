@@ -796,7 +796,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const leadName = agentName ?? 'Lead';
   const dictateAvailable = canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
-  const working = channel.working;
+  // A lead paused at a usage limit is still at work: Stop ends the wait.
+  const working = channel.working || !!channel.pausedUntil;
   const empty = !draft.trim() && images.length === 0;
 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>

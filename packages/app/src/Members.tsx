@@ -8,7 +8,7 @@ import type {Rect} from './Menu';
 import {ModelPicker, SwapBadge, type PickerAction} from './ModelPicker';
 import type {Activity, Agent, Message, Provider, Seat, Team, TeamSetup} from './protocol';
 import {subAgents, type Run} from './runs';
-import {ACCESS, MOST_WORKERS, SUBAGENT, agentModelName, agentStatus, leadWaitNote, roleLabel, sameSeat, seatOf, seatSummary, teamSetup} from './team';
+import {ACCESS, MOST_WORKERS, SUBAGENT, agentModelName, atLimit, agentStatus, leadWaitNote, roleLabel, sameSeat, seatOf, seatSummary, teamSetup} from './team';
 import {themed, useTheme} from './theme';
 import {Face, PanelHeaderButton, roleColor, RosterPerson, whoIs} from './ThreadsPanel';
 import {useNote} from './Work';
@@ -46,7 +46,10 @@ const Member = memo(function Member({channelId, agent, providers, active, status
           <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(agent.role, colors)}]}>{roleLabel(agent.handle)}</Text>
           {active ? <Pulse size={6} paused={paused} /> : null}
         </View>
-        <Text selectable={false} numberOfLines={1} style={active ? styles.lineActive : styles.line}>{line}</Text>
+        <Text selectable={false} numberOfLines={1} style={active ? styles.lineActive : styles.line}>
+          {line}{!active && atLimit(providers.find(provider => provider.id === agent.provider))
+            ? <Text style={{color: colors.faint}}> · At limit</Text> : null}
+        </Text>
       </View>
     </Hoverable>
     <SwapBadge label={`Change the model of ${roleLabel(agent.handle)}`} ring={hovered ? colors.fill : colors.panel} size={14}

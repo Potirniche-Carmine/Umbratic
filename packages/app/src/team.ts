@@ -132,6 +132,9 @@ function formatModelSlug(slug: string): string {
  * e.g. "Claude Opus", "Gemini 4 Hydrogen", "GPT-5.4", "Grok 4.7".
  */
 export function agentModelName(agent: Pick<Agent, 'provider' | 'model' | 'name'>, providers: Provider[]): string {
+  const provider = providers.find(item => item.id === agent.provider);
+  // A seat left on the CLI's own default is named by the model the CLI marks as its default, else by the CLI.
+  if ((!agent.model || agent.model === DEFAULT) && provider?.models.length && !provider.models.some(model => model.default)) return provider.name;
   const model = resolvedModel(agent, providers);
   const rawLabel = model?.label?.trim() || (agent.model && agent.model !== DEFAULT ? agent.model.trim() : '');
   const formatted = rawLabel ? formatModelSlug(rawLabel) : '';
@@ -143,6 +146,11 @@ export function agentModelName(agent: Pick<Agent, 'provider' | 'model' | 'name'>
   }
   if (agent.provider === 'antigravity') return 'Gemini';
   return agent.name;
+}
+
+/** Whether a CLI stopped at a usage limit that has not reset yet. */
+export function atLimit(provider: Pick<Provider, 'limitedUntil'> | undefined, now = Date.now()): boolean {
+  return !!provider?.limitedUntil && provider.limitedUntil > now;
 }
 
 /** Display name for a chat message's author: the model that wrote it, whatever its seat is on since. A message from
@@ -307,7 +315,7 @@ export function teamPreview(setup: TeamSetup, team: Team, providers: Provider[])
   const fallback = (): Agent => {
     const provider = providers.find(item => item.signedIn) ?? providers[0];
     const id = provider?.id ?? 'claude';
-    return {provider: id, model: provider?.models[0]?.id ?? DEFAULT, effort: DEFAULT, fast: false, handle: '', role: 'worker', name: provider?.agent ?? id, auto: true};
+    return {provider: id, model: provider?.models.find(model => model.default)?.id ?? DEFAULT, effort: DEFAULT, fast: false, handle: '', role: 'worker', name: provider?.agent ?? id, auto: true};
   };
   const seat = (handle: string, role: Role, chosen: Seat | null, was: Agent | undefined): Agent => chosen
     ? {...chosen, handle, role, name: providers.find(item => item.id === chosen.provider)?.agent ?? chosen.provider, auto: false}

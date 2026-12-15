@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, pickModel, roleLabel, sameSeat, seatSummary, subagentsAtWork, teamPreview, teamSetup} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, atLimit, agentStatus, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, pickModel, roleLabel, sameSeat, seatSummary, subagentsAtWork, teamPreview, teamSetup} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true,
   models: models.map(model => ({fast: false, ...model})),
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
 const providers = [
-  provider('claude', [{id: 'opus', label: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: true}, {id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
+  provider('claude', [{id: 'opus', label: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: true, default: true}, {id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
   provider('antigravity', [{id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-plain', label: 'Gemini 4 Plain', efforts: []}]),
   provider('codex', [{id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: ['medium', 'high']}]),
   provider('grok', [{id: 'grok-4.7', label: 'grok-4.7', efforts: ['low', 'medium', 'high']}]),
@@ -195,4 +195,21 @@ test('the subagents at work are the ones the message box offers to write to', ()
   assert.deepEqual(handles('3'), ['subagent-3']);
   assert.deepEqual(handles('gro'), ['subagent-10']);
   assert.deepEqual(handles('nobody'), []);
+});
+
+test('a seat on its CLI\'s own default names the model the CLI marks as its default, else the CLI', () => {
+  const named = providers.map(item => ({...item, name: {claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok Build'}[item.id]}));
+  assert.equal(agentModelName({provider: 'codex', model: 'default', name: 'Codex'}, named), 'Codex');
+  assert.equal(agentModelName({provider: 'antigravity', model: 'default', name: 'Antigravity'}, named), 'Antigravity');
+  assert.equal(agentModelName({provider: 'claude', model: 'opus', name: 'Claude'}, named), 'Claude Opus 5.5');
+  const marked = named.map(item => (item.id === 'codex' ? {...item, models: item.models.map(model => ({...model, default: true}))} : item));
+  assert.equal(agentModelName({provider: 'codex', model: 'default', name: 'Codex'}, marked), 'GPT-6.2 Sol');
+  assert.equal(agentModelName({provider: 'grok', model: 'grok-4.7', name: 'Grok'}, named), 'Grok 4.7');
+});
+
+test('a CLI is at its limit until the time it stopped at passes', () => {
+  assert.equal(atLimit({limitedUntil: 2000}, 1000), true);
+  assert.equal(atLimit({limitedUntil: 1000}, 2000), false);
+  assert.equal(atLimit({limitedUntil: null}, 1000), false);
+  assert.equal(atLimit(undefined, 1000), false);
 });

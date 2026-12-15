@@ -17,7 +17,7 @@ use crate::model::{
 use crate::providers::Did;
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 
 /// The tables of a fresh database. A database of an earlier schema is backed up and replaced by these.
@@ -25,7 +25,8 @@ const SCHEMA: &str = "
 create table channels (id text primary key, kind text not null, name text not null, folder text, model text,
   worktree integer not null default 0, draft text, read_seq integer not null default 0, last_seq integer not null default 0,
   unread_count integer not null default 0, replied_at integer, waiting text, branch text, base_branch text, base_commit text,
-  landing text, session_boundary_seq integer not null default 0, notes text not null default '', created_at integer not null);
+  landing text, session_boundary_seq integer not null default 0, notes text not null default '', paused_until integer,
+  paused_by text, paused_items text, created_at integer not null);
 create table messages (id text primary key, channel_id text not null references channels(id) on delete cascade,
   run_id text not null, seq integer not null, sender text not null, recipients text not null, kind text not null,
   main integer not null, body text not null, verdict text, author text, at integer not null, images text, thread text);
@@ -35,7 +36,7 @@ create table tasks (channel_id text not null references channels(id) on delete c
   handle text not null, title text not null, status text not null, writes integer not null, request text not null,
   author text not null, replies integer not null default 0, root_seq integer not null default 0, session text,
   worktree text, base text, reviews integer not null default 0, land_from text, land_to text, landing text,
-  created_at integer not null, updated_at integer not null, primary key (channel_id, id));
+  resumes_at integer, seat text, created_at integer not null, updated_at integer not null, primary key (channel_id, id));
 create table sessions (channel_id text not null references channels(id) on delete cascade, handle text not null,
   provider text not null, session text not null, model text not null default '', roster text,
   primary key (channel_id, handle, provider));
@@ -117,6 +118,12 @@ pub struct StoredChannel {
     pub session_boundary_seq: i64,
     /// What the lead keeps in mind between sessions.
     pub notes: String,
+    /// Until when its lead is paused at a usage limit, in milliseconds since 1970.
+    pub paused_until: Option<i64>,
+    /// The CLIs whose limits paused it.
+    pub paused_by: Vec<ProviderId>,
+    /// What the paused lead reads when it goes on: each item's text, and whether the person wrote it.
+    pub paused_items: Vec<(String, bool)>,
     pub created_at: i64,
 }
 
@@ -154,6 +161,8 @@ pub struct StoredTask {
     /// person's folder is what changed between the two.
     pub land_from: Option<String>,
     pub land_to: Option<String>,
+    /// The seat its worker sits on since its work moved to another CLI at a usage limit, in place of its handle's.
+    pub seat: Option<Seat>,
 }
 
 /// Everything `channels.open` needs from SQLite, loaded under one connection lock.
@@ -171,7 +180,8 @@ pub struct OpenedChannel {
 macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
-           draft, branch, base_branch, base_commit, landing, session_boundary_seq, notes, created_at
+           draft, branch, base_branch, base_commit, landing, session_boundary_seq, notes, created_at,
+           paused_until, paused_by, paused_items
          from channels"
     };
 }
@@ -223,6 +233,7 @@ fn message_kind_str(kind: MessageKind) -> &'static str {
         MessageKind::Report => "report",
         MessageKind::Review => "review",
         MessageKind::Error => "error",
+        MessageKind::Moved => "moved",
     }
 }
 
@@ -232,6 +243,7 @@ fn message_kind_from_str(text: &str) -> MessageKind {
         "report" => MessageKind::Report,
         "review" => MessageKind::Review,
         "error" => MessageKind::Error,
+        "moved" => MessageKind::Moved,
         _ => MessageKind::Message,
     }
 }
@@ -273,6 +285,7 @@ fn task_status_str(status: TaskStatus) -> &'static str {
         TaskStatus::Done => "done",
         TaskStatus::Failed => "failed",
         TaskStatus::Stopped => "stopped",
+        TaskStatus::Paused => "paused",
     }
 }
 
@@ -282,6 +295,7 @@ fn task_status_from_str(text: &str) -> TaskStatus {
         "waiting" => TaskStatus::Waiting,
         "done" => TaskStatus::Done,
         "failed" => TaskStatus::Failed,
+        "paused" => TaskStatus::Paused,
         _ => TaskStatus::Stopped,
     }
 }
@@ -600,6 +614,9 @@ impl Store {
             session_boundary_seq: row.get(14)?,
             notes: row.get(15)?,
             created_at: row.get(16)?,
+            paused_until: row.get(17)?,
+            paused_by: row.get::<_, Option<String>>(18)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
+            paused_items: row.get::<_, Option<String>>(19)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
         })
     }
 
@@ -775,6 +792,9 @@ impl Store {
             landing: None,
             session_boundary_seq: 0,
             notes: String::new(),
+            paused_until: None,
+            paused_by: Vec::new(),
+            paused_items: Vec::new(),
             created_at,
         };
         let cached = inserted.clone();
@@ -969,6 +989,22 @@ impl Store {
         Ok(())
     }
 
+    /// Pauses a channel's lead until `until` at the limits of `by`, with what it reads when it goes on; `None` lets
+    /// it go on.
+    pub fn set_channel_paused(&self, id: &str, until: Option<i64>, by: &[ProviderId], items: &[(String, bool)]) -> Result<()> {
+        let by_raw = serde_json::to_string(by).map_err(|error| error.to_string())?;
+        let items_raw = serde_json::to_string(items).map_err(|error| error.to_string())?;
+        let (by_raw, items_raw) = if until.is_some() { (Some(by_raw), Some(items_raw)) } else { (None, None) };
+        let db = self.lock();
+        db.prepare_cached("update channels set paused_until = ?2, paused_by = ?3, paused_items = ?4 where id = ?1")
+            .map_err(failed)?
+            .execute(params![id, until, by_raw, items_raw])
+            .map_err(failed)?;
+        let (by, items) = if until.is_some() { (by.to_vec(), items.to_vec()) } else { (Vec::new(), Vec::new()) };
+        self.patch_channel(id, |channel| (channel.paused_until, channel.paused_by, channel.paused_items) = (until, by, items));
+        Ok(())
+    }
+
     /// Keeps a new task of a channel, numbered after its last one.
     #[allow(clippy::too_many_arguments)]
     pub fn add_task(&self, channel_id: &str, handle: &str, title: &str, writes: bool, request: &str, author: &Author, root_seq: i64) -> Result<StoredTask> {
@@ -1001,6 +1037,7 @@ impl Store {
                 replies: 0,
                 root_seq,
                 landing: None,
+                resumes_at: None,
                 created_at: at,
                 updated_at: at,
             },
@@ -1010,11 +1047,12 @@ impl Store {
             reviews: 0,
             land_from: None,
             land_to: None,
+            seat: None,
         })
     }
 
     const TASK_SELECT: &'static str = "select id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at,
-           session, worktree, base, reviews, channel_id, land_from, land_to, landing from tasks";
+           session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat from tasks";
 
     fn task_row(row: &Row) -> rusqlite::Result<StoredTask> {
         let status: String = row.get(3)?;
@@ -1033,6 +1071,7 @@ impl Store {
                 replies: row.get(7)?,
                 root_seq: row.get(8)?,
                 landing: row.get::<_, Option<String>>(18)?.and_then(|raw| serde_json::from_str(&raw).ok()),
+                resumes_at: row.get(19)?,
                 created_at: row.get(9)?,
                 updated_at: row.get(10)?,
             },
@@ -1042,6 +1081,7 @@ impl Store {
             reviews: row.get(14)?,
             land_from: row.get(16)?,
             land_to: row.get(17)?,
+            seat: row.get::<_, Option<String>>(20)?.and_then(|raw| serde_json::from_str(&raw).ok()),
         })
     }
 
@@ -1061,9 +1101,39 @@ impl Store {
 
     pub fn set_task_status(&self, channel_id: &str, id: &str, status: TaskStatus) -> Result<()> {
         self.lock()
-            .prepare_cached("update tasks set status = ?3, updated_at = ?4 where channel_id = ?1 and id = ?2")
+            .prepare_cached("update tasks set status = ?3, resumes_at = null, updated_at = ?4 where channel_id = ?1 and id = ?2")
             .map_err(failed)?
             .execute(params![channel_id, id, task_status_str(status), now()])
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// Pauses a task until `resumes_at`, in milliseconds since 1970.
+    pub fn pause_task(&self, channel_id: &str, id: &str, resumes_at: i64) -> Result<()> {
+        self.lock()
+            .prepare_cached("update tasks set status = 'paused', resumes_at = ?3, updated_at = ?4 where channel_id = ?1 and id = ?2")
+            .map_err(failed)?
+            .execute(params![channel_id, id, resumes_at, now()])
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// Every paused task, in every channel: what goes on at its time, also after a restart.
+    pub fn paused_tasks(&self) -> Result<Vec<StoredTask>> {
+        let db = self.read_lock();
+        let mut query = db.prepare_cached(&format!("{} where status = 'paused'", Self::TASK_SELECT)).map_err(failed)?;
+        let rows = query.query_map([], Self::task_row).map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+    }
+
+    /// Moves a task's worker onto `seat`, as `author`; `None` puts it back on its handle's seat.
+    pub fn set_task_seat(&self, channel_id: &str, id: &str, seat: Option<&Seat>, author: &Author) -> Result<()> {
+        let seat = seat.map(serde_json::to_string).transpose().map_err(|error| error.to_string())?;
+        let author = serde_json::to_string(author).map_err(|error| error.to_string())?;
+        self.lock()
+            .prepare_cached("update tasks set seat = ?3, author = ?4, updated_at = ?5 where channel_id = ?1 and id = ?2")
+            .map_err(failed)?
+            .execute(params![channel_id, id, seat, author, now()])
             .map_err(failed)?;
         Ok(())
     }
@@ -1258,9 +1328,11 @@ impl Store {
         ])
         .map_err(failed)?;
         if let Some(thread) = draft.thread {
-            tx.prepare_cached("update tasks set replies = replies + 1, updated_at = ?3 where channel_id = ?1 and id = ?2")
+            // A line saying the work moved to another CLI is not a reply.
+            let reply = i64::from(draft.kind != MessageKind::Moved);
+            tx.prepare_cached("update tasks set replies = replies + ?4, updated_at = ?3 where channel_id = ?1 and id = ?2")
                 .map_err(failed)?
-                .execute(params![draft.channel_id, thread, at])
+                .execute(params![draft.channel_id, thread, at, reply])
                 .map_err(failed)?;
         }
         tx.commit().map_err(failed)?;

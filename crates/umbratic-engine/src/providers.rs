@@ -367,6 +367,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         error: None,
         limits: Vec::new(),
         tells_limits: tells_limits(id),
+        limited_until: None,
     };
     let Some(program) = paths.find(facts.cli) else { return provider };
     provider.installed = true;
@@ -559,6 +560,7 @@ fn claude_models(said: &Value) -> Option<Vec<Model>> {
             efforts: efforts.iter().filter_map(Value::as_str).filter(|effort| plain(effort)).map(str::to_owned).collect(),
             context_window: None,
             fast: entry["supportsFastMode"].as_bool() == Some(true),
+            default: false,
         }
     };
     let default = entries.iter().position(|entry| entry["value"] == DEFAULT);
@@ -567,7 +569,9 @@ fn claude_models(said: &Value) -> Option<Vec<Model>> {
     // Listed under no name of its own, the default stays as the entry that names it.
     let first = same.or(default);
     let rest = entries.iter().enumerate().filter(|(at, entry)| Some(*at) != first && (same.is_none() || entry["value"] != DEFAULT));
-    let models: Vec<Model> = first.map(|at| model(entries[at])).into_iter().chain(rest.map(|(_, entry)| model(entry))).collect();
+    // The entry for the default says which model it is: that one is marked so.
+    let marked = |at: usize| Model { default: default.is_some(), ..model(entries[at]) };
+    let models: Vec<Model> = first.map(marked).into_iter().chain(rest.map(|(_, entry)| model(entry))).collect();
     (!models.is_empty()).then_some(models)
 }
 
@@ -586,6 +590,7 @@ fn codex_models(catalog: &Value) -> Option<Vec<Model>> {
             efforts: levels.iter().filter_map(|level| level["effort"].as_str()).filter(|effort| plain(effort)).map(str::to_owned).collect(),
             context_window: entry["context_window"].as_u64().filter(|&n| n > 0),
             fast,
+            default: false,
         })
     };
     Some(listed.filter_map(model).collect())
@@ -636,6 +641,63 @@ pub fn is_auth_error(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// Whether a turn's error says the account is at its usage limit, and, when it says, when the limit resets, in seconds
+/// since 1970: `Some(None)` is a limit with no time given. Each CLI says it its own way, and only the phrases known to
+/// mean a limit of the account count: a passing hiccup of the service is not one.
+pub fn usage_limit(id: ProviderId, error: &str, now: i64) -> Option<Option<i64>> {
+    let clean = strip_ansi(error);
+    let lower = clean.to_ascii_lowercase();
+    let phrases: &[&str] = match id {
+        // "Claude AI usage limit reached|1765900800", "5-hour limit reached ∙ resets 3pm", "You've hit your limit · resets 3pm".
+        ProviderId::Claude => &["usage limit", "limit reached", "hit your limit", "reached your limit", "out of extra usage"],
+        // `turn.failed` "usage limit reached", "You've hit your usage limit. … try again in 4 days 2 hours".
+        ProviderId::Codex => &["usage limit", "usage_limit_reached"],
+        // Gemini's quota errors: "RESOURCE_EXHAUSTED", "Quota exceeded for …".
+        ProviderId::Antigravity => &["resource_exhausted", "quota exceeded", "exceeded your quota", "quota has been exhausted", "usage limit"],
+        // Its "too many requests" reaches a turn only once it has tried again `GROK_RATE_LIMIT_ATTEMPTS` times.
+        ProviderId::Grok => &["usage limit", "out of credits", "credit limit", "insufficient credits", "too many requests"],
+    };
+    if !phrases.iter().any(|phrase| lower.contains(phrase)) {
+        return None;
+    }
+    Some(reset_in(&lower, now))
+}
+
+/// When a limit error says its limit resets: a time in seconds since 1970 within the next month, such as Claude Code's
+/// `|1765900800`; a time written out, such as `2026-12-15T15:40:00Z`; or a wait, such as `try again in 2 hours 5 minutes`.
+fn reset_in(lower: &str, now: i64) -> Option<i64> {
+    let soon = |at: i64| (now..now + 31 * 86_400).contains(&at);
+    let words: Vec<&str> = lower.split(|letter: char| letter.is_whitespace() || matches!(letter, '|' | ',' | '(' | ')' | '"' | '\'' | ';')).collect();
+    let stamp = words.iter().map(|word| word.trim_end_matches('.')).find_map(|word| {
+        let numeric = word.len() == 10 && word.bytes().all(|byte| byte.is_ascii_digit());
+        let at = if numeric { word.parse::<i64>().ok() } else { seconds_of(&word.to_ascii_uppercase()) };
+        at.filter(|at| soon(*at))
+    });
+    if stamp.is_some() {
+        return stamp;
+    }
+    let after = ["try again in ", "retry in ", "resets in ", "reset in ", "again in "].iter().find_map(|cue| lower.split_once(cue).map(|(_, rest)| rest))?;
+    let mut wait = 0;
+    let mut said = after.split(|letter: char| letter.is_whitespace() || letter == ',').filter(|word| !word.is_empty() && *word != "and").peekable();
+    while let Some(word) = said.next() {
+        let (count, unit) = match word.find(|letter: char| !letter.is_ascii_digit()) {
+            Some(0) => break,
+            Some(at) => (&word[..at], word[at..].trim_end_matches('.')),
+            None => (word, said.next().unwrap_or_default().trim_end_matches('.')),
+        };
+        let Ok(count) = count.parse::<i64>() else { break };
+        let seconds = match unit {
+            "d" | "day" | "days" => 86_400,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            _ => break,
+        };
+        wait += count * seconds;
+    }
+    (wait > 0).then_some(now + wait)
+}
+
 /// What `grok models` prints: a line on how it is signed in, then its models, each after a `-`, or after a `*` for
 /// its default, which comes first here. None when it is not signed in. It does not say what a model is called or
 /// which efforts it takes: `grok_told` has those.
@@ -659,7 +721,7 @@ fn grok_models(text: &str) -> Option<Vec<Model>> {
     Some(
         listed
             .into_iter()
-            .map(|(_, id)| Model { label: id.clone(), id, efforts: Vec::new(), context_window: None, fast: false })
+            .map(|(after, id)| Model { label: id.clone(), id, efforts: Vec::new(), context_window: None, fast: false, default: !after })
             .collect(),
     )
 }
@@ -703,10 +765,10 @@ fn agy_models(text: &str) -> Vec<Model> {
                     existing.efforts.push(effort.to_owned());
                 }
             } else {
-                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()], context_window: None, fast: false });
+                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()], context_window: None, fast: false, default: false });
             }
         } else {
-            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new(), context_window: None, fast: false });
+            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new(), context_window: None, fast: false, default: false });
         }
     }
     for model in &mut models {
@@ -3285,6 +3347,40 @@ mod tests {
         assert_eq!(own["models"]["rate_limit_retry_threshold"], 3);
     }
 
+    /// The errors each CLI ends a turn with at its usage limit, as their users have reported them; the formats of
+    /// Antigravity's and Grok Build's are not published, so theirs are the quota and credit errors of their makers' APIs.
+    #[test]
+    fn usage_limits_told_apart() {
+        let now = 1_765_800_000;
+        let limit = |id, error: &str| usage_limit(id, error, now);
+        assert_eq!(limit(ProviderId::Claude, "Claude Code could not finish its turn: Claude AI usage limit reached|1765810000"), Some(Some(1_765_810_000)));
+        assert_eq!(limit(ProviderId::Claude, "5-hour limit reached ∙ resets 3pm"), Some(None));
+        assert_eq!(limit(ProviderId::Claude, "You've hit your limit · resets 3pm (Europe/London)"), Some(None));
+        assert_eq!(limit(ProviderId::Codex, "Codex could not finish its turn: usage limit reached"), Some(None));
+        assert_eq!(
+            limit(ProviderId::Codex, "You've hit your usage limit. Upgrade to Pro or try again in 1 day 2 hours 5 minutes."),
+            Some(Some(now + 86_400 + 2 * 3_600 + 5 * 60))
+        );
+        assert_eq!(limit(ProviderId::Codex, "You've hit your usage limit. Try again in 3h 20m."), Some(Some(now + 3 * 3_600 + 20 * 60)));
+        assert_eq!(limit(ProviderId::Codex, "usage limit reached; resets at 2025-12-15T13:00:00Z"), Some(Some(1_765_803_600)));
+        assert_eq!(limit(ProviderId::Antigravity, "RESOURCE_EXHAUSTED: Quota exceeded for quota metric 'Generate Content'"), Some(None));
+        assert_eq!(limit(ProviderId::Grok, "Grok Build could not finish its turn: 429 Too Many Requests"), Some(None));
+        assert_eq!(limit(ProviderId::Grok, "You are out of credits for this period."), Some(None));
+        // What is not a limit of the account is not one.
+        for (id, error) in [
+            (ProviderId::Codex, "error: model gpt-stand-in is overloaded"),
+            (ProviderId::Codex, "exceeded retry limit, last status: 429 Too Many Requests"),
+            (ProviderId::Claude, "Not logged in"),
+            (ProviderId::Claude, "API Error: 529 Overloaded"),
+            (ProviderId::Antigravity, "Couldn't start session: ..."),
+            (ProviderId::Grok, "Connection reset by peer"),
+        ] {
+            assert_eq!(limit(id, error), None, "{error}");
+        }
+        // A time long past or far ahead is no reset time.
+        assert_eq!(limit(ProviderId::Claude, "Claude AI usage limit reached|1000000000"), Some(None));
+    }
+
     #[test]
     fn claude_models_listed() {
         let entry = |value: &str, resolved: &str, name: &str, about: &str, efforts: &[&str]| {
@@ -3303,11 +3399,17 @@ mod tests {
         let told: Vec<(&str, &str)> = listed.iter().map(|model| (model.id.as_str(), model.label.as_str())).collect();
         // Every model it lists, by the name its own picker shows, the one it uses by default first.
         assert_eq!(told, [("opus", "Opus 5.5"), ("claude-fable-5-2[1m]", "Fable 5.2"), ("claude-mythos-5-2", "Mythos 5.2"), ("haiku", "Haiku")]);
+        // The one its default entry stands for is marked as its default, and no other.
+        assert_eq!(listed.iter().map(|model| model.default).collect::<Vec<_>>(), [true, false, false, false]);
         assert_eq!((listed[0].efforts.as_slice(), listed[2].efforts.as_slice(), listed[3].efforts.is_empty()), (&all.map(str::to_owned)[..], &["high".to_owned(), "max".to_owned()][..], true));
         // A default that no other entry names stays, first, and runs as the CLI's default.
         let alone = json!({"models": [said["models"][1].clone(), entry("default", "claude-next-6", "Default (recommended)", "Use the default model", &all)]});
         let told: Vec<String> = claude_models(&alone).unwrap().into_iter().map(|model| format!("{} {}", model.id, model.label)).collect();
         assert_eq!(told, ["default Default (recommended)", "claude-fable-5-2[1m] Fable 5.2"]);
+        assert!(claude_models(&alone).unwrap()[0].default);
+        // Without a default entry, none is marked.
+        let unmarked = json!({"models": [said["models"][1].clone(), said["models"][2].clone()]});
+        assert!(claude_models(&unmarked).unwrap().iter().all(|model| !model.default));
         // An answer without models is no list, and nothing stands in for it.
         assert_eq!(claude_models(&json!({"commands": []})), None);
         assert_eq!(claude_models(&json!({"models": []})), None);
@@ -3345,6 +3447,8 @@ mod tests {
         // Its default comes first, wherever it lists it.
         let listed = grok_models("You are logged in with grok.com.\n\nAvailable models:\n  - grok-4.7-fast\n  * grok-4.7 (default)\n  - grok-4.6\n").unwrap();
         assert_eq!(listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["grok-4.7", "grok-4.7-fast", "grok-4.6"]);
+        // The one marked `*` is its default, and no other.
+        assert_eq!(listed.iter().map(|model| model.default).collect::<Vec<_>>(), [true, false, false]);
         // Signed in with a key, and its models could not be asked for: still signed in.
         assert_eq!(grok_models("You are using XAI_API_KEY.\n\n"), Some(Vec::new()));
         // ANSI escapes are stripped cleanly and expired/unauthenticated outputs are rejected.
@@ -3933,8 +4037,8 @@ mod tests {
 
         // Catalog lookup prefers model-specific window, then default model's window, then provider fallback.
         let catalog = vec![
-            Model { id: "gpt-default".into(), label: "GPT".into(), efforts: vec![], context_window: Some(272_000), fast: false },
-            Model { id: "gpt-big".into(), label: "GPT Big".into(), efforts: vec![], context_window: Some(500_000), fast: false },
+            Model { id: "gpt-default".into(), label: "GPT".into(), efforts: vec![], context_window: Some(272_000), fast: false, default: false },
+            Model { id: "gpt-big".into(), label: "GPT Big".into(), efforts: vec![], context_window: Some(500_000), fast: false, default: false },
         ];
         assert_eq!(context_window_for(ProviderId::Codex, "gpt-big", &catalog), 500_000);
         assert_eq!(context_window_for(ProviderId::Codex, DEFAULT, &catalog), 272_000);

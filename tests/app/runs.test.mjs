@@ -233,7 +233,7 @@ test('how long work took reads in the two largest units that say it', () => {
 test('on Direct a line names the model where it starts in the chat', () => {
   const cli = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, signedIn: true, models});
   const providers = [
-    cli('claude', [{id: 'opus', label: 'Opus 5.5', efforts: []}, {id: 'fable', label: 'Fable', efforts: []}]),
+    cli('claude', [{id: 'opus', label: 'Opus 5.5', efforts: [], default: true}, {id: 'fable', label: 'Fable', efforts: []}]),
     cli('codex', [{id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: []}]),
   ];
   const on = (provider, model) => ({handle: 'lead', role: 'lead', name: provider, provider, model, effort: 'default'});
@@ -247,7 +247,7 @@ test('on Direct a line names the model where it starts in the chat', () => {
     asked('e'), answered('e', 'claude', 'opus'),
   ];
   // Nothing over the first model, nor where the same model goes on: only where another one starts, also one that was
-  // there before. A seat on its CLI's default is on the first model listed.
+  // there before. A seat on its CLI's default is on the model the CLI marks as its default.
   assert.deepEqual(modelStarts(groupRuns(chat), on('claude', 'opus'), providers), {runs: {c: 'GPT-6.2 Sol', e: 'Claude Opus 5.5'}, next: null});
   // Put on another model since the last reply: it is named at the end of the chat, before anything is written,
   assert.deepEqual(modelStarts(groupRuns(chat), on('claude', 'fable'), providers), {runs: {c: 'GPT-6.2 Sol', e: 'Claude Opus 5.5'}, next: 'Claude Fable'});

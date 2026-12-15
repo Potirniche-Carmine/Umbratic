@@ -65,6 +65,8 @@ const MAX_NOTES: usize = 8_000;
 const MAX_TASK_PROMPT: usize = 20_000;
 /// The most of a task's request a pull request's description holds.
 const MAX_PR_BODY: usize = 4_000;
+/// How long a CLI at its usage limit waits when it does not say when the limit resets.
+const LIMIT_WAIT: i64 = 60 * 60 * 1000;
 
 /// Lead context-window tracking held in memory per channel, tagged with the lead's provider and model so switching
 /// seats resets stale token counts cleanly.
@@ -401,7 +403,7 @@ fn task_run(id: &str) -> String {
 
 /// Whether a task is still to be finished: it holds its worker's seat until then.
 fn unfinished(status: TaskStatus) -> bool {
-    matches!(status, TaskStatus::Working | TaskStatus::Waiting)
+    matches!(status, TaskStatus::Working | TaskStatus::Waiting | TaskStatus::Paused)
 }
 
 type Answer<T = Value> = Result<T, String>;
@@ -413,8 +415,24 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The CLIs that are signed in, each with the models it lists and the limits it reports: what an automatic team
 /// can sit on.
 fn connected(providers: &[Provider]) -> Vec<auto::Connected<'_>> {
+    let now = crate::store::now();
     let signed_in = providers.iter().filter(|provider| provider.signed_in);
-    signed_in.map(|provider| auto::Connected { id: provider.id, models: &provider.models, limits: &provider.limits }).collect()
+    let exhausted = |provider: &Provider| provider.limited_until.is_some_and(|until| until > now);
+    signed_in
+        .map(|provider| auto::Connected { id: provider.id, models: &provider.models, limits: &provider.limits, exhausted: exhausted(provider) })
+        .collect()
+}
+
+/// An agent of the team on another seat: its work moved to another CLI.
+fn on_seat(agent: &Agent, seat: &Seat) -> Agent {
+    Agent {
+        name: providers::agent_name(seat.provider),
+        provider: seat.provider,
+        model: seat.model.clone(),
+        effort: seat.effort.clone(),
+        fast: seat.fast,
+        ..agent.clone()
+    }
 }
 
 fn given<T: DeserializeOwned>(params: &Value, key: &str) -> Answer<T> {
@@ -471,7 +489,7 @@ impl Engine {
             .setting(CONNECTED_PROVIDERS)?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        Ok(Arc::new(Engine {
+        let engine = Arc::new(Engine {
             data_dir: data.to_path_buf(),
             data_display: data.display().to_string(),
             home: providers::home().display().to_string(),
@@ -504,7 +522,16 @@ impl Engine {
             extension_locks: Mutex::default(),
             merge_locks: Mutex::default(),
             repo_locks: Mutex::default(),
-        }))
+        });
+        // What was paused at a usage limit when Umbratic closed goes on at its time.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let paused = engine.clone();
+            runtime.spawn(async move {
+                paused.ready().await;
+                paused.wake_paused();
+            });
+        }
+        Ok(engine)
     }
 
     /// Gracefully flushes SQLite WAL and runs `PRAGMA optimize` before process exit or update restart.
@@ -778,11 +805,14 @@ impl Engine {
             worktree: stored.worktree,
             working,
             unread: stored.unread,
-            waiting: stored.waiting,
+            // A lead paused at a usage limit goes on by itself: it waits on no one.
+            waiting: stored.waiting.filter(|_| stored.paused_until.is_none()),
             replied_at: stored.replied_at,
             context,
             landing: stored.landing.clone(),
             notes: stored.notes.clone(),
+            paused_until: stored.paused_until,
+            paused_by: stored.paused_by.clone(),
             created_at: stored.created_at,
         }
     }
@@ -1614,6 +1644,7 @@ impl Engine {
                     if found.signed_in {
                         found.limits = before.limits.clone();
                         found.account = before.account.clone();
+                        found.limited_until = before.limited_until;
                     }
                 }
                 found.newer = newer(&found, &newest);
@@ -1646,6 +1677,7 @@ impl Engine {
             if provider.signed_in {
                 provider.limits = std::mem::take(&mut known.limits);
                 provider.account = known.account.take();
+                provider.limited_until = known.limited_until;
             }
             *known = provider;
         });
@@ -1687,30 +1719,35 @@ impl Engine {
         let engine = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
-            held(&engine.asked).insert(id, (Some(Instant::now()), false));
-            let (account, limits) = providers::account(id, engine.paths()).await;
-            let mut changed = false;
-            {
-                let mut providers = held(&engine.providers);
-                if let Some(known) = providers.iter_mut().find(|known| known.id == id && known.signed_in) {
-                    if let Some(mut next_limits) = limits {
-                        next_limits.sort_by(|a, b| (a.label.is_some(), a.minutes, a.label.as_deref()).cmp(&(b.label.is_some(), b.minutes, b.label.as_deref())));
-                        if known.limits != next_limits {
-                            known.limits = next_limits;
-                            changed = true;
-                        }
-                    }
-                    // A CLI that could not say this time is still signed in as it last said.
-                    if account.is_some() && known.account != account {
-                        known.account = account;
+            engine.read_limits(id).await;
+        });
+    }
+
+    /// Asks a CLI for its account and its limits now, and shows what it said.
+    async fn read_limits(&self, id: ProviderId) {
+        held(&self.asked).insert(id, (Some(Instant::now()), false));
+        let (account, limits) = providers::account(id, self.paths()).await;
+        let mut changed = false;
+        {
+            let mut providers = held(&self.providers);
+            if let Some(known) = providers.iter_mut().find(|known| known.id == id && known.signed_in) {
+                if let Some(mut next_limits) = limits {
+                    next_limits.sort_by(|a, b| (a.label.is_some(), a.minutes, a.label.as_deref()).cmp(&(b.label.is_some(), b.minutes, b.label.as_deref())));
+                    if known.limits != next_limits {
+                        known.limits = next_limits;
                         changed = true;
                     }
                 }
+                // A CLI that could not say this time is still signed in as it last said.
+                if account.is_some() && known.account != account {
+                    known.account = account;
+                    changed = true;
+                }
             }
-            if changed {
-                engine.changed();
-            }
-        });
+        }
+        if changed {
+            self.changed();
+        }
     }
 
     fn provider(&self, id: ProviderId, change: impl FnOnce(&mut Provider)) {
@@ -1865,6 +1902,216 @@ impl Engine {
         sender.send(code.to_owned()).map_err(|_| "That sign-in is no longer waiting for a code.".to_owned())
     }
 
+    // ---- Usage limits
+
+    /// Whether a CLI has room for Auto work now: below `auto::LIMIT_MOVE` on every window, and not at its limit.
+    fn has_room(&self, id: ProviderId) -> bool {
+        connected(&held(&self.providers)).iter().any(|connected| connected.id == id && connected.usable())
+    }
+
+    /// Where Auto work on `from` goes now: the CLI with the most room of the others, if one has any.
+    fn room_elsewhere(&self, from: ProviderId) -> Option<Seat> {
+        auto::elsewhere(&connected(&held(&self.providers)), from)
+    }
+
+    /// Until when a CLI is at its usage limit, while it is.
+    fn limited_until(&self, id: ProviderId) -> Option<i64> {
+        let now = crate::store::now();
+        held(&self.providers).iter().find(|known| known.id == id).and_then(|known| known.limited_until).filter(|until| *until > now)
+    }
+
+    /// When the fullest window of a CLI's limits resets, in milliseconds since 1970, when it says.
+    fn fullest_reset(&self, id: ProviderId) -> Option<i64> {
+        let providers = held(&self.providers);
+        let limits = providers.iter().find(|known| known.id == id).map(|known| known.limits.as_slice()).unwrap_or_default();
+        limits.iter().max_by(|a, b| a.used.total_cmp(&b.used)).and_then(|limit| limit.resets_at).map(|seconds| seconds * 1000)
+    }
+
+    /// Whether a turn of `provider` that failed with `error` stopped at the account's usage limit: its CLI says so, or a
+    /// window of its limits is full. Then the CLI is at its limit until it resets (an hour when nothing says when), its
+    /// limits are asked again then, and that time is returned.
+    fn hit_limit(self: &Arc<Self>, provider: ProviderId, error: &str) -> Option<i64> {
+        let now = crate::store::now();
+        let said = providers::usage_limit(provider, error, now / 1000);
+        let full: Option<Option<i64>> = {
+            let providers = held(&self.providers);
+            let limits = providers.iter().find(|known| known.id == provider).map(|known| known.limits.clone()).unwrap_or_default();
+            let full: Vec<&Limit> = limits.iter().filter(|limit| limit.used >= 100.0).collect();
+            (!full.is_empty()).then(|| full.iter().filter_map(|limit| limit.resets_at).max())
+        };
+        if said.is_none() && full.is_none() {
+            return None;
+        }
+        let reset = said.flatten().or(full.flatten()).map(|seconds| seconds * 1000).filter(|at| *at > now);
+        let until = reset.unwrap_or(now + LIMIT_WAIT);
+        crate::log_info!("engine", "{} is at its usage limit until {until}", provider.as_str());
+        self.provider(provider, |known| known.limited_until = Some(known.limited_until.map_or(until, |was| was.max(until))));
+        self.wake_at(until);
+        Some(until)
+    }
+
+    /// Wakes the engine at `at`, in milliseconds since 1970, to go on with what waited for a limit to reset.
+    fn wake_at(self: &Arc<Self>, at: i64) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let wait = u64::try_from(at - crate::store::now()).unwrap_or(0);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            engine.wake().await;
+        });
+    }
+
+    /// A limit reset: each CLI whose time is up has its limits asked again, and the tasks and leads paused until now go on.
+    async fn wake(self: &Arc<Self>) {
+        let now = crate::store::now();
+        let reset: Vec<ProviderId> = {
+            let mut providers = held(&self.providers);
+            let due = providers.iter_mut().filter(|known| known.limited_until.is_some_and(|until| until <= now));
+            due.map(|known| {
+                known.limited_until = None;
+                known.id
+            })
+            .collect()
+        };
+        join_all(reset.iter().map(|id| self.read_limits(*id))).await;
+        if !reset.is_empty() {
+            self.changed();
+        }
+        for kept in self.store.paused_tasks().unwrap_or_default() {
+            if kept.task.resumes_at.is_some_and(|at| at <= now) {
+                self.resume_task(kept);
+            }
+        }
+        let channels = self.store.channels().unwrap_or_default();
+        for stored in channels.into_iter().filter(|stored| stored.paused_until.is_some_and(|until| until <= now)) {
+            self.resume_lead(stored);
+        }
+    }
+
+    /// Schedules what was paused when the engine last closed: each at its own time, or at once when that has passed.
+    fn wake_paused(self: &Arc<Self>) {
+        let tasks = self.store.paused_tasks().unwrap_or_default().into_iter().filter_map(|kept| kept.task.resumes_at);
+        let channels = self.store.channels().unwrap_or_default().into_iter().filter_map(|stored| stored.paused_until);
+        let mut times: Vec<i64> = tasks.chain(channels).collect();
+        times.sort_unstable();
+        times.dedup();
+        for at in times {
+            self.wake_at(at);
+        }
+    }
+
+    /// What a worker on a task is told in a fresh session, on a CLI that has not seen the task: its brief, the thread
+    /// so far, and what is changed in its folder already.
+    async fn task_handoff(&self, context: &Context, kept: &StoredTask) -> String {
+        let (cwd, _) = self.task_place(context, kept).await;
+        let notes = self.store.channel(&context.channel_id).map(|stored| stored.notes).unwrap_or_default();
+        let brief = team::worker_brief(&kept.task.handle, &cwd.display().to_string(), kept.worktree.is_some(), kept.task.writes, &notes, &kept.task.request);
+        let thread: Vec<Message> = self
+            .store
+            .messages(&context.channel_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|message| message.thread.as_deref() == Some(kept.task.id.as_str()) && !matches!(message.kind, MessageKind::Moved | MessageKind::Task))
+            .collect();
+        let mut stat = None;
+        if kept.task.writes {
+            let since: Vec<&str> = ["diff", "--stat"].into_iter().chain(kept.base.as_deref()).collect();
+            stat = self.paths().git(&cwd, &since).await.ok().filter(|out| out.success).map(|out| out.stdout);
+        }
+        let stat = stat.filter(|stat| !stat.trim().is_empty());
+        team::carry_on(&brief, &handoff::build_bounded_handoff(None, &thread, stat.as_deref()))
+    }
+
+    /// Moves a task on Auto to `seat`, off a CLI at its limit until `until`: a fresh session there, in the same folder.
+    /// Says so in its thread, tells the lead, and returns what the worker is told.
+    async fn move_task(&self, context: &Context, kept: &StoredTask, from: &Agent, seat: &Seat, until: Option<i64>) -> String {
+        let (channel_id, id) = (&context.channel_id, &kept.task.id);
+        let author = Author { name: providers::agent_name(seat.provider), role: Role::Worker, provider: seat.provider, model: seat.model.clone() };
+        let _ = self.store.set_task_seat(channel_id, id, Some(seat), &author);
+        let _ = self.store.set_task_session(channel_id, id, None);
+        let moved = json!({"from": from.provider, "to": seat.provider, "until": until}).to_string();
+        self.say_in_task(kept, &kept.task.handle, LEAD, MessageKind::Moved, &moved, None, Some(author));
+        self.tell_lead_later(channel_id, team::task_moved(&kept.task.handle, &team::named_task(id, &kept.task.title)));
+        let kept = self.store.task(channel_id, id).ok().flatten().unwrap_or_else(|| kept.clone());
+        self.task_handoff(context, &kept).await
+    }
+
+    /// Pauses a task whose worker is at a usage limit with nowhere to move, until `until`, and tells the lead.
+    fn pause_task(self: &Arc<Self>, kept: &StoredTask, until: i64) {
+        let channel_id = &kept.task.channel_id;
+        let _ = self.store.pause_task(channel_id, &kept.task.id, until);
+        self.task_changed(channel_id, &kept.task.id);
+        self.tell_lead_later(channel_id, team::task_paused(&kept.task.handle, &team::named_task(&kept.task.id, &kept.task.title)));
+        self.wake_at(until);
+        self.changed_channel(channel_id);
+    }
+
+    /// A paused task goes on: its worker, on the seat it has now, starts a fresh session from where the task stands.
+    fn resume_task(self: &Arc<Self>, kept: StoredTask) {
+        let (channel_id, id) = (kept.task.channel_id.clone(), kept.task.id.clone());
+        let Ok(Some(now)) = self.store.task(&channel_id, &id) else { return };
+        if now.task.status != TaskStatus::Paused || held(&self.workers).contains_key(&(channel_id.clone(), id.clone())) {
+            return;
+        }
+        let (Ok(stored), Ok(settings)) = (self.store.channel(&channel_id), self.settings()) else { return };
+        let _ = self.store.set_task_status(&channel_id, &id, TaskStatus::Working);
+        let _ = self.store.set_task_session(&channel_id, &id, None);
+        let folder = self.folder_of(&stored);
+        let context = self.context(stored, folder, &settings, task_run(&id));
+        // On the seat its handle has now: one on Auto is seated again by the limits as they are.
+        if let Some(agent) = context.agent(&now.task.handle) {
+            let _ = self.store.set_task_seat(&channel_id, &id, None, &Author::from(agent));
+        }
+        let Ok(Some(kept)) = self.store.task(&channel_id, &id) else { return };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let prompt = engine.task_handoff(&context, &kept).await;
+            engine.tell_worker(context, &kept, prompt, Vec::new());
+        });
+    }
+
+    /// Pauses a channel's lead at a usage limit no CLI has room past: what it was to read waits with the channel until
+    /// the earliest of the limits resets.
+    fn pause_lead(self: &Arc<Self>, channel_id: &str, lead: ProviderId, until: i64, items: Vec<(String, bool)>) {
+        let now = crate::store::now();
+        let by: Vec<ProviderId> = {
+            let providers = held(&self.providers);
+            let all = connected(&providers);
+            let full = |id: ProviderId| id == lead || all.iter().any(|connected| connected.id == id && !connected.usable());
+            ProviderId::ALL.into_iter().filter(|id| full(*id)).collect()
+        };
+        let resets = by.iter().filter_map(|id| self.limited_until(*id).or_else(|| self.fullest_reset(*id))).filter(|at| *at > now);
+        let until = resets.chain([until]).min().unwrap_or(until);
+        let Ok(stored) = self.store.channel(channel_id) else { return };
+        let mut waiting = stored.paused_items;
+        waiting.extend(items);
+        let _ = self.store.set_channel_paused(channel_id, Some(until), &by, &waiting);
+        self.wake_at(until);
+        self.changed_channel(channel_id);
+    }
+
+    /// A paused lead goes on with what it was to read.
+    fn resume_lead(self: &Arc<Self>, stored: StoredChannel) {
+        if stored.paused_until.is_none() {
+            return;
+        }
+        let _ = self.store.set_channel_paused(&stored.id, None, &[], &[]);
+        let items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item { text: text.clone(), images: Vec::new(), person: *person }).collect();
+        if items.is_empty() {
+            return self.changed_channel(&stored.id);
+        }
+        let channel_id = stored.id.clone();
+        let mut runs = held(&self.runs);
+        if let Some(run) = runs.get_mut(&channel_id) {
+            run.waiting.extend(items);
+            return;
+        }
+        let Ok(settings) = self.settings() else { return };
+        let folder = self.folder_of(&stored);
+        self.start_run(&mut runs, stored, folder, &settings, random_id(8), items);
+        drop(runs);
+        self.changed_channel(&channel_id);
+    }
+
     // ---- A run
 
     /// The person writes in a channel, or with `thread` in the thread of one of its tasks.
@@ -1920,7 +2167,13 @@ impl Engine {
             None => {
                 let run_id = random_id(8);
                 let message = self.store.post(written(channel_id, &run_id, body, images.clone()))?;
-                self.start_run(&mut runs, stored, folder, &settings, run_id, vec![Item { text, images, person: true }]);
+                // Writing to a lead paused at a usage limit has it try again, with what it was to read.
+                let mut items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item { text: text.clone(), images: Vec::new(), person: *person }).collect();
+                if stored.paused_until.is_some() {
+                    self.store.set_channel_paused(channel_id, None, &[], &[])?;
+                }
+                items.push(Item { text, images, person: true });
+                self.start_run(&mut runs, stored, folder, &settings, run_id, items);
                 message
             }
         };
@@ -2025,7 +2278,11 @@ impl Engine {
             keys.iter().filter_map(|key| workers.remove(key)).collect()
         };
         let open: Vec<StoredTask> = self.store.tasks(channel_id).unwrap_or_default().into_iter().filter(|kept| unfinished(kept.task.status)).collect();
-        if run.is_none() && workers.is_empty() && open.is_empty() {
+        let paused = self.store.channel(channel_id).is_ok_and(|stored| stored.paused_until.is_some());
+        if paused {
+            let _ = self.store.set_channel_paused(channel_id, None, &[], &[]);
+        }
+        if run.is_none() && workers.is_empty() && open.is_empty() && !paused {
             return;
         }
         let lead_author = if say {
@@ -2383,7 +2640,11 @@ impl Engine {
             .iter()
             .filter(|kept| unfinished(kept.task.status))
             .map(|kept| {
-                let status = if kept.task.status == TaskStatus::Waiting { "waiting" } else { "working" };
+                let status = match kept.task.status {
+                    TaskStatus::Waiting => "waiting",
+                    TaskStatus::Paused => "paused at a usage limit",
+                    _ => "working",
+                };
                 format!("- {}: {}, {status}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle)
             })
             .collect();
@@ -2442,8 +2703,8 @@ impl Engine {
             context
         };
 
-        let _bridge_guard: BridgeGrantGuard;
-        let context = match self.ensure_bridge_listener().await {
+        let bridge_guard: BridgeGrantGuard;
+        let mut context = match self.ensure_bridge_listener().await {
             Ok(port) => {
                 let token = crate::link::fresh_token();
                 let next = Arc::new(Context { bridge: Some((port, token.clone())), ..(*context).clone() });
@@ -2451,7 +2712,7 @@ impl Engine {
                     token.clone(),
                     BridgeGrant { context: next.clone(), cancel: cancel.clone(), subagent_seq: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)) },
                 );
-                _bridge_guard = BridgeGrantGuard { engine: self.clone(), token };
+                bridge_guard = BridgeGrantGuard { engine: self.clone(), token };
                 next
             }
             Err(error) => {
@@ -2469,6 +2730,7 @@ impl Engine {
                 items.splice(0..0, told.into_iter().map(|text| Item { text, images: Vec::new(), person: false }));
             }
             let person = items.iter().any(|item| item.person);
+            let pending: Vec<(String, bool)> = items.iter().map(|item| (item.text.clone(), item.person)).collect();
             let (texts, images) = split_waiting(items.into_iter().map(|item| (item.text, item.images)).collect());
             let prompt = if context.direct {
                 if first { texts.join("\n\n") } else { team::followup_prompt(&texts) }
@@ -2478,13 +2740,47 @@ impl Engine {
                 team::wake_prompt(&texts.join("\n\n"), &context.person)
             };
             first = false;
-            if !context.direct {
-                self.fresh_lead(&context);
-            }
-            let turned = tokio::select! {
-                biased;
-                _ = cancel.notified() => return,
-                turned = self.turn_in(&context, &context.team_cwd, &context.team[0], &prompt, &images) => turned,
+            let turned = loop {
+                let lead = context.team[0].clone();
+                // A channel's lead pinned to a CLI at its limit waits for it without trying.
+                let waits = if context.direct { None } else { self.limited_until(lead.provider) };
+                let turned = match waits {
+                    Some(_) => None,
+                    None => {
+                        if !context.direct {
+                            self.fresh_lead(&context);
+                        }
+                        Some(tokio::select! {
+                            biased;
+                            _ = cancel.notified() => return,
+                            turned = self.turn_in(&context, &context.team_cwd, &lead, &prompt, &images) => turned,
+                        })
+                    }
+                };
+                let until = match (turned, waits) {
+                    (_, Some(until)) => until,
+                    (Some(Err(error)), None) if !context.direct => match self.hit_limit(lead.provider, &error) {
+                        Some(until) => until,
+                        None => break Err(error),
+                    },
+                    (Some(turned), _) => break turned,
+                    (None, None) => return,
+                };
+                // At a usage limit a lead on Auto is seated again and takes the same turn afresh from its brief; one
+                // pinned, or with no CLI to move to, pauses the channel until the limit resets.
+                if lead.auto {
+                    let team = self.store.channel(&context.channel_id).ok().map(|stored| self.team_now(&stored).agents);
+                    if let Some(team) = team.filter(|team| team[0].provider != lead.provider && self.has_room(team[0].provider)) {
+                        context = Arc::new(Context { team, ..(*context).clone() });
+                        if let Some(grant) = held(&self.bridge_grants).get_mut(&bridge_guard.token) {
+                            grant.context = context.clone();
+                        }
+                        continue;
+                    }
+                }
+                let mut waiting = pending;
+                waiting.extend(self.finish(&context.channel_id).into_iter().map(|item| (item.text, item.person)));
+                return self.pause_lead(&context.channel_id, lead.provider, until, waiting);
             };
             match turned {
                 Ok(reply) => {
@@ -2762,13 +3058,24 @@ impl Engine {
         loop {
             let Ok(Some(kept)) = self.store.task(&channel_id, &task_id) else { return };
             let named = team::named_task(&kept.task.id, &kept.task.title);
-            let Some(agent) = context.agent(&kept.task.handle).cloned() else {
+            let Some(mut agent) = context.agent(&kept.task.handle).cloned() else {
                 let error = format!("{} is no longer on the team.", kept.task.handle);
                 self.say_in_task(&kept, &kept.task.handle, LEAD, MessageKind::Error, &error, None, None);
                 self.end_task(&kept, TaskStatus::Failed);
                 self.tell_lead(&channel_id, Item { text: team::worker_failed(&kept.task.handle, &named, &context.person), images: Vec::new(), person: false });
                 return;
             };
+            if let Some(seat) = &kept.seat {
+                agent = on_seat(&agent, seat);
+            }
+            // A worker on Auto whose CLI ran out of room since its last turn moves before its next one.
+            if agent.auto && kept.session.is_some() && !self.has_room(agent.provider) {
+                if let Some(seat) = self.room_elsewhere(agent.provider) {
+                    let until = self.limited_until(agent.provider).or_else(|| self.fullest_reset(agent.provider));
+                    (prompt, images) = (self.move_task(&context, &kept, &agent, &seat, until).await, Vec::new());
+                    continue;
+                }
+            }
             let (cwd, access) = self.task_place(&context, &kept).await;
             let turned = tokio::select! {
                 biased;
@@ -2778,6 +3085,17 @@ impl Engine {
             let reply = match turned {
                 Ok(reply) => reply,
                 Err(error) => {
+                    // At a usage limit a worker on Auto moves to a CLI with room, in the same folder; one pinned, or with
+                    // no CLI to move to, pauses until the limit resets.
+                    if let Some(until) = self.hit_limit(agent.provider, &error) {
+                        match agent.auto.then(|| self.room_elsewhere(agent.provider)).flatten() {
+                            Some(seat) => {
+                                (prompt, images) = (self.move_task(&context, &kept, &agent, &seat, Some(until)).await, Vec::new());
+                                continue;
+                            }
+                            None => return self.pause_task(&kept, until),
+                        }
+                    }
                     self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Error, &error, None, Some(Author::from(&agent)));
                     self.end_task(&kept, TaskStatus::Failed);
                     self.tell_lead(&channel_id, Item { text: team::worker_failed(&agent.handle, &named, &context.person), images: Vec::new(), person: false });
@@ -2931,7 +3249,27 @@ impl Engine {
                 team::reviewer_brief(&cwd.display().to_string()),
                 team::completion_review_prompt(&kept.task.request, &diff.stat, &diff.diff, round as usize)
             );
-            match self.task_turn(context, &kept.task.id, reviewer, &cwd, Access::Read, None, &prompt, &[]).await {
+            // At a usage limit a reviewer on Auto is seated again and checks afresh.
+            let mut reviewer = reviewer.clone();
+            let reviewed = loop {
+                let turned = self.task_turn(context, &kept.task.id, &reviewer, &cwd, Access::Read, None, &prompt, &[]).await;
+                if let Err(error) = &turned {
+                    if reviewer.auto && self.hit_limit(reviewer.provider, error).is_some() {
+                        let now = self.store.channel(channel_id).ok().and_then(|stored| self.team_now(&stored).agents.into_iter().find(|agent| agent.role == Role::Reviewer));
+                        let seat = now
+                            .filter(|now| now.provider != reviewer.provider && self.has_room(now.provider))
+                            .map(|now| Seat { provider: now.provider, model: now.model, effort: now.effort, fast: now.fast })
+                            .or_else(|| self.room_elsewhere(reviewer.provider));
+                        if let Some(seat) = seat {
+                            reviewer = on_seat(&reviewer, &seat);
+                            continue;
+                        }
+                    }
+                }
+                break turned;
+            };
+            let reviewer = &reviewer;
+            match reviewed {
                 Ok(review) => {
                     let verdict = team::verdict(&review.text);
                     self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Review, &review.text, Some(verdict), Some(Author::from(reviewer)));

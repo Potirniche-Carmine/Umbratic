@@ -18,11 +18,11 @@ const PROJECTS = `${HOME}/Projects`;
 
 const providerOf = (id: ProviderId) => PROVIDERS.find(item => item.id === id)!;
 
-/** Where the engine seats an Auto seat in the demo, by role. */
+/** Where the engine seats an Auto seat in the demo, by role: each on its CLI's own default model, at its own effort. */
 const AUTO: Record<Role, Seat> = {
-  lead: {provider: 'claude', model: 'opus', effort: 'high', fast: false},
-  worker: {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', fast: false},
-  reviewer: {provider: 'antigravity', model: 'gemini-4-neon', effort: 'high', fast: false},
+  lead: {provider: 'claude', model: 'opus', effort: 'default', fast: false},
+  worker: {provider: 'codex', model: 'default', effort: 'default', fast: false},
+  reviewer: {provider: 'antigravity', model: 'default', effort: 'default', fast: false},
 };
 
 function teamOf(setup: TeamSetup): Team {
@@ -125,7 +125,7 @@ export class Engine {
       : null;
     return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, model: item.model, worktree: item.worktree,
       working: item.working, unread: item.unread, waiting: item.waiting, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
-      notes: item.notes, createdAt: item.createdAt};
+      notes: item.notes, pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, createdAt: item.createdAt};
   }
 
   private snapshot(): Snapshot {
@@ -144,7 +144,7 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, working: false, unread: 0, waiting: null, repliedAt: null, landing: null, notes: '', createdAt,
+    const kept: Kept = {...fields, working: false, unread: 0, waiting: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
@@ -169,6 +169,7 @@ export class Engine {
       this.run(kept, runId, start.live.script, start.live.started);
     }
     kept.unread = start.unread ?? 0;
+    if (start.paused) { kept.pausedUntil = Date.now() + start.paused.minutes * 60_000; kept.pausedBy = start.paused.by; }
     if (start.id === DRAFT.channel) kept.next = body => (body.trim() === DRAFT.body ? receipt : null);
   }
 
@@ -237,7 +238,7 @@ export class Engine {
     this.emit('message', message);
     if (thread) {
       const task = this.task(kept, thread);
-      task.replies += 1;
+      if (kind !== 'moved') task.replies += 1;
       this.taskChanged(kept, task, at);
     }
     // What the lead says as its turn ends is where the tasks it started in that turn hang.
@@ -314,7 +315,7 @@ export class Engine {
         const agent = this.agents(kept).find(item => item.handle === beat.handle) ?? this.agents(kept)[0];
         const made: Task = {id: taskId, channelId: kept.id, handle: beat.handle, title: beat.title, status: 'working', writes: true, request: beat.body,
           author: {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model}, replies: 0, rootSeq: this.leadSeq(kept),
-          landing: null, createdAt: at, updatedAt: at};
+          landing: null, resumesAt: null, createdAt: at, updatedAt: at};
         kept.tasks.push(made);
         kept.started.push(taskId);
         this.say(kept, runId, 'lead', [beat.handle], 'task', false, beat.body, null, at, undefined, taskId);
@@ -327,6 +328,22 @@ export class Engine {
           task.status = changes?.blocked ? 'waiting' : beat.status;
           this.taskChanged(kept, task, at);
           if (changes?.blocked) this.say(kept, runId, 'lead', ['user'], 'error', false, changes.blocked, null, at, undefined, task.id);
+        }
+        break;
+      case 'moved':
+        if (task) {
+          // The worker went on with another CLI at a usage limit: the thread says so, and the task's face is the new one's.
+          const until = Date.now() + 47 * 60_000;
+          this.say(kept, runId, task.handle, [], 'moved', false, JSON.stringify({from: beat.from, to: beat.to, until}), null, at, undefined, task.id);
+          task.author = {...task.author, provider: beat.to, name: providerOf(beat.to).agent};
+          this.taskChanged(kept, task, at);
+        }
+        break;
+      case 'paused':
+        if (task) {
+          task.status = 'paused';
+          task.resumesAt = Date.now() + beat.minutes * 60_000;
+          this.taskChanged(kept, task, at);
         }
         break;
       case 'post': this.say(kept, runId, beat.from, beat.to, beat.kind, beat.main, beat.body, beat.verdict, at, undefined, taskId); break;
@@ -352,6 +369,7 @@ export class Engine {
   }
 
   private stop(kept: Kept) {
+    if (kept.pausedUntil) this.unpause(kept, 'stopped');
     if (!kept.working) return;
     kept.timers.forEach(clearTimeout);
     kept.timers = [];
@@ -366,10 +384,22 @@ export class Engine {
     this.changed();
   }
 
+  /**
+   * A channel paused at usage limits goes on: written to, its lead reads the message at once; stopped, its paused
+   * tasks stop with it.
+   */
+  private unpause(kept: Kept, then: 'stopped' | 'working') {
+    kept.pausedUntil = null;
+    kept.pausedBy = [];
+    if (then === 'stopped') for (const task of kept.tasks) if (task.status === 'paused') { task.status = 'stopped'; task.resumesAt = null; this.taskChanged(kept, task); }
+    this.changed();
+  }
+
   /** Stops one task: what was still to come in it is called off, and its worker is free. */
   private stopTask(kept: Kept, id: string) {
     const task = this.task(kept, id);
-    if (task.status !== 'working' && task.status !== 'waiting') return;
+    if (task.status !== 'working' && task.status !== 'waiting' && task.status !== 'paused') return;
+    task.resumesAt = null;
     kept.taskTimers.get(id)?.forEach(clearTimeout);
     kept.taskTimers.delete(id);
     if (kept.activity.get(task.handle)?.working) this.doing(kept, task.handle, false, '');
@@ -393,6 +423,7 @@ export class Engine {
     const message = this.say(kept, kept.run ?? this.id('run'), 'user', [task.handle], 'message', false, body, null, Date.now(), images, id);
     if (task.status !== 'working') {
       task.status = 'working';
+      task.resumesAt = null;
       this.taskChanged(kept, task);
       kept.working = true;
       this.changed();
@@ -607,6 +638,7 @@ export class Engine {
         delete this.drafts[channelId];
         const runId = this.id('run');
         if (kept.waiting) kept.waiting = null;
+        if (kept.pausedUntil) this.unpause(kept, 'working');
         // A DM is named by its first message.
         if (kept.kind === 'dm' && !kept.messages.length) kept.name = body.trim().split(/\s+/).slice(0, 5).join(' ') || kept.name;
         // A pasted or chosen image stays in the page: its `data:` address is its path, and `images.read` gives it back.

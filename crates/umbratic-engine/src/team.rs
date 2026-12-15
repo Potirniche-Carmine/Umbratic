@@ -247,6 +247,23 @@ pub fn worker_failed(handle: &str, task: &str, person: &str) -> String {
     format!("{handle} could not go on with {task}: its turn failed. {person} can see why in its thread.")
 }
 
+/// What a worker is told in a fresh session on a task another agent started: its brief, then where the task stands.
+pub fn carry_on(brief: &str, handoff: &str) -> String {
+    let handoff = handoff.trim();
+    let stands = if handoff.is_empty() { String::new() } else { format!("Where the task stands:\n{handoff}\n\n") };
+    format!("{brief}\n\n{stands}Another agent started this task and stopped at a usage limit. Carry on from here.")
+}
+
+/// What the lead is told when a task's worker went on in a fresh session at a usage limit.
+pub fn task_moved(handle: &str, task: &str) -> String {
+    format!("{handle} reached a usage limit on {task} and carries on with it in a fresh session.")
+}
+
+/// What the lead is told when a task waits for a usage limit to reset.
+pub fn task_paused(handle: &str, task: &str) -> String {
+    format!("{task} is paused: {handle} reached a usage limit and no other could take it on. It goes on by itself when the limit resets.")
+}
+
 /// What the lead is told after what reached it when none of it is from the person.
 pub fn wake_prompt(told: &str, person: &str) -> String {
     format!("{told}\n\nIf there is nothing {person} needs to hear now, reply with only {NOTHING}.")

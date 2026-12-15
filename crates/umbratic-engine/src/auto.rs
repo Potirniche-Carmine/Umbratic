@@ -1,94 +1,105 @@
 //! Who sits on a seat the person left on Auto.
 //!
-//! This is the one place that says which CLI, and which of its models, is the best for a seat now: change it here
-//! when that changes. The lead and the reviewer sit on a CLI's strongest model (on Claude Code, on Opus), and the
-//! workers on its everyday one, all at a balanced effort. A model is named by its id as its CLI lists it, or by
-//! words of its name for the ones that come after it, and a CLI that lists none of them gives the first model it
-//! lists.
+//! A seat on Auto runs on its CLI's own default model at the CLI's default effort: the model the CLI marks as its
+//! default when it marks one, so the interface can name it, and otherwise none at all, so the CLI picks. Which CLI
+//! is chosen by how much room each has under its usage limits: the lead on the first CLI with room, the workers
+//! spread across the CLIs with the most, and the reviewer on another CLI than theirs. No model is named here.
 
 use crate::model::ProviderId::{Antigravity, Claude, Codex, Grok};
 use crate::model::{Limit, Model, ProviderId, Seat, Seating, TeamSetup, DEFAULT};
 
-/// The lead plans the work and answers the person.
+/// A CLI whose most-used limit window is at this many percent or more has no room for an Auto seat: its work moves.
+pub const LIMIT_MOVE: f64 = 95.0;
+
+/// The lead plans the work and answers the person: the first CLI of these with room. The reviewer prefers this order
+/// too.
 const LEAD: [ProviderId; 4] = [Claude, Codex, Antigravity, Grok];
-/// The workers do the tasks, several at a time.
+/// Breaks ties between workers' CLIs with the same room.
 const WORKERS: [ProviderId; 4] = [Antigravity, Claude, Codex, Grok];
-/// The reviewer verifies what a worker did, on another CLI than the lead's when there is one: a second opinion.
-const REVIEWER: [ProviderId; 4] = [Antigravity, Claude, Codex, Grok];
 
-/// A CLI's strongest models, the strongest first: for the lead and the reviewer.
-fn strongest(id: ProviderId) -> &'static [&'static str] {
-    match id {
-        Claude => &["fable"],
-        Codex => &["gpt-6.2-astra", "astra"],
-        // Its orchestrator, which is named after Neon too, is a team of its own and not a seat on this one.
-        Antigravity => &["gemini-4-neon", "gemini 4 neon"],
-        Grok => &[],
-    }
-}
-
-/// A CLI's model for everyday work: for the workers, who do most of it. It is the one its maker has it use when
-/// none is chosen, or on the plans without its strongest.
-fn everyday(id: ProviderId) -> &'static [&'static str] {
-    match id {
-        Claude => &["opus"],
-        Codex => &["gpt-6.2-sol", "sol"],
-        Antigravity => &["gemini-4-hydrogen", "hydrogen"],
-        // The first model it lists is its default.
-        Grok => &[],
-    }
-}
-
-/// A CLI that is signed in: the models it lists, and the usage limits it reports.
+/// A CLI that is signed in: the models it lists, the usage limits it reports, and whether it is at a limit now.
 #[derive(Clone, Copy)]
 pub struct Connected<'a> {
     pub id: ProviderId,
     pub models: &'a [Model],
     pub limits: &'a [Limit],
+    /// A turn stopped at its limit, or a window of it is full, and it has not reset yet.
+    pub exhausted: bool,
 }
 
-/// Whether the account has a model its CLI lists. Claude Code lists Fable for every account, and on a plan without
-/// it bills it to usage credits without asking: an account that has it reports a usage limit of its own for it.
-fn included(connected: Connected, model: &Model) -> bool {
-    let limited = || connected.limits.iter().filter_map(|limit| limit.label.as_deref()).any(|label| label.to_lowercase().contains("fable"));
-    connected.id != Claude || !model.id.contains("fable") || limited()
-}
+impl Connected<'_> {
+    /// How much of its most-used limit window is used, in percent. None reported counts as nothing used.
+    pub fn used(&self) -> f64 {
+        self.limits.iter().map(|limit| limit.used).fold(0.0, f64::max)
+    }
 
-/// A balanced effort on a model: medium, or the nearest of it the model takes.
-fn effort(efforts: &[String]) -> String {
-    let taken = ["medium", "high", "low"].iter().find(|want| efforts.iter().any(|effort| effort == *want)).map(|found| (*found).to_owned());
-    taken.or(efforts.first().cloned()).unwrap_or_else(|| DEFAULT.to_owned())
-}
+    /// How much room it has under its limits, in percent.
+    pub fn headroom(&self) -> f64 {
+        100.0 - self.used()
+    }
 
-/// A seat on a CLI: on its strongest model the account has when the seat is a `strong` one (never Fable on Claude
-/// Code), and on its everyday one otherwise. A CLI that lists neither kind gives the other.
-fn seat(connected: Connected, strong: bool) -> Seat {
-    let named = |name: &&str| {
-        let has = |model: &&Model| [&model.id, &model.label].iter().any(|said| said.to_lowercase().contains(*name));
-        let models = || connected.models.iter().filter(|model| included(connected, model));
-        models().find(|model| model.id == *name).or_else(|| models().find(has))
-    };
-    let use_strong = strong && connected.id != Claude;
-    let (wanted, then) = if use_strong { (strongest(connected.id), everyday(connected.id)) } else { (everyday(connected.id), strongest(connected.id)) };
-    match wanted.iter().chain(then).find_map(named).or(connected.models.first()) {
-        Some(model) => Seat { provider: connected.id, model: model.id.clone(), effort: effort(&model.efforts), fast: false },
-        None => Seat { provider: connected.id, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned(), fast: false },
+    /// Whether an Auto seat can sit on it now.
+    pub fn usable(&self) -> bool {
+        !self.exhausted && self.used() < LIMIT_MOVE
+    }
+
+    /// A seat on its own default model at its default effort.
+    pub fn seat(&self) -> Seat {
+        let model = self.models.iter().find(|model| model.default).map_or_else(|| DEFAULT.to_owned(), |model| model.id.clone());
+        Seat { provider: self.id, model, effort: DEFAULT.to_owned(), fast: false }
     }
 }
 
-/// The team as it works now: each seat the person pinned as they pinned it, and each one on Auto on the best CLI
-/// for it that is signed in. The reviewer on Auto sits on another CLI than the lead's when there is one. While no
-/// CLI is signed in, a seat on Auto is on Claude Code's default model.
+/// The first of `order` that is signed in and `keeps`.
+fn first<'a>(order: &[ProviderId], connected: &[Connected<'a>], keeps: impl Fn(&Connected) -> bool) -> Option<Connected<'a>> {
+    order.iter().find_map(|id| connected.iter().find(|connected| connected.id == *id && keeps(connected)).copied())
+}
+
+/// The CLIs with room, the most room first; ties in the workers' order.
+fn spread<'a>(connected: &[Connected<'a>]) -> Vec<Connected<'a>> {
+    let mut usable: Vec<Connected> = connected.iter().filter(|connected| connected.usable()).copied().collect();
+    let rank = |id: ProviderId| WORKERS.iter().position(|each| *each == id).unwrap_or(WORKERS.len());
+    usable.sort_by(|a, b| b.headroom().total_cmp(&a.headroom()).then(rank(a.id).cmp(&rank(b.id))));
+    usable
+}
+
+/// Where Auto work on `from` goes when `from` is at its limit: the CLI with the most room of the others.
+pub fn elsewhere(connected: &[Connected], from: ProviderId) -> Option<Seat> {
+    spread(connected).into_iter().find(|connected| connected.id != from).map(|connected| connected.seat())
+}
+
+/// The team as it works now: each seat the person pinned as they pinned it, and each one on Auto on a CLI with room.
+/// While no CLI is signed in, a seat on Auto is on Claude Code's default.
 pub fn seated(setup: &TeamSetup, connected: &[Connected]) -> Seating {
-    let best = |order: &[ProviderId], but: Option<ProviderId>| {
-        let signed_in = |id: &ProviderId| connected.iter().find(|connected| connected.id == *id).copied();
-        order.iter().filter(|id| Some(**id) != but).find_map(signed_in).or_else(|| order.iter().find_map(signed_in))
-    };
     let unseated = || Seat { provider: Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned(), fast: false };
-    let auto = |order: &[ProviderId], but: Option<ProviderId>, strong: bool| best(order, but).map(|on| seat(on, strong)).unwrap_or_else(unseated);
-    let lead = setup.lead.clone().unwrap_or_else(|| auto(&LEAD, None, true));
-    let workers = setup.workers.iter().map(|worker| worker.clone().unwrap_or_else(|| auto(&WORKERS, None, false))).collect();
-    let reviewer = setup.review.then(|| setup.reviewer.clone().unwrap_or_else(|| auto(&REVIEWER, Some(lead.provider), true)));
+    let any = |order: &[ProviderId]| first(order, connected, |_| true).map(|on| on.seat());
+    let lead = setup.lead.clone().unwrap_or_else(|| first(&LEAD, connected, |on| on.usable()).map(|on| on.seat()).or_else(|| any(&LEAD)).unwrap_or_else(unseated));
+
+    let spread = spread(connected);
+    let mut auto = 0;
+    let workers: Vec<Seat> = setup
+        .workers
+        .iter()
+        .map(|worker| {
+            worker.clone().unwrap_or_else(|| {
+                let on = (!spread.is_empty()).then(|| spread[auto % spread.len()].seat());
+                auto += 1;
+                on.or_else(|| any(&WORKERS)).unwrap_or_else(unseated)
+            })
+        })
+        .collect();
+
+    let reviewer = setup.review.then(|| {
+        setup.reviewer.clone().unwrap_or_else(|| {
+            let theirs = |connected: &Connected| workers.iter().any(|worker| worker.provider == connected.id);
+            first(&LEAD, connected, |on| on.usable() && !theirs(on) && on.id != lead.provider)
+                .or_else(|| first(&LEAD, connected, |on| on.usable() && !theirs(on)))
+                .or_else(|| first(&LEAD, connected, |on| on.usable()))
+                .map(|on| on.seat())
+                .or_else(|| any(&LEAD))
+                .unwrap_or_else(unseated)
+        })
+    });
     Seating { lead, workers, reviewer, access: setup.access }
 }
 
@@ -97,15 +108,21 @@ mod tests {
     use super::*;
     use crate::model::Access;
 
-    fn models(listed: &[(&str, &str, &[&str])]) -> Vec<Model> {
-        let model = |(id, label, efforts): &(&str, &str, &[&str])| Model {
+    /// Models by id, the one marked default when `default` names it.
+    fn models(ids: &[&str], default: Option<&str>) -> Vec<Model> {
+        let model = |id: &&str| Model {
             id: (*id).to_owned(),
-            label: (*label).to_owned(),
-            efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+            label: id.to_uppercase(),
+            efforts: vec!["low".into(), "high".into()],
             context_window: None,
             fast: false,
+            default: default == Some(*id),
         };
-        listed.iter().map(model).collect()
+        ids.iter().map(model).collect()
+    }
+
+    fn used(percent: f64) -> Vec<Limit> {
+        vec![Limit { minutes: 300, used: percent, resets_at: None, label: None }, Limit { minutes: 10_080, used: 1.0, resets_at: None, label: None }]
     }
 
     /// What a seat is on, as "CLI model effort".
@@ -113,58 +130,86 @@ mod tests {
         format!("{} {} {}", seat.provider.as_str(), seat.model, seat.effort)
     }
 
+    fn seats(team: &Seating) -> (String, Vec<String>, Option<String>) {
+        (on(&team.lead), team.workers.iter().map(on).collect(), team.reviewer.as_ref().map(on))
+    }
+
     #[test]
-    fn seats_on_auto_sit_on_the_best_that_is_signed_in() {
-        let all = ["low", "medium", "high", "xhigh", "max"];
-        let claude = models(&[("opus", "Opus", &all), ("fable", "Fable", &all), ("sonnet", "Sonnet", &all)]);
-        // Each lists an older or a lesser model of the same name before the one that is meant.
-        let codex = models(&[
-            ("gpt-6-astra", "GPT-6 Astra", &["low", "high"]),
-            ("gpt-6.1-sol", "GPT-6.1 Sol", &["low", "medium"]),
-            ("gpt-6.2-sol", "GPT-6.2 Sol", &["low", "medium", "high"]),
-            ("gpt-6.2-astra", "GPT-6.2 Astra", &["medium", "high"]),
-        ]);
-        let listed = models(&[
-            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", &[]),
-            ("gemini-4-hydrogen", "Gemini 4 Hydrogen", &["low", "medium", "high"]),
-            ("gemini-4-neon-max", "Gemini 4 Neon (Deep)", &[]),
-            ("gemini-4-neon", "Gemini 4 Neon", &["low", "high", "xhigh"]),
-        ]);
-        let grok = models(&[("grok-4.7", "grok-4.7", &["low", "medium", "high"]), ("grok-4.6", "grok-4.6", &["low", "medium", "high"])]);
-        let limit = |label: Option<&str>| Limit { minutes: 10_080, used: 1.0, resets_at: None, label: label.map(str::to_owned) };
-        let fable = [limit(None), limit(Some("Fable weekly limit"))];
-        let connected = |id, models, limits| Connected { id, models, limits };
-        let claude = connected(Claude, &claude, &fable);
-        let (codex, antigravity, grok) = (connected(Codex, &codex, &[]), connected(Antigravity, &listed, &[]), connected(Grok, &grok, &[]));
-        let auto = TeamSetup { workers: vec![None; 2], ..TeamSetup::default() };
-        let seats = |team: &Seating| (on(&team.lead), team.workers.iter().map(on).collect::<Vec<_>>().join(", "), team.reviewer.as_ref().map(on));
-        let said = |lead: &str, workers: &str, reviewer: &str| (lead.to_owned(), [workers; 2].join(", "), Some(reviewer.to_owned()));
+    fn auto_seats_sit_on_each_clis_own_default_and_spread_by_room() {
+        // Claude Code and Grok Build say which model is their default; Codex and Antigravity do not.
+        let (claude, codex) = (models(&["a", "b"], Some("b")), models(&["c", "d"], None));
+        let (agy, grok) = (models(&["e"], None), models(&["f", "g"], Some("f")));
+        let none: Vec<Limit> = Vec::new();
+        let (claude_used, codex_used, agy_used, grok_used) = (used(30.0), used(10.0), used(60.0), used(10.0));
+        let all = [
+            Connected { id: Claude, models: &claude, limits: &claude_used, exhausted: false },
+            Connected { id: Codex, models: &codex, limits: &codex_used, exhausted: false },
+            Connected { id: Antigravity, models: &agy, limits: &agy_used, exhausted: false },
+            Connected { id: Grok, models: &grok, limits: &grok_used, exhausted: false },
+        ];
+        let auto = |workers: usize| TeamSetup { workers: vec![None; workers], ..TeamSetup::default() };
 
-        // Everything signed in: the lead on Claude's Opus (never Fable), the workers on Antigravity's everyday model,
-        // and the reviewer on the strongest of the best CLI that is not the lead's. Neon has no medium, so high.
-        let everything = seated(&auto, &[claude, codex, antigravity, grok]);
-        assert_eq!(seats(&everything), said("claude opus medium", "antigravity gemini-4-hydrogen medium", "antigravity gemini-4-neon high"));
-        assert_eq!(everything.access, Access::Auto);
-        // Without Antigravity the workers are on Claude's everyday model and the reviewer on Codex's strongest.
-        assert_eq!(seats(&seated(&auto, &[codex, claude])), said("claude opus medium", "claude opus medium", "codex gpt-6.2-astra medium"));
-        // One CLI takes every seat. Grok's is the first model it lists.
-        assert_eq!(seats(&seated(&auto, &[codex])), said("codex gpt-6.2-astra medium", "codex gpt-6.2-sol medium", "codex gpt-6.2-astra medium"));
-        assert_eq!(seats(&seated(&auto, &[grok])), said("grok grok-4.7 medium", "grok grok-4.7 medium", "grok grok-4.7 medium"));
-        // A CLI that lists none of its everyday models has its workers on its strongest, and one that has not
-        // listed its models yet sits on its default.
-        let paid = connected(Antigravity, &listed[2..], &[]);
-        assert_eq!(seats(&seated(&auto, &[paid])).1, ["antigravity gemini-4-neon high"; 2].join(", "));
-        assert_eq!(seats(&seated(&auto, &[connected(Codex, &[], &[])])).0, "codex default default");
+        // The lead on the first CLI of its order, on its marked default at its default effort. The workers on the CLIs
+        // with the most room, ties in the workers' order (Codex before Grok), round and round. The reviewer on a CLI
+        // no worker and not the lead is on.
+        let team = seated(&auto(5), &all);
+        assert_eq!(team.lead, Seat { provider: Claude, model: "b".into(), effort: DEFAULT.into(), fast: false });
+        assert_eq!(
+            seats(&team),
+            (
+                "claude b default".into(),
+                vec!["codex default default", "grok f default", "claude b default", "antigravity default default", "codex default default"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                Some("claude b default".into())
+            )
+        );
+        assert_eq!(team.access, Access::Auto);
+        // With fewer workers the reviewer avoids their CLIs and the lead's.
+        let two = seated(&auto(2), &all);
+        assert_eq!(seats(&two).1, ["codex default default", "grok f default"]);
+        assert_eq!(seats(&two).2.as_deref(), Some("antigravity default default"));
+
+        // A CLI at 95% or more, or one marked at its limit, takes no Auto seat: the lead goes to the next in its order,
+        // and so do the workers.
+        let full = used(95.0);
+        let mut limited = all;
+        limited[0].limits = &full;
+        limited[1].exhausted = true;
+        let team = seated(&auto(2), &limited);
+        assert_eq!(on(&team.lead), "antigravity default default");
+        assert_eq!(seats(&team).1, ["grok f default", "antigravity default default"]);
+        // No CLI with room: the lead on the first signed in, every Auto seat somewhere.
+        let mut none_left = limited;
+        none_left[2].exhausted = true;
+        none_left[3].exhausted = true;
+        let team = seated(&auto(1), &none_left);
+        assert_eq!(seats(&team), ("claude b default".into(), vec!["antigravity default default".into()], Some("claude b default".into())));
+        // No limits reported is all the room there is.
+        let fresh = [Connected { id: Grok, models: &grok, limits: &none, exhausted: false }, Connected { limits: &none, ..all[1] }];
+        assert_eq!(seats(&seated(&auto(2), &fresh)).1, ["codex default default", "grok f default"]);
         // With no CLI signed in, a seat on Auto is on Claude Code's default.
-        assert_eq!(seats(&seated(&auto, &[])).0, "claude default default");
+        assert_eq!(seats(&seated(&auto(1), &[])).0, "claude default default");
 
-        // A pinned seat stays as the person pinned it, and the reviewer on Auto moves off the lead's CLI; with the
-        // reviewer off there is none.
-        let pinned = Seat { provider: Codex, model: "gpt-6.2-astra".into(), effort: "high".into(), fast: false };
+        // Work moved off a CLI goes to the one of the others with the most room.
+        assert_eq!(elsewhere(&all, Codex).map(|seat| on(&seat)).as_deref(), Some("grok f default"));
+        assert_eq!(elsewhere(&none_left, Claude), None);
+    }
+
+    #[test]
+    fn pinned_seats_stay_as_pinned() {
+        let codex = models(&["c"], None);
+        let claude = models(&["b"], Some("b"));
+        let full = used(99.0);
+        let none: Vec<Limit> = Vec::new();
+        let connected =
+            [Connected { id: Claude, models: &claude, limits: &none, exhausted: false }, Connected { id: Codex, models: &codex, limits: &full, exhausted: true }];
+        let pinned = Seat { provider: Codex, model: "c".into(), effort: "high".into(), fast: false };
         let theirs = TeamSetup { lead: Some(pinned.clone()), workers: vec![None, Some(pinned.clone())], reviewer: None, review: true, access: Access::Read };
-        let team = seated(&theirs, &[claude, codex]);
-        assert_eq!(seats(&team), ("codex gpt-6.2-astra high".into(), "claude opus medium, codex gpt-6.2-astra high".into(), Some("claude opus medium".into())));
+        let team = seated(&theirs, &connected);
+        assert_eq!(seats(&team), ("codex c high".into(), vec!["claude b default".into(), "codex c high".into()], Some("claude b default".into())));
         assert_eq!(team.access, Access::Read);
-        assert_eq!(seated(&TeamSetup { review: false, ..theirs }, &[claude]).reviewer, None);
+        assert_eq!(seated(&TeamSetup { review: false, ..theirs }, &connected).reviewer, None);
     }
 }
