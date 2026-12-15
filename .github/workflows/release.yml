@@ -126,7 +126,7 @@ jobs:
           key: cargo-macos-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.ccache
+          path: ~/Library/Caches/ccache
           key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
           restore-keys: ccache-macos-${{ matrix.arch }}-
       # The image's Xcode, Ruby and CocoaPods serve the build as they are.
@@ -135,7 +135,8 @@ jobs:
           USE_CCACHE: '1'
         run: |
           brew install ccache
-          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          # ccache's own folder on macOS, which Xcode's compiler runs use whatever their environment.
+          echo "CCACHE_DIR=$HOME/Library/Caches/ccache" >> "$GITHUB_ENV"
           rustup toolchain install
           bash scripts/bootstrap-macos.sh
       - name: Build
@@ -145,6 +146,8 @@ jobs:
           # The checks run once, with the arm64 build.
           UMBRATIC_SKIP_TESTS: ${{ matrix.arch == 'x64' && '1' || '0' }}
         run: bash scripts/build-macos.sh
+      - name: Show how much ccache reused
+        run: ccache --show-stats
       - name: Load the Developer ID certificate and the notary key
         if: env.SIGNED == 'true'
         env:
