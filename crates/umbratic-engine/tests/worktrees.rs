@@ -108,7 +108,7 @@ while [ $# -gt 0 ]; do [ "$1" = --resume ] && session=$2; shift; done
 if [ -n "$streamed" ]; then
   # Written to as it runs, it is given its prompt as one line of JSON, and more lines after it.
   IFS= read -r line
-  prompt=$(printf '%s\n' "$line" | awk '{ bs = "\\"; s = substr($0, index($0, "\"text\":\"") + 8); gsub(/\\\\/, "\001", s); gsub(/\\"/, "\002", s); sub(/".*/, "", s); gsub(/\\n/, "\n", s); gsub(/\\t/, "\t", s); gsub(/\002/, "\"", s); n = split(s, part, "\001"); s = part[1]; for (i = 2; i <= n; i++) s = s bs part[i]; printf "%s", s }')
+  prompt=$(printf '%s\n' "$line" | perl -ne 'if (/"text":"((?:[^"\\]|\\.)*)"/) { $s = $1; $s =~ s/\\(.)/$1 eq "n" ? "\n" : $1 eq "t" ? "\t" : $1/ge; print $s }')
 else
   prompt=$(cat)
 fi
@@ -186,11 +186,13 @@ fn task_id(engine_tasks: &Value, title: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn worktree_isolation_end_to_end() {
     let scratch = tempfile::tempdir().unwrap();
-    let bin = scratch.path().join("bin");
-    let state = scratch.path().join("state");
-    let home = scratch.path().join("home");
-    let data = scratch.path().join("data");
-    let repo = scratch.path().join("repo");
+    // The folder as its workers see it from inside: on macOS the temporary folder is a link into /private.
+    let root = scratch.path().canonicalize().unwrap();
+    let bin = root.join("bin");
+    let state = root.join("state");
+    let home = root.join("home");
+    let data = root.join("data");
+    let repo = root.join("repo");
     for dir in [&bin, &state, &home, &repo] {
         std::fs::create_dir_all(dir).unwrap();
     }
