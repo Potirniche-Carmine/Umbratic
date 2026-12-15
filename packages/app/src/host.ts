@@ -21,6 +21,9 @@ type UmbraticWindow = {
   setKeepAwake?(awake: boolean): void;
   setKeepAwakeLidClosed?(enabled: boolean): Promise<boolean>;
   getKeepAwakeLidClosed?(): Promise<boolean>;
+  notify?(notice: SystemNotice): void;
+  getLaunchAtLogin?(): Promise<boolean | null>;
+  setLaunchAtLogin?(on: boolean): Promise<boolean>;
   addListener?(name: string): void;
   removeListeners?(count: number): void;
 };
@@ -450,6 +453,36 @@ export function getKeepAwakeLidClosed(): Promise<boolean> {
 export function setKeepAwakeLidClosed(enabled: boolean): Promise<boolean> {
   if (!macos || typeof window_?.setKeepAwakeLidClosed !== 'function') return Promise.resolve(false);
   return window_.setKeepAwakeLidClosed(enabled).then(Boolean);
+}
+
+/** A system notification, and the channel or task a click on it opens. */
+export type SystemNotice = {title: string; body: string; channelId?: string; taskId?: string};
+
+/** Shows a system notification (Notification Center on a Mac, a toast on Windows). Nothing in a browser. */
+export function notify(notice: SystemNotice) {
+  if (desktop) window_?.notify?.(notice);
+}
+
+/** Calls `open` with the channel or task of each notification the person clicks. Returns what stops it. */
+export function onNotificationClick(open: (target: {channelId?: string; taskId?: string}) => void): () => void {
+  if (!desktop || !window_) return () => undefined;
+  const listening = new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
+    'UmbraticNotificationClick',
+    (event: {channelId?: string; taskId?: string}) => { if (event) open(event); },
+  );
+  return () => listening.remove();
+}
+
+/** Whether Umbratic opens when the person logs in; null where the host cannot say or change it. */
+export function getLaunchAtLogin(): Promise<boolean | null> {
+  if (!desktop || typeof window_?.getLaunchAtLogin !== 'function') return Promise.resolve(null);
+  return window_.getLaunchAtLogin().then(on => (typeof on === 'boolean' ? on : null), () => null);
+}
+
+/** Has Umbratic open, or not, when the person logs in; resolves to whether it now does. */
+export function setLaunchAtLogin(on: boolean): Promise<boolean> {
+  if (!desktop || typeof window_?.setLaunchAtLogin !== 'function') return Promise.resolve(false);
+  return window_.setLaunchAtLogin(on).then(Boolean);
 }
 
 /** Starts continuous browser speech recognition when on web; returns a stop callback or null if unsupported. */

@@ -124,6 +124,9 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
+    // What Umbratic itself wrote for the user: Launch at login, and the name its notifications show.
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Umbratic');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\AppUserModelId\Umbratic.Desktop');
     RemoveData := False;
     RemoveRoot := InstalledDataRoot();
     if not UninstallSilent then

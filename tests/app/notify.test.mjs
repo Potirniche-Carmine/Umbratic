@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {createNotifier} from '../../packages/app/src/notify.ts';
+
+const author = (name = 'Codex') => ({name, role: 'lead', provider: 'codex', model: 'gpt'});
+const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
+  question: null, repliedAt: null, notes: '', pausedUntil: null, pausedBy: [], createdAt: 0, ...more});
+const task = (id, more = {}) => ({id, channelId: 'web', handle: 'worker-1', title: `Task ${id}`, status: 'working', writes: true, request: '',
+  author: author(), replies: 1, rootSeq: 0, landing: null, resumesAt: null, createdAt: 0, updatedAt: 0, ...more});
+const run = JSON.stringify({id: 'a1', title: 'Nightly build', prompt: 'Build and test everything.', skills: []});
+const message = (id, more = {}) => ({id, channelId: 'web', runId: 'r', seq: 1, from: 'automation', to: ['lead'], kind: 'automation', main: true,
+  body: run, verdict: null, author: null, thread: null, at: 0, ...more});
+
+function setup(quietIn = null) {
+  const sent = [];
+  const notifier = createNotifier(notice => sent.push(notice), id => id === quietIn);
+  notifier.seedChannels([channel('web'), channel('api')]);
+  return {sent, notifier};
+}
+
+test("a lead's question to the person is told once, with the question as its body", () => {
+  const {sent, notifier} = setup();
+  notifier.channel(channel('web', {waiting: 'question', question: 'Which database should I use?', repliedAt: 5}));
+  notifier.channel(channel('web', {waiting: 'question', question: 'Which database should I use?', repliedAt: 5, unread: 2}));
+  assert.deepEqual(sent, [{title: 'web', body: 'Which database should I use?', channelId: 'web'}]);
+  // Answered, then asked again: a new question.
+  notifier.channel(channel('web'));
+  notifier.channel(channel('web', {waiting: 'question', question: 'And the port?', repliedAt: 9}));
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].body, 'And the port?');
+  // A run that stopped is not a question.
+  notifier.channel(channel('api', {waiting: 'stopped'}));
+  assert.equal(sent.length, 2);
+});
+
+test('what a snapshot already shows says nothing', () => {
+  const sent = [];
+  const notifier = createNotifier(notice => sent.push(notice), () => false);
+  notifier.seedChannels([channel('web', {waiting: 'question', question: 'Old?', repliedAt: 1})]);
+  notifier.channel(channel('web', {waiting: 'question', question: 'Old?', repliedAt: 1}));
+  // A channel heard of for the first time is only known.
+  notifier.channel(channel('new', {waiting: 'question', question: 'Hi?'}));
+  notifier.seedTasks([task('1', {status: 'done'})]);
+  notifier.task(task('1', {status: 'done', replies: 2}));
+  assert.deepEqual(sent, []);
+});
+
+test('a task that waits, is done or failed is told once, with its title as the body and its task to open', () => {
+  const {sent, notifier} = setup();
+  notifier.seedTasks([task('1')]);
+  notifier.task(task('1', {status: 'waiting', updatedAt: 1}));
+  notifier.task(task('1', {status: 'working', updatedAt: 2}));
+  notifier.task(task('1', {status: 'done', updatedAt: 3}));
+  notifier.task(task('1', {status: 'done', updatedAt: 4, replies: 3}));
+  notifier.task(task('2'));
+  notifier.task(task('2', {status: 'failed', title: 'Fix the login', updatedAt: 5}));
+  notifier.task(task('2', {status: 'stopped', updatedAt: 6}));
+  assert.deepEqual(sent, [
+    {title: 'web: Task waiting', body: 'Task 1', channelId: 'web', taskId: '1'},
+    {title: 'web: Task done', body: 'Task 1', channelId: 'web', taskId: '1'},
+    {title: 'web: Task failed', body: 'Fix the login', channelId: 'web', taskId: '2'},
+  ]);
+});
+
+test("an automation's post in the main chat is told once; other messages are not", () => {
+  const {sent, notifier} = setup();
+  notifier.message(message('m1'));
+  notifier.message(message('m1'));
+  notifier.message(message('m2', {kind: 'message', from: 'lead', author: author('Lead'), body: 'Done.'}));
+  notifier.message(message('m3', {main: false}));
+  notifier.message(message('m4', {kind: 'message', from: 'user', body: 'Hi'}));
+  assert.deepEqual(sent, [{title: 'web: Nightly build', body: 'Build and test everything.', channelId: 'web'}]);
+});
+
+test('nothing is told about the channel the person is looking at, nor later', () => {
+  const {sent, notifier} = setup('web');
+  notifier.channel(channel('web', {waiting: 'question', question: 'Now?', repliedAt: 1}));
+  notifier.message(message('m1'));
+  notifier.message(message('m2', {channelId: 'api'}));
+  assert.deepEqual(sent.map(notice => notice.channelId), ['api']);
+});
+
+test('a long body is clipped to one line', () => {
+  const {sent, notifier} = setup();
+  notifier.message(message('m1', {body: `first\n\nsecond ${'x'.repeat(400)}`}));
+  assert.ok(sent[0].body.startsWith('first second '));
+  assert.equal(sent[0].body.length, 200);
+  assert.ok(sent[0].body.endsWith('…'));
+});

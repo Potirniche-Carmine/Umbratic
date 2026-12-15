@@ -2,7 +2,8 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {mergeTasks} from './boardColumns';
 import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
-import {onWillTerminate, onWindowBlur} from './host';
+import {notify, onReturn, onWillTerminate, onWindowBlur} from './host';
+import {createNotifier} from './notify';
 import {keepNotes, tellNote} from './notes';
 import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, SkillText, Theme, UmbraticSkill} from './protocol';
 import {sameSeat, teamPreview} from './team';
@@ -411,6 +412,10 @@ export function useEngine(props: EngineProps | undefined) {
     configureDraftSaver((id, body) => engine.call('channels.setDraft', {id, body}));
     const offBlur = onWindowBlur(() => { void flushDrafts(); });
     const offQuit = onWillTerminate(() => flushDrafts());
+    // Nothing is told about the channel the person is looking at.
+    let focused = true;
+    const notices = createNotifier(notify, id => focused && id === openRef.current);
+    const offFocus = [onWindowBlur(() => { focused = false; }), onReturn(() => { focused = true; })];
     extensionsRef.current = {};
     setExtensionsByProvider({});
     setPendingTeam(null);
@@ -422,10 +427,14 @@ export function useEngine(props: EngineProps | undefined) {
       // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
       engine.call('steps.watch', {targets: Array.from(watchedStepsRef.current.values(), entry => entry.target)}).catch(() => undefined);
       engine.call('snapshot', {}).then(result => {
+        notices.seedChannels(result.channels);
         accept(result);
         if (shown && shown === openRef.current) loadChannel(shown);
       }, fail);
-      engine.call('board', {}).then(result => setTasksById(prev => mergeTasks(prev, result.tasks)), fail);
+      engine.call('board', {}).then(result => {
+        notices.seedTasks(result.tasks);
+        setTasksById(prev => mergeTasks(prev, result.tasks));
+      }, fail);
       engine.call('skills.list', {}).then(setSkills, fail);
       engine.call('automations.list', {}).then(setAutomations, fail);
     };
@@ -485,6 +494,10 @@ export function useEngine(props: EngineProps | undefined) {
           return {...prev, [task.channelId]: next};
         });
       }),
+      engine.on('snapshot', next => notices.seedChannels(next.channels)),
+      engine.on('channel', notices.channel),
+      engine.on('task', notices.task),
+      engine.on('message', notices.message),
       engine.on('context', ({channelId, context}) => {
         setLiveContexts(map => (sameContext(map[channelId], context) ? map : {...map, [channelId]: context}));
       }),
@@ -492,6 +505,7 @@ export function useEngine(props: EngineProps | undefined) {
     return () => {
       offBlur();
       offQuit();
+      offFocus.forEach(off => off());
       void flushDrafts();
       configureDraftSaver(null);
       offs.forEach(off => off());

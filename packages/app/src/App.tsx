@@ -12,7 +12,7 @@ import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {Board} from './Board';
-import {keyProps, setKeepAwake, windowReady} from './host';
+import {keyProps, onNotificationClick, setKeepAwake, windowReady} from './host';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {Members} from './Members';
@@ -513,6 +513,20 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     else { taskToOpen.current = taskId; setPanelOpen(true); }
     onOpenChannel(id);
   }, [channelId, openTask, onOpenChannel]);
+  // A click on a system notification opens its channel, or its task: once the channels are known, when the click
+  // is what opened Umbratic.
+  const clicked = useRef<{channelId?: string; taskId?: string} | null>(null);
+  const openClicked = useRef<() => void>(() => undefined);
+  openClicked.current = () => {
+    const id = clicked.current?.channelId;
+    if (!id || !channels?.some(item => item.id === id)) return;
+    const taskId = clicked.current?.taskId;
+    clicked.current = null;
+    if (taskId) onOpenBoardTask(id, taskId);
+    else onOpenChannel(id);
+  };
+  useEffect(() => onNotificationClick(target => { clicked.current = target; openClicked.current(); }), []);
+  useEffect(() => { if (clicked.current) openClicked.current(); }, [channels]);
   const onNewChannel = useCallback(() => setDialog({kind: 'newChannel'}), []);
   const automationActions = useMemo(() => ({run: actions.runAutomation, set: actions.setAutomation, remove: actions.removeAutomation}), [actions]);
   const onRenameChannel = useCallback((item: Channel) => setDialog({kind: 'renameChannel', channel: item}), []);

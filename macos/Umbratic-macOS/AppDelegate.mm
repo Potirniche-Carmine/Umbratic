@@ -7,6 +7,7 @@
 #import <React/RCTRootView.h>
 #import <React/RCTUIManager.h>
 #import <ReactAppDependencyProvider/RCTAppDependencyProvider.h>
+#import <UserNotifications/UserNotifications.h>
 
 #import "../../native/macos/UMUpdateSupport.h"
 
@@ -23,6 +24,8 @@
 NSColor *UmbraticWindowBackground(void);
 void UmbraticReleaseKeepAwake(void);
 void UmbraticFlushBeforeTerminate(void);
+// native/macos/UmbraticWindow.mm: tells the interface which channel or task a clicked notification is about.
+void UmbraticNotificationClicked(NSDictionary *userInfo);
 
 // The interface draws a compact bar of this height across the top of the window;
 // the traffic lights sit in its middle, this far from the left edge.
@@ -110,6 +113,9 @@ static NSRect UmbraticSavedFrame(void)
   return UmbraticFrameUsable(frame) ? frame : NSZeroRect;
 }
 
+@interface AppDelegate () <UNUserNotificationCenterDelegate>
+@end
+
 @implementation AppDelegate {
   // The factory holds its delegate weakly.
   ReactNativeDelegate *_reactNativeDelegate;
@@ -123,6 +129,8 @@ static NSRect UmbraticSavedFrame(void)
   dispatch_semaphore_t _engineEnded;
   NSRect _savedFrame;
   NSSize _lastTrafficLightSize;
+  // The menu bar item that opens the window again, or quits, while it is closed.
+  NSStatusItem *_statusItem;
 }
 
 static __weak AppDelegate *UmbraticDelegate;
@@ -143,6 +151,8 @@ void UmbraticStopEngine(void)
 {
   UmbraticDelegate = self;
   [NSApp disableRelaunchOnLogin];
+  // Set before launching ends, so a click on a notification that opened the app is heard.
+  UNUserNotificationCenter.currentNotificationCenter.delegate = self;
   // Keep React Native's HTTP requests in memory so macOS does not create ~/Library/HTTPStorages/ai.umbratic.app.
   NSURLCache.sharedURLCache = [[NSURLCache alloc] initWithMemoryCapacity:0 diskCapacity:0 directoryURL:nil];
   RCTSetCustomNSURLSessionConfigurationProvider(^NSURLSessionConfiguration *{
@@ -159,6 +169,7 @@ void UmbraticStopEngine(void)
   _reactNativeDelegate = [ReactNativeDelegate new];
   _reactNativeDelegate.dependencyProvider = [RCTAppDependencyProvider new];
   _reactNativeFactory = [[RCTReactNativeFactory alloc] initWithDelegate:_reactNativeDelegate];
+  [self addStatusItem];
   NSDictionary *launchOptions = notification.userInfo;
   [self startEngine:^(NSDictionary *engine) {
     // Without an engine the interface gets no `engine` prop and says so on screen.
@@ -488,10 +499,64 @@ void UmbraticStopEngine(void)
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag
 {
   if (flag || !self.window) return YES;
-  [self.window makeKeyAndOrderFront:self];
+  [self showWindow];
+  return NO;
+}
+
+// Brings the window back: from the Dock, the menu bar item, or a notification.
+- (void)showWindow
+{
+  NSWindow *window = self.window;
+  if (!window) return;
+  if (window.miniaturized) [window deminiaturize:self];
+  [window makeKeyAndOrderFront:self];
+  [NSApp activate];
   [self positionTrafficLights];
   [self fitReactContentToWindow];
-  return NO;
+}
+
+// The app's shape in the menu bar, drawn as a template so it follows the bar's appearance.
+- (void)addStatusItem
+{
+  _statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+  NSImage *image = [NSImage imageNamed:@"MenuBarIcon"];
+  image.template = YES;
+  image.accessibilityDescription = @"Umbratic";
+  _statusItem.button.image = image;
+  NSMenu *menu = [NSMenu new];
+  NSMenuItem *open = [menu addItemWithTitle:@"Open Umbratic" action:@selector(openFromStatusItem:) keyEquivalent:@""];
+  open.target = self;
+  [menu addItem:NSMenuItem.separatorItem];
+  NSMenuItem *quit = [menu addItemWithTitle:@"Quit Umbratic" action:@selector(terminate:) keyEquivalent:@""];
+  quit.target = NSApp;
+  _statusItem.menu = menu;
+}
+
+- (void)openFromStatusItem:(id)sender
+{
+  [self showWindow];
+}
+
+#pragma mark - Notifications
+
+// A notification shows while Umbratic is in front too: the interface sends one only about what is not on screen.
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler
+{
+  completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+}
+
+// A click opens the window on the channel or task the notification is about.
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completionHandler
+{
+  NSDictionary *userInfo = response.notification.request.content.userInfo;
+  BOOL opened = [response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (opened) {
+      [self showWindow];
+      UmbraticNotificationClicked(userInfo);
+    }
+    completionHandler();
+  });
 }
 
 @end

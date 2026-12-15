@@ -337,6 +337,10 @@
 					CoreServices,
 					"-framework",
 					IOKit,
+					"-framework",
+					ServiceManagement,
+					"-framework",
+					UserNotifications,
 					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = ai.umbratic.app;
@@ -371,6 +375,10 @@
 					CoreServices,
 					"-framework",
 					IOKit,
+					"-framework",
+					ServiceManagement,
+					"-framework",
+					UserNotifications,
 					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = ai.umbratic.app;

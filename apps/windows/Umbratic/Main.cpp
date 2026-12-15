@@ -41,6 +41,15 @@ static bool windowCloaked = false;
 static constexpr UINT_PTR REVEAL_TIMER_ID = 1;
 static constexpr DWORD UMBRATIC_DWMWA_CLOAK = 13;
 static constexpr DWORD UMBRATIC_DWMWA_CAPTION_COLOR = 35;
+// Closing the window hides it to the notification area; only Quit (and an update) ends Umbratic.
+static bool quitting = false;
+static HICON trayIcon{};
+static UINT taskbarCreated{};
+static constexpr UINT TRAY_MESSAGE = WM_APP + 1;
+// Sent by a second launch of Umbratic to the one already running.
+static constexpr UINT SHOW_MESSAGE = WM_APP + 2;
+static constexpr UINT TRAY_OPEN = 1;
+static constexpr UINT TRAY_QUIT = 2;
 
 // Engine child process handles. Holding engineInWrite open keeps `umbratic-engine.exe --owned` alive;
 // closing it (or crashing) ends the engine cleanly without leaving orphans.
@@ -385,6 +394,61 @@ static std::filesystem::path PlacementFile() {
   return std::filesystem::path(to_hstring(umbratic::windows::DataDirectory()).c_str()) / L"window-placement.bin";
 }
 
+// The notification area icon. Added again when Explorer restarts.
+static void AddTrayIcon(HWND window) {
+  if (!trayIcon) {
+    trayIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+  }
+  NOTIFYICONDATAW data{sizeof(data)};
+  data.hWnd = window;
+  data.uID = 1;
+  data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+  data.uCallbackMessage = TRAY_MESSAGE;
+  data.hIcon = trayIcon;
+  wcscpy_s(data.szTip, L"Umbratic");
+  Shell_NotifyIconW(NIM_ADD, &data);
+  data.uVersion = NOTIFYICON_VERSION_4;
+  Shell_NotifyIconW(NIM_SETVERSION, &data);
+}
+
+static void RemoveTrayIcon(HWND window) {
+  NOTIFYICONDATAW data{sizeof(data)};
+  data.hWnd = window;
+  data.uID = 1;
+  Shell_NotifyIconW(NIM_DELETE, &data);
+}
+
+static void ShowTrayMenu(HWND window, POINT point) {
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+  AppendMenuW(menu, MF_STRING, TRAY_OPEN, L"Open Umbratic");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, TRAY_QUIT, L"Quit");
+  SetMenuDefaultItem(menu, TRAY_OPEN, FALSE);
+  // The menu closes on a click elsewhere only while its window is in front, hidden or not.
+  SetForegroundWindow(window);
+  UINT chosen = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, point.x, point.y, window, nullptr);
+  DestroyMenu(menu);
+  PostMessageW(window, WM_NULL, 0, 0);
+  if (chosen == TRAY_OPEN) umbratic::windows::OpenWindow();
+  else if (chosen == TRAY_QUIT) umbratic::windows::Quit();
+}
+
+// Brings the window back from the notification area, the taskbar, or a notification.
+void umbratic::windows::OpenWindow() {
+  if (!mainWindow) return;
+  if (IsIconic(mainWindow)) ShowWindow(mainWindow, SW_RESTORE);
+  else if (!IsWindowVisible(mainWindow)) ShowWindow(mainWindow, SW_SHOW);
+  SetForegroundWindow(mainWindow);
+}
+
+// Ends Umbratic: the window closes for good, and the engine stops after it.
+bool umbratic::windows::Quit() {
+  quitting = true;
+  return mainWindow && PostMessageW(mainWindow, WM_CLOSE, 0, 0);
+}
+
 static void SavePlacement(HWND window) {
   WINDOWPLACEMENT placement{sizeof(placement)};
   if (!GetWindowPlacement(window, &placement)) return;
@@ -413,7 +477,26 @@ static int RestorePlacement(HWND window, int show) {
 }
 
 static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+  if (taskbarCreated && message == taskbarCreated) {
+    AddTrayIcon(window);
+    return 0;
+  }
   switch (message) {
+    case TRAY_MESSAGE:
+      // NOTIFYICON_VERSION_4: the event is in the low word of lParam, the pointer's screen position in wParam.
+      switch (LOWORD(lParam)) {
+        case NIN_SELECT:
+        case NIN_KEYSELECT:
+          umbratic::windows::OpenWindow();
+          break;
+        case WM_CONTEXTMENU:
+          ShowTrayMenu(window, POINT{static_cast<short>(LOWORD(wParam)), static_cast<short>(HIWORD(wParam))});
+          break;
+      }
+      return 0;
+    case SHOW_MESSAGE:
+      umbratic::windows::OpenWindow();
+      return 0;
     case WM_GETMINMAXINFO: {
       auto& info = *reinterpret_cast<MINMAXINFO*>(lParam);
       auto dpi = GetDpiForWindow(window);
@@ -465,9 +548,18 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam
       umbratic::windows::NotifyWindowActive(LOWORD(wParam) != WA_INACTIVE);
       break;
     case WM_CLOSE:
-      SavePlacement(window);
+      if (IsWindowVisible(window)) SavePlacement(window);
+      // The team keeps working with the window closed.
+      if (!quitting) {
+        ShowWindow(window, SW_HIDE);
+        return 0;
+      }
       umbratic::windows::NotifyWillTerminate();
       DestroyWindow(window);
+      return 0;
+    case WM_ENDSESSION:
+      // Signing out, or an installer closing Umbratic.
+      if (wParam) umbratic::windows::Quit();
       return 0;
     case WM_SETCURSOR:
       if (customCursor && LOWORD(lParam) == HTCLIENT) {
@@ -477,7 +569,10 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam
       break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: PaintSurface(window); return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY:
+      RemoveTrayIcon(window);
+      PostQuitMessage(0);
+      return 0;
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
       umbratic::windows::ApplyAppearance(appearance);
@@ -512,6 +607,18 @@ static void RegisterInstalledVersion() {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   init_apartment(apartment_type::single_threaded);
+  // One Umbratic per sign-in: opening it again brings back the window of the one already running, even from the
+  // notification area. The mutex is released when the process ends.
+  HANDLE single = CreateMutexW(nullptr, FALSE, L"Local\\Umbratic.Desktop");
+  if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (HWND running = FindWindowW(L"UmbraticWindow", nullptr)) {
+      DWORD process{};
+      GetWindowThreadProcessId(running, &process);
+      AllowSetForegroundWindow(process);
+      PostMessageW(running, SHOW_MESSAGE, 0, 0);
+    }
+    return 0;
+  }
   RegisterInstalledVersion();
   try {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -622,6 +729,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     auto window = CreateWindowExW(0, cls.lpszClassName, L"Umbratic", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1028, 636, nullptr, nullptr, instance, nullptr);
     if (!window) check_win32(GetLastError());
     umbratic::windows::mainWindow = window;
+    taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    AddTrayIcon(window);
     auto dpi = GetDpiForWindow(window);
     int initialWidth = MulDiv(1028, dpi, 96);
     int initialHeight = MulDiv(636, dpi, 96);

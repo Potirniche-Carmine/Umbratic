@@ -7,7 +7,10 @@
 #include <shlwapi.h>
 #include <wincodec.h>
 #include <cwctype>
+#include <appmodel.h>
 #include <winrt/Windows.ApplicationModel.h>
+#include <winrt/Windows.Data.Xml.Dom.h>
+#include <winrt/Windows.UI.Notifications.h>
 
 using namespace winrt;
 using namespace Microsoft::ReactNative;
@@ -370,6 +373,119 @@ void UmbraticWindowModule::OpenFolder(std::string path) noexcept {
 
 void UmbraticWindowModule::AckTerminate() noexcept {
   terminateAcked.store(true);
+}
+
+static std::filesystem::path ExecutablePath() {
+  std::wstring executable(32768, L'\0');
+  auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+  if (length == 0 || length >= executable.size()) return {};
+  executable.resize(length);
+  return executable;
+}
+
+// Installed as an MSIX package (a development registration): the package names the app to Windows itself.
+static bool Packaged() {
+  UINT32 length = 0;
+  return GetCurrentPackageFullName(&length, nullptr) != APPMODEL_ERROR_NO_PACKAGE;
+}
+
+// How Windows knows the app a toast is from. Outside a package it is registered for the user, with the name and
+// picture the toast shows; no Start menu shortcut is needed.
+static constexpr wchar_t AppUserModelId[] = L"Umbratic.Desktop";
+
+static Windows::UI::Notifications::ToastNotifier Notifier() {
+  using Windows::UI::Notifications::ToastNotificationManager;
+  if (Packaged()) return ToastNotificationManager::CreateToastNotifier();
+  static bool registered = false;
+  if (!registered) {
+    HKEY key{};
+    auto path = std::wstring(L"Software\\Classes\\AppUserModelId\\") + AppUserModelId;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+      auto setText = [key](wchar_t const* name, std::wstring const& value) {
+        RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<BYTE const*>(value.c_str()), static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+      };
+      setText(L"DisplayName", L"Umbratic");
+      // The package's own logo, beside the folder the executable is in.
+      auto logo = ExecutablePath().parent_path().parent_path() / L"Images" / L"Square44x44Logo.scale-200.png";
+      std::error_code missing;
+      if (std::filesystem::is_regular_file(logo, missing)) setText(L"IconUri", logo.wstring());
+      RegCloseKey(key);
+      registered = true;
+    }
+  }
+  return ToastNotificationManager::CreateToastNotifier(AppUserModelId);
+}
+
+static std::string Field(JSValueObject const& object, char const* name) {
+  auto it = object.find(name);
+  return it != object.end() && it->second.Type() == JSValueType::String ? it->second.AsString() : std::string{};
+}
+
+void UmbraticWindowModule::Notify(JSValueObject notice) noexcept {
+  auto title = Field(notice, "title"), body = Field(notice, "body"), channelId = Field(notice, "channelId"), taskId = Field(notice, "taskId");
+  context.UIDispatcher().Post([title = std::move(title), body = std::move(body), channelId = std::move(channelId), taskId = std::move(taskId)]() {
+    try {
+      using namespace Windows::UI::Notifications;
+      Windows::Data::Xml::Dom::XmlDocument xml;
+      xml.LoadXml(L"<toast><visual><binding template=\"ToastGeneric\"><text/><text/></binding></visual></toast>");
+      auto texts = xml.GetElementsByTagName(L"text");
+      texts.Item(0).AppendChild(xml.CreateTextNode(to_hstring(title.empty() ? std::string("Umbratic") : title)));
+      texts.Item(1).AppendChild(xml.CreateTextNode(to_hstring(body)));
+      ToastNotification toast{xml};
+      // A click while Umbratic runs opens the window on the channel or task. Raised on a thread of the system's.
+      toast.Activated([channelId, taskId](ToastNotification const&, Windows::Foundation::IInspectable const&) {
+        if (!windowContext.Handle()) return;
+        windowContext.UIDispatcher().Post([channelId, taskId]() {
+          OpenWindow();
+          JSValueObject target;
+          if (!channelId.empty()) target["channelId"] = channelId;
+          if (!taskId.empty()) target["taskId"] = taskId;
+          windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticNotificationClick", std::move(target));
+        });
+      });
+      Notifier().Show(toast);
+    } catch (...) {}
+  });
+}
+
+// Launch at login is the Run value of the signed-in user, naming this executable. A package would need a StartupTask
+// instead; there the switch is not offered.
+static constexpr wchar_t RunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static constexpr wchar_t RunValue[] = L"Umbratic";
+
+static std::wstring LaunchCommand() {
+  auto executable = ExecutablePath();
+  return executable.empty() ? std::wstring{} : L"\"" + executable.wstring() + L"\"";
+}
+
+void UmbraticWindowModule::GetLaunchAtLogin(ReactPromise<JSValue> promise) noexcept {
+  auto command = LaunchCommand();
+  if (Packaged() || command.empty()) {
+    promise.Resolve(JSValue::Null.Copy());
+    return;
+  }
+  std::wstring value(32768, L'\0');
+  DWORD size = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+  bool on = RegGetValueW(HKEY_CURRENT_USER, RunKey, RunValue, RRF_RT_REG_SZ, nullptr, value.data(), &size) == ERROR_SUCCESS &&
+    _wcsicmp(value.c_str(), command.c_str()) == 0;
+  promise.Resolve(JSValue(on));
+}
+
+void UmbraticWindowModule::SetLaunchAtLogin(bool on, ReactPromise<bool> promise) noexcept {
+  auto command = LaunchCommand();
+  if (Packaged() || command.empty()) {
+    promise.Reject("Launch at login is not available for this installation.");
+    return;
+  }
+  LSTATUS result = on
+    ? RegSetKeyValueW(HKEY_CURRENT_USER, RunKey, RunValue, REG_SZ, command.c_str(), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)))
+    : RegDeleteKeyValueW(HKEY_CURRENT_USER, RunKey, RunValue);
+  // Turning off what was never on is done already.
+  if (result != ERROR_SUCCESS && (on || result != ERROR_FILE_NOT_FOUND)) {
+    promise.Reject(on ? "Could not have Umbratic open at login." : "Could not stop Umbratic opening at login.");
+    return;
+  }
+  promise.Resolve(on);
 }
 
 void NotifyWindowState(bool maximized) {

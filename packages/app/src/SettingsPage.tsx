@@ -6,7 +6,7 @@ import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './co
 import {dmModels} from './dms';
 import {ConfirmDialog, SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
-import {copyText, desktop, windows, getKeepAwakeLidClosed, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed} from './host';
+import {copyText, desktop, windows, getKeepAwakeLidClosed, getLaunchAtLogin, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed, setLaunchAtLogin} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
@@ -84,6 +84,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   const [generalError, setGeneralError] = useState<string | null>(null);
   const [lidAwake, setLidAwake] = useState(false);
   const [lidBusy, setLidBusy] = useState(false);
+  /** Whether Umbratic opens at login, as the host says; null where it cannot. */
+  const [loginLaunch, setLoginLaunch] = useState<boolean | null>(null);
   const ignoredKey = formatCopyIgnored(settings.copyIgnored);
   const [ignoredText, setIgnoredText] = useState(ignoredKey);
   useEffect(() => { setIgnoredText(ignoredKey); }, [ignoredKey]);
@@ -111,6 +113,12 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     sync();
     const off = onReturn(sync);
     return () => { current = false; off(); };
+  }, [active, section]);
+  useEffect(() => {
+    if (!active || section !== 'general') return;
+    let current = true;
+    getLaunchAtLogin().then(on => { if (current) setLoginLaunch(on); });
+    return () => { current = false; };
   }, [active, section]);
   useEffect(() => {
     if (!settings.keepAwake) setLidAwake(false);
@@ -159,6 +167,16 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
                 setGeneralError(cause instanceof Error ? cause.message : String(cause));
               },
             );
+          }} />
+        </Row> : null}
+        {loginLaunch !== null ? <Row label="Launch at login">
+          <Switch label="Launch at login" value={loginLaunch} onChange={next => {
+            setLoginLaunch(next);
+            setGeneralError(null);
+            setLaunchAtLogin(next).then(setLoginLaunch, cause => {
+              setLoginLaunch(!next);
+              setGeneralError(cause instanceof Error ? cause.message : String(cause));
+            });
           }} />
         </Row> : null}
         <Row label="Browser access" caption="Let coding agents browse web pages with Playwright."

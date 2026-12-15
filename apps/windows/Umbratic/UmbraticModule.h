@@ -10,6 +10,8 @@ void NotifyWillTerminate();
 void SetDragRegion(double x, double y, double width, double height);
 void SetCursorKind(std::string const& kind);
 void RevealWindow();
+void OpenWindow();
+bool Quit();
 void StopEngine();
 std::string DataDirectory();
 std::filesystem::path LocalAppData();
@@ -51,6 +53,12 @@ struct UmbraticWindowModule {
   void OpenFolder(std::string path) noexcept;
   REACT_METHOD(AckTerminate, L"ackTerminate")
   void AckTerminate() noexcept;
+  REACT_METHOD(Notify, L"notify")
+  void Notify(winrt::Microsoft::ReactNative::JSValueObject notice) noexcept;
+  REACT_METHOD(GetLaunchAtLogin, L"getLaunchAtLogin")
+  void GetLaunchAtLogin(winrt::Microsoft::ReactNative::ReactPromise<winrt::Microsoft::ReactNative::JSValue> promise) noexcept;
+  REACT_METHOD(SetLaunchAtLogin, L"setLaunchAtLogin")
+  void SetLaunchAtLogin(bool on, winrt::Microsoft::ReactNative::ReactPromise<bool> promise) noexcept;
   REACT_METHOD(AddListener, L"addListener")
   void AddListener(std::string) noexcept {}
   REACT_METHOD(RemoveListeners, L"removeListeners")

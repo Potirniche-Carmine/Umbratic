@@ -425,12 +425,13 @@ fire_and_forget Install(ReactContext context, ReactPromise<void> promise) {
       try {
         if (!mainWindow || !IsWindow(mainWindow) || WaitForSingleObject(worker->get(), 0) != WAIT_TIMEOUT)
           throw std::runtime_error("Umbratic could not restart. Try the update again.");
-        // `WM_CLOSE` runs `NotifyWillTerminate()` to flush unsaved drafts while the engine is still running;
-        // `Main.cpp` then calls `SignalEngineShutdown()` and `StopEngine()`, and the helper waits for both to exit.
+        // `Quit()` closes the window for good: `WM_CLOSE` runs `NotifyWillTerminate()` to flush unsaved drafts while the
+        // engine is still running; `Main.cpp` then calls `SignalEngineShutdown()` and `StopEngine()`, and the helper
+        // waits for both to exit.
         JsonObject permission;
         permission.SetNamedValue(L"workerPid", JsonValue::CreateNumberValue(GetProcessId(worker->get())));
         Write(transaction / L"install-permitted.json", permission);
-        if (!PostMessageW(mainWindow, WM_CLOSE, 0, 0)) {
+        if (!Quit()) {
           std::filesystem::remove(transaction / L"install-permitted.json");
           throw std::runtime_error("Umbratic could not close. Restart the app and try again.");
         }

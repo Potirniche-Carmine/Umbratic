@@ -3,6 +3,8 @@
 #import <React/RCTBridgeModule.h>
 #import <React/RCTEventEmitter.h>
 #import <React/RCTView.h>
+#import <ServiceManagement/ServiceManagement.h>
+#import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
 
 #import "UMUpdateSupport.h"
@@ -63,6 +65,9 @@ static id UmbraticSleepActivity = nil;
 static NSString *UmbraticLidSentinelPath = nil;
 static BOOL UmbraticLidBusy = NO;
 static BOOL UmbraticTerminateAcked = NO;
+// A notification clicked before the interface listened (the click opened the app): told once it listens.
+static NSDictionary *UmbraticPendingNotificationClick = nil;
+static BOOL UmbraticNotificationClickHeard = NO;
 
 @class UmbraticWindow;
 static __weak UmbraticWindow *UmbraticActiveWindowModule = nil;
@@ -166,6 +171,7 @@ NSColor *UmbraticWindowBackground(void)
   id _cursorMonitor;
   id _resignKeyObserver;
   id _becomeKeyObserver;
+  id _closeObserver;
   BOOL _observing;
   NSCursor *_lockedCursor;
   BOOL _cursorReassertPending;
@@ -181,12 +187,13 @@ RCT_EXPORT_MODULE(UmbraticWindow)
 // Every method touches AppKit.
 - (dispatch_queue_t)methodQueue { return dispatch_get_main_queue(); }
 
-- (NSArray<NSString *> *)supportedEvents { return @[@"UmbraticShortcut", @"UmbraticWindowState", @"UmbraticWillTerminate"]; }
+- (NSArray<NSString *> *)supportedEvents { return @[@"UmbraticShortcut", @"UmbraticWindowState", @"UmbraticWillTerminate", @"UmbraticNotificationClick"]; }
 
 - (instancetype)init
 {
   if ((self = [super init])) {
     UmbraticActiveWindowModule = self;
+    UmbraticNotificationClickHeard = NO;
   }
   return self;
 }
@@ -284,6 +291,19 @@ RCT_EXPORT_METHOD(setDragRegion:(double)x y:(double)y width:(double)width height
       }
     }];
   }
+  if (!_closeObserver) {
+    // Closing the window leaves Umbratic running in the background: the person is no longer looking at it.
+    _closeObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification
+                                                                     object:nil
+                                                                      queue:NSOperationQueue.mainQueue
+                                                                 usingBlock:^(NSNotification *note) {
+      UmbraticWindow *strongSelf = weakSelf;
+      if (!strongSelf || !strongSelf->_observing) return;
+      if (note.object == NSApp.mainWindow) {
+        [strongSelf sendEventWithName:@"UmbraticWindowState" body:@{@"active": @NO}];
+      }
+    }];
+  }
   if (_keyMonitor) return;
   _keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
     UmbraticWindow *strongSelf = weakSelf;
@@ -328,6 +348,10 @@ RCT_EXPORT_METHOD(setDragRegion:(double)x y:(double)y width:(double)width height
   if (_becomeKeyObserver) {
     [NSNotificationCenter.defaultCenter removeObserver:_becomeKeyObserver];
     _becomeKeyObserver = nil;
+  }
+  if (_closeObserver) {
+    [NSNotificationCenter.defaultCenter removeObserver:_closeObserver];
+    _closeObserver = nil;
   }
 }
 
@@ -800,6 +824,72 @@ RCT_EXPORT_METHOD(setKeepAwakeLidClosed:(BOOL)enabled resolver:(RCTPromiseResolv
   });
 }
 
+#pragma mark - Notifications
+
+// Asks for permission the first time; macOS remembers the answer and asks no more.
+RCT_EXPORT_METHOD(notify:(NSDictionary *)notice)
+{
+  UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+  content.title = [notice[@"title"] isKindOfClass:NSString.class] ? notice[@"title"] : @"Umbratic";
+  content.body = [notice[@"body"] isKindOfClass:NSString.class] ? notice[@"body"] : @"";
+  content.sound = UNNotificationSound.defaultSound;
+  NSMutableDictionary *target = [NSMutableDictionary new];
+  for (NSString *key in @[@"channelId", @"taskId"]) {
+    if ([notice[key] isKindOfClass:NSString.class]) target[key] = notice[key];
+  }
+  content.userInfo = target;
+  if (target[@"channelId"]) content.threadIdentifier = target[@"channelId"];
+  UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString content:content trigger:nil];
+  UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+  [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound) completionHandler:^(BOOL granted, NSError *error) {
+    if (granted) [center addNotificationRequest:request withCompletionHandler:nil];
+  }];
+}
+
+- (void)tellNotificationClick:(NSDictionary *)target
+{
+  if (_observing && UmbraticNotificationClickHeard) [self sendEventWithName:@"UmbraticNotificationClick" body:target];
+  else UmbraticPendingNotificationClick = target;
+}
+
+// The interface's listener for clicks may come after the click that opened the app.
+- (void)addListener:(NSString *)eventName
+{
+  [super addListener:eventName];
+  if (![eventName isEqualToString:@"UmbraticNotificationClick"]) return;
+  UmbraticNotificationClickHeard = YES;
+  if (!UmbraticPendingNotificationClick) return;
+  NSDictionary *target = UmbraticPendingNotificationClick;
+  UmbraticPendingNotificationClick = nil;
+  dispatch_async(dispatch_get_main_queue(), ^{ [self sendEventWithName:@"UmbraticNotificationClick" body:target]; });
+}
+
+#pragma mark - Launch at login
+
+// The app itself as a login item (SMAppService, macOS 13 and later): System Settings › General › Login Items lists it.
+RCT_EXPORT_METHOD(getLaunchAtLogin:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  resolve(@(SMAppService.mainAppService.status == SMAppServiceStatusEnabled));
+}
+
+RCT_EXPORT_METHOD(setLaunchAtLogin:(BOOL)on resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  SMAppService *service = SMAppService.mainAppService;
+  NSError *error = nil;
+  BOOL enabled = service.status == SMAppServiceStatusEnabled;
+  if (on && !enabled && ![service registerAndReturnError:&error] && service.status != SMAppServiceStatusRequiresApproval) {
+    reject(@"failed", @"Could not add Umbratic to your login items.", error);
+    return;
+  }
+  if (!on && enabled && ![service unregisterAndReturnError:&error]) {
+    reject(@"failed", @"Could not remove Umbratic from your login items.", error);
+    return;
+  }
+  // Turned off in System Settings before: only the person can allow it again, there.
+  if (on && service.status == SMAppServiceStatusRequiresApproval) [SMAppService openSystemSettingsLoginItems];
+  resolve(@(service.status == SMAppServiceStatusEnabled));
+}
+
 #pragma mark - Lifetime
 
 // A reload creates a new module; the old one's monitors must not outlive it.
@@ -820,6 +910,18 @@ RCT_EXPORT_METHOD(setKeepAwakeLidClosed:(BOOL)enabled resolver:(RCTPromiseResolv
 }
 
 @end
+
+// Called from AppDelegate when a notification is clicked: the channel or task it is about, for the interface to open.
+void UmbraticNotificationClicked(NSDictionary *userInfo)
+{
+  NSMutableDictionary *target = [NSMutableDictionary new];
+  for (NSString *key in @[@"channelId", @"taskId"]) {
+    if ([userInfo[key] isKindOfClass:NSString.class]) target[key] = userInfo[key];
+  }
+  UmbraticWindow *module = UmbraticActiveWindowModule;
+  if (module) [module tellNotificationClick:target];
+  else UmbraticPendingNotificationClick = target;
+}
 
 // Called from AppDelegate applicationWillTerminate: so JS flushes any unsaved prompt drafts to SQLite before shutdown.
 void UmbraticFlushBeforeTerminate(void)
