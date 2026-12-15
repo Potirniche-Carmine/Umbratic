@@ -11,6 +11,7 @@ import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import {isControlClick, measure, type Rect} from './Menu';
+import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
 import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
 import {chosen, groupRuns, modelStarts, names, question, recommended, took, type Choice, type Run} from './runs';
@@ -371,21 +372,24 @@ const TaskRow = memo(function TaskRow({task, name, now, paused, onOpen}: {
   </Hoverable>;
 });
 
-/** The rows of the tasks a lead message started. */
-const TaskRows = memo(function TaskRows({tasks, agents, providers, paused, onOpen}: {
-  tasks: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; onOpen: (taskId: string) => void;
+/** The rows of the tasks a lead message started, each with where its changes went under it once it is done. */
+const TaskRows = memo(function TaskRows({tasks, agents, providers, paused, changes, onOpen}: {
+  tasks: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions; onOpen: (taskId: string) => void;
 }) {
   const styles = useStyles();
   const now = useNow();
   return <View style={styles.taskRows}>
-    {tasks.map(task => <TaskRow key={task.id} task={task} now={now} paused={paused} onOpen={onOpen}
-      name={`${roleLabel(task.handle)} · ${authorModelName(task.author, task.handle, agents, providers)}`} />)}
+    {tasks.map(task => <React.Fragment key={task.id}>
+      <TaskRow task={task} now={now} paused={paused} onOpen={onOpen}
+        name={`${roleLabel(task.handle)} · ${authorModelName(task.author, task.handle, agents, providers)}`} />
+      {task.landing && changes ? <View style={styles.taskChanges}><ChangesLine task={task} actions={changes} /></View> : null}
+    </React.Fragment>)}
   </View>;
 });
 
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, tasks, agents, providers, paused, onChoose, onOpenAgent, onOpenTask, onOpenFile, onReadImage, onPreviewImage}: {
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, tasks, agents, providers, paused, changes, onChoose, onOpenAgent, onOpenTask, onOpenFile, onReadImage, onPreviewImage}: {
   message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
-  tasks?: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
+  tasks?: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void;
   onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (preview: ImagePreview) => void;
 }) {
@@ -423,7 +427,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         : <>
           {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         </>)}
-      {tasks?.length && onOpenTask ? <TaskRows tasks={tasks} agents={agents} providers={providers} paused={paused} onOpen={onOpenTask} /> : null}
+      {tasks?.length && onOpenTask ? <TaskRows tasks={tasks} agents={agents} providers={providers} paused={paused} changes={changes} onOpen={onOpenTask} /> : null}
     </View>
   </View>;
 });
@@ -533,8 +537,13 @@ const NO_TASKS: Task[] = [];
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenTask, onOpenFile, onReadImage}: {
-  channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[]; landing?: Landing | null; providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
+export const Chat = memo(function Chat({channelId, working, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenTask, onOpenFile, onReadImage}: {
+  channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
+  /** A DM's landing card. */
+  landing?: Landing | null;
+  /** What the line under a channel's finished task does. */
+  changes?: ChangesActions;
+  providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
 }) {
@@ -681,7 +690,7 @@ export const Chat = memo(function Chat({channelId, working, agents, messages, ru
             const sender = block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person;
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
               userName={userName} sender={sender} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
-              tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused}
+              tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused} changes={changes}
               onOpenAgent={onOpenAgent} onOpenTask={onOpenTask} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
@@ -764,6 +773,8 @@ const useStyles = themed(colors => StyleSheet.create({
   liveText: {color: colors.secondary},
   // A lead message's tasks, Slack-style: one quiet row each, under its words.
   taskRows: {marginTop: 6, marginLeft: -8, gap: 2, maxWidth: 720},
+  // Under the task's name: past its padding, its face and the space after it.
+  taskChanges: {paddingLeft: 32, paddingRight: 8, marginTop: -2, marginBottom: 4},
   taskRow: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 30, paddingHorizontal: 8, borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth, borderColor: 'transparent'},
   taskRowHovered: {backgroundColor: colors.raised, borderColor: colors.inputBorder},

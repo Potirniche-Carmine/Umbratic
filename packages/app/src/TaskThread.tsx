@@ -1,6 +1,7 @@
 import React, {memo, useMemo, useState} from 'react';
 import {StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {Avatar} from './Avatar';
+import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {Pulse, TaskStatusMark} from './Chat';
 import {Hoverable} from './controls';
 import {FadingScroll} from './FadingScroll';
@@ -124,10 +125,10 @@ function Reply({task, onSend}: {task: Task; onSend: (body: string) => void}) {
  * A task's thread in the right panel: what it is and who is on it, then its messages oldest first (the lead's prompt,
  * the reports with their logs, the reviews, the lead's follow-ups and the person's replies), and a box to reply in.
  */
-export const TaskThread = memo(function TaskThread({channelId, task, messages, agents, providers, activity, steps: source, userName, paused,
+export const TaskThread = memo(function TaskThread({channelId, task, messages, agents, providers, activity, steps: source, userName, paused, changes,
   onBack, onClose, onStop, onReply, onOpenFile}: {
   channelId: string; task: Task; messages: Message[]; agents: Agent[]; providers: Provider[]; activity: Record<string, Activity>;
-  steps: StepsSource; userName?: string; paused?: boolean;
+  steps: StepsSource; userName?: string; paused?: boolean; changes?: ChangesActions;
   onBack: () => void; onClose: () => void; onStop: (taskId: string) => void; onReply: (body: string, taskId: string) => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -179,6 +180,9 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
         steps={message.from === task.handle ? workerSteps.byMessage[message.id] : message.from === 'reviewer' ? reviewerSteps.byMessage[message.id] : undefined} />)}
       {now ? <View style={styles.nowRow}>
         <NowLine channelId={channelId} handle={now.handle} steps={now.steps} paused={paused} onOpenFile={onOpenFile} />
+      </View> : null}
+      {task.landing && changes ? <View style={styles.nowRow}>
+        <ChangesLine task={task} actions={changes} said={[...messages].reverse().find(message => message.kind === 'error')?.body} />
       </View> : null}
     </FadingScroll>
     <Reply key={task.id} task={task} onSend={body => onReply(body, task.id)} />

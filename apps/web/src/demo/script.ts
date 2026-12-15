@@ -7,6 +7,9 @@ export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: stri
 /** One turn of an agent: what it does, then what it writes. */
 export type Turn = {does: Did[]; says: string};
 
+/** What a task changed, as the unified diff of its commit. With `blocked`, git would not apply it: why. */
+export type Changes = {diff: string; blocked?: string};
+
 /** A review: the reviewer's turn and whether the work passed. */
 export type Review = Turn & {pass: boolean};
 
@@ -26,6 +29,8 @@ export type Script = {
   waits?: string[];
   /** How much slower than usual a worker takes its steps, by task. */
   slow?: Record<string, number>;
+  /** What each task changed, landed as it is done. */
+  changes?: Record<string, Changes>;
   answer?: Turn;
 };
 
@@ -40,7 +45,7 @@ export type Beat =
   | {at: number; type: 'step'; handle: string; did: Did; task?: string}
   | {at: number; type: 'post'; from: string; to: string[]; kind: 'message' | 'report' | 'review'; main: boolean; body: string; verdict: 'pass' | 'fail' | null; task?: string}
   | {at: number; type: 'task'; task: string; handle: string; title: string; body: string}
-  | {at: number; type: 'status'; task: string; status: 'done' | 'waiting'}
+  | {at: number; type: 'status'; task: string; status: 'done' | 'waiting'; changes?: Changes}
   | {at: number; type: 'done'};
 
 /** How long a step takes to show, by kind: long enough to read along, short enough to watch a whole run. */
@@ -111,7 +116,7 @@ export function beats(script: Script, workers: string[], reviewer: boolean): Bea
     free.set(who, end + 1);
     last = Math.max(last, end);
     if (script.waits?.includes(key)) out.push({at: end + 1, type: 'status', task: key, status: 'waiting'});
-    else if (!reviewer) out.push({at: end + 1, type: 'status', task: key, status: 'done'});
+    else if (!reviewer) out.push({at: end + 1, type: 'status', task: key, status: 'done', changes: script.changes?.[key]});
     else reports.push({key, index, at: end});
   };
   wanted.forEach((key, index) => work(key, 0, at + 500 + index * 380));
@@ -121,14 +126,14 @@ export function beats(script: Script, workers: string[], reviewer: boolean): Bea
     reports.sort((a, b) => a.at - b.at);
     const report = reports.shift()!;
     const review = script.reviews?.[report.key]?.[report.index];
-    if (!review) { out.push({at: report.at + 1, type: 'status', task: report.key, status: 'done'}); continue; }
+    if (!review) { out.push({at: report.at + 1, type: 'status', task: report.key, status: 'done', changes: script.changes?.[report.key]}); continue; }
     const start = Math.max(reviewerFree, report.at + 300);
     const end = turn(out, 'reviewer', start, review.does.map(did => ({...did, body: named(did.body)})), `Checking ${named(`Worker ${report.key.slice(7)}`)}'s work`, report.key);
     out.push({at: end, type: 'post', from: 'reviewer', to: [seat(report.key)], kind: 'review', main: false, body: named(review.says),
       verdict: review.pass ? 'pass' : 'fail', task: report.key}, {at: end, type: 'idle', handle: 'reviewer', task: report.key});
     reviewerFree = end + 1;
     last = Math.max(last, end);
-    if (review.pass) out.push({at: end + 1, type: 'status', task: report.key, status: 'done'});
+    if (review.pass) out.push({at: end + 1, type: 'status', task: report.key, status: 'done', changes: script.changes?.[report.key]});
     else work(report.key, report.index + 1, end + 400);
   }
 

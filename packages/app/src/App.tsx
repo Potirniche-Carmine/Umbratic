@@ -25,6 +25,8 @@ import type {Activity, Agent, Channel, FileView, ImageAttachment, LandingAction,
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {TaskThread} from './TaskThread';
+import {type ChangesActions} from './ChangesLine';
+import {DiffView} from './DiffView';
 import {openTaskOf, taskThread, withWaitingTasks} from './tasks';
 import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksWhileTyping, type ShortcutEvent} from './shortcuts';
 import {Sidebar, SIDEBAR_WIDTH} from './Sidebar';
@@ -275,6 +277,10 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     setPanelView({kind: 'task', taskId});
     setPanelOpen(true);
   }, []);
+  const changes = useMemo<ChangesActions | undefined>(() => (channelId ? {
+    act: (taskId, action) => actions.changeTask(channelId, taskId, action),
+    view: taskId => { setPanelView({kind: 'diff', taskId}); setPanelOpen(true); },
+  } : undefined), [channelId, actions]);
   // A worker on a task opens that task's thread; anyone else what they did.
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
@@ -534,10 +540,12 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         latestRun={runs[runs.length - 1] ?? null} activity={activity} working={channel.working} paused={!!settingsAt}
         onSelectAgent={onSelectAgent} onSetTeam={actions.setTeam} onClose={onClosePanel} />;
     const shownError = error ?? teamError;
-    const openedTask = !dm && panelView.kind === 'task' ? tasks.find(item => item.id === panelView.taskId) ?? null : null;
-    const panelSide = openedTask
+    const openedTask = !dm && (panelView.kind === 'task' || panelView.kind === 'diff') ? tasks.find(item => item.id === panelView.taskId) ?? null : null;
+    const panelSide = openedTask && panelView.kind === 'diff'
+      ? <DiffView channelId={channel.id} task={openedTask} load={actions.taskDiff} onBack={() => openTask(openedTask.id)} onClose={onClosePanel} />
+      : openedTask
       ? <TaskThread channelId={channel.id} task={openedTask} messages={taskThread(messages, openedTask.id)} agents={agents} providers={snapshot.providers}
-        activity={activity} steps={stepsSource} userName={settings.userName} paused={!!settingsAt}
+        activity={activity} steps={stepsSource} userName={settings.userName} paused={!!settingsAt} changes={changes}
         onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={openFile} />
       : !dm && panelView.kind === 'notes'
         ? <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} />
@@ -551,7 +559,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           : <ChannelHeader channel={channel} panelOpen={panelOpen} panelTip={panelTip} notesOpen={panelOpen && panelView.kind === 'notes'}
             onBrowseFolder={onBrowseFolder} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
         <Chat channelId={channel.id} working={channel.working} agents={agents} messages={messages} runs={runs} tasks={tasks}
-          landing={channel.landing} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
+          landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
           onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onReadImage={actions.readImage} />
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">

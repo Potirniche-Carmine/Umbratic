@@ -10,13 +10,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 
 use crate::model::{
-    Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Seat, Settings, Step, StepKind, Task, TaskStatus,
+    Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Seat, Settings, Step, StepKind, Task, TaskLanding,
+    TaskStatus,
     Verdict, Waiting, LEAD,
 };
 use crate::providers::Did;
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 
 /// The tables of a fresh database. A database of an earlier schema is backed up and replaced by these.
@@ -33,8 +34,8 @@ create index messages_main on messages (channel_id, seq, sender) where main = 1;
 create table tasks (channel_id text not null references channels(id) on delete cascade, id text not null,
   handle text not null, title text not null, status text not null, writes integer not null, request text not null,
   author text not null, replies integer not null default 0, root_seq integer not null default 0, session text,
-  worktree text, base text, reviews integer not null default 0, created_at integer not null, updated_at integer not null,
-  primary key (channel_id, id));
+  worktree text, base text, reviews integer not null default 0, land_from text, land_to text, landing text,
+  created_at integer not null, updated_at integer not null, primary key (channel_id, id));
 create table sessions (channel_id text not null references channels(id) on delete cascade, handle text not null,
   provider text not null, session text not null, model text not null default '', roster text,
   primary key (channel_id, handle, provider));
@@ -149,6 +150,10 @@ pub struct StoredTask {
     pub base: Option<String>,
     /// How many times the reviewer has checked it.
     pub reviews: u32,
+    /// The channel's worktree before a writing task's work first came into it, and after it last did: what lands in the
+    /// person's folder is what changed between the two.
+    pub land_from: Option<String>,
+    pub land_to: Option<String>,
 }
 
 /// Everything `channels.open` needs from SQLite, loaded under one connection lock.
@@ -995,6 +1000,7 @@ impl Store {
                 author: author.clone(),
                 replies: 0,
                 root_seq,
+                landing: None,
                 created_at: at,
                 updated_at: at,
             },
@@ -1002,11 +1008,13 @@ impl Store {
             worktree: None,
             base: None,
             reviews: 0,
+            land_from: None,
+            land_to: None,
         })
     }
 
     const TASK_SELECT: &'static str = "select id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at,
-           session, worktree, base, reviews, channel_id from tasks";
+           session, worktree, base, reviews, channel_id, land_from, land_to, landing from tasks";
 
     fn task_row(row: &Row) -> rusqlite::Result<StoredTask> {
         let status: String = row.get(3)?;
@@ -1024,6 +1032,7 @@ impl Store {
                     .map_err(|error| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error)))?,
                 replies: row.get(7)?,
                 root_seq: row.get(8)?,
+                landing: row.get::<_, Option<String>>(18)?.and_then(|raw| serde_json::from_str(&raw).ok()),
                 created_at: row.get(9)?,
                 updated_at: row.get(10)?,
             },
@@ -1031,6 +1040,8 @@ impl Store {
             worktree: row.get(12)?,
             base: row.get(13)?,
             reviews: row.get(14)?,
+            land_from: row.get(16)?,
+            land_to: row.get(17)?,
         })
     }
 
@@ -1082,6 +1093,27 @@ impl Store {
             .prepare_cached("update tasks set reviews = ?3 where channel_id = ?1 and id = ?2")
             .map_err(failed)?
             .execute(params![channel_id, id, reviews])
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// Keeps where a writing task's work stands in the channel's worktree: `from` only the first time it is given.
+    pub fn set_task_land_range(&self, channel_id: &str, id: &str, from: &str, to: &str) -> Result<()> {
+        self.lock()
+            .prepare_cached("update tasks set land_from = coalesce(land_from, ?3), land_to = ?4 where channel_id = ?1 and id = ?2")
+            .map_err(failed)?
+            .execute(params![channel_id, id, from, to])
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// Keeps where a task's changes went.
+    pub fn set_task_landing(&self, channel_id: &str, id: &str, landing: Option<&TaskLanding>) -> Result<()> {
+        let raw = landing.map(serde_json::to_string).transpose().map_err(|error| error.to_string())?;
+        self.lock()
+            .prepare_cached("update tasks set landing = ?3, updated_at = ?4 where channel_id = ?1 and id = ?2")
+            .map_err(failed)?
+            .execute(params![channel_id, id, raw, now()])
             .map_err(failed)?;
         Ok(())
     }

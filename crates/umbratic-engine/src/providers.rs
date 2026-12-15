@@ -250,6 +250,37 @@ impl Paths {
     }
 }
 
+impl Paths {
+    /// Runs GitHub's `gh` inside `dir`, found where the other CLIs are, without ever asking anything. None when it is
+    /// not installed, could not run or took longer than `limit`.
+    pub async fn gh(&self, dir: &Path, args: &[&str], limit: Duration) -> Option<GitOutput> {
+        let program = self.find("gh")?;
+        let mut command = self.command(&program);
+        command
+            .args(args)
+            .current_dir(dir)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("GH_SPINNER_DISABLED", "1")
+            .env("NO_COLOR", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        let output = tokio::time::timeout(limit, command.output()).await.ok()?.ok()?;
+        Some(GitOutput {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    /// Looks for commands only in `directories`, for tests that put stand-ins there.
+    #[cfg(test)]
+    pub(crate) fn within(directories: Vec<PathBuf>) -> Paths {
+        let joined = std::env::join_paths(&directories).unwrap_or_default();
+        Paths { ask_shell: false, places: RwLock::new(Places { directories, joined }), resolved: RwLock::new(std::collections::HashMap::new()) }
+    }
+}
+
 #[cfg(unix)]
 async fn shell_path() -> Vec<PathBuf> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());

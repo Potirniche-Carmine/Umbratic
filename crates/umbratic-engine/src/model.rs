@@ -681,8 +681,49 @@ pub struct Task {
     pub replies: u32,
     /// The `seq` of the lead's message in the main chat it hangs under.
     pub root_seq: i64,
+    /// Where its changes went once it was done: a writing task's, on the branch the person's folder is on.
+    pub landing: Option<TaskLanding>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Where a finished task's changes stand in the person's folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskLandingStatus {
+    /// They are on the folder's branch, as one commit; in a folder that is not a git repository, in the folder itself.
+    Applied,
+    /// Undo took them off again.
+    Undone,
+    /// The folder's branch went to its remote with them.
+    Pushed,
+    /// Git refused them, and nothing changed: `error` says why and what to do.
+    Blocked,
+}
+
+/// What a finished writing task changed, and where that went.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskLanding {
+    pub status: TaskLandingStatus,
+    /// The branch the person's folder is on. Empty for a folder that is not a git repository.
+    pub branch: String,
+    /// The commit they landed as. None while blocked, and in a folder that is not a git repository.
+    pub commit: Option<String>,
+    pub files_changed: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+    /// The paths changed, at most `TaskLanding::MOST_FILES`.
+    pub files: Vec<String>,
+    /// Where the branch's remote is, such as `github.com/owner/repo`. None without one.
+    pub remote_label: Option<String>,
+    /// The pull request opened for them, or the page to open one on.
+    pub pr_url: Option<String>,
+    pub error: Option<String>,
+}
+
+impl TaskLanding {
+    pub const MOST_FILES: usize = 50;
 }
 
 /// What a step of a turn is.

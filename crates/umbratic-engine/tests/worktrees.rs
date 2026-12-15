@@ -234,21 +234,24 @@ async fn worktree_isolation_end_to_end() {
         async move { ask(&engine, "channels.open", json!({"id": ws})).await["tasks"].clone() }
     };
 
-    // 1. Two concurrent channels edit the same filename simultaneously without colliding; user's repo stays untouched.
-    // A writing task works in its seat's own worktree and lands in the channel's `team/`; one that reads, in `team/`.
-    tokio::join!(
-        ask(&engine, "send", json!({"channelId": ws1, "body": "Direct edit on stream one"})),
-        ask(&engine, "send", json!({"channelId": ws2, "body": "Direct edit on stream two"})),
-    );
-    tokio::join!(wait_idle(&engine, &ws1), wait_idle(&engine, &ws2));
+    // 1. Two channels edit the same file, each in its own worktree. A writing task works in its seat's own worktree
+    // and lands in the channel's `team/`, then on the folder's branch as one commit; one that reads, in `team/`. The
+    // second channel starts from what the first landed, and its change lands on top.
+    ask(&engine, "send", json!({"channelId": ws1, "body": "Direct edit on stream one"})).await;
+    wait_idle(&engine, &ws1).await;
+    assert_eq!(std::fs::read_to_string(repo.join("stream.txt")).unwrap(), "stream one value\n");
+    ask(&engine, "send", json!({"channelId": ws2, "body": "Direct edit on stream two"})).await;
+    wait_idle(&engine, &ws2).await;
 
     let ws1_team = PathBuf::from(&data).join("worktrees").join(&ws1).join("team");
     let ws2_team = PathBuf::from(&data).join("worktrees").join(&ws2).join("team");
     assert_eq!(std::fs::read_to_string(ws1_team.join("stream.txt")).unwrap(), "stream one value\n");
     assert_eq!(std::fs::read_to_string(ws2_team.join("stream.txt")).unwrap(), "stream two value\n");
     assert_eq!(std::fs::read_to_string(ws1_team.join(".env")).unwrap(), "SECRET=local\n");
-    assert!(!repo.join("stream.txt").exists(), "user repo must stay untouched");
-    assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "original readme\n");
+    assert_eq!(std::fs::read_to_string(repo.join("stream.txt")).unwrap(), "stream two value\n");
+    assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "modified readme in stream one\n");
+    assert_eq!(git(&repo, &["log", "--format=%s"]), "Stream two\nStream one\ninitial commit");
+    assert_eq!(git(&repo, &["symbolic-ref", "--short", "HEAD"]), "release/1.2");
     let msgs = ask(&engine, "channels.open", json!({"id": ws1})).await["messages"].as_array().cloned().unwrap();
     let reports: Vec<&str> = msgs.iter().filter(|m| m["kind"] == "report").map(|m| m["body"].as_str().unwrap()).collect();
     let worker_dir = data.join("worktrees").join(&ws1).join("worker-1");
@@ -257,14 +260,22 @@ async fn worktree_isolation_end_to_end() {
     assert!(!data.join("worktrees").join(&ws1).join("worker-2").exists(), "a task that reads gets no worktree");
     assert_eq!(verdicts(&msgs, &task_id(&tasks(ws1.clone()).await, "Stream one")), ["pass"]);
     assert_eq!(verdicts(&msgs, &task_id(&tasks(ws1.clone()).await, "Look around")), Vec::<&str>::new());
-    // Its landing card shows what the channel's branch holds.
-    let landing = &ask(&engine, "snapshot", json!({})).await["channels"].as_array().unwrap().iter().find(|c| c["id"] == ws1).unwrap()["landing"].clone();
-    assert_eq!((&landing["status"], &landing["filesChanged"], &landing["runId"]), (&json!("ready"), &json!(2), &json!("task-1")), "{landing}");
+    // Where its changes went is kept with the task; a task that reads changed nothing.
+    let listed = tasks(ws1.clone()).await;
+    let stream_one = listed.as_array().unwrap().iter().find(|task| task["title"] == "Stream one").unwrap();
+    let landing = &stream_one["landing"];
+    assert_eq!(stream_one["status"], "done");
+    assert_eq!((&landing["status"], &landing["branch"], &landing["filesChanged"]), (&json!("applied"), &json!("release/1.2"), &json!(2)), "{landing}");
+    assert_eq!(landing["files"], json!(["README.md", "stream.txt"]));
+    assert_eq!(landing["commit"], git(&repo, &["rev-parse", "HEAD~1"]));
+    assert_eq!(landing["remoteLabel"], Value::Null);
+    assert!(listed.as_array().unwrap().iter().find(|task| task["title"] == "Look around").unwrap()["landing"].is_null());
+    let stream_two = tasks(ws2.clone()).await.as_array().unwrap().iter().find(|task| task["title"] == "Stream two").cloned().unwrap();
+    assert_eq!((&stream_two["landing"]["files"], &stream_two["landing"]["insertions"]), (&json!(["stream.txt"]), &json!(1)));
 
-    // 7 (checked here too). `files.read` reads from the channel's `team/`, which leaves the person's folder as it was.
-    let read_ws1 = ask(&engine, "files.read", json!({"path": "README.md", "channelId": ws1})).await;
-    assert_eq!(read_ws1["content"], "modified readme in stream one\n");
-    assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "original readme\n");
+    // 7 (checked here too). `files.read` reads from the channel's `team/`.
+    let read_ws2 = ask(&engine, "files.read", json!({"path": "stream.txt", "channelId": ws2})).await;
+    assert_eq!(read_ws2["content"], "stream two value\n");
 
     // 2. Parallel writing tasks, each reviewed once in `team/` without creating `reviewer/`.
     let msgs = request(&engine, &ws1, "Parallel build").await;
@@ -303,7 +314,9 @@ async fn worktree_isolation_end_to_end() {
     let off = task_id(&tasks(ws1.clone()).await, "Off");
     assert!(!msgs.iter().any(|m| m["thread"] == off.as_str() && m["kind"] == "review"));
     assert_eq!(std::fs::read_to_string(ws1_team.join("off.txt")).unwrap(), "review off edit\n");
-    assert!(finished_with(&state, &format!("task {off} 'Off' is done.")));
+    let applied = format!("Applied to release/1.2 as {}.", &git(&repo, &["rev-parse", "HEAD"])[..7]);
+    assert!(finished_with(&state, &format!("task {off} 'Off' is done.\n\n{applied}")));
+    assert_eq!(std::fs::read_to_string(repo.join("off.txt")).unwrap(), "review off edit\n");
     ask(&engine, "team.set", team(true)).await;
 
     // 4. Two tasks that change the same file: the second to finish hits a merge conflict and waits, its worker

@@ -70,7 +70,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          A worker knows nothing of this conversation, so each task's prompt stands on its own: the goal, the files, what done looks like. \
          Set `writes` to false for a task that only reads. When you start a task, tell {person} in a sentence what you started.\n\n\
          {seats} One task per worker at a time. `message_task` tells a task more, `stop_task` stops one. \
-         When a worker reports, check its result before you call `finish_task`, which brings a writing task's work in and says whether it passed.\n\n\
+         When a worker reports, check its result before you call `finish_task`, which brings a writing task's work in, applies it to {person}'s folder and says whether it passed.\n\n\
          Ask {person} only what you cannot decide yourself. Keep the channel's Notes current with `update_notes`: what {person} wants, \
          what was decided, what is under way. Your next session starts from them.\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
@@ -190,6 +190,31 @@ pub fn subagent_followup_prompt(messages: &[String]) -> String {
 /// What the lead reads when the person stops one of its tasks.
 pub fn person_stopped(person: &str, task: &str) -> String {
     format!("{person} stopped {task}.")
+}
+
+/// What finish_task says of a task whose changes landed on the folder's branch.
+pub fn applied(branch: &str, commit: &str) -> String {
+    format!("Applied to {branch} as {}.", short(commit))
+}
+
+/// What finish_task says of a task whose changes git would not land: the task waits for the person.
+pub fn not_applied(branch: &str, reason: &str, person: &str) -> String {
+    let branch = if branch.is_empty() { "the folder".to_owned() } else { branch.to_owned() };
+    format!("Its changes are not applied to {branch} yet: {reason} The task waits until {person} sees to it.")
+}
+
+/// What the lead reads when the person lands a task's changes that were held up.
+pub fn person_applied(person: &str, task: &str, branch: &str, commit: &str) -> String {
+    format!("{person} applied {task} to {branch} as {}.", short(commit))
+}
+
+/// What the lead reads when the person takes a task's changes off the folder's branch again.
+pub fn person_undid(person: &str, task: &str, branch: &str) -> String {
+    format!("{person} undid {task}: its changes are off {branch} now.")
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
 }
 
 /// A task as the lead reads it in what reaches it: its number, and its title in quotes.

@@ -210,6 +210,54 @@ pub fn parse_remote_label(url: &str) -> Option<String> {
     }
 }
 
+/// A remote's host, lowercased, and the path on it without `.git`: `("github.com", "owner/repo")`. The host is empty for
+/// a remote that is a folder on this computer.
+fn remote_parts(url: &str) -> Option<(String, String)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (host, path) = if let Some((scheme, after_scheme)) = trimmed.split_once("://") {
+        let (authority, path) = after_scheme.split_once('/').unwrap_or((after_scheme, ""));
+        let without_user = authority.rsplit_once('@').map_or(authority, |(_, right)| right);
+        let host = if scheme.eq_ignore_ascii_case("file") { "" } else { without_user.split(':').next().unwrap_or("") };
+        (host, path)
+    } else if !trimmed.starts_with(['/', '.', '\\']) && !looks_like_windows_drive(trimmed) && trimmed.contains(':') {
+        let (left, path) = trimmed.split_once(':').unwrap_or((trimmed, ""));
+        (left.rsplit_once('@').map_or(left, |(_, right)| right), path)
+    } else {
+        ("", trimmed)
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("").trim_matches(['/', '\\']);
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches(['/', '\\']);
+    if host.is_empty() && path.is_empty() {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), path.to_owned()))
+}
+
+/// Where a remote is, as a person reads it: `github.com/owner/repo`, or the name of the folder a remote on this
+/// computer is in.
+pub fn remote_place(url: &str) -> Option<String> {
+    let (host, path) = remote_parts(url)?;
+    if host.is_empty() {
+        return path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).map(str::to_owned);
+    }
+    Some(if path.is_empty() { host } else { format!("{host}/{path}") })
+}
+
+/// GitHub's page for opening a pull request from `branch` into `base`, for a remote on GitHub; None for any other.
+pub fn compare_url(url: &str, base: &str, branch: &str) -> Option<String> {
+    if parse_remote_label(url).as_deref() != Some("GitHub") {
+        return None;
+    }
+    let (_, path) = remote_parts(url)?;
+    if path.split('/').filter(|part| !part.is_empty()).count() != 2 {
+        return None;
+    }
+    Some(format!("https://github.com/{path}/compare/{base}...{branch}?expand=1"))
+}
+
 fn looks_like_windows_drive(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -1136,14 +1184,21 @@ pub enum ConflictPrep {
     NeedsTeam { files: Vec<String> },
 }
 
-pub async fn live_remote_label(paths: &Paths, repo_root: &Path, branch_hint: Option<&str>) -> Option<String> {
+/// The address of the remote `branch_hint` goes to, or of the folder's usual one.
+async fn remote_url(paths: &Paths, repo_root: &Path, branch_hint: Option<&str>) -> Option<String> {
     let remote = detect_remote_name(paths, repo_root, branch_hint).await.ok().flatten()?;
     let url_out = paths.git(repo_root, &["remote", "get-url", &remote]).await.ok()?;
-    if url_out.success {
-        parse_remote_label(&url_out.stdout)
-    } else {
-        None
-    }
+    let url = url_out.stdout.trim();
+    (url_out.success && !url.is_empty()).then(|| url.to_owned())
+}
+
+pub async fn live_remote_label(paths: &Paths, repo_root: &Path, branch_hint: Option<&str>) -> Option<String> {
+    parse_remote_label(&remote_url(paths, repo_root, branch_hint).await?)
+}
+
+/// Where the remote `branch_hint` goes to is, as `remote_place` says it.
+pub async fn live_remote_place(paths: &Paths, repo_root: &Path, branch_hint: Option<&str>) -> Option<String> {
+    remote_place(&remote_url(paths, repo_root, branch_hint).await?)
 }
 
 fn sanitize_git_error(prefix: &str, stderr: &str) -> String {
@@ -1328,7 +1383,7 @@ pub async fn moved(paths: &Paths, repo_root: &Path, current: &Landing) -> Option
     (now != current.base_branch).then(|| asked_again(current, now))
 }
 
-fn asked_again(current: &Landing, now: String) -> Landing {
+pub fn asked_again(current: &Landing, now: String) -> Landing {
     Landing {
         status: LandingStatus::Ready,
         error: Some(format!("Your folder is on {now} now, not on {}.", current.base_branch)),
@@ -1337,146 +1392,407 @@ fn asked_again(current: &Landing, now: String) -> Landing {
     }
 }
 
-/// Applies the channel branch (`branch`) to the branch the person's folder is on (`base_branch`) inside
-/// `repo_root`, never switching the folder to another branch and never leaving conflict markers in it on failure.
-#[allow(clippy::too_many_arguments)]
+/// How `apply_to_base` brings changes onto the branch the person's folder is on.
+#[derive(Clone, Copy, Debug)]
+pub enum Apply<'a> {
+    /// A DM's branch, merged as it is with `message`.
+    Merge { branch: &'a str, message: &'a str },
+    /// A channel task's work as one commit named `title`: what changed in the channel's worktree from `from` to `to`.
+    Squash { from: &'a str, to: &'a str, title: &'a str },
+}
+
+/// How `apply_to_base` went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// On `branch`, which is at `commit` now.
+    Done { branch: String, commit: String },
+    /// The changes were on the branch already.
+    Nothing,
+    /// The folder is on `now`, not on the branch asked for. Nothing was applied.
+    Moved { now: String },
+    /// Git would not, and nothing changed: why, and what to do. `branch` is the folder's, when it is on one.
+    Stopped { branch: Option<String>, reason: String },
+}
+
+/// What came of putting a task's changes on top of a branch, in the channel's worktree.
+enum Squashed {
+    Commit(String),
+    Empty,
+    Conflict(Vec<String>),
+}
+
+/// "a.txt, b.txt and 3 more".
+fn some_names(names: &[String]) -> String {
+    let more = names.len().saturating_sub(5);
+    let mut out = names[..names.len() - more].join(", ");
+    if more > 0 {
+        out.push_str(&format!(" and {more} more"));
+    }
+    out
+}
+
+/// Makes one commit named `title` on top of `base_ref` that changes what changed in `team_dir` from `from` to `to`,
+/// without moving the worktree's branch: the worktree is back where it was after, whatever happened.
+async fn squash_onto(paths: &Paths, team_dir: &Path, base_ref: &str, from: &str, to: &str, title: &str) -> Result<Squashed, String> {
+    let prefix = commit_prefix(paths, team_dir).await;
+    let tree = format!("{to}^{{tree}}");
+    let made = git_prefixed(paths, team_dir, &prefix, &["commit-tree", &tree, "-p", from, "-m", title]).await?;
+    if !made.success {
+        return Err(git_err("Could not gather the task's changes", &made));
+    }
+    let squashed = made.stdout.trim().to_owned();
+    let branch = paths.git(team_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    let back = if branch.success { branch.stdout.trim().to_owned() } else { rev_parse(paths, team_dir, "HEAD").await? };
+    let detached = paths.git(team_dir, &["checkout", "--detach", base_ref]).await?;
+    if !detached.success {
+        return Err(git_err("Could not prepare the task's changes", &detached));
+    }
+    let picked = git_prefixed(paths, team_dir, &prefix, &["cherry-pick", "--no-commit", &squashed]).await;
+    let outcome = match picked {
+        Ok(out) if out.success => {
+            let unchanged = paths.git(team_dir, &["diff", "--cached", "--quiet"]).await.is_ok_and(|out| out.success);
+            if unchanged {
+                Ok(Squashed::Empty)
+            } else {
+                match git_prefixed(paths, team_dir, &prefix, &["commit", "--no-verify", "-C", &squashed]).await {
+                    Ok(out) if out.success => rev_parse(paths, team_dir, "HEAD").await.map(Squashed::Commit),
+                    Ok(out) => Err(git_err("Could not make the commit", &out)),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+        Ok(out) => {
+            let files = conflicted_files(paths, team_dir).await;
+            if files.is_empty() {
+                Err(git_err("Could not put the task's changes together", &out))
+            } else {
+                Ok(Squashed::Conflict(files))
+            }
+        }
+        Err(error) => Err(error),
+    };
+    let _ = paths.git(team_dir, &["reset", "--hard"]).await;
+    let _ = paths.git(team_dir, &["cherry-pick", "--quit"]).await;
+    let returned = paths.git(team_dir, &["checkout", &back]).await?;
+    if !returned.success {
+        return Err(git_err("Could not put the channel's worktree back", &returned));
+    }
+    outcome
+}
+
+/// What the person changed in `repo_root` and has not committed, among the files that going from `base_ref` to
+/// `target` changes: git does not replace those.
+async fn local_changes_in(paths: &Paths, repo_root: &Path, base_ref: &str, target: &str) -> Result<Vec<String>, String> {
+    let changed = paths.git(repo_root, &["diff", "--name-only", "-z", "--no-renames", base_ref, target]).await?;
+    if !changed.success {
+        return Err(git_err("Could not list the files these changes touch", &changed));
+    }
+    let changed: Vec<&str> = changed.stdout.split('\0').filter(|path| !path.is_empty()).collect();
+    let status = paths.git(repo_root, &["status", "--porcelain", "-z", "--untracked-files=no"]).await?;
+    if !status.success {
+        return Err(git_err("Could not read what changed in your folder", &status));
+    }
+    let mut local: Vec<String> = Vec::new();
+    let mut entries = status.stdout.split('\0');
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (codes, path) = entry.split_at(3);
+        let mut paths_here = vec![path.to_owned()];
+        if codes.contains(['R', 'C']) {
+            paths_here.extend(entries.next().map(str::to_owned));
+        }
+        for path in paths_here {
+            if changed.contains(&path.as_str()) && !local.contains(&path) {
+                local.push(path);
+            }
+        }
+    }
+    Ok(local)
+}
+
+/// Applies changes to the branch the person's folder is on inside `repo_root`: a DM's branch (`Apply::Merge`), or a
+/// channel task's work as one commit (`Apply::Squash`). With `base_branch`, only while the folder is on that branch.
+/// It never switches the folder to another branch and never leaves conflict markers or a half-done merge in it: what
+/// git refuses leaves the folder as it was.
 pub async fn apply_to_base(
     paths: &Paths,
     repo_root: &Path,
     team_dir: &Path,
-    ws_name: &str,
-    branch: &str,
-    base_branch: &str,
+    base_branch: Option<&str>,
     copy_ignored: &[String],
-    mut current: Landing,
-) -> Result<Landing, String> {
-    let Some(now) = folder_branch(paths, repo_root).await else {
-        current.status = LandingStatus::Conflict;
-        current.error = Some("Your folder is not on a branch right now. Switch it to a branch, then try Apply again.".to_owned());
-        return Ok(current);
+    how: Apply<'_>,
+) -> Result<Applied, String> {
+    let again = match how {
+        Apply::Merge { .. } => "then try Apply again.",
+        Apply::Squash { .. } => "then press Try again.",
     };
-    if now != base_branch {
-        return Ok(asked_again(&current, now));
+    let Some(now) = folder_branch(paths, repo_root).await else {
+        return Ok(Applied::Stopped { branch: None, reason: format!("Your folder is not on a branch right now. Switch it to a branch, {again}") });
+    };
+    if base_branch.is_some_and(|base| base != now) {
+        return Ok(Applied::Moved { now });
     }
-    current.remote_label = live_remote_label(paths, repo_root, Some(base_branch)).await;
+    let stop = |reason: String| Ok(Applied::Stopped { branch: Some(now.clone()), reason });
     if is_git_worktree(paths, team_dir).await {
         snapshot_seat(paths, team_dir, None, "umbratic: final edits", copy_ignored).await?;
     }
 
-    let base_ref = format!("refs/heads/{base_branch}");
+    let base_ref = format!("refs/heads/{now}");
     if !ref_exists(paths, repo_root, &base_ref).await? {
-        current.status = LandingStatus::Conflict;
-        current.error = Some(format!("The starting branch {base_branch} was not found in your folder."));
-        return Ok(current);
+        return stop(format!("The starting branch {now} was not found in your folder."));
     }
 
-    let status_out = paths.git(repo_root, &["status", "--porcelain", "--untracked-files=no"]).await?;
-    if status_out.success && !status_out.stdout.trim().is_empty() {
-        current.status = LandingStatus::Conflict;
-        current.error = Some("Your folder has unsaved changes. Save or undo them first, then try Apply again.".to_owned());
-        return Ok(current);
-    }
-
-    let branch_ref = format!("refs/heads/{branch}");
-    if !ref_exists(paths, repo_root, &branch_ref).await? {
-        current.status = LandingStatus::Conflict;
-        current.error = Some(format!("Branch {branch} was not found in your folder."));
-        return Ok(current);
-    }
-
-    let standing = local_files_in_the_way(paths, repo_root, &base_ref, &branch_ref).await?;
-    if !standing.is_empty() {
-        let more = standing.len().saturating_sub(5);
-        let mut names = standing[..standing.len() - more].join(", ");
-        if more > 0 {
-            names.push_str(&format!(" and {more} more"));
+    let target = match how {
+        Apply::Merge { branch, .. } => {
+            let status_out = paths.git(repo_root, &["status", "--porcelain", "--untracked-files=no"]).await?;
+            if status_out.success && !status_out.stdout.trim().is_empty() {
+                return stop(format!("Your folder has unsaved changes. Save or undo them first, {again}"));
+            }
+            let branch_ref = format!("refs/heads/{branch}");
+            if !ref_exists(paths, repo_root, &branch_ref).await? {
+                return stop(format!("Branch {branch} was not found in your folder."));
+            }
+            branch_ref
         }
-        current.status = LandingStatus::Conflict;
-        current.error = Some(format!(
-            "Your folder has local files that would be overwritten by these changes: {names}. Move or save them first, then try Apply again."
+        Apply::Squash { from, to, title } => match squash_onto(paths, team_dir, &base_ref, from, to, title).await? {
+            Squashed::Commit(commit) => commit,
+            Squashed::Empty => return Ok(Applied::Nothing),
+            Squashed::Conflict(files) => {
+                return stop(format!(
+                    "{now} has changed in {} since this task started, in the same places. Reply here to have the worker bring {now} into its work, \
+                     or change those files back, {again}",
+                    some_names(&files)
+                ))
+            }
+        },
+    };
+
+    let standing = local_files_in_the_way(paths, repo_root, &base_ref, &target).await?;
+    if !standing.is_empty() {
+        return stop(format!(
+            "Your folder has local files that would be overwritten by these changes: {}. Move or save them first, {again}",
+            some_names(&standing)
         ));
-        return Ok(current);
+    }
+    if let Apply::Squash { .. } = how {
+        let local = local_changes_in(paths, repo_root, &base_ref, &target).await?;
+        if !local.is_empty() {
+            return stop(format!(
+                "Your folder has unsaved changes in {}, which these changes also change. Save or undo them there, {again}",
+                some_names(&local)
+            ));
+        }
     }
 
     let prefix = commit_prefix(paths, repo_root).await;
-    let merge_msg = format!("Merge {ws_name}");
-    let merged = git_prefixed(paths, repo_root, &prefix, &["merge", "--no-edit", "--no-verify", "-m", &merge_msg, &branch_ref]).await?;
+    let merged = match how {
+        Apply::Merge { message, .. } => git_prefixed(paths, repo_root, &prefix, &["merge", "--no-edit", "--no-verify", "-m", message, &target]).await?,
+        Apply::Squash { .. } => paths.git(repo_root, &["merge", "--ff-only", &target]).await?,
+    };
     if merged.success {
         if is_git_worktree(paths, team_dir).await {
-            let _ = paths.git(team_dir, &["merge", "--ff-only", &base_ref]).await;
+            match how {
+                Apply::Merge { .. } => {
+                    let _ = paths.git(team_dir, &["merge", "--ff-only", &base_ref]).await;
+                }
+                Apply::Squash { .. } => catch_up(paths, team_dir, &base_ref).await,
+            }
         }
-        current.status = LandingStatus::AppliedLocal;
-        current.error = None;
-        return Ok(current);
+        return Ok(Applied::Done { commit: rev_parse(paths, repo_root, "HEAD").await?, branch: now });
     }
 
     let conflicts = conflicted_files(paths, repo_root).await;
     let _ = paths.git(repo_root, &["merge", "--abort"]).await;
-    current.status = LandingStatus::Conflict;
     if !conflicts.is_empty() {
-        current.error = Some(format!(
-            "Could not apply cleanly because {base_branch} also changed: {}. Have the team update its changes to match {base_branch}, then apply again.",
+        return stop(format!(
+            "Could not apply cleanly because {now} also changed: {}. Have the team update its changes to match {now}, {again}",
             conflicts.join(", ")
         ));
-    } else {
-        let lower = merged.stderr.to_ascii_lowercase();
-        if lower.contains("untracked working tree files") || lower.contains("would be overwritten") {
-            current.error = Some(
-                "Your folder has local files that would be overwritten by these changes. Move or save them first, then try Apply again.".to_owned(),
-            );
-        } else {
-            current.error = Some(sanitize_git_error(&format!("Could not apply cleanly to {base_branch}."), &merged.stderr));
-        }
     }
-    Ok(current)
+    let lower = merged.stderr.to_ascii_lowercase();
+    if lower.contains("untracked working tree files") || lower.contains("would be overwritten") {
+        return stop(format!("Your folder has local files that would be overwritten by these changes. Move or save them first, {again}"));
+    }
+    stop(sanitize_git_error(&format!("Could not apply cleanly to {now}."), &merged.stderr))
 }
 
-/// Pushes either `base_branch` (`is_separate_branch == false`) or the isolated branch (`is_separate_branch == true`)
-/// to the configured remote with a bounded timeout and plain-language error messages.
+/// Brings what the folder's branch holds now into the channel's worktree, so the next task starts from it and nothing
+/// lands twice. One that would not merge cleanly is left as it was.
+async fn catch_up(paths: &Paths, team_dir: &Path, base_ref: &str) {
+    let prefix = commit_prefix(paths, team_dir).await;
+    let message = format!("umbratic: bring in {}", base_ref.trim_start_matches("refs/heads/"));
+    let merged = git_prefixed(paths, team_dir, &prefix, &["merge", "--no-edit", "--no-verify", "-m", &message, base_ref]).await;
+    if !merged.is_ok_and(|out| out.success) {
+        let _ = paths.git(team_dir, &["merge", "--abort"]).await;
+    }
+}
+
+/// How `push_branch_to_remote` went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pushed {
+    Done,
+    /// The folder has no remote to push to.
+    NoRemote,
+    /// The remote refused it, or could not be reached: why, in plain words.
+    Refused(String),
+}
+
+/// Pushes `push_refspec` to the remote `remote_branch_hint` goes to, within a minute, saying what went wrong in plain
+/// words about `target_label_branch`.
 pub async fn push_branch_to_remote(
     paths: &Paths,
     repo_root: &Path,
     remote_branch_hint: &str,
     push_refspec: &str,
     target_label_branch: &str,
-    is_separate_branch: bool,
-    mut current: Landing,
-) -> Result<Landing, String> {
-    let remote = detect_remote_name(paths, repo_root, Some(remote_branch_hint)).await?;
-    let Some(remote) = remote else {
-        current.remote_label = None;
-        if is_separate_branch {
-            current.error = Some("This folder is not connected to an online repository yet.".to_owned());
-            current.status = LandingStatus::PushBlocked;
-        } else {
-            current.status = LandingStatus::AppliedLocal;
-            current.error = None;
-        }
-        return Ok(current);
+) -> Result<Pushed, String> {
+    let Some(remote) = detect_remote_name(paths, repo_root, Some(remote_branch_hint)).await? else {
+        return Ok(Pushed::NoRemote);
     };
-
-    current.remote_label = live_remote_label(paths, repo_root, Some(remote_branch_hint)).await;
-    let label = current.remote_label.as_deref().unwrap_or("the remote").to_owned();
+    let label = live_remote_label(paths, repo_root, Some(remote_branch_hint)).await.unwrap_or_else(|| "the remote".to_owned());
     let args = ["push", "-u", &remote, push_refspec];
-    match paths.git_with_timeout(repo_root, &args, Duration::from_secs(60)).await {
-        Ok(out) if out.success => {
-            current.status = if is_separate_branch {
-                LandingStatus::BranchPushed
-            } else {
-                LandingStatus::AppliedPushed
-            };
-            current.error = None;
-        }
-        Ok(out) => {
-            current.status = LandingStatus::PushBlocked;
-            current.error = Some(plain_push_error(&out.stderr, target_label_branch, &label));
-        }
-        Err(_) => {
-            current.status = LandingStatus::PushBlocked;
-            current.error = Some(format!("Uploading to {label} took too long. Check your connection and try again."));
+    Ok(match paths.git_with_timeout(repo_root, &args, Duration::from_secs(60)).await {
+        Ok(out) if out.success => Pushed::Done,
+        Ok(out) => Pushed::Refused(plain_push_error(&out.stderr, target_label_branch, &label)),
+        Err(_) => Pushed::Refused(format!("Uploading to {label} took too long. Check your connection and try again.")),
+    })
+}
+
+/// What a commit changed: its paths (at most `TaskLanding::MOST_FILES`), how many, and the lines added and taken out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    pub files: Vec<String>,
+    pub files_changed: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+}
+
+/// What changed in `dir` from `from` to `to`.
+pub async fn changed_between(paths: &Paths, dir: &Path, from: &str, to: &str) -> Result<Changed, String> {
+    let numstat = paths.git(dir, &["diff", "--numstat", "-z", "--no-renames", from, to]).await?;
+    if !numstat.success {
+        return Err(git_err("Could not count the changes", &numstat));
+    }
+    let mut changed = Changed::default();
+    for entry in numstat.stdout.split('\0').filter(|entry| !entry.trim().is_empty()) {
+        let mut cols = entry.trim_start_matches('\n').splitn(3, '\t');
+        let add = cols.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        let del = cols.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        let Some(path) = cols.next() else { continue };
+        changed.files_changed = changed.files_changed.saturating_add(1);
+        changed.insertions = changed.insertions.saturating_add(add);
+        changed.deletions = changed.deletions.saturating_add(del);
+        if changed.files.len() < crate::model::TaskLanding::MOST_FILES {
+            changed.files.push(path.to_owned());
         }
     }
-    Ok(current)
+    Ok(changed)
+}
+
+/// What `commit` changed, as a unified diff, cut short as a run's diff is.
+pub async fn commit_diff(paths: &Paths, repo_root: &Path, commit: &str) -> Result<String, String> {
+    let shown = paths.git(repo_root, &["show", "--format=", "--no-color", "--no-ext-diff", "--no-renames", commit]).await?;
+    if !shown.success {
+        return Err(git_err("Could not show these changes", &shown));
+    }
+    Ok(truncate_diff(shown.stdout.trim_start().to_owned()))
+}
+
+/// Takes the commit `commit` off `branch` again: off the end of the branch while it is still its newest and on no
+/// remote, else with a commit that reverts it. The channel's worktree in `team_dir` follows. What git refuses leaves
+/// the folder as it was, and the answer says why.
+pub async fn undo_landing(paths: &Paths, repo_root: &Path, team_dir: &Path, branch: &str, commit: &str) -> Result<Result<(), String>, String> {
+    match folder_branch(paths, repo_root).await {
+        Some(now) if now == branch => {}
+        Some(now) => return Ok(Err(format!("Your folder is on {now} now. Switch it back to {branch}, then press Undo again."))),
+        None => return Ok(Err(format!("Your folder is not on a branch right now. Switch it back to {branch}, then press Undo again."))),
+    }
+    let head = rev_parse(paths, repo_root, "HEAD").await?;
+    let parent = format!("{commit}^");
+    let touched = paths.git(repo_root, &["diff", "--name-only", "--no-renames", &parent, commit]).await?;
+    let touched: Vec<String> = touched.stdout.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect();
+    let remote = paths.git(repo_root, &["branch", "-r", "--contains", commit]).await?;
+    let on_remote = remote.success && !remote.stdout.trim().is_empty();
+    let local = local_changes_in(paths, repo_root, &parent, commit).await?;
+    if !local.is_empty() {
+        return Ok(Err(format!("Your folder has unsaved changes in {}. Save or undo them there, then press Undo again.", some_names(&local))));
+    }
+
+    let prefix = commit_prefix(paths, repo_root).await;
+    if head == commit && !on_remote {
+        let reset = paths.git(repo_root, &["reset", "--keep", &parent]).await?;
+        if !reset.success {
+            return Ok(Err(sanitize_git_error("Could not undo these changes.", &reset.stderr)));
+        }
+        if is_git_worktree(paths, team_dir).await {
+            let reverted = git_prefixed(paths, team_dir, &prefix, &["revert", "--no-edit", commit]).await;
+            if !reverted.is_ok_and(|out| out.success) {
+                let _ = paths.git(team_dir, &["revert", "--abort"]).await;
+            }
+        }
+        return Ok(Ok(()));
+    }
+
+    let reverted = git_prefixed(paths, repo_root, &prefix, &["revert", "--no-edit", commit]).await?;
+    if reverted.success {
+        if is_git_worktree(paths, team_dir).await {
+            catch_up(paths, team_dir, &format!("refs/heads/{branch}")).await;
+        }
+        return Ok(Ok(()));
+    }
+    let _ = paths.git(repo_root, &["revert", "--abort"]).await;
+    if reverted.stderr.contains("local changes would be overwritten") {
+        return Ok(Err("Your folder has changes staged for a commit. Commit or unstage them, then press Undo again.".to_owned()));
+    }
+    let mut since: Vec<String> = Vec::new();
+    if !touched.is_empty() {
+        let mut args = vec!["diff", "--name-only", "--no-renames", commit, "HEAD", "--"];
+        args.extend(touched.iter().map(String::as_str));
+        if let Ok(out) = paths.git(repo_root, &args).await {
+            since = out.stdout.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect();
+        }
+    }
+    Ok(Err(if since.is_empty() {
+        sanitize_git_error("Could not undo these changes.", &reverted.stderr)
+    } else {
+        format!("{} changed since, in the same places, so these changes cannot be taken out on their own.", some_names(&since))
+    }))
+}
+
+/// Pushes `commit` to the folder's remote as the branch `head`, and opens a pull request for it into `base`: with `gh`
+/// when it is installed and signed in to the remote's host, else on the page GitHub has for it. The answer is the
+/// pull request's address, or the page's; None for a remote that is not on GitHub and no `gh`.
+pub async fn open_pull_request(
+    paths: &Paths,
+    repo_root: &Path,
+    base: &str,
+    head: &str,
+    commit: &str,
+    title: &str,
+    body: &str,
+) -> Result<Result<Option<String>, String>, String> {
+    match push_branch_to_remote(paths, repo_root, base, &format!("{commit}:refs/heads/{head}"), head).await? {
+        Pushed::Done => {}
+        Pushed::NoRemote => return Ok(Err("This folder is not connected to an online repository yet.".to_owned())),
+        Pushed::Refused(error) => return Ok(Err(error)),
+    }
+    let Some(url) = remote_url(paths, repo_root, Some(base)).await else { return Ok(Ok(None)) };
+    if let Some((host, path)) = remote_parts(&url).filter(|(host, _)| !host.is_empty()) {
+        let signed_in = paths.gh(repo_root, &["auth", "status", "--hostname", &host], Duration::from_secs(15)).await.is_some_and(|out| out.success);
+        if signed_in {
+            let repo = format!("{host}/{path}");
+            let args = ["pr", "create", "--repo", &repo, "--base", base, "--head", head, "--title", title, "--body", body];
+            if let Some(out) = paths.gh(repo_root, &args, Duration::from_secs(60)).await {
+                let said = format!("{}\n{}", out.stdout, out.stderr);
+                if let Some(link) = said.split_whitespace().find(|word| word.starts_with("https://")) {
+                    return Ok(Ok(Some(link.trim_end_matches(['.', ',']).to_owned())));
+                }
+            }
+        }
+    }
+    Ok(Ok(compare_url(&url, base, head)))
 }
 
 /// Starts merging `base_branch` into the team's isolated workspace (`team_dir`) so the team can resolve
@@ -1815,48 +2131,36 @@ mod tests {
 
         // Dirty tracked file in repo_root refuses apply cleanly without modifying repo_root.
         std::fs::write(repo.join("README.md"), "dirty host\n").unwrap();
-        let dirty = apply_to_base(&paths, &repo, &wt.team_dir, "Feature", &wt.branch, &wt.base_branch, &[".env".into()], summary.clone())
-            .await
-            .unwrap();
-        assert_eq!(dirty.status, LandingStatus::Conflict);
-        assert!(dirty.error.as_deref().unwrap().contains("unsaved changes"));
+        let merge = Apply::Merge { branch: &wt.branch, message: "umbratic: Feature" };
+        let dirty = apply_to_base(&paths, &repo, &wt.team_dir, Some(&wt.base_branch), &[".env".into()], merge).await.unwrap();
+        assert!(matches!(&dirty, Applied::Stopped { reason, .. } if reason.contains("unsaved changes")), "{dirty:?}");
         assert!(!repo.join("added.txt").exists());
 
         // Restore clean tracked state and check detached HEAD refusal.
         assert!(paths.git(&repo, &["checkout", "--", "README.md"]).await.unwrap().success);
         assert!(paths.git(&repo, &["checkout", "--detach", "HEAD"]).await.unwrap().success);
-        let detached = apply_to_base(&paths, &repo, &wt.team_dir, "Feature", &wt.branch, &wt.base_branch, &[".env".into()], summary.clone())
-            .await
-            .unwrap();
-        assert_eq!(detached.status, LandingStatus::Conflict);
-        assert!(detached.error.as_deref().unwrap().contains("not on a branch"));
+        let detached = apply_to_base(&paths, &repo, &wt.team_dir, Some(&wt.base_branch), &[".env".into()], merge).await.unwrap();
+        assert!(matches!(&detached, Applied::Stopped { branch: None, reason } if reason.contains("not on a branch")), "{detached:?}");
 
         // A folder on another branch than the card names is asked about again, with that branch named: nothing is
         // applied, and the folder stays on the branch it is on.
         assert!(paths.git(&repo, &["checkout", "-b", "feature/next", "main"]).await.unwrap().success);
-        let asked = apply_to_base(&paths, &repo, &wt.team_dir, "Feature", &wt.branch, &wt.base_branch, &[".env".into()], summary.clone())
-            .await
-            .unwrap();
-        assert_eq!((asked.status, asked.base_branch.as_str()), (LandingStatus::Ready, "feature/next"));
-        assert_eq!(asked.error.as_deref(), Some("Your folder is on feature/next now, not on main."));
+        let asked = apply_to_base(&paths, &repo, &wt.team_dir, Some(&wt.base_branch), &[".env".into()], merge).await.unwrap();
+        assert_eq!(asked, Applied::Moved { now: "feature/next".to_owned() });
         assert!(!repo.join("added.txt").exists());
         assert_eq!(folder_branch(&paths, &repo).await.as_deref(), Some("feature/next"));
 
         // Applied to the branch the folder is on, which it stays on: main is left as it was.
-        let applied = apply_to_base(&paths, &repo, &wt.team_dir, "Feature", &wt.branch, "feature/next", &[".env".into()], asked).await.unwrap();
-        assert_eq!(applied.status, LandingStatus::AppliedLocal);
-        assert_eq!(applied.error, None);
+        let applied = apply_to_base(&paths, &repo, &wt.team_dir, Some("feature/next"), &[".env".into()], merge).await.unwrap();
+        assert!(matches!(&applied, Applied::Done { branch, .. } if branch == "feature/next"), "{applied:?}");
         assert_eq!(std::fs::read_to_string(repo.join("added.txt")).unwrap(), "one\ntwo\n");
         assert_eq!(folder_branch(&paths, &repo).await.as_deref(), Some("feature/next"));
         assert!(!paths.git(&repo, &["cat-file", "-e", "main:added.txt"]).await.unwrap().success);
 
         // Switch back to main and apply cleanly (fast-forward).
         assert!(paths.git(&repo, &["checkout", "main"]).await.unwrap().success);
-        let applied = apply_to_base(&paths, &repo, &wt.team_dir, "Feature", &wt.branch, &wt.base_branch, &[".env".into()], summary.clone())
-            .await
-            .unwrap();
-        assert_eq!(applied.status, LandingStatus::AppliedLocal);
-        assert_eq!(applied.error, None);
+        let applied = apply_to_base(&paths, &repo, &wt.team_dir, Some(&wt.base_branch), &[".env".into()], merge).await.unwrap();
+        assert!(matches!(&applied, Applied::Done { branch, .. } if branch == "main"), "{applied:?}");
         assert_eq!(std::fs::read_to_string(repo.join("added.txt")).unwrap(), "one\ntwo\n");
 
         // The next run is for the branch the folder is on then, and the channel remembers it.
@@ -1983,7 +2287,7 @@ mod tests {
         std::fs::write(wt.team_dir.join("added.txt"), "one\n").unwrap();
         assert!(paths.git(&wt.team_dir, &["add", "-f", ".env"]).await.unwrap().success);
         snapshot_seat(&paths, &wt.team_dir, None, "work", &[]).await.unwrap();
-        let summary = landing_summary(&paths, &repo, &wt.branch, &wt.base_branch, &wt.base_commit, "run1").await.unwrap().unwrap();
+        let merge = Apply::Merge { branch: &wt.branch, message: "umbratic: Local" };
         let head = rev_parse(&paths, &repo, "HEAD").await.unwrap();
 
         let kept = |repo: &Path| {
@@ -1993,9 +2297,8 @@ mod tests {
         };
 
         // A fast-forward would replace both without a word: Apply stops and names them.
-        let stopped = apply_to_base(&paths, &repo, &wt.team_dir, "Local", &wt.branch, &wt.base_branch, &[], summary.clone()).await.unwrap();
-        assert_eq!(stopped.status, LandingStatus::Conflict);
-        let error = stopped.error.as_deref().unwrap();
+        let stopped = apply_to_base(&paths, &repo, &wt.team_dir, Some(&wt.base_branch), &[], merge).await.unwrap();
+        let Applied::Stopped { reason: error, .. } = &stopped else { panic!("{stopped:?}") };
         assert!(error.contains("local files") && error.contains("node_modules") && error.contains(".env"), "{error}");
         assert_eq!(rev_parse(&paths, &repo, "HEAD").await.unwrap(), head);
         kept(&repo);
@@ -2003,15 +2306,15 @@ mod tests {
         // So would a real merge, once the starting branch has moved on.
         std::fs::write(repo.join("README.md"), "hello\nagain\n").unwrap();
         assert!(paths.git(&repo, &["commit", "--no-verify", "-am", "host commit"]).await.unwrap().success);
-        let stopped = apply_to_base(&paths, &repo, &wt.team_dir, "Local", &wt.branch, &wt.base_branch, &[], summary.clone()).await.unwrap();
-        assert_eq!(stopped.status, LandingStatus::Conflict);
+        let stopped = apply_to_base(&paths, &repo, &wt.team_dir, Some(&wt.base_branch), &[], merge).await.unwrap();
+        assert!(matches!(stopped, Applied::Stopped { .. }), "{stopped:?}");
         kept(&repo);
 
         // With them moved out of the way, the same Apply goes through.
         std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
         std::fs::remove_file(repo.join(".env")).unwrap();
-        let applied = apply_to_base(&paths, &repo, &wt.team_dir, "Local", &wt.branch, &wt.base_branch, &[], stopped).await.unwrap();
-        assert_eq!(applied.status, LandingStatus::AppliedLocal);
+        let applied = apply_to_base(&paths, &repo, &wt.team_dir, Some(&wt.base_branch), &[], merge).await.unwrap();
+        assert!(matches!(applied, Applied::Done { .. }), "{applied:?}");
         assert_eq!(std::fs::read_to_string(repo.join("added.txt")).unwrap(), "one\n");
         assert_eq!(std::fs::read_to_string(repo.join(".env")).unwrap(), "SECRET=theirs\n");
     }
@@ -2051,13 +2354,12 @@ mod tests {
         assert_eq!(summary.remote_label.as_deref(), Some("online"));
 
         // Apply hits conflict and aborts cleanly so repo keeps host content without markers.
-        let conflicted = apply_to_base(&paths, &repo, &wt.team_dir, "ConflictFeature", &wt.branch, &wt.base_branch, &[".env".into()], summary.clone())
-            .await
-            .unwrap();
-        assert_eq!(conflicted.status, LandingStatus::Conflict);
-        assert!(conflicted.error.as_deref().unwrap().contains("README.md"));
-        assert!(!conflicted.error.as_deref().unwrap().to_ascii_lowercase().contains("origin"));
-        assert!(!conflicted.error.as_deref().unwrap().to_ascii_lowercase().contains("worktree"));
+        let merge = Apply::Merge { branch: &wt.branch, message: "umbratic: ConflictFeature" };
+        let conflicted = apply_to_base(&paths, &repo, &wt.team_dir, Some(&wt.base_branch), &[".env".into()], merge).await.unwrap();
+        let Applied::Stopped { reason, .. } = &conflicted else { panic!("{conflicted:?}") };
+        assert!(reason.contains("README.md"));
+        assert!(!reason.to_ascii_lowercase().contains("origin"));
+        assert!(!reason.to_ascii_lowercase().contains("worktree"));
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "host upstream change\n");
 
         // prepare_conflict_resolution puts markers in team_dir while leaving repo untouched.
@@ -2071,18 +2373,13 @@ mod tests {
         // Resolve conflict in team_dir, snapshot to complete merge, and apply_to_base succeeds!
         std::fs::write(wt.team_dir.join("README.md"), "combined clean change\n").unwrap();
         snapshot_seat(&paths, &wt.team_dir, None, "resolve conflict", &[".env".into()]).await.unwrap();
-        let applied = apply_to_base(&paths, &repo, &wt.team_dir, "ConflictFeature", &wt.branch, &wt.base_branch, &[".env".into()], conflicted)
-            .await
-            .unwrap();
-        assert_eq!(applied.status, LandingStatus::AppliedLocal);
+        let applied = apply_to_base(&paths, &repo, &wt.team_dir, Some(&wt.base_branch), &[".env".into()], merge).await.unwrap();
+        assert!(matches!(applied, Applied::Done { .. }), "{applied:?}");
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "combined clean change\n");
 
         // Clean push to bare remote -> AppliedPushed.
-        let pushed = push_branch_to_remote(&paths, &repo, &wt.base_branch, "refs/heads/release/1.2", &wt.base_branch, false, applied.clone())
-            .await
-            .unwrap();
-        assert_eq!(pushed.status, LandingStatus::AppliedPushed);
-        assert_eq!(pushed.error, None);
+        let pushed = push_branch_to_remote(&paths, &repo, &wt.base_branch, "refs/heads/release/1.2", &wt.base_branch).await.unwrap();
+        assert_eq!(pushed, Pushed::Done);
 
         // Protected-branch pre-receive hook blocks release/1.2 while allowing umbratic/*.
         #[cfg(unix)]
@@ -2100,21 +2397,251 @@ mod tests {
             assert!(paths.git(&repo, &["add", "README.md"]).await.unwrap().success);
             assert!(paths.git(&repo, &["commit", "--no-verify", "-m", "second commit"]).await.unwrap().success);
 
-            let blocked = push_branch_to_remote(&paths, &repo, &wt.base_branch, "refs/heads/release/1.2", &wt.base_branch, false, applied)
-                .await
-                .unwrap();
-            assert_eq!(blocked.status, LandingStatus::PushBlocked);
-            let msg = blocked.error.as_deref().unwrap();
+            let blocked = push_branch_to_remote(&paths, &repo, &wt.base_branch, "refs/heads/release/1.2", &wt.base_branch).await.unwrap();
+            let Pushed::Refused(msg) = &blocked else { panic!("{blocked:?}") };
             assert!(!msg.to_ascii_lowercase().contains("origin"), "{msg}");
             assert!(!msg.to_ascii_lowercase().contains("worktree"), "{msg}");
 
             // Pushing the separate channel branch succeeds!
             let spec = format!("refs/heads/{0}:refs/heads/{0}", wt.branch);
-            let branch_pushed = push_branch_to_remote(&paths, &repo, &wt.base_branch, &spec, &wt.branch, true, blocked)
-                .await
-                .unwrap();
-            assert_eq!(branch_pushed.status, LandingStatus::BranchPushed);
-            assert_eq!(branch_pushed.error, None);
+            let branch_pushed = push_branch_to_remote(&paths, &repo, &wt.base_branch, &spec, &wt.branch).await.unwrap();
+            assert_eq!(branch_pushed, Pushed::Done);
         }
+    }
+
+    async fn git_ok(paths: &Paths, dir: &Path, args: &[&str]) -> String {
+        let out = paths.git(dir, args).await.unwrap();
+        assert!(out.success, "git {args:?}: {}", out.stderr);
+        out.stdout.trim().to_owned()
+    }
+
+    /// A channel's worktree in `repo`, with `change` made in it as one task's work: the range it landed in.
+    async fn task_work(paths: &Paths, team_dir: &Path, change: impl FnOnce(&Path)) -> (String, String) {
+        let from = rev_parse(paths, team_dir, "HEAD").await.unwrap();
+        change(team_dir);
+        snapshot_seat(paths, team_dir, None, "umbratic: worker-1 work", &[]).await.unwrap();
+        (from, rev_parse(paths, team_dir, "HEAD").await.unwrap())
+    }
+
+    async fn squash(paths: &Paths, repo: &Path, team_dir: &Path, range: &(String, String), title: &str) -> Applied {
+        apply_to_base(paths, repo, team_dir, None, &[], Apply::Squash { from: &range.0, to: &range.1, title }).await.unwrap()
+    }
+
+    /// A task's work lands on the folder's branch as one commit named for it, past the person's own edits in other
+    /// files; the next task's lands on top without bringing the first again. What git would refuse changes nothing.
+    #[tokio::test]
+    async fn a_task_lands_as_one_commit_and_the_next_builds_on_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let repo = scratch.path().join("repo");
+        let paths = setup_repo(&repo, "main").await;
+        std::fs::write(repo.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+        git_ok(&paths, &repo, &["add", "."]).await;
+        git_ok(&paths, &repo, &["commit", "--no-verify", "-m", "notes"]).await;
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
+        let ws = channel(&store, &repo, "Land");
+        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Land", None, None, None, Access::Auto, &[]).await.unwrap().unwrap();
+        let start = rev_parse(&paths, &repo, "HEAD").await.unwrap();
+
+        // Two commits of work, and the person's own unsaved edit and new file elsewhere.
+        let first = {
+            let from = rev_parse(&paths, &wt.team_dir, "HEAD").await.unwrap();
+            std::fs::write(wt.team_dir.join("added.txt"), "a\n").unwrap();
+            snapshot_seat(&paths, &wt.team_dir, None, "umbratic: worker-1 work", &[]).await.unwrap();
+            std::fs::write(wt.team_dir.join("added.txt"), "a\nb\n").unwrap();
+            snapshot_seat(&paths, &wt.team_dir, None, "umbratic: worker-2 work", &[]).await.unwrap();
+            (from, rev_parse(&paths, &wt.team_dir, "HEAD").await.unwrap())
+        };
+        std::fs::write(repo.join("README.md"), "hello\nmine\n").unwrap();
+        std::fs::write(repo.join("scratch.txt"), "draft\n").unwrap();
+
+        let Applied::Done { branch, commit } = squash(&paths, &repo, &wt.team_dir, &first, "Add the list").await else { panic!() };
+        assert_eq!(branch, "main");
+        assert_eq!(git_ok(&paths, &repo, &["rev-parse", "main~1"]).await, start);
+        assert_eq!(git_ok(&paths, &repo, &["log", "-1", "--format=%s", &commit]).await, "Add the list");
+        assert_eq!(git_ok(&paths, &repo, &["symbolic-ref", "--short", "HEAD"]).await, "main");
+        assert_eq!(std::fs::read_to_string(repo.join("added.txt")).unwrap(), "a\nb\n");
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "hello\nmine\n");
+        assert_eq!(std::fs::read_to_string(repo.join("scratch.txt")).unwrap(), "draft\n");
+        let changed = changed_between(&paths, &repo, &format!("{commit}^"), &commit).await.unwrap();
+        assert_eq!(changed, Changed { files: vec!["added.txt".to_owned()], files_changed: 1, insertions: 2, deletions: 0 });
+        assert!(commit_diff(&paths, &repo, &commit).await.unwrap().contains("+++ b/added.txt"));
+        // The channel's worktree is back on its branch, with the folder's branch in it.
+        assert_eq!(git_ok(&paths, &wt.team_dir, &["symbolic-ref", "--short", "HEAD"]).await, wt.branch);
+        assert!(paths.git(&wt.team_dir, &["merge-base", "--is-ancestor", &commit, "HEAD"]).await.unwrap().success);
+
+        // The next task lands on top of it, with only its own change.
+        let second = task_work(&paths, &wt.team_dir, |dir| std::fs::write(dir.join("notes.txt"), "one\ntwo\nthree\nfour\n").unwrap()).await;
+        let Applied::Done { commit: next, .. } = squash(&paths, &repo, &wt.team_dir, &second, "Add four").await else { panic!() };
+        assert_eq!(git_ok(&paths, &repo, &["rev-parse", "main~1"]).await, commit);
+        let changed = changed_between(&paths, &repo, &format!("{next}^"), &next).await.unwrap();
+        assert_eq!(changed.files, ["notes.txt"]);
+        // A range already landed brings nothing.
+        assert_eq!(squash(&paths, &repo, &wt.team_dir, &second, "Add four").await, Applied::Nothing);
+
+        // The person's unsaved edit in a file the task changes too: nothing changes, and the file is named.
+        let third = task_work(&paths, &wt.team_dir, |dir| std::fs::write(dir.join("README.md"), "hello\nteam\n").unwrap()).await;
+        let head = rev_parse(&paths, &repo, "HEAD").await.unwrap();
+        let Applied::Stopped { branch, reason } = squash(&paths, &repo, &wt.team_dir, &third, "Greet").await else { panic!() };
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(reason, "Your folder has unsaved changes in README.md, which these changes also change. Save or undo them there, then press Try again.");
+        assert_eq!(rev_parse(&paths, &repo, "HEAD").await.unwrap(), head);
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "hello\nmine\n");
+
+        // A new file of the person's where the task adds one.
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        let fourth = task_work(&paths, &wt.team_dir, |dir| std::fs::write(dir.join("scratch.txt"), "theirs\n").unwrap()).await;
+        let range = (third.0.clone(), fourth.1.clone());
+        let Applied::Stopped { reason, .. } = squash(&paths, &repo, &wt.team_dir, &range, "Greet").await else { panic!() };
+        assert!(reason.contains("local files") && reason.contains("scratch.txt"), "{reason}");
+        assert_eq!(std::fs::read_to_string(repo.join("scratch.txt")).unwrap(), "draft\n");
+
+        // The branch changed the same lines since: no conflict markers anywhere, and the worktree is as it was.
+        std::fs::remove_file(repo.join("scratch.txt")).unwrap();
+        std::fs::write(repo.join("README.md"), "hello\nhost\n").unwrap();
+        git_ok(&paths, &repo, &["commit", "--no-verify", "-am", "host"]).await;
+        let team_head = rev_parse(&paths, &wt.team_dir, "HEAD").await.unwrap();
+        let Applied::Stopped { reason, .. } = squash(&paths, &repo, &wt.team_dir, &range, "Greet").await else { panic!() };
+        assert!(reason.starts_with("main has changed in README.md since this task started"), "{reason}");
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "hello\nhost\n");
+        assert_eq!(rev_parse(&paths, &wt.team_dir, "HEAD").await.unwrap(), team_head);
+        assert_eq!(git_ok(&paths, &wt.team_dir, &["status", "--porcelain"]).await, "");
+
+        // A folder on no branch.
+        git_ok(&paths, &repo, &["checkout", "--detach", "HEAD"]).await;
+        let Applied::Stopped { branch: None, reason } = squash(&paths, &repo, &wt.team_dir, &range, "Greet").await else { panic!() };
+        assert!(reason.contains("not on a branch"), "{reason}");
+    }
+
+    /// Undo takes a landed commit off the end of the branch while it is the newest and on no remote, else reverts it;
+    /// it refuses, changing nothing, once the same lines changed since.
+    #[tokio::test]
+    async fn undo_resets_reverts_or_says_why_not() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let repo = scratch.path().join("repo");
+        let bare = scratch.path().join("remote.git");
+        let paths = setup_repo(&repo, "main").await;
+        git_ok(&paths, scratch.path(), &["init", "--bare", bare.to_str().unwrap()]).await;
+        git_ok(&paths, &repo, &["remote", "add", "origin", bare.to_str().unwrap()]).await;
+        git_ok(&paths, &repo, &["push", "-u", "origin", "main"]).await;
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
+        let ws = channel(&store, &repo, "Undo");
+        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Undo", None, None, None, Access::Auto, &[]).await.unwrap().unwrap();
+        let start = rev_parse(&paths, &repo, "HEAD").await.unwrap();
+
+        // Newest and on no remote: off the end of the branch, the person's other edits kept.
+        let range = task_work(&paths, &wt.team_dir, |dir| std::fs::write(dir.join("a.txt"), "a\n").unwrap()).await;
+        let Applied::Done { commit, .. } = squash(&paths, &repo, &wt.team_dir, &range, "Add a").await else { panic!() };
+        std::fs::write(repo.join("README.md"), "hello\nmine\n").unwrap();
+        // An unsaved edit of the same file stops it.
+        std::fs::write(repo.join("a.txt"), "a\nmine\n").unwrap();
+        let refused = undo_landing(&paths, &repo, &wt.team_dir, "main", &commit).await.unwrap().unwrap_err();
+        assert_eq!(refused, "Your folder has unsaved changes in a.txt. Save or undo them there, then press Undo again.");
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        assert_eq!(undo_landing(&paths, &repo, &wt.team_dir, "main", &commit).await.unwrap(), Ok(()));
+        assert_eq!(rev_parse(&paths, &repo, "HEAD").await.unwrap(), start);
+        assert!(!repo.join("a.txt").exists());
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "hello\nmine\n");
+        assert!(!wt.team_dir.join("a.txt").exists());
+
+        // On the remote already: reverted with a commit of its own.
+        let range = task_work(&paths, &wt.team_dir, |dir| std::fs::write(dir.join("b.txt"), "b\n").unwrap()).await;
+        let Applied::Done { commit, .. } = squash(&paths, &repo, &wt.team_dir, &range, "Add b").await else { panic!() };
+        assert_eq!(push_branch_to_remote(&paths, &repo, "main", "refs/heads/main", "main").await.unwrap(), Pushed::Done);
+        assert_eq!(git_ok(&paths, &bare, &["rev-parse", "main"]).await, commit);
+        assert_eq!(undo_landing(&paths, &repo, &wt.team_dir, "main", &commit).await.unwrap(), Ok(()));
+        assert_eq!(git_ok(&paths, &repo, &["rev-parse", "HEAD~1"]).await, commit);
+        assert!(!repo.join("b.txt").exists());
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "hello\nmine\n");
+
+        // Changed since in the same lines: refused, with the file named, and nothing changed.
+        let range = task_work(&paths, &wt.team_dir, |dir| std::fs::write(dir.join("c.txt"), "c\n").unwrap()).await;
+        let Applied::Done { commit, .. } = squash(&paths, &repo, &wt.team_dir, &range, "Add c").await else { panic!() };
+        std::fs::write(repo.join("c.txt"), "c, edited\n").unwrap();
+        git_ok(&paths, &repo, &["commit", "--no-verify", "-m", "edit c", "c.txt"]).await;
+        let head = rev_parse(&paths, &repo, "HEAD").await.unwrap();
+        let refused = undo_landing(&paths, &repo, &wt.team_dir, "main", &commit).await.unwrap().unwrap_err();
+        assert_eq!(refused, "c.txt changed since, in the same places, so these changes cannot be taken out on their own.");
+        assert_eq!(rev_parse(&paths, &repo, "HEAD").await.unwrap(), head);
+        assert_eq!(std::fs::read_to_string(repo.join("c.txt")).unwrap(), "c, edited\n");
+        assert_eq!(git_ok(&paths, &repo, &["status", "--porcelain", "--untracked-files=no"]).await, "M README.md");
+    }
+
+    /// Stand-ins for git and gh in a folder of their own: gh says `auth` with `auth_code`, and prints a pull
+    /// request's address for `pr create`. What gh was asked goes to `gh.log` beside it.
+    #[cfg(unix)]
+    async fn stand_ins(dir: &Path, auth_code: u8) -> Paths {
+        use std::os::unix::fs::PermissionsExt;
+        let real = Paths::resolve(false).await.find("git").unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let log = dir.join("gh.log");
+        let scripts = [
+            ("git", format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.display())),
+            (
+                "gh",
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in\n  auth) exit {auth_code} ;;\n  pr) echo 'https://github.com/acme/demo/pull/7' ;;\nesac\n",
+                    log.display()
+                ),
+            ),
+        ];
+        for (name, body) in scripts {
+            std::fs::write(dir.join(name), body).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Paths::within(vec![dir.to_path_buf()])
+    }
+
+    /// Open PR pushes the commit as a branch of its own, and gives gh's pull request when gh is signed in, else
+    /// GitHub's page for one, else nothing for a remote elsewhere.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_pull_request_with_and_without_gh() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        let bare = scratch.path().join("remote.git");
+        let real = setup_repo(&repo, "main").await;
+        git_ok(&real, scratch.path(), &["init", "--bare", bare.to_str().unwrap()]).await;
+        // Fetched from GitHub's address, pushed to the folder beside it.
+        git_ok(&real, &repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]).await;
+        git_ok(&real, &repo, &["config", "remote.origin.pushurl", bare.to_str().unwrap()]).await;
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git_ok(&real, &repo, &["add", "."]).await;
+        git_ok(&real, &repo, &["commit", "--no-verify", "-m", "Add a"]).await;
+        let commit = rev_parse(&real, &repo, "HEAD").await.unwrap();
+        let open = |paths: Paths, head: &'static str| {
+            let (repo, commit) = (repo.clone(), commit.clone());
+            async move { open_pull_request(&paths, &repo, "main", head, &commit, "Add a", "Please add a.").await.unwrap() }
+        };
+
+        // No gh at all.
+        let none = scratch.path().join("none");
+        let paths = stand_ins(&none, 1).await;
+        std::fs::remove_file(none.join("gh")).unwrap();
+        assert_eq!(open(paths, "umbratic/land/task-1").await, Ok(Some("https://github.com/acme/demo/compare/main...umbratic/land/task-1?expand=1".to_owned())));
+        assert_eq!(git_ok(&real, &bare, &["rev-parse", "umbratic/land/task-1"]).await, commit);
+        assert!(!real.git(&repo, &["rev-parse", "--verify", "refs/heads/umbratic/land/task-1"]).await.unwrap().success);
+
+        // gh not signed in: the same page, and gh asked nothing else.
+        let out = scratch.path().join("out");
+        assert_eq!(open(stand_ins(&out, 1).await, "umbratic/land/task-2").await, Ok(Some("https://github.com/acme/demo/compare/main...umbratic/land/task-2?expand=1".to_owned())));
+        assert_eq!(std::fs::read_to_string(out.join("gh.log")).unwrap(), "auth status --hostname github.com\n");
+
+        // gh signed in: its pull request.
+        let signed = scratch.path().join("in");
+        assert_eq!(open(stand_ins(&signed, 0).await, "umbratic/land/task-3").await, Ok(Some("https://github.com/acme/demo/pull/7".to_owned())));
+        let asked = std::fs::read_to_string(signed.join("gh.log")).unwrap();
+        assert!(asked.ends_with("pr create --repo github.com/acme/demo --base main --head umbratic/land/task-3 --title Add a --body Please add a.\n"), "{asked}");
+
+        // A remote that is not on GitHub has no page for it.
+        git_ok(&real, &repo, &["remote", "set-url", "origin", "https://git.example.com/acme/demo.git"]).await;
+        git_ok(&real, &repo, &["config", "remote.origin.pushurl", bare.to_str().unwrap()]).await;
+        assert_eq!(open(stand_ins(&scratch.path().join("other"), 1).await, "umbratic/land/task-4").await, Ok(None));
+        assert_eq!(remote_place("https://git.example.com/acme/demo.git").as_deref(), Some("git.example.com/acme/demo"));
+        assert_eq!(remote_place("git@github.com:acme/demo.git").as_deref(), Some("github.com/acme/demo"));
+        assert_eq!(remote_place(bare.to_str().unwrap()).as_deref(), Some("remote"));
     }
 }

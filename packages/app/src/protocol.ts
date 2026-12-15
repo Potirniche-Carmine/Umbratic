@@ -231,6 +231,28 @@ export type Landing = {
   error: string | null;
 };
 
+/** Where a channel task's changes are: on the folder's branch, taken off again, pushed with it, or held up. */
+export type TaskLandingStatus = 'applied' | 'undone' | 'pushed' | 'blocked';
+
+/** Where a finished writing task's changes went: one commit on the branch the person's folder is on. `commit` is null
+ * in a folder that is not a git repository, where they are in the folder already, and while they are `blocked`. */
+export type TaskLanding = {
+  status: TaskLandingStatus;
+  branch: string;
+  commit: string | null;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  /** The paths it changed, at most 50. */
+  files: string[];
+  /** Where the folder's remote is: "github.com/owner/repo"; null with none. */
+  remoteLabel: string | null;
+  /** Its pull request, or the page to open one on. */
+  prUrl: string | null;
+  /** Why the last thing asked of it did not happen. */
+  error: string | null;
+};
+
 /** A channel runs the team; a DM is a chat with one CLI on one model. */
 export type ChannelKind = 'channel' | 'dm';
 
@@ -378,7 +400,7 @@ export type Message = {
 };
 
 /** Where a task of a channel stands. `working` lasts until the lead finishes it, after its worker reported; `waiting`
- * is a worker's question or a merge that hit conflicts; `failed` is a worker's turn that failed. */
+ * is a worker's question, a merge that hit conflicts, or changes git would not apply; `failed` is a worker's turn that failed. */
 export type TaskStatus = 'working' | 'waiting' | 'done' | 'failed' | 'stopped';
 
 /** Work a channel's lead handed to one worker seat, with the thread it is talked over in. */
@@ -400,6 +422,8 @@ export type Task = {
   replies: number;
   /** The `seq` of the lead's message in the main chat it hangs under. */
   rootSeq: number;
+  /** Where its changes went, once a writing task is done; null before, and for one that changed nothing. */
+  landing: TaskLanding | null;
   /** Milliseconds since 1970. */
   createdAt: number;
   updatedAt: number;
@@ -541,6 +565,11 @@ export type Methods = {
   'send': {params: {channelId: string; body: string; images?: ImageAttachment[]; threadId?: string}; result: Message};
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
   'images.read': {params: {path: string}; result: string};
+  'tasks.apply': {params: {channelId: string; taskId: string}; result: Task};
+  'tasks.undo': {params: {channelId: string; taskId: string}; result: Task};
+  'tasks.push': {params: {channelId: string; taskId: string}; result: Task};
+  'tasks.openPr': {params: {channelId: string; taskId: string}; result: Task};
+  'tasks.diff': {params: {channelId: string; taskId: string}; result: string};
   /** Stops the agents' work in a channel: its lead and every task. With `taskId`, only that task, and the lead hears of it. */
   'stop': {params: {channelId: string; taskId?: string}; result: null};
 };

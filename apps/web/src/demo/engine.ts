@@ -4,7 +4,7 @@
 import type {Activity, Agent, Channel, Events, Extensions, FileView, Message, MessageKind, Methods, ProviderId, Role, Seat, Settings,
   Snapshot, Step, Task, Team, TeamSetup} from '../../../../packages/app/src/protocol';
 import {question} from '../../../../packages/app/src/runs';
-import {beats, followUp, type Beat, type Script} from './script';
+import {beats, followUp, type Beat, type Changes, type Script} from './script';
 import {anything, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, PROVIDERS, receipt, type Start} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
@@ -57,6 +57,8 @@ export class Engine {
   private listeners = new Map<keyof Events, Set<(data: never) => void>>();
   private statusListeners = new Set<(status: EngineStatus) => void>();
   private channels: Kept[] = [];
+  /** What each done task changed, by channel and task. */
+  private diffs = new Map<string, string>();
   private team: Team = teamOf({lead: null, workers: [null, null], reviewer: null, review: true, access: 'auto'});
   private current: string | null = CHANNELS[0].id;
   private drafts: Record<string, string> = {[DRAFT.channel]: DRAFT.body};
@@ -259,6 +261,34 @@ export class Engine {
     return 0;
   }
 
+  /** A done task's changes land on the folder's branch as one commit, or wait with why git would not take them. */
+  private land(kept: Kept, task: Task, changes: Changes) {
+    const lines = changes.diff.split('\n');
+    const files = lines.filter(line => line.startsWith('diff --git ')).map(line => line.replace(/^.* b\//, ''));
+    const folder = kept.folder?.split('/').pop();
+    this.diffs.set(`${kept.id}/${task.id}`, changes.diff);
+    task.landing = {status: changes.blocked ? 'blocked' : 'applied', branch: 'main', commit: changes.blocked ? null : this.commit(),
+      filesChanged: files.length, insertions: lines.filter(line => line.startsWith('+') && !line.startsWith('+++')).length,
+      deletions: lines.filter(line => line.startsWith('-') && !line.startsWith('---')).length, files,
+      remoteLabel: folder ? `github.com/you/${folder}` : null, prUrl: null, error: changes.blocked ?? null};
+  }
+
+  /** A commit's name, as git would make one. */
+  private commit(): string {
+    return Array.from({length: 40}, () => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
+  }
+
+  /** What the line under a done task does, in the demo: it changes nothing but the task. */
+  private changeTask(channelId: string, taskId: string, change: (landing: NonNullable<Task['landing']>, task: Task) => void): Task {
+    const kept = this.find(channelId);
+    const task = this.task(kept, taskId);
+    if (!task.landing) throw new Error(`Task ${taskId} changed nothing.`);
+    task.landing = {...task.landing, error: null};
+    change(task.landing, task);
+    this.taskChanged(kept, task);
+    return {...task};
+  }
+
   private doing(kept: Kept, handle: string, working: boolean, note: string) {
     const activity: Activity = {channelId: kept.id, handle, working, note};
     kept.activity.set(handle, activity);
@@ -284,14 +314,20 @@ export class Engine {
         const agent = this.agents(kept).find(item => item.handle === beat.handle) ?? this.agents(kept)[0];
         const made: Task = {id: taskId, channelId: kept.id, handle: beat.handle, title: beat.title, status: 'working', writes: true, request: beat.body,
           author: {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model}, replies: 0, rootSeq: this.leadSeq(kept),
-          createdAt: at, updatedAt: at};
+          landing: null, createdAt: at, updatedAt: at};
         kept.tasks.push(made);
         kept.started.push(taskId);
         this.say(kept, runId, 'lead', [beat.handle], 'task', false, beat.body, null, at, undefined, taskId);
         break;
       }
       case 'status':
-        if (task) { task.status = beat.status; this.taskChanged(kept, task, at); }
+        if (task) {
+          const changes = beat.status === 'done' ? beat.changes : undefined;
+          if (changes) this.land(kept, task, changes);
+          task.status = changes?.blocked ? 'waiting' : beat.status;
+          this.taskChanged(kept, task, at);
+          if (changes?.blocked) this.say(kept, runId, 'lead', ['user'], 'error', false, changes.blocked, null, at, undefined, task.id);
+        }
         break;
       case 'post': this.say(kept, runId, beat.from, beat.to, beat.kind, beat.main, beat.body, beat.verdict, at, undefined, taskId); break;
       case 'done': this.finish(kept); break;
@@ -416,6 +452,30 @@ export class Engine {
       }
       case 'skills.read': return '';
       case 'images.read': return (params as Methods['images.read']['params']).path;
+      case 'tasks.apply': {
+        const {channelId, taskId} = params as Methods['tasks.apply']['params'];
+        return this.changeTask(channelId, taskId, (landing, task) => {
+          landing.status = 'applied';
+          landing.commit = this.commit();
+          task.status = 'done';
+        });
+      }
+      case 'tasks.undo': {
+        const {channelId, taskId} = params as Methods['tasks.undo']['params'];
+        return this.changeTask(channelId, taskId, landing => { landing.status = 'undone'; });
+      }
+      case 'tasks.push': {
+        const {channelId, taskId} = params as Methods['tasks.push']['params'];
+        return this.changeTask(channelId, taskId, landing => { landing.status = 'pushed'; });
+      }
+      case 'tasks.openPr': {
+        const {channelId, taskId} = params as Methods['tasks.openPr']['params'];
+        return this.changeTask(channelId, taskId, landing => { landing.prUrl = `https://${landing.remoteLabel}/pull/${120 + Number(taskId)}`; });
+      }
+      case 'tasks.diff': {
+        const {channelId, taskId} = params as Methods['tasks.diff']['params'];
+        return this.diffs.get(`${channelId}/${taskId}`) ?? '';
+      }
       case 'channels.create': {
         const {name, folder} = params as Methods['channels.create']['params'];
         const kept = this.add({id: this.id('channel'), kind: 'channel', name, folder: folder ?? null, model: null, worktree: true});

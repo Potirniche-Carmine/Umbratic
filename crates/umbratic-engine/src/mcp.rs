@@ -481,7 +481,7 @@ fn lead_tools() -> Value {
         },
         {
             "name": "finish_task",
-            "description": "Finish a task once its worker reported and you checked the result: brings a writing task's work in, has it reviewed if the team has a reviewer, and says whether it passed.",
+            "description": "Finish a task once its worker reported and you checked the result: brings a writing task's work in, has it reviewed if the team has a reviewer, applies it to the branch the person's folder is on as one commit, and says whether it passed and where it went.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "task": task },

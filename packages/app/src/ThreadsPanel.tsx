@@ -27,6 +27,7 @@ export type PanelView =
   | {kind: 'threads'; runId: string}
   | {kind: 'agent'; handle: string; runId?: string; backToThreads?: boolean}
   | {kind: 'task'; taskId: string}
+  | {kind: 'diff'; taskId: string}
   | {kind: 'notes'};
 
 const NOBODY: Record<string, Activity> = {};
@@ -205,7 +206,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
   direct?: boolean;
   /** What the panel shows when no agent or thread is open: the members of a channel, or a DM's past chats. */
   home: React.ReactNode;
-  /** What it shows for a task's thread or the Notes: drawn by the caller. */
+  /** What it shows for a task's thread, its changes or the Notes: drawn by the caller. */
   side?: React.ReactNode;
   providers: Provider[];
   activity: Record<string, Activity>;
@@ -271,7 +272,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
           doingLabel={agentDoingLabel} steps={steps} paused={paused}
           backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
-      ) : (view.kind === 'task' || view.kind === 'notes') && side ? side : home}
+      ) : (view.kind === 'task' || view.kind === 'diff' || view.kind === 'notes') && side ? side : home}
     </View>
   </Animated.View>;
 });

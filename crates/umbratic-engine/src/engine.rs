@@ -27,8 +27,8 @@ use crate::auto;
 use crate::handoff;
 use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView,
-    ImageAttachment, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
-    Settings, Snapshot, Task, TaskStatus, Team, TeamSetup, Theme, Verdict, DEFAULT, LEAD, REVIEWER, USER,
+    ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
+    Settings, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, DEFAULT, LEAD, REVIEWER, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Steering, Turn, TurnUsage};
 use crate::store::{random_id, Draft, SeatState, Store, StoredChannel, StoredTask};
@@ -63,6 +63,8 @@ const LEAD_CONTEXT_BUDGET: u64 = 50;
 const MAX_NOTES: usize = 8_000;
 /// The longest prompt a task may be given, in characters.
 const MAX_TASK_PROMPT: usize = 20_000;
+/// The most of a task's request a pull request's description holds.
+const MAX_PR_BODY: usize = 4_000;
 
 /// Lead context-window tracking held in memory per channel, tagged with the lead's provider and model so switching
 /// seats resets stale token counts cleanly.
@@ -190,6 +192,8 @@ pub struct Engine {
     runs: Mutex<HashMap<String, Run>>,
     /// The worker of each task at work.
     workers: Mutex<HashMap<TaskKey, Worker>>,
+    /// What a channel's lead reads in its next turn, of what happened while it was not at work.
+    later: Mutex<HashMap<String, Vec<String>>>,
     /// What a writing task's folder held when it started, for its review, when the folder is not a git repository.
     baselines: Mutex<HashMap<TaskKey, FolderBaseline>>,
     /// What each working agent is doing.
@@ -481,6 +485,7 @@ impl Engine {
             step_watchers: Arc::new(Mutex::default()),
             runs: Mutex::default(),
             workers: Mutex::default(),
+            later: Mutex::default(),
             baselines: Mutex::default(),
             activity: Mutex::default(),
             turns: Mutex::default(),
@@ -1200,6 +1205,11 @@ impl Engine {
                 answer(self.send(&given::<String>(params, "channelId")?, &given::<String>(params, "body")?, &images, thread)?)
             }
             "images.read" => answer(self.store.read_image(&given::<String>(params, "path")?)?),
+            "tasks.apply" => answer(self.apply_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
+            "tasks.undo" => answer(self.undo_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
+            "tasks.push" => answer(self.push_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
+            "tasks.openPr" => answer(self.open_task_pr(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
+            "tasks.diff" => answer(self.task_diff(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
             "stop" => {
                 let channel_id: String = given(params, "channelId")?;
                 match params["taskId"].as_str() {
@@ -1976,6 +1986,15 @@ impl Engine {
         self.changed_channel(channel_id);
     }
 
+    /// Puts a line in a channel's lead's inbox without waking it: it reads it in its next turn.
+    fn tell_lead_later(&self, channel_id: &str, text: String) {
+        if let Some(run) = held(&self.runs).get_mut(channel_id) {
+            run.waiting.push(Item { text, images: Vec::new(), person: false });
+            return;
+        }
+        held(&self.later).entry(channel_id.to_owned()).or_default().push(text);
+    }
+
     /// What a run knows from its start: the team as it is now, and the settings it works by.
     fn context(&self, stored: StoredChannel, folder: PathBuf, settings: &Settings, run_id: String) -> Arc<Context> {
         let Team { agents: team, access } = self.team_now(&stored);
@@ -2124,11 +2143,16 @@ impl Engine {
         let _ = self.store.set_channel_landing(channel_id, summary.as_ref());
     }
 
+    /// Acts on a DM's landing card: what its worktree's branch holds goes to the folder's branch, to its remote, or
+    /// stays apart. A channel's tasks land by themselves.
     async fn land_channel(self: &Arc<Self>, id: &str, action: LandingAction, paths: &Paths) -> Answer<Channel> {
         if held(&self.runs).contains_key(id) {
             return Err("Wait for the team to finish before applying changes.".to_owned());
         }
         let stored = self.store.channel(id)?;
+        if stored.kind != ChannelKind::Dm {
+            return Err("A channel's changes land as each task is done.".to_owned());
+        }
         let settings = self.settings()?;
         let folder_path = self.folder_of(&stored);
         let team_dir = worktrees::team_dir(&self.data_dir, id);
@@ -2148,7 +2172,7 @@ impl Engine {
             return Err("There are no changes to apply for this channel.".to_owned());
         };
 
-        let prep: Answer<Option<(Vec<String>, String)>> = {
+        let conflicts: Option<(Vec<String>, String)> = {
             let merge_lock = self.merge_lock(id);
             let _merge = merge_lock.lock().await;
             if held(&self.runs).contains_key(id) {
@@ -2156,103 +2180,77 @@ impl Engine {
             }
             let repo_lock = self.repo_lock(&repo_root);
             let _repo = repo_lock.lock().await;
+            let branch = landing.branch.clone();
+            let base_branch = landing.base_branch.clone();
+            let message = format!("Merge {}", stored.name);
+            let apply = worktrees::Apply::Merge { branch: &branch, message: &message };
+            let base_refspec = format!("refs/heads/{base_branch}");
 
             match action {
                 LandingAction::Keep => {
-                    landing.status = if landing.status == LandingStatus::PushBlocked {
-                        LandingStatus::AppliedLocal
-                    } else {
-                        LandingStatus::KeptSeparate
-                    };
+                    landing.status = if landing.status == LandingStatus::PushBlocked { LandingStatus::AppliedLocal } else { LandingStatus::KeptSeparate };
                     landing.error = None;
-                    Ok(None)
+                    None
                 }
                 LandingAction::Apply => {
-                    let branch = landing.branch.clone();
-                    let base_branch = landing.base_branch.clone();
-                    landing =
-                        worktrees::apply_to_base(paths, &repo_root, &team_dir, &stored.name, &branch, &base_branch, &settings.copy_ignored, landing).await?;
-                    Ok(None)
+                    let applied = worktrees::apply_to_base(paths, &repo_root, &team_dir, Some(&base_branch), &settings.copy_ignored, apply).await?;
+                    landing = Self::dm_applied(landing, applied, worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await);
+                    None
                 }
                 LandingAction::Push => {
-                    let base_branch = landing.base_branch.clone();
-                    let refspec = format!("refs/heads/{base_branch}");
-                    landing = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &refspec, &base_branch, false, landing).await?;
-                    Ok(None)
+                    let pushed = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &base_refspec, &base_branch).await?;
+                    landing = Self::dm_pushed(landing, pushed, false, worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await);
+                    None
                 }
                 LandingAction::ApplyAndPush => {
-                    let branch = landing.branch.clone();
-                    let base_branch = landing.base_branch.clone();
-                    let applied =
-                        worktrees::apply_to_base(paths, &repo_root, &team_dir, &stored.name, &branch, &base_branch, &settings.copy_ignored, landing).await?;
-                    if applied.status == LandingStatus::AppliedLocal && applied.remote_label.is_some() {
-                        let refspec = format!("refs/heads/{base_branch}");
-                        landing = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &refspec, &base_branch, false, applied).await?;
-                    } else {
-                        landing = applied;
+                    let applied = worktrees::apply_to_base(paths, &repo_root, &team_dir, Some(&base_branch), &settings.copy_ignored, apply).await?;
+                    let label = worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await;
+                    landing = Self::dm_applied(landing, applied, label.clone());
+                    if landing.status == LandingStatus::AppliedLocal && label.is_some() {
+                        let pushed = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &base_refspec, &base_branch).await?;
+                        landing = Self::dm_pushed(landing, pushed, false, label);
                     }
-                    Ok(None)
+                    None
                 }
                 LandingAction::PushBranch => {
                     if team_dir.is_dir() && paths.git(&team_dir, &["rev-parse", "--is-inside-work-tree"]).await.is_ok_and(|out| out.success) {
                         worktrees::snapshot_seat(paths, &team_dir, None, "umbratic: final edits", &settings.copy_ignored).await?;
                     }
-                    let branch = landing.branch.clone();
-                    let base_branch = landing.base_branch.clone();
                     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-                    landing = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &refspec, &branch, true, landing).await?;
-                    Ok(None)
+                    let pushed = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &refspec, &branch).await?;
+                    landing = Self::dm_pushed(landing, pushed, true, worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await);
+                    None
                 }
                 LandingAction::ResolveConflicts => {
                     // A folder that has moved to another branch is asked about again, before anything of the
-                    // branch the card named is merged into the team's work.
+                    // branch the card named is merged into the agent's work.
                     if let Some(asked) = worktrees::moved(paths, &repo_root, &landing).await {
                         landing = asked;
-                        Ok(None)
+                        None
                     } else {
-                        match worktrees::prepare_conflict_resolution(paths, &team_dir, &repo_root, &landing.base_branch, &settings.copy_ignored).await? {
+                        match worktrees::prepare_conflict_resolution(paths, &team_dir, &repo_root, &base_branch, &settings.copy_ignored).await? {
                             worktrees::ConflictPrep::Clean => {
-                                let branch = landing.branch.clone();
-                                let base_branch = landing.base_branch.clone();
-                                landing = worktrees::apply_to_base(
-                                    paths,
-                                    &repo_root,
-                                    &team_dir,
-                                    &stored.name,
-                                    &branch,
-                                    &base_branch,
-                                    &settings.copy_ignored,
-                                    landing,
-                                )
-                                .await?;
-                                Ok(None)
+                                let applied =
+                                    worktrees::apply_to_base(paths, &repo_root, &team_dir, Some(&base_branch), &settings.copy_ignored, apply).await?;
+                                landing = Self::dm_applied(landing, applied, worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await);
+                                None
                             }
-                            worktrees::ConflictPrep::NeedsTeam { files } => Ok(Some((files, landing.base_branch.clone()))),
+                            worktrees::ConflictPrep::NeedsTeam { files } => Some((files, base_branch.clone())),
                         }
                     }
                 }
             }
         };
 
-        if let Some((files, base_branch)) = prep? {
+        if let Some((files, base_branch)) = conflicts {
             self.store.set_channel_landing(id, None)?;
             self.changed_channel(id);
-            let list = files.join(", ");
-            let prompt = if stored.kind == ChannelKind::Dm {
-                format!(
-                    "Applying our changes to `{base_branch}` hit merge conflicts in: {list}.\n\n\
-                     `{base_branch}` has already been merged into this workspace with conflict markers in place. \
-                     Resolve every conflict cleanly in your workspace, verify tests or checks pass, and do not switch branches."
-                )
-            } else {
-                // A channel's lead only reads: a worker resolves them in a worktree of its own, and finishing its task
-                // brings the resolution in.
-                let _ = paths.git(&team_dir, &["merge", "--abort"]).await;
-                format!(
-                    "Applying our changes to `{base_branch}` hit merge conflicts in: {list}.\n\n\
-                     Start a writing task that merges `{base_branch}` into its worktree, resolves every conflict cleanly and checks the result, then finish it."
-                )
-            };
+            let prompt = format!(
+                "Applying our changes to `{base_branch}` hit merge conflicts in: {}.\n\n\
+                 `{base_branch}` has already been merged into this workspace with conflict markers in place. \
+                 Resolve every conflict cleanly in your workspace, verify tests or checks pass, and do not switch branches.",
+                files.join(", ")
+            );
             let _ = self.send(id, &prompt, &[], None)?;
             return self.single_channel(id);
         }
@@ -2265,6 +2263,49 @@ impl Engine {
         let channel = self.single_channel(id)?;
         self.emit("channel", &channel);
         Ok(channel)
+    }
+
+    /// A DM's card after Apply.
+    fn dm_applied(mut landing: Landing, applied: worktrees::Applied, remote_label: Option<String>) -> Landing {
+        landing.remote_label = remote_label;
+        match applied {
+            worktrees::Applied::Done { .. } | worktrees::Applied::Nothing => {
+                landing.status = LandingStatus::AppliedLocal;
+                landing.error = None;
+            }
+            worktrees::Applied::Moved { now } => return worktrees::asked_again(&landing, now),
+            worktrees::Applied::Stopped { reason, .. } => {
+                landing.status = LandingStatus::Conflict;
+                landing.error = Some(reason);
+            }
+        }
+        landing
+    }
+
+    /// A DM's card after an upload: of its folder's branch, or of its own branch on its own (`separate`).
+    fn dm_pushed(mut landing: Landing, pushed: worktrees::Pushed, separate: bool, remote_label: Option<String>) -> Landing {
+        landing.remote_label = remote_label;
+        match pushed {
+            worktrees::Pushed::Done => {
+                landing.status = if separate { LandingStatus::BranchPushed } else { LandingStatus::AppliedPushed };
+                landing.error = None;
+            }
+            worktrees::Pushed::NoRemote if separate => {
+                landing.remote_label = None;
+                landing.status = LandingStatus::PushBlocked;
+                landing.error = Some("This folder is not connected to an online repository yet.".to_owned());
+            }
+            worktrees::Pushed::NoRemote => {
+                landing.remote_label = None;
+                landing.status = LandingStatus::AppliedLocal;
+                landing.error = None;
+            }
+            worktrees::Pushed::Refused(error) => {
+                landing.status = LandingStatus::PushBlocked;
+                landing.error = Some(error);
+            }
+        }
+        landing
     }
 
     /// Snapshots uncommitted changes a DM's agent made in its worktree under `merge_lock` -> `turns[(ws_id, lead)]`.
@@ -2423,6 +2464,10 @@ impl Engine {
 
         let mut first = true;
         loop {
+            if !context.direct {
+                let told = held(&self.later).remove(&context.channel_id).unwrap_or_default();
+                items.splice(0..0, told.into_iter().map(|text| Item { text, images: Vec::new(), person: false }));
+            }
             let person = items.iter().any(|item| item.person);
             let (texts, images) = split_waiting(items.into_iter().map(|item| (item.text, item.images)).collect());
             let prompt = if context.direct {
@@ -2822,17 +2867,19 @@ impl Engine {
         }
         let mut diff = None;
         let mut merged: Option<ActiveWorktree> = None;
+        let mut brought = false;
         if kept.task.writes {
             match &kept.worktree {
                 Some(_) => {
                     let wt = self.team_worktree(context, context.access).await?.ok_or_else(|| "The channel's worktree is gone.".to_owned())?;
                     let dir = worktrees::seat_dir(&self.data_dir, channel_id, handle);
                     let worker_ref = worktrees::seat_ref(channel_id, handle);
-                    let outcome = {
+                    let (outcome, before) = {
                         let merge_lock = self.merge_lock(channel_id);
                         let _merge = merge_lock.lock().await;
+                        let before = self.paths().git(&wt.team_dir, &["rev-parse", "HEAD"]).await?.stdout.trim().to_owned();
                         worktrees::snapshot_seat(self.paths(), &dir, Some(&worker_ref), &format!("umbratic: {handle} work"), &context.copy_ignored).await?;
-                        worktrees::merge_worker_into_team(self.paths(), &wt.team_dir, &dir, &wt.branch, handle, &worker_ref, &context.copy_ignored).await?
+                        (worktrees::merge_worker_into_team(self.paths(), &wt.team_dir, &dir, &wt.branch, handle, &worker_ref, &context.copy_ignored).await?, before)
                     };
                     match outcome {
                         MergeOutcome::Conflict { files } => {
@@ -2850,6 +2897,8 @@ impl Engine {
                         }
                         MergeOutcome::Merged { head } => {
                             let _ = self.store.set_seat_state(channel_id, handle, SeatState::Clean, Some(&head));
+                            self.store.set_task_land_range(channel_id, &kept.task.id, &before, &head)?;
+                            brought = true;
                         }
                     }
                     if let Some(base) = &kept.base {
@@ -2865,6 +2914,11 @@ impl Engine {
                     }
                 }
             }
+        }
+        let direct = if kept.worktree.is_none() { diff.clone() } else { None };
+        // A task whose changes git refused, with nothing new since, was reviewed already: it only lands again.
+        if kept.task.landing.as_ref().is_some_and(|landing| landing.status == TaskLandingStatus::Blocked) && !brought {
+            diff = None;
         }
 
         let mut said = format!("{named} is done.");
@@ -2882,10 +2936,6 @@ impl Engine {
                     let verdict = team::verdict(&review.text);
                     self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Review, &review.text, Some(verdict), Some(Author::from(reviewer)));
                     if verdict == Verdict::Fail && round < REVIEW_ROUNDS {
-                        if let Some(wt) = &merged {
-                            self.finalize_run_landing(channel_id, &task_run(&kept.task.id), wt).await;
-                            self.changed_channel(channel_id);
-                        }
                         return Ok(team::completion_rework_prompt(&review.text, handle, &named));
                     }
                     said = match verdict {
@@ -2899,12 +2949,237 @@ impl Engine {
                 }
             }
         }
-        self.end_task(&kept, TaskStatus::Done);
-        if let Some(wt) = &merged {
-            self.finalize_run_landing(channel_id, &task_run(&kept.task.id), wt).await;
-            self.changed_channel(channel_id);
+        let landed = if kept.task.writes {
+            let fresh = self.store.task(channel_id, &kept.task.id)?.unwrap_or_else(|| kept.clone());
+            self.land_task(channel_id, &context.folder, &context.copy_ignored, &fresh, direct.as_ref()).await?
+        } else {
+            None
+        };
+        match &landed {
+            Some(landing) if landing.status == TaskLandingStatus::Blocked => {
+                let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Waiting);
+                let reason = landing.error.clone().unwrap_or_default();
+                self.say_in_task(&kept, LEAD, USER, MessageKind::Error, &reason, None, context.team.first().map(Author::from));
+                said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person)));
+            }
+            Some(landing) => {
+                self.end_task(&kept, TaskStatus::Done);
+                if let Some(commit) = &landing.commit {
+                    said.push_str(&format!("\n\n{}", team::applied(&landing.branch, commit)));
+                }
+            }
+            None => self.end_task(&kept, TaskStatus::Done),
         }
+        self.changed_channel(channel_id);
         Ok(said)
+    }
+
+    /// Lands a finished writing task's changes on the branch the person's folder is on, as one commit, and keeps where
+    /// they went. In a folder that is not a git repository they are there already: `direct` says what changed.
+    async fn land_task(&self, channel_id: &str, folder: &Path, copy_ignored: &[String], kept: &StoredTask, direct: Option<&worktrees::DiffReport>) -> Answer<Option<TaskLanding>> {
+        let paths = self.paths();
+        let landing = match (&kept.land_from, &kept.land_to) {
+            (Some(from), Some(to)) => {
+                let Some(info) = worktrees::inspect_repo(paths, folder).await? else { return Ok(None) };
+                let team_dir = worktrees::team_dir(&self.data_dir, channel_id);
+                let applied = {
+                    let merge_lock = self.merge_lock(channel_id);
+                    let _merge = merge_lock.lock().await;
+                    let repo_lock = self.repo_lock(&info.root);
+                    let _repo = repo_lock.lock().await;
+                    let squash = worktrees::Apply::Squash { from, to, title: &kept.task.title };
+                    worktrees::apply_to_base(paths, &info.root, &team_dir, None, copy_ignored, squash).await?
+                };
+                let (branch, commit, error) = match applied {
+                    worktrees::Applied::Done { branch, commit } => (branch, Some(commit), None),
+                    worktrees::Applied::Nothing => return Ok(None),
+                    worktrees::Applied::Moved { now } => (now, None, Some("Your folder moved to another branch. Press Try again.".to_owned())),
+                    worktrees::Applied::Stopped { branch, reason } => (branch.unwrap_or_default(), None, Some(reason)),
+                };
+                let changed = match &commit {
+                    Some(commit) => worktrees::changed_between(paths, &info.root, &format!("{commit}^"), commit).await?,
+                    None => worktrees::changed_between(paths, &team_dir, from, to).await?,
+                };
+                TaskLanding {
+                    status: if commit.is_some() { TaskLandingStatus::Applied } else { TaskLandingStatus::Blocked },
+                    remote_label: worktrees::live_remote_place(paths, &info.root, Some(&branch)).await,
+                    branch,
+                    commit,
+                    files_changed: changed.files_changed,
+                    insertions: changed.insertions,
+                    deletions: changed.deletions,
+                    files: changed.files,
+                    pr_url: None,
+                    error,
+                }
+            }
+            _ => {
+                let Some(diff) = direct else { return Ok(None) };
+                let files = stat_files(&diff.stat);
+                TaskLanding {
+                    status: TaskLandingStatus::Applied,
+                    branch: String::new(),
+                    commit: None,
+                    files_changed: u32::try_from(files.len().max(diff.files_changed.min(1))).unwrap_or(u32::MAX),
+                    insertions: 0,
+                    deletions: 0,
+                    files: files.into_iter().take(TaskLanding::MOST_FILES).collect(),
+                    remote_label: None,
+                    pr_url: None,
+                    error: None,
+                }
+            }
+        };
+        self.store.set_task_landing(channel_id, &kept.task.id, Some(&landing))?;
+        Ok(Some(landing))
+    }
+
+    /// A task of a channel whose changes landed, with where they went.
+    fn landed_task(&self, channel_id: &str, task_id: &str) -> Answer<(StoredTask, TaskLanding)> {
+        let id = task_id.trim().trim_start_matches('#');
+        let kept = self.store.task(channel_id, id)?.ok_or_else(|| format!("There is no task {id} in this channel."))?;
+        let landing = kept.task.landing.clone().ok_or_else(|| format!("{} changed nothing.", team::named_task(&kept.task.id, &kept.task.title)))?;
+        Ok((kept, landing))
+    }
+
+    /// Keeps where a task's changes are now, and shows it.
+    fn keep_landing(&self, kept: &StoredTask, landing: &TaskLanding) -> Answer<Task> {
+        self.store.set_task_landing(&kept.task.channel_id, &kept.task.id, Some(landing))?;
+        self.task_changed(&kept.task.channel_id, &kept.task.id);
+        Ok(self.store.task(&kept.task.channel_id, &kept.task.id)?.map_or_else(|| kept.task.clone(), |fresh| fresh.task))
+    }
+
+    /// The git repository the person's folder of a channel is in, for what is done to a task's landed commit.
+    async fn landing_repo(&self, channel_id: &str, landing: &TaskLanding) -> Answer<(PathBuf, String)> {
+        let commit = landing.commit.clone().ok_or_else(|| "These changes are in a folder that is not a git repository.".to_owned())?;
+        let stored = self.store.channel(channel_id)?;
+        let folder = self.folder_of(&stored);
+        let info = worktrees::inspect_repo(self.paths(), &folder).await?.ok_or_else(|| format!("{} is not a git repository any more.", folder.display()))?;
+        Ok((info.root, commit))
+    }
+
+    /// Lands a task whose changes git refused, once the person has seen to what stood in the way.
+    async fn apply_task(self: &Arc<Self>, channel_id: &str, task_id: &str) -> Answer<Task> {
+        let (kept, landing) = self.landed_task(channel_id, task_id)?;
+        if landing.status != TaskLandingStatus::Blocked {
+            return Err(format!("{} is applied already.", team::named_task(&kept.task.id, &kept.task.title)));
+        }
+        if held(&self.workers).contains_key(&(channel_id.to_owned(), kept.task.id.clone())) {
+            return Err(format!("{} is working on it again: its changes land once it is done.", kept.task.handle));
+        }
+        let stored = self.store.channel(channel_id)?;
+        let folder = self.folder_of(&stored);
+        let settings = self.settings()?;
+        let landed = self.land_task(channel_id, &folder, &settings.copy_ignored, &kept, None).await?;
+        let named = team::named_task(&kept.task.id, &kept.task.title);
+        match &landed {
+            Some(landing) if landing.status == TaskLandingStatus::Blocked => self.task_changed(channel_id, &kept.task.id),
+            _ => {
+                if landed.is_none() {
+                    self.store.set_task_landing(channel_id, &kept.task.id, None)?;
+                }
+                self.end_task(&kept, TaskStatus::Done);
+                if let Some(TaskLanding { branch, commit: Some(commit), .. }) = &landed {
+                    let person = team::user_handle(&settings.user_name);
+                    self.tell_lead_later(channel_id, team::person_applied(&person, &named, branch, commit));
+                }
+                self.changed_channel(channel_id);
+            }
+        }
+        Ok(self.store.task(channel_id, &kept.task.id)?.map_or(kept.task, |fresh| fresh.task))
+    }
+
+    /// Takes a task's landed commit off the folder's branch again.
+    async fn undo_task(&self, channel_id: &str, task_id: &str) -> Answer<Task> {
+        let (kept, mut landing) = self.landed_task(channel_id, task_id)?;
+        if !matches!(landing.status, TaskLandingStatus::Applied | TaskLandingStatus::Pushed) {
+            return Err(format!("{} is not applied now.", team::named_task(&kept.task.id, &kept.task.title)));
+        }
+        let (root, commit) = self.landing_repo(channel_id, &landing).await?;
+        let undone = {
+            let merge_lock = self.merge_lock(channel_id);
+            let _merge = merge_lock.lock().await;
+            let repo_lock = self.repo_lock(&root);
+            let _repo = repo_lock.lock().await;
+            worktrees::undo_landing(self.paths(), &root, &worktrees::team_dir(&self.data_dir, channel_id), &landing.branch, &commit).await?
+        };
+        match undone {
+            Ok(()) => {
+                landing.status = TaskLandingStatus::Undone;
+                landing.error = None;
+                let person = team::user_handle(&self.settings()?.user_name);
+                self.tell_lead_later(channel_id, team::person_undid(&person, &team::named_task(&kept.task.id, &kept.task.title), &landing.branch));
+            }
+            Err(reason) => landing.error = Some(reason),
+        }
+        self.keep_landing(&kept, &landing)
+    }
+
+    /// Pushes the folder's branch, with a task's landed commit on it, to its remote.
+    async fn push_task(&self, channel_id: &str, task_id: &str) -> Answer<Task> {
+        let (kept, mut landing) = self.landed_task(channel_id, task_id)?;
+        if !matches!(landing.status, TaskLandingStatus::Applied | TaskLandingStatus::Pushed) {
+            return Err(format!("{} is not applied now.", team::named_task(&kept.task.id, &kept.task.title)));
+        }
+        let (root, _) = self.landing_repo(channel_id, &landing).await?;
+        let branch = landing.branch.clone();
+        let pushed = {
+            let repo_lock = self.repo_lock(&root);
+            let _repo = repo_lock.lock().await;
+            worktrees::push_branch_to_remote(self.paths(), &root, &branch, &format!("refs/heads/{branch}"), &branch).await?
+        };
+        landing.remote_label = worktrees::live_remote_place(self.paths(), &root, Some(&branch)).await;
+        match pushed {
+            worktrees::Pushed::Done => {
+                landing.status = TaskLandingStatus::Pushed;
+                landing.error = None;
+            }
+            worktrees::Pushed::NoRemote => landing.error = Some("This folder is not connected to an online repository yet.".to_owned()),
+            worktrees::Pushed::Refused(error) => landing.error = Some(error),
+        }
+        self.keep_landing(&kept, &landing)
+    }
+
+    /// Pushes a task's landed commit as a branch of its own and opens a pull request for it into the folder's branch.
+    async fn open_task_pr(&self, channel_id: &str, task_id: &str) -> Answer<Task> {
+        let (kept, mut landing) = self.landed_task(channel_id, task_id)?;
+        if landing.pr_url.is_some() {
+            return Ok(kept.task);
+        }
+        if !matches!(landing.status, TaskLandingStatus::Applied | TaskLandingStatus::Pushed) {
+            return Err(format!("{} is not applied now.", team::named_task(&kept.task.id, &kept.task.title)));
+        }
+        let (root, commit) = self.landing_repo(channel_id, &landing).await?;
+        let stored = self.store.channel(channel_id)?;
+        let head = format!("umbratic/{}/task-{}", worktrees::branch_slug(&stored.name), kept.task.id);
+        let body: String = kept.task.request.trim().chars().take(MAX_PR_BODY).collect();
+        let opened = {
+            let repo_lock = self.repo_lock(&root);
+            let _repo = repo_lock.lock().await;
+            worktrees::open_pull_request(self.paths(), &root, &landing.branch, &head, &commit, &kept.task.title, &body).await?
+        };
+        match opened {
+            Ok(Some(url)) => {
+                landing.pr_url = Some(url);
+                landing.error = None;
+            }
+            Ok(None) => {
+                let place = landing.remote_label.clone().unwrap_or_else(|| "its remote".to_owned());
+                landing.error = Some(format!("{head} is on {place}: open a pull request for it there."));
+            }
+            Err(error) => landing.error = Some(error),
+        }
+        self.keep_landing(&kept, &landing)
+    }
+
+    /// What a task's landed commit changed, as a unified diff; in a folder that is not a git repository, the files.
+    async fn task_diff(&self, channel_id: &str, task_id: &str) -> Answer<String> {
+        let (_, landing) = self.landed_task(channel_id, task_id)?;
+        if landing.commit.is_none() {
+            return Ok(landing.files.join("\n"));
+        }
+        let (root, commit) = self.landing_repo(channel_id, &landing).await?;
+        worktrees::commit_diff(self.paths(), &root, &commit).await
     }
 
     /// Stops a task and its worker.
@@ -3889,6 +4164,23 @@ fn written<'a>(channel_id: &'a str, run_id: &'a str, body: &'a str, images: Vec<
     Draft { channel_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, images, verdict: None, author: None, thread: None }
 }
 
+/// The paths a change report names, one a line: `M path`, `XY path` or ` path | 3 +-`.
+fn stat_files(stat: &str) -> Vec<String> {
+    stat.lines()
+        .filter_map(|line| match line.split_once(" | ") {
+            Some((path, _)) => Some(path.trim()),
+            None if line.contains("changed,") => None,
+            None => line.trim_start().split_once(' ').map(|(_, path)| path.trim()),
+        })
+        .filter(|path| !path.is_empty())
+        .fold(Vec::new(), |mut files: Vec<String>, path| {
+            if !files.iter().any(|file| file == path) {
+                files.push(path.to_owned());
+            }
+            files
+        })
+}
+
 fn split_waiting(waiting: Vec<(String, Vec<MessageImage>)>) -> (Vec<String>, Vec<MessageImage>) {
     let mut bodies = Vec::with_capacity(waiting.len());
     let mut images = Vec::new();
@@ -4805,11 +5097,11 @@ mod tests {
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 3);
     }
 
-    /// A channel's changes are for the branch its folder is on. Found on another than the card names, the folder
-    /// is asked about again with that branch named, and applying leaves it on that branch.
+    /// A DM's changes are for the branch its folder is on. Found on another than the card names, the folder is
+    /// asked about again with that branch named, and applying leaves it on that branch. A channel has no card.
     #[tokio::test]
     async fn changes_go_to_the_branch_the_folder_is_on() {
-        use crate::model::{Landing, LandingStatus};
+        use crate::model::{ChannelKind, Landing, LandingStatus, Seat};
 
         let (_scratch, project, engine) = started().await;
         let paths = engine.paths();
@@ -4835,7 +5127,11 @@ mod tests {
         git(&["commit", "--no-verify", "-am", "work"]).await;
         git(&["checkout", "-b", "feature/next", "main"]).await;
 
-        let id = channel_in(&engine, &project).await;
+        let channel = channel_in(&engine, &project).await;
+        let refused = engine.call("channels.land", &json!({"id": channel, "action": "apply"})).await.unwrap_err();
+        assert_eq!(refused, "A channel's changes land as each task is done.");
+        let seat = Seat { provider: ProviderId::Claude, model: "opus".to_owned(), effort: "default".to_owned(), fast: false };
+        let id = engine.store.add_channel(ChannelKind::Dm, super::NEW_CHAT, Some(&project.to_string_lossy()), Some(&seat), true).unwrap().id;
         engine.store.set_channel_git(&id, "umbratic/general", "main", &main).unwrap();
         let landing = Landing {
             status: LandingStatus::Ready,

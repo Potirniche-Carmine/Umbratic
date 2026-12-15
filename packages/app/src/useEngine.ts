@@ -658,6 +658,13 @@ export function useEngine(props: EngineProps | undefined) {
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
     /** Reads a file in a channel's folder for the in-app file viewer. */
     readFile(channelId: string, path: string) { return call('files.read', {channelId, path}); },
+    /** Lands a held-up task's changes again, takes them off, pushes them or opens a pull request for them: the task as
+     * it is after. What could not be done is in its landing's `error`, or the promise fails with why. */
+    changeTask(channelId: string, taskId: string, action: 'apply' | 'undo' | 'push' | 'openPr') {
+      return call(`tasks.${action}`, {channelId, taskId});
+    },
+    /** What a finished task changed, as a unified diff. */
+    taskDiff(channelId: string, taskId: string) { return call('tasks.diff', {channelId, taskId}); },
     /** Reads the markdown body of a single skill or command on demand. */
     readSkill(path: string) { return call('skills.read', {path}); },
     dismissError() { setError(null); },

@@ -1,7 +1,7 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
 import type {Model, Provider, ProviderId, Seat} from '../../../../packages/app/src/protocol';
-import {output, text, tool, type Script} from './script';
+import {output, text, tool, type Changes, type Script} from './script';
 
 export const HOME = '/Users/you';
 
@@ -259,6 +259,10 @@ export const FILES: Record<string, Record<string, string>> = {
 
 const ago = (minutes: number) => Date.now() - minutes * 60_000;
 
+/** One file's part of a task's diff, as git writes it: its header, then its hunks. */
+const patch = (path: string, ...lines: string[]) => [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, ...lines].join('\n');
+const changed = (...files: string[]): Changes => ({diff: `${files.join('\n')}\n`});
+
 /** What happened before the visitor came: a request, the script it set off, and when. */
 export type Past = {body: string; script: Script; at: number};
 
@@ -294,6 +298,57 @@ const discountCode: Script = {
       says: 'The field is where the task says, the total updates on Apply, and a bad code gets a message. Minor: Apply could be disabled while the check runs. Not blocking.\n\nVERDICT: PASS'}],
     'worker-2': [{pass: true, does: [tool('Reading src/server/discounts.ts'), tool('Running npm test', 'npm test'), output(' Test Files  14 passed (14)\n      Tests  58 passed (58)')],
       says: 'The price is worked out on the server when the order is placed, so a code cannot be faked from the browser. The tests cover what matters and the whole suite passes.\n\nVERDICT: PASS'}],
+  },
+  changes: {
+    'worker-1': changed(
+      patch('src/checkout/DiscountField.tsx', '@@ -0,0 +1,22 @@',
+        "+import {useState} from 'react';",
+        "+import {checkDiscount} from '../api';",
+        '+',
+        '+export function DiscountField({onApply}: {onApply: (percentOff: number) => void}) {',
+        "+  const [code, setCode] = useState('');",
+        '+  const [failed, setFailed] = useState(false);',
+        '+  const apply = async () => {',
+        '+    const {valid, percentOff} = await checkDiscount(code.trim());',
+        '+    setFailed(!valid);',
+        '+    if (valid) onApply(percentOff);',
+        '+  };',
+        '+  return <div className="discount">',
+        '+    <input value={code} onChange={event => setCode(event.target.value)} placeholder="Discount code" />',
+        '+    <button onClick={apply}>Apply</button>',
+        "+    {failed ? <p className=\"hint\">That code didn't work.</p> : null}",
+        '+  </div>;',
+        '+}'),
+      patch('src/checkout/Checkout.tsx', '@@ -18,6 +18,8 @@ export function Checkout({order}: {order: Order}) {',
+        '   const [percentOff, setPercentOff] = useState(0);',
+        '-  const total = order.subtotal;',
+        '+  const total = Math.round(order.subtotal * (100 - percentOff)) / 100;',
+        '   return <section>',
+        '     <OrderSummary order={order} />',
+        '+    <DiscountField onApply={setPercentOff} />',
+        '     <Total value={total} />')),
+    'worker-2': changed(
+      patch('src/server/discounts.ts', '@@ -0,0 +1,14 @@',
+        "+import {db} from './db';",
+        '+',
+        '+export async function checkDiscount(code: string): Promise<{valid: boolean; percentOff: number}> {',
+        "+  const row = await db.get('select percent_off, expires_at, uses_left from discounts where code = ?', code);",
+        '+  if (!row || row.uses_left <= 0 || row.expires_at < Date.now()) return {valid: false, percentOff: 0};',
+        '+  return {valid: true, percentOff: row.percent_off};',
+        '+}'),
+      patch('src/server/orders.ts', '@@ -40,7 +40,9 @@ export async function placeOrder(cart: Cart, code?: string) {',
+        '   const subtotal = sum(cart.items.map(item => item.price * item.quantity));',
+        '-  // TODO: discounts',
+        '-  const total = subtotal;',
+        '+  const {percentOff} = code ? await checkDiscount(code) : {percentOff: 0};',
+        '+  const total = Math.floor(subtotal * (100 - percentOff)) / 100;',
+        '   return db.insert(\'orders\', {subtotal, total, code: code ?? null});'),
+      patch('tests/discounts.test.ts', '@@ -0,0 +1,6 @@',
+        "+import {checkDiscount} from '../src/server/discounts';",
+        '+',
+        "+test('a valid code takes its percent off', async () => {",
+        "+  expect(await checkDiscount('SPRING15')).toEqual({valid: true, percentOff: 15});",
+        '+});')),
   },
   answer: {
     does: [],
@@ -339,6 +394,28 @@ export const receipt: Script = {
     {pass: true, does: [tool('Reading src/server/payments/webhook.ts'), tool('Running npm test', 'npm test'), output(' Test Files  15 passed (15)\n      Tests  62 passed (62)')],
       says: 'One receipt even when the event repeats, and the new test proves it. The whole suite passes.\n\nVERDICT: PASS'}],
   },
+  changes: {
+    'worker-1': changed(patch('emails/receipt.tsx', '@@ -0,0 +1,12 @@',
+      "+import {Email, Logo, Row, Total} from './parts';",
+      '+',
+      '+export function Receipt({order}: {order: PaidOrder}) {',
+      '+  return <Email title={`Order ${order.number}`}>',
+      '+    <Logo />',
+      '+    {order.items.map(item => <Row key={item.sku} name={item.name} quantity={item.quantity} price={item.price} />)}',
+      "+    {order.discount ? <Row name=\"Discount\" price={-order.discount} /> : null}",
+      '+    <Total value={order.total} />',
+      '+  </Email>;',
+      '+}')),
+    'worker-2': changed(
+      patch('src/server/payments/webhook.ts', '@@ -21,5 +21,9 @@ export async function onPaymentEvent(event: PaymentEvent) {',
+        "   if (event.type !== 'payment.succeeded') return;",
+        '   const order = await markPaid(event.orderId);',
+        '+  if (order.receipt_sent_at) return;',
+        "+  await sendEmail(order.email, `Your receipt for order ${order.number}`, render(<Receipt order={order} />));",
+        "+  await db.update('orders', order.id, {receipt_sent_at: Date.now()});",
+        ' }'),
+      patch('db/migrations/0013_receipt_sent_at.sql', '@@ -0,0 +1 @@', '+alter table orders add column receipt_sent_at integer;')),
+  },
   answer: {
     does: [],
     says: '@You Done. Customers get a receipt by email as soon as their payment goes through.\n\n- **The email:** `emails/receipt.tsx` lists each item, the discount and the total, in one column for phones.\n- **When it goes out:** as the payment comes in (`src/server/payments/webhook.ts`).\n- **Caught in review:** payment providers can send the same event twice, which would have sent two receipts. Worker 2 made it send once, with a test that proves it.\n\nAll 62 tests pass.',
@@ -372,6 +449,27 @@ const searchTasks: Script = {
       says: 'Matches the task, waits for two letters, and does not ask the server on every key.\n\nVERDICT: PASS'}],
   },
   waits: ['worker-1'],
+  changes: {
+    'worker-2': {
+      blocked: 'Your folder has unsaved changes in src/layout/Header.tsx, which these changes also change. Save or undo them there, then press Try again.',
+      diff: `${[
+        patch('src/search/SearchBox.tsx', '@@ -0,0 +1,9 @@',
+          "+import {useSearch} from './useSearch';",
+          '+',
+          '+export function SearchBox() {',
+          '+  const {query, setQuery, results} = useSearch({minLength: 2, wait: 150});',
+          '+  return <div role="search">',
+          '+    <input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search the shop" />',
+          '+    {results.length ? <Results items={results} /> : null}',
+          '+  </div>;',
+          '+}'),
+        patch('src/layout/Header.tsx', '@@ -12,4 +12,5 @@ export function Header() {',
+          '     <Logo />',
+          '+    <SearchBox />',
+          '     <CartButton />'),
+      ].join('\n')}\n`,
+    },
+  },
 };
 
 const pinChannels: Script = {
@@ -406,6 +504,52 @@ const pinChannels: Script = {
       says: 'The pin is kept and read back, and the protocol matches.\n\nVERDICT: PASS'}],
   },
   slow: {'worker-2': 14},
+  changes: {
+    'worker-1': changed(
+      patch('packages/app/src/attention.ts', '@@ -60,9 +60,14 @@ export function needsYou(channel: Channel): boolean {',
+        ' ',
+        '-/** Channels in the order the sidebar lists them: the newest reply first. */',
+        '+/** Channels in the order the sidebar lists them: pinned ones first, in the order they were pinned, then the newest',
+        '+ * reply first. */',
+        ' export function sidebarOrder(channels: Channel[]): Channel[] {',
+        '-  return [...channels].sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt));',
+        '+  const pinned = channels.filter(channel => channel.pinned !== null).sort((a, b) => a.pinned! - b.pinned!);',
+        '+  const rest = channels.filter(channel => channel.pinned === null)',
+        '+    .sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt));',
+        '+  return [...pinned, ...rest];',
+        ' }'),
+      patch('packages/app/src/Sidebar.tsx', '@@ -212,6 +212,8 @@ function ChannelMenu({channel, onRename, onRemove}: ChannelMenuProps) {',
+        '   const items: MenuItem[] = [',
+        "+    channel.pinned === null ? {label: 'Pin', onPress: () => onPin(channel.id, true)}",
+        "+      : {label: 'Unpin', onPress: () => onPin(channel.id, false)},",
+        "     {label: 'Rename…', onPress: () => onRename(channel)},",
+        "     {label: 'Remove', danger: true, onPress: () => onRemove(channel)},",
+        '   ];'),
+      patch('tests/app/attention.test.mjs', '@@ -88,3 +88,12 @@ test(\'a channel waits on the person\', () => {',
+        ' });',
+        '+',
+        "+test('pinned channels go first, in the order they were pinned', () => {",
+        "+  const list = [channel('a', {repliedAt: 9}), channel('b', {pinned: 2}), channel('c', {pinned: 1})];",
+        "+  assert.deepEqual(sidebarOrder(list).map(item => item.id), ['c', 'b', 'a']);",
+        '+});',
+        '+',
+        "+test('unpinned, a channel goes back to where its replies put it', () => {",
+        "+  assert.deepEqual(sidebarOrder([channel('a', {repliedAt: 1}), channel('b', {repliedAt: 2})]).map(item => item.id), ['b', 'a']);",
+        '+});')),
+    'worker-2': changed(
+      patch('crates/umbratic-engine/src/model.rs', '@@ -151,6 +151,8 @@ pub struct Channel {',
+        '     pub notes: String,',
+        '+    /// When it was pinned to the top of the sidebar, in milliseconds since 1970; None while it is not.',
+        '+    pub pinned: Option<i64>,',
+        '     pub created_at: i64,',
+        ' }'),
+      patch('packages/app/src/protocol.ts', '@@ -262,6 +262,8 @@ export type Channel = {',
+        '   notes: string;',
+        '+  /** When it was pinned to the top of the sidebar; null while it is not. */',
+        '+  pinned: number | null;',
+        '   createdAt: number;',
+        ' };')),
+  },
   answer: {does: [], says: '@You Done: channels can be pinned to the top of the sidebar, and the pin stays with the channel. All tests pass.'},
 };
 
@@ -545,6 +689,10 @@ export function anything(body: string, folder: {id: string; name: string}): Scri
         does: [tool(`Writing ${tests}`), tool('Running npm test', 'npm test'), output('      Tests  54 passed (54)')],
         says: `Added tests in \`${tests}\`. All 54 tests pass.`,
       }],
+    },
+    changes: {
+      'worker-1': changed(patch(code, '@@ -1,4 +1,5 @@', ' // The sample change the demo shows.', `+// ${quoted}`, ' export function main() {', '   return run();', ' }')),
+      'worker-2': changed(patch(tests, '@@ -0,0 +1,3 @@', "+test('the change works', () => {", '+  expect(main()).toBeTruthy();', '+});')),
     },
     reviews: {
       'worker-1': [{pass: true, does: [tool(`Reading ${code}`)], says: 'Does what was asked and nothing more.\n\nVERDICT: PASS'}],
