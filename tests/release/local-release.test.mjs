@@ -239,6 +239,7 @@ test('--prebuilt uploads all 8 files built by the release workflow to one draft,
   assert.deepEqual(result.missing, []);
   assert.deepEqual(state.release.assets.map(asset => asset.name).sort(), [...releaseAssetNames].sort());
   assert.match(state.release.body, new RegExp(`<!-- umbratic-source: ${commit} -->`));
+  assert.ok(state.created.includes('--verify-tag') && !state.created.includes('--target'), 'the draft uses the pushed tag');
   assert.deepEqual([state.builds, state.packaged, state.signing], [[], [], []]);
   assert.equal((await state.go({prebuilt: true, publish: true}, 'linux')).published, true);
 });

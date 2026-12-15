@@ -266,7 +266,9 @@ export async function release(options, dependencies = {}) {
       assert.ok(git(['branch', '--remotes', '--contains', commit]), `Push ${branch} first: GitHub tags ${tag} at commit ${commit.slice(0, 7)}, which it does not have yet.`);
       const body = join(staging, 'notes.md');
       writeFileSync(body, `${readFileSync(notesFile, 'utf8').trimEnd()}\n\n<!-- umbratic-source: ${commit} -->\n`);
-      gh(['release', 'create', tag, '--draft', '--target', commit, '--title', `Umbratic ${tag}`, '--notes-file', body]);
+      // A pushed tag is used as it is: creating one at a commit whose history changes workflow files needs a
+      // permission GitHub's Actions token never has.
+      gh(['release', 'create', tag, '--draft', ...(tagged() ? ['--verify-tag'] : ['--target', commit]), '--title', `Umbratic ${tag}`, '--notes-file', body]);
     }
     log(`Uploading ${packages.length} files to the ${tag} draft…`);
     gh(['release', 'upload', tag, ...packages.map(item => item.file), '--clobber']);
