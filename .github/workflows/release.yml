@@ -116,27 +116,16 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      # The engine's dependencies come from the last build with the same Cargo.lock, and Xcode's C, C++ and
-      # Objective-C from ccache, which matches by content.
+      # The engine's dependencies come from the last build with the same Cargo.lock.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             target
           key: cargo-macos-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/Library/Caches/ccache
-          key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
-          restore-keys: ccache-macos-${{ matrix.arch }}-
       # The image's Xcode, Ruby and CocoaPods serve the build as they are.
       - name: Install dependencies
-        env:
-          USE_CCACHE: '1'
         run: |
-          brew install ccache
-          # ccache's own folder on macOS, which Xcode's compiler runs use whatever their environment.
-          echo "CCACHE_DIR=$HOME/Library/Caches/ccache" >> "$GITHUB_ENV"
           rustup toolchain install
           bash scripts/bootstrap-macos.sh
       - name: Build
@@ -146,8 +135,6 @@ jobs:
           # The checks run once, with the arm64 build.
           UMBRATIC_SKIP_TESTS: ${{ matrix.arch == 'x64' && '1' || '0' }}
         run: bash scripts/build-macos.sh
-      - name: Show how much ccache reused
-        run: ccache --show-stats
       - name: Load the Developer ID certificate and the notary key
         if: env.SIGNED == 'true'
         env:
