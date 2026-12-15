@@ -155,7 +155,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const {colors} = useTheme(); const styles = useStyles();
   const {
     status, snapshot, home: homeChosen, channel, liveContexts,
-    messagesById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, skills, actions,
+    messagesById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, skills, automations, actions,
   } = api;
   const [connecting, setConnecting] = useState(false);
   /** A channel's menu is open. */
@@ -514,6 +514,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     onOpenChannel(id);
   }, [channelId, openTask, onOpenChannel]);
   const onNewChannel = useCallback(() => setDialog({kind: 'newChannel'}), []);
+  const automationActions = useMemo(() => ({run: actions.runAutomation, set: actions.setAutomation, remove: actions.removeAutomation}), [actions]);
   const onRenameChannel = useCallback((item: Channel) => setDialog({kind: 'renameChannel', channel: item}), []);
   const onRemoveChannel = useCallback((item: Channel) => setDialog({kind: 'removeChannel', channel: item}), []);
   const onMarkRead = useCallback((item: Channel) => actions.markRead(item.id), [actions]);
@@ -545,8 +546,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
-    body = <Board channels={snapshot.channels} tasksById={tasksById} agents={snapshot.team.agents} providers={snapshot.providers} paused={!!settingsAt}
-      onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} />;
+    body = <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
+      paused={!!settingsAt} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} automationActions={automationActions} />;
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
     const panelHome = dm

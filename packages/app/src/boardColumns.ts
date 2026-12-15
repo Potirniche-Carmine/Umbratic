@@ -1,21 +1,24 @@
 import {formatDiffSummary} from './landing';
-import type {Channel, Task, TaskLanding} from './protocol';
+import type {Automation, Channel, Task, TaskLanding} from './protocol';
+import {byNextRun, nextRunWords} from './schedules';
 import {taskStatusLabel} from './tasks';
 
 /** How long a task that is over stays on the Board, and the most of them it shows. */
 export const DONE_DAYS = 7;
 export const DONE_MOST = 30;
 
-/** A card on the Board: a task, or a channel whose lead asked the person something. `at` is what its time says. */
+/** A card on the Board: a task, a channel whose lead asked the person something, or an automation. `at` is what its
+ * time says: for an automation, when it runs next. */
 export type BoardCard =
   | {kind: 'task'; key: string; task: Task; at: number}
-  | {kind: 'question'; key: string; channel: Channel; at: number};
+  | {kind: 'question'; key: string; channel: Channel; at: number}
+  | {kind: 'automation'; key: string; automation: Automation; at: number};
 
 /** The Board's columns, in order. Scheduled work, when there is some, goes after Working. */
-export type BoardColumnId = 'needs' | 'working' | 'done';
+export type BoardColumnId = 'needs' | 'working' | 'scheduled' | 'done';
 export type BoardColumn = {id: BoardColumnId; title: string; cards: BoardCard[]};
 
-const TITLES: Record<BoardColumnId, string> = {needs: 'Needs you', working: 'Working', done: 'Done'};
+const TITLES: Record<BoardColumnId, string> = {needs: 'Needs you', working: 'Working', scheduled: 'Scheduled', done: 'Done'};
 
 /** A task waits on the person: its worker asked, or git would not take its changes. */
 export function taskNeedsPerson(task: Pick<Task, 'status' | 'landing'>): boolean {
@@ -26,9 +29,9 @@ export function taskNeedsPerson(task: Pick<Task, 'status' | 'landing'>): boolean
  * The Board's columns from every channel's tasks the interface knows and the channels as the engine says they are:
  * what needs the person (newest first, a lead's question as a card of its own), what is at work (newest first), and
  * what is over in the last `DONE_DAYS` days (newest first, at most `DONE_MOST`). Tasks of a channel that is gone, and
- * DMs, are left out.
+ * DMs, are left out. With automations, they are Scheduled, after Working: the soonest first, the paused ones last.
  */
-export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now()): BoardColumn[] {
+export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = []): BoardColumn[] {
   const live = new Set(channels.filter(channel => channel.kind === 'channel').map(channel => channel.id));
   const needs: BoardCard[] = [], working: BoardCard[] = [], done: BoardCard[] = [];
   const since = now - DONE_DAYS * 24 * 60 * 60 * 1000;
@@ -47,9 +50,12 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
     }
   }
   const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
+  const scheduled: BoardCard[] = byNextRun(automations.filter(automation => live.has(automation.channelId)))
+    .map(automation => ({kind: 'automation', key: `automation/${automation.id}`, automation, at: automation.nextRun}));
   return [
     {id: 'needs', title: TITLES.needs, cards: needs.sort(newest)},
     {id: 'working', title: TITLES.working, cards: working.sort(newest)},
+    ...(scheduled.length ? [{id: 'scheduled' as const, title: TITLES.scheduled, cards: scheduled}] : []),
     {id: 'done', title: TITLES.done, cards: done.sort(newest).slice(0, DONE_MOST)},
   ];
 }
@@ -61,11 +67,13 @@ export function columnHeader(column: Pick<BoardColumn, 'title' | 'cards'>): stri
 
 /** What a task's card says of where it stands, in the words its row in the chat uses: "Paused until 3:40 PM". */
 export function cardStatus(card: BoardCard, now = Date.now()): string {
+  if (card.kind === 'automation') return nextRunWords(card.automation, now);
   return card.kind === 'question' ? 'Question' : taskStatusLabel(card.task, now);
 }
 
-/** What a card's title is: the task's, or the line of the lead's question that asks. */
+/** What a card's title is: the task's, the line of the lead's question that asks, or the automation's. */
 export function cardTitle(card: BoardCard): string {
+  if (card.kind === 'automation') return card.automation.title;
   return card.kind === 'question' ? card.channel.question || 'Question' : card.task.title;
 }
 

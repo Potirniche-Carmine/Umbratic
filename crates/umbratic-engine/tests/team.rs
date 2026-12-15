@@ -48,6 +48,12 @@ case "$prompt" in
     tool start_task '{"title":"Slow","prompt":"Take it slow.","writes":false}'
     echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
   *'(in #general): Run gated task'*) tool start_task '{"title":"Gated","prompt":"Do the gated slow task.","writes":false}'; reply='Starting worker-1.' ;;
+  *'(in #general): Every Friday at 9, draft the weekly update'*)
+    tool schedule '{"title":"Weekly update","prompt":"Draft the weekly update from what shipped.","schedule":{"kind":"weekly","days":["fri"],"time":"09:00"}}'
+    tool schedule '{"title":"Too often","prompt":"Check.","schedule":{"kind":"every","minutes":5}}'
+    tool list_schedules '{}'
+    reply='Scheduled the weekly update for Fridays at 9:00 AM.' ;;
+  *"Automation 'Weekly update' (in #general), on its schedule: Draft the weekly update from what shipped."*) reply='@You Here is the weekly update.' ;;
   *'(in #general): Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
   *'(in #general): Start the long task'*) tool start_task '{"title":"Long","prompt":"Take it slow.","writes":false}'; reply='Starting the long task.' ;;
   *'reply with only NOTHING.'*)
@@ -1119,6 +1125,29 @@ async fn whole_run() {
     assert!(ask(&engine, "providers.signOut", json!({"provider": "antigravity"})).await.is_null());
     let refused = settled(&engine, 2).await;
     assert_eq!((&refused["signedIn"], refused["error"].as_str().unwrap().contains("only in its own interface")), (&json!(true), true));
+
+    // Asked for work on a schedule, the lead schedules it with its tools, and each run of it reaches the lead as the
+    // person's message would, from the automation.
+    let told = tools(&state).len();
+    request(&engine, &channel, "Every Friday at 9, draft the weekly update").await;
+    let said = tools(&state)[told..].to_vec();
+    assert_eq!(said.iter().map(|(name, refused, _)| (name.as_str(), *refused)).collect::<Vec<_>>(), [("schedule", false), ("schedule", true), ("list_schedules", false)]);
+    assert!(said[0].2.contains("'Weekly update': Fridays at 9:00 AM, next Fri, "), "{}", said[0].2);
+    assert!(said[2].2.starts_with("- ") && said[2].2.contains("'Weekly update'"), "{}", said[2].2);
+    let listed = ask(&engine, "automations.list", json!({})).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let automation = listed[0].clone();
+    assert_eq!((&automation["channelId"], &automation["schedule"]), (&json!(channel), &json!({"kind": "weekly", "days": ["fri"], "time": "09:00"})));
+    ask(&engine, "automations.run", json!({"id": automation["id"]})).await;
+    let messages = settle(&engine, &channel).await;
+    let ran = messages.iter().position(|message| message["kind"] == "automation").expect("the automation's run is in the chat");
+    assert_eq!((&messages[ran]["from"], &messages[ran]["main"]), (&json!("automation"), &json!(true)));
+    let body: Value = serde_json::from_str(messages[ran]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["title"], "Weekly update");
+    assert_eq!(messages[ran + 1]["body"], "@You Here is the weekly update.");
+    assert!(ask(&engine, "automations.list", json!({})).await[0]["lastRun"].is_i64());
+    ask(&engine, "automations.remove", json!({"id": automation["id"]})).await;
+    assert_eq!(ask(&engine, "automations.list", json!({})).await, json!([]));
 
     // These are the CLIs' own folders in the person's home, written here by the stand-ins and by this test.
     std::fs::remove_dir_all(home.join(".claude")).unwrap();

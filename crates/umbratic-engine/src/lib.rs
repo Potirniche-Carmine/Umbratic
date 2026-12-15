@@ -3,6 +3,7 @@
 //! computer.
 
 pub mod auto;
+pub mod automations;
 pub mod engine;
 pub mod handoff;
 pub mod link;

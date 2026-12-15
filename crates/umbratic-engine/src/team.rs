@@ -80,6 +80,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          what was decided, what is under way. Your next session starts from them.\n\n\
          Skills are Umbratic's instructions for recurring work, and any worker can follow them: name the ones a task needs in `start_task`'s `skills`, \
          and read one with `read_skill`. When {person} asks you to remember how to do something, or you did a job that will come again, save how with `save_skill`.\n\n\
+         You can schedule recurring work with `schedule` (`list_schedules`, `unschedule`); when the job has steps, save a skill for it and name it in `schedule`'s `skills`.\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
         seats = seats(team),
     );
@@ -241,6 +242,12 @@ pub fn named_task(id: &str, title: &str) -> String {
 /// What the person writes in the channel, as the lead reads it.
 pub fn from_person(person: &str, channel: &str, body: &str) -> String {
     format!("{person} (in #{channel}): {body}")
+}
+
+/// What an automation asks of the lead when it runs, as the lead reads it: the skills it names go to the task it starts.
+pub fn from_automation(title: &str, channel: &str, prompt: &str, skills: &[String]) -> String {
+    let skills = if skills.is_empty() { String::new() } else { format!("\n\nGive its task the skills {}.", skills.join(", ")) };
+    format!("Automation '{title}' (in #{channel}), on its schedule: {prompt}{skills}")
 }
 
 /// What the person writes in a task's thread, as the lead reads it: its worker reads it too.

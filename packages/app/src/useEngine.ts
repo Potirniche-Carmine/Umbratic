@@ -4,7 +4,7 @@ import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
 import {onWillTerminate, onWindowBlur} from './host';
 import {keepNotes, tellNote} from './notes';
-import type {Activity, Agent, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, ProviderId, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, SkillText, Theme, UmbraticSkill} from './protocol';
+import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, SkillText, Theme, UmbraticSkill} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -201,6 +201,8 @@ export function useEngine(props: EngineProps | undefined) {
   const [tasksById, setTasksById] = useState<Record<string, Task[]>>({});
   /** Umbratic's own skills, by name, kept current by `skills` events. */
   const [skills, setSkills] = useState<UmbraticSkill[]>([]);
+  /** Every channel's automations, kept current by `automations` events. */
+  const [automations, setAutomations] = useState<Automation[]>([]);
   /** Live context-window updates per channel, kept separate from `snapshot` so token ticks do not re-render the app. */
   const [liveContexts, setLiveContexts] = useState<Record<string, ContextUsage>>({});
   const [error, setError] = useState<string | null>(null);
@@ -425,6 +427,7 @@ export function useEngine(props: EngineProps | undefined) {
       }, fail);
       engine.call('board', {}).then(result => setTasksById(prev => mergeTasks(prev, result.tasks)), fail);
       engine.call('skills.list', {}).then(setSkills, fail);
+      engine.call('automations.list', {}).then(setAutomations, fail);
     };
     const offs = [
       engine.onStatus(next => {
@@ -437,6 +440,7 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
       engine.on('skills', setSkills),
+      engine.on('automations', setAutomations),
       engine.on('message', message => {
         const id = message.channelId;
         const cached = messagesCacheRef.current.get(id);
@@ -679,6 +683,11 @@ export function useEngine(props: EngineProps | undefined) {
     /** Keeps a skill: a new one, or `previous` as edited. Whoever asks says what went wrong. */
     saveSkill(skill: SkillText, previous: string | null) { return call('skills.save', {...skill, previous}); },
     removeSkill(name: string) { return call('skills.remove', {name}); },
+    /** Runs an automation now; its schedule stays as it is. */
+    runAutomation(id: string) { call('automations.run', {id}).catch(fail); },
+    /** Pauses, resumes or edits an automation. Whoever asks says what went wrong. */
+    setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string}) { return call('automations.set', {id, ...change}); },
+    removeAutomation(id: string) { call('automations.remove', {id}).catch(fail); },
     dismissError() { setError(null); },
     dismissTeamError() { setTeamError(null); },
     /**
@@ -735,6 +744,7 @@ export function useEngine(props: EngineProps | undefined) {
     activityById,
     tasksById,
     skills,
+    automations,
     error,
     teamError,
     settings,

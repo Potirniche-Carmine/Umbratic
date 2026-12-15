@@ -4,8 +4,8 @@
 //! The CLI runs with `umbratic` registered as an MCP stdio server and receives `UMBRATIC_BRIDGE_PORT`, an ephemeral
 //! `UMBRATIC_BRIDGE_TOKEN` and `UMBRATIC_BRIDGE_TOOLS` in its process environment. A DM's agent gets
 //! `umbratic_list_providers` and `umbratic_spawn_agents`; a channel's lead gets `start_task`, `message_task`,
-//! `finish_task`, `stop_task`, `update_notes`, `read_skill` and `save_skill`; a CLI run without them (a worker, a
-//! reviewer) gets none. Each call is
+//! `finish_task`, `stop_task`, `update_notes`, `read_skill`, `save_skill`, `schedule`, `unschedule` and
+//! `list_schedules`; a CLI run without them (a worker, a reviewer) gets none. Each call is
 //! forwarded over loopback TCP (`127.0.0.1`) to the live engine.
 
 use std::time::Duration;
@@ -98,20 +98,38 @@ pub enum BridgeRequest {
         description: String,
         body: String,
     },
+    Schedule {
+        token: String,
+        title: String,
+        prompt: String,
+        /// As `automations::read` takes it.
+        schedule: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
+    },
+    Unschedule {
+        token: String,
+        id: String,
+    },
+    ListSchedules {
+        token: String,
+    },
 }
 
 impl BridgeRequest {
     pub fn token(&self) -> &str {
         match self {
-            BridgeRequest::ListProviders { token }
-            | BridgeRequest::SpawnAgents { token, .. }
+            BridgeRequest::ListProviders { token } | BridgeRequest::ListSchedules { token } => token,
+            BridgeRequest::SpawnAgents { token, .. }
             | BridgeRequest::StartTask { token, .. }
             | BridgeRequest::MessageTask { token, .. }
             | BridgeRequest::FinishTask { token, .. }
             | BridgeRequest::StopTask { token, .. }
             | BridgeRequest::UpdateNotes { token, .. }
             | BridgeRequest::ReadSkill { token, .. }
-            | BridgeRequest::SaveSkill { token, .. } => token,
+            | BridgeRequest::SaveSkill { token, .. }
+            | BridgeRequest::Schedule { token, .. }
+            | BridgeRequest::Unschedule { token, .. } => token,
         }
     }
 }
@@ -549,6 +567,39 @@ fn lead_tools() -> Value {
                 "required": ["name", "description", "body"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "schedule",
+            "description": "Schedule recurring work in this channel: at each run you are given its prompt, as from the person. Times are local to this computer. Returns its id and next run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "A few words naming it, as Weekly update." },
+                    "prompt": { "type": "string", "description": "What to do at each run, standing on its own." },
+                    "schedule": {
+                        "type": "object",
+                        "description": "One of {\"kind\":\"once\",\"at\":<ms since 1970>}, {\"kind\":\"daily\",\"time\":\"09:00\"}, {\"kind\":\"weekly\",\"days\":[\"fri\"],\"time\":\"09:00\"} or {\"kind\":\"every\",\"minutes\":120}, at least 60 minutes."
+                    },
+                    "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of Umbratic skills its task follows." }
+                },
+                "required": ["title", "prompt", "schedule"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "unschedule",
+            "description": "Remove one of this channel's automations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string", "description": "The automation's id, from `list_schedules`." } },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_schedules",
+            "description": "List this channel's automations: each one's id, title, schedule and next run.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
     ])
 }
@@ -559,6 +610,15 @@ fn text_arg(arguments: &Value, key: &str) -> Option<String> {
         Value::String(text) => Some(text.trim().to_owned()),
         Value::Number(number) => Some(number.to_string()),
         _ => None,
+    }
+}
+
+/// The skills a tool call names: a list, or one name alone.
+fn names(skills: &Value) -> Vec<String> {
+    match skills {
+        Value::Array(names) => names.iter().filter_map(Value::as_str).map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()).collect(),
+        Value::String(name) if !name.trim().is_empty() => vec![name.trim().to_owned()],
+        _ => Vec::new(),
     }
 }
 
@@ -573,11 +633,7 @@ fn lead_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequ
             prompt: needs("prompt")?,
             writes: arguments["writes"].as_bool().ok_or_else(|| "`start_task` needs `writes`, true or false.".to_owned())?,
             worker: text_arg(arguments, "worker").filter(|worker| !worker.is_empty()),
-            skills: match &arguments["skills"] {
-                Value::Array(names) => names.iter().filter_map(Value::as_str).map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()).collect(),
-                Value::String(name) if !name.trim().is_empty() => vec![name.trim().to_owned()],
-                _ => Vec::new(),
-            },
+            skills: names(&arguments["skills"]),
         },
         "message_task" => BridgeRequest::MessageTask { token, task: needs("task")?, body: needs("body")? },
         "finish_task" => BridgeRequest::FinishTask { token, task: needs("task")? },
@@ -585,6 +641,18 @@ fn lead_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequ
         "update_notes" => BridgeRequest::UpdateNotes { token, notes: needs("notes")? },
         "read_skill" => BridgeRequest::ReadSkill { token, name: needs("name")? },
         "save_skill" => BridgeRequest::SaveSkill { token, name: needs("name")?, description: needs("description")?, body: needs("body")? },
+        "schedule" => BridgeRequest::Schedule {
+            token,
+            title: needs("title")?,
+            prompt: needs("prompt")?,
+            schedule: match &arguments["schedule"] {
+                Value::Null => return Err("`schedule` needs `schedule`.".to_owned()),
+                schedule => schedule.clone(),
+            },
+            skills: names(&arguments["skills"]),
+        },
+        "unschedule" => BridgeRequest::Unschedule { token, id: needs("id")? },
+        "list_schedules" => BridgeRequest::ListSchedules { token },
         other => return Err(format!("Unknown Umbratic tool `{other}`.")),
     })
 }
@@ -943,7 +1011,7 @@ mod tests {
             let (read_half, mut write_half) = stream.into_split();
             let mut reader = TokioBufReader::new(read_half);
             let mut requests = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let mut line = String::new();
                 reader.read_line(&mut line).await.expect("read line");
                 requests.push(serde_json::from_str::<BridgeRequest>(line.trim()).expect("BridgeRequest"));
@@ -962,12 +1030,18 @@ mod tests {
             call(3, "finish_task", json!({"task": 3})),
             call(4, "message_task", json!({"task": "3"})),
             call(5, "umbratic_spawn_agents", json!({"agents": []})),
+            call(6, "schedule", json!({"title": "Weekly update", "prompt": "Draft it.", "schedule": {"kind": "weekly", "days": ["fri"], "time": "09:00"}, "skills": "weekly-update"})),
+            call(7, "schedule", json!({"title": "Weekly update", "prompt": "Draft it."})),
+            call(8, "list_schedules", json!({})),
         ]
         .join("\n")
             + "\n";
         let replies = roundtrip_ndjson(&input, BridgeConfig::Ready { port, token: "lead-token".into(), tools: Tools::Lead }).await;
         let names: Vec<_> = replies[0]["result"]["tools"].as_array().expect("tools").iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert_eq!(names, ["start_task", "message_task", "finish_task", "stop_task", "update_notes", "read_skill", "save_skill"]);
+        assert_eq!(
+            names,
+            ["start_task", "message_task", "finish_task", "stop_task", "update_notes", "read_skill", "save_skill", "schedule", "unschedule", "list_schedules"]
+        );
         assert_eq!(replies[1]["result"]["isError"], false);
         assert_eq!(replies[2]["result"]["isError"], false);
         assert_eq!(replies[3]["result"]["isError"], true);
@@ -977,5 +1051,9 @@ mod tests {
         assert!(matches!(&captured[0], BridgeRequest::StartTask { token, title, writes: true, worker: None, skills, .. }
             if token == "lead-token" && title == "Fix login" && skills == &["triage-bug"]));
         assert!(matches!(&captured[1], BridgeRequest::FinishTask { task, .. } if task == "3"));
+        assert_eq!(replies[6]["result"]["isError"], true);
+        assert!(matches!(&captured[2], BridgeRequest::Schedule { title, schedule, skills, .. }
+            if title == "Weekly update" && schedule["days"] == json!(["fri"]) && skills == &["weekly-update"]));
+        assert!(matches!(&captured[3], BridgeRequest::ListSchedules { token } if token == "lead-token"));
     }
 }

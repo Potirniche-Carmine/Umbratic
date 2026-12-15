@@ -15,6 +15,7 @@ import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
 import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
 import {chosen, groupRuns, modelStarts, names, question, recommended, took, type Choice, type Run} from './runs';
+import {automationRun} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
 import {agentModelName, authorModelName, roleLabel} from './team';
@@ -399,21 +400,27 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const [keepCopy, setKeepCopy] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
+  const {colors} = useTheme();
   const author = message.author;
-  const body = message.body;
+  // An automation's run shows its prompt, under a clock and its title.
+  const run = useMemo(() => automationRun(message), [message]);
+  const body = run ? run.prompt : message.body;
   const above = first ? 0 : head ? ROW : 8;
-  const showCopy = !!message.body && (hovered || keepCopy);
+  const showCopy = !!body && (hovered || keepCopy);
   return <View {...hover} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
     {head && !first ? <View style={[styles.rail, {top: 0, height: above - 3}]} /> : null}
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}
-    {head ? <View style={styles.face}><Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} size={FACE} /></View> : null}
+    {head ? <View style={styles.face}>
+      {run ? <CircleFill size={FACE} fill={colors.fill}><Icon name="clock" color={colors.secondary} size={15} /></CircleFill>
+        : <Avatar provider={author?.provider ?? null} userName={author ? undefined : userName} size={FACE} />}
+    </View> : null}
     <View style={styles.content}>
       {head ? <View style={styles.headerRow}>
         <Text selectable={false} numberOfLines={1} style={styles.header}>
           <Text style={styles.name}>{sender}</Text>
         </Text>
-        {showCopy ? <MessageCopyButton body={message.body} onKeepVisible={setKeepCopy} /> : null}
-      </View> : (showCopy ? <MessageCopyButton body={message.body} onKeepVisible={setKeepCopy} floating /> : null)}
+        {showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} /> : null}
+      </View> : (showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} floating /> : null)}
       {message.images?.length ? (
         <View style={[styles.thumbs, !!message.body && styles.thumbsBefore]}>
           {message.images.map((image, index) => <MessageThumb key={`${image.path}-${index}`} image={image} onReadImage={onReadImage} onPreview={onPreviewImage} />)}
@@ -698,7 +705,8 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
         {thread.model ? <ModelLine name={thread.model} /> : null}
         {thread.blocks.map((block, index) => {
           if (block.type === 'message') {
-            const sender = block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person;
+            const sender = automationRun(block.message)?.title
+              ?? (block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person);
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
               userName={userName} sender={sender} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
               tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused} changes={changes}

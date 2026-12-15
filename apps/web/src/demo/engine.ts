@@ -1,11 +1,11 @@
 // The engine of the website's demo. The interface's `useEngine` takes this in place of `packages/app/src/engine.ts`
 // (`apps/web/build.mjs --demo` swaps it in): the same calls and events, answered in the page from the sample world in
 // `world.ts`, with each run played from a script. Nothing is stored and nothing goes over the network.
-import type {Activity, Agent, Channel, Events, Extensions, FileView, Message, MessageKind, Methods, ProviderId, Role, Seat, Settings,
+import type {Activity, Agent, Automation, Channel, Events, Extensions, FileView, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
   Snapshot, SkillText, Step, Task, Team, TeamSetup, UmbraticSkill} from '../../../../packages/app/src/protocol';
 import {question} from '../../../../packages/app/src/runs';
 import {beats, followUp, type Beat, type Changes, type Script} from './script';
-import {anything, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, PROVIDERS, receipt, SKILLS, type Start} from './world';
+import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, PROVIDERS, receipt, SKILLS, type Start, weeklyUpdate} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -24,6 +24,24 @@ const AUTO: Record<Role, Seat> = {
   worker: {provider: 'codex', model: 'default', effort: 'default', fast: false},
   reviewer: {provider: 'antigravity', model: 'default', effort: 'default', fast: false},
 };
+
+const WEEK = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+/** When a schedule runs next after now, in local time. */
+function nextRun(schedule: Schedule): number {
+  const now = Date.now();
+  if (schedule.kind === 'once') return schedule.at;
+  if (schedule.kind === 'every') return now + schedule.minutes * 60_000;
+  const [hour, minute] = schedule.time.split(':').map(Number);
+  const days = schedule.kind === 'weekly' ? schedule.days : WEEK;
+  for (let ahead = 0; ahead <= 7; ahead++) {
+    const at = new Date(now);
+    at.setDate(at.getDate() + ahead);
+    at.setHours(hour, minute, 0, 0);
+    if (at.getTime() > now && days.includes(WEEK[at.getDay()])) return at.getTime();
+  }
+  return now;
+}
 
 function teamOf(setup: TeamSetup): Team {
   const agent = (handle: string, role: Role, chosen: Seat | null): Agent =>
@@ -67,6 +85,8 @@ export class Engine {
     copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], ...shown};
   /** Umbratic's skills, by name, with when each was last saved. */
   private skills = new Map<string, SkillText & {updatedAt: number}>(SKILLS.map(skill => [skill.name, {...skill}]));
+  /** The channels' automations. They run only when the visitor says Run now: the demo keeps no time. */
+  private automations: Automation[] = AUTOMATIONS.map(automation => ({...automation}));
   private ids = 0;
   private stepId = 0;
   private quiet = false;
@@ -160,7 +180,9 @@ export class Engine {
     kept.notes = start.notes ?? '';
     for (const past of start.past) {
       const runId = this.id('run');
-      this.say(kept, runId, 'user', ['lead'], 'message', true, past.body, null, past.at);
+      const by = this.automations.find(automation => automation.id === past.automation);
+      if (by) this.ask(kept, runId, by, past.at);
+      else this.say(kept, runId, 'user', ['lead'], 'message', true, past.body, null, past.at);
       if (past.skill) this.say(kept, runId, 'lead', ['user'], 'skill', true, past.skill, null, past.at + 20_000);
       const beatsOf = this.beatsFor(kept, past.script);
       const ids = this.taskIds(kept, beatsOf);
@@ -257,6 +279,22 @@ export class Engine {
     }
     if (replied) this.changed();
     return message;
+  }
+
+  /** An automation's run: it asks the lead in place of the person. */
+  private ask(kept: Kept, runId: string, automation: Automation, at: number): Message {
+    const body = JSON.stringify({id: automation.id, title: automation.title, prompt: automation.prompt, skills: automation.skills});
+    return this.say(kept, runId, 'automation', ['lead'], 'automation', true, body, null, at);
+  }
+
+  private automationList(): Automation[] {
+    return this.automations.filter(automation => this.channels.some(item => item.id === automation.channelId)).map(automation => ({...automation}));
+  }
+
+  private automation(id: string): Automation {
+    const found = this.automations.find(automation => automation.id === id);
+    if (!found) throw new Error(`There is no automation ${id}.`);
+    return found;
   }
 
   /** The latest thing the lead said to the person: where a task started now hangs until the lead says more. */
@@ -514,6 +552,33 @@ export class Engine {
         this.emit('skills', this.skillList());
         return null;
       }
+      case 'automations.list': return this.automationList();
+      case 'automations.set': {
+        const {id, ...change} = params as Methods['automations.set']['params'];
+        const automation = this.automation(id);
+        Object.assign(automation, Object.fromEntries(Object.entries(change).filter(([, value]) => value !== undefined)));
+        if (change.schedule || change.paused === false) automation.nextRun = nextRun(automation.schedule);
+        this.emit('automations', this.automationList());
+        return {...automation};
+      }
+      case 'automations.remove': {
+        const {id} = params as Methods['automations.remove']['params'];
+        this.automations = this.automations.filter(automation => automation.id !== id);
+        this.emit('automations', this.automationList());
+        return null;
+      }
+      case 'automations.run': {
+        const automation = this.automation((params as Methods['automations.run']['params']).id);
+        const kept = this.find(automation.channelId);
+        const runId = this.id('run');
+        this.ask(kept, runId, automation, Date.now());
+        automation.lastRun = Date.now();
+        this.emit('automations', this.automationList());
+        const script = automation.id === 'weekly' ? weeklyUpdate : anything(automation.prompt, {id: kept.folder?.split('/').pop() ?? kept.name, name: kept.name});
+        if (kept.working) kept.queue.push({body: automation.prompt, runId});
+        else this.run(kept, runId, script);
+        return null;
+      }
       case 'board': return {tasks: this.channels.filter(item => item.kind === 'channel').flatMap(item => item.tasks.map(task => ({...task})))};
       case 'images.read': return (params as Methods['images.read']['params']).path;
       case 'tasks.apply': {
@@ -557,8 +622,10 @@ export class Engine {
         this.find(id).timers.forEach(clearTimeout);
         delete this.drafts[id];
         this.channels = this.channels.filter(item => item.id !== id);
+        this.automations = this.automations.filter(automation => automation.channelId !== id);
         if (this.current === id) this.current = null;
         this.changed();
+        this.emit('automations', this.automationList());
         return null;
       }
       case 'channels.setFolder': {

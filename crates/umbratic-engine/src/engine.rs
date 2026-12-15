@@ -24,12 +24,13 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::auto;
+use crate::automations::{self, Schedule};
 use crate::handoff;
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView,
+    agents, Access, Activity, Agent, Author, Automation, Browse, BrowseEntry, BrowserSettings, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
-    Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, DEFAULT, LEAD, REVIEWER,
-    USER,
+    Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, AUTOMATION, DEFAULT, LEAD,
+    REVIEWER, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Steering, Turn, TurnUsage};
 use crate::skills;
@@ -43,6 +44,9 @@ const SETTINGS: &str = "settings";
 const TEAM: &str = "team";
 const CONNECTED_PROVIDERS: &str = "connected_providers";
 const STILL_BUSY: &str = "Umbratic is still busy with that one.";
+/// The longest the engine sleeps between looks at its automations. A computer's sleep stops the clock a wait is timed
+/// on, so a run due meanwhile is found within this of waking.
+const AUTOMATIONS_NAP: Duration = Duration::from_secs(60);
 /// What a DM is called until its first message names it.
 const NEW_CHAT: &str = "New chat";
 /// How often the engine looks for newer versions of the CLIs while it runs, after the look as it starts.
@@ -179,6 +183,9 @@ impl Drop for StepWatchGuard {
     }
 }
 
+/// What time it is, in milliseconds since 1970: the system's clock, or a test's.
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
 pub struct Engine {
     /// The data folder: the one place Umbratic keeps anything.
     data_dir: PathBuf,
@@ -239,6 +246,12 @@ pub struct Engine {
     merge_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Leaf locks per canonical repo root serializing `git worktree add/remove/prune`.
     repo_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// The time automations run by.
+    clock: Clock,
+    /// Wakes the task that runs the automations when they change.
+    automations_changed: Arc<Notify>,
+    /// One look at the automations at a time, so a run that is due fires once.
+    firing: Mutex<()>,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -484,6 +497,11 @@ fn answer<T: Serialize>(value: T) -> Answer {
 impl Engine {
     /// Opens the data folder. `ask_shell` is for a start from an app, whose PATH is bare.
     pub fn start(data: &Path, ask_shell: bool) -> Answer<Arc<Engine>> {
+        Self::start_with_clock(data, ask_shell, Arc::new(crate::store::now))
+    }
+
+    /// Opens the data folder, with automations run by `clock`.
+    pub fn start_with_clock(data: &Path, ask_shell: bool, clock: Clock) -> Answer<Arc<Engine>> {
         std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
         only_mine(data);
         let store = Store::open(&data.join("umbratic.sqlite"))?;
@@ -528,6 +546,9 @@ impl Engine {
             extension_locks: Mutex::default(),
             merge_locks: Mutex::default(),
             repo_locks: Mutex::default(),
+            clock,
+            automations_changed: Arc::new(Notify::new()),
+            firing: Mutex::new(()),
         });
         // What was paused at a usage limit when Umbratic closed goes on at its time.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -536,6 +557,7 @@ impl Engine {
                 paused.ready().await;
                 paused.wake_paused();
             });
+            runtime.spawn(Self::keep_time(Arc::downgrade(&engine)));
         }
         Ok(engine)
     }
@@ -1153,6 +1175,22 @@ impl Engine {
                 self.found(providers::detect(provider, paths).await);
                 Ok(Value::Null)
             }
+            "automations.list" => answer(self.store.automations()?),
+            "automations.set" => answer(self.set_automation(params)?),
+            "automations.remove" => {
+                let id: String = given(params, "id")?;
+                if !self.store.remove_automation(&id)? {
+                    return Err(format!("There is no automation {id}."));
+                }
+                self.automations_changed();
+                Ok(Value::Null)
+            }
+            "automations.run" => {
+                let automation = self.store.automation(&given::<String>(params, "id")?)?;
+                let _one = held(&self.firing);
+                self.run_automation(automation, false)?;
+                Ok(Value::Null)
+            }
             "settings.set" => answer(self.set_settings(params)?),
             "team.set" => answer(self.set_team(&serde_json::from_value(params.clone()).map_err(|_| "That team cannot be kept.".to_owned())?)?),
             "channels.create" => {
@@ -1174,6 +1212,8 @@ impl Engine {
                 }
                 self.store.remove_channel(&id)?;
                 self.changed();
+                // Its automations went with it.
+                self.automations_changed();
                 Ok(Value::Null)
             }
             "channels.setFolder" => {
@@ -2899,6 +2939,192 @@ impl Engine {
         Ok(out)
     }
 
+    // ---- Automations
+
+    /// Tells every window what automations there are now, and has the one that runs them look again.
+    fn automations_changed(&self) {
+        if let Ok(all) = self.store.automations() {
+            self.emit("automations", &all);
+        }
+        self.automations_changed.notify_one();
+    }
+
+    /// Runs the automations as long as the engine is open: each when it is due, and then sleeps until the next one is,
+    /// or until they change. A run missed while the computer slept or Umbratic was closed runs once, as it opens again.
+    async fn keep_time(engine: std::sync::Weak<Engine>) {
+        let (changed, clock) = match engine.upgrade() {
+            Some(engine) => {
+                engine.ready().await;
+                (engine.automations_changed.clone(), engine.clock.clone())
+            }
+            None => return,
+        };
+        loop {
+            let next = {
+                let Some(engine) = engine.upgrade() else { return };
+                engine.run_due_automations();
+                engine.store.automations().unwrap_or_default().iter().filter(|kept| !kept.paused).map(|kept| kept.next_run).min()
+            };
+            let wait = next.map_or(AUTOMATIONS_NAP, |at| Duration::from_millis(u64::try_from(at - clock()).unwrap_or(0)).min(AUTOMATIONS_NAP));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = changed.notified() => {}
+            }
+        }
+    }
+
+    /// Runs every automation that is due and not paused.
+    fn run_due_automations(self: &Arc<Self>) {
+        let _one = held(&self.firing);
+        let now = (self.clock)();
+        let due = self.store.automations().unwrap_or_default().into_iter().filter(|kept| !kept.paused && kept.next_run <= now);
+        for automation in due {
+            let id = automation.id.clone();
+            if let Err(error) = self.run_automation(automation, true) {
+                crate::log_warn!("engine", "automation {id} could not run: {error}");
+            }
+        }
+    }
+
+    /// Runs an automation: its prompt goes to its channel's lead as the person's would, from `automation`, naming its
+    /// skills. Run on its schedule, its next run is the first after now, so runs it missed come to one; a one-time one
+    /// is gone once it ran. Run by the person, its schedule stays as it is.
+    fn run_automation(self: &Arc<Self>, mut automation: Automation, scheduled: bool) -> Answer<()> {
+        let stored = self.store.channel(&automation.channel_id)?;
+        let now = (self.clock)();
+        let text = team::from_automation(&automation.title, &stored.name, &automation.prompt, &automation.skills);
+        let item = Item { text, images: Vec::new(), person: true };
+        let body = json!({"id": automation.id, "title": automation.title, "prompt": automation.prompt, "skills": automation.skills}).to_string();
+        let mut runs = held(&self.runs);
+        let run_id = runs.get(&stored.id).map_or_else(|| random_id(8), |run| run.id.clone());
+        let message = self.store.post(Draft {
+            channel_id: &automation.channel_id,
+            run_id: &run_id,
+            from: AUTOMATION,
+            to: vec![LEAD.to_owned()],
+            kind: MessageKind::Automation,
+            main: true,
+            body: &body,
+            images: Vec::new(),
+            verdict: None,
+            author: None,
+            thread: None,
+        })?;
+        match runs.get_mut(&stored.id) {
+            Some(run) => run.waiting.push(item),
+            // A lead paused at a usage limit reads it when it goes on.
+            None if stored.paused_until.is_some() => {
+                let mut waiting = stored.paused_items.clone();
+                waiting.push((item.text, true));
+                self.store.set_channel_paused(&stored.id, stored.paused_until, &stored.paused_by, &waiting)?;
+            }
+            None => {
+                let settings = self.settings()?;
+                let folder = self.folder_of(&stored);
+                if stored.folder.is_none() {
+                    std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
+                }
+                self.start_run(&mut runs, stored, folder, &settings, run_id, vec![item]);
+            }
+        }
+        drop(runs);
+        self.emit("message", &message);
+        self.changed();
+
+        let next = if scheduled { automations::next_run(&automation.schedule, now) } else { Some(automation.next_run) };
+        match next.filter(|_| !matches!(automation.schedule, Schedule::Once { .. })) {
+            Some(next) => {
+                automation.last_run = Some(now);
+                automation.next_run = next;
+                self.store.put_automation(&automation)?;
+            }
+            None => {
+                self.store.remove_automation(&automation.id)?;
+            }
+        }
+        self.automations_changed();
+        Ok(())
+    }
+
+    /// Keeps a new automation of a channel, its next run worked out from now.
+    fn add_automation(&self, channel_id: &str, title: &str, prompt: &str, schedule: Schedule, skills: Vec<String>) -> Answer<Automation> {
+        let stored = self.store.channel(channel_id)?;
+        if stored.kind != ChannelKind::Channel {
+            return Err("Only a channel's lead runs automations.".to_owned());
+        }
+        let (title, prompt) = automations::check_words(title, prompt)?;
+        let schedule = schedule.checked()?;
+        let now = (self.clock)();
+        let next_run = automations::next_run(&schedule, now).ok_or_else(|| "That time has passed.".to_owned())?;
+        let automation = Automation {
+            id: random_id(4),
+            channel_id: channel_id.to_owned(),
+            title,
+            prompt,
+            schedule,
+            skills,
+            next_run,
+            last_run: None,
+            paused: false,
+            created_at: now,
+        };
+        self.store.put_automation(&automation)?;
+        self.automations_changed();
+        Ok(automation)
+    }
+
+    /// The person pauses, resumes or edits an automation. A new schedule, or one resumed, runs next from now.
+    fn set_automation(&self, params: &Value) -> Answer<Automation> {
+        let mut automation = self.store.automation(&given::<String>(params, "id")?)?;
+        let now = (self.clock)();
+        let title = params["title"].as_str().unwrap_or(&automation.title).to_owned();
+        let prompt = params["prompt"].as_str().unwrap_or(&automation.prompt).to_owned();
+        (automation.title, automation.prompt) = automations::check_words(&title, &prompt)?;
+        let mut again = false;
+        if !params["schedule"].is_null() {
+            automation.schedule = automations::read(params["schedule"].clone())?;
+            again = true;
+        }
+        if let Some(paused) = params["paused"].as_bool() {
+            again |= automation.paused && !paused;
+            automation.paused = paused;
+        }
+        if again {
+            automation.next_run = match automation.schedule {
+                // A one-time run resumed after its time runs now.
+                Schedule::Once { at } if params["schedule"].is_null() => at,
+                _ => automations::next_run(&automation.schedule, now).ok_or_else(|| "That time has passed.".to_owned())?,
+            };
+        }
+        self.store.put_automation(&automation)?;
+        self.automations_changed();
+        Ok(automation)
+    }
+
+    /// The lead schedules work in its channel, with skills for its task. Says it back in words.
+    fn lead_schedules(&self, context: &Context, title: &str, prompt: &str, schedule: Value, skills: &[String]) -> Answer<String> {
+        let schedule = automations::read(schedule)?;
+        let skills: Vec<String> = self.task_skills(skills)?.into_iter().map(|skill| skill.name).collect();
+        let automation = self.add_automation(&context.channel_id, title, prompt, schedule, skills)?;
+        Ok(format!("Scheduled {}.", automations::line(&automation)))
+    }
+
+    /// The lead removes one of its channel's automations.
+    fn lead_unschedules(&self, context: &Context, id: &str) -> Answer<String> {
+        let automation = self.store.automation(id).ok().filter(|kept| kept.channel_id == context.channel_id);
+        let automation = automation.ok_or_else(|| format!("There is no automation {id} in this channel."))?;
+        self.store.remove_automation(id)?;
+        self.automations_changed();
+        Ok(format!("Removed '{}'.", automation.title))
+    }
+
+    /// Lists the automations of the lead's channel.
+    fn lead_lists_schedules(&self, context: &Context) -> Answer<String> {
+        let lines: Vec<String> =
+            self.store.automations()?.iter().filter(|kept| kept.channel_id == context.channel_id).map(|kept| format!("- {}", automations::line(kept))).collect();
+        Ok(if lines.is_empty() { "This channel has no automations.".to_owned() } else { lines.join("\n") })
+    }
+
     // ---- Tasks
 
     /// Shows a task as it is now.
@@ -4185,6 +4411,9 @@ impl Engine {
             Asked::UpdateNotes { notes, .. } => self.set_notes(&context.channel_id, &notes).map(|()| "Notes updated.".to_owned()),
             Asked::ReadSkill { name, .. } => skills::get(&self.skills_folder(), &name).map(|skill| skill.body),
             Asked::SaveSkill { name, description, body, .. } => self.lead_saves_skill(&context, &name, &description, &body),
+            Asked::Schedule { title, prompt, schedule, skills, .. } => self.lead_schedules(&context, &title, &prompt, schedule, &skills),
+            Asked::Unschedule { id, .. } => self.lead_unschedules(&context, &id),
+            Asked::ListSchedules { .. } => self.lead_lists_schedules(&context),
         };
         match done {
             Ok(text) => crate::mcp::BridgeResponse { ok: true, text },
@@ -5074,12 +5303,14 @@ fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use serde_json::{json, Value};
 
     use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, KeptContext, SignInSignal, MAX_FILE_BYTES};
-    use crate::model::{Author, ContextUsage, Extensions, MessageKind, ProviderId, Skill, DEFAULT, LEAD};
+    use crate::automations::Schedule;
+    use crate::model::{Author, ContextUsage, Extensions, MessageKind, ProviderId, Skill, AUTOMATION, DEFAULT, LEAD};
     use crate::providers::extensions;
     use crate::store::random_id;
 
@@ -5814,6 +6045,153 @@ mod tests {
         let brief = engine.task_handoff(&context, &kept).await;
         assert!(brief.contains("Task:\nFix it.\n\nFollow the skill triage-bug:\nReproduce it first."), "{brief}");
         engine.stop(&id, false).await;
+    }
+
+    /// An engine whose automations run by a clock the test sets.
+    async fn started_at(at: i64) -> (tempfile::TempDir, std::path::PathBuf, std::sync::Arc<Engine>, std::sync::Arc<std::sync::atomic::AtomicI64>) {
+        let scratch = tempfile::tempdir().unwrap();
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let time = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(at));
+        let read = time.clone();
+        let engine = Engine::start_with_clock(&scratch.path().join("data"), false, std::sync::Arc::new(move || read.load(Ordering::SeqCst))).unwrap();
+        engine.ready().await;
+        (scratch, project, engine, time)
+    }
+
+    /// The runs an automation posted in a channel.
+    fn automation_runs(engine: &Engine, channel: &str) -> Vec<Value> {
+        let runs = engine.store.messages(channel).unwrap().into_iter().filter(|message| message.kind == MessageKind::Automation);
+        runs.map(|message| {
+            assert_eq!((message.from.as_str(), message.to.as_slice(), message.main, message.author.is_none()), (AUTOMATION, [LEAD.to_owned()].as_slice(), true, true));
+            serde_json::from_str(&message.body).unwrap()
+        })
+        .collect()
+    }
+
+    /// A lead schedules work with its tools, and the scheduler runs it when it is due: once for a run missed in a gap,
+    /// never while paused, and a one-time one is gone after it ran.
+    #[tokio::test]
+    async fn automations_run_on_their_schedule() {
+        let start = crate::store::now();
+        let (_scratch, project, engine, time) = started_at(start).await;
+        let id = channel_in(&engine, &project).await;
+        let settings = engine.settings().unwrap();
+        let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &settings, "r1".into());
+        let weekly = json!({"kind": "weekly", "days": ["fri"], "time": "09:00"});
+
+        let refused = engine.lead_schedules(&context, "Weekly update", "Draft the weekly update.", weekly.clone(), &["weekly-update".into()]).unwrap_err();
+        assert_eq!(refused, "There is no skill weekly-update. There are no skills yet.");
+        assert!(engine.lead_schedules(&context, "Weekly update", "Draft it.", json!({"kind": "every", "minutes": 5}), &[]).is_err());
+        assert!(engine.store.automations().unwrap().is_empty());
+        engine.lead_saves_skill(&context, "weekly-update", "Write the weekly update", "1. Read what shipped.").unwrap();
+        let said = engine.lead_schedules(&context, "Weekly update", "Draft the weekly update.", weekly, &["weekly-update".into()]).unwrap();
+        assert!(said.contains("'Weekly update': Fridays at 9:00 AM, next Fri, "), "{said}");
+        assert!(said.ends_with("at 9:00 AM, with the skills weekly-update."), "{said}");
+        let kept = engine.store.automations().unwrap().remove(0);
+        assert_eq!((kept.channel_id.as_str(), kept.skills.as_slice(), kept.last_run, kept.paused), (id.as_str(), ["weekly-update".to_owned()].as_slice(), None, false));
+        assert!(kept.next_run > start && kept.next_run <= start + 7 * 86_400_000);
+        let listed = engine.lead_lists_schedules(&context).unwrap();
+        assert!(listed.starts_with(&format!("- {} 'Weekly update': Fridays at 9:00 AM", kept.id)), "{listed}");
+
+        // Not due yet, it does not run.
+        time.store(kept.next_run - 1, Ordering::SeqCst);
+        engine.run_due_automations();
+        assert!(automation_runs(&engine, &id).is_empty());
+
+        // Due three weeks ago, after a gap, it runs once, and next on the first Friday after now.
+        let late = kept.next_run + 21 * 86_400_000 + 3_600_000;
+        time.store(late, Ordering::SeqCst);
+        engine.run_due_automations();
+        engine.run_due_automations();
+        let runs = automation_runs(&engine, &id);
+        assert_eq!(runs, [json!({"id": kept.id, "title": "Weekly update", "prompt": "Draft the weekly update.", "skills": ["weekly-update"]})]);
+        let ran = engine.store.automation(&kept.id).unwrap();
+        assert_eq!(ran.last_run, Some(late));
+        assert_eq!(Some(ran.next_run), crate::automations::next_run(&kept.schedule, late));
+        assert!(ran.next_run > late && ran.next_run < late + 7 * 86_400_000);
+
+        // Paused, it does not run when due. Resumed, it runs next from now.
+        let paused = engine.call("automations.set", &json!({"id": kept.id, "paused": true})).await.unwrap();
+        assert_eq!(paused["paused"], true);
+        time.store(ran.next_run + 14 * 86_400_000, Ordering::SeqCst);
+        engine.run_due_automations();
+        assert_eq!(automation_runs(&engine, &id).len(), 1);
+        let resumed = engine.call("automations.set", &json!({"id": kept.id, "paused": false, "title": "Friday update"})).await.unwrap();
+        assert!(resumed["nextRun"].as_i64().unwrap() > ran.next_run + 14 * 86_400_000);
+        assert_eq!(resumed["title"], "Friday update");
+        assert!(engine.call("automations.set", &json!({"id": kept.id, "schedule": {"kind": "every", "minutes": 30}})).await.is_err());
+
+        // Run now by the person, it keeps its schedule.
+        engine.call("automations.run", &json!({"id": kept.id})).await.unwrap();
+        assert_eq!(automation_runs(&engine, &id).len(), 2);
+        assert_eq!(engine.store.automation(&kept.id).unwrap().next_run, resumed["nextRun"].as_i64().unwrap());
+
+        // A one-time automation runs once and is gone.
+        let now = time.load(Ordering::SeqCst);
+        let once = engine.add_automation(&id, "Reminder", "Check the release.", Schedule::Once { at: now + 3_600_000 }, Vec::new()).unwrap();
+        assert!(engine.add_automation(&id, "Too late", "Check it.", Schedule::Once { at: now - 1 }, Vec::new()).is_err());
+        time.store(now + 7_200_000, Ordering::SeqCst);
+        engine.run_due_automations();
+        assert_eq!(automation_runs(&engine, &id).last().unwrap()["title"], "Reminder");
+        assert!(engine.store.automation(&once.id).is_err());
+
+        // Removed by the lead, it is gone; another channel's is not the lead's to remove.
+        assert_eq!(engine.lead_unschedules(&context, &kept.id).unwrap(), "Removed 'Friday update'.");
+        assert_eq!(engine.lead_lists_schedules(&context).unwrap(), "This channel has no automations.");
+        engine.stop(&id, false).await;
+    }
+
+    /// The scheduler wakes by itself at a run that is due, and when the automations change.
+    #[tokio::test]
+    async fn the_scheduler_wakes_when_a_run_is_due() {
+        let (_scratch, project, engine, time) = started_at(crate::store::now()).await;
+        let id = channel_in(&engine, &project).await;
+        let at = time.load(Ordering::SeqCst) + 3_600_000;
+        engine.add_automation(&id, "Reminder", "Check the release.", Schedule::Once { at }, Vec::new()).unwrap();
+        time.store(at, Ordering::SeqCst);
+        // Changing an automation has the scheduler look again: by now the reminder is due.
+        engine.add_automation(&id, "Later", "Check again.", Schedule::Daily { time: "09:00".into() }, Vec::new()).unwrap();
+        for _ in 0..100 {
+            if !automation_runs(&engine, &id).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(automation_runs(&engine, &id).len(), 1);
+        assert_eq!(engine.store.automations().unwrap().len(), 1);
+        engine.stop(&id, false).await;
+    }
+
+    /// A channel whose lead is paused at a usage limit keeps an automation's run with what it reads when it goes on;
+    /// removing a channel removes its automations.
+    #[tokio::test]
+    async fn an_automation_waits_for_a_paused_lead_and_goes_with_its_channel() {
+        let (_scratch, project, engine, time) = started_at(crate::store::now()).await;
+        let id = channel_in(&engine, &project).await;
+        let other = channel_in(&engine, &project).await;
+        let until = time.load(Ordering::SeqCst) + 3_600_000;
+        engine.store.set_channel_paused(&id, Some(until), &[ProviderId::Claude], &[("Earlier".into(), true)]).unwrap();
+        let automation = engine.add_automation(&id, "Weekly update", "Draft it.", Schedule::Daily { time: "09:00".into() }, vec!["weekly-update".into()]).unwrap();
+        engine.add_automation(&other, "Nightly check", "Check the dependencies.", Schedule::Daily { time: "02:00".into() }, Vec::new()).unwrap();
+        engine.call("automations.run", &json!({"id": automation.id})).await.unwrap();
+        let stored = engine.store.channel(&id).unwrap();
+        assert_eq!(stored.paused_until, Some(until));
+        assert!(!held(&engine.runs).contains_key(&id));
+        assert_eq!(stored.paused_items.len(), 2);
+        assert_eq!(
+            stored.paused_items[1],
+            ("Automation 'Weekly update' (in #general), on its schedule: Draft it.\n\nGive its task the skills weekly-update.".to_owned(), true)
+        );
+        assert_eq!(automation_runs(&engine, &id).len(), 1);
+
+        let mut events = engine.events();
+        engine.call("channels.remove", &json!({"id": id})).await.unwrap();
+        let listed = engine.call("automations.list", &json!({})).await.unwrap();
+        assert_eq!(listed.as_array().unwrap().iter().map(|kept| kept["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Nightly check"]);
+        let heard = std::iter::from_fn(|| events.try_recv().ok()).any(|event| event.as_ref().contains("\"event\":\"automations\""));
+        assert!(heard, "no automations event");
+        assert!(engine.call("automations.remove", &json!({"id": automation.id})).await.is_err());
     }
 
     /// The Board is every channel's open tasks and those over in the last week; a lead's question shows on its channel.

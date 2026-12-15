@@ -374,8 +374,35 @@ export type Snapshot = {
  */
 /** `moved`: a quiet line in a task's thread, its work moved to another CLI at a usage limit; its body is
  * `{"from": ProviderId, "to": ProviderId, "until": number | null}` (`until` in milliseconds since 1970).
- * `skill`: a quiet line in the main chat, the lead saved one of Umbratic's skills; its body is the skill's name. */
-export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error' | 'moved' | 'skill';
+ * `skill`: a quiet line in the main chat, the lead saved one of Umbratic's skills; its body is the skill's name.
+ * `automation`: an automation's run, in the main chat from `automation` to the lead; its body is
+ * `{"id": string, "title": string, "prompt": string, "skills": string[]}`. */
+export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error' | 'moved' | 'skill' | 'automation';
+
+/** When an automation runs. Times of day are local to the computer, "09:00"; days are 'mon' … 'sun'; `every` is at
+ * least 60 minutes. */
+export type Schedule =
+  | {kind: 'once'; at: number}
+  | {kind: 'daily'; time: string}
+  | {kind: 'weekly'; days: string[]; time: string}
+  | {kind: 'every'; minutes: number};
+
+/** Work a channel's lead is given on a schedule. The lead makes one when the person asks it in the chat. */
+export type Automation = {
+  id: string;
+  channelId: string;
+  title: string;
+  /** What the lead is asked each time it runs. */
+  prompt: string;
+  schedule: Schedule;
+  /** Umbratic's skills the lead gives the task it starts for it. */
+  skills: string[];
+  /** When it runs next, in milliseconds since 1970. */
+  nextRun: number;
+  lastRun: number | null;
+  paused: boolean;
+  createdAt: number;
+};
 
 /** Who wrote a message, kept with it because a team can change later. */
 export type Author = {name: string; role: Role; provider: ProviderId; model: string};
@@ -549,6 +576,13 @@ export type Methods = {
   /** What the Board shows: every channel's tasks that are not over, and those over in the last 7 days. The `task`
    * event keeps it current. */
   'board': {params: {}; result: {tasks: Task[]}};
+  /** Every channel's automations. The `automations` event keeps them current. */
+  'automations.list': {params: {}; result: Automation[]};
+  /** Pauses, resumes or edits one. A new schedule, or one resumed, runs next from now. */
+  'automations.set': {params: {id: string; paused?: boolean; schedule?: Schedule; prompt?: string; title?: string}; result: Automation};
+  'automations.remove': {params: {id: string}; result: null};
+  /** Runs it now; its schedule stays as it is. */
+  'automations.run': {params: {id: string}; result: null};
   /** A channel in a folder on this computer, or with none in a scratch folder of its own. */
   'channels.create': {params: {name: string; folder?: string | null}; result: Channel};
   'channels.rename': {params: {id: string; name: string}; result: null};
@@ -625,6 +659,8 @@ export type Events = {
   task: Task;
   /** Umbratic's skills as they are now, after one was saved or removed. */
   skills: UmbraticSkill[];
+  /** Every automation as it is now, after one was made, changed, ran or removed. */
+  automations: Automation[];
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

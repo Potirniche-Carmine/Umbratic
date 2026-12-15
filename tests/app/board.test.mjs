@@ -72,3 +72,17 @@ test('tasks the Board is sent join those the interface knows', () => {
   assert.deepEqual(merged.b.map(item => item.id), ['1']);
   assert.equal(known.a[1].status, 'working');
 });
+
+test('automations are Scheduled, after Working, while there are some', () => {
+  const automation = (id, channelId, more = {}) => ({id, channelId, title: `Automation ${id}`, prompt: '', schedule: {kind: 'daily', time: '09:00'},
+    skills: [], nextRun: NOW + 1000, lastRun: null, paused: false, createdAt: 0, ...more});
+  assert.deepEqual(boardColumns({}, [channel('a')], NOW).map(column => column.id), ['needs', 'working', 'done']);
+  const columns = boardColumns({}, [channel('a')], NOW, [
+    automation('1', 'a', {paused: true, nextRun: NOW + 10}), automation('2', 'a', {nextRun: NOW + 500}), automation('3', 'gone'), automation('4', 'a'),
+  ]);
+  assert.deepEqual(ids(columns), [['needs', []], ['working', []], ['scheduled', ['automation/2', 'automation/4', 'automation/1']], ['done', []]]);
+  assert.equal(columnHeader(columns[2]), 'Scheduled · 3');
+  assert.equal(cardTitle(columns[2].cards[0]), 'Automation 2');
+  assert.equal(cardStatus(columns[2].cards[2], NOW), 'Paused');
+  assert.match(cardStatus(columns[2].cards[0], NOW), /^Next: Today /);
+});

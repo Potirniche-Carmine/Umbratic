@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::automations::Schedule;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderId {
@@ -211,6 +213,25 @@ pub struct SkillText {
     pub name: String,
     pub description: String,
     pub body: String,
+}
+
+/// Work a channel's lead is given on a schedule (`automations.rs`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Automation {
+    pub id: String,
+    pub channel_id: String,
+    pub title: String,
+    /// What the lead is asked each time it runs.
+    pub prompt: String,
+    pub schedule: Schedule,
+    /// Umbratic's skills the lead gives the task it starts for it.
+    pub skills: Vec<String>,
+    /// When it runs next, in milliseconds since 1970.
+    pub next_run: i64,
+    pub last_run: Option<i64>,
+    pub paused: bool,
+    pub created_at: i64,
 }
 
 /// What a CLI has beyond its own tools, as the CLI itself lists it. Asked for when its page opens and never
@@ -626,6 +647,9 @@ pub enum MessageKind {
     Moved,
     /// A quiet line in the main chat: the lead saved one of Umbratic's skills. Its body is the skill's name.
     Skill,
+    /// An automation's run, in the main chat from `automation` to the lead. Its body is
+    /// `{"id": string, "title": string, "prompt": string, "skills": string[]}`.
+    Automation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -842,6 +866,8 @@ pub struct FileView {
 
 /// The person, as a message's `from` or `to`.
 pub const USER: &str = "user";
+/// An automation, as the `from` of the message it posts when it runs.
+pub const AUTOMATION: &str = "automation";
 pub const LEAD: &str = "lead";
 pub const REVIEWER: &str = "reviewer";
 

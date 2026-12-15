@@ -1,6 +1,6 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
-import type {Model, Provider, ProviderId, Seat, SkillText} from '../../../../packages/app/src/protocol';
+import type {Automation, Model, Provider, ProviderId, Seat, SkillText} from '../../../../packages/app/src/protocol';
 import {output, text, tool, type Changes, type Script} from './script';
 
 export const HOME = '/Users/you';
@@ -265,8 +265,8 @@ const patch = (path: string, ...lines: string[]) => [`diff --git a/${path} b/${p
 const changed = (...files: string[]): Changes => ({diff: `${files.join('\n')}\n`});
 
 /** What happened before the visitor came: a request, the script it set off, and when. `skill` names a skill the lead
- * saved while it answered. */
-export type Past = {body: string; script: Script; at: number; skill?: string};
+ * saved while it answered; `automation` names the automation that asked, in place of the person. */
+export type Past = {body: string; script: Script; at: number; skill?: string; automation?: string};
 
 /** A channel or a DM chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
 export type Start = {id: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean; notes?: string;
@@ -674,6 +674,47 @@ export const SKILLS: (SkillText & {updatedAt: number})[] = [
   ].join('\n')},
 ];
 
+/** The last time before now, or the next after it, that a day of the week (0 is Sunday) reached this local time. */
+function weekday(day: number, hour: number, minute: number, next: boolean): number {
+  const at = new Date();
+  at.setHours(hour, minute, 0, 0);
+  at.setDate(at.getDate() + ((day - at.getDay() + 7) % 7));
+  if (at.getTime() <= Date.now()) at.setDate(at.getDate() + 7);
+  if (!next) at.setDate(at.getDate() - 7);
+  return at.getTime();
+}
+
+const LAST_UPDATE = weekday(5, 9, 0, false);
+
+/** The channels' automations as the demo starts with them. */
+export const AUTOMATIONS: Automation[] = [
+  {id: 'weekly', channelId: 'team-updates', title: 'Weekly update', prompt: 'Write this week’s update for the team: what shipped, what is in progress, and what is blocked.',
+    schedule: {kind: 'weekly', days: ['fri'], time: '09:00'}, skills: ['weekly-update'], nextRun: weekday(5, 9, 0, true), lastRun: LAST_UPDATE, paused: false,
+    createdAt: LAST_UPDATE - 60 * 60_000 * 24 * 14},
+  {id: 'nightly', channelId: 'umbratic', title: 'Nightly dependency check', prompt: 'Check for outdated or vulnerable dependencies with `npm outdated` and `cargo audit`. Tell me only when something needs updating.',
+    schedule: {kind: 'daily', time: '02:00'}, skills: [], nextRun: weekday((new Date().getDay() + 1) % 7, 2, 0, true), lastRun: null, paused: true,
+    createdAt: ago(60 * 24 * 6)},
+];
+
+export const weeklyUpdate: Script = {
+  lead: {
+    does: [tool('Reading the skill weekly-update')],
+    says: '@worker-1 is writing this week’s update with the **weekly-update** skill.',
+  },
+  tasks: {'worker-1': 'Write this week’s update for the team: what shipped, what is in progress, and what is blocked. Follow the skill **weekly-update**.'},
+  titles: {'worker-1': 'This week’s update'},
+  workers: {'worker-1': [{
+    does: [tool('Reading the skill weekly-update'), tool('Reading the merges since Monday', 'git log --since="last monday" --merges --oneline'),
+      output('4f3dc45 Merge pull request #212 from feature/new-chats\n91be0a7 Merge pull request #209 from bugfix/sidebar-order\nc03d1e2 Merge pull request #207 from feature/usage-limits')],
+    says: 'Wrote the update from the three merges since Monday, under 200 words.',
+  }]},
+  reviews: {'worker-1': [{pass: true, does: [tool('Reading the pull requests')], says: 'Every item links its pull request, and nothing is left out.\n\nVERDICT: PASS'}]},
+  answer: {
+    does: [],
+    says: '@You This week’s update:\n\n**Shipped**\n- New chats with any model, from the sidebar (#212)\n- Channels that need you sort to the top (#209)\n\n**In progress**\n- Moving work to another CLI at a usage limit (#207)\n\n**Blocked**\n- Nothing.\n\nNext week: automations, and the Windows tray.',
+  },
+};
+
 const opus: Seat = {provider: 'claude', model: 'opus', effort: 'high', fast: false};
 const sol: Seat = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'default', fast: false};
 
@@ -683,6 +724,8 @@ export const CHANNELS: Start[] = [
     past: [{body: 'Remember how we write release notes: changelog and release page in step, one bullet per change people notice, buttons named as on screen.',
       script: releaseNotesSaved, at: ago(60 * 3), skill: 'release-notes'}],
     live: {body: 'Let me pin channels to the top of the sidebar.', script: pinChannels, started: PIN_STARTED}},
+  {id: 'team-updates', name: 'team-updates', folder: 'umbratic',
+    past: [{body: AUTOMATIONS[0].prompt, script: weeklyUpdate, at: LAST_UPDATE, automation: 'weekly'}]},
   {id: 'storefront', name: 'storefront', folder: 'storefront',
     past: [{body: 'Add a discount code field to checkout.', script: discountCode, at: ago(140)}],
     live: {body: 'Add search to the shop.', script: searchTasks, started: SEARCH_STARTED}},

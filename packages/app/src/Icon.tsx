@@ -9,6 +9,7 @@ import ChevronLeftIcon from 'lucide-react-native/icons/chevron-left';
 import ChevronRightIcon from 'lucide-react-native/icons/chevron-right';
 import CircleAlertIcon from 'lucide-react-native/icons/circle-alert';
 import CircleCheckIcon from 'lucide-react-native/icons/circle-check';
+import ClockIcon from 'lucide-react-native/icons/clock';
 import CopyIcon from 'lucide-react-native/icons/copy';
 import UpIcon from 'lucide-react-native/icons/corner-left-up';
 import DownloadIcon from 'lucide-react-native/icons/download';
@@ -20,7 +21,9 @@ import FolderIcon from 'lucide-react-native/icons/folder';
 import HashIcon from 'lucide-react-native/icons/hash';
 import BoardIcon from 'lucide-react-native/icons/square-kanban';
 import PaperclipIcon from 'lucide-react-native/icons/paperclip';
+import PauseIcon from 'lucide-react-native/icons/pause';
 import PencilIcon from 'lucide-react-native/icons/pencil';
+import PlayIcon from 'lucide-react-native/icons/play';
 import PlugIcon from 'lucide-react-native/icons/plug';
 import RefreshIcon from 'lucide-react-native/icons/refresh-cw';
 import ResetIcon from 'lucide-react-native/icons/rotate-ccw';
@@ -109,12 +112,12 @@ function ChatDotsGlyph({size = 16, color = 'currentColor', accessible = false}: 
 const icons = {
   arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon,
   chatDots: ChatDotsGlyph, chevronDown: ChevronDownIcon,
-  chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon,
+  chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
   hash: HashIcon, board: BoardIcon, swap: SwapIcon,
   mic: MicIcon, micOff: MicOffIcon,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
-  notes: NotesIcon, paperclip: PaperclipIcon, pencil: PencilIcon,
+  notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
   shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon,
   trash: TrashIcon, users: UsersIcon, close: CloseIcon,

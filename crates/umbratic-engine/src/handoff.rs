@@ -117,6 +117,11 @@ fn format_messages_section(messages: &[Message], include_first_goal: bool) -> Ve
             if msg.kind == MessageKind::Skill {
                 return Some(format!("- Saved skill {}", msg.body.trim()));
             }
+            if msg.kind == MessageKind::Automation {
+                let ran: serde_json::Value = serde_json::from_str(&msg.body).unwrap_or_default();
+                let prompt = clip_head_tail(ran["prompt"].as_str().unwrap_or_default(), MAX_MESSAGE_EXCERPT_CHARS);
+                return Some(format!("- Automation '{}': {prompt}", ran["title"].as_str().unwrap_or_default()));
+            }
             let collapsed = collapse_long_code_fences(&msg.body);
             let excerpt = clip_head_tail(&collapsed, MAX_MESSAGE_EXCERPT_CHARS);
             if excerpt.is_empty() {

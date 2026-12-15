@@ -1,13 +1,18 @@
-import React, {memo, useEffect, useMemo, useState} from 'react';
+import React, {memo, useEffect, useMemo, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent} from 'react-native';
+import {AutomationDialog} from './AutomationDialog';
 import {Avatar, CircleDot} from './Avatar';
 import {since} from './attention';
-import {boardColumns, cardChanges, cardTitle, columnHeader, type BoardCard} from './boardColumns';
+import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, type BoardCard} from './boardColumns';
 import {TaskStatusMark} from './Chat';
 import {Logo} from './Connect';
 import {Button, Hoverable} from './controls';
-import {noFocusRing} from './host';
-import type {Agent, Channel, Provider, Task} from './protocol';
+import {ConfirmDialog} from './Dialog';
+import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
+import {Icon} from './Icon';
+import {measure, MenuRow, MenuRule, Popover, type Rect} from './Menu';
+import type {Agent, Automation, Channel, Provider, Schedule, Task} from './protocol';
+import {scheduleWords} from './schedules';
 import {agentModelName, authorModelName, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 
@@ -25,7 +30,7 @@ function useNow(): number {
 }
 
 const Card = memo(function Card({card, channel, agents, providers, now, paused, onOpen, onOpenTask}: {
-  card: BoardCard; channel: Channel; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
+  card: Exclude<BoardCard, {kind: 'automation'}>; channel: Channel; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
   onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -55,18 +60,63 @@ const Card = memo(function Card({card, channel, agents, providers, now, paused, 
   </Hoverable>;
 });
 
+/** What the person does with an automation from its card. */
+export type AutomationActions = {
+  run: (id: string) => void;
+  set: (id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string}) => Promise<unknown>;
+  remove: (id: string) => void;
+};
+
+/** An automation's card: its title, when it runs in words, its channel and its next run. Its ⋯ or a right-click opens
+ * what can be done with it; a click opens its channel. */
+const AutomationCard = memo(function AutomationCard({automation, channel, now, onOpen, onMenu}: {
+  automation: Automation; channel: Channel; now: number; onOpen: (channelId: string) => void; onMenu: (automation: Automation, anchor: Rect) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const ref = useRef<View>(null);
+  const [hovered, setHovered] = useState(false);
+  const hover = useMemo(() => hoverProps(setHovered), []);
+  const menu = () => { measure(ref).then(anchor => onMenu(automation, anchor)); };
+  return <View ref={ref} collapsable={false} {...hover}>
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(channel.id)} {...secondaryProps(menu)}
+      style={({pressed}) => [styles.card, hovered && {borderColor: colors.inputBorder}, pressed && {opacity: 0.8}]}>
+      <Text selectable={false} numberOfLines={2} style={[styles.title, styles.automationTitle]}>{automation.title}</Text>
+      <View style={styles.line}>
+        <Icon name="clock" color={colors.muted} size={14} />
+        <Text selectable={false} numberOfLines={1} style={styles.who}>{scheduleWords(automation.schedule)}</Text>
+      </View>
+      <View style={styles.line}>
+        <Text selectable={false} numberOfLines={1} style={styles.where}>#{channel.name}</Text>
+        <Text selectable={false} style={styles.time}>{cardStatus({kind: 'automation', key: '', automation, at: automation.nextRun}, now)}</Text>
+      </View>
+    </Hoverable>
+    <View style={[styles.more, !hovered && styles.hidden]} pointerEvents={hovered ? 'auto' : 'none'}>
+      <Hoverable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${automation.title}`} onPress={menu}
+        style={({hovered: over}) => [styles.moreButton, cursorStyle('pointer'), over && {backgroundColor: colors.fill}]}>
+        <Icon name="more" color={colors.secondary} size={15} />
+      </Hoverable>
+    </View>
+  </View>;
+});
+
 /**
  * The Board, at the top of the sidebar: every channel's tasks in columns, what needs the person, what is at work and
  * what is done this week. A card opens its channel, and a task's thread beside it.
  */
-export const Board = memo(function Board({channels, tasksById, agents, providers, paused, onOpen, onOpenTask, onNewChannel}: {
-  channels: Channel[]; tasksById: Record<string, Task[]>; agents: Agent[]; providers: Provider[]; paused?: boolean;
+export const Board = memo(function Board({channels, tasksById, automations, agents, providers, paused, onOpen, onOpenTask, onNewChannel, automationActions}: {
+  channels: Channel[]; tasksById: Record<string, Task[]>; automations: Automation[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
   onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void; onNewChannel: () => void;
+  automationActions: AutomationActions;
 }) {
   const styles = useStyles();
   const now = useNow();
   const [width, setWidth] = useState(0);
-  const columns = useMemo(() => boardColumns(tasksById, channels, now), [tasksById, channels, now]);
+  const [menu, setMenu] = useState<{automation: Automation; anchor: Rect} | null>(null);
+  const [editing, setEditing] = useState<Automation | null>(null);
+  const [removing, setRemoving] = useState<Automation | null>(null);
+  const columns = useMemo(() => boardColumns(tasksById, channels, now, automations), [tasksById, channels, now, automations]);
+  const onMenu = useMemo(() => (automation: Automation, anchor: Rect) => setMenu({automation, anchor}), []);
+  const run = (act: (automation: Automation) => void) => () => { const shown = menu?.automation; setMenu(null); if (shown) act(shown); };
   const byId = useMemo(() => new Map(channels.map(channel => [channel.id, channel])), [channels]);
   const stacked = width > 0 && width < STACK_BELOW;
 
@@ -82,12 +132,29 @@ export const Board = memo(function Board({channels, tasksById, agents, providers
       {columns.map(column => <View key={column.id} style={[styles.column, stacked && styles.columnStacked]}>
         <Text selectable={false} accessibilityRole="header" style={styles.header}>{columnHeader(column)}</Text>
         {column.cards.length ? column.cards.map(card => {
-          const channel = byId.get(card.kind === 'task' ? card.task.channelId : card.channel.id);
-          return channel ? <Card key={card.key} card={card} channel={channel} agents={agents} providers={providers} now={now} paused={paused}
-            onOpen={onOpen} onOpenTask={onOpenTask} /> : null;
+          const channel = byId.get(card.kind === 'task' ? card.task.channelId : card.kind === 'automation' ? card.automation.channelId : card.channel.id);
+          if (!channel) return null;
+          return card.kind === 'automation'
+            ? <AutomationCard key={card.key} automation={card.automation} channel={channel} now={now} onOpen={onOpen} onMenu={onMenu} />
+            : <Card key={card.key} card={card} channel={channel} agents={agents} providers={providers} now={now} paused={paused}
+              onOpen={onOpen} onOpenTask={onOpenTask} />;
         }) : <Text selectable={false} style={styles.nothing}>Nothing here</Text>}
       </View>)}
     </View>
+    {menu ? <Popover anchor={{x: menu.anchor.x + menu.anchor.width - 190, y: menu.anchor.y, width: 190, height: 30}} width={190} offset={4}
+      label={`Options for ${menu.automation.title}`} onClose={() => setMenu(null)}>
+      <MenuRow label="Run now" icon="play" onPress={run(automation => automationActions.run(automation.id))} />
+      {menu.automation.paused
+        ? <MenuRow label="Resume" icon="play" onPress={run(automation => { automationActions.set(automation.id, {paused: false}).catch(() => undefined); })} />
+        : <MenuRow label="Pause" icon="pause" onPress={run(automation => { automationActions.set(automation.id, {paused: true}).catch(() => undefined); })} />}
+      <MenuRow label="Edit…" icon="pencil" onPress={run(setEditing)} />
+      <MenuRule />
+      <MenuRow label="Delete…" icon="trash" danger onPress={run(setRemoving)} />
+    </Popover> : null}
+    {editing ? <AutomationDialog automation={editing} onClose={() => setEditing(null)}
+      onSave={change => automationActions.set(editing.id, change)} /> : null}
+    {removing ? <ConfirmDialog title={`Delete ${removing.title}?`} body="It will no longer run." confirm="Delete" onClose={() => setRemoving(null)}
+      onConfirm={() => automationActions.remove(removing.id)} /> : null}
   </ScrollView>;
 });
 
@@ -114,4 +181,8 @@ const useStyles = themed(colors => StyleSheet.create({
   asked: {flexDirection: 'row', alignItems: 'center', gap: 6},
   askedText: {fontSize: 12.5, color: colors.text},
   time: {fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums']},
+  automationTitle: {paddingRight: 22},
+  more: {position: 'absolute', top: 7, right: 8},
+  moreButton: {width: 24, height: 24, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
+  hidden: {opacity: 0},
 }));

@@ -10,14 +10,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 
 use crate::model::{
-    Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Seat, Settings, Step, StepKind, Task, TaskLanding,
+    Automation, Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Seat, Settings, Step, StepKind, Task, TaskLanding,
     TaskStatus,
     Verdict, Waiting, LEAD,
 };
 use crate::providers::Did;
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 
 /// The tables of a fresh database. A database of an earlier schema is backed up and replaced by these.
@@ -47,6 +47,9 @@ create table steps (id integer primary key, channel_id text not null references 
 create index steps_by_agent on steps (channel_id, run_id, handle, id);
 create table worktree_seats (channel_id text not null references channels(id) on delete cascade, handle text not null,
   state text not null, last_commit text, primary key (channel_id, handle));
+create table automations (id text primary key, channel_id text not null references channels(id) on delete cascade,
+  title text not null, prompt text not null, schedule text not null, skills text not null, next_run integer not null,
+  last_run integer, paused integer not null default 0, created_at integer not null);
 create table settings (key text primary key, value text not null);
 ";
 
@@ -187,7 +190,7 @@ macro_rules! channel_select {
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, notes, created_at,
            paused_until, paused_by, paused_items,
            case when waiting = 'question' then (select body from messages
-             where messages.channel_id = channels.id and main = 1 and sender <> 'user' and kind <> 'skill'
+             where messages.channel_id = channels.id and main = 1 and sender not in ('user', 'automation') and kind <> 'skill'
              order by seq desc limit 1) end
          from channels"
     };
@@ -242,6 +245,7 @@ fn message_kind_str(kind: MessageKind) -> &'static str {
         MessageKind::Error => "error",
         MessageKind::Moved => "moved",
         MessageKind::Skill => "skill",
+        MessageKind::Automation => "automation",
     }
 }
 
@@ -253,6 +257,7 @@ fn message_kind_from_str(text: &str) -> MessageKind {
         "error" => MessageKind::Error,
         "moved" => MessageKind::Moved,
         "skill" => MessageKind::Skill,
+        "automation" => MessageKind::Automation,
         _ => MessageKind::Message,
     }
 }
@@ -726,7 +731,7 @@ impl Store {
             (read_seq, unread_count, messages, prev_current, last)
         };
         let max_seq = messages.last().map_or(0, |message| message.seq);
-        let has_unread = unread_count > 0 || messages.iter().any(|message| message.main && message.from != "user" && message.seq > read_seq);
+        let has_unread = unread_count > 0 || messages.iter().any(|message| message.main && message.from != "user" && message.from != "automation" && message.seq > read_seq);
         let need_current = set_current && prev_current.as_deref() != Some(id);
         let need_read_seq = max_seq > read_seq || unread_count > 0;
         let mut changed = false;
@@ -744,7 +749,7 @@ impl Store {
                     "update channels
                      set read_seq = max(read_seq, ?2),
                          unread_count = case when max(read_seq, ?2) >= last_seq then 0
-                           else (select count(*) from messages m where m.channel_id = ?1 and m.main = 1 and m.sender <> 'user' and m.seq > max(channels.read_seq, ?2))
+                           else (select count(*) from messages m where m.channel_id = ?1 and m.main = 1 and m.sender not in ('user', 'automation') and m.seq > max(channels.read_seq, ?2))
                          end
                      where id = ?1",
                 )
@@ -1293,7 +1298,8 @@ impl Store {
     pub fn post(&self, draft: Draft) -> Result<Message> {
         let at = now();
         // A quiet line in the main chat, as a skill saved, is not a reply: the person has nothing new to read or answer.
-        let reply = draft.main && draft.kind != MessageKind::Skill;
+        // Nor is an automation's run, which asks the lead as the person would.
+        let reply = draft.main && !matches!(draft.kind, MessageKind::Skill | MessageKind::Automation);
         let next_waiting = if reply && draft.from != "user" {
             team::waiting(draft.kind, draft.body)
         } else {
@@ -1624,6 +1630,77 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    // ---- Automations
+
+    const AUTOMATION_SELECT: &'static str =
+        "select id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at from automations";
+
+    fn automation_row(row: &Row) -> rusqlite::Result<Automation> {
+        let schedule: String = row.get(4)?;
+        let skills: String = row.get(5)?;
+        Ok(Automation {
+            id: row.get(0)?,
+            channel_id: row.get(1)?,
+            title: row.get(2)?,
+            prompt: row.get(3)?,
+            schedule: serde_json::from_str(&schedule)
+                .map_err(|error| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error)))?,
+            skills: serde_json::from_str(&skills).unwrap_or_default(),
+            next_run: row.get(6)?,
+            last_run: row.get(7)?,
+            paused: row.get(8)?,
+            created_at: row.get(9)?,
+        })
+    }
+
+    /// Every automation, oldest first.
+    pub fn automations(&self) -> Result<Vec<Automation>> {
+        let db = self.read_lock();
+        let mut query = db.prepare_cached(&format!("{} order by created_at, rowid", Self::AUTOMATION_SELECT)).map_err(failed)?;
+        let rows = query.query_map([], Self::automation_row).map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+    }
+
+    pub fn automation(&self, id: &str) -> Result<Automation> {
+        let db = self.read_lock();
+        let mut query = db.prepare_cached(&format!("{} where id = ?1", Self::AUTOMATION_SELECT)).map_err(failed)?;
+        query.query_row([id], Self::automation_row).optional().map_err(failed)?.ok_or_else(|| format!("There is no automation {id}."))
+    }
+
+    /// Keeps an automation, new or changed.
+    pub fn put_automation(&self, automation: &Automation) -> Result<()> {
+        let schedule = serde_json::to_string(&automation.schedule).map_err(|error| error.to_string())?;
+        let skills = serde_json::to_string(&automation.skills).map_err(|error| error.to_string())?;
+        self.lock()
+            .prepare_cached(
+                "insert into automations (id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 on conflict (id) do update set title = excluded.title, prompt = excluded.prompt, schedule = excluded.schedule,
+                   skills = excluded.skills, next_run = excluded.next_run, last_run = excluded.last_run, paused = excluded.paused",
+            )
+            .map_err(failed)?
+            .execute(params![
+                automation.id,
+                automation.channel_id,
+                automation.title,
+                automation.prompt,
+                schedule,
+                skills,
+                automation.next_run,
+                automation.last_run,
+                automation.paused,
+                automation.created_at
+            ])
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// Removes an automation. False when there was none of that id.
+    pub fn remove_automation(&self, id: &str) -> Result<bool> {
+        let removed = self.lock().prepare_cached("delete from automations where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
+        Ok(removed > 0)
     }
 
     pub fn messages(&self, channel_id: &str) -> Result<Vec<Message>> {
@@ -2369,7 +2446,7 @@ mod tests {
         let reader = store.read_lock();
         let mut stmt = reader.prepare("select name from sqlite_master where type = 'table' order by name").unwrap();
         let tables: Vec<String> = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect();
-        let allowed = ["channels", "messages", "sessions", "settings", "sqlite_sequence", "sqlite_stat1", "steps", "tasks", "worktree_seats"];
+        let allowed = ["automations", "channels", "messages", "sessions", "settings", "sqlite_sequence", "sqlite_stat1", "steps", "tasks", "worktree_seats"];
         for table in &tables {
             assert!(allowed.contains(&table.as_str()), "Unexpected SQLite table `{table}`; credentials, limits, accounts, and CLI extensions must stay out of SQLite.");
         }
@@ -2378,8 +2455,9 @@ mod tests {
             let mut pragma = reader.prepare(&format!("pragma table_info({table})")).unwrap();
             let cols: Vec<String> = pragma.query_map([], |row| row.get::<_, String>(1)).unwrap().map(|r| r.unwrap()).collect();
             for col in cols {
-                // The names of Umbratic's own skills a task's worker was given; the CLIs' skills stay with the CLIs.
-                if table == "tasks" && col == "skills" {
+                // The names of Umbratic's own skills a task's worker, or an automation's task, is given; the CLIs' skills
+                // stay with the CLIs.
+                if (table == "tasks" || table == "automations") && col == "skills" {
                     continue;
                 }
                 let lower = col.to_ascii_lowercase();
