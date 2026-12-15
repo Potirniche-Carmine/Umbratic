@@ -1,6 +1,7 @@
 # Builds, signs and checks Umbratic for macOS and Windows (arm64 and x64 each), then puts all 8 files on the
 # draft release of the pushed tag; publish the draft on the Releases page (README.md, "Releasing"). Run it by
-# hand ("Run workflow") for an unsigned trial build: its packages stay in the run's artifacts.
+# hand ("Run workflow") for an unsigned trial build: its packages stay in the run's artifacts. Every push to main
+# makes such a trial build too, which keeps the build caches current: a tag's run can only use caches saved on main.
 #
 # One-time setup. Nothing secret is in the repository: Windows signs in to Azure through GitHub's OIDC token,
 # and the Mac certificate and notary key are secrets of the "release" environment, which only v* tags (and
@@ -41,6 +42,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -49,10 +51,12 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
+  # A newer push to main replaces the trial build still running for an older one.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 env:
   # Only a pushed tag signs, notarizes and releases.
-  SIGNED: ${{ github.event_name == 'push' }}
+  SIGNED: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   check:
@@ -69,7 +73,7 @@ jobs:
       - name: Check the tag, the version and the release notes
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
           node scripts/ci/check-version.mjs
           [[ -n "$RELEASE_TAG" ]] || exit 0
@@ -111,9 +115,27 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          cache: npm
+      # The engine's dependencies come from the last build with the same Cargo.lock, and Xcode's C, C++ and
+      # Objective-C from ccache, which matches by content.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-macos-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.ccache
+          key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: ccache-macos-${{ matrix.arch }}-
       # The image's Xcode, Ruby and CocoaPods serve the build as they are.
       - name: Install dependencies
+        env:
+          USE_CCACHE: '1'
         run: |
+          brew install ccache
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
           rustup toolchain install
           bash scripts/bootstrap-macos.sh
       - name: Build
@@ -204,6 +226,13 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          cache: npm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-windows-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       # The image's Visual Studio 2022, Windows SDK, Inno Setup, Azure CLI and .NET serve the build as they are.
       - name: Install the Rust toolchain
         run: rustup toolchain install
@@ -244,7 +273,7 @@ jobs:
   publish:
     name: Add to the draft release
     needs: [macos, windows]
-    if: github.event_name == 'push'
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
