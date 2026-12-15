@@ -47,7 +47,7 @@ log=".build/macos-build-$arch.log"
 echo "Building the app for $arch with Xcode (log: $log)…"
 xcodebuild -workspace macos/Umbratic.xcworkspace -scheme Umbratic-macOS -configuration Release \
   -derivedDataPath "$derived" -jobs "${UMBRATIC_BUILD_JOBS:-8}" CODE_SIGNING_ALLOWED=NO "ARCHS=$arch" ONLY_ACTIVE_ARCH=NO build \
-  > "$log" 2>&1 || { tail -80 "$log"; echo "xcodebuild failed; the full log is $log." >&2; exit 1; }
+  > "$log" 2>&1 || { grep -E -A4 '(^|: )(fatal )?error: ' "$log" | head -80; tail -20 "$log"; echo "xcodebuild failed; the full log is $log." >&2; exit 1; }
 stage_dir=".build/.staging-$arch"
 stage_app="$stage_dir/Umbratic.app"
 rm -rf "$stage_dir"

@@ -137,12 +137,22 @@ fn remove_workspace(data_dir: &Path, path: &Path) {
 /// own on a drive that is not plugged in.
 async fn forget_missing_workspaces(paths: &Paths, repo_root: &Path, data_dir: &Path) {
     let Ok(listed) = paths.git(repo_root, &["worktree", "list", "--porcelain"]).await else { return };
-    // Git lists a worktree by the path its folder really has, which is not always the one it was made by.
-    let own = [data_dir.join("worktrees"), std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned()).join("worktrees")];
+    // Git lists a worktree by the path its folder really has, which is not always the one it was made by: on Windows,
+    // `C:\Users\runneradmin` for `C:\Users\RUNNER~1`, and never with the `\\?\` that `canonicalize` puts before it.
+    let real = std::fs::canonicalize(data_dir).map(without_verbatim_prefix).unwrap_or_else(|_| data_dir.to_owned());
+    let own = [data_dir.join("worktrees"), real.join("worktrees")];
     for path in listed.stdout.lines().filter_map(|line| line.strip_prefix("worktree ")).map(Path::new) {
         if own.iter().any(|root| crate::store::is_inside(root, path)) && !path.exists() {
             let _ = paths.git(repo_root, &["worktree", "remove", "--force", &path.to_string_lossy()]).await;
         }
+    }
+}
+
+/// `C:\…` for the `\\?\C:\…` that `std::fs::canonicalize` gives on Windows; any other path as it is.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => path,
     }
 }
 
