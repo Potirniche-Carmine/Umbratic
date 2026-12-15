@@ -191,6 +191,28 @@ pub struct Skill {
     pub kind: Option<String>,
 }
 
+/// One of Umbratic's own skills: instructions for recurring work that any CLI follows, kept in
+/// `<data>/skills/<name>.md`. The CLIs' own skills are `Skill`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UmbraticSkill {
+    /// Kebab-case, unique: "weekly-update".
+    pub name: String,
+    /// One line on what it is for and when to use it.
+    pub description: String,
+    /// When its file last changed, in milliseconds since 1970.
+    pub updated_at: i64,
+}
+
+/// One of Umbratic's skills with its instructions, as its editor shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillText {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+}
+
 /// What a CLI has beyond its own tools, as the CLI itself lists it. Asked for when its page opens and never
 /// written down: all of it lives in the CLI's own files.
 #[derive(Clone, Debug, Serialize)]
@@ -405,6 +427,8 @@ pub struct Channel {
     pub unread: u32,
     /// What the person has to answer before the team goes on. The person writing back clears it.
     pub waiting: Option<Waiting>,
+    /// The line of the lead's reply that asks, while `waiting` is a question.
+    pub question: Option<String>,
     /// When the lead last replied to the person, in milliseconds since 1970.
     pub replied_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -600,6 +624,8 @@ pub enum MessageKind {
     /// A quiet line in a task's thread: its work moved to another CLI at a usage limit. Its body is
     /// `{"from": ProviderId, "to": ProviderId, "until": ms}`.
     Moved,
+    /// A quiet line in the main chat: the lead saved one of Umbratic's skills. Its body is the skill's name.
+    Skill,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

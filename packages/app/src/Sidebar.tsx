@@ -84,7 +84,7 @@ function SectionHeader({title, children}: {title: string; children?: React.React
 }
 
 /**
- * Down the left of the window: Home; the channels, with + for a new one, each with its dot and a pencil where a draft
+ * Down the left of the window: the Board; the channels, with + for a new one, each with its dot and a pencil where a draft
  * waits, Rename and Remove in its menu; the models to DM, each opening its latest chat; and at the foot the person,
  * the usage rings of the CLIs and Settings. Its right edge resizes it between 200 and 400 points; a double-click
  * there puts it back to 240.
@@ -211,7 +211,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   return <Animated.View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: widthAnim}]}>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
       <Tip text={homeTip}>
-        <Row label="Home" icon="home" state={homeDot} bold={false} selected={homeOpen} onPress={onHome} />
+        <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} onPress={onHome} />
       </Tip>
       <SectionHeader title="Channels">
         <Tip text={newTip}><IconButton icon="plus" label="New channel" size={15} onPress={onCreate} style={styles.sectionButton} /></Tip>

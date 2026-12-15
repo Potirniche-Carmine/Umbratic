@@ -114,6 +114,9 @@ fn format_messages_section(messages: &[Message], include_first_goal: bool) -> Ve
             } else {
                 "Assistant"
             };
+            if msg.kind == MessageKind::Skill {
+                return Some(format!("- Saved skill {}", msg.body.trim()));
+            }
             let collapsed = collapse_long_code_fences(&msg.body);
             let excerpt = clip_head_tail(&collapsed, MAX_MESSAGE_EXCERPT_CHARS);
             if excerpt.is_empty() {

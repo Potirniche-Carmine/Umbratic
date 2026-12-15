@@ -4,7 +4,8 @@
 //! The CLI runs with `umbratic` registered as an MCP stdio server and receives `UMBRATIC_BRIDGE_PORT`, an ephemeral
 //! `UMBRATIC_BRIDGE_TOKEN` and `UMBRATIC_BRIDGE_TOOLS` in its process environment. A DM's agent gets
 //! `umbratic_list_providers` and `umbratic_spawn_agents`; a channel's lead gets `start_task`, `message_task`,
-//! `finish_task`, `stop_task` and `update_notes`; a CLI run without them (a worker, a reviewer) gets none. Each call is
+//! `finish_task`, `stop_task`, `update_notes`, `read_skill` and `save_skill`; a CLI run without them (a worker, a
+//! reviewer) gets none. Each call is
 //! forwarded over loopback TCP (`127.0.0.1`) to the live engine.
 
 use std::time::Duration;
@@ -66,6 +67,9 @@ pub enum BridgeRequest {
         writes: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker: Option<String>,
+        /// Umbratic's skills whose bodies go under the prompt.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
     },
     MessageTask {
         token: String,
@@ -84,6 +88,16 @@ pub enum BridgeRequest {
         token: String,
         notes: String,
     },
+    ReadSkill {
+        token: String,
+        name: String,
+    },
+    SaveSkill {
+        token: String,
+        name: String,
+        description: String,
+        body: String,
+    },
 }
 
 impl BridgeRequest {
@@ -95,7 +109,9 @@ impl BridgeRequest {
             | BridgeRequest::MessageTask { token, .. }
             | BridgeRequest::FinishTask { token, .. }
             | BridgeRequest::StopTask { token, .. }
-            | BridgeRequest::UpdateNotes { token, .. } => token,
+            | BridgeRequest::UpdateNotes { token, .. }
+            | BridgeRequest::ReadSkill { token, .. }
+            | BridgeRequest::SaveSkill { token, .. } => token,
         }
     }
 }
@@ -463,7 +479,8 @@ fn lead_tools() -> Value {
                     "title": { "type": "string", "description": "A few words naming the task." },
                     "prompt": { "type": "string", "description": "What the worker is to do, standing on its own: the goal, the files, what done looks like." },
                     "writes": { "type": "boolean", "description": "Whether the task changes files. False for one that only reads." },
-                    "worker": { "type": "string", "description": "The worker to give it to, as worker-2. Leave it out for any free one." }
+                    "worker": { "type": "string", "description": "The worker to give it to, as worker-2. Leave it out for any free one." },
+                    "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of Umbratic skills the worker follows: each one's instructions go under the prompt." }
                 },
                 "required": ["title", "prompt", "writes"],
                 "additionalProperties": false
@@ -508,6 +525,30 @@ fn lead_tools() -> Value {
                 "required": ["notes"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "read_skill",
+            "description": "Read one of Umbratic's skills: its instructions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The skill's name, as weekly-update." } },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "save_skill",
+            "description": "Save how to do a recurring job as one of Umbratic's skills, so any worker can follow it the same way each time. Replaces the skill of that name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Lowercase words joined by dashes, at most 64 characters, as weekly-update." },
+                    "description": { "type": "string", "description": "One line: what it is for and when to use it." },
+                    "body": { "type": "string", "description": "The instructions, in Markdown, at most 20,000 characters." }
+                },
+                "required": ["name", "description", "body"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -532,11 +573,18 @@ fn lead_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequ
             prompt: needs("prompt")?,
             writes: arguments["writes"].as_bool().ok_or_else(|| "`start_task` needs `writes`, true or false.".to_owned())?,
             worker: text_arg(arguments, "worker").filter(|worker| !worker.is_empty()),
+            skills: match &arguments["skills"] {
+                Value::Array(names) => names.iter().filter_map(Value::as_str).map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()).collect(),
+                Value::String(name) if !name.trim().is_empty() => vec![name.trim().to_owned()],
+                _ => Vec::new(),
+            },
         },
         "message_task" => BridgeRequest::MessageTask { token, task: needs("task")?, body: needs("body")? },
         "finish_task" => BridgeRequest::FinishTask { token, task: needs("task")? },
         "stop_task" => BridgeRequest::StopTask { token, task: needs("task")? },
         "update_notes" => BridgeRequest::UpdateNotes { token, notes: needs("notes")? },
+        "read_skill" => BridgeRequest::ReadSkill { token, name: needs("name")? },
+        "save_skill" => BridgeRequest::SaveSkill { token, name: needs("name")?, description: needs("description")?, body: needs("body")? },
         other => return Err(format!("Unknown Umbratic tool `{other}`.")),
     })
 }
@@ -885,7 +933,7 @@ mod tests {
         assert_eq!(server.await.expect("server join"), 3);
     }
 
-    /// A channel's lead gets its five tools, each call forwarded with its token; a wrong call never leaves the bridge.
+    /// A channel's lead gets its tools, each call forwarded with its token; a wrong call never leaves the bridge.
     #[tokio::test]
     async fn a_lead_gets_its_tools_and_they_are_forwarded() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
@@ -910,7 +958,7 @@ mod tests {
         };
         let input = [
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(),
-            call(2, "start_task", json!({"title": "Fix login", "prompt": "Fix it.", "writes": true})),
+            call(2, "start_task", json!({"title": "Fix login", "prompt": "Fix it.", "writes": true, "skills": ["triage-bug"]})),
             call(3, "finish_task", json!({"task": 3})),
             call(4, "message_task", json!({"task": "3"})),
             call(5, "umbratic_spawn_agents", json!({"agents": []})),
@@ -919,14 +967,15 @@ mod tests {
             + "\n";
         let replies = roundtrip_ndjson(&input, BridgeConfig::Ready { port, token: "lead-token".into(), tools: Tools::Lead }).await;
         let names: Vec<_> = replies[0]["result"]["tools"].as_array().expect("tools").iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert_eq!(names, ["start_task", "message_task", "finish_task", "stop_task", "update_notes"]);
+        assert_eq!(names, ["start_task", "message_task", "finish_task", "stop_task", "update_notes", "read_skill", "save_skill"]);
         assert_eq!(replies[1]["result"]["isError"], false);
         assert_eq!(replies[2]["result"]["isError"], false);
         assert_eq!(replies[3]["result"]["isError"], true);
         assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("needs `body`"));
         assert_eq!(replies[4]["result"]["isError"], true);
         let captured = server.await.expect("server join");
-        assert!(matches!(&captured[0], BridgeRequest::StartTask { token, title, writes: true, worker: None, .. } if token == "lead-token" && title == "Fix login"));
+        assert!(matches!(&captured[0], BridgeRequest::StartTask { token, title, writes: true, worker: None, skills, .. }
+            if token == "lead-token" && title == "Fix login" && skills == &["triage-bug"]));
         assert!(matches!(&captured[1], BridgeRequest::FinishTask { task, .. } if task == "3"));
     }
 }

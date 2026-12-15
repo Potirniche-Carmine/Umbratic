@@ -17,7 +17,7 @@ use crate::model::{
 use crate::providers::Did;
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 
 /// The tables of a fresh database. A database of an earlier schema is backed up and replaced by these.
@@ -36,7 +36,7 @@ create table tasks (channel_id text not null references channels(id) on delete c
   handle text not null, title text not null, status text not null, writes integer not null, request text not null,
   author text not null, replies integer not null default 0, root_seq integer not null default 0, session text,
   worktree text, base text, reviews integer not null default 0, land_from text, land_to text, landing text,
-  resumes_at integer, seat text, created_at integer not null, updated_at integer not null, primary key (channel_id, id));
+  resumes_at integer, seat text, skills text, created_at integer not null, updated_at integer not null, primary key (channel_id, id));
 create table sessions (channel_id text not null references channels(id) on delete cascade, handle text not null,
   provider text not null, session text not null, model text not null default '', roster text,
   primary key (channel_id, handle, provider));
@@ -102,6 +102,8 @@ pub struct StoredChannel {
     pub unread: u32,
     /// What the lead's latest reply to the person waits on them for, until they write back.
     pub waiting: Option<Waiting>,
+    /// The line of that reply that asks, while it waits on a question.
+    pub question: Option<String>,
     /// When the lead last replied to the person.
     pub replied_at: Option<i64>,
     /// Saved unsent composer text for this channel, if any.
@@ -163,6 +165,8 @@ pub struct StoredTask {
     pub land_to: Option<String>,
     /// The seat its worker sits on since its work moved to another CLI at a usage limit, in place of its handle's.
     pub seat: Option<Seat>,
+    /// The names of Umbratic's skills the lead gave its worker, whose bodies go under its prompt.
+    pub skills: Vec<String>,
 }
 
 /// Everything `channels.open` needs from SQLite, loaded under one connection lock.
@@ -181,7 +185,10 @@ macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, notes, created_at,
-           paused_until, paused_by, paused_items
+           paused_until, paused_by, paused_items,
+           case when waiting = 'question' then (select body from messages
+             where messages.channel_id = channels.id and main = 1 and sender <> 'user' and kind <> 'skill'
+             order by seq desc limit 1) end
          from channels"
     };
 }
@@ -234,6 +241,7 @@ fn message_kind_str(kind: MessageKind) -> &'static str {
         MessageKind::Review => "review",
         MessageKind::Error => "error",
         MessageKind::Moved => "moved",
+        MessageKind::Skill => "skill",
     }
 }
 
@@ -244,6 +252,7 @@ fn message_kind_from_str(text: &str) -> MessageKind {
         "review" => MessageKind::Review,
         "error" => MessageKind::Error,
         "moved" => MessageKind::Moved,
+        "skill" => MessageKind::Skill,
         _ => MessageKind::Message,
     }
 }
@@ -605,6 +614,7 @@ impl Store {
             worktree: row.get(5)?,
             unread: row.get(6)?,
             waiting: waiting.as_deref().and_then(waiting_from_str),
+            question: row.get::<_, Option<String>>(20)?.map(|body| team::question_line(&body)),
             replied_at: row.get(8)?,
             draft: row.get(9)?,
             branch: row.get(10)?,
@@ -784,6 +794,7 @@ impl Store {
             worktree,
             unread: 0,
             waiting: None,
+            question: None,
             replied_at: None,
             draft: None,
             branch: None,
@@ -1007,8 +1018,19 @@ impl Store {
 
     /// Keeps a new task of a channel, numbered after its last one.
     #[allow(clippy::too_many_arguments)]
-    pub fn add_task(&self, channel_id: &str, handle: &str, title: &str, writes: bool, request: &str, author: &Author, root_seq: i64) -> Result<StoredTask> {
+    pub fn add_task(
+        &self,
+        channel_id: &str,
+        handle: &str,
+        title: &str,
+        writes: bool,
+        request: &str,
+        author: &Author,
+        root_seq: i64,
+        skills: &[String],
+    ) -> Result<StoredTask> {
         let author_json = serde_json::to_string(author).map_err(|error| error.to_string())?;
+        let skills_json = (!skills.is_empty()).then(|| serde_json::to_string(skills).unwrap_or_default());
         let at = now();
         let db = self.lock();
         let tx = db.unchecked_transaction().map_err(failed)?;
@@ -1017,11 +1039,11 @@ impl Store {
             .map_err(failed)?;
         let id = number.to_string();
         tx.prepare_cached(
-            "insert into tasks (channel_id, id, handle, title, status, writes, request, author, root_seq, created_at, updated_at)
-             values (?1, ?2, ?3, ?4, 'working', ?5, ?6, ?7, ?8, ?9, ?9)",
+            "insert into tasks (channel_id, id, handle, title, status, writes, request, author, root_seq, skills, created_at, updated_at)
+             values (?1, ?2, ?3, ?4, 'working', ?5, ?6, ?7, ?8, ?10, ?9, ?9)",
         )
         .map_err(failed)?
-        .execute(params![channel_id, id, handle, title, writes, request, author_json, root_seq, at])
+        .execute(params![channel_id, id, handle, title, writes, request, author_json, root_seq, at, skills_json])
         .map_err(failed)?;
         tx.commit().map_err(failed)?;
         Ok(StoredTask {
@@ -1048,11 +1070,12 @@ impl Store {
             land_from: None,
             land_to: None,
             seat: None,
+            skills: skills.to_vec(),
         })
     }
 
     const TASK_SELECT: &'static str = "select id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at,
-           session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat from tasks";
+           session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks";
 
     fn task_row(row: &Row) -> rusqlite::Result<StoredTask> {
         let status: String = row.get(3)?;
@@ -1082,6 +1105,7 @@ impl Store {
             land_from: row.get(16)?,
             land_to: row.get(17)?,
             seat: row.get::<_, Option<String>>(20)?.and_then(|raw| serde_json::from_str(&raw).ok()),
+            skills: row.get::<_, Option<String>>(21)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
         })
     }
 
@@ -1116,6 +1140,24 @@ impl Store {
             .execute(params![channel_id, id, resumes_at, now()])
             .map_err(failed)?;
         Ok(())
+    }
+
+    /// What the Board shows, in every channel, newest change first: every task that is not over, and those over since
+    /// `since`, in milliseconds since 1970. At most `most` of each.
+    pub fn board_tasks(&self, since: i64, most: usize) -> Result<Vec<StoredTask>> {
+        let db = self.read_lock();
+        let mut out = Vec::new();
+        for (filter, at) in [("status in ('working', 'waiting', 'paused')", None), ("status in ('done', 'failed', 'stopped') and updated_at >= ?2", Some(since))] {
+            let sql = format!("{} where {filter} order by updated_at desc limit ?1", Self::TASK_SELECT);
+            let mut query = db.prepare_cached(&sql).map_err(failed)?;
+            let rows = match at {
+                Some(at) => query.query_map(params![most as i64, at], Self::task_row),
+                None => query.query_map(params![most as i64], Self::task_row),
+            }
+            .map_err(failed)?;
+            out.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(failed)?);
+        }
+        Ok(out)
     }
 
     /// Every paused task, in every channel: what goes on at its time, also after a restart.
@@ -1250,7 +1292,9 @@ impl Store {
 
     pub fn post(&self, draft: Draft) -> Result<Message> {
         let at = now();
-        let next_waiting = if draft.main && draft.from != "user" {
+        // A quiet line in the main chat, as a skill saved, is not a reply: the person has nothing new to read or answer.
+        let reply = draft.main && draft.kind != MessageKind::Skill;
+        let next_waiting = if reply && draft.from != "user" {
             team::waiting(draft.kind, draft.body)
         } else {
             None
@@ -1274,7 +1318,7 @@ impl Store {
             .optional()
             .map_err(failed)?
             .ok_or_else(|| "That channel no longer exists.".to_owned())?
-        } else if draft.main {
+        } else if reply {
             tx.prepare_cached(
                 "update channels
                  set last_seq = last_seq + 1,
@@ -1355,7 +1399,7 @@ impl Store {
         };
 
         // Patch the cached snapshot in-place instead of invalidating the entire snapshot on every message post.
-        if message.main || message.from == "user" {
+        if reply || message.from == "user" {
             self.mutate_snapshot(|slot| {
                 if let Some(cached) = slot.as_mut() {
                     let snap = Arc::make_mut(cached);
@@ -1363,10 +1407,12 @@ impl Store {
                         if message.from == "user" {
                             ws.draft = None;
                             ws.waiting = None;
-                        } else if message.main {
+                            ws.question = None;
+                        } else if reply {
                             ws.unread = updated_unread;
                             ws.replied_at = Some(at);
                             ws.waiting = next_waiting;
+                            ws.question = (next_waiting == Some(Waiting::Question)).then(|| team::question_line(&message.body));
                         }
                     } else {
                         *slot = None;
@@ -2192,8 +2238,8 @@ mod tests {
 
         // Tasks are numbered per channel, and a thread message counts as a reply of its task.
         let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into() };
-        let first = store.add_task(&id, "worker-1", "Fix login", true, "Fix the login.", &author, 4).unwrap();
-        let second = store.add_task(&id, "worker-2", "Read docs", false, "Read the docs.", &author, 4).unwrap();
+        let first = store.add_task(&id, "worker-1", "Fix login", true, "Fix the login.", &author, 4, &[]).unwrap();
+        let second = store.add_task(&id, "worker-2", "Read docs", false, "Read the docs.", &author, 4, &[]).unwrap();
         assert_eq!((first.task.id.as_str(), second.task.id.as_str()), ("1", "2"));
         store
             .post(Draft { channel_id: &id, run_id: "task-1", from: LEAD, to: vec!["worker-1".into()], kind: MessageKind::Task, main: false, body: "Fix the login.", images: Vec::new(), verdict: None, author: None, thread: Some("1") })
@@ -2210,6 +2256,50 @@ mod tests {
         // Everything kept for a channel goes with it.
         store.remove_channel(&id).unwrap();
         assert_eq!(store.seat_state(&id, "worker-1").unwrap(), None);
+    }
+
+    /// The Board has every task that is not over, in every channel, and those over in the last days, newest first.
+    #[test]
+    fn the_board_has_open_and_recent_tasks_across_channels() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let one = store.add_channel(ChannelKind::Channel, "one", Some("/tmp/one"), None, false).unwrap().id;
+        let two = store.add_channel(ChannelKind::Channel, "two", Some("/tmp/two"), None, false).unwrap().id;
+        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into() };
+        for (channel, title) in [(&one, "Open"), (&one, "Done lately"), (&two, "Waiting"), (&two, "Done long ago"), (&two, "Old but open")] {
+            store.add_task(channel, "worker-1", title, true, "Do it.", &author, 0, &["weekly-update".to_owned()]).unwrap();
+        }
+        store.set_task_status(&one, "2", TaskStatus::Done).unwrap();
+        store.set_task_status(&two, "1", TaskStatus::Waiting).unwrap();
+        store.set_task_status(&two, "2", TaskStatus::Failed).unwrap();
+        let long_ago = now() - 30 * 24 * 60 * 60 * 1000;
+        store.lock().execute("update tasks set updated_at = ?1 where (channel_id = ?2 and id = '2') or (channel_id = ?2 and id = '3')", params![long_ago, two]).unwrap();
+
+        let board = store.board_tasks(now() - 7 * 24 * 60 * 60 * 1000, 200).unwrap();
+        let mut titles: Vec<&str> = board.iter().map(|kept| kept.task.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["Done lately", "Old but open", "Open", "Waiting"]);
+        assert_eq!(board[0].skills, ["weekly-update"]);
+        assert_eq!(store.board_tasks(0, 1).unwrap().len(), 2, "at most one of each");
+    }
+
+    /// A lead's question is kept as its asking line; a skill's quiet line is no reply, and leaves the question be.
+    #[test]
+    fn a_question_is_kept_and_a_skill_line_is_quiet() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let id = store.add_channel(ChannelKind::Channel, "general", Some("/tmp/repo"), None, false).unwrap().id;
+        let lead = |kind, body| Draft { channel_id: &id, run_id: "r1", from: LEAD, to: vec!["user".into()], kind, main: true, body, images: Vec::new(), verdict: None, author: None, thread: None };
+        store.post(lead(MessageKind::Message, "Two ways.\n\nQUESTION: Ship it today?\n- Yes\n- No")).unwrap();
+        let cached = store.snapshot_data("settings", "current").unwrap().channels[0].clone();
+        assert_eq!((cached.waiting, cached.question.as_deref(), cached.unread), (Some(Waiting::Question), Some("Ship it today?"), 1));
+        store.post(lead(MessageKind::Skill, "weekly-update")).unwrap();
+        for channel in [store.channel(&id).unwrap(), store.snapshot_data("settings", "current").unwrap().channels[0].clone()] {
+            assert_eq!((channel.waiting, channel.question.as_deref(), channel.unread), (Some(Waiting::Question), Some("Ship it today?"), 1));
+        }
+        assert_eq!(store.messages(&id).unwrap()[1].kind, MessageKind::Skill);
+        store.post(user_message(&id, "Yes", Vec::new())).unwrap();
+        assert_eq!(store.channel(&id).unwrap().question, None);
     }
 
     #[test]
@@ -2288,6 +2378,10 @@ mod tests {
             let mut pragma = reader.prepare(&format!("pragma table_info({table})")).unwrap();
             let cols: Vec<String> = pragma.query_map([], |row| row.get::<_, String>(1)).unwrap().map(|r| r.unwrap()).collect();
             for col in cols {
+                // The names of Umbratic's own skills a task's worker was given; the CLIs' skills stay with the CLIs.
+                if table == "tasks" && col == "skills" {
+                    continue;
+                }
                 let lower = col.to_ascii_lowercase();
                 for forbidden in ["token", "secret", "password", "credential", "api_key", "apikey", "limit", "plugin", "connector", "skill"] {
                     assert!(!lower.contains(forbidden), "Unexpected column `{table}.{col}` matching `{forbidden}`");

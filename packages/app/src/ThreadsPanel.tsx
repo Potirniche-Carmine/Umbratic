@@ -49,7 +49,7 @@ export const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, s
 function leadLog(run: Run, steps: Step[]): LogItem[] {
   const did = steps.filter(step => step.runId === run.id && step.handle === 'lead').sort((a, b) => a.id - b.id);
   const relevant = run.messages.filter(message => {
-    if (message.from === 'user') return false;
+    if (message.from === 'user' || message.kind === 'skill') return false;
     if (message.from === 'lead' && !message.main && (message.kind === 'task' || message.to.includes('reviewer'))) return false;
     return message.from === 'lead' || message.to.includes('lead');
   });

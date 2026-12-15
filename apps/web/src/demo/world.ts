@@ -1,6 +1,6 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
-import type {Model, Provider, ProviderId, Seat} from '../../../../packages/app/src/protocol';
+import type {Model, Provider, ProviderId, Seat, SkillText} from '../../../../packages/app/src/protocol';
 import {output, text, tool, type Changes, type Script} from './script';
 
 export const HOME = '/Users/you';
@@ -264,8 +264,9 @@ const ago = (minutes: number) => Date.now() - minutes * 60_000;
 const patch = (path: string, ...lines: string[]) => [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, ...lines].join('\n');
 const changed = (...files: string[]): Changes => ({diff: `${files.join('\n')}\n`});
 
-/** What happened before the visitor came: a request, the script it set off, and when. */
-export type Past = {body: string; script: Script; at: number};
+/** What happened before the visitor came: a request, the script it set off, and when. `skill` names a skill the lead
+ * saved while it answered. */
+export type Past = {body: string; script: Script; at: number; skill?: string};
 
 /** A channel or a DM chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
 export type Start = {id: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean; notes?: string;
@@ -634,13 +635,53 @@ const moneyAnswer = said('`formatPrice` and `toCents` were each written twice. I
 const tilesAnswer = said('Each saved trail keeps about 4 MB of tiles at zoom 12 to 16. Twenty trails is about 80 MB.', tool('Reading app/maps/offline.ts'));
 const skuAnswer = said('`^[A-Z]{3}-\\d{4}(-[A-Z0-9]{2})?$` takes `ABC-1234` and `ABC-1234-X2`, and nothing else.');
 
+const releaseNotesSaved = said('@You Saved as the skill **release-notes**. Next release, ask for the notes and I will hand it to whoever writes them: one bullet per change a person would notice, buttons named as they read on screen, and the changelog and the release page kept in step.',
+  tool('Reading CHANGELOG.md'), tool('Reading docs/releases/0.1.4.md'));
+
+const darkModeQuestion = said('The colors are written straight into 14 files under `src/styles`, so the first step is to move them into variables either way. Then it depends on how people turn it on.\n\nQUESTION: Should dark mode follow the system setting, or have its own switch?\n- **Follow the system (recommended):** no new control, and it matches the rest of the visitor’s screen\n- **A switch in the header:** visitors choose, and the choice is remembered',
+  tool('Searching for "#fff"', 'rg -c "#fff|#000" src/styles'), output('src/styles/base.css:31\nsrc/styles/nav.css:12\nsrc/styles/cards.css:9'));
+
+/** Umbratic's skills as the demo starts with them. */
+export const SKILLS: (SkillText & {updatedAt: number})[] = [
+  {name: 'release-notes', description: 'Write the changelog and the release page for a new version', updatedAt: ago(60 * 3), body: [
+    'Write release notes for the version being released, from the commits since the last tag.',
+    '',
+    '1. Run `git log --oneline $(git describe --tags --abbrev=0)..HEAD` and read each change that a person using the app would notice. Leave out refactors, tests and CI.',
+    '2. Add the version to the top of `CHANGELOG.md` and write `docs/releases/<version>.md`. Both list the same changes, one bullet each, in the same order.',
+    '3. Write for the person using the app, not for us: say what they can now do, and name buttons and keys as they read on screen (**New skill**, ⌘K).',
+    '4. Start with what is new, then what changed, then fixes. No more than one sentence a bullet.',
+    '5. Run `npm run check:architecture`: it fails when the two files list a different number of changes.',
+  ].join('\n')},
+  {name: 'triage-bug', description: 'Find out why a reported bug happens before anyone fixes it', updatedAt: ago(60 * 24 * 4), body: [
+    'A bug report comes in. Before changing any code:',
+    '',
+    '- Reproduce it. Write the shortest steps that show it, and the version and platform it happens on.',
+    '- Find the commit that brought it in, with `git bisect` when it used to work.',
+    '- Write a failing test that shows the bug. Keep it in the fix.',
+    '- Say in one paragraph why it happens, naming the file and the function.',
+    '',
+    'Report back with the steps, the cause and the test. Fix it only when the lead says so.',
+  ].join('\n')},
+  {name: 'weekly-update', description: 'Sum up what the team shipped this week for the Friday update', updatedAt: ago(60 * 24 * 9), body: [
+    'Write the Friday update from this week’s merged work.',
+    '',
+    '- Read `git log --since="last monday" --merges` and the pull requests they came from.',
+    '- Group what shipped under **Shipped**, what is half done under **In progress**, and anything stuck under **Blocked**, with who it waits on.',
+    '- One line an item, in plain words, with the pull request linked.',
+    '- End with the one or two things planned for next week.',
+    '',
+    'Keep it under 200 words. Post it as a reply, not a file.',
+  ].join('\n')},
+];
+
 const opus: Seat = {provider: 'claude', model: 'opus', effort: 'high', fast: false};
 const sol: Seat = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'default', fast: false};
 
 /** The channels and DM chats the demo opens with, oldest first. */
 export const CHANNELS: Start[] = [
   {id: 'umbratic', name: 'umbratic', folder: 'umbratic', notes: UMBRATIC_NOTES,
-    past: [],
+    past: [{body: 'Remember how we write release notes: changelog and release page in step, one bullet per change people notice, buttons named as on screen.',
+      script: releaseNotesSaved, at: ago(60 * 3), skill: 'release-notes'}],
     live: {body: 'Let me pin channels to the top of the sidebar.', script: pinChannels, started: PIN_STARTED}},
   {id: 'storefront', name: 'storefront', folder: 'storefront',
     past: [{body: 'Add a discount code field to checkout.', script: discountCode, at: ago(140)}],
@@ -648,6 +689,8 @@ export const CHANNELS: Start[] = [
   {id: 'trail-app', name: 'trail-app', folder: 'trail-app',
     past: [{body: 'How do offline maps work in this app right now?', script: offlineQuestion, at: ago(60 * 26)}],
     live: {body: 'Make the first screen explain the app in three swipes, then ask for location.', script: onboarding, started: 3000}},
+  {id: 'portfolio', name: 'portfolio', folder: 'portfolio',
+    past: [{body: 'Add a dark mode to the site.', script: darkModeQuestion, at: ago(9)}]},
   {id: 'invoice-api', name: 'invoice-api', folder: 'invoice-api', paused: {by: ['claude', 'codex'], minutes: 38},
     past: [{body: 'Add late fees to overdue invoices.', script: lateFees, at: ago(20)}]},
   {id: 'dm-skus', name: 'Regex for SKUs', folder: null, model: opus,

@@ -28,9 +28,11 @@ use crate::handoff;
 use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
-    Settings, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, DEFAULT, LEAD, REVIEWER, USER,
+    Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, DEFAULT, LEAD, REVIEWER,
+    USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Steering, Turn, TurnUsage};
+use crate::skills;
 use crate::store::{random_id, Draft, SeatState, Store, StoredChannel, StoredTask};
 use crate::team;
 use crate::worktrees::{self, ActiveWorktree, FolderBaseline, MergeOutcome};
@@ -67,6 +69,10 @@ const MAX_TASK_PROMPT: usize = 20_000;
 const MAX_PR_BODY: usize = 4_000;
 /// How long a CLI at its usage limit waits when it does not say when the limit resets.
 const LIMIT_WAIT: i64 = 60 * 60 * 1000;
+/// How long a task that is over stays on the Board, in milliseconds.
+const BOARD_KEEPS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// The most tasks the Board is sent that are not over, and the most that are.
+const BOARD_MOST: usize = 200;
 
 /// Lead context-window tracking held in memory per channel, tagged with the lead's provider and model so switching
 /// seats resets stale token counts cleanly.
@@ -807,6 +813,7 @@ impl Engine {
             unread: stored.unread,
             // A lead paused at a usage limit goes on by itself: it waits on no one.
             waiting: stored.waiting.filter(|_| stored.paused_until.is_none()),
+            question: stored.question.clone().filter(|_| stored.waiting == Some(Waiting::Question) && stored.paused_until.is_none()),
             replied_at: stored.replied_at,
             context,
             landing: stored.landing.clone(),
@@ -1040,6 +1047,22 @@ impl Engine {
                 )?);
             }
             "steps.watch" => return Ok(Value::Null),
+            "board" => {
+                let tasks: Vec<Task> = self.store.board_tasks(crate::store::now() - BOARD_KEEPS, BOARD_MOST)?.into_iter().map(|kept| kept.task).collect();
+                return Ok(json!({"tasks": tasks}));
+            }
+            "skills.list" => return answer(skills::list(&self.skills_folder())),
+            "skills.get" => return answer(skills::get(&self.skills_folder(), &given::<String>(params, "name")?)?),
+            "skills.save" => {
+                let previous = params["previous"].as_str();
+                let saved = self.save_skill(&given::<String>(params, "name")?, &given::<String>(params, "description")?, &given::<String>(params, "body")?, previous)?;
+                return answer(saved);
+            }
+            "skills.remove" => {
+                skills::remove(&self.skills_folder(), &given::<String>(params, "name")?)?;
+                self.skills_changed();
+                return Ok(Value::Null);
+            }
             "channels.open" => {
                 let id: String = given(params, "id")?;
                 let include_last = params["includeLast"].as_bool() != Some(false);
@@ -2004,7 +2027,10 @@ impl Engine {
     async fn task_handoff(&self, context: &Context, kept: &StoredTask) -> String {
         let (cwd, _) = self.task_place(context, kept).await;
         let notes = self.store.channel(&context.channel_id).map(|stored| stored.notes).unwrap_or_default();
-        let brief = team::worker_brief(&kept.task.handle, &cwd.display().to_string(), kept.worktree.is_some(), kept.task.writes, &notes, &kept.task.request);
+        // A skill removed since the task started is left out.
+        let folder = self.skills_folder();
+        let given: Vec<SkillText> = kept.skills.iter().filter_map(|name| skills::get(&folder, name).ok()).collect();
+        let brief = team::worker_brief(&kept.task.handle, &cwd.display().to_string(), kept.worktree.is_some(), kept.task.writes, &notes, &kept.task.request, &given);
         let thread: Vec<Message> = self
             .store
             .messages(&context.channel_id)
@@ -2656,6 +2682,7 @@ impl Engine {
             notes: &notes,
             open_tasks: &open_tasks,
             recent: &recent,
+            skills: &skills::list(&self.skills_folder()),
         })
     }
 
@@ -2822,6 +2849,56 @@ impl Engine {
         }
     }
 
+    // ---- Skills
+
+    fn skills_folder(&self) -> PathBuf {
+        skills::folder(&self.data_dir)
+    }
+
+    /// Tells every window what skills there are now.
+    fn skills_changed(&self) {
+        self.emit("skills", &skills::list(&self.skills_folder()));
+    }
+
+    /// The person keeps a skill from its editor: a new one, or `previous` as it is now, renamed when its name changed.
+    /// A name another skill has is refused.
+    fn save_skill(&self, name: &str, description: &str, body: &str, previous: Option<&str>) -> Answer<SkillText> {
+        let folder = self.skills_folder();
+        let name = name.trim();
+        let previous = previous.map(str::trim).filter(|previous| !previous.is_empty());
+        if previous != Some(name) && skills::exists(&folder, name) {
+            return Err(format!("There is a skill named {name} already."));
+        }
+        let saved = skills::save(&folder, name, description, body)?;
+        if let Some(previous) = previous.filter(|previous| *previous != name) {
+            let _ = skills::remove(&folder, previous);
+        }
+        self.skills_changed();
+        Ok(saved)
+    }
+
+    /// The lead keeps a skill, in place of the one of its name if there is one, and the channel shows a quiet line
+    /// saying so.
+    fn lead_saves_skill(&self, context: &Context, name: &str, description: &str, body: &str) -> Answer<String> {
+        let saved = skills::save(&self.skills_folder(), name, description, body)?;
+        self.skills_changed();
+        self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Skill, true, &saved.name, None, false);
+        Ok(format!("Saved skill {}.", saved.name))
+    }
+
+    /// The skills a task's worker is given, by name, each once. A name that is not a skill is refused, with the names
+    /// there are.
+    fn task_skills(&self, names: &[String]) -> Answer<Vec<SkillText>> {
+        let folder = self.skills_folder();
+        let mut out: Vec<SkillText> = Vec::new();
+        for name in names.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
+            if !out.iter().any(|skill| skill.name == name) {
+                out.push(skills::get(&folder, name)?);
+            }
+        }
+        Ok(out)
+    }
+
     // ---- Tasks
 
     /// Shows a task as it is now.
@@ -2890,7 +2967,15 @@ impl Engine {
 
     /// The lead starts a task: it picks the worker, makes the task and its thread, and sets the worker going. It
     /// returns as soon as the worker is at work.
-    async fn start_task(self: &Arc<Self>, context: &Arc<Context>, title: &str, prompt: &str, writes: bool, worker: Option<&str>) -> Answer<String> {
+    async fn start_task(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+        title: &str,
+        prompt: &str,
+        writes: bool,
+        worker: Option<&str>,
+        skill_names: &[String],
+    ) -> Answer<String> {
         let title: String = title.trim().chars().take(80).collect::<String>().trim().to_owned();
         let prompt = prompt.trim();
         if title.is_empty() || prompt.is_empty() {
@@ -2909,6 +2994,8 @@ impl Engine {
         if writes && context.access == Access::Read {
             return Err("This team only reads, so a task cannot write.".to_owned());
         }
+        let task_skills = self.task_skills(skill_names)?;
+        let skill_names: Vec<String> = task_skills.iter().map(|skill| skill.name.clone()).collect();
         let tasks = self.store.tasks(&context.channel_id)?;
         let open: Vec<&StoredTask> = tasks.iter().filter(|kept| unfinished(kept.task.status)).collect();
         let busy = |handle: &str| open.iter().find(|kept| kept.task.handle == handle);
@@ -2972,7 +3059,7 @@ impl Engine {
 
         let lead_author = context.team.first().map(Author::from);
         let root = self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX)?;
-        let mut kept = self.store.add_task(&context.channel_id, &agent.handle, &title, writes, prompt, &Author::from(agent), root)?;
+        let mut kept = self.store.add_task(&context.channel_id, &agent.handle, &title, writes, prompt, &Author::from(agent), root, &skill_names)?;
         match &seat {
             Some((cwd, base)) => {
                 let cwd = cwd.display().to_string();
@@ -2993,7 +3080,7 @@ impl Engine {
 
         let (cwd, _) = self.task_place(context, &kept).await;
         let notes = self.store.channel(&context.channel_id).map(|stored| stored.notes).unwrap_or_default();
-        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), seat.is_some(), writes, &notes, prompt);
+        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), seat.is_some(), writes, &notes, prompt, &task_skills);
         self.tell_worker(context.clone(), &kept, brief, Vec::new());
         Ok(format!("Started {} on {}.", named(&kept), agent.handle))
     }
@@ -4089,13 +4176,15 @@ impl Engine {
         let done = match request {
             Asked::ListProviders { .. } => return self.bridge_list_providers(),
             Asked::SpawnAgents { agents, .. } => return self.bridge_spawn_agents(grant, agents).await,
-            Asked::StartTask { title, prompt, writes, worker, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref()).await,
+            Asked::StartTask { title, prompt, writes, worker, skills, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await,
             Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body),
             Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
             Asked::StopTask { task, .. } => {
                 self.stop_task(&context.channel_id, &task).await.map(|kept| format!("Stopped {}.", team::named_task(&kept.task.id, &kept.task.title)))
             }
             Asked::UpdateNotes { notes, .. } => self.set_notes(&context.channel_id, &notes).map(|()| "Notes updated.".to_owned()),
+            Asked::ReadSkill { name, .. } => skills::get(&self.skills_folder(), &name).map(|skill| skill.body),
+            Asked::SaveSkill { name, description, body, .. } => self.lead_saves_skill(&context, &name, &description, &body),
         };
         match done {
             Ok(text) => crate::mcp::BridgeResponse { ok: true, text },
@@ -4990,7 +5079,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, KeptContext, SignInSignal, MAX_FILE_BYTES};
-    use crate::model::{Author, ContextUsage, Extensions, ProviderId, Skill, DEFAULT, LEAD};
+    use crate::model::{Author, ContextUsage, Extensions, MessageKind, ProviderId, Skill, DEFAULT, LEAD};
     use crate::providers::extensions;
     use crate::store::random_id;
 
@@ -5546,7 +5635,7 @@ mod tests {
         engine.fresh_lead(&context);
         assert!(!kept());
 
-        engine.store.add_task(&id, "worker-1", "Fix login", true, "Fix the login.", &Author::from(&lead), 0).unwrap();
+        engine.store.add_task(&id, "worker-1", "Fix login", true, "Fix the login.", &Author::from(&lead), 0, &[]).unwrap();
         let brief = engine.lead_brief(&context, &project);
         assert!(brief.contains("Open tasks:\n- task 1 'Fix login': worker-1, working"), "{brief}");
     }
@@ -5661,4 +5750,94 @@ mod tests {
         let entry = snap["providers"].as_array().unwrap().iter().find(|p| p["id"] == "grok").unwrap();
         assert_eq!(entry["wasConnected"], true);
     }
+
+    /// The person's skills: saved, listed, read, renamed and removed over the interface's requests, each change told
+    /// to every window. A new skill may not take a name another has.
+    #[tokio::test]
+    async fn skills_are_kept_for_the_person() {
+        let (scratch, _project, engine) = started().await;
+        let mut events = engine.events();
+        let saved = engine
+            .call("skills.save", &json!({"name": "weekly-update", "description": "Write the weekly update", "body": "1. Read the merged PRs."}))
+            .await
+            .unwrap();
+        assert_eq!(saved["name"], "weekly-update");
+        assert!(scratch.path().join("data/skills/weekly-update.md").is_file());
+        let heard: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!((heard["event"].as_str(), heard["data"][0]["name"].as_str()), (Some("skills"), Some("weekly-update")));
+
+        let error = engine.call("skills.save", &json!({"name": "weekly-update", "description": "Again", "body": "Twice."})).await.unwrap_err();
+        assert_eq!(error, "There is a skill named weekly-update already.");
+        let error = engine.call("skills.save", &json!({"name": "Weekly Update", "description": "x", "body": "y"})).await.unwrap_err();
+        assert!(error.contains("cannot name a skill"), "{error}");
+
+        // Edited under a new name, it is the one skill still.
+        engine
+            .call("skills.save", &json!({"name": "weekly-report", "description": "Write the weekly report", "body": "Shorter.", "previous": "weekly-update"}))
+            .await
+            .unwrap();
+        let listed = engine.call("skills.list", &json!({})).await.unwrap();
+        assert_eq!(listed.as_array().unwrap().iter().map(|skill| skill["name"].as_str().unwrap()).collect::<Vec<_>>(), ["weekly-report"]);
+        assert!(listed[0]["updatedAt"].as_i64().unwrap() > 0);
+        let read = engine.call("skills.get", &json!({"name": "weekly-report"})).await.unwrap();
+        assert_eq!((read["description"].as_str(), read["body"].as_str()), (Some("Write the weekly report"), Some("Shorter.")));
+
+        engine.call("skills.remove", &json!({"name": "weekly-report"})).await.unwrap();
+        assert_eq!(engine.call("skills.list", &json!({})).await.unwrap(), json!([]));
+        // The CLIs' own skills are read as before, by path, and only those they listed.
+        assert!(engine.call("skills.read", &json!({"path": "/etc/passwd"})).await.is_err());
+    }
+
+    /// A lead's task names skills: their bodies go under its prompt in the worker's brief, and a name that is not a
+    /// skill is refused with the names there are, before any task is made. The lead's brief lists them, and saving
+    /// one leaves a quiet line in the channel.
+    #[tokio::test]
+    async fn a_lead_saves_skills_and_gives_them_to_tasks() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let settings = engine.settings().unwrap();
+        let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &settings, "r1".into());
+
+        assert_eq!(engine.lead_saves_skill(&context, "triage-bug", "Triage a bug report", "Reproduce it first.").unwrap(), "Saved skill triage-bug.");
+        let line = engine.store.messages(&id).unwrap().pop().unwrap();
+        assert_eq!((line.kind, line.main, line.from.as_str(), line.body.as_str()), (MessageKind::Skill, true, LEAD, "triage-bug"));
+        assert_eq!(engine.store.channel(&id).unwrap().unread, 0, "a saved skill is not a reply");
+        assert!(engine.lead_brief(&context, &project).contains("Skills:\n- triage-bug: Triage a bug report"));
+
+        let error = engine.start_task(&context, "Fix the crash", "Fix it.", false, None, &["triage-bug".to_owned(), "nope".to_owned()]).await.unwrap_err();
+        assert_eq!(error, "There is no skill nope. The skills are triage-bug.");
+        assert!(engine.store.tasks(&id).unwrap().is_empty());
+
+        engine.start_task(&context, "Fix the crash", "Fix it.", false, None, &["triage-bug".to_owned()]).await.unwrap();
+        let kept = engine.store.task(&id, "1").unwrap().unwrap();
+        assert_eq!(kept.skills, ["triage-bug"]);
+        let brief = engine.task_handoff(&context, &kept).await;
+        assert!(brief.contains("Task:\nFix it.\n\nFollow the skill triage-bug:\nReproduce it first."), "{brief}");
+        engine.stop(&id, false).await;
+    }
+
+    /// The Board is every channel's open tasks and those over in the last week; a lead's question shows on its channel.
+    #[tokio::test]
+    async fn the_board_has_every_channels_tasks_and_questions() {
+        let (_scratch, project, engine) = started().await;
+        let one = channel_in(&engine, &project).await;
+        let two = channel_in(&engine, &project).await;
+        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into() };
+        engine.store.add_task(&one, "worker-1", "Fix login", true, "Fix it.", &author, 0, &[]).unwrap();
+        engine.store.add_task(&two, "worker-1", "Read docs", false, "Read them.", &author, 0, &[]).unwrap();
+        engine.store.set_task_status(&two, "1", crate::model::TaskStatus::Done).unwrap();
+        let board = engine.call("board", &json!({})).await.unwrap();
+        let mut titles: Vec<&str> = board["tasks"].as_array().unwrap().iter().map(|task| task["title"].as_str().unwrap()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["Fix login", "Read docs"]);
+
+        let draft = crate::store::Draft {
+            channel_id: &one, run_id: "r1", from: LEAD, to: vec!["user".into()], kind: MessageKind::Message, main: true,
+            body: "QUESTION: Keep the old flag?\n- Yes\n- No", images: Vec::new(), verdict: None, author: None, thread: None,
+        };
+        engine.store.post(draft).unwrap();
+        let channel = engine.call("snapshot", &json!({})).await.unwrap()["channels"][0].clone();
+        assert_eq!((channel["waiting"].as_str(), channel["question"].as_str()), (Some("question"), Some("Keep the old flag?")));
+    }
+
 }

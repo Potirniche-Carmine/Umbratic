@@ -12,7 +12,7 @@ export function dot(channel: Channel): Dot | null {
   return channel.working ? 'working' : null;
 }
 
-/** The dot of Home for every channel and DM: yellow before blue. Agents at work show none. */
+/** The dot of the Board for every channel and DM: yellow before blue. Agents at work show none. */
 export function summary(channels: Channel[]): 'waiting' | 'unread' | null {
   if (channels.some(channel => channel.waiting)) return 'waiting';
   return channels.some(channel => channel.unread > 0) ? 'unread' : null;
@@ -26,34 +26,6 @@ export function outstanding(channel: Channel): boolean {
 /** Blue, which reading clears. A question stays until it is answered, and a stop until the person writes again. */
 export function readable(channel: Channel): boolean {
   return !channel.waiting && channel.unread > 0;
-}
-
-/** One of Home's lists. */
-export type HomeSection = {id: 'waiting' | 'unread' | 'working'; title: string; channels: Channel[]};
-
-/**
- * Home's lists, each channel or DM in the first one it fits and a list left out while it is empty: what waits on the
- * person, what is unread, and what is at work. The first two have the newest reply first.
- */
-export function homeSections(channels: Channel[]): HomeSection[] {
-  const newest = (a: Channel, b: Channel) => (b.repliedAt ?? 0) - (a.repliedAt ?? 0);
-  const sections: HomeSection[] = [
-    {id: 'waiting', title: 'Needs you', channels: channels.filter(channel => channel.waiting).sort(newest)},
-    {id: 'unread', title: 'Unread', channels: channels.filter(readable).sort(newest)},
-    {id: 'working', title: 'Working', channels: channels.filter(channel => !outstanding(channel) && channel.working)},
-  ];
-  return sections.filter(section => section.channels.length > 0);
-}
-
-/** What a row of Home says beside a channel: why it waits on the person, or that its changes are still to be placed. */
-export function homeNote(channel: Channel): string | null {
-  if (channel.waiting) return channel.waiting === 'question' ? 'Question' : 'Stopped';
-  switch (channel.landing?.status) {
-    case 'ready': return 'Changes ready';
-    case 'conflict': return 'Conflict';
-    case 'pushBlocked': return 'Upload blocked';
-    default: return null;
-  }
 }
 
 /** Channels and DMs in the sidebar's order: the channels as they were made, then the DM chats, newest first. */

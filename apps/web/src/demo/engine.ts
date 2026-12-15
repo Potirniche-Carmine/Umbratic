@@ -2,10 +2,10 @@
 // (`apps/web/build.mjs --demo` swaps it in): the same calls and events, answered in the page from the sample world in
 // `world.ts`, with each run played from a script. Nothing is stored and nothing goes over the network.
 import type {Activity, Agent, Channel, Events, Extensions, FileView, Message, MessageKind, Methods, ProviderId, Role, Seat, Settings,
-  Snapshot, Step, Task, Team, TeamSetup} from '../../../../packages/app/src/protocol';
+  Snapshot, SkillText, Step, Task, Team, TeamSetup, UmbraticSkill} from '../../../../packages/app/src/protocol';
 import {question} from '../../../../packages/app/src/runs';
 import {beats, followUp, type Beat, type Changes, type Script} from './script';
-import {anything, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, PROVIDERS, receipt, type Start} from './world';
+import {anything, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, PROVIDERS, receipt, SKILLS, type Start} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -65,6 +65,8 @@ export class Engine {
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
     panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
     copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], ...shown};
+  /** Umbratic's skills, by name, with when each was last saved. */
+  private skills = new Map<string, SkillText & {updatedAt: number}>(SKILLS.map(skill => [skill.name, {...skill}]));
   private ids = 0;
   private stepId = 0;
   private quiet = false;
@@ -124,7 +126,7 @@ export class Engine {
       ? {used: item.messages.length ? 18_400 + item.messages.length * 2_100 : 0, window: 200_000, cached: 0, compacting: false, hasSession: item.messages.length > 0}
       : null;
     return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, model: item.model, worktree: item.worktree,
-      working: item.working, unread: item.unread, waiting: item.waiting, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
+      working: item.working, unread: item.unread, waiting: item.waiting, question: item.question, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
       notes: item.notes, pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, createdAt: item.createdAt};
   }
 
@@ -144,7 +146,7 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, working: false, unread: 0, waiting: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], createdAt,
+    const kept: Kept = {...fields, working: false, unread: 0, waiting: null, question: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
@@ -159,6 +161,7 @@ export class Engine {
     for (const past of start.past) {
       const runId = this.id('run');
       this.say(kept, runId, 'user', ['lead'], 'message', true, past.body, null, past.at);
+      if (past.skill) this.say(kept, runId, 'lead', ['user'], 'skill', true, past.skill, null, past.at + 20_000);
       const beatsOf = this.beatsFor(kept, past.script);
       const ids = this.taskIds(kept, beatsOf);
       for (const beat of beatsOf) this.play(kept, runId, beat, past.at + beat.at, ids);
@@ -228,11 +231,14 @@ export class Engine {
       author: agent ? {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model} : null, thread, at,
       ...(images?.length ? {images} : {})};
     kept.messages.push(message);
-    const replied = main && from === 'lead';
+    // A skill the lead saved is a quiet line, not a reply.
+    const replied = main && from === 'lead' && kind !== 'skill';
     if (replied) {
       kept.repliedAt = at;
       kept.unread += 1;
-      kept.waiting = kind === 'error' && body !== STOPPED ? 'stopped' : kind === 'message' && question(body) ? 'question' : null;
+      const asked = kind === 'message' ? question(body) : null;
+      kept.waiting = kind === 'error' && body !== STOPPED ? 'stopped' : asked ? 'question' : null;
+      kept.question = asked ? asked.ask.replace(/[*_`]/g, '').trim() : null;
     }
     // The interface marks a reply read as it arrives in the open channel: the count is up by then.
     this.emit('message', message);
@@ -450,6 +456,11 @@ export class Engine {
     return this.add({id: this.id('dm'), kind: 'dm', name: 'New chat', folder, model: seat, worktree});
   }
 
+  private skillList(): UmbraticSkill[] {
+    return [...this.skills.values()].sort((a, b) => a.name.localeCompare(b.name))
+      .map(skill => ({name: skill.name, description: skill.description, updatedAt: skill.updatedAt}));
+  }
+
   // ---- the requests
 
   private answer(method: keyof Methods, params: never): unknown {
@@ -482,6 +493,28 @@ export class Engine {
         return this.file(this.find(channelId), path);
       }
       case 'skills.read': return '';
+      case 'skills.list': return this.skillList();
+      case 'skills.get': {
+        const found = this.skills.get((params as Methods['skills.get']['params']).name);
+        if (!found) throw new Error('There is no skill by that name.');
+        return {name: found.name, description: found.description, body: found.body};
+      }
+      case 'skills.save': {
+        const {name, description, body, previous} = params as Methods['skills.save']['params'];
+        if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name) || name.length > 64) throw new Error('A skill’s name is lowercase words joined by dashes, like weekly-update.');
+        if (name !== previous && this.skills.has(name)) throw new Error(`There is a skill named ${name} already.`);
+        if (previous && previous !== name) this.skills.delete(previous);
+        const saved = {name, description: description.replace(/\s+/g, ' ').trim(), body};
+        this.skills.set(name, {...saved, updatedAt: Date.now()});
+        this.emit('skills', this.skillList());
+        return saved;
+      }
+      case 'skills.remove': {
+        this.skills.delete((params as Methods['skills.remove']['params']).name);
+        this.emit('skills', this.skillList());
+        return null;
+      }
+      case 'board': return {tasks: this.channels.filter(item => item.kind === 'channel').flatMap(item => item.tasks.map(task => ({...task})))};
       case 'images.read': return (params as Methods['images.read']['params']).path;
       case 'tasks.apply': {
         const {channelId, taskId} = params as Methods['tasks.apply']['params'];
@@ -637,7 +670,7 @@ export class Engine {
         }
         delete this.drafts[channelId];
         const runId = this.id('run');
-        if (kept.waiting) kept.waiting = null;
+        if (kept.waiting) { kept.waiting = null; kept.question = null; }
         if (kept.pausedUntil) this.unpause(kept, 'working');
         // A DM is named by its first message.
         if (kept.kind === 'dm' && !kept.messages.length) kept.name = body.trim().split(/\s+/).slice(0, 5).join(' ') || kept.name;

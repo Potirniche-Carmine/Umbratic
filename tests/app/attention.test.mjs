@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {dot, homeNote, homeSections, jumpList, nextWaiting, outstanding, readable, sidebarOrder, since, summary} from '../../packages/app/src/attention.ts';
+import {dot, jumpList, nextWaiting, outstanding, readable, sidebarOrder, since, summary} from '../../packages/app/src/attention.ts';
 import {configureDraftSaver, draftOf, draftsVersion, flushDrafts, hasDraft, hydrateDrafts, keepDraft, markDraftCleared, subscribeDrafts} from '../../packages/app/src/drafts.ts';
 
 const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
@@ -29,34 +29,6 @@ test('reading clears blue, but a question or a stop stays until the person write
   assert.equal(readable(channel('a', {working: true})), false);
   assert.equal(outstanding(channel('a', {waiting: 'question'})), true);
   assert.equal(outstanding(channel('a', {working: true})), false);
-});
-
-test('Home lists what waits, what is unread and what works, channels and DMs alike, each once', () => {
-  const list = [
-    channel('old-unread', {unread: 1, repliedAt: 100}),
-    channel('quiet', {repliedAt: 900}),
-    channel('old-question', {waiting: 'question', repliedAt: 200}),
-    dm('new-unread', {unread: 3, repliedAt: 800}),
-    channel('working', {working: true, repliedAt: 950}),
-    channel('working-unread', {working: true, unread: 1, repliedAt: 50}),
-    dm('new-stop', {waiting: 'stopped', unread: 1, repliedAt: 700}),
-  ];
-  assert.deepEqual(homeSections(list).map(section => [section.title, section.channels.map(item => item.id)]), [
-    ['Needs you', ['new-stop', 'old-question']],
-    ['Unread', ['new-unread', 'old-unread', 'working-unread']],
-    ['Working', ['working']],
-  ]);
-  // A list with nothing in it is left out.
-  assert.deepEqual(homeSections([channel('quiet', {repliedAt: 9})]), []);
-});
-
-test('a row of Home says why a channel waits, or that its changes are still to be placed', () => {
-  assert.equal(homeNote(channel('a')), null);
-  assert.equal(homeNote(channel('a', {waiting: 'question'})), 'Question');
-  assert.equal(homeNote(channel('a', {waiting: 'stopped', landing: {status: 'ready'}})), 'Stopped');
-  assert.equal(homeNote(channel('a', {landing: {status: 'ready'}})), 'Changes ready');
-  assert.equal(homeNote(channel('a', {landing: {status: 'conflict'}})), 'Conflict');
-  assert.equal(homeNote(channel('a', {landing: {status: 'appliedLocal'}})), null);
 });
 
 test('the next waiting one goes round the channels, then the DMs newest first, skipping the open one', () => {

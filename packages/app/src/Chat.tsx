@@ -525,7 +525,8 @@ const Work = memo(function Work({channelId, runId, ms, live, activity, agents, p
  */
 type Block =
   | {type: 'message'; key: string; message: Message; head: boolean; runId: string; asked: AskedQuestion; answer: string | null}
-  | {type: 'steps'; key: string; runId: string; live: boolean; ms: number};
+  | {type: 'steps'; key: string; runId: string; live: boolean; ms: number}
+  | {type: 'skill'; key: string; runId: string; name: string};
 
 /** What belongs together: a request and the answer, and after an answer that asked the person something, what they
  * chose and what came of that. */
@@ -538,7 +539,7 @@ const NO_TASKS: Task[] = [];
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenTask, onOpenFile, onReadImage}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenTask, onOpenFile, onOpenSkill, onReadImage}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -549,6 +550,8 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
+  /** Opens one of Umbratic's skills, from the line saying the lead saved it. */
+  onOpenSkill?: (name: string) => void;
 }) {
   const styles = useStyles();
   const viewport = useViewport();
@@ -600,6 +603,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
         if (!message.main) {
           // In a DM what its subagents say is part of the agent's work.
           if (direct && !open()) blocks.push(work());
+          continue;
+        }
+        // A skill the lead saved is a quiet line, not a reply: what comes after it answers what came before.
+        if (message.kind === 'skill') {
+          blocks.push({type: 'skill', key: message.id, runId: run.id, name: message.body});
           continue;
         }
         if (before && message.from === 'user' && (blocks[blocks.length - 1] === before || (asked && !blocks.length))) before.answer = message.body;
@@ -696,6 +704,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
               tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused} changes={changes}
               onOpenAgent={onOpenAgent} onOpenTask={onOpenTask} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
+          }
+          if (block.type === 'skill') {
+            return <View key={block.key} style={styles.steps}>
+              <Line text={`Saved skill ${block.name}`} onPress={onOpenSkill ? () => onOpenSkill(block.name) : undefined} />
+            </View>;
           }
           if (direct) {
             return <Work key={block.key} channelId={channelId} runId={block.runId} ms={block.ms} live={block.live} activity={activity} agents={agents}

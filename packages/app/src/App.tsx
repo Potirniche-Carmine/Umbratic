@@ -11,7 +11,7 @@ import {pressEscape, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
-import {Home} from './Home';
+import {Board} from './Board';
 import {keyProps, setKeepAwake, windowReady} from './host';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
@@ -23,7 +23,7 @@ import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import type {Activity, Agent, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat, Task} from './protocol';
 import {groupRuns, subAgents} from './runs';
-import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
+import {SettingsPage, type Recording, type SettingsSection, type SkillActions} from './SettingsPage';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
@@ -47,9 +47,9 @@ type DialogState =
 
 /** What every screen keeps whatever the engine says: open Settings from anywhere, or at its Keyboard section. */
 const ALWAYS = ['settings.open', 'shortcuts.open'];
-/** Going somewhere else: from a channel, from Home and from Settings alike. */
+/** Going somewhere else: from a channel, from the Board and from Settings alike. */
 const MOVE = ['home.open', 'channel.switch', 'waiting.next', 'waiting.previous'];
-/** What works on Home too, where no channel is open. */
+/** What works on the Board too, where no channel is open. */
 const OUTSIDE = [...ALWAYS, ...MOVE, 'channel.new'];
 
 const SPINNER_SIZE = 24;
@@ -155,7 +155,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const {colors} = useTheme(); const styles = useStyles();
   const {
     status, snapshot, home: homeChosen, channel, liveContexts,
-    messagesById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions,
+    messagesById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, skills, actions,
   } = api;
   const [connecting, setConnecting] = useState(false);
   /** A channel's menu is open. */
@@ -174,6 +174,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
   /** The CLI whose page is open in Settings › Connections. */
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
+  /** The skill open in Settings › Skills. */
+  const [skillAt, setSkillAt] = useState<string | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
   const [composerHeld, setComposerHeld] = useState(false);
   const [fileRef, setFileRef] = useState<{channelId: string; path: string} | null>(null);
@@ -234,14 +236,20 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   useEffect(() => { if (snapshot && !signedIn) setConnecting(true); }, [snapshot, signedIn]);
   const connect = connecting || (!!snapshot && !signedIn);
   const channelId = channel?.id ?? null;
-  useEffect(() => { setPanelView({kind: 'roster'}); }, [channelId]);
+  // A channel opens on its members, or on the task a Board card was opened for.
+  const taskToOpen = useRef<string | null>(null);
+  useEffect(() => {
+    const taskId = taskToOpen.current;
+    taskToOpen.current = null;
+    setPanelView(taskId ? {kind: 'task', taskId} : {kind: 'roster'});
+  }, [channelId]);
   useEffect(() => { setFileRef(null); }, [channelId]);
   useEffect(() => { updates.setAutomatic(!!snapshot && settings.checkUpdates); }, [snapshot, settings.checkUpdates]);
   useEffect(() => { setKeepAwake(settings.keepAwake); }, [settings.keepAwake]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
 
   const providers = snapshot?.providers;
-  // A channel with a task waiting on the person waits on them in the sidebar, on Home and for the shortcuts.
+  // A channel with a task waiting on the person waits on them in the sidebar, on the Board and for the shortcuts.
   const channels = useMemo(() => (snapshot ? withWaitingTasks(snapshot.channels, tasksById) : undefined), [snapshot?.channels, tasksById]);
   const messages = channel ? (messagesById[channel.id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
   const runs = useMemo(() => groupRuns(messages), [messages]);
@@ -266,8 +274,10 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const close = useCallback(() => setDialog(null), []);
   const homePath = snapshot?.home;
   const openSettings = useCallback((section: SettingsSection, provider: ProviderId | null = null) => {
-    setDialog(null); setFileRef(null); setSkillFile(null); setProviderAt(provider); setSettingsAt(section);
+    setDialog(null); setFileRef(null); setSkillFile(null); setProviderAt(provider); setSkillAt(null); setSettingsAt(section);
   }, []);
+  const openSkill = useCallback((name: string) => { openSettings('skills'); setSkillAt(name); }, [openSettings]);
+  const skillActions = useMemo<SkillActions>(() => ({get: actions.skill, save: actions.saveSkill, remove: actions.removeSkill}), [actions]);
   const onCloseSettings = useCallback(() => { setRecording(null); setSettingsAt(null); }, []);
   const openThreads = useCallback((runId: string) => {
     setPanelView({kind: 'threads', runId});
@@ -498,7 +508,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const anyWorking = useMemo(() => !!channels?.some(item => item.working), [channels]);
   const onHome = useCallback(() => { onCloseSettings(); actions.goHome(); }, [onCloseSettings, actions]);
   const onToggleSettings = useCallback(() => (settingsAt ? onCloseSettings() : openSettings('general')), [settingsAt, onCloseSettings, openSettings]);
-  const onMarkAllRead = useCallback((list: Channel[]) => list.forEach(item => actions.markRead(item.id)), [actions]);
+  const onOpenBoardTask = useCallback((id: string, taskId: string) => {
+    if (id === channelId) openTask(taskId);
+    else { taskToOpen.current = taskId; setPanelOpen(true); }
+    onOpenChannel(id);
+  }, [channelId, openTask, onOpenChannel]);
   const onNewChannel = useCallback(() => setDialog({kind: 'newChannel'}), []);
   const onRenameChannel = useCallback((item: Channel) => setDialog({kind: 'renameChannel', channel: item}), []);
   const onRemoveChannel = useCallback((item: Channel) => setDialog({kind: 'removeChannel', channel: item}), []);
@@ -531,7 +545,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
-    body = <Home channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onMarkRead={onMarkAllRead} onNewChannel={onNewChannel} />;
+    body = <Board channels={snapshot.channels} tasksById={tasksById} agents={snapshot.team.agents} providers={snapshot.providers} paused={!!settingsAt}
+      onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} />;
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
     const panelHome = dm
@@ -560,7 +575,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onBrowseFolder={onBrowseFolder} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
         <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
           landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
-          onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onReadImage={actions.readImage} />
+          onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill} onReadImage={actions.readImage} />
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
           <Text accessibilityRole="alert" style={styles.error} onPress={error ? actions.dismissError : actions.dismissTeamError}>{shownError}</Text>
@@ -586,7 +601,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     ? {opacity: settingsProgress}
     : {opacity: settingsProgress, transform: [{scale: settingsScale}, {translateY: settingsTranslateY}]};
 
-  const crumbs = useMemo(() => (settingsAt ? ['Settings'] : atHome ? ['Home'] : []), [settingsAt, atHome]);
+  const crumbs = useMemo(() => (settingsAt ? ['Settings'] : atHome ? ['Board'] : []), [settingsAt, atHome]);
   const navShown = !!snapshot && !connect;
 
   return <View style={styles.root}>
@@ -602,7 +617,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     <View style={styles.body}>
       {navShown && sidebarOpen && <Sidebar channels={channels ?? snapshot.channels} dms={dms} currentId={channelId} homeOpen={atHome}
         width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot.providers} userName={settings.userName}
-        newTip={tip('New channel', 'channel.new')} homeTip={tip('Home', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt}
+        newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt}
         onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={onNewChannel}
         onRename={onRenameChannel} onMarkRead={onMarkRead} onRemove={onRemoveChannel}
         onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onProfile={onEditProfile}
@@ -633,6 +648,10 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onSet={actions.setSettings}
             providers={providerActions}
             onEditProfile={onEditProfile}
+            skills={skills}
+            skill={skillAt}
+            onSkill={setSkillAt}
+            skillActions={skillActions}
             active={settingsOpen}
             onClose={onCloseSettings}
           />

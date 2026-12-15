@@ -1,9 +1,10 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {mergeTasks} from './boardColumns';
 import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
 import {onWillTerminate, onWindowBlur} from './host';
 import {keepNotes, tellNote} from './notes';
-import type {Activity, Agent, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, ProviderId, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, ProviderId, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, SkillText, Theme, UmbraticSkill} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -99,6 +100,7 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.working === b.working
     && a.unread === b.unread
     && a.waiting === b.waiting
+    && a.question === b.question
     && a.repliedAt === b.repliedAt
     && a.createdAt === b.createdAt
     && a.notes === b.notes
@@ -190,13 +192,15 @@ export function useEngine(props: EngineProps | undefined) {
   const [reloads, setReloads] = useState(0);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
-  /** Home is on screen: no channel is open, so nothing is read by being looked at. */
+  /** The Board is on screen: no channel is open, so nothing is read by being looked at. */
   const [home, setHome] = useState(false);
   const [messagesById, setMessagesById] = useState<Record<string, Message[]>>({});
   const [loadingById, setLoadingById] = useState<Record<string, boolean>>({});
   const [activityById, setActivityById] = useState<Record<string, Record<string, Activity>>>({});
-  /** The open channel's tasks, and those of channels opened before, kept current by `task` events. */
+  /** Every channel's tasks the Board shows, and all of those opened, kept current by `task` events. */
   const [tasksById, setTasksById] = useState<Record<string, Task[]>>({});
+  /** Umbratic's own skills, by name, kept current by `skills` events. */
+  const [skills, setSkills] = useState<UmbraticSkill[]>([]);
   /** Live context-window updates per channel, kept separate from `snapshot` so token ticks do not re-render the app. */
   const [liveContexts, setLiveContexts] = useState<Record<string, ContextUsage>>({});
   const [error, setError] = useState<string | null>(null);
@@ -419,6 +423,8 @@ export function useEngine(props: EngineProps | undefined) {
         accept(result);
         if (shown && shown === openRef.current) loadChannel(shown);
       }, fail);
+      engine.call('board', {}).then(result => setTasksById(prev => mergeTasks(prev, result.tasks)), fail);
+      engine.call('skills.list', {}).then(setSkills, fail);
     };
     const offs = [
       engine.onStatus(next => {
@@ -430,6 +436,7 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('channel', acceptChannel),
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
+      engine.on('skills', setSkills),
       engine.on('message', message => {
         const id = message.channelId;
         const cached = messagesCacheRef.current.get(id);
@@ -507,7 +514,7 @@ export function useEngine(props: EngineProps | undefined) {
 
   const actions = useMemo(() => ({
     open,
-    /** Shows Home, with no channel open. */
+    /** Shows the Board, with no channel open. */
     goHome,
     /** Marks a channel's replies read without opening it. */
     markRead(id: string) { call('channels.read', {id}).catch(fail); },
@@ -665,8 +672,13 @@ export function useEngine(props: EngineProps | undefined) {
     },
     /** What a finished task changed, as a unified diff. */
     taskDiff(channelId: string, taskId: string) { return call('tasks.diff', {channelId, taskId}); },
-    /** Reads the markdown body of a single skill or command on demand. */
+    /** Reads the markdown body of a single skill or command of a CLI's own, on demand. */
     readSkill(path: string) { return call('skills.read', {path}); },
+    /** One of Umbratic's skills with its instructions. */
+    skill(name: string) { return call('skills.get', {name}); },
+    /** Keeps a skill: a new one, or `previous` as edited. Whoever asks says what went wrong. */
+    saveSkill(skill: SkillText, previous: string | null) { return call('skills.save', {...skill, previous}); },
+    removeSkill(name: string) { return call('skills.remove', {name}); },
     dismissError() { setError(null); },
     dismissTeamError() { setTeamError(null); },
     /**
@@ -722,6 +734,7 @@ export function useEngine(props: EngineProps | undefined) {
     loadingById,
     activityById,
     tasksById,
+    skills,
     error,
     teamError,
     settings,

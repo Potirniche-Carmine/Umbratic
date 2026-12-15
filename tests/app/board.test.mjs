@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, DONE_MOST, mergeTasks} from '../../packages/app/src/boardColumns.ts';
+
+const DAY = 24 * 60 * 60 * 1000;
+const NOW = 100 * DAY;
+const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
+const task = (id, channelId, more = {}) => ({id, channelId, handle: 'worker-1', title: `Task ${id}`, status: 'working', writes: true, request: '',
+  author, replies: 1, rootSeq: 0, landing: null, resumesAt: null, createdAt: NOW - 1000, updatedAt: NOW - 1000, ...more});
+const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
+  question: null, repliedAt: null, notes: '', createdAt: 0, ...more});
+const landing = (more = {}) => ({status: 'merged', filesChanged: 3, insertions: 17, deletions: 2, ...more});
+const ids = columns => columns.map(column => [column.id, column.cards.map(card => card.key)]);
+
+test('the Board puts every channel’s tasks in the column they belong in, newest first', () => {
+  const channels = [channel('a'), channel('b', {waiting: 'question', question: 'Which branch?', repliedAt: NOW - 50}),
+    channel('dm', {kind: 'dm'})];
+  const tasksById = {
+    a: [
+      task('1', 'a', {status: 'waiting', updatedAt: NOW - 100}),
+      task('2', 'a', {status: 'done', landing: landing({status: 'blocked'}), updatedAt: NOW - 10}),
+      task('3', 'a', {status: 'working', createdAt: NOW - 500}),
+      task('4', 'a', {status: 'done', updatedAt: NOW - 300}),
+      task('5', 'a', {status: 'failed', updatedAt: NOW - 200}),
+    ],
+    b: [
+      task('1', 'b', {status: 'paused', resumesAt: NOW + 60000, createdAt: NOW - 400}),
+      task('2', 'b', {status: 'stopped', updatedAt: NOW - 8 * DAY}),
+    ],
+    dm: [task('1', 'dm', {status: 'waiting'})],
+    gone: [task('1', 'gone', {status: 'waiting'})],
+  };
+  assert.deepEqual(ids(boardColumns(tasksById, channels, NOW)), [
+    // A task git would not take waits on the person; a lead's question is a card of its own.
+    ['needs', ['a/2', 'b/question', 'a/1']],
+    ['working', ['b/1', 'a/3']],
+    // Over a week ago drops off; DMs and channels that are gone are left out.
+    ['done', ['a/5', 'a/4']],
+  ]);
+});
+
+test('Done keeps the newest of the week, at most thirty', () => {
+  const tasks = Array.from({length: DONE_MOST + 5}, (_, at) => task(String(at), 'a', {status: 'done', updatedAt: NOW - at * 1000}));
+  const done = boardColumns({a: tasks}, [channel('a')], NOW)[2];
+  assert.equal(done.cards.length, DONE_MOST);
+  assert.equal(done.cards[0].key, 'a/0');
+});
+
+test('a column’s header counts its cards, and an empty one shows only its title', () => {
+  assert.equal(columnHeader({title: 'Needs you', cards: [{}, {}]}), 'Needs you · 2');
+  assert.equal(columnHeader({title: 'Done', cards: []}), 'Done');
+});
+
+test('a card says where its task stands in the chat’s words, and what it changed', () => {
+  const [needs, working] = boardColumns({a: [task('1', 'a', {status: 'paused', resumesAt: NOW + 30 * 60000})]},
+    [channel('a', {waiting: 'question', question: 'Ship it now or after the review?'})], NOW);
+  assert.match(cardStatus(working.cards[0], NOW), /^Paused until /);
+  assert.equal(cardStatus(needs.cards[0], NOW), 'Question');
+  assert.equal(cardTitle(needs.cards[0]), 'Ship it now or after the review?');
+  assert.equal(cardTitle(working.cards[0]), 'Task 1');
+  assert.equal(cardTitle({kind: 'question', channel: channel('a', {waiting: 'question'})}), 'Question');
+  assert.equal(cardChanges(null), null);
+  assert.equal(cardChanges(landing()), '3 files · +17 −2');
+  assert.equal(cardChanges(landing({status: 'blocked', filesChanged: 1, insertions: 4, deletions: 0})), 'Not applied · 1 file · +4');
+});
+
+test('tasks the Board is sent join those the interface knows', () => {
+  const known = {a: [task('1', 'a'), task('2', 'a')]};
+  assert.equal(mergeTasks(known, []), known);
+  const merged = mergeTasks(known, [task('2', 'a', {status: 'done'}), task('1', 'b')]);
+  assert.deepEqual(merged.a.map(item => [item.id, item.status]), [['1', 'working'], ['2', 'done']]);
+  assert.deepEqual(merged.b.map(item => item.id), ['1']);
+  assert.equal(known.a[1].status, 'working');
+});

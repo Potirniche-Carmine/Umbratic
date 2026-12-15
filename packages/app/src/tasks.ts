@@ -111,7 +111,7 @@ export function needsYou(channel: Pick<Channel, 'waiting'>, tasks: Task[] | unde
 }
 
 /**
- * The channels as the sidebar and Home show them: one with a task waiting on the person waits as if its lead had asked.
+ * The channels as the sidebar and the Board show them: one with a task waiting on the person waits as if its lead had asked.
  * The same objects when nothing changes, so what draws them does not draw again.
  */
 export function withWaitingTasks(channels: Channel[], tasksById: Record<string, Task[]>): Channel[] {

@@ -5,7 +5,7 @@
 //! gives it. Agents know each other by handle alone. Nothing here says which CLI or model sits in a seat, so a worker
 //! cannot write for the reviewer it expects, and a reviewer cannot go easy on its own kind. Only the person sees that.
 
-use crate::model::{Agent, MessageKind, Role, Verdict, Waiting, LEAD, REVIEWER};
+use crate::model::{Agent, MessageKind, Role, SkillText, UmbraticSkill, Verdict, Waiting, LEAD, REVIEWER};
 
 /// What the lead replies, alone, when nothing it was told needs the person: it is not shown.
 pub const NOTHING: &str = "NOTHING";
@@ -40,7 +40,12 @@ pub struct LeadBrief<'a> {
     pub open_tasks: &'a [String],
     /// The conversation so far, bounded (`handoff::build_bounded_handoff`).
     pub recent: &'a str,
+    /// Umbratic's skills, by name.
+    pub skills: &'a [UmbraticSkill],
 }
+
+/// The most skills a lead's brief lists. Past them it says how many more there are.
+const MOST_LISTED_SKILLS: usize = 40;
 
 /// The seats a lead can hand work to, by handle, and whether a reviewer checks what they write.
 fn seats(team: &[Agent]) -> String {
@@ -61,7 +66,7 @@ fn seats(team: &[Agent]) -> String {
 /// What a channel's lead is told at the start of a session: its role, the channel, its Notes, the tasks still open
 /// and the conversation so far.
 pub fn lead_brief(brief: &LeadBrief) -> String {
-    let LeadBrief { person, channel, folder, team, notes, open_tasks, recent } = brief;
+    let LeadBrief { person, channel, folder, team, notes, open_tasks, recent, skills } = brief;
     let mut out = format!(
         "You are {LEAD}, the front desk of a team of coding agents in Umbratic. You work for {person} in the channel #{channel}, \
          on the folder {folder}. {person} talks only to you, and only what you write to them reaches them.\n\n\
@@ -73,11 +78,20 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          When a worker reports, check its result before you call `finish_task`, which brings a writing task's work in, applies it to {person}'s folder and says whether it passed.\n\n\
          Ask {person} only what you cannot decide yourself. Keep the channel's Notes current with `update_notes`: what {person} wants, \
          what was decided, what is under way. Your next session starts from them.\n\n\
+         Skills are Umbratic's instructions for recurring work, and any worker can follow them: name the ones a task needs in `start_task`'s `skills`, \
+         and read one with `read_skill`. When {person} asks you to remember how to do something, or you did a job that will come again, save how with `save_skill`.\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
         seats = seats(team),
     );
     let notes = notes.trim();
     out.push_str(&format!("\n\nNotes:\n{}", if notes.is_empty() { "(none yet)" } else { notes }));
+    if !skills.is_empty() {
+        let mut listed: Vec<String> = skills.iter().take(MOST_LISTED_SKILLS).map(|skill| format!("- {}: {}", skill.name, skill.description)).collect();
+        if skills.len() > MOST_LISTED_SKILLS {
+            listed.push(format!("- and {} more, which `read_skill` names", skills.len() - MOST_LISTED_SKILLS));
+        }
+        out.push_str(&format!("\n\nSkills:\n{}", listed.join("\n")));
+    }
     if !open_tasks.is_empty() {
         out.push_str(&format!("\n\nOpen tasks:\n{}", open_tasks.join("\n")));
     }
@@ -96,8 +110,9 @@ pub fn roster(agent: &Agent, team: &[Agent]) -> String {
     format!("The team changed. {}", seats(team))
 }
 
-/// What a worker is told at the start of its task: the task, what the channel's lead keeps in mind, and where it works.
-pub fn worker_brief(handle: &str, folder: &str, worktree: bool, writes: bool, notes: &str, prompt: &str) -> String {
+/// What a worker is told at the start of its task: the task, what the channel's lead keeps in mind, where it works,
+/// and the skills the lead gave it, under the task.
+pub fn worker_brief(handle: &str, folder: &str, worktree: bool, writes: bool, notes: &str, prompt: &str, skills: &[SkillText]) -> String {
     let place = if !writes {
         format!("You work in {folder}. Read and research without editing anything.")
     } else if worktree {
@@ -112,7 +127,8 @@ pub fn worker_brief(handle: &str, folder: &str, worktree: bool, writes: bool, no
          {notes}Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open. \
          Your report goes to {LEAD}. To ask {LEAD} something before you finish, start your reply with `QUESTION:` and what you ask.\n\n\
          Everyone on the team goes by their handle alone: do not write which model or product you are.\n\n\
-         Task:\n{prompt}"
+         Task:\n{prompt}{skills}",
+        skills = skills.iter().map(|skill| format!("\n\nFollow the skill {}:\n{}", skill.name, skill.body.trim())).collect::<String>(),
     )
 }
 
@@ -362,6 +378,25 @@ fn asks_person(body: &str) -> bool {
     false
 }
 
+/// The line of a reply that asks the person, as `asks_person` finds it: the last line over its choices, without its
+/// markdown or a `QUESTION:` label. What the Board shows of a lead's question.
+pub fn question_line(body: &str) -> String {
+    let dressing = |letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>');
+    let set_in = |line: &str| line.starts_with("  ") || line.starts_with('\t');
+    let choice = |line: &str| {
+        let line = line.trim_start();
+        let digits = line.find(|letter: char| !letter.is_ascii_digit()).unwrap_or(line.len());
+        let marker = if digits > 0 { line[digits..].strip_prefix(['.', ')']) } else { line.strip_prefix(['-', '*', '+']) };
+        marker.is_some_and(|after| after.starts_with([' ', '\t']))
+    };
+    let asking = body.lines().rev().find(|line| !line.trim().is_empty() && !set_in(line) && !choice(line)).unwrap_or_default();
+    let mut text = asking.trim_matches(dressing);
+    if text.get(..8).is_some_and(|word| word.eq_ignore_ascii_case("QUESTION")) {
+        text = text[8..].trim_start_matches(dressing).trim_start_matches(':').trim_matches(dressing);
+    }
+    text.chars().take(240).collect()
+}
+
 /// What the reviewer is given to check a finished task against: the task's request and the diff, never the lead's plan.
 pub fn completion_review_prompt(request: &str, diff_stat: &str, diff: &str, round: usize) -> String {
     let again = if round > 1 {
@@ -474,6 +509,7 @@ mod tests {
     fn agents_know_each_other_by_handle_alone() {
         let team = team();
         let open = ["- task 3 'Fix login': worker-1, working".to_owned()];
+        let skills = [UmbraticSkill { name: "weekly-update".to_owned(), description: "Write the weekly update.".to_owned(), updated_at: 1 }];
         let lead = lead_brief(&LeadBrief {
             person: "Carmine",
             channel: "general",
@@ -482,11 +518,12 @@ mod tests {
             notes: "Ships Fridays.",
             open_tasks: &open,
             recent: "Recent turns:\n- User: Fix the login.",
+            skills: &skills,
         });
         let read = [
             lead.clone(),
-            worker_brief("worker-1", "/work/project", true, true, "Ships Fridays.", "Build the parser."),
-            worker_brief("worker-2", "/work/project", false, false, "", "Read the docs."),
+            worker_brief("worker-1", "/work/project", true, true, "Ships Fridays.", "Build the parser.", &[]),
+            worker_brief("worker-2", "/work/project", false, false, "", "Read the docs.", &[]),
             reviewer_brief("/work/project"),
             completion_review_prompt("Add export.", " 1 file changed", "+pub fn export() {}", 2),
             completion_rework_prompt("Missing test.\nVERDICT: FAIL", "worker-1", &named_task("3", "Export")),
@@ -511,7 +548,9 @@ mod tests {
         assert!(lead.contains("Notes:\nShips Fridays."), "{lead}");
         assert!(lead.contains("Open tasks:\n- task 3 'Fix login': worker-1, working"), "{lead}");
         assert!(lead.contains("- User: Fix the login."), "{lead}");
-        for tool in ["start_task", "message_task", "finish_task", "stop_task", "update_notes"] {
+        assert!(lead.contains("Skills:\n- weekly-update: Write the weekly update."), "{lead}");
+        assert!(lead.contains("When Carmine asks you to remember how to do something"), "{lead}");
+        for tool in ["start_task", "message_task", "finish_task", "stop_task", "update_notes", "read_skill", "save_skill"] {
             assert!(lead.contains(tool), "`{tool}` is not in the lead's brief:\n{lead}");
         }
     }
@@ -561,8 +600,8 @@ mod tests {
     #[test]
     fn briefs_are_unhobbled() {
         let team = team();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", team: &team, notes: "", open_tasks: &[], recent: "" });
-        let worker = worker_brief("worker-1", "/work/wt", true, true, "", "Build it.");
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", team: &team, notes: "", open_tasks: &[], recent: "", skills: &[] });
+        let worker = worker_brief("worker-1", "/work/wt", true, true, "", "Build it.", &[]);
         let reviewer = reviewer_brief("/work");
         for text in [&lead, &worker, &reviewer] {
             for banned in ["temporary git worktrees", "temporary per-worker branches", "IMPORTANT", "MUST", "double-check", "(recommended)"] {
@@ -570,6 +609,7 @@ mod tests {
             }
         }
         assert!(lead.contains("Notes:\n(none yet)"), "{lead}");
+        assert!(!lead.contains("Skills:\n"), "{lead}");
         assert!(worker.contains("Commit nothing"), "{worker}");
         assert!(worker.contains("Your report goes to lead."), "{worker}");
         assert!(worker.ends_with("Task:\nBuild it."), "{worker}");
@@ -577,6 +617,31 @@ mod tests {
         assert!(reviewer.contains("unrequested refactors"), "{reviewer}");
         assert!(reviewer.contains("style preferences"), "{reviewer}");
         assert!(wake_prompt("x", "Carmine").ends_with("reply with only NOTHING."));
+    }
+
+    /// A worker given skills reads each one's instructions under its task; a lead's brief lists at most 40 skills.
+    #[test]
+    fn skills_go_under_the_task_and_into_the_leads_brief() {
+        let given = [SkillText { name: "triage-bug".to_owned(), description: "Triage a bug.".to_owned(), body: "Reproduce it first.\n".to_owned() }];
+        let worker = worker_brief("worker-1", "/work/wt", true, true, "", "Fix the crash.", &given);
+        assert!(worker.ends_with("Task:\nFix the crash.\n\nFollow the skill triage-bug:\nReproduce it first."), "{worker}");
+
+        let team = team();
+        let many: Vec<UmbraticSkill> =
+            (0..45).map(|n| UmbraticSkill { name: format!("skill-{n:02}"), description: format!("Does {n}."), updated_at: 0 }).collect();
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", team: &team, notes: "", open_tasks: &[], recent: "", skills: &many });
+        assert!(lead.contains("- skill-39: Does 39.\n- and 5 more, which `read_skill` names"), "{lead}");
+        assert!(!lead.contains("skill-40"), "{lead}");
+    }
+
+    /// The Board shows the line of a lead's reply that asks the person.
+    #[test]
+    fn the_question_line_is_read_from_the_reply() {
+        assert_eq!(question_line("@You We need your call.\n\nQUESTION: Should part six target prod or staging?\n- Staging\n- Production"),
+            "Should part six target prod or staging?");
+        assert_eq!(question_line("Done.\n\n**QUESTION:** Which date?\n1. Monday\n2) Friday\n"), "Which date?");
+        assert_eq!(question_line("I read it.\n\n**Should the export be CSV or JSON?**\n\n1. CSV\n2. JSON"), "Should the export be CSV or JSON?");
+        assert_eq!(question_line("Which database?\n- **SQLite**\n  One file.\n- **Postgres**\n  Several machines."), "Which database?");
     }
 
     #[test]

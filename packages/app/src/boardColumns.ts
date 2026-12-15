@@ -1,0 +1,89 @@
+import {formatDiffSummary} from './landing';
+import type {Channel, Task, TaskLanding} from './protocol';
+import {taskStatusLabel} from './tasks';
+
+/** How long a task that is over stays on the Board, and the most of them it shows. */
+export const DONE_DAYS = 7;
+export const DONE_MOST = 30;
+
+/** A card on the Board: a task, or a channel whose lead asked the person something. `at` is what its time says. */
+export type BoardCard =
+  | {kind: 'task'; key: string; task: Task; at: number}
+  | {kind: 'question'; key: string; channel: Channel; at: number};
+
+/** The Board's columns, in order. Scheduled work, when there is some, goes after Working. */
+export type BoardColumnId = 'needs' | 'working' | 'done';
+export type BoardColumn = {id: BoardColumnId; title: string; cards: BoardCard[]};
+
+const TITLES: Record<BoardColumnId, string> = {needs: 'Needs you', working: 'Working', done: 'Done'};
+
+/** A task waits on the person: its worker asked, or git would not take its changes. */
+export function taskNeedsPerson(task: Pick<Task, 'status' | 'landing'>): boolean {
+  return task.status === 'waiting' || task.landing?.status === 'blocked';
+}
+
+/**
+ * The Board's columns from every channel's tasks the interface knows and the channels as the engine says they are:
+ * what needs the person (newest first, a lead's question as a card of its own), what is at work (newest first), and
+ * what is over in the last `DONE_DAYS` days (newest first, at most `DONE_MOST`). Tasks of a channel that is gone, and
+ * DMs, are left out.
+ */
+export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now()): BoardColumn[] {
+  const live = new Set(channels.filter(channel => channel.kind === 'channel').map(channel => channel.id));
+  const needs: BoardCard[] = [], working: BoardCard[] = [], done: BoardCard[] = [];
+  const since = now - DONE_DAYS * 24 * 60 * 60 * 1000;
+  for (const [channelId, tasks] of Object.entries(tasksById)) {
+    if (!live.has(channelId) || !tasks) continue;
+    for (const task of tasks) {
+      const card = (at: number): BoardCard => ({kind: 'task', key: `${task.channelId}/${task.id}`, task, at});
+      if (taskNeedsPerson(task)) needs.push(card(task.updatedAt));
+      else if (task.status === 'working' || task.status === 'paused') working.push(card(task.createdAt));
+      else if (task.updatedAt >= since) done.push(card(task.updatedAt));
+    }
+  }
+  for (const channel of channels) {
+    if (channel.kind === 'channel' && channel.waiting === 'question') {
+      needs.push({kind: 'question', key: `${channel.id}/question`, channel, at: channel.repliedAt ?? channel.createdAt});
+    }
+  }
+  const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
+  return [
+    {id: 'needs', title: TITLES.needs, cards: needs.sort(newest)},
+    {id: 'working', title: TITLES.working, cards: working.sort(newest)},
+    {id: 'done', title: TITLES.done, cards: done.sort(newest).slice(0, DONE_MOST)},
+  ];
+}
+
+/** A column's header: "Needs you · 2", or its title alone while it is empty. */
+export function columnHeader(column: Pick<BoardColumn, 'title' | 'cards'>): string {
+  return column.cards.length ? `${column.title} · ${column.cards.length}` : column.title;
+}
+
+/** What a task's card says of where it stands, in the words its row in the chat uses: "Paused until 3:40 PM". */
+export function cardStatus(card: BoardCard, now = Date.now()): string {
+  return card.kind === 'question' ? 'Question' : taskStatusLabel(card.task, now);
+}
+
+/** What a card's title is: the task's, or the line of the lead's question that asks. */
+export function cardTitle(card: BoardCard): string {
+  return card.kind === 'question' ? card.channel.question || 'Question' : card.task.title;
+}
+
+/** What a landed task's card says it changed: "3 files · +17 −2", and "Not applied · …" while git would not take it. */
+export function cardChanges(landing: TaskLanding | null): string | null {
+  if (!landing) return null;
+  const counts = formatDiffSummary(landing.filesChanged, landing.insertions, landing.deletions);
+  return landing.status === 'blocked' ? `Not applied · ${counts}` : counts;
+}
+
+/** Tasks the Board was sent, put in with those the interface knows of each channel. */
+export function mergeTasks(known: Record<string, Task[]>, heard: Task[]): Record<string, Task[]> {
+  let out = known;
+  for (const task of heard) {
+    const list = out[task.channelId] ?? [];
+    const at = list.findIndex(item => item.id === task.id);
+    if (out === known) out = {...known};
+    out[task.channelId] = at >= 0 ? list.map(item => (item.id === task.id ? task : item)) : [...list, task];
+  }
+  return out;
+}

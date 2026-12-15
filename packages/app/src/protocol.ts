@@ -141,6 +141,13 @@ export type Skill = {
   kind?: 'skill' | 'command';
 };
 
+/** One of Umbratic's own skills: instructions for recurring work that any CLI follows, kept in `<data>/skills/<name>.md`.
+ * `name` is kebab-case and unique; `updatedAt` is when its file last changed, in milliseconds since 1970. */
+export type UmbraticSkill = {name: string; description: string; updatedAt: number};
+
+/** One of Umbratic's skills with its instructions, as its editor shows it. */
+export type SkillText = {name: string; description: string; body: string};
+
 /**
  * What a CLI has beyond its own tools, as the CLI itself lists it. Asked for at startup, every five hours, and on
  * manual refresh, and never written down: all of it lives in the CLI's own files.
@@ -278,6 +285,8 @@ export type Channel = {
    * `question` when the reply ends with a question and its choices, `stopped` when the run ended with an error.
    */
   waiting: 'question' | 'stopped' | null;
+  /** The line of the lead's reply that asks, while `waiting` is a question. */
+  question: string | null;
   /** When the lead last replied to the person, in milliseconds since 1970. */
   repliedAt: number | null;
   /** Live context usage of the lead's CLI session, kept in memory. */
@@ -364,8 +373,9 @@ export type Snapshot = {
  * - `error`: a turn that could not run or failed.
  */
 /** `moved`: a quiet line in a task's thread, its work moved to another CLI at a usage limit; its body is
- * `{"from": ProviderId, "to": ProviderId, "until": number | null}` (`until` in milliseconds since 1970). */
-export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error' | 'moved';
+ * `{"from": ProviderId, "to": ProviderId, "until": number | null}` (`until` in milliseconds since 1970).
+ * `skill`: a quiet line in the main chat, the lead saved one of Umbratic's skills; its body is the skill's name. */
+export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error' | 'moved' | 'skill';
 
 /** Who wrote a message, kept with it because a team can change later. */
 export type Author = {name: string; role: Role; provider: ProviderId; model: string};
@@ -527,8 +537,18 @@ export type Methods = {
   'browse': {params: {path?: string; files?: boolean}; result: Browse};
   /** Reads a file in a channel's folder, or in its team's worktree once it has one, for the in-app file viewer. */
   'files.read': {params: {channelId: string; path: string}; result: FileView};
-  /** Reads the markdown body of a single skill or command file on demand. */
+  /** Reads the markdown body of a single skill or command file of a CLI's own, on demand. */
   'skills.read': {params: {path: string}; result: string};
+  /** Umbratic's own skills, by name. */
+  'skills.list': {params: {}; result: UmbraticSkill[]};
+  'skills.get': {params: {name: string}; result: SkillText};
+  /** Keeps a skill: a new one, or with `previous` that one as it is now, renamed when `name` differs. A name another
+   * skill has is refused. Names are kebab-case, at most 64 characters; the body at most 20,000. */
+  'skills.save': {params: {name: string; description: string; body: string; previous?: string | null}; result: SkillText};
+  'skills.remove': {params: {name: string}; result: null};
+  /** What the Board shows: every channel's tasks that are not over, and those over in the last 7 days. The `task`
+   * event keeps it current. */
+  'board': {params: {}; result: {tasks: Task[]}};
   /** A channel in a folder on this computer, or with none in a scratch folder of its own. */
   'channels.create': {params: {name: string; folder?: string | null}; result: Channel};
   'channels.rename': {params: {id: string; name: string}; result: null};
@@ -601,8 +621,10 @@ export type Events = {
   step: Step;
   /** What a CLI lists now, asked behind its page. Not sent for a listing that a change has overtaken. */
   extensions: Extensions;
-  /** A task as it is now: started, changed status, or a new message in its thread. */
+  /** A task as it is now: started, changed status, or a new message in its thread. To every window. */
   task: Task;
+  /** Umbratic's skills as they are now, after one was saved or removed. */
+  skills: UmbraticSkill[];
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

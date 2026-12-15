@@ -18,7 +18,7 @@ import ExternalIcon from 'lucide-react-native/icons/external-link';
 import FileIcon from 'lucide-react-native/icons/file';
 import FolderIcon from 'lucide-react-native/icons/folder';
 import HashIcon from 'lucide-react-native/icons/hash';
-import HouseIcon from 'lucide-react-native/icons/house';
+import BoardIcon from 'lucide-react-native/icons/square-kanban';
 import PaperclipIcon from 'lucide-react-native/icons/paperclip';
 import PencilIcon from 'lucide-react-native/icons/pencil';
 import PlugIcon from 'lucide-react-native/icons/plug';
@@ -111,7 +111,7 @@ const icons = {
   chatDots: ChatDotsGlyph, chevronDown: ChevronDownIcon,
   chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
-  hash: HashIcon, home: HouseIcon, swap: SwapIcon,
+  hash: HashIcon, board: BoardIcon, swap: SwapIcon,
   mic: MicIcon, micOff: MicOffIcon,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
   notes: NotesIcon, paperclip: PaperclipIcon, pencil: PencilIcon,
