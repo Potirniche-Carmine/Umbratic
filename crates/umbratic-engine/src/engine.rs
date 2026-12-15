@@ -3101,11 +3101,14 @@ impl Engine {
         Ok(automation)
     }
 
-    /// The lead schedules work in its channel, with skills for its task. Says it back in words.
+    /// The lead schedules work in its channel, with skills for its task, and the channel shows a quiet line saying
+    /// so. Says it back in words.
     fn lead_schedules(&self, context: &Context, title: &str, prompt: &str, schedule: Value, skills: &[String]) -> Answer<String> {
         let schedule = automations::read(schedule)?;
         let skills: Vec<String> = self.task_skills(skills)?.into_iter().map(|skill| skill.name).collect();
         let automation = self.add_automation(&context.channel_id, title, prompt, schedule, skills)?;
+        let line = json!({"id": automation.id, "title": automation.title}).to_string();
+        self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Scheduled, true, &line, None, false);
         Ok(format!("Scheduled {}.", automations::line(&automation)))
     }
 
@@ -5887,38 +5890,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_settings_global_and_per_cli_persist() {
+    async fn browser_access_is_kept_for_each_cli() {
         let scratch = tempfile::tempdir().unwrap();
         let data = scratch.path().join("data");
         let engine = Engine::start(&data, false).unwrap();
         engine.ready().await;
 
         let initial = engine.call("snapshot", &json!({})).await.unwrap();
-        assert_eq!(
-            initial["settings"]["browser"],
-            json!({"enabled": false, "claude": true, "codex": true, "antigravity": true, "grok": true, "opencode": true})
-        );
+        assert_eq!(initial["settings"]["browser"], json!({"claude": false, "codex": false, "antigravity": false, "grok": false, "opencode": false}));
         assert!(!data.join("playwright-mcp.json").exists());
 
-        // Enabling browser access globally writes playwright-mcp.json inside the data folder.
-        let enabled = engine.call("settings.set", &json!({"browser": {"enabled": true}})).await.unwrap();
-        assert_eq!(
-            enabled["browser"],
-            json!({"enabled": true, "claude": true, "codex": true, "antigravity": true, "grok": true, "opencode": true})
-        );
+        // Turning it on for Claude Code writes playwright-mcp.json inside the data folder.
+        let one = engine.call("settings.set", &json!({"browser": {"claude": true}})).await.unwrap();
+        assert_eq!(one["browser"], json!({"claude": true, "codex": false, "antigravity": false, "grok": false, "opencode": false}));
         assert!(data.join("playwright-mcp.json").is_file());
 
-        // Individual CLI switches persist independently and survive toggling global off and back on.
-        let partial = engine.call("settings.set", &json!({"browser": {"codex": false, "grok": false}})).await.unwrap();
-        assert_eq!(
-            partial["browser"],
-            json!({"enabled": true, "claude": true, "codex": false, "antigravity": true, "grok": false, "opencode": true})
-        );
-        let disabled = engine.call("settings.set", &json!({"browser": {"enabled": false}})).await.unwrap();
-        assert_eq!(
-            disabled["browser"],
-            json!({"enabled": false, "claude": true, "codex": false, "antigravity": true, "grok": false, "opencode": true})
-        );
+        // Each CLI's switch is its own: changing some leaves the others as they are.
+        let more = engine.call("settings.set", &json!({"browser": {"codex": true, "grok": true}})).await.unwrap();
+        assert_eq!(more["browser"], json!({"claude": true, "codex": true, "antigravity": false, "grok": true, "opencode": false}));
+        let less = engine.call("settings.set", &json!({"browser": {"claude": false}})).await.unwrap();
+        assert_eq!(less["browser"], json!({"claude": false, "codex": true, "antigravity": false, "grok": true, "opencode": false}));
+
+        // The switches are as they were left after Umbratic starts again.
+        drop(engine);
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+        let restarted = engine.call("snapshot", &json!({})).await.unwrap();
+        assert_eq!(restarted["settings"]["browser"], json!({"claude": false, "codex": true, "antigravity": false, "grok": true, "opencode": false}));
     }
 
     #[tokio::test]
@@ -6091,6 +6089,11 @@ mod tests {
         assert!(said.ends_with("at 9:00 AM, with the skills weekly-update."), "{said}");
         let kept = engine.store.automations().unwrap().remove(0);
         assert_eq!((kept.channel_id.as_str(), kept.skills.as_slice(), kept.last_run, kept.paused), (id.as_str(), ["weekly-update".to_owned()].as_slice(), None, false));
+        // The channel shows a quiet line saying so, which is no reply to read.
+        let line = engine.store.messages(&id).unwrap().pop().unwrap();
+        assert_eq!((line.kind, line.main, line.from.as_str()), (MessageKind::Scheduled, true, LEAD));
+        assert_eq!(serde_json::from_str::<Value>(&line.body).unwrap(), json!({"id": kept.id, "title": "Weekly update"}));
+        assert_eq!(engine.store.channel(&id).unwrap().unread, 0);
         assert!(kept.next_run > start && kept.next_run <= start + 7 * 86_400_000);
         let listed = engine.lead_lists_schedules(&context).unwrap();
         assert!(listed.starts_with(&format!("- {} 'Weekly update': Fridays at 9:00 AM", kept.id)), "{listed}");

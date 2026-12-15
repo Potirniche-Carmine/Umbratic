@@ -307,7 +307,6 @@ export type Theme = 'system' | 'light' | 'dark';
 
 /** Browser access through Playwright MCP: globally and for each CLI individually. */
 export type BrowserSettings = {
-  enabled: boolean;
   claude: boolean;
   codex: boolean;
   antigravity: boolean;
@@ -378,7 +377,7 @@ export type Snapshot = {
  * `skill`: a quiet line in the main chat, the lead saved one of Umbratic's skills; its body is the skill's name.
  * `automation`: an automation's run, in the main chat from `automation` to the lead; its body is
  * `{"id": string, "title": string, "prompt": string, "skills": string[]}`. */
-export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error' | 'moved' | 'skill' | 'automation';
+export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error' | 'moved' | 'skill' | 'automation' | 'scheduled';
 
 /** When an automation runs. Times of day are local to the computer, "09:00"; days are 'mon' … 'sun'; `every` is at
  * least 60 minutes. */

@@ -14,7 +14,7 @@ export type EngineProps = {url: string; key: string; theme?: Theme};
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
-  sidebarWidth: null, keepAwake: false, browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true, opencode: true},
+  sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [],
 };
 
@@ -126,7 +126,7 @@ function sameSettings(a: Settings, b: Settings): boolean {
     return false;
   }
   const ab = a.browser, bb = b.browser;
-  if (ab.enabled !== bb.enabled || ab.claude !== bb.claude || ab.codex !== bb.codex
+  if (ab.claude !== bb.claude || ab.codex !== bb.codex
     || ab.antigravity !== bb.antigravity || ab.grok !== bb.grok || ab.opencode !== bb.opencode) {
     return false;
   }

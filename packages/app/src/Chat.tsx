@@ -13,9 +13,9 @@ import {useViewport} from './Portal';
 import {isControlClick, measure, type Rect} from './Menu';
 import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
-import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
+import type {Activity, Agent, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
 import {chosen, groupRuns, modelStarts, names, question, recommended, took, type Choice, type Run} from './runs';
-import {automationRun} from './schedules';
+import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
 import {agentModelName, authorModelName, roleLabel} from './team';
@@ -441,7 +441,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
 });
 
 /** One quiet line under the message that set the team to work, with its node on the line down from the face. It
- * opens what it is about. */
+ * opens what it is about; its chevron, shown on hover, always keeps its room so the words never reflow. */
 const Line = memo(function Line({text, live, paused, onPress}: {text: string; live?: boolean; paused?: boolean; onPress?: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   return <Hoverable accessibilityRole={onPress ? 'button' : 'text'} accessibilityLabel={onPress ? `${text}. Open the details` : text} disabled={!onPress} onPress={onPress}
@@ -453,7 +453,7 @@ const Line = memo(function Line({text, live, paused, onPress}: {text: string; li
         </View>
         : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>}
       <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && !!onPress && {color: colors.text}]}>{text}</Text>
-      {hovered && onPress ? <Icon name="chevronRight" color={colors.muted} size={13} /> : null}
+      {onPress ? <View style={!hovered && styles.unseen}><Icon name="chevronRight" color={colors.muted} size={13} /></View> : null}
     </>}
   </Hoverable>;
 });
@@ -533,7 +533,8 @@ const Work = memo(function Work({channelId, runId, ms, live, activity, agents, p
 type Block =
   | {type: 'message'; key: string; message: Message; head: boolean; runId: string; asked: AskedQuestion; answer: string | null}
   | {type: 'steps'; key: string; runId: string; live: boolean; ms: number}
-  | {type: 'skill'; key: string; runId: string; name: string};
+  | {type: 'skill'; key: string; runId: string; name: string}
+  | {type: 'scheduled'; key: string; runId: string; id: string; title: string};
 
 /** What belongs together: a request and the answer, and after an answer that asked the person something, what they
  * chose and what came of that. */
@@ -546,7 +547,7 @@ const NO_TASKS: Task[] = [];
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenTask, onOpenFile, onOpenSkill, onReadImage}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenTask, onOpenFile, onOpenSkill, automations, onOpenAutomation, onReadImage}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -559,6 +560,9 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
   /** Opens one of Umbratic's skills, from the line saying the lead saved it. */
   onOpenSkill?: (name: string) => void;
+  /** The automations there are, for the line saying the lead made one, which opens it. */
+  automations?: Automation[];
+  onOpenAutomation?: (automation: Automation) => void;
 }) {
   const styles = useStyles();
   const viewport = useViewport();
@@ -615,6 +619,12 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
         // A skill the lead saved is a quiet line, not a reply: what comes after it answers what came before.
         if (message.kind === 'skill') {
           blocks.push({type: 'skill', key: message.id, runId: run.id, name: message.body});
+          continue;
+        }
+        // So is an automation the lead made.
+        const made = scheduledBy(message);
+        if (made) {
+          blocks.push({type: 'scheduled', key: message.id, runId: run.id, ...made});
           continue;
         }
         if (before && message.from === 'user' && (blocks[blocks.length - 1] === before || (asked && !blocks.length))) before.answer = message.body;
@@ -718,6 +728,12 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
               <Line text={`Saved skill ${block.name}`} onPress={onOpenSkill ? () => onOpenSkill(block.name) : undefined} />
             </View>;
           }
+          if (block.type === 'scheduled') {
+            const automation = automations?.find(item => item.id === block.id);
+            return <View key={block.key} style={styles.steps}>
+              <Line text={scheduledLine(block.title, automation)} onPress={automation && onOpenAutomation ? () => onOpenAutomation(automation) : undefined} />
+            </View>;
+          }
           if (direct) {
             return <Work key={block.key} channelId={channelId} runId={block.runId} ms={block.ms} live={block.live} activity={activity} agents={agents}
               providers={providers} paused={paused} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
@@ -796,6 +812,7 @@ const useStyles = themed(colors => StyleSheet.create({
   nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},
   stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveText: {color: colors.secondary},
+  unseen: {opacity: 0},
   // A lead message's tasks, Slack-style: one quiet row each, under its words.
   taskRows: {marginTop: 6, marginLeft: -8, gap: 2, maxWidth: 720},
   // Under the task's name: past its padding, its face and the space after it.
@@ -808,7 +825,8 @@ const useStyles = themed(colors => StyleSheet.create({
   taskReplies: {fontSize: 12.5, lineHeight: 18, fontWeight: '500', flexShrink: 0},
   taskStatus: {flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0},
   taskStatusText: {fontSize: 12.5, lineHeight: 18, color: colors.muted},
-  taskTime: {fontSize: 12, lineHeight: 18, color: colors.faint, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 22, textAlign: 'right'},
+  // Room for the widest of now, 59m, 23h: a task that changes keeps its row's words in place.
+  taskTime: {fontSize: 12, lineHeight: 18, color: colors.faint, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 28, textAlign: 'right'},
   landingWrap: {marginLeft: GUTTER, marginTop: 14, maxWidth: 620},
   landingHead: {flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 10, rowGap: 2},
   landingSummary: {fontSize: 12.5, lineHeight: 18, color: colors.muted},

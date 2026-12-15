@@ -13,7 +13,7 @@ import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
 import type {Extensions, FileView, Provider, ProviderId, Seat, Settings, SkillText, Theme, UmbraticSkill} from './protocol';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
-import {formatCopyIgnored, parseCopyIgnored} from './settings';
+import {anyBrowser, everyBrowser, formatCopyIgnored, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
@@ -129,6 +129,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   let body: ReactNode = null;
   if (section === 'general') {
     const displayName = settings.userName.trim();
+    const browserOn = anyBrowser(settings.browser);
     body = <>
       <Group>
         <Row label="Your name" caption="Shown on your messages and at the foot of the sidebar.">
@@ -180,7 +181,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           }} />
         </Row> : null}
         <Row label="Browser access" caption="Let coding agents browse web pages with Playwright."
-          below={settings.browser.enabled ? <View style={styles.browserList}>
+          below={browserOn ? <View style={styles.browserList}>
             {providerList.map((item, index) => (
               <View key={item.id} style={[styles.browserRow, index === providerList.length - 1 && styles.rowLast]}>
                 <Avatar provider={item.id} size={18} />
@@ -190,7 +191,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
               </View>
             ))}
           </View> : undefined}>
-          <Switch label="Browser access" value={settings.browser.enabled} onChange={enabled => onSet({browser: {...settings.browser, enabled}})} />
+          <Switch label="Browser access" value={browserOn} onChange={on => onSet({browser: everyBrowser(on)})} />
         </Row>
         <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it.">
           <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
@@ -209,16 +210,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       ? <SkillEditor key={editing} name={editing} actions={skillActions} onDone={onSkill} onError={setRefused} />
       : <SkillList skills={skills} onOpen={onSkill} />;
   } else if (opened) {
-    const browserOn = settings.browser.enabled && settings.browser[opened.id];
-    const toggleProviderBrowser = (next: boolean) => {
-      if (settings.browser.enabled) {
-        onSet({browser: {...settings.browser, [opened.id]: next}});
-      } else if (next) {
-        onSet({browser: {enabled: true, claude: false, codex: false, antigravity: false, grok: false, opencode: false, [opened.id]: true}});
-      }
-    };
     body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
-      browserEnabled={browserOn} onToggleBrowser={toggleProviderBrowser}
+      browserEnabled={settings.browser[opened.id]} onToggleBrowser={on => onSet({browser: {...settings.browser, [opened.id]: on}})}
       onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />;
   } else if (section === 'connections') {
     body = <>
@@ -266,7 +259,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       {SECTION_LABELS.map(item => <Hoverable key={item.id} accessibilityRole="tab" accessibilityLabel={item.label} accessibilityState={{selected: item.id === section}}
         onPress={() => choose(item.id)}
         style={({hovered}) => [styles.navRow, (item.id === section || hovered) && {backgroundColor: item.id === section ? colors.menuSelected : colors.fill}]}>
-        <Text selectable={false} style={[styles.navText, item.id === section && styles.navTextOn]}>{item.label}</Text>
+        <Text selectable={false} style={styles.navText}>{item.label}</Text>
       </Hoverable>)}
     </View>
     <ScrollView ref={scrollRef} {...noFocusRing} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
@@ -431,13 +424,20 @@ const ShortcutRow = memo(function ShortcutRow({item, chord, isChanged, active, r
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const fixedChords = item.fixed ? chordsOf(item.id, {}) : null;
+  const pressing = <Text selectable={false} numberOfLines={1} style={styles.press}>Press a chord…</Text>;
+  const current = chord ? <Keycaps chord={chord} /> : <Text selectable={false} style={styles.off}>Off</Text>;
   const caps = fixedChords
     ? <View style={styles.capsRow}><Keycaps chord={fixedChords[0]} /><Text style={styles.through}>to</Text><Keycaps chord={fixedChords[8]} /></View>
     : <Hoverable accessibilityRole="button" accessibilityLabel={active ? `Press a chord for ${item.label}` : `Change the shortcut for ${item.label}`}
       accessibilityState={{selected: active}} onPress={() => onRecord(active ? null : item.id)}
       style={({hovered}) => [styles.record, hovered && {backgroundColor: colors.fill}, active && styles.recording]}>
-      {active ? <Text selectable={false} style={styles.press}>Press a chord…</Text>
-        : chord ? <Keycaps chord={chord} /> : <Text selectable={false} style={styles.off}>Off</Text>}
+      {/* The keycaps and Press a chord… each keep room for the other, so the button keeps its width while it records. */}
+      <View style={active ? styles.recordCenter : styles.recordEnd}>
+        <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.recordWidth}>
+          {active ? current : pressing}
+        </View>
+        {active ? pressing : current}
+      </View>
     </Hoverable>;
   return <Row label={item.label} last={last}>
     <View style={styles.shortcutRight}>
@@ -501,7 +501,6 @@ const useStyles = themed(colors => StyleSheet.create({
   navTitle: {fontSize: 12, fontWeight: '500', letterSpacing: 0.6, color: colors.muted, marginLeft: 10, marginTop: 18, marginBottom: 6},
   navRow: {height: 32, borderRadius: 7, justifyContent: 'center', paddingHorizontal: 10, marginBottom: 1},
   navText: {fontSize: 14, color: colors.text},
-  navTextOn: {fontWeight: '500'},
   main: {flex: 1},
   mainContent: {paddingHorizontal: 40, paddingTop: 28, paddingBottom: 48},
   column: {width: '100%', maxWidth: 640},
@@ -546,6 +545,9 @@ const useStyles = themed(colors => StyleSheet.create({
   record: {minWidth: 128, height: 30, borderRadius: 8, paddingHorizontal: 6, alignItems: 'flex-end', justifyContent: 'center',
     borderWidth: StyleSheet.hairlineWidth, borderColor: 'transparent'},
   recording: {borderColor: colors.text, backgroundColor: colors.fill, alignItems: 'center'},
+  recordEnd: {alignItems: 'flex-end'},
+  recordCenter: {alignItems: 'center'},
+  recordWidth: {height: 0, overflow: 'hidden', opacity: 0},
   press: {fontSize: 13, color: colors.text},
   off: {fontSize: 13, color: colors.muted, paddingRight: 4},
   fixedCaps: {minWidth: 128, paddingHorizontal: 6, alignItems: 'flex-end'},

@@ -77,7 +77,7 @@ const useStyles = themed(colors => StyleSheet.create({
   groupTitle: {fontSize: 11.5, fontWeight: '600', color: colors.muted, flexShrink: 1},
   row: {height: 32, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 8, borderRadius: 7},
   name: {flex: 1, minWidth: 0, fontSize: 13, color: colors.secondary},
-  nameCurrent: {color: colors.text, fontWeight: '500'},
+  nameCurrent: {color: colors.text},
   mark: {fontSize: 10.5, fontWeight: '500', color: colors.tagText, backgroundColor: colors.tag, borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1, overflow: 'hidden'},
   time: {fontSize: 11.5, color: colors.faint, fontVariant: ['tabular-nums']},
 }));

@@ -2,7 +2,7 @@ import React, {memo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {ContextRing} from './ContextRing';
-import {Hoverable, Segmented, Tip} from './controls';
+import {Hoverable, Segmented, SteadyText, Tip} from './controls';
 import {folderName} from './dms';
 import {hoverProps} from './host';
 import {Icon, type IconName} from './Icon';
@@ -17,8 +17,10 @@ export const HEADER_HEIGHT = 52;
 const WORKSPACES = [{id: 'local' as const, label: 'Local'}, {id: 'worktree' as const, label: 'Worktree'}];
 
 /** A quiet pill in the header: an icon and a word, pressable or only shown. */
-function Chip({icon, label, menu, selected, accessibilityLabel, onPress}: {
+function Chip({icon, label, labels, menu, selected, accessibilityLabel, onPress}: {
   icon?: IconName; label: string; menu?: boolean; selected?: boolean; accessibilityLabel?: string; onPress?: () => void;
+  /** Every label it can show, for a chip as wide as the widest whichever is shown. */
+  labels?: string[];
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -33,7 +35,8 @@ function Chip({icon, label, menu, selected, accessibilityLabel, onPress}: {
     style={({hovered, pressed}) => [styles.chip, selected ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
     {({hovered}) => <>
       {icon ? <Icon name={icon} color={hovered || selected ? colors.text : colors.muted} size={13} /> : null}
-      <Text selectable={false} numberOfLines={1} style={[styles.chipText, (hovered || selected) && {color: colors.text}]}>{label}</Text>
+      {labels ? <SteadyText text={label} labels={labels} start style={[styles.chipText, (hovered || selected) && {color: colors.text}]} boxStyle={styles.steady} />
+        : <Text selectable={false} numberOfLines={1} style={[styles.chipText, (hovered || selected) && {color: colors.text}]}>{label}</Text>}
       {menu ? <Icon name="chevronDown" color={hovered ? colors.text : colors.muted} size={12} /> : null}
     </>}
   </Hoverable>;
@@ -75,7 +78,7 @@ function EffortMenu({seat, efforts, onPick}: {seat: Seat; efforts: string[]; onP
   const ref = useRef<View>(null);
   const [anchor, setAnchor] = useState<Rect | null>(null);
   return <View ref={ref} collapsable={false}>
-    <Chip label={effortLabel(seat.effort)} menu accessibilityLabel={`Effort: ${effortLabel(seat.effort)}`}
+    <Chip label={effortLabel(seat.effort)} labels={[DEFAULT, ...efforts].map(effortLabel)} menu accessibilityLabel={`Effort: ${effortLabel(seat.effort)}`}
       onPress={() => { measure(ref).then(setAnchor); }} />
     {anchor ? <Popover anchor={anchor} width={180} offset={6} label="Effort" onClose={() => setAnchor(null)}>
       {[DEFAULT, ...efforts].map(effort => <MenuRow key={effort} label={effortLabel(effort)} selected={seat.effort === effort}
@@ -137,6 +140,7 @@ const useStyles = themed(colors => StyleSheet.create({
   badge: {position: 'absolute', right: -6, bottom: -5},
   chip: {height: 26, flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 8, borderRadius: 7, flexShrink: 1, minWidth: 0},
   chipText: {fontSize: 12.5, color: colors.secondary, flexShrink: 1},
+  steady: {flexShrink: 1, minWidth: 0},
   workspace: {width: 150, height: 26},
   space: {flex: 1, minWidth: 8},
   toggle: {width: 30, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},

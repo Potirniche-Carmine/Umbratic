@@ -111,6 +111,7 @@ const useStyles = themed(colors => StyleSheet.create({
   chip: {height: 22, paddingHorizontal: 8, borderRadius: 11, justifyContent: 'center'},
   chipOn: {backgroundColor: colors.menuSelected},
   chipText: {fontSize: 12, color: colors.secondary},
-  chipTextOn: {color: colors.text, fontWeight: '500'},
+  // The same weight as the others: a chip that turns on keeps its width and its neighbours their places.
+  chipTextOn: {color: colors.text},
   chipRule: {width: StyleSheet.hairlineWidth, height: 14, marginHorizontal: 3, backgroundColor: colors.menuBorder},
 }));

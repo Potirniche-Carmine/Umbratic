@@ -476,13 +476,11 @@ pub enum Theme {
     Dark,
 }
 
-/// Browser access through Playwright MCP: a global switch plus per-CLI switches.
-/// Defaults to off globally while keeping every CLI opted in so enabling the global switch activates all CLIs
-/// immediately without losing per-CLI choices when toggled off.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Browser access through Playwright MCP, a switch for each CLI. Every CLI starts without it; the switch in
+/// Settings › General turns it on or off for all of them at once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BrowserSettings {
-    pub enabled: bool,
     pub claude: bool,
     pub codex: bool,
     pub antigravity: bool,
@@ -490,14 +488,8 @@ pub struct BrowserSettings {
     pub opencode: bool,
 }
 
-impl Default for BrowserSettings {
-    fn default() -> Self {
-        Self { enabled: false, claude: true, codex: true, antigravity: true, grok: true, opencode: true }
-    }
-}
-
 impl BrowserSettings {
-    pub fn provider_enabled(&self, id: ProviderId) -> bool {
+    pub fn active_for(&self, id: ProviderId) -> bool {
         match id {
             ProviderId::Claude => self.claude,
             ProviderId::Codex => self.codex,
@@ -505,10 +497,6 @@ impl BrowserSettings {
             ProviderId::Grok => self.grok,
             ProviderId::OpenCode => self.opencode,
         }
-    }
-
-    pub fn active_for(&self, id: ProviderId) -> bool {
-        self.enabled && self.provider_enabled(id)
     }
 }
 
@@ -654,6 +642,8 @@ pub enum MessageKind {
     /// An automation's run, in the main chat from `automation` to the lead. Its body is
     /// `{"id": string, "title": string, "prompt": string, "skills": string[]}`.
     Automation,
+    /// A quiet line in the main chat: the lead made an automation. Its body is `{"id": string, "title": string}`.
+    Scheduled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

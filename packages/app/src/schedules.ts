@@ -73,6 +73,23 @@ export function automationRun(message: Pick<Message, 'kind' | 'body'>): Automati
   }
 }
 
+/** The automation a `scheduled` line says the lead made, by id and title, or null for any other message. */
+export function scheduledBy(message: Pick<Message, 'kind' | 'body'>): {id: string; title: string} | null {
+  if (message.kind !== 'scheduled') return null;
+  try {
+    const made = JSON.parse(message.body) as {id?: string; title?: string};
+    return {id: made.id ?? '', title: made.title || 'Automation'};
+  } catch {
+    return {id: '', title: 'Automation'};
+  }
+}
+
+/** The quiet line in the chat when the lead made an automation: "Scheduled Weekly update · Fridays at 7:00 PM", or
+ * only its title once it is gone. */
+export function scheduledLine(title: string, automation: Automation | undefined): string {
+  return automation ? `Scheduled ${automation.title} · ${scheduleWords(automation.schedule)}` : `Scheduled ${title}`;
+}
+
 /** What the editor's schedule picker holds, as typed. */
 export type ScheduleForm = {
   kind: Schedule['kind'];

@@ -4,7 +4,7 @@ import Svg, {Path} from 'react-native-svg';
 import {CircleDot} from './Avatar';
 import {mono} from './colors';
 import {themed, useTheme} from './theme';
-import {AnimatedChevron, Button, CommandBox, Hoverable} from './controls';
+import {AnimatedChevron, Button, CommandBox, Hoverable, SteadyText} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
 import {copyText, noFocusRing, openLink} from './host';
 import {Icon} from './Icon';
@@ -91,7 +91,7 @@ export function RefreshButton({onRefresh, disabled, quiet, label = 'Refresh', ac
       style,
     ]}>
     <Spin active={refreshing}><Icon name="refresh" color={colors.text} size={14} /></Spin>
-    <Text selectable={false} numberOfLines={1} style={styles.refreshLabel}>{text}</Text>
+    <SteadyText text={text} labels={[label, 'Refreshing…', `${label} (${Math.ceil(REFRESH_COOLDOWN_MS / 1000)}s)`]} style={styles.refreshLabel} />
   </Hoverable>;
 }
 

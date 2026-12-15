@@ -80,7 +80,7 @@ function BarButton({icon, label, tip, active, disabled, size = 16, onPress}: {
 
 /**
  * Compact top bar: left sidebar toggle, back/forward history, quick search, a short breadcrumb, the draggable empty
- * span, and notices.
+ * span, and notices. Where there is no sidebar to toggle, as in Settings, its place stays empty so nothing beside it moves.
  */
 export const TitleBar = memo(function TitleBar({
   crumbs, notice, update, onUpdate,
@@ -100,7 +100,8 @@ export const TitleBar = memo(function TitleBar({
   return <View style={styles.bar}>
     {hasNav ? <View style={styles.leftControls}>
       {onToggleSidebar ? <BarButton icon={sidebarOpen ? 'panelLeftOpen' : 'panelLeft'} label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-        tip={sidebarTip ?? (sidebarOpen ? 'Hide sidebar' : 'Show sidebar')} active={sidebarOpen} onPress={onToggleSidebar} /> : null}
+        tip={sidebarTip ?? (sidebarOpen ? 'Hide sidebar' : 'Show sidebar')} active={sidebarOpen} onPress={onToggleSidebar} />
+        : <View style={styles.barButton} />}
       {onBack ? <BarButton icon="arrowLeft" label="Back" tip="Back" disabled={!canBack} onPress={onBack} /> : null}
       {onForward ? <BarButton icon="arrowRight" label="Forward" tip="Forward" disabled={!canForward} onPress={onForward} /> : null}
       {onSearch ? <BarButton icon="search" label="Jump to a channel" tip={searchTip ?? 'Jump to a channel'} onPress={onSearch} /> : null}

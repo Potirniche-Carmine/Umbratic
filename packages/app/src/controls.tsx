@@ -1,5 +1,5 @@
 import React, {forwardRef, useEffect, useRef, useState, type ReactNode} from 'react';
-import {Animated, Pressable, StyleSheet, Text, View, type LayoutChangeEvent, type PressableProps, type StyleProp, type ViewStyle} from 'react-native';
+import {Animated, Pressable, StyleSheet, Text, View, type LayoutChangeEvent, type PressableProps, type StyleProp, type TextStyle, type ViewStyle} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {CircleFill} from './Avatar';
 import {mono} from './colors';
@@ -92,10 +92,34 @@ export function useDoublePress(handler: () => void): () => void {
   }).current;
 }
 
+/**
+ * A word that changes in place, as Copy turns to Copied or Refresh to Refreshing…, kept as wide as the widest of
+ * `labels` so nothing beside it moves. The others are laid out unseen, at no height, only for their width.
+ */
+export function SteadyText({text, labels, start, style, boxStyle}: {
+  text: string; labels: string[]; style?: StyleProp<TextStyle>; boxStyle?: StyleProp<ViewStyle>;
+  /** At the start of that width, as a menu's choice; else in its middle. */
+  start?: boolean;
+}) {
+  return <View style={boxStyle}>
+    <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={steady.widths}>
+      {labels.map((label, index) => <Text key={index} selectable={false} numberOfLines={1} style={style}>{label}</Text>)}
+    </View>
+    <Text selectable={false} numberOfLines={1} style={[style, !start && steady.middle]}>{text}</Text>
+  </View>;
+}
+
+const steady = StyleSheet.create({
+  widths: {height: 0, overflow: 'hidden', opacity: 0},
+  middle: {textAlign: 'center'},
+});
+
 /** A button with a word on it. `primary` is black with white text, as the send button; `quiet` has no fill. */
-export function Button({label, onPress, primary, quiet, danger, disabled, icon, style, accessibilityLabel}: {
+export function Button({label, labels, onPress, primary, quiet, danger, disabled, icon, style, accessibilityLabel}: {
   label: string; onPress: () => void; primary?: boolean; quiet?: boolean; danger?: boolean; disabled?: boolean;
   icon?: IconName; style?: StyleProp<ViewStyle>; accessibilityLabel?: string;
+  /** Every label it shows in turn, for a button that keeps the width of the widest. */
+  labels?: string[];
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const text = primary ? colors.onInk : danger ? colors.danger : colors.text;
@@ -104,7 +128,8 @@ export function Button({label, onPress, primary, quiet, danger, disabled, icon, 
       hovered && !disabled && (primary ? {opacity: 0.88} : {backgroundColor: colors.fill}),
       pressed && !disabled && {opacity: 0.8}, disabled && styles.disabled, style]}>
     {icon && <Icon name={icon} color={text} size={14} />}
-    <Text selectable={false} numberOfLines={1} style={[styles.label, {color: text}]}>{label}</Text>
+    {labels ? <SteadyText text={label} labels={labels} style={[styles.label, {color: text}]} />
+      : <Text selectable={false} numberOfLines={1} style={[styles.label, {color: text}]}>{label}</Text>}
   </Hoverable>;
 }
 
@@ -157,6 +182,8 @@ export function Switch({label, value, disabled, onChange}: {label: string; value
   </Hoverable>;
 }
 
+const COPY_LABELS = ['Copy', 'Copied'];
+
 /** Text in a monospace box with a Copy button: a command to run in a terminal. */
 export function CommandBox({command, onCopy, label}: {command: string; onCopy: () => void; label?: string}) {
   const styles = useStyles();
@@ -171,7 +198,7 @@ export function CommandBox({command, onCopy, label}: {command: string; onCopy: (
   };
   return <View style={styles.command}>
     <Text selectable {...noFocusRing} style={styles.commandText}>{command}</Text>
-    <Button label={copied ? 'Copied' : 'Copy'} icon={copied ? 'check' : 'copy'} quiet onPress={copy} accessibilityLabel={`Copy ${label ?? command}`} style={styles.copy} />
+    <Button label={copied ? 'Copied' : 'Copy'} labels={COPY_LABELS} icon={copied ? 'check' : 'copy'} quiet onPress={copy} accessibilityLabel={`Copy ${label ?? command}`} style={styles.copy} />
   </View>;
 }
 
@@ -198,7 +225,7 @@ const useStyles = themed(colors => StyleSheet.create({
   thumb: {position: 'absolute', top: 2, height: 26, borderRadius: 6, backgroundColor: colors.raised,
     shadowColor: colors.shadow, shadowOpacity: 0.08, shadowRadius: 2, shadowOffset: {width: 0, height: 1}},
   segmentText: {fontSize: 12.5, color: colors.secondary},
-  segmentTextOn: {color: colors.text, fontWeight: '500'},
+  segmentTextOn: {color: colors.text},
   tip: {position: 'absolute', width: 220, alignItems: 'center'},
   tipText: {fontSize: 12, color: colors.onInk, backgroundColor: colors.ink, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4, overflow: 'hidden'},
 }));

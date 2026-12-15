@@ -246,6 +246,7 @@ fn message_kind_str(kind: MessageKind) -> &'static str {
         MessageKind::Moved => "moved",
         MessageKind::Skill => "skill",
         MessageKind::Automation => "automation",
+        MessageKind::Scheduled => "scheduled",
     }
 }
 
@@ -258,6 +259,7 @@ fn message_kind_from_str(text: &str) -> MessageKind {
         "moved" => MessageKind::Moved,
         "skill" => MessageKind::Skill,
         "automation" => MessageKind::Automation,
+        "scheduled" => MessageKind::Scheduled,
         _ => MessageKind::Message,
     }
 }
@@ -1299,7 +1301,7 @@ impl Store {
         let at = now();
         // A quiet line in the main chat, as a skill saved, is not a reply: the person has nothing new to read or answer.
         // Nor is an automation's run, which asks the lead as the person would.
-        let reply = draft.main && !matches!(draft.kind, MessageKind::Skill | MessageKind::Automation);
+        let reply = draft.main && !matches!(draft.kind, MessageKind::Skill | MessageKind::Automation | MessageKind::Scheduled);
         let next_waiting = if reply && draft.from != "user" {
             team::waiting(draft.kind, draft.body)
         } else {

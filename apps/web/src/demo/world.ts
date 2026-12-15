@@ -271,8 +271,9 @@ const patch = (path: string, ...lines: string[]) => [`diff --git a/${path} b/${p
 const changed = (...files: string[]): Changes => ({diff: `${files.join('\n')}\n`});
 
 /** What happened before the visitor came: a request, the script it set off, and when. `skill` names a skill the lead
- * saved while it answered; `automation` names the automation that asked, in place of the person. */
-export type Past = {body: string; script: Script; at: number; skill?: string; automation?: string};
+ * saved while it answered, and `scheduled` an automation it made; `automation` names the automation that asked, in
+ * place of the person. */
+export type Past = {body: string; script: Script; at: number; skill?: string; scheduled?: string; automation?: string};
 
 /** A channel or a DM chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
 export type Start = {id: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean; notes?: string;
@@ -704,6 +705,8 @@ export const AUTOMATIONS: Automation[] = [
     createdAt: ago(60 * 24 * 6)},
 ];
 
+const weeklyScheduled = said('@You Every Friday at 9:00 AM I will have this week’s update written here, with the skill **weekly-update**.');
+
 export const weeklyUpdate: Script = {
   lead: {
     does: [tool('Reading the skill weekly-update')],
@@ -734,7 +737,9 @@ export const CHANNELS: Start[] = [
       script: releaseNotesSaved, at: ago(60 * 3), skill: 'release-notes'}],
     live: {body: 'Let me pin channels to the top of the sidebar.', script: pinChannels, started: PIN_STARTED}},
   {id: 'team-updates', name: 'team-updates', folder: 'umbratic',
-    past: [{body: AUTOMATIONS[0].prompt, script: weeklyUpdate, at: LAST_UPDATE, automation: 'weekly'}]},
+    past: [{body: 'Every Friday at 9, write this week’s update for the team: what shipped, what is in progress, and what is blocked.',
+      script: weeklyScheduled, at: AUTOMATIONS[0].createdAt, scheduled: 'weekly'},
+    {body: AUTOMATIONS[0].prompt, script: weeklyUpdate, at: LAST_UPDATE, automation: 'weekly'}]},
   {id: 'storefront', name: 'storefront', folder: 'storefront',
     past: [{body: 'Add a discount code field to checkout.', script: discountCode, at: ago(140)}],
     live: {body: 'Add search to the shop.', script: searchTasks, started: SEARCH_STARTED}},

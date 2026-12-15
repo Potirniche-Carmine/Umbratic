@@ -59,7 +59,7 @@ const Row = memo(function Row({label, icon, provider, state, bold, draft, select
         {provider ? <Avatar provider={provider} size={18} />
           : <Icon name={icon ?? 'hash'} color={selected || bold ? colors.text : hovered ? colors.secondary : colors.muted} size={15} />}
       </View>
-      <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, selected && styles.selectedName, bold && styles.bold]}>{label}</Text>
+      <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{label}</Text>
       <View style={[styles.status, menuShown && styles.hidden]}>
         {draft ? <Icon name="pencil" color={colors.muted} size={13} /> : null}
         {state ? <StatusDot state={state} /> : null}
@@ -259,7 +259,6 @@ const useStyles = themed(colors => StyleSheet.create({
   row: {height: 32, flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 10, borderRadius: 8},
   icon: {width: 18, height: 18, alignItems: 'center', justifyContent: 'center'},
   name: {flex: 1, minWidth: 0, fontSize: 13.5, color: colors.secondary},
-  selectedName: {fontWeight: '500'},
   bold: {fontWeight: '600'},
   status: {flexDirection: 'row', alignItems: 'center', gap: 7},
   hidden: {opacity: 0},

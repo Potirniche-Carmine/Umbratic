@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {automationRun, byNextRun, formSchedule, nextRunWords, readTime, scheduleForm, scheduleWords, timeWords} from '../../packages/app/src/schedules.ts';
+import {automationRun, byNextRun, formSchedule, nextRunWords, readTime, scheduledBy, scheduledLine, scheduleForm, scheduleWords, timeWords} from '../../packages/app/src/schedules.ts';
 
 // Local times, so the words are the same in any time zone the tests run in. Tuesday 15 December 2026, 10:00.
 const at = (month, day, hours, minutes = 0, year = 2026) => new Date(year, month - 1, day, hours, minutes).getTime();
@@ -61,4 +61,14 @@ test('an automation’s run is read from its message, and the Board puts the soo
   assert.equal(automationRun({kind: 'automation', body: 'not json'}).title, 'Automation');
   const automation = (id, nextRun, paused = false) => ({id, nextRun, paused, createdAt: 0});
   assert.deepEqual(byNextRun([automation('a', 3), automation('b', 1, true), automation('c', 2)]).map(item => item.id), ['c', 'a', 'b']);
+});
+
+test('the line saying the lead made an automation names it and when it runs, and only its title once it is gone', () => {
+  const made = scheduledBy({kind: 'scheduled', body: '{"id":"a1","title":"Weekly update"}'});
+  assert.deepEqual(made, {id: 'a1', title: 'Weekly update'});
+  assert.equal(scheduledBy({kind: 'message', body: '{}'}), null);
+  const automation = {id: 'a1', channelId: 'c', title: 'Weekly update', prompt: 'Write it.', skills: [], schedule: {kind: 'weekly', days: ['fri'], time: '19:00'},
+    nextRun: NOW, lastRun: null, paused: false, createdAt: NOW};
+  assert.equal(scheduledLine(made.title, automation), 'Scheduled Weekly update · Fridays at 7:00 PM');
+  assert.equal(scheduledLine(made.title, undefined), 'Scheduled Weekly update');
 });

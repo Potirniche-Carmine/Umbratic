@@ -40,22 +40,25 @@ function AutomationDialogBody({automation, onSave, onClose}: {
     <TextInput multiline {...noFocusRing} {...field} value={prompt} onChangeText={setPrompt} textAlignVertical="top"
       placeholder="What to do each time" accessibilityLabel="Prompt" style={styles.prompt} />
     <Segmented label="Schedule" value={form.kind} options={KINDS} onChange={kind => change({kind})} />
-    {form.kind === 'weekly' ? <View style={styles.days}>
-      {DAYS.map((day, index) => {
-        const on = form.days.includes(day);
-        return <Pressable key={day} accessibilityRole="checkbox" accessibilityLabel={day} accessibilityState={{checked: on}} onPress={() => toggle(day)}
-          style={({pressed}) => [styles.day, on && {backgroundColor: colors.ink, borderColor: colors.ink}, pressed && {opacity: 0.8}]}>
-          <Text selectable={false} style={[styles.dayText, on && {color: colors.onInk}]}>{DAY_LETTERS[index]}</Text>
-        </Pressable>;
-      })}
-    </View> : null}
-    <View style={styles.when}>
-      {form.kind === 'once' ? <SingleLineInput value={form.date} onChangeText={value => change({date: value})} placeholder="Dec 19" accessibilityLabel="Day" style={styles.short} /> : null}
-      {form.kind === 'every' ? <>
-        <Text style={styles.words}>Every</Text>
-        <SingleLineInput value={form.hours} onChangeText={value => change({hours: value})} keyboardType="numeric" accessibilityLabel="Hours" style={styles.hours} />
-        <Text style={styles.words}>hours</Text>
-      </> : <>{form.kind === 'once' ? null : <Text style={styles.words}>At</Text>}{time}</>}
+    {/* As tall for every kind as for Weekly, with its days under the time, so the dialog and the time keep their places. */}
+    <View style={styles.schedule}>
+      <View style={styles.when}>
+        {form.kind === 'once' ? <SingleLineInput value={form.date} onChangeText={value => change({date: value})} placeholder="Dec 19" accessibilityLabel="Day" style={styles.short} /> : null}
+        {form.kind === 'every' ? <>
+          <Text style={styles.words}>Every</Text>
+          <SingleLineInput value={form.hours} onChangeText={value => change({hours: value})} keyboardType="numeric" accessibilityLabel="Hours" style={styles.hours} />
+          <Text style={styles.words}>hours</Text>
+        </> : <>{form.kind === 'once' ? null : <Text style={styles.words}>At</Text>}{time}</>}
+      </View>
+      {form.kind === 'weekly' ? <View style={styles.days}>
+        {DAYS.map((day, index) => {
+          const on = form.days.includes(day);
+          return <Pressable key={day} accessibilityRole="checkbox" accessibilityLabel={day} accessibilityState={{checked: on}} onPress={() => toggle(day)}
+            style={({pressed}) => [styles.day, on && {backgroundColor: colors.ink, borderColor: colors.ink}, pressed && {opacity: 0.8}]}>
+            <Text selectable={false} style={[styles.dayText, on && {color: colors.onInk}]}>{DAY_LETTERS[index]}</Text>
+          </Pressable>;
+        })}
+      </View> : null}
     </View>
     {refused ? <Text style={styles.refused}>{refused}</Text> : null}
   </DialogSheet>;
@@ -72,6 +75,8 @@ const useStyles = themed(colors => StyleSheet.create({
   card: {width: 480},
   prompt: {minHeight: 96, maxHeight: 220, borderRadius: 8, borderWidth: 1, borderColor: colors.inputBorder, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 8,
     fontSize: 14, lineHeight: 20, color: colors.text, backgroundColor: colors.raised},
+  // A field's height, the dialog's gap and the days' row.
+  schedule: {gap: 14, minHeight: 36 + 14 + 32},
   days: {flexDirection: 'row', gap: 6},
   day: {width: 32, height: 32, borderRadius: 16, borderWidth: 1, borderColor: colors.inputBorder, alignItems: 'center', justifyContent: 'center'},
   dayText: {fontSize: 13, fontWeight: '500', color: colors.secondary},

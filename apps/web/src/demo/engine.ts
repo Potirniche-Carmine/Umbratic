@@ -81,7 +81,7 @@ export class Engine {
   private current: string | null = CHANNELS[0].id;
   private drafts: Record<string, string> = {[DRAFT.channel]: DRAFT.body};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
-    panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true, opencode: true},
+    panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
     copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], ...shown};
   /** Umbratic's skills, by name, with when each was last saved. */
   private skills = new Map<string, SkillText & {updatedAt: number}>(SKILLS.map(skill => [skill.name, {...skill}]));
@@ -184,6 +184,8 @@ export class Engine {
       if (by) this.ask(kept, runId, by, past.at);
       else this.say(kept, runId, 'user', ['lead'], 'message', true, past.body, null, past.at);
       if (past.skill) this.say(kept, runId, 'lead', ['user'], 'skill', true, past.skill, null, past.at + 20_000);
+      const made = this.automations.find(automation => automation.id === past.scheduled);
+      if (made) this.say(kept, runId, 'lead', ['user'], 'scheduled', true, JSON.stringify({id: made.id, title: made.title}), null, past.at + 20_000);
       const beatsOf = this.beatsFor(kept, past.script);
       const ids = this.taskIds(kept, beatsOf);
       for (const beat of beatsOf) this.play(kept, runId, beat, past.at + beat.at, ids);

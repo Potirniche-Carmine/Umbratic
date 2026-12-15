@@ -11,6 +11,7 @@ import {pressEscape, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
+import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
 import {keyProps, onNotificationClick, setKeepAwake, windowReady} from './host';
 import {Jump} from './Jump';
@@ -21,7 +22,7 @@ import {NewChannelDialog} from './NewChannel';
 import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
-import type {Activity, Agent, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat, Task} from './protocol';
+import type {Activity, Agent, Automation, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat, Task} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection, type SkillActions} from './SettingsPage';
 import {TaskThread} from './TaskThread';
@@ -161,6 +162,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   /** A channel's menu is open. */
   const [menuOpen, setMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  // The automation opened from the line in a channel saying the lead made it.
+  const [editingAutomation, setEditingAutomation] = useState<Automation | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   // The members panel stays open as a docked pane unless the person closes it themselves.
   const [panelOpen, setPanelOpen] = useState(true);
@@ -590,7 +593,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onBrowseFolder={onBrowseFolder} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
         <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
           landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
-          onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill} onReadImage={actions.readImage} />
+          onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill}
+          automations={automations} onOpenAutomation={setEditingAutomation} onReadImage={actions.readImage} />
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
           <Text accessibilityRole="alert" style={styles.error} onPress={error ? actions.dismissError : actions.dismissTeamError}>{shownError}</Text>
@@ -684,6 +688,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'jump' && snapshot && <Jump channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
+    {editingAutomation ? <AutomationDialog automation={editingAutomation} onClose={() => setEditingAutomation(null)}
+      onSave={change => actions.setAutomation(editingAutomation.id, change)} /> : null}
     {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
       load={actions.readFile} onClose={closeViewer} />}
   </View>;
