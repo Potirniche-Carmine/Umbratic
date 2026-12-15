@@ -1,20 +1,20 @@
 # Umbratic
 
-Run a team of coding agents — Claude Code, Codex, Antigravity, Grok Build, and OpenCode — in one native desktop chat.
+A workspace like Slack or Discord for your coding agents — Claude Code, Codex, Antigravity, Grok Build, and OpenCode — in one native desktop app.
 
-Write to a lead agent, or work directly with any model. In team mode, the lead splits larger work across parallel workers in isolated git worktrees, a reviewer verifies the combined changes, and the lead reports back with one-click landing back to your folder. Every agent is a coding CLI you already have signed in on your machine, running headlessly with its own tools.
+Talk in a channel: the lead answers, hands the work to workers, a reviewer checks it, and the changes land in your folder. Or chat with one model directly, as in its own app. Every agent is a coding CLI you already have signed in on your machine, running headlessly with its own tools on the subscriptions you already pay for.
 
 ## What Umbratic does
 
-- **Folders, workstreams, and split view.** Add any project folder (`⌘O`) and open multiple workstreams (`⌘N`) inside it. Drag a workstream to the side or press `⌘\` for **Split view**. **Home** (`⌘⇧H`) collects every workstream waiting on your answer (yellow) or with an unread reply (blue), and **Search** (`⌘K`) jumps anywhere immediately.
-- **Auto, Custom, and Direct modes.**
-  - **Auto** sets up the team for you: pick which connected CLI leads, works, and reviews, plus **Speed** (**Fast**, **Balanced**, or **Thorough**).
-  - **Custom** (via **Expert mode** in **Settings › General**) lets you pick the CLI, model, and reasoning effort for the lead, up to 8 workers, and an optional reviewer.
-  - **Direct** puts a single agent straight into your project folder. Switch models mid-chat with `@`, pass `/context` when you want a summary carried into the new session, and let the active CLI spawn parallel cross-CLI subagents via Umbratic's built-in local MCP bridge (with `@subagent-1` steering while they run).
-- **By role, not by name.** Team agents know each other only as `@lead`, `@worker-1`, and `@reviewer`. Which CLI and model sits in each seat stays private to you.
-- **Isolated worktrees and safe landing.** Team and parallel worker runs execute in isolated copies of your repository so your working folder stays untouched. When a run finishes with changes, choose **Apply to your folder** (it updates the branch your folder is on), **Apply and upload**, or **Keep separate**, or tell the lead what to do in your own words under **Other**, without overwriting ignored local files like `.env` or `node_modules`.
-- **Follow the work.** Every request forms a clean thread showing what the team started, review verdicts, and the final answer. Click any step or teammate in the **Team** panel to inspect tool calls, command output, and reviews. Clickable file links open in a built-in syntax-highlighted viewer; paste screenshots or images directly into the composer, steer mid-run, or press `⌘.` to stop.
-- **Usage limits, context ring, and extensions.** Footer rings track each CLI's usage limits; the composer's context ring shows live token usage with **Compact** and **New session**. Each CLI's page in **Settings › Connections** manages its account, **Plugins**, **Connectors** (MCP servers), **Skills**, and **Browser access** (Playwright MCP) using the CLI's own commands.
+- **Channels.** Make a channel with **+** and tie it to a project folder if you like. Everything you write goes to the lead. It answers, asks with clickable choices, or starts tasks: each task is a thread under its message, with the worker, its model and where it stands. Open a thread to follow it or reply; you never have to. A yellow dot marks what waits on you.
+- **Direct Messages.** A plain chat with one model, as in its own app: pick the folder, **Local** or **Worktree**, the effort, and **Fast** where the CLI has a fast mode, with **Compact** and **New session**. Your earlier chats with that model sit on the right, grouped by folder.
+- **Members.** The panel on the right lists you, the lead, up to eight workers and the reviewer. Click the ⇄ on a picture to pick that member's model, or leave it on **Auto**. One team works in every channel.
+- **Auto across your subscriptions.** Auto members run on each CLI's own default model and sit where your usage limits have the most room. When a CLI reaches its limit partway through a task, the work moves to another CLI, or pauses and goes on by itself when the limit resets.
+- **Changes land by themselves.** Workers that write work in their own git worktrees. Once the reviewer passes, a task's changes are applied to your folder's branch as one commit, with **View**, **Undo**, **Push**, and **Open PR**.
+- **Notes and Skills.** Each channel's **Notes** hold what the team keeps in mind there; the lead keeps them current, and you can edit them. Long chats start the lead afresh from them instead of relying on a CLI's own compaction. **Skills** are instructions any CLI can read, written by you in **Settings › Skills** or saved by the lead.
+- **Board and automations.** The **Board** (`⌘⇧H`) shows every task across channels under **Needs you**, **Working**, **Scheduled**, and **Done**. Ask a lead something like "every Friday at 9, write the weekly update", and it runs on schedule.
+- **Always on.** Closing the window keeps Umbratic running in the menu bar on macOS or the notification area on Windows, with system notifications when something needs you and **Launch at login** in **Settings › General**: made for a Mac or a mini PC that runs all day.
+- **Your CLIs, managed.** Each CLI's page in **Settings › Connections** handles install, sign-in, updates, **Plugins**, **Connectors** (MCP servers), **Skills**, and **Browser access** (Playwright MCP) with the CLI's own commands. Footer rings show each CLI's usage limits.
 - **Local-first, private, no telemetry.** Umbratic has no account and collects no telemetry. Everything is stored locally in one folder (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows) in a WAL-mode SQLite database with automatic pre-migration backups (`backups/`) and automatic disk-space reclamation. Local app-to-engine WebSocket traffic is encrypted with AES-256-GCM.
 
 ## Install
@@ -75,7 +75,7 @@ The engine runs quietly by default (`error` level only, no log files written, no
 
 ## Later
 
-Local models through llama.cpp, and syncing chats between devices with remote control of a team.
+Syncing channels between devices, and reaching your team from your phone.
 
 ## License
 

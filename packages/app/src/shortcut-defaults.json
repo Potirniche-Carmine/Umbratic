@@ -1,5 +1,5 @@
 [
-  {"id": "home.open", "label": "Home", "section": "Channels", "key": "Mod+Shift+H"},
+  {"id": "home.open", "label": "Board", "section": "Channels", "key": "Mod+Shift+H"},
   {"id": "channel.switch", "label": "Jump to a channel", "section": "Channels", "key": "Mod+K"},
   {"id": "waiting.next", "label": "Next channel waiting on you", "section": "Channels", "key": "Alt+Shift+ArrowDown"},
   {"id": "waiting.previous", "label": "Previous channel waiting on you", "section": "Channels", "key": "Alt+Shift+ArrowUp"},

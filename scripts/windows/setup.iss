@@ -131,7 +131,7 @@ begin
     RemoveRoot := InstalledDataRoot();
     if not UninstallSilent then
       if IsSeparateDataRoot(RemoveRoot) then
-        RemoveData := MsgBox('Also delete Umbratic''s settings, workstreams, and conversation history from this computer?' + #13#10#13#10 +
+        RemoveData := MsgBox('Also delete Umbratic''s settings, channels, and conversation history from this computer?' + #13#10#13#10 +
           'Your project folders and code are kept untouched.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
   end
   else if (CurUninstallStep = usPostUninstall) and RemoveData then
