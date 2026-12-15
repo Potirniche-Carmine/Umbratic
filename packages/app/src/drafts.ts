@@ -1,6 +1,6 @@
 /**
- * What the person has written to a workstream and not sent: kept synchronously in memory for 0ms typing latency, and
- * persisted lazily to SQLite via a single coalesced debounce timer (plus immediate flushes on blur, workstream switch,
+ * What the person has written to a channel and not sent: kept synchronously in memory for 0ms typing latency, and
+ * persisted lazily to SQLite via a single coalesced debounce timer (plus immediate flushes on blur, channel switch,
  * or app quit) so typing never hammers the database.
  */
 const SAVE_DEBOUNCE_MS = 600;
@@ -40,7 +40,7 @@ function scheduleFlush(delayMs = SAVE_DEBOUNCE_MS) {
   }, delayMs);
 }
 
-/** Registers the persistence callback (e.g. `workstreams.setDraft`) or clears it on teardown. */
+/** Registers the persistence callback (e.g. `channels.setDraft`) or clears it on teardown. */
 export function configureDraftSaver(next: DraftSaver | null) {
   saver = next;
   if (!next) {
@@ -50,7 +50,7 @@ export function configureDraftSaver(next: DraftSaver | null) {
   }
 }
 
-/** Hydrates drafts received in a snapshot without overwriting unsaved local edits, and prunes removed workstreams. */
+/** Hydrates drafts received in a snapshot without overwriting unsaved local edits, and prunes removed channels. */
 export function hydrateDrafts(serverDrafts: Record<string, string> | undefined, liveIds: Set<string>) {
   let changed = false;
   for (const id of Array.from(drafts.keys())) {
@@ -109,7 +109,7 @@ export function keepDraft(id: string, text: string) {
 }
 
 /**
- * Clears a workstream's draft locally right as its message is sent, without scheduling a redundant `setDraft` RPC
+ * Clears a channel's draft locally right as its message is sent, without scheduling a redundant `setDraft` RPC
  * because `Store::post` clears the stored draft atomically alongside inserting the user message.
  */
 export function markDraftCleared(id: string) {
@@ -121,7 +121,7 @@ export function markDraftCleared(id: string) {
   if (had) notify();
 }
 
-/** Immediately persists pending dirty drafts (for one workstream or all), skipping unchanged values. */
+/** Immediately persists pending dirty drafts (for one channel or all), skipping unchanged values. */
 export function flushDrafts(onlyId?: string): Promise<void> {
   if (!onlyId) clearSaveTimer();
   const activeSaver = saver;
@@ -159,7 +159,7 @@ export function flushDrafts(onlyId?: string): Promise<void> {
   return Promise.all(tasks).then(() => undefined);
 }
 
-/** For `useSyncExternalStore`: told when a workstream gains or loses its draft. */
+/** For `useSyncExternalStore`: told when a channel gains or loses its draft. */
 export function subscribeDrafts(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };

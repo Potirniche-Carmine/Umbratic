@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](docs/releases/0.2.0.md)
+
+- Channels take the place of folders and workstreams. **+** beside **Channels** in the sidebar makes one, with a name and, if you like, a folder; a channel without a folder works in a folder of its own that Umbratic keeps. You write to the lead in a channel, and the team does the work. The folder shows beside the channel's name, where a click changes it.
+- Under **Direct Messages** in the sidebar, each model is a chat with that one CLI, as in its own app. Pick the chat's folder and **Local** or **Worktree** before your first message, and set its effort, and **Fast** on a model whose CLI has a fast mode. The ring in the header shows how full its context is, with **Compact** and **New session**. The panel on the right lists your earlier chats with that model, grouped by folder, with **New chat** at the top. Click the ⇄ on the model's picture to pick another model: that opens your chat with it in the same folder.
+- The **Members** panel lists you, the lead, the workers and the reviewer, each with its model. Click the ⇄ on a picture to pick that member's model: **Auto**, or a CLI's model with its effort, and **Fast** where the CLI has a fast mode. The ⇄ beside **Workers** picks every worker's model at once, **+** adds a worker, up to eight, and **Remove** takes one away. **Off** in the reviewer's list turns the reviewer off. **Access** sits at the foot of the panel. One team works in every channel.
+- **Settings › Direct Messages** lists the models under **Direct Messages** in the sidebar, with **Add** for another; it starts with each signed-in CLI's own default model. **Expert mode**, **Speed**, **Split view**, the team editor under the message box and the settings for reviews, workstreams and landing are gone.
+- Umbratic 0.2.0 starts with no channels. What 0.1 kept is copied to the `backups` folder in Umbratic's data folder and not carried over, and the copies of your folders that 0.1 made for its teams are removed. Your CLI sign-ins are the CLIs' own and stay as they are.
+
 ## [0.1.1](docs/releases/0.1.1.md)
 
 - Claude Code's models are now the ones your Claude Code lists itself, under its own names for them (such as **Opus 5.5** and **Fable 5.2**), each with the efforts it says the model takes. A model it offers your account is there to pick for a seat, and after `@` on **Direct**, without waiting for an Umbratic update. Grok Build's models carry the names and the efforts its CLI lists for each, so **Extra high** is there on the models that take it.

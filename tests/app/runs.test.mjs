@@ -5,7 +5,7 @@ import {agentLog, caption, chosen, firstLines, groupRuns, modelStarts, names, ou
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
 const message = (runId, from, to, kind, main, extra = {}) => ({
-  id: `m${++seq}`, workstreamId: 'w1', runId, seq, from, to, kind, main, body: `${kind} from ${from}`, verdict: null,
+  id: `m${++seq}`, channelId: 'w1', runId, seq, from, to, kind, main, body: `${kind} from ${from}`, verdict: null,
   author: from === 'user' ? null : author(from === 'reviewer' ? 'Codex' : 'Claude', from === 'lead' ? 'lead' : from === 'reviewer' ? 'reviewer' : 'worker', from === 'reviewer' ? 'codex' : 'claude'),
   at: seq, ...extra,
 });
@@ -147,7 +147,7 @@ test("an agent's log is its thread with what it did in each turn between the mes
   const [run] = groupRuns(list);
   const [task, other, first, sentBack, second, passed] = list.slice(1).map(item => item.seq);
   let id = 0;
-  const step = (handle, after, kind, body, runId = 'r') => ({id: ++id, workstreamId: 'w1', runId, handle, after, kind, body, detail: null, at: id});
+  const step = (handle, after, kind, body, runId = 'r') => ({id: ++id, channelId: 'w1', runId, handle, after, kind, body, detail: null, at: id});
   const steps = [
     step('worker-1', other, 'tool', 'Reading a.ts'),
     step('worker-2', other, 'tool', 'Reading b.ts'),
@@ -184,7 +184,7 @@ test('a review is shown without its verdict line, and a long output by its end',
 
 test('what a command printed goes with the command in an agent\'s log', () => {
   let id = 0;
-  const did = (kind, body, detail) => ({id: ++id, workstreamId: 'w', runId: 'r', handle: 'lead', after: 1, kind, body, ...(detail ? {detail} : {})});
+  const did = (kind, body, detail) => ({id: ++id, channelId: 'w', runId: 'r', handle: 'lead', after: 1, kind, body, ...(detail ? {detail} : {})});
   const told = steps => stepRows(steps).map(row => (row.output ? `${row.step.body} > ${row.output.body}` : row.step.body));
   // One command, then what it printed; a step that printed nothing stays as it is.
   assert.deepEqual(told([did('text', 'Looking.'), did('tool', 'List the files', 'ls -la'), did('output', 'note.txt'), did('tool', 'Reading note.txt', 'docs/note.txt')]),
@@ -258,7 +258,7 @@ test('what the person writes to a subagent in the chat is part of that subagent\
   assert.deepEqual(subAgents(run), ['subagent-1', 'subagent-2']);
   assert.deepEqual(thread(run, 'lead').filter(item => item.main), []);
   // In its log the message stands between the turn it was written during and the turn that read it.
-  const did = (id, after) => ({id, workstreamId: 'w1', runId: 'd', handle: 'subagent-2', after, kind: 'tool', body: `step ${id}`, detail: null, at: id});
+  const did = (id, after) => ({id, channelId: 'w1', runId: 'd', handle: 'subagent-2', after, kind: 'tool', body: `step ${id}`, detail: null, at: id});
   const log = agentLog(run, 'subagent-2', [did(1, list[2].seq), did(2, list[3].seq)]);
   assert.deepEqual(log.map(item => (item.type === 'message' ? item.message.id : item.steps.map(step => step.body))), [
     list[2].id, ['step 1'], list[3].id, ['step 2'], list[4].id,

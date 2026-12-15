@@ -1,12 +1,12 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
-import type {Model, Provider, ProviderId} from '../../../../packages/app/src/protocol';
+import type {Model, Provider, ProviderId, Seat} from '../../../../packages/app/src/protocol';
 import {output, text, tool, type Script} from './script';
 
 export const HOME = '/Users/you';
 
 const efforts = (...names: string[]) => names;
-const model = (id: string, label: string, takes: string[]): Model => ({id, label, efforts: takes});
+const model = (id: string, label: string, takes: string[], fast = false): Model => ({id, label, efforts: takes, fast});
 
 const hours = (count: number) => Math.round(Date.now() / 1000) + count * 3600;
 
@@ -17,14 +17,14 @@ function provider(id: ProviderId, name: string, agent: string, cli: string, mode
 
 export const PROVIDERS: Provider[] = [
   provider('claude', 'Claude Code', 'Claude', 'claude', [
-    model('opus', 'Opus 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max')),
+    model('opus', 'Opus 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max'), true),
     model('fable', 'Fable 5.2', efforts('low', 'medium', 'high', 'xhigh', 'max')),
     model('sonnet', 'Sonnet 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max')),
     model('haiku', 'Haiku 5.5', efforts('low', 'medium', 'high', 'xhigh', 'max')),
   ], [{minutes: 300, used: 22, resetsAt: hours(3)}, {minutes: 10080, used: 38, resetsAt: hours(70)},
     {minutes: 10080, used: 17, resetsAt: hours(70), label: 'Fable weekly limit'}]),
   provider('codex', 'Codex', 'Codex', 'codex', [
-    model('gpt-6.2-sol', 'GPT-6.2 Sol', efforts('low', 'medium', 'high', 'xhigh')),
+    model('gpt-6.2-sol', 'GPT-6.2 Sol', efforts('low', 'medium', 'high', 'xhigh'), true),
     model('gpt-6.2-astra', 'GPT-6.2 Astra', efforts('low', 'medium', 'high', 'xhigh')),
   ], [{minutes: 300, used: 9, resetsAt: hours(4)}, {minutes: 10080, used: 26, resetsAt: hours(110)}]),
   provider('antigravity', 'Antigravity', 'Antigravity', 'agy', [
@@ -42,7 +42,8 @@ export const DISK: Record<string, string[]> = {
   [HOME]: ['Desktop/', 'Documents/', 'Projects/'],
   [`${HOME}/Desktop`]: [],
   [`${HOME}/Documents`]: [],
-  [`${HOME}/Projects`]: ['storefront/', 'trail-app/', 'portfolio/', 'recipe-box/', 'invoice-api/'],
+  [`${HOME}/Projects`]: ['umbratic/', 'storefront/', 'trail-app/', 'portfolio/', 'recipe-box/', 'invoice-api/'],
+  [`${HOME}/Projects/umbratic`]: ['crates/', 'packages/', 'docs/', 'package.json', 'README.md'],
   [`${HOME}/Projects/storefront`]: ['db/', 'emails/', 'src/', 'tests/', 'package.json', 'README.md'],
   [`${HOME}/Projects/trail-app`]: ['app/', 'tests/', 'package.json', 'README.md'],
   [`${HOME}/Projects/portfolio`]: ['src/', 'public/', 'package.json', 'README.md'],
@@ -261,8 +262,8 @@ const ago = (minutes: number) => Date.now() - minutes * 60_000;
 /** What happened before the visitor came: a request, the script it set off, and when. */
 export type Past = {body: string; script: Script; at: number};
 
-/** A workstream as the demo starts with it. */
-export type Start = {id: string; folder: string; name: string; past: Past[]; unread?: number; reviewer?: ProviderId;
+/** A channel or a DM chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
+export type Start = {id: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean;
   /** A run that is under way as the page opens, started this many milliseconds before. */
   live?: {body: string; script: Script; started: number}};
 
@@ -300,7 +301,7 @@ const discountCode: Script = {
 };
 
 /** What the composer of Checkout holds as the page opens: the visitor only has to send it. */
-export const DRAFT = {workstream: 'checkout', body: 'Email the customer a receipt when their order is paid.'};
+export const DRAFT = {channel: 'storefront', body: 'Email the customer a receipt when their order is paid.'};
 
 export const receipt: Script = {
   lead: {
@@ -396,28 +397,26 @@ export function search(choice: string): Script {
   };
 }
 
-const cartBug: Script = {
+const membersShortcut: Script = {
   lead: {
-    does: [tool('Reading src/cart/total.ts')],
-    says: '@You Sounds like one product is counted twice. @worker-1 finds it and fixes it, with a test that would have caught it.',
+    does: [tool('Reading packages/app/src/shortcut-defaults.json'), tool('Reading packages/app/src/Members.tsx')],
+    says: '@You Small one. @worker-1 adds the shortcut and @worker-2 covers it in the shortcut tests; the reviewer checks both.',
   },
-  tasks: {'worker-1': 'The cart total is wrong when the same product is in the cart twice. Find out why in `src/cart/total.ts`, fix it, and add a test that fails on the old code.'},
+  tasks: {
+    'worker-1': 'Add Mod+Shift+T to show or hide the Members panel. Put it in `shortcut-defaults.json` under Team, and handle it where the other panel shortcuts are.',
+    'worker-2': 'Add a test in `tests/app/shortcuts.test.mjs` that Mod+Shift+T toggles the Members panel and clashes with nothing.',
+  },
   workers: {
-    'worker-1': [{
-      does: [tool('Reading src/cart/total.ts'), tool('Writing tests/cart-total.test.ts'), tool('Running npm test -- cart-total', 'npm test -- cart-total'),
-        output(' ✗ cart total > counts a product added twice once per add\n   expected 40, received 60'), tool('Editing src/cart/total.ts'),
-        tool('Running npm test -- cart-total', 'npm test -- cart-total'), output(' ✓ tests/cart-total.test.ts (5 tests) 9ms\n\n      Tests  5 passed (5)')],
-      says: 'Found it: adding a product the cart already had added a second line *and* raised the first line\'s quantity, so it counted three times for two. `addItem` in `src/cart/total.ts` now only raises the quantity. The new test fails on the old code and passes now.',
-    }],
+    'worker-1': [{does: [tool('Editing packages/app/src/shortcut-defaults.json'), tool('Editing packages/app/src/App.tsx'),
+      tool('Running npm run typecheck', 'npm run typecheck'), output('No errors.')], says: 'Mod+Shift+T shows and hides Members. Typecheck passes.'}],
+    'worker-2': [{does: [tool('Editing tests/app/shortcuts.test.mjs'), tool('Running npm run test:ui', 'npm run test:ui'), output('# pass 214')],
+      says: 'Added the test. All 214 pass.'}],
   },
   reviews: {
-    'worker-1': [{pass: true, does: [tool('Running npm test', 'npm test'), output('      Tests  58 passed (58)')],
-      says: 'Ran the new test on the old code: it fails, as it should. The fix changes nothing else.\n\nVERDICT: PASS'}],
+    'worker-1': [{pass: true, does: [tool('Reading packages/app/src/App.tsx')], says: 'Does what was asked.\n\nVERDICT: PASS'}],
+    'worker-2': [{pass: true, does: [tool('Running npm run test:ui', 'npm run test:ui'), output('# pass 214')], says: 'Covers it, and passes.\n\nVERDICT: PASS'}],
   },
-  answer: {
-    does: [],
-    says: '@You Fixed. Adding a product that is already in the cart now raises its quantity instead of adding a second line, so the total is right (`src/cart/total.ts`).\n\nA new test in `tests/cart-total.test.ts` adds a product twice, and the reviewer checked that it fails on the old code.',
-  },
+  answer: {does: [], says: '@You Done: **Mod+Shift+T** shows and hides Members, and a test keeps it that way. All 214 tests pass.'},
 };
 
 const offlineQuestion: Script = {
@@ -459,23 +458,49 @@ const onboarding: Script = {
   },
 };
 
-export const FOLDERS = [
-  {id: 'storefront', name: 'Storefront', path: `${HOME}/Projects/storefront`},
-  {id: 'trail-app', name: 'Trail app', path: `${HOME}/Projects/trail-app`},
+const said = (says: string, ...does: ReturnType<typeof tool>[]): Script => ({lead: {does, says}});
+
+const receiptsAnswer = said('When the payment provider calls `src/server/payments/webhook.ts`, the order is marked paid. No email goes out yet: there is a `sendEmail` helper in `src/server/email.ts`, but nothing calls it for receipts.',
+  tool('Reading src/server/payments/webhook.ts'), tool('Searching for "sendEmail"', 'rg -n "sendEmail" src'));
+const roundingAnswer = said('Discounts are worked out in cents and rounded down once, at the end, in `src/server/orders.ts`. A 15% code on $9.99 comes to $8.49.',
+  tool('Reading src/server/orders.ts'));
+const moneyAnswer = said('`formatPrice` and `toCents` were each written twice. I kept the ones in `src/money.ts` and pointed everything at them. Nothing else changed.',
+  tool('Searching for "formatPrice"', 'rg -n "formatPrice" src'), tool('Editing src/money.ts'));
+const tilesAnswer = said('Each saved trail keeps about 4 MB of tiles at zoom 12 to 16. Twenty trails is about 80 MB.', tool('Reading app/maps/offline.ts'));
+const skuAnswer = said('`^[A-Z]{3}-\\d{4}(-[A-Z0-9]{2})?$` takes `ABC-1234` and `ABC-1234-X2`, and nothing else.');
+
+const opus: Seat = {provider: 'claude', model: 'opus', effort: 'high', fast: false};
+const sol: Seat = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'default', fast: false};
+
+/** The channels and DM chats the demo opens with, oldest first. */
+export const CHANNELS: Start[] = [
+  {id: 'umbratic', name: 'umbratic', folder: 'umbratic', unread: 1,
+    past: [{body: 'Add a shortcut to show or hide the Members panel.', script: membersShortcut, at: ago(12)}]},
+  {id: 'storefront', name: 'storefront', folder: 'storefront',
+    past: [{body: 'Add a discount code field to checkout.', script: discountCode, at: ago(140)},
+      {body: 'Add search to the shop.', script: searchQuestion, at: ago(24)}]},
+  {id: 'trail-app', name: 'trail-app', folder: 'trail-app',
+    past: [{body: 'How do offline maps work in this app right now?', script: offlineQuestion, at: ago(60 * 26)}],
+    live: {body: 'Make the first screen explain the app in three swipes, then ask for location.', script: onboarding, started: 3000}},
+  {id: 'dm-skus', name: 'Regex for SKUs', folder: null, model: opus,
+    past: [{body: 'A regex for our SKUs: three capitals, a dash, four digits, and maybe a dash and two more.', script: skuAnswer, at: ago(60 * 24 * 5)}]},
+  {id: 'dm-tiles', name: 'Tile cache size', folder: 'trail-app', model: opus,
+    past: [{body: 'How much space do saved trails take?', script: tilesAnswer, at: ago(60 * 24 * 3)}]},
+  {id: 'dm-rounding', name: 'Discount rounding', folder: 'storefront', model: opus, worktree: true,
+    past: [{body: 'How are discounts rounded?', script: roundingAnswer, at: ago(60 * 24 * 2)}]},
+  {id: 'dm-money', name: 'Money helpers', folder: 'storefront', model: sol, worktree: true,
+    past: [{body: 'Tidy up the money helpers.', script: moneyAnswer, at: ago(50)}]},
+  {id: 'dm-receipts', name: 'Receipt emails', folder: 'storefront', model: opus,
+    past: [{body: 'Where are receipts sent from?', script: receiptsAnswer, at: ago(35)}]},
 ];
 
-export const WORKSTREAMS: Start[] = [
-  {id: 'checkout', folder: 'storefront', name: 'Checkout', reviewer: 'codex',
-    past: [{body: 'Add a discount code field to checkout.', script: discountCode, at: ago(140)}]},
-  {id: 'search', folder: 'storefront', name: 'Search', reviewer: 'codex',
-    past: [{body: 'Add search to the shop.', script: searchQuestion, at: ago(24)}]},
-  {id: 'cart', folder: 'storefront', name: 'Cart total', reviewer: 'codex', unread: 1,
-    past: [{body: 'The cart total is wrong when the same product is in the cart twice.', script: cartBug, at: ago(7)}]},
-  {id: 'onboarding', folder: 'trail-app', name: 'Onboarding', reviewer: 'codex', past: [],
-    live: {body: 'Make the first screen explain the app in three swipes, then ask for location.', script: onboarding, started: 3000}},
-  {id: 'offline', folder: 'trail-app', name: 'Offline maps', reviewer: 'codex',
-    past: [{body: 'How do offline maps work in this app right now?', script: offlineQuestion, at: ago(60 * 26)}]},
-];
+/** What a DM answers when the demo has no script for it. */
+export function chatAnswer(body: string): Script {
+  const asked = body.trim();
+  return said(asked
+    ? `In this demo nothing runs, so this is where my answer would be. In Umbratic I would read your folder and answer you here, on my own.`
+    : 'Ask me anything about the folder.');
+}
 
 const GREETING = /^\s*(hi|hello|hey|yo|thanks|thank you|thx|ok|okay|cool|nice|great)\b[\s!.]*$/i;
 const ASKING = /\?\s*$|^\s*(what|how|why|where|when|who|which|can|could|does|do|is|are|should|explain|tell me)\b/i;

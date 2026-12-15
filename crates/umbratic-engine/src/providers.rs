@@ -470,12 +470,6 @@ pub async fn signed_in(id: ProviderId, paths: &Paths) -> bool {
 }
 
 async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Model>> {
-    let model = |id: &str, label: &str, efforts: Vec<String>, context_window: Option<u64>| Model {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        efforts,
-        context_window,
-    };
     match id {
         // Claude Code has no command that lists its models: it says them to a program that embeds it, in its answer
         // to the first thing such a program asks. A session that is sent no message, so no turn starts.
@@ -491,20 +485,7 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             if !catalog.as_ref().is_some_and(|(succeeded, _)| *succeeded) {
                 catalog = paths.output(program, &["debug", "models", "--bundled"], QUICK).await;
             }
-            let catalog: Value = serde_json::from_str(&catalog?.1).ok()?;
-            let listed = catalog["models"].as_array()?.iter().filter(|entry| entry["visibility"].as_str().is_none_or(|shown| shown == "list"));
-            let efforts = |entry: &Value| {
-                let levels = entry["supported_reasoning_levels"].as_array().map(Vec::as_slice).unwrap_or_default();
-                levels.iter().filter_map(|level| level["effort"].as_str()).filter(|effort| plain(effort)).map(str::to_owned).collect()
-            };
-            Some(
-                listed
-                    .filter_map(|entry| {
-                        let window = entry["context_window"].as_u64().filter(|&n| n > 0);
-                        Some(model(entry["slug"].as_str()?, entry["display_name"].as_str().or(entry["slug"].as_str())?, efforts(entry), window))
-                    })
-                    .collect(),
-            )
+            codex_models(&serde_json::from_str(&catalog?.1).ok()?)
         }
         ProviderId::Antigravity => {
             let (succeeded, text) = paths.output(program, &["models"], QUICK).await?;
@@ -546,6 +527,7 @@ fn claude_models(said: &Value) -> Option<Vec<Model>> {
             label: whole.filter(|whole| whole.starts_with(name)).unwrap_or(name).to_owned(),
             efforts: efforts.iter().filter_map(Value::as_str).filter(|effort| plain(effort)).map(str::to_owned).collect(),
             context_window: None,
+            fast: entry["supportsFastMode"].as_bool() == Some(true),
         }
     };
     let default = entries.iter().position(|entry| entry["value"] == DEFAULT);
@@ -556,6 +538,26 @@ fn claude_models(said: &Value) -> Option<Vec<Model>> {
     let rest = entries.iter().enumerate().filter(|(at, entry)| Some(*at) != first && (same.is_none() || entry["value"] != DEFAULT));
     let models: Vec<Model> = first.map(|at| model(entries[at])).into_iter().chain(rest.map(|(_, entry)| model(entry))).collect();
     (!models.is_empty()).then_some(models)
+}
+
+/// The models in `codex debug models`, as its own model picker lists them. A model with a fast mode has a
+/// `priority` service tier, or, as earlier versions say it, a `fast` speed tier.
+fn codex_models(catalog: &Value) -> Option<Vec<Model>> {
+    let listed = catalog["models"].as_array()?.iter().filter(|entry| entry["visibility"].as_str().is_none_or(|shown| shown == "list"));
+    let words = |entry: &Value, key: &str| entry[key].as_array().map(Vec::as_slice).unwrap_or_default().to_vec();
+    let model = |entry: &Value| {
+        let slug = entry["slug"].as_str()?;
+        let levels = words(entry, "supported_reasoning_levels");
+        let fast = words(entry, "service_tiers").iter().any(|tier| tier["id"] == "priority") || words(entry, "additional_speed_tiers").iter().any(|tier| tier == "fast");
+        Some(Model {
+            id: slug.to_owned(),
+            label: entry["display_name"].as_str().unwrap_or(slug).to_owned(),
+            efforts: levels.iter().filter_map(|level| level["effort"].as_str()).filter(|effort| plain(effort)).map(str::to_owned).collect(),
+            context_window: entry["context_window"].as_u64().filter(|&n| n > 0),
+            fast,
+        })
+    };
+    Some(listed.filter_map(model).collect())
 }
 
 /// Best known context window capacity in tokens for a provider and model: prefers the CLI's own catalog value,
@@ -626,7 +628,7 @@ fn grok_models(text: &str) -> Option<Vec<Model>> {
     Some(
         listed
             .into_iter()
-            .map(|(_, id)| Model { label: id.clone(), id, efforts: Vec::new(), context_window: None })
+            .map(|(_, id)| Model { label: id.clone(), id, efforts: Vec::new(), context_window: None, fast: false })
             .collect(),
     )
 }
@@ -670,10 +672,10 @@ fn agy_models(text: &str) -> Vec<Model> {
                     existing.efforts.push(effort.to_owned());
                 }
             } else {
-                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()], context_window: None });
+                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()], context_window: None, fast: false });
             }
         } else {
-            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new(), context_window: None });
+            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new(), context_window: None, fast: false });
         }
     }
     for model in &mut models {
@@ -1119,6 +1121,8 @@ pub struct Turn<'a> {
     pub model: &'a str,
     /// The reasoning effort, or `DEFAULT` for the model's own.
     pub effort: &'a str,
+    /// Runs in the model's fast mode: only for a model whose CLI lists one.
+    pub fast: bool,
     pub access: Access,
     pub folder: &'a Path,
     /// The CLI session to continue, or none to start one.
@@ -1285,6 +1289,9 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if let Some(effort) = effort {
                 add(&["--effort", effort]);
             }
+            if turn.fast {
+                add(&["--settings", r#"{"fastMode":true}"#]);
+            }
             // Its tools that start a sub-agent, as it has named them from one version to the next.
             if turn.teammates {
                 add(&["--disallowedTools", "Task,Agent,Workflow"]);
@@ -1327,6 +1334,9 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             }
             if let Some(reasoning) = &reasoning {
                 add(&["-c", reasoning]);
+            }
+            if turn.fast {
+                add(&["-c", "service_tier=\"fast\""]);
             }
             if turn.browser {
                 let (command, args) = playwright_mcp_command();
@@ -2473,7 +2483,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false };
+            let turn = Turn { provider, model, effort, fast: false, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -2594,7 +2604,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false };
+            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -3275,6 +3285,7 @@ mod tests {
             provider,
             model: "m",
             effort: DEFAULT,
+            fast: false,
             access,
             folder,
             session,
@@ -3357,6 +3368,7 @@ mod tests {
             provider: ProviderId::Claude,
             model: "m",
             effort: DEFAULT,
+            fast: false,
             access: Access::Auto,
             folder: Path::new("/work"),
             session: Some("s-1"),
@@ -3458,6 +3470,7 @@ mod tests {
             provider: ProviderId::Claude,
             model: "m",
             effort: DEFAULT,
+            fast: false,
             access: Access::Auto,
             folder,
             session: Some("s-1"),
@@ -3477,6 +3490,7 @@ mod tests {
             provider: ProviderId::Codex,
             model: "m",
             effort: DEFAULT,
+            fast: false,
             access: Access::Auto,
             folder,
             session: Some("t-1"),
@@ -3525,6 +3539,7 @@ mod tests {
             provider: ProviderId::Claude,
             model: "m",
             effort: DEFAULT,
+            fast: false,
             access: Access::Auto,
             folder,
             session: Some("s-1"),
@@ -3546,6 +3561,7 @@ mod tests {
             provider: ProviderId::Codex,
             model: "m",
             effort: DEFAULT,
+            fast: false,
             access: Access::Auto,
             folder,
             session: Some("t-1"),
@@ -3574,11 +3590,12 @@ mod tests {
     #[test]
     fn efforts() {
         let folder = Path::new("/work");
-        let line = |provider, effort| {
+        let words = |provider, effort, fast| {
             arguments(&Turn {
                 provider,
                 model: "m",
                 effort,
+                fast,
                 access: Access::Auto,
                 folder,
                 session: None,
@@ -3592,8 +3609,8 @@ mod tests {
             })
             .unwrap()
             .0
-            .join(" ")
         };
+        let line = |provider, effort| words(provider, effort, false).join(" ");
         assert_eq!(
             line(ProviderId::Claude, "xhigh"),
             "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --effort xhigh"
@@ -3611,6 +3628,37 @@ mod tests {
             "--single=Do it. --output-format streaming-json --permission-mode auto --always-approve --sandbox workspace --model m --effort high"
         );
         assert!(!line(ProviderId::Codex, "high\" --oops").contains("oops"));
+
+        // Fast mode: Claude Code takes it as one settings value, Codex as its fast service tier; the others have none.
+        let claude = words(ProviderId::Claude, "high", true);
+        assert!(claude.windows(2).any(|pair| pair == ["--settings", r#"{"fastMode":true}"#]));
+        let codex = words(ProviderId::Codex, "high", true);
+        assert!(codex.windows(2).any(|pair| pair == ["-c", "service_tier=\"fast\""]));
+        assert_eq!(words(ProviderId::Grok, "high", true), words(ProviderId::Grok, "high", false));
+        assert_eq!(words(ProviderId::Antigravity, "high", true), words(ProviderId::Antigravity, "high", false));
+    }
+
+    #[test]
+    fn fast_modes_listed() {
+        let said = json!({"models": [
+            {"value": "opus", "displayName": "Opus", "supportedEffortLevels": ["high"], "supportsFastMode": true},
+            {"value": "haiku", "displayName": "Haiku", "supportedEffortLevels": []},
+        ]});
+        let fast: Vec<bool> = claude_models(&said).unwrap().iter().map(|model| model.fast).collect();
+        assert_eq!(fast, [true, false]);
+
+        let catalog = json!({"models": [
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list", "context_window": 272000,
+             "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+             "service_tiers": [{"id": "priority", "name": "Fast"}]},
+            {"slug": "gpt-6.1", "display_name": "GPT-6.1", "additional_speed_tiers": ["fast"]},
+            {"slug": "gpt-6.2-mini", "display_name": "GPT-6.2 Mini", "service_tiers": [{"id": "flex"}]},
+            {"slug": "hidden", "visibility": "hide", "service_tiers": [{"id": "priority"}]},
+        ]});
+        let listed = codex_models(&catalog).unwrap();
+        let told: Vec<(&str, bool)> = listed.iter().map(|model| (model.id.as_str(), model.fast)).collect();
+        assert_eq!(told, [("gpt-6.2-sol", true), ("gpt-6.1", true), ("gpt-6.2-mini", false)]);
+        assert_eq!((listed[0].efforts.len(), listed[0].context_window), (2, Some(272_000)));
     }
 
     #[test]
@@ -3625,6 +3673,7 @@ mod tests {
             provider,
             model: "m",
             effort: DEFAULT,
+            fast: false,
             access,
             folder,
             session,
@@ -3754,8 +3803,8 @@ mod tests {
 
         // Catalog lookup prefers model-specific window, then default model's window, then provider fallback.
         let catalog = vec![
-            Model { id: "gpt-default".into(), label: "GPT".into(), efforts: vec![], context_window: Some(272_000) },
-            Model { id: "gpt-big".into(), label: "GPT Big".into(), efforts: vec![], context_window: Some(500_000) },
+            Model { id: "gpt-default".into(), label: "GPT".into(), efforts: vec![], context_window: Some(272_000), fast: false },
+            Model { id: "gpt-big".into(), label: "GPT Big".into(), efforts: vec![], context_window: Some(500_000), fast: false },
         ];
         assert_eq!(context_window_for(ProviderId::Codex, "gpt-big", &catalog), 500_000);
         assert_eq!(context_window_for(ProviderId::Codex, DEFAULT, &catalog), 272_000);

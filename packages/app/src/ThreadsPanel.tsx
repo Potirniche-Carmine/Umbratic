@@ -10,7 +10,7 @@ import {copyText, cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHover
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import {useViewport} from './Portal';
-import type {Activity, Agent, Message, Provider, Step, TeamMode} from './protocol';
+import type {Activity, Agent, Message, Provider, Step} from './protocol';
 import {agentLog, caption, firstLines, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
 import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
@@ -30,7 +30,7 @@ export type PanelView =
 const NOBODY: Record<string, Activity> = {};
 
 /** Non-scaling header button so fast clicks on Back or Close never drop mid-press during live activity updates. */
-const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, size = 16, onPress}: {
+export const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, size = 16, onPress}: {
   icon: 'close' | 'chevronLeft'; label: string; size?: number; onPress: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -68,7 +68,7 @@ function leadLog(run: Run, steps: Step[]): LogItem[] {
 }
 
 /** Who an agent is in a run: as what it wrote there says, else as the engine said when it set to work, else by its seat. */
-function whoIs(handle: string, run: Run | null, agents: Agent[], providers: Provider[], seen: Record<string, Activity>): {provider: Provider['id'] | null; name: string} {
+export function whoIs(handle: string, run: Run | null, agents: Agent[], providers: Provider[], seen: Record<string, Activity>): {provider: Provider['id'] | null; name: string} {
   const author = run?.messages.find(message => message.from === handle)?.author ?? seen[handle]?.author;
   const agent = agents.find(item => item.handle === handle);
   return {
@@ -182,7 +182,7 @@ const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth
     });
   }, [widthAnim]);
 
-  return <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize team panel" style={[styles.sash, cursorStyle('col-resize')]}>
+  return <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize panel" style={[styles.sash, cursorStyle('col-resize')]}>
     <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
   </View>;
 });
@@ -192,15 +192,17 @@ const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth
  * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
  * user-resizable width without dimming or covering the conversation.
  */
-export const ThreadsPanel = memo(function ThreadsPanel({open, workstreamId, view, width, runs, agents, mode, userName, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile, onClose}: {
+export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, width, runs, agents, direct, home, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile}: {
   open: boolean;
-  workstreamId: string;
+  channelId: string;
   view: PanelView;
   width: number;
   runs: Run[];
   agents: Agent[];
-  mode?: TeamMode;
-  userName?: string;
+  /** A DM: its one agent is named as such. */
+  direct?: boolean;
+  /** What the panel shows when no agent or thread is open: the members of a channel, or a DM's past chats. */
+  home: React.ReactNode;
   providers: Provider[];
   activity: Record<string, Activity>;
   working: boolean;
@@ -210,9 +212,8 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, workstreamId, view
   onResize?: (width: number) => void;
   onResizeEnd?: (width: number) => void;
   onOpenFile?: (path: string) => void;
-  onClose: () => void;
 }) {
-  const {colors} = useTheme(); const styles = useStyles();
+  const styles = useStyles();
   const viewport = useViewport();
   const maxWidth = Math.max(220, Math.min(MAX_PANEL_WIDTH, Math.round(viewport.width * 0.48)));
   const minWidth = Math.min(MIN_PANEL_WIDTH, maxWidth);
@@ -230,7 +231,6 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, workstreamId, view
   }, [view, onView]);
   useEscape(goBack, open && canGoBack);
 
-  const selectAgentFromRoster = useCallback((handle: string) => onView({kind: 'agent', handle}), [onView]);
   const selectAgentFromThreads = useCallback((handle: string, runId: string) => {
     onView({kind: 'agent', handle, runId, backToThreads: true});
   }, [onView]);
@@ -239,9 +239,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, workstreamId, view
   const threadsRun = view.kind === 'threads' ? runs.find(run => run.id === view.runId) ?? null : null;
   const agentRun = view.kind === 'agent' ? resolveRun(runs, view.handle, view.runId, working) : null;
   const liveActivity = working ? activity : NOBODY;
-  const needsLeadWait = view.kind === 'roster' || (view.kind === 'agent' && view.handle === 'lead');
-  const leadWait = needsLeadWait ? leadWaitNote(agents, liveActivity, working) : null;
-  const direct = mode === 'direct';
+  const leadWait = view.kind === 'agent' && view.handle === 'lead' ? leadWaitNote(agents, liveActivity, working) : null;
 
   if (!open) return null;
 
@@ -254,7 +252,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, workstreamId, view
     }
   }
 
-  return <Animated.View accessibilityLabel="Team panel" style={[styles.docked, {width: widthAnim}]}>
+  return <Animated.View accessibilityLabel="Side panel" style={[styles.docked, {width: widthAnim}]}>
     <PanelSash widthAnim={widthAnim} clampedPropWidth={clampedPropWidth} minWidth={minWidth} maxWidth={maxWidth}
       onResize={onResize} onResizeEnd={onResizeEnd} />
     <View style={styles.panelBody}>
@@ -264,21 +262,18 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, workstreamId, view
           paused={paused} onBack={goRoster} onSelectAgent={selectAgentFromThreads}
           onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : view.kind === 'agent' ? (
-        <AgentView workstreamId={workstreamId} handle={view.handle} run={agentRun} agents={agents} providers={providers}
+        <AgentView channelId={channelId} handle={view.handle} run={agentRun} agents={agents} providers={providers}
           seen={!agentRun || agentRun === latestRun ? activity : NOBODY} direct={direct}
           doingLabel={agentDoingLabel} steps={steps} paused={paused}
-          backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back to team'}
+          backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
-      ) : (
-        <RosterView workstreamId={workstreamId} userName={userName} agents={agents} providers={providers} direct={direct} latestRun={latestRun} activity={liveActivity} seen={activity} working={working} leadWait={leadWait}
-          paused={paused} onSelectAgent={selectAgentFromRoster} onClose={onClose} />
-      )}
+      ) : home}
     </View>
   </Animated.View>;
 });
 
 /** A face, with a Discord-style status dot cutout at its bottom-right corner. */
-function Face({provider, userName, size, status, ring, paused}: {
+export function Face({provider, userName, size, status, ring, paused}: {
   provider?: Provider['id'] | null; userName?: string; size: number; status?: 'online' | 'working'; ring?: string; paused?: boolean;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -294,14 +289,14 @@ function Face({provider, userName, size, status, ring, paused}: {
   </View>;
 }
 
-function roleColor(role: Agent['role'], colors: Colors): string {
+export function roleColor(role: Agent['role'], colors: Colors): string {
   if (role === 'lead') return colors.roleLead;
   if (role === 'reviewer') return colors.roleReviewer;
   return colors.roleWorker;
 }
 
 /** The person's own row at the top of the Team panel: face and name, no activity line or click action. */
-function RosterPerson({userName}: {userName?: string}) {
+export function RosterPerson({userName}: {userName?: string}) {
   const {colors} = useTheme(); const styles = useStyles();
   const trimmed = userName?.trim() || undefined;
   return <View style={styles.member}>
@@ -311,94 +306,6 @@ function RosterPerson({userName}: {userName?: string}) {
     </View>
   </View>;
 }
-
-/** One agent's row in the panel: its face, its model name, an optional worker index tag, and its live workflow state. */
-const RosterMember = memo(function RosterMember({workstreamId, handle, role, provider, displayName, seatBadge, active, statusText: status, paused, onSelect}: {
-  workstreamId: string; handle: string; role: Agent['role']; provider: Provider['id'] | null; displayName: string; seatBadge?: string; active: boolean; statusText: string; paused?: boolean;
-  onSelect: (handle: string) => void;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  // An agent at work says what it is doing in its own words; until it has, and when it is not, the line is its state.
-  const note = useNote(workstreamId, handle);
-  const statusText = (active && note) || status;
-  const handlePress = useCallback(() => onSelect(handle), [onSelect, handle]);
-  return <Hoverable accessibilityRole="button" accessibilityLabel={`Inspect ${roleLabel(handle)}, ${displayName}`}
-    onPress={handlePress}
-    style={({hovered, pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-    {({hovered}) => <>
-      <Face provider={provider} size={32} status={active ? 'working' : status === 'Waiting…' ? undefined : 'online'} ring={hovered ? colors.fill : colors.panel} paused={paused} />
-      <View style={styles.memberBody}>
-        <View style={styles.memberNameRow}>
-          <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(role, colors)}]}>{displayName}</Text>
-          {seatBadge ? <Text selectable={false} style={styles.memberSeat}>{seatBadge}</Text> : null}
-        </View>
-        {statusText ? <Text selectable={false} numberOfLines={1} style={active ? styles.memberActivityActive : styles.memberActivity}>{statusText}</Text> : null}
-      </View>
-      <View style={styles.chevronSlot}>
-        {hovered ? <AnimatedChevron hovered color={colors.faint} activeColor={colors.text} size={14} /> : null}
-      </View>
-    </>}
-  </Hoverable>;
-});
-
-/**
- * The team, grouped by role in Discord style: the person, the lead, the workers, and the reviewer. The subagents a
- * Direct agent started in its latest run follow it, each from the moment it is handed its task.
- */
-
-const RosterView = memo(function RosterView({workstreamId, userName, agents, providers, direct, latestRun, activity, seen, working, leadWait, paused, onSelectAgent, onClose}: {
-  workstreamId: string; userName?: string; agents: Agent[]; providers: Provider[]; direct?: boolean; latestRun: Run | null; activity: Record<string, Activity>; seen: Record<string, Activity>;
-  working: boolean; leadWait: string | null; paused?: boolean; onSelectAgent: (handle: string) => void; onClose: () => void;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const latestMessages = latestRun?.messages ?? EMPTY_MESSAGES;
-  const leads = agents.filter(agent => agent.role === 'lead');
-  const workers = agents.filter(agent => agent.role === 'worker');
-  const reviewers = agents.filter(agent => agent.role === 'reviewer');
-  const subagents = useMemo(() => (latestRun ? subAgents(latestRun).filter(handle => SUBAGENT.test(handle)) : []), [latestRun]);
-  const multiWorkers = workers.length > 1;
-
-  const renderAgent = (agent: Agent) => {
-    const status = agentStatus(agent, latestMessages, activity, working, leadWait);
-    const displayName = agentModelName(agent, providers);
-    const workerMatch = multiWorkers && agent.role === 'worker' ? /^worker-(\d+)$/.exec(agent.handle) : null;
-    const seatBadge = workerMatch ? `#${workerMatch[1]}` : undefined;
-    return <RosterMember key={agent.handle} workstreamId={workstreamId} handle={agent.handle} role={agent.role} provider={agent.provider} displayName={displayName} seatBadge={seatBadge}
-      active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
-  };
-
-  const renderSubagent = (handle: string) => {
-    const status = agentStatus({handle, role: 'worker'}, latestMessages, activity, working, null);
-    const who = whoIs(handle, latestRun, agents, providers, seen);
-    return <RosterMember key={handle} workstreamId={workstreamId} handle={handle} role="worker" provider={who.provider} displayName={who.name} seatBadge={`#${SUBAGENT.exec(handle)?.[1]}`}
-      active={status.active} statusText={status.text} paused={paused} onSelect={onSelectAgent} />;
-  };
-
-  const renderSection = (label: string, count: number, children: React.ReactNode, first = false) => (
-    <View key={label}>
-      <View style={[styles.sectionHeader, first && styles.sectionHeaderFirst]}>
-        <Text selectable={false} numberOfLines={1} style={styles.sectionTitle}>{`${label} \u2014 ${count}`}</Text>
-      </View>
-      {children}
-    </View>
-  );
-
-  return <>
-    <View style={styles.top}>
-      <Text selectable={false} numberOfLines={1} style={styles.title}>Team</Text>
-      <View style={styles.topActions}>
-        <PanelHeaderButton icon="close" label="Close team panel" onPress={onClose} />
-      </View>
-    </View>
-    <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.rosterContent}>
-      {renderSection('YOU', 1, <RosterPerson userName={userName} />, true)}
-      {leads.length > 0 ? renderSection(direct ? 'AGENT' : 'LEAD', leads.length, leads.map(renderAgent)) : null}
-      {subagents.length > 0 ? renderSection('SUBAGENTS', subagents.length, subagents.map(renderSubagent)) : null}
-      {workers.length > 0 ? renderSection('WORKERS', workers.length, workers.map(renderAgent)) : null}
-      {reviewers.length > 0 ? renderSection('REVIEWER', reviewers.length, reviewers.map(renderAgent)) : null}
-    </FadingScroll>
-  </>;
-});
 
 /** One sub-agent's card in the Sub-agent threads view: who it is, which opens everything it did, and its thread. */
 const SubAgentCard = memo(function SubAgentCard({handle, runId, provider, name, messages, working, paused, onSelect, onOpenFile}: {
@@ -448,11 +355,11 @@ const ThreadsView = memo(function ThreadsView({run, agents, providers, activity,
   return <>
     <View style={styles.top}>
       <View style={styles.backTitle}>
-        <PanelHeaderButton icon="chevronLeft" label="Back to team" size={17} onPress={onBack} />
+        <PanelHeaderButton icon="chevronLeft" label="Back" size={17} onPress={onBack} />
         <Text selectable={false} numberOfLines={1} style={styles.title}>Sub-agent threads</Text>
       </View>
       <View style={styles.topActions}>
-        <PanelHeaderButton icon="close" label="Back to team" onPress={onDismiss} />
+        <PanelHeaderButton icon="close" label="Back" onPress={onDismiss} />
       </View>
     </View>
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.threadsContent}>
@@ -466,8 +373,8 @@ const ThreadsView = memo(function ThreadsView({run, agents, providers, activity,
 });
 
 /** One agent: its model name, role tag, effort, and full interleaved thread + tool activity log. */
-const AgentView = memo(function AgentView({workstreamId, handle, run, agents, providers, seen, direct, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
-  workstreamId: string; handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; seen: Record<string, Activity>; direct?: boolean; doingLabel?: string; steps: StepsSource;
+const AgentView = memo(function AgentView({channelId, handle, run, agents, providers, seen, direct, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
+  channelId: string; handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; seen: Record<string, Activity>; direct?: boolean; doingLabel?: string; steps: StepsSource;
   paused?: boolean; backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const styles = useStyles();
@@ -483,21 +390,21 @@ const AgentView = memo(function AgentView({workstreamId, handle, run, agents, pr
         <View style={styles.agentTitleCopy}>
           <View style={styles.agentTitleLine}>
             <Text selectable={false} numberOfLines={1} style={styles.title}>{displayName}</Text>
-            <View style={styles.roleTag}><Text selectable={false} style={styles.roleTagText}>{direct && handle === 'lead' ? 'Direct' : roleLabel(handle)}</Text></View>
+            <View style={styles.roleTag}><Text selectable={false} style={styles.roleTagText}>{direct && handle === 'lead' ? 'DM' : roleLabel(handle)}</Text></View>
           </View>
           {effort ? <Text selectable={false} numberOfLines={1} style={styles.agentHeaderSub}>{effort}</Text> : null}
         </View>
       </View>
       <View style={styles.topActions}>
-        <PanelHeaderButton icon="close" label="Back to team" onPress={onDismiss} />
+        <PanelHeaderButton icon="close" label="Back" onPress={onDismiss} />
       </View>
     </View>
     {run
-      ? <AgentLog key={`${run.id}:${handle}`} workstreamId={workstreamId} run={run} handle={handle} doingLabel={doingLabel} steps={steps} paused={paused} onOpenFile={onOpenFile} />
+      ? <AgentLog key={`${run.id}:${handle}`} channelId={channelId} run={run} handle={handle} doingLabel={doingLabel} steps={steps} paused={paused} onOpenFile={onOpenFile} />
       : <View style={styles.emptyAgent}>
         {doingLabel
-          ? <Now workstreamId={workstreamId} handle={handle} label={doingLabel} paused={paused} />
-          : <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this workstream.</Text>}
+          ? <Now channelId={channelId} handle={handle} label={doingLabel} paused={paused} />
+          : <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this channel.</Text>}
       </View>}
   </>;
 });
@@ -581,17 +488,17 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
  * by default, hydrated from cache and tail-paginated so opening any agent stays fast.
  */
 /** The last line of an agent's log while it works: what it is doing, in its own words once it has said. */
-const Now = memo(function Now({workstreamId, handle, label, paused}: {workstreamId: string; handle: string; label: string; paused?: boolean}) {
+const Now = memo(function Now({channelId, handle, label, paused}: {channelId: string; handle: string; label: string; paused?: boolean}) {
   const styles = useStyles();
-  const note = useNote(workstreamId, handle);
+  const note = useNote(channelId, handle);
   return <View style={styles.now}>
     <Pulse paused={paused} />
     <Text selectable={false} numberOfLines={1} style={styles.nowText}>{note || label}</Text>
   </View>;
 });
 
-const AgentLog = memo(function AgentLog({workstreamId, run, handle, doingLabel, steps: source, paused, onOpenFile}: {
-  workstreamId: string; run: Run; handle: string; doingLabel?: string; steps: StepsSource; paused?: boolean; onOpenFile?: (path: string) => void;
+const AgentLog = memo(function AgentLog({channelId, run, handle, doingLabel, steps: source, paused, onOpenFile}: {
+  channelId: string; run: Run; handle: string; doingLabel?: string; steps: StepsSource; paused?: boolean; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const {steps, loading, hasMore, loadingEarlier, loadEarlier} = useSteps(source, run.id, handle);
@@ -625,7 +532,7 @@ const AgentLog = memo(function AgentLog({workstreamId, run, handle, doingLabel, 
       : <View key={item.key} style={styles.work}>
         <Steps steps={item.steps} onOpenFile={onOpenFile} />
       </View>))}
-    {doingLabel ? <Now workstreamId={workstreamId} handle={handle} label={doingLabel} paused={paused} /> : null}
+    {doingLabel ? <Now channelId={channelId} handle={handle} label={doingLabel} paused={paused} /> : null}
   </FadingScroll>;
 });
 

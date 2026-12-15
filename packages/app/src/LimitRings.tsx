@@ -14,6 +14,9 @@ const CARD = 236;
 const NEARLY = 90;
 const SIZE = 32;
 const STROKE = 2.6;
+/** The rings beside the person at the foot of the sidebar. */
+const SMALL = 22;
+const SMALL_STROKE = 2;
 
 /** The colour a CLI's mark and ring are drawn in: its maker's, or the window's ink for a mark that is black. */
 function ink(provider: ProviderId, text: string): string {
@@ -23,8 +26,8 @@ function ink(provider: ProviderId, text: string): string {
 /** One CLI's mark inside a ring that is as full as its limit is used. An empty ring when the CLI has not said,
  * and a red dot when a previously connected CLI is disconnected. Pointing at it shows the rest, and pressing it opens
  * the CLI's page in Settings. */
-const Ring = memo(function Ring({provider, now, onHover, onOpen}: {
-  provider: Provider; now: number;
+const Ring = memo(function Ring({provider, now, small, onHover, onOpen}: {
+  provider: Provider; now: number; small?: boolean;
   onHover: (hovered: boolean, ref: RefObject<View | null>) => void; onOpen: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -33,6 +36,7 @@ const Ring = memo(function Ring({provider, now, onHover, onOpen}: {
   const limit = disconnected ? null : shownLimit(provider.limits);
   const used = limit ? usedAt(limit, now) : 0;
   const colour = ink(provider.id, colors.text);
+  const size = small ? SMALL : SIZE;
   const label = disconnected
     ? `${provider.name}: disconnected. Open its page to reconnect`
     : limit
@@ -40,10 +44,10 @@ const Ring = memo(function Ring({provider, now, onHover, onOpen}: {
       : `${provider.name}: usage limit not reported. Open its page`;
   return <View ref={ringRef} collapsable={false}>
     <Hoverable accessibilityRole="button" accessibilityLabel={label} onPress={onOpen}
-      onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={({hovered}) => [styles.ring, hovered && {backgroundColor: colors.fill}]}>
-      <ProgressRing size={SIZE} stroke={STROKE} fraction={disconnected ? 0 : used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.hairline} style={StyleSheet.absoluteFill} />
+      onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={({hovered}) => [styles.ring, {width: size, height: size, borderRadius: size / 2}, hovered && {backgroundColor: colors.fill}]}>
+      <ProgressRing size={size} stroke={small ? SMALL_STROKE : STROKE} fraction={disconnected ? 0 : used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.hairline} style={StyleSheet.absoluteFill} />
       <View style={disconnected ? styles.markDisconnected : undefined}>
-        <ProviderMark provider={provider.id} size={14} color={disconnected ? colors.muted : colour} />
+        <ProviderMark provider={provider.id} size={small ? 10 : 14} color={disconnected ? colors.muted : colour} />
       </View>
       {disconnected ? (
         <View pointerEvents="none" style={[styles.disconnectedBadge, {backgroundColor: colors.panel}]}>
@@ -95,12 +99,12 @@ function Details({provider, now}: {provider: Provider; now: number}) {
 }
 
 /**
- * At the foot of the workstreams: a ring for each connected CLI (plus any previously connected CLI that is now
+ * At the foot of the sidebar: a ring for each connected CLI (plus any previously connected CLI that is now
  * disconnected, marked with a red dot so it is easy to reconnect). Resting the pointer on a ring shows every window
  * of its limit in a card over the rings, and has the engine ask the CLI again; a click opens the CLI's page in Settings.
  */
-export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
-  providers: Provider[]; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
+export const LimitRings = memo(function LimitRings({providers, small, onAsk, onOpen}: {
+  providers: Provider[]; small?: boolean; onAsk: (id: ProviderId) => void; onOpen: (id: ProviderId) => void;
 }) {
   const styles = useStyles();
   const over = useRef<ProviderId | null>(null);
@@ -121,8 +125,8 @@ export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
     // Measuring takes a moment: a pointer that has left the ring by then opens nothing.
     measure(ref).then(anchor => { if (over.current === provider.id) setShown({id: provider.id, anchor}); });
   };
-  return <View style={styles.row}>
-    {active.map(provider => <Ring key={provider.id} provider={provider} now={now} onOpen={() => { setShown(null); onOpen(provider.id); }}
+  return <View style={[styles.row, small && styles.rowSmall]}>
+    {active.map(provider => <Ring key={provider.id} provider={provider} now={now} small={small} onOpen={() => { setShown(null); onOpen(provider.id); }}
       onHover={(hovered, ref) => {
         over.current = hovered ? provider.id : over.current === provider.id ? null : over.current;
         if (hovered) show(provider, ref); else setShown(current => (current?.id === provider.id ? null : current));
@@ -136,6 +140,7 @@ export const LimitRings = memo(function LimitRings({providers, onAsk, onOpen}: {
 
 const useStyles = themed(colors => StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8},
+  rowSmall: {gap: 4},
   ring: {width: SIZE, height: SIZE, borderRadius: SIZE / 2, alignItems: 'center', justifyContent: 'center'},
   markDisconnected: {opacity: 0.55},
   disconnectedBadge: {position: 'absolute', top: -1, right: -1, width: 11, height: 11, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},

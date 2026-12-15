@@ -36,7 +36,7 @@ type InlineStyles = {
 
 export {namesFile};
 
-/** The handles a team has, and those of a Direct agent's subagents: only these are a teammate's name in a text, not any word after an @. */
+/** The handles a team has, and those of a DM agent's subagents: only these are a teammate's name in a text, not any word after an @. */
 const HANDLE = /^(lead|reviewer|worker-\d+|subagent-\d+)$/;
 const USER_HANDLE_CACHE = new Map<string, string>();
 

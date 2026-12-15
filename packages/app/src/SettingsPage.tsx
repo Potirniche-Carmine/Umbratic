@@ -3,29 +3,30 @@ import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
+import {dmModels} from './dms';
 import {SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
 import {copyText, desktop, getKeepAwakeLidClosed, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
-import type {Extensions, FileView, Provider, ProviderId, Settings, Theme} from './protocol';
+import {measure, type Rect} from './Menu';
+import {ModelPicker} from './ModelPicker';
+import type {Extensions, FileView, Provider, ProviderId, Seat, Settings, Theme} from './protocol';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
-import {LANDING_MODES, REVIEW_CADENCES, formatCopyIgnored, parseCopyIgnored} from './settings';
+import {formatCopyIgnored, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
-import {ACCESS, MOST_WORKERS} from './team';
+import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 import {UpdateSettings} from './UpdateSettings';
 
-export type SettingsSection = 'general' | 'connections' | 'appearance' | 'keyboard' | 'updates' | 'about';
+export type SettingsSection = 'general' | 'dms' | 'connections' | 'keyboard' | 'updates' | 'about';
 
 const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
-  {id: 'general', label: 'General'}, {id: 'connections', label: 'Connections'}, {id: 'appearance', label: 'Appearance'},
+  {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'connections', label: 'Connections'},
   {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
 ];
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
-const ROUNDS = [1, 2, 3, 4, 5].map(id => ({id, label: String(id)}));
-const WORKERS = Array.from({length: MOST_WORKERS}, (_, index) => ({id: index + 1, label: String(index + 1)}));
 
 /** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
 export type Recording = {id: string; refusal: string | null};
@@ -104,18 +105,18 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
 
   let body: ReactNode = null;
   if (section === 'general') {
-    const access = ACCESS.find(item => item.id === settings.access) ?? ACCESS[1];
-    const cadence = REVIEW_CADENCES.find(item => item.id === settings.reviewCadence) ?? REVIEW_CADENCES[0];
-    const landingMode = LANDING_MODES.find(item => item.id === settings.landingMode) ?? LANDING_MODES[0];
     const displayName = settings.userName.trim();
     body = <>
       <Group>
-        <Row label="Your name" caption="Shown on your messages and at the foot of the folders.">
+        <Row label="Your name" caption="Shown on your messages and at the foot of the sidebar.">
           <View style={styles.profileRow}>
             <Avatar userName={displayName} size={24} />
             <Text numberOfLines={1} style={styles.profileValue}>{displayName || 'You'}</Text>
             {onEditProfile ? <Button label={displayName ? 'Change' : 'Set name'} onPress={onEditProfile} /> : null}
           </View>
+        </Row>
+        <Row label="Theme" caption="System follows the appearance of your computer.">
+          <Segmented label="Theme" value={settings.theme} options={THEMES} onChange={theme => onSet({theme})} style={styles.theme} />
         </Row>
         <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
           <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
@@ -158,54 +159,18 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           </View> : undefined}>
           <Switch label="Browser access" value={settings.browser.enabled} onChange={enabled => onSet({browser: {...settings.browser, enabled}})} />
         </Row>
-        <Row label="Expert mode" caption="Unlocks custom teams, Direct mode, access controls, context ring, and workspace settings." last>
-          <Switch label="Expert mode" value={settings.expert} onChange={expert => onSet({expert})} />
+        <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it.">
+          <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
         </Row>
-      </Group>
-      {settings.expert ? <>
-        <Text selectable={false} style={styles.groupTitle}>Expert</Text>
-        <Group>
-          <Row label="Show the lead’s context" caption="A compact ring next to the microphone, with Compact and New session.">
-            <Switch label="Show the lead’s context" value={settings.showContext} onChange={showContext => onSet({showContext})} />
-          </Row>
-          <Row label="Fresh session on new topic" caption="Start a fresh team session automatically when you switch to an unrelated task.">
-            <Switch label="Fresh session on new topic" value={settings.autoNewTopic} onChange={autoNewTopic => onSet({autoNewTopic})} />
-          </Row>
-          <Row label="Fresh session on new topic in Direct" caption="Also auto-reset Direct chats on an unrelated task (off by default).">
-            <Switch label="Fresh session on new topic in Direct" value={settings.autoNewTopicDirect} onChange={autoNewTopicDirect => onSet({autoNewTopicDirect})} />
-          </Row>
-          <Row label="Bring the chat when switching models" caption="In Direct, send a summary of the chat with your first message to another model (off by default).">
-            <Switch label="Bring the chat when switching models" value={settings.bringChatOnSwitch} onChange={bringChatOnSwitch => onSet({bringChatOnSwitch})} />
-          </Row>
-          <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it (off by default).">
-            <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
-          </Row>
-          <Row label="Most workers" caption="How many workers a team on Auto can have. The lead decides how many of them a request needs.">
-            <Segmented label="Most workers" value={settings.maxWorkers} options={WORKERS} onChange={maxWorkers => onSet({maxWorkers})} style={styles.workers} />
-          </Row>
-          <Row label="Review cadence" caption={cadence.means} lines={2}>
-            <Segmented label="Review cadence" value={settings.reviewCadence} options={REVIEW_CADENCES} onChange={reviewCadence => onSet({reviewCadence})} style={styles.cadence} />
-          </Row>
-          <Row label="Max review rounds" caption="How often the reviewer may send changes back before the lead finishes.">
-            <Segmented label="Max review rounds" value={settings.reviewRounds} options={ROUNDS} onChange={reviewRounds => onSet({reviewRounds})} style={styles.rounds} />
-          </Row>
-          <Row label="New teams start with" caption={access.means} lines={2}>
-            <Segmented label="New teams start with" value={settings.access} options={ACCESS} onChange={value => onSet({access: value})} style={styles.access} />
-          </Row>
-          <Row label="Isolate workstreams" caption="Run each team and parallel worker in its own git worktree.">
-            <Switch label="Isolate workstreams" value={settings.worktrees} onChange={worktrees => onSet({worktrees})} />
-          </Row>
-          <Row label="When a task finishes" caption={landingMode.means} lines={2}>
-            <Segmented label="When a task finishes" value={settings.landingMode} options={LANDING_MODES} onChange={landingMode => onSet({landingMode})} style={styles.landing} />
-          </Row>
-          <Row label="Local files to copy" caption="Relative paths copied into fresh workspaces, separated by commas." last
+        <Row label="Local files to copy" caption="Relative paths copied into fresh worktrees, separated by commas." last
             below={<View style={styles.data}>
               <SingleLineInput value={ignoredText} onChangeText={setIgnoredText} onBlur={commitIgnored} onSubmitEditing={commitIgnored}
                 placeholder=".env, .env.local" autoCapitalize="none" autoCorrect={false} accessibilityLabel="Local files to copy" />
             </View>} />
-        </Group>
-      </> : null}
+      </Group>
     </>;
+  } else if (section === 'dms') {
+    body = <DirectMessages settings={settings} providers={providerList} onSet={onSet} />;
   } else if (opened) {
     const browserOn = settings.browser.enabled && settings.browser[opened.id];
     const toggleProviderBrowser = (next: boolean) => {
@@ -226,12 +191,6 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <RefreshButton onRefresh={() => providers.onRefresh(true)} accessibilityLabel="Refresh coding agents and their updates" style={styles.look} />
       </View>
     </>;
-  } else if (section === 'appearance') {
-    body = <Group>
-      <Row label="Theme" caption="System follows the appearance of your computer." last>
-        <Segmented label="Theme" value={settings.theme} options={THEMES} onChange={theme => onSet({theme})} style={styles.theme} />
-      </Row>
-    </Group>;
   } else if (section === 'keyboard') {
     body = <Keyboard settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} />;
   } else if (section === 'updates') {
@@ -295,6 +254,36 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     </ScrollView>
   </View>;
 });
+
+/** The models listed under Direct Messages in the sidebar: each with × to take it off, and Add for another. */
+function DirectMessages({settings, providers, onSet}: {settings: Settings; providers: Provider[]; onSet: (change: Partial<Settings>) => void}) {
+  const styles = useStyles();
+  const add = useRef<View>(null);
+  const [anchor, setAnchor] = useState<Rect | null>(null);
+  const listed = dmModels(settings.dmModels, providers);
+  const same = (a: Seat, b: Seat) => a.provider === b.provider && a.model === b.model;
+  const name = (seat: Seat) => agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers);
+  return <>
+    <Group>
+      {listed.map((seat, index) => <View key={`${seat.provider}/${seat.model}`} style={[styles.row, styles.dmRow, index === listed.length - 1 && styles.rowLast]}>
+        <Avatar provider={seat.provider} size={22} />
+        <Text selectable={false} numberOfLines={1} style={styles.dmName}>{name(seat)}</Text>
+        <IconButton icon="close" label={`Remove ${name(seat)}`} size={14} onPress={() => onSet({dmModels: listed.filter(item => !same(item, seat))})} />
+      </View>)}
+      {!listed.length ? <View style={[styles.row, styles.rowLast]}><Text style={styles.caption}>No models yet.</Text></View> : null}
+    </Group>
+    <View style={styles.footer}>
+      <View ref={add} collapsable={false}>
+        <Button label="Add" icon="plus" onPress={() => { measure(add).then(setAnchor); }} />
+      </View>
+    </View>
+    {anchor ? <ModelPicker anchor={anchor} label="Add a model" providers={providers} value={null} onClose={() => setAnchor(null)}
+      onPick={seat => {
+        setAnchor(null);
+        if (seat && !listed.some(item => same(item, seat))) onSet({dmModels: [...listed, {...seat, effort: 'default', fast: false}]});
+      }} /> : null}
+  </>;
+}
 
 /** Rows in a rounded frame. */
 function Group({children}: {children: ReactNode}) {
@@ -429,12 +418,9 @@ const useStyles = themed(colors => StyleSheet.create({
   rowCopy: {flex: 1, gap: 2},
   label: {fontSize: 14, color: colors.text},
   caption: {fontSize: 12.5, lineHeight: 17, color: colors.muted},
-  rounds: {width: 190},
-  workers: {width: 290},
-  access: {width: 290},
-  cadence: {width: 290},
-  landing: {width: 336},
   theme: {width: 230},
+  dmRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
+  dmName: {flex: 1, fontSize: 14, color: colors.text},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},
   look: {minWidth: 104},

@@ -165,9 +165,9 @@ async fn talk(door: Door, socket: WebSocket) {
     }
 }
 
-/// The agent logs a window asks to hear the steps of: each a workstream, a run in it and an agent's handle.
+/// The agent logs a window asks to hear the steps of: each a channel, a run in it and an agent's handle.
 fn watched(targets: &Value) -> Vec<(String, String, String)> {
-    let target = |target: &Value| Some((target["workstreamId"].as_str()?.to_owned(), target["runId"].as_str()?.to_owned(), target["handle"].as_str()?.to_owned()));
+    let target = |target: &Value| Some((target["channelId"].as_str()?.to_owned(), target["runId"].as_str()?.to_owned(), target["handle"].as_str()?.to_owned()));
     targets.as_array().map(|targets| targets.iter().filter_map(target).collect()).unwrap_or_default()
 }
 
@@ -178,11 +178,11 @@ mod tests {
     #[test]
     fn a_window_hears_the_steps_of_the_logs_it_has_open() {
         let targets = json!([
-            {"workstreamId": "w1", "runId": "r1", "handle": "lead"},
-            {"workstreamId": "w1", "runId": "r1", "handle": "subagent-2"},
-            {"workstreamId": "w2", "runId": "r9"},
+            {"channelId": "w1", "runId": "r1", "handle": "lead"},
+            {"channelId": "w1", "runId": "r1", "handle": "subagent-2"},
+            {"channelId": "w2", "runId": "r9"},
         ]);
-        let step = |workstream: &str, run: &str, handle: &str| (workstream.to_owned(), run.to_owned(), handle.to_owned());
+        let step = |channel: &str, run: &str, handle: &str| (channel.to_owned(), run.to_owned(), handle.to_owned());
         assert_eq!(watched(&targets), [step("w1", "r1", "lead"), step("w1", "r1", "subagent-2")]);
         assert!(watched(&json!([])).is_empty());
         assert!(watched(&Value::Null).is_empty());

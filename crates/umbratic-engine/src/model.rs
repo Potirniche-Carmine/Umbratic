@@ -43,6 +43,9 @@ pub struct Model {
     /// Context window capacity in tokens, when the CLI lists it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// The model has a fast mode. Whether the account may use it is the CLI's to say when it runs.
+    #[serde(default)]
+    pub fast: bool,
 }
 
 /// The model of `models` a seat's `id` means: the one with that id, or else the one whose id has it as a word. A
@@ -241,61 +244,49 @@ pub struct Seat {
     pub model: String,
     #[serde(default = "unchosen")]
     pub effort: String,
+    /// Runs in the model's fast mode, where its CLI has one.
+    #[serde(default)]
+    pub fast: bool,
 }
 
-/// How fast an automatic team works: the reasoning effort of every seat.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Speed {
-    Fast,
-    #[default]
-    Balanced,
-    Thorough,
-}
-
-/// A team Umbratic seats itself. A role is on the CLI the person chose for it here while that one is signed in, and
-/// else on the one `auto.rs` finds best for it; the model is `auto.rs`'s choice either way.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Auto {
-    pub lead: Option<ProviderId>,
-    pub workers: Option<ProviderId>,
-    pub reviewer: Option<ProviderId>,
-    pub speed: Speed,
-}
-
-/// How a workstream runs: automatic team, custom team, or direct single-CLI chat ("you are the Lead").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TeamMode {
-    Auto,
-    Custom,
-    Direct,
-}
-
-/// A team as the person chose it and as it is stored. While it is `auto`, `auto.rs` seats it and the seats here
-/// are the ones it goes back to when the person chooses them again (once `customized` is true).
+/// The global team as the person set it on the members panel. A seat left `None` is Auto: `auto.rs` seats it on
+/// the best CLI that is signed in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TeamChoice {
+#[serde(default)]
+pub struct TeamSetup {
+    pub lead: Option<Seat>,
+    pub workers: Vec<Option<Seat>>,
+    pub reviewer: Option<Seat>,
+    /// The reviewer checks the team's work at the end of a run. Off, the team has no reviewer.
+    pub review: bool,
+    pub access: Access,
+}
+
+impl Default for TeamSetup {
+    fn default() -> Self {
+        TeamSetup { lead: None, workers: vec![None], reviewer: None, review: true, access: Access::Auto }
+    }
+}
+
+impl TeamSetup {
+    pub const MOST_WORKERS: usize = 8;
+
+    /// Says what is wrong with a team the interface sent, if anything is.
+    pub fn check(&self) -> Result<(), String> {
+        if !(1..=Self::MOST_WORKERS).contains(&self.workers.len()) {
+            return Err(format!("A team has between 1 and {} workers.", Self::MOST_WORKERS));
+        }
+        Ok(())
+    }
+}
+
+/// The seats a run sits on, every one of them resolved to a CLI and a model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seating {
     pub lead: Seat,
     pub workers: Vec<Seat>,
     pub reviewer: Option<Seat>,
     pub access: Access,
-    #[serde(default)]
-    pub auto: Option<Auto>,
-    /// Explicit team mode (`auto`, `custom`, `direct`); legacy rows without it derive from `auto`.
-    #[serde(default)]
-    pub mode: Option<TeamMode>,
-    /// True once this workstream has been switched to or edited in Custom mode, so returning to Custom restores
-    /// these seats instead of starting fresh with a single worker.
-    #[serde(default)]
-    pub customized: bool,
-}
-
-impl TeamChoice {
-    pub fn resolved_mode(&self) -> TeamMode {
-        self.mode.unwrap_or(if self.auto.is_some() { TeamMode::Auto } else { TeamMode::Custom })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -306,34 +297,19 @@ pub struct Agent {
     pub provider: ProviderId,
     pub model: String,
     pub effort: String,
-}
-
-/// Previously customized seats carried on an automatic team so switching back to Custom previews them at once.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct SavedSeats {
-    pub lead: Seat,
-    pub workers: Vec<Seat>,
-    pub reviewer: Option<Seat>,
+    /// Runs in its model's fast mode.
+    pub fast: bool,
+    /// Seated by Umbratic, not pinned by the person.
+    pub auto: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Team {
     pub agents: Vec<Agent>,
     pub access: Access,
-    pub auto: Option<Auto>,
-    pub mode: TeamMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub saved: Option<SavedSeats>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct Folder {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-}
-
-/// Live context window usage of a workstream's lead CLI session, kept in memory by the engine.
+/// Live context window usage of a channel's lead CLI session, kept in memory by the engine.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
@@ -349,7 +325,7 @@ pub struct ContextUsage {
     pub has_session: bool,
 }
 
-/// Why a workstream waits on the person, read from the lead's latest reply to them (`team::waiting`).
+/// Why a channel waits on the person, read from the lead's latest reply to them (`team::waiting`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Waiting {
@@ -359,7 +335,7 @@ pub enum Waiting {
     Stopped,
 }
 
-/// End-of-task landing card status when changes remain isolated on a workstream branch.
+/// End-of-task landing card status when changes remain isolated on a channel's branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LandingStatus {
@@ -372,7 +348,7 @@ pub enum LandingStatus {
     PushBlocked,
 }
 
-/// User-triggered or automatic landing actions for a workstream's branch changes.
+/// User-triggered or automatic landing actions for a channel's branch changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LandingAction {
@@ -384,17 +360,7 @@ pub enum LandingAction {
     ResolveConflicts,
 }
 
-/// How changes on a workstream's isolated branch are handled at the end of a run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LandingMode {
-    #[default]
-    Ask,
-    ApplyLocal,
-    ApplyAndPush,
-}
-
-/// End-of-task landing summary and current integration status for a workstream.
+/// End-of-task landing summary and current integration status for a channel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Landing {
@@ -409,16 +375,26 @@ pub struct Landing {
     pub error: Option<String>,
 }
 
+/// A channel runs the global team; a DM is a chat with one CLI on one model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelKind {
+    Channel,
+    Dm,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Workstream {
+pub struct Channel {
     pub id: String,
-    pub folder_id: String,
+    pub kind: ChannelKind,
     pub name: String,
-    pub team: Team,
-    /// Queued team change while a run is active, shown in the picker and applied when the current turn ends.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_team: Option<Team>,
+    /// The folder it works in. None works in a scratch folder of its own in Umbratic's data folder.
+    pub folder: Option<String>,
+    /// The model a DM chats with. None on a channel.
+    pub model: Option<Seat>,
+    /// A DM works in a git worktree of its own instead of in the folder itself. A channel's team always does.
+    pub worktree: bool,
     pub working: bool,
     pub unread: u32,
     /// What the person has to answer before the team goes on. The person writing back clears it.
@@ -429,6 +405,7 @@ pub struct Workstream {
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,27 +451,12 @@ impl BrowserSettings {
     }
 }
 
-/// When the reviewer checks work: once at completion on the unified diff, after each worker task, or off.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ReviewCadence {
-    #[default]
-    Completion,
-    PerWorker,
-    Off,
-}
-
 /// What the person set in Settings. A field that was never stored has its value from `default`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub theme: Theme,
     pub send_with_enter: bool,
-    pub review_rounds: usize,
-    /// The most workers an automatic team has. A team of the person's own has the ones they chose, up to
-    /// `MOST_WORKERS`.
-    pub max_workers: usize,
-    pub access: Access,
     pub check_updates: bool,
     pub shortcuts: BTreeMap<String, Option<String>>,
     /// The person's display name for chat messages and their face at the foot of the rail. Blank shows "You".
@@ -503,41 +465,26 @@ pub struct Settings {
     pub composer_width: Option<u32>,
     /// Saved horizontal width of the right-hand team panel in logical pixels; None uses the default width.
     pub panel_width: Option<u32>,
-    /// Saved width of the workstreams beside the folders in logical pixels; None uses the default width.
+    /// Saved width of the sidebar in logical pixels; None uses the default width.
     pub sidebar_width: Option<u32>,
-    /// The lead's context ring in the chat's corner.
-    pub show_context: bool,
     /// Prevent idle system sleep while Umbratic is open.
     pub keep_awake: bool,
     /// Browser access through Playwright MCP, globally and per CLI.
     pub browser: BrowserSettings,
-    /// Isolate workstreams and parallel workers in per-seat git worktrees.
-    pub worktrees: bool,
     /// Relative paths or patterns of small local ignored files (such as `.env`) copied into fresh worktrees.
     pub copy_ignored: Vec<String>,
-    /// When the reviewer runs: once at completion, after each worker task, or off.
-    pub review_cadence: ReviewCadence,
-    /// How isolated workstream changes are landed when a run finishes.
-    pub landing_mode: LandingMode,
-    /// Unlocks custom teams, access controls, context ring, and workspace settings.
-    pub expert: bool,
-    /// Starts a fresh background CLI session when starting an unrelated task in Team mode.
-    pub auto_new_topic: bool,
-    /// Also auto-resets background CLI sessions on unrelated tasks in Direct mode.
-    pub auto_new_topic_direct: bool,
-    /// On Direct, the first message after switching models carries a summary of the chat so far.
-    pub bring_chat_on_switch: bool,
     /// What is written while the team works waits for the run's answer, instead of steering it.
     pub queue_messages: bool,
-    /// The effort last chosen for a model on Direct, by `provider/model`: what the message box offers that model at.
+    /// The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at.
     pub efforts: BTreeMap<String, String>,
+    /// The models the person keeps in the list of DMs.
+    pub dm_models: Vec<Seat>,
 }
 
 impl Settings {
-    pub const MOST_REVIEW_ROUNDS: usize = 5;
-    pub const MOST_WORKERS: usize = 8;
     const MOST_SHORTCUTS: usize = 64;
     const MOST_EFFORTS: usize = 256;
+    const MOST_DM_MODELS: usize = 64;
     const LONGEST_MODEL: usize = 160;
     const LONGEST_CHORD: usize = 40;
     const LONGEST_NAME: usize = 80;
@@ -550,12 +497,6 @@ impl Settings {
 
     /// Says what is wrong with settings the interface sent, if anything is.
     pub fn check(&self) -> Result<(), String> {
-        if !(1..=Self::MOST_REVIEW_ROUNDS).contains(&self.review_rounds) {
-            return Err(format!("The reviewer can send work back between 1 and {} times.", Self::MOST_REVIEW_ROUNDS));
-        }
-        if !(1..=Self::MOST_WORKERS).contains(&self.max_workers) {
-            return Err(format!("A team can have between 1 and {} workers.", Self::MOST_WORKERS));
-        }
         if self.user_name.chars().count() > Self::LONGEST_NAME {
             return Err(format!("Your name can be at most {} characters.", Self::LONGEST_NAME));
         }
@@ -571,7 +512,7 @@ impl Settings {
         }
         if let Some(width) = self.sidebar_width {
             if !(Self::MIN_SIDEBAR_WIDTH..=Self::MAX_SIDEBAR_WIDTH).contains(&width) {
-                return Err(format!("The workstreams can be between {} and {} pixels wide.", Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH));
+                return Err(format!("The sidebar can be between {} and {} pixels wide.", Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH));
             }
         }
         let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
@@ -581,6 +522,11 @@ impl Settings {
         let named = |text: &str, longest: usize| !text.is_empty() && text.len() <= longest;
         if self.efforts.len() > Self::MOST_EFFORTS || !self.efforts.iter().all(|(model, effort)| named(model, Self::LONGEST_MODEL) && named(effort, Self::LONGEST_CHORD)) {
             return Err("Those efforts cannot be kept.".to_owned());
+        }
+        if self.dm_models.len() > Self::MOST_DM_MODELS
+            || !self.dm_models.iter().all(|seat| named(&seat.model, Self::LONGEST_MODEL) && named(&seat.effort, Self::LONGEST_CHORD))
+        {
+            return Err("Those models cannot be kept.".to_owned());
         }
         if self.copy_ignored.len() > 32
             || self.copy_ignored.iter().any(|entry| {
@@ -602,28 +548,18 @@ impl Default for Settings {
         Settings {
             theme: Theme::System,
             send_with_enter: true,
-            review_rounds: 2,
-            max_workers: 3,
-            access: Access::Auto,
             check_updates: true,
             shortcuts: BTreeMap::new(),
             user_name: String::new(),
             composer_width: None,
             panel_width: None,
             sidebar_width: None,
-            show_context: false,
             keep_awake: false,
             browser: BrowserSettings::default(),
-            worktrees: true,
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
-            review_cadence: ReviewCadence::Completion,
-            landing_mode: LandingMode::default(),
-            expert: false,
-            auto_new_topic: true,
-            auto_new_topic_direct: false,
-            bring_chat_on_switch: false,
             queue_messages: false,
             efforts: BTreeMap::new(),
+            dm_models: Vec::new(),
         }
     }
 }
@@ -631,8 +567,8 @@ impl Default for Settings {
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub providers: Vec<Provider>,
-    pub folders: Vec<Folder>,
-    pub workstreams: Vec<Workstream>,
+    pub channels: Vec<Channel>,
+    pub team: Team,
     pub current: Option<String>,
     pub settings: Settings,
     pub drafts: BTreeMap<String, String>,
@@ -691,7 +627,7 @@ pub struct MessageImage {
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
-    pub workstream_id: String,
+    pub channel_id: String,
     pub run_id: String,
     pub seq: i64,
     pub from: String,
@@ -723,10 +659,10 @@ pub enum StepKind {
 #[serde(rename_all = "camelCase")]
 pub struct Step {
     pub id: i64,
-    pub workstream_id: String,
+    pub channel_id: String,
     pub run_id: String,
     pub handle: String,
-    /// The `seq` of the workstream's newest message when the turn this happened in began: the step comes after that
+    /// The `seq` of the channel's newest message when the turn this happened in began: the step comes after that
     /// message.
     pub after: i64,
     pub kind: StepKind,
@@ -740,7 +676,7 @@ pub struct Step {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Activity {
-    pub workstream_id: String,
+    pub channel_id: String,
     pub handle: String,
     pub working: bool,
     pub note: String,
@@ -782,8 +718,9 @@ pub const USER: &str = "user";
 pub const LEAD: &str = "lead";
 pub const REVIEWER: &str = "reviewer";
 
-/// The agents of a team with their handles: the lead, `worker-1`…, then `reviewer`.
-pub fn agents(team: &TeamChoice, name: impl Fn(ProviderId) -> String) -> Vec<Agent> {
+/// The agents of a team with their handles: the lead, `worker-1`…, then `reviewer`. Every one is pinned; the engine
+/// marks the ones `auto.rs` seated.
+pub fn agents(team: &Seating, name: impl Fn(ProviderId) -> String) -> Vec<Agent> {
     let seat = |handle: String, role, seat: &Seat| Agent {
         handle,
         role,
@@ -791,11 +728,11 @@ pub fn agents(team: &TeamChoice, name: impl Fn(ProviderId) -> String) -> Vec<Age
         provider: seat.provider,
         model: seat.model.clone(),
         effort: seat.effort.clone(),
+        fast: seat.fast,
+        auto: false,
     };
     let mut all = vec![seat(LEAD.into(), Role::Lead, &team.lead)];
-    if team.resolved_mode() != TeamMode::Direct {
-        all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
-        all.extend(team.reviewer.iter().map(|reviewer| seat(REVIEWER.into(), Role::Reviewer, reviewer)));
-    }
+    all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));
+    all.extend(team.reviewer.iter().map(|reviewer| seat(REVIEWER.into(), Role::Reviewer, reviewer)));
     all
 }

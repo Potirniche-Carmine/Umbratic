@@ -2,7 +2,7 @@ import {Platform} from 'react-native';
 
 /** Every colour the interface draws with, light and dark side by side. The light one is taken from the design's
  * screenshot: a white window, warm light grays for fills, near-black text. Everything is a gray but what has to be
- * told at a glance: a workstream that waits on the person, an answer not yet read, a verdict, a danger, a name in a text that stands for
+ * told at a glance: a channel that waits on the person, an answer not yet read, a verdict, a danger, a name in a text that stands for
  * something (a file, a teammate, you), and each CLI's own face. */
 export const lightColors = {
   bg: '#ffffff',
@@ -17,7 +17,7 @@ export const lightColors = {
   muted: '#8a8a85',
   faint: '#b4b4ae',
   placeholder: '#9a9a95',
-  /** The folder's and the workstream's names in the title bar. */
+  /** The names in the title bar. */
   title: '#2c2c2a',
   hairline: '#e2e2df',
   /** A pressed or open title bar name, the team pill, a hovered row. */
@@ -40,9 +40,9 @@ export const lightColors = {
   onCloseHover: '#ffffff',
   /** The dot of a team at work. */
   working: '#adada7',
-  /** The dot of a workstream with an answer not yet read: the blue of a link. */
+  /** The dot of a channel with an answer not yet read: the blue of a link. */
   unread: '#1f6dc4',
-  /** The dot of a workstream that waits on the person: a question to answer, or a run that stopped. */
+  /** The dot of a channel that waits on the person: a question to answer, or a run that stopped. */
   waiting: '#e6ad1a',
   code: '#f4f4f1',
   /** A name in a text that stands for something: a file, a teammate, the person an answer is for. */

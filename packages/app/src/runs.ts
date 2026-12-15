@@ -5,7 +5,7 @@ import {agentModelName, authorModelName, roleLabel} from './team';
 /** Everything one request set off, in the order it was written. */
 export type Run = {id: string; messages: Message[]};
 
-/** The workstream's messages grouped by run, runs in the order they started. */
+/** The channel's messages grouped by run, runs in the order they started. */
 export function groupRuns(messages: Message[]): Run[] {
   const len = messages.length;
   if (!len) return [];
@@ -29,7 +29,7 @@ export function groupRuns(messages: Message[]): Run[] {
 }
 
 /**
- * Where another model starts in a Direct chat. `runs` names the model that starts with a run, by the run's id: the
+ * Where another model starts in a DM. `runs` names the model that starts with a run, by the run's id: the
  * run's first reply is by another model than the reply before it. A run still without a reply, the newest, is the
  * agent's as it is now. `next` names the model the agent was put on since the last reply, before anything is written.
  */
@@ -196,7 +196,7 @@ function choiceOf(text: string, more: string): Choice {
  * A question an agent ends its answer with, read as it wrote it: a line that ends in a question mark, or that starts
  * with `QUESTION:`, and two choices or more under it as a list, with nothing after them. `before` is what the answer
  * says above the question: why it is asked. Null for an answer that ends any other way, which is drawn as it was
- * written. The engine reads the same, for the workstream's yellow dot.
+ * written. The engine reads the same, for the channel's yellow dot.
  */
 export function question(body: string): {before: string; ask: string; choices: Choice[]} | null {
   if (body.length < 10) return null;

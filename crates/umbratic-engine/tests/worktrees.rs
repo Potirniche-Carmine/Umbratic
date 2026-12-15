@@ -1,5 +1,6 @@
-//! End-to-end integration tests for worktree-per-seat isolation, completion review on unified diffs,
-//! parallel worker merge conflicts, dirty seat preservation on `QUESTION:`, `files.read` scoping, and cleanup.
+//! End-to-end integration tests for worktree-per-seat isolation, completion review on unified diffs, the reviewer
+//! switched off, parallel worker merge conflicts, dirty seat preservation on `QUESTION:`, `files.read` scoping, and
+//! cleanup.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -23,9 +24,7 @@ case "$prompt" in
   *'The reviewer checked the completed diff and sent it back:'*)
     printf '%s\n' 'Fixed after completion review' > app.txt
     reply='@You Fixed and verified after review.' ;;
-  *'Verify the work of @'*)
-    reply='Verified worker report.\nVERDICT: PASS' ;;
-  *'Integrating your changes into the workstream branch hit merge conflicts'*)
+  *'Integrating your changes into the team branch hit merge conflicts'*)
     printf '%s\n' 'merged from worker 1 and 2' > conflict.txt
     reply='Resolved conflict in conflict.txt.' ;;
   *'Results from your team:'*'QUESTION: Which port should we use?'*)
@@ -52,17 +51,12 @@ case "$prompt" in
   *'Task from @lead:'*'Part beta'*)
     printf '%s\n' 'beta from worker-2' > beta.txt
     reply='Completed beta.txt.' ;;
-  *'Task from @lead:'*'PerWorker part'*)
-    printf '%s\n' 'per-worker edit' > per_worker.txt
-    reply='Completed per_worker.txt.' ;;
   *'Parallel build'*)
     reply='@You Starting both workers.\n\n@worker-1 Part alpha\n@worker-2 Part beta' ;;
   *'Conflict test'*)
     reply='@You Starting conflicting workers.\n\n@worker-1 Write conflict_1\n@worker-2 Write conflict_2' ;;
   *'Question test'*)
     reply='@You Asking worker-1.\n\n@worker-1 Question task' ;;
-  *'PerWorker test'*)
-    reply='@You Delegating to worker-1.\n\n@worker-1 PerWorker part' ;;
   *'Fail then pass'*)
     printf '%s\n' 'initial buggy draft' > app.txt
     reply='@You DRAFT_WITH_BUG ready.' ;;
@@ -146,23 +140,23 @@ async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
     engine.call(method, &params).await.unwrap_or_else(|error| panic!("{method}: {error}"))
 }
 
-async fn wait_workstream_idle(engine: &Arc<Engine>, ws_id: &str) {
+async fn wait_idle(engine: &Arc<Engine>, ws_id: &str) {
     for _ in 0..400 {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let snap = ask(engine, "snapshot", json!({})).await;
-        if let Some(ws) = snap["workstreams"].as_array().and_then(|list| list.iter().find(|w| w["id"] == ws_id)) {
+        if let Some(ws) = snap["channels"].as_array().and_then(|list| list.iter().find(|w| w["id"] == ws_id)) {
             if ws["working"] == false {
                 return;
             }
         }
     }
-    panic!("workstream {ws_id} never became idle");
+    panic!("channel {ws_id} never became idle");
 }
 
 async fn request(engine: &Arc<Engine>, ws_id: &str, body: &str) -> Vec<Value> {
-    ask(engine, "send", json!({"workstreamId": ws_id, "body": body})).await;
-    wait_workstream_idle(engine, ws_id).await;
-    ask(engine, "workstreams.open", json!({"id": ws_id})).await["messages"].as_array().cloned().unwrap()
+    ask(engine, "send", json!({"channelId": ws_id, "body": body})).await;
+    wait_idle(engine, ws_id).await;
+    ask(engine, "channels.open", json!({"id": ws_id})).await["messages"].as_array().cloned().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -199,36 +193,24 @@ async fn worktree_isolation_end_to_end() {
     let engine = Engine::start(&data, false).unwrap();
     engine.ready().await;
 
-    let folder = ask(&engine, "folders.add", json!({"path": repo})).await;
-    let folder_id = folder["id"].as_str().unwrap().to_owned();
-    let snap0 = ask(&engine, "snapshot", json!({})).await;
-    let ws1 = snap0["workstreams"][0]["id"].as_str().unwrap().to_owned();
-    let ws2 = ask(&engine, "workstreams.create", json!({"folderId": folder_id, "name": "Stream Two"})).await["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let create = |name: &'static str| {
+        let engine = engine.clone();
+        let repo = repo.clone();
+        async move { ask(&engine, "channels.create", json!({"folder": repo, "name": name})).await["id"].as_str().unwrap().to_owned() }
+    };
+    let ws1 = create("Stream One").await;
+    let ws2 = create("Stream Two").await;
 
-    let two_worker_team = json!({
-        "lead": {"provider": "claude", "model": "default", "effort": "medium"},
-        "workers": [
-            {"provider": "claude", "model": "default", "effort": "medium"},
-            {"provider": "claude", "model": "default", "effort": "medium"}
-        ],
-        "reviewer": {"provider": "claude", "model": "default", "effort": "medium"},
-        "access": "auto"
-    });
-    // Switch from Auto -> Custom first (first Custom toggle seeds 1 worker), then apply the two-worker Custom team.
-    ask(&engine, "workstreams.setTeam", json!({"id": ws1, "team": two_worker_team})).await;
-    ask(&engine, "workstreams.setTeam", json!({"id": ws1, "team": two_worker_team})).await;
-    ask(&engine, "workstreams.setTeam", json!({"id": ws2, "team": two_worker_team})).await;
-    ask(&engine, "workstreams.setTeam", json!({"id": ws2, "team": two_worker_team})).await;
+    let seat = json!({"provider": "claude", "model": "default", "effort": "medium"});
+    let team = |review: bool| json!({"lead": seat, "workers": [seat, seat], "reviewer": seat, "review": review, "access": "auto"});
+    ask(&engine, "team.set", team(true)).await;
 
-    // 1. Two concurrent workstreams edit the same filename simultaneously without colliding; user's repo stays untouched.
+    // 1. Two concurrent channels edit the same filename simultaneously without colliding; user's repo stays untouched.
     tokio::join!(
-        ask(&engine, "send", json!({"workstreamId": ws1, "body": "Direct edit on stream one"})),
-        ask(&engine, "send", json!({"workstreamId": ws2, "body": "Direct edit on stream two"})),
+        ask(&engine, "send", json!({"channelId": ws1, "body": "Direct edit on stream one"})),
+        ask(&engine, "send", json!({"channelId": ws2, "body": "Direct edit on stream two"})),
     );
-    tokio::join!(wait_workstream_idle(&engine, &ws1), wait_workstream_idle(&engine, &ws2));
+    tokio::join!(wait_idle(&engine, &ws1), wait_idle(&engine, &ws2));
 
     let ws1_team = PathBuf::from(&data).join("worktrees").join(&ws1).join("team");
     let ws2_team = PathBuf::from(&data).join("worktrees").join(&ws2).join("team");
@@ -238,18 +220,17 @@ async fn worktree_isolation_end_to_end() {
     assert!(!repo.join("stream.txt").exists(), "user repo must stay untouched");
     assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "original readme\n");
 
-    // 7 (checked here too). `files.read` with `workstreamId` reads from `team/`, whereas without it reads user's repo.
-    let read_ws1 = ask(&engine, "files.read", json!({"folderId": folder_id, "path": "README.md", "workstreamId": ws1})).await;
+    // 7 (checked here too). `files.read` reads from the channel's `team/`, which leaves the person's folder as it was.
+    let read_ws1 = ask(&engine, "files.read", json!({"path": "README.md", "channelId": ws1})).await;
     assert_eq!(read_ws1["content"], "modified readme in stream one\n");
-    let read_host = ask(&engine, "files.read", json!({"folderId": folder_id, "path": "README.md"})).await;
-    assert_eq!(read_host["content"], "original readme\n");
+    assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "original readme\n");
 
     // 2. Parallel workers + single Completion review in `team/` without creating `reviewer/`.
     let msgs = request(&engine, &ws1, "Parallel build").await;
     let run_id = &msgs.last().unwrap()["runId"];
     assert_eq!(std::fs::read_to_string(ws1_team.join("alpha.txt")).unwrap(), "alpha from worker-1\n");
     assert_eq!(std::fs::read_to_string(ws1_team.join("beta.txt")).unwrap(), "beta from worker-2\n");
-    assert!(!data.join("worktrees").join(&ws1).join("reviewer").exists(), "Completion cadence must not create reviewer/");
+    assert!(!data.join("worktrees").join(&ws1).join("reviewer").exists(), "the reviewer works in team/");
     let completion_reviews: Vec<&Value> = msgs
         .iter()
         .filter(|m| m["runId"] == *run_id && m["kind"] == "review" && m["from"] == "reviewer" && m["to"] == json!(["lead"]))
@@ -275,20 +256,19 @@ async fn worktree_isolation_end_to_end() {
     assert_eq!(fp_verdicts, ["fail", "pass"]);
     assert_eq!(std::fs::read_to_string(ws1_team.join("app.txt")).unwrap(), "Fixed after completion review\n");
 
-    // 3a. Zero-diff Q&A skips @reviewer in Completion mode.
+    // 3a. Zero-diff Q&A skips @reviewer.
     let zero_msgs = request(&engine, &ws1, "Zero diff question").await;
     let zero_run = &zero_msgs.last().unwrap()["runId"];
     assert!(!zero_msgs.iter().any(|m| m["runId"] == *zero_run && m["kind"] == "review"));
 
-    // 3b. ReviewCadence::Off skips @reviewer even when files change.
-    ask(&engine, "settings.set", json!({"reviewCadence": "off"})).await;
+    // 3b. With the reviewer off, nothing is reviewed even when files change.
+    ask(&engine, "team.set", team(false)).await;
     let off_msgs = request(&engine, &ws1, "Review off edit").await;
     let off_run = &off_msgs.last().unwrap()["runId"];
     assert!(!off_msgs.iter().any(|m| m["runId"] == *off_run && m["kind"] == "review"));
     assert_eq!(std::fs::read_to_string(ws1_team.join("off.txt")).unwrap(), "review off edit\n");
 
-    // Restore Completion cadence for conflict & QUESTION tests.
-    ask(&engine, "settings.set", json!({"reviewCadence": "completion"})).await;
+    ask(&engine, "team.set", team(true)).await;
 
     // 4. Parallel worker merge conflict routes back to the conflicting worker and merges cleanly.
     let conflict_msgs = request(&engine, &ws1, "Conflict test").await;
@@ -296,7 +276,7 @@ async fn worktree_isolation_end_to_end() {
     assert_eq!(conflict_msgs.last().unwrap()["body"], "@You Both conflicting edits are resolved and integrated.");
     assert_eq!(std::fs::read_to_string(ws1_team.join("conflict.txt")).unwrap(), "merged from worker 1 and 2\n");
     let prompts_log = std::fs::read_to_string(state.join("prompts")).unwrap();
-    assert!(prompts_log.contains("Integrating your changes into the workstream branch hit merge conflicts"));
+    assert!(prompts_log.contains("Integrating your changes into the team branch hit merge conflicts"));
     let _ = c_run;
 
     // 5. Worker `QUESTION:` preserves dirty worker-1 edits (`wip.txt`) across rounds until answered and merged.
@@ -305,35 +285,27 @@ async fn worktree_isolation_end_to_end() {
     assert_eq!(std::fs::read_to_string(ws1_team.join("wip.txt")).unwrap(), "in-progress question edit\n");
     assert_eq!(std::fs::read_to_string(ws1_team.join("port.txt")).unwrap(), "port=8080\n");
 
-    // 3c. ReviewCadence::PerWorker lazily creates `reviewer/` and reviews per worker.
-    ask(&engine, "settings.set", json!({"reviewCadence": "perWorker"})).await;
-    let pw_msgs = request(&engine, &ws1, "PerWorker test").await;
-    let pw_run = &pw_msgs.last().unwrap()["runId"];
-    assert!(data.join("worktrees").join(&ws1).join("reviewer").is_dir(), "PerWorker should create reviewer/");
-    assert_eq!(std::fs::read_to_string(ws1_team.join("per_worker.txt")).unwrap(), "per-worker edit\n");
-    assert!(pw_msgs.iter().any(|m| m["runId"] == *pw_run && m["kind"] == "review" && m["to"] == json!(["worker-1"])));
-
-    // 6. Renaming a workstream preserves its disk path `<ws_id>` and branch `umbratic/<slug>`.
+    // 6. Renaming a channel preserves its disk path `<ws_id>` and branch `umbratic/<slug>`.
     let branch_before = git(&ws1_team, &["symbolic-ref", "--short", "HEAD"]);
-    ask(&engine, "workstreams.rename", json!({"id": ws1, "name": "Renamed Stream"})).await;
+    ask(&engine, "channels.rename", json!({"id": ws1, "name": "Renamed Stream"})).await;
     let branch_after = git(&ws1_team, &["symbolic-ref", "--short", "HEAD"]);
     assert_eq!(branch_before, branch_after);
     assert!(ws1_team.is_dir());
 
-    // 8. `workstreams.remove` removes worktrees and hidden `refs/umbratic/<ws_id>/*`, preserves unmerged branch,
+    // 8. `channels.remove` removes worktrees and hidden `refs/umbratic/<ws_id>/*`, preserves unmerged branch,
     //    and deletes the branch once merged into `base_branch` (`release/1.2`).
     let ws2_branch = git(&ws2_team, &["symbolic-ref", "--short", "HEAD"]);
     assert!(!git(&repo, &["for-each-ref", &format!("refs/umbratic/{ws1}/")]).is_empty());
 
     // Remove `ws1` while unmerged: worktree dir & hidden refs vanish, unmerged branch stays.
-    ask(&engine, "workstreams.remove", json!({"id": ws1})).await;
+    ask(&engine, "channels.remove", json!({"id": ws1})).await;
     assert!(!data.join("worktrees").join(&ws1).exists());
     assert!(git(&repo, &["for-each-ref", &format!("refs/umbratic/{ws1}/")]).is_empty());
     assert!(git_ok(&repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch_before}")]));
 
     // Merge `ws2_branch` into `release/1.2`, then remove `ws2`: branch MUST be deleted automatically.
     git(&repo, &["merge", "--no-verify", "--no-edit", &ws2_branch]);
-    ask(&engine, "workstreams.remove", json!({"id": ws2})).await;
+    ask(&engine, "channels.remove", json!({"id": ws2})).await;
     assert!(!data.join("worktrees").join(&ws2).exists());
     assert!(!git_ok(&repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{ws2_branch}")]));
 }

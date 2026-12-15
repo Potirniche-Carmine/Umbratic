@@ -83,7 +83,7 @@ function PromptDialogBody({title, initial = '', placeholder, confirm, allowEmpty
   </DialogSheet>;
 }
 
-/** Asks for a name: a new workstream, a person's display name, or a new name for a folder or a workstream. */
+/** Asks for a name: a person's display name, or a new name for a channel. */
 export function PromptDialog(props: PromptDialogProps) {
   return <Portal><PromptDialogBody {...props} /></Portal>;
 }

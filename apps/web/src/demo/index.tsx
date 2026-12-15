@@ -63,9 +63,9 @@ function listenKeys(root: HTMLElement) {
 
 function start() {
   if (!mount || !wide.matches || frame?.getAttribute('data-umbratic-frame') === 'running') return;
-  // A narrower window gets a narrower list of workstreams and team panel, so the chat keeps room.
+  // A narrower window gets a narrower sidebar and members panel, so the chat keeps room.
   if (mount.getBoundingClientRect().width < 1180) configure({sidebarWidth: 200, panelWidth: 270});
-  keepDraft(DRAFT.workstream, DRAFT.body);
+  keepDraft(DRAFT.channel, DRAFT.body);
   holdFocus(mount);
   listenKeys(mount);
   AppRegistry.registerComponent('Umbratic', () => () => <App engine={{url: 'demo', key: 'demo'}} settings={false} />);

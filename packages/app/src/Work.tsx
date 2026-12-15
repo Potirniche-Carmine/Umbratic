@@ -32,8 +32,8 @@ export type StepsSource = {
 };
 
 /** What an agent is doing right now, in its own words: empty while it is not at work, or has not said. */
-export function useNote(workstreamId: string | null | undefined, handle: string): string {
-  return useSyncExternalStore(listenNotes, () => noteOf(workstreamId, handle), () => '');
+export function useNote(channelId: string | null | undefined, handle: string): string {
+  return useSyncExternalStore(listenNotes, () => noteOf(channelId, handle), () => '');
 }
 
 function mergeSteps(existing: Step[], incoming: Step[]): Step[] {

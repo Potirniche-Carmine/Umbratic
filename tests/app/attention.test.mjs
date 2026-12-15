@@ -1,109 +1,96 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {dot, folderInitials, homeNote, homeSections, inFolderOrder, jumpList, nextWaiting, outstanding, readable, since, summary} from '../../packages/app/src/attention.ts';
+import {dot, homeNote, homeSections, jumpList, nextWaiting, outstanding, readable, sidebarOrder, since, summary} from '../../packages/app/src/attention.ts';
 import {configureDraftSaver, draftOf, draftsVersion, flushDrafts, hasDraft, hydrateDrafts, keepDraft, markDraftCleared, subscribeDrafts} from '../../packages/app/src/drafts.ts';
 
-const workstream = (id, more = {}) => ({id, folderId: 'f1', name: id, team: {agents: []}, working: false, unread: 0, waiting: null, repliedAt: null, ...more});
+const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
+  repliedAt: null, createdAt: 0, ...more});
+const dm = (id, more = {}) => channel(id, {kind: 'dm', worktree: false, model: {provider: 'claude', model: 'opus', effort: 'default', fast: false}, ...more});
 
-test('a workstream shows one dot: yellow before blue before grey', () => {
-  assert.equal(dot(workstream('a')), null);
-  assert.equal(dot(workstream('a', {working: true})), 'working');
-  assert.equal(dot(workstream('a', {working: true, unread: 2})), 'unread');
-  assert.equal(dot(workstream('a', {unread: 1, waiting: 'question'})), 'waiting');
-  assert.equal(dot(workstream('a', {working: true, waiting: 'stopped'})), 'waiting');
+test('a channel shows one dot: yellow before blue before grey', () => {
+  assert.equal(dot(channel('a')), null);
+  assert.equal(dot(channel('a', {working: true})), 'working');
+  assert.equal(dot(channel('a', {working: true, unread: 2})), 'unread');
+  assert.equal(dot(channel('a', {unread: 1, waiting: 'question'})), 'waiting');
+  assert.equal(dot(channel('a', {working: true, waiting: 'stopped'})), 'waiting');
 });
 
-test('a folder and the logo show yellow or blue, never grey', () => {
-  assert.equal(summary([workstream('a', {working: true})]), null);
-  assert.equal(summary([workstream('a', {working: true}), workstream('b', {unread: 1})]), 'unread');
-  assert.equal(summary([workstream('a', {unread: 1}), workstream('b', {waiting: 'stopped'})]), 'waiting');
+test('Home shows yellow or blue, never grey', () => {
+  assert.equal(summary([channel('a', {working: true})]), null);
+  assert.equal(summary([channel('a', {working: true}), dm('b', {unread: 1})]), 'unread');
+  assert.equal(summary([channel('a', {unread: 1}), channel('b', {waiting: 'stopped'})]), 'waiting');
   assert.equal(summary([]), null);
 });
 
 test('reading clears blue, but a question or a stop stays until the person writes', () => {
-  assert.equal(readable(workstream('a', {unread: 1})), true);
-  assert.equal(readable(workstream('a', {unread: 1, waiting: 'question'})), false);
-  assert.equal(readable(workstream('a', {waiting: 'stopped'})), false);
-  assert.equal(readable(workstream('a', {working: true})), false);
-  assert.equal(outstanding(workstream('a', {waiting: 'question'})), true);
-  assert.equal(outstanding(workstream('a', {working: true})), false);
+  assert.equal(readable(channel('a', {unread: 1})), true);
+  assert.equal(readable(channel('a', {unread: 1, waiting: 'question'})), false);
+  assert.equal(readable(channel('a', {waiting: 'stopped'})), false);
+  assert.equal(readable(channel('a', {working: true})), false);
+  assert.equal(outstanding(channel('a', {waiting: 'question'})), true);
+  assert.equal(outstanding(channel('a', {working: true})), false);
 });
 
-test('Home lists what waits, what is unread, what works and what is recent, each workstream once', () => {
+test('Home lists what waits, what is unread and what works, channels and DMs alike, each once', () => {
   const list = [
-    workstream('old-unread', {unread: 1, repliedAt: 100}),
-    workstream('quiet', {repliedAt: 900}),
-    workstream('never', {}),
-    workstream('old-question', {waiting: 'question', repliedAt: 200}),
-    workstream('new-unread', {unread: 3, repliedAt: 800}),
-    workstream('working', {working: true, repliedAt: 950}),
-    workstream('working-unread', {working: true, unread: 1, repliedAt: 50}),
-    workstream('older-quiet', {repliedAt: 300}),
-    workstream('new-stop', {waiting: 'stopped', unread: 1, repliedAt: 700}),
+    channel('old-unread', {unread: 1, repliedAt: 100}),
+    channel('quiet', {repliedAt: 900}),
+    channel('old-question', {waiting: 'question', repliedAt: 200}),
+    dm('new-unread', {unread: 3, repliedAt: 800}),
+    channel('working', {working: true, repliedAt: 950}),
+    channel('working-unread', {working: true, unread: 1, repliedAt: 50}),
+    dm('new-stop', {waiting: 'stopped', unread: 1, repliedAt: 700}),
   ];
-  assert.deepEqual(homeSections(list).map(section => [section.title, section.workstreams.map(item => item.id)]), [
+  assert.deepEqual(homeSections(list).map(section => [section.title, section.channels.map(item => item.id)]), [
     ['Needs you', ['new-stop', 'old-question']],
     ['Unread', ['new-unread', 'old-unread', 'working-unread']],
     ['Working', ['working']],
-    ['Recent', ['quiet', 'older-quiet']],
   ]);
-  // A list with nothing in it is left out, and Recent goes back six workstreams.
-  assert.deepEqual(homeSections([workstream('never')]), []);
-  const many = Array.from({length: 9}, (_, index) => workstream(`w${index}`, {repliedAt: index + 1}));
-  assert.deepEqual(homeSections(many).map(section => [section.id, section.workstreams.map(item => item.id)]),
-    [['recent', ['w8', 'w7', 'w6', 'w5', 'w4', 'w3']]]);
+  // A list with nothing in it is left out.
+  assert.deepEqual(homeSections([channel('quiet', {repliedAt: 9})]), []);
 });
 
-test('a row of Home says why a workstream waits, or that its changes are still to be placed', () => {
-  assert.equal(homeNote(workstream('a')), null);
-  assert.equal(homeNote(workstream('a', {waiting: 'question'})), 'Question');
-  assert.equal(homeNote(workstream('a', {waiting: 'stopped', landing: {status: 'ready'}})), 'Stopped');
-  assert.equal(homeNote(workstream('a', {landing: {status: 'ready'}})), 'Changes ready');
-  assert.equal(homeNote(workstream('a', {landing: {status: 'conflict'}})), 'Conflict');
-  assert.equal(homeNote(workstream('a', {landing: {status: 'appliedLocal'}})), null);
+test('a row of Home says why a channel waits, or that its changes are still to be placed', () => {
+  assert.equal(homeNote(channel('a')), null);
+  assert.equal(homeNote(channel('a', {waiting: 'question'})), 'Question');
+  assert.equal(homeNote(channel('a', {waiting: 'stopped', landing: {status: 'ready'}})), 'Stopped');
+  assert.equal(homeNote(channel('a', {landing: {status: 'ready'}})), 'Changes ready');
+  assert.equal(homeNote(channel('a', {landing: {status: 'conflict'}})), 'Conflict');
+  assert.equal(homeNote(channel('a', {landing: {status: 'appliedLocal'}})), null);
 });
 
-test('the next waiting workstream goes round every folder in the rail order, skipping the open one', () => {
-  const folders = [{id: 'f1'}, {id: 'f2'}];
-  const list = inFolderOrder(folders, [
-    workstream('b1', {folderId: 'f2', waiting: 'question'}),
-    workstream('a1', {folderId: 'f1'}),
-    workstream('a2', {folderId: 'f1', waiting: 'stopped'}),
-    workstream('a3', {folderId: 'f1', unread: 1}),
-    workstream('c1', {folderId: 'gone', waiting: 'question'}),
+test('the next waiting one goes round the channels, then the DMs newest first, skipping the open one', () => {
+  const list = sidebarOrder([
+    dm('d-old', {waiting: 'question', repliedAt: 10}),
+    channel('a1'),
+    channel('a2', {waiting: 'stopped'}),
+    dm('d-new', {repliedAt: 90}),
+    channel('a3', {unread: 1}),
   ]);
-  assert.deepEqual(list.map(item => item.id), ['a1', 'a2', 'a3', 'b1']);
+  assert.deepEqual(list.map(item => item.id), ['a1', 'a2', 'a3', 'd-new', 'd-old']);
   assert.equal(nextWaiting(list, 'a1', 1).id, 'a2');
-  assert.equal(nextWaiting(list, 'a2', 1).id, 'b1');
-  assert.equal(nextWaiting(list, 'b1', 1).id, 'a2');
-  assert.equal(nextWaiting(list, 'a1', -1).id, 'b1');
+  assert.equal(nextWaiting(list, 'a2', 1).id, 'd-old');
+  assert.equal(nextWaiting(list, 'd-old', 1).id, 'a2');
+  assert.equal(nextWaiting(list, 'a1', -1).id, 'd-old');
   assert.equal(nextWaiting(list, null, 1).id, 'a2');
-  assert.equal(nextWaiting(list, null, -1).id, 'b1');
+  assert.equal(nextWaiting(list, null, -1).id, 'd-old');
   assert.equal(nextWaiting(list.slice(0, 2), 'a2', 1), null);
   assert.equal(nextWaiting([], null, 1), null);
 });
 
-test('⌘K lists every folder’s workstreams in rail order, found by their name or their folder’s', () => {
-  const folders = [{id: 'f1', name: 'umbratic'}, {id: 'f2', name: 'Payments-API'}];
+test('⌘K lists channels and DMs in the sidebar’s order, found by name, folder or a DM’s model', () => {
   const list = [
-    workstream('Refunds', {folderId: 'f2'}),
-    workstream('Release 0.2', {folderId: 'f1'}),
-    workstream('Docs pass', {folderId: 'f1'}),
+    dm('Rounding', {folder: '/Users/you/Projects/storefront', repliedAt: 5}),
+    channel('Release 0.2', {folder: '/Users/you/Projects/umbratic'}),
+    channel('Refunds', {folder: '/Users/you/Projects/payments-api'}),
   ];
-  const names = query => jumpList(folders, list, query).map(item => item.name);
-  assert.deepEqual(names(''), ['Release 0.2', 'Docs pass', 'Refunds']);
-  assert.deepEqual(names('  RE '), ['Release 0.2', 'Refunds']);
+  const names = query => jumpList(list, query, item => (item.model ? 'Claude Opus 5.5' : '')).map(item => item.name);
+  assert.deepEqual(names(''), ['Release 0.2', 'Refunds', 'Rounding']);
+  assert.deepEqual(names('  REFU '), ['Refunds']);
+  assert.deepEqual(names('store'), ['Rounding']);
   assert.deepEqual(names('payments'), ['Refunds']);
+  assert.deepEqual(names('opus'), ['Rounding']);
   assert.deepEqual(names('nothing'), []);
-});
-
-test('a folder square takes the first letters of two words, or two letters of one', () => {
-  assert.equal(folderInitials('umbratic'), 'Um');
-  assert.equal(folderInitials('marketing-site'), 'MS');
-  assert.equal(folderInitials('payments_api v2'), 'PA');
-  assert.equal(folderInitials('.dotfiles'), 'Do');
-  assert.equal(folderInitials('été'), 'Ét');
-  assert.equal(folderInitials('x'), 'X');
 });
 
 test('a time is said as briefly as a row has room for', () => {
@@ -166,7 +153,7 @@ test('draft persistence coalesces edits, skips unchanged writes, and preserves u
     await flushDrafts();
     assert.equal(writes.length, 1);
 
-    // Removing a workstream from liveIds prunes its draft.
+    // Removing a channel from liveIds prunes its draft.
     hydrateDrafts({}, new Set(['a']));
     assert.equal(draftOf('b'), '');
   } finally {

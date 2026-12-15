@@ -1,7 +1,9 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {dot, folderInitials, jumpList, outstanding} from './attention';
+import {Avatar} from './Avatar';
+import {dot, jumpList, outstanding} from './attention';
 import {Hoverable} from './controls';
+import {folderName} from './dms';
 import {hasDraft} from './drafts';
 import {pressEscape, useEscape} from './escape';
 import {desktop, keyProps, macos, noFocusRing, pressedKey, useCursorOver, windows, type KeyInfo} from './host';
@@ -9,22 +11,24 @@ import {Icon} from './Icon';
 import {Backdrop} from './Menu';
 import {Appear, FadeBackdrop, SPRING} from './motion';
 import {Portal} from './Portal';
-import type {Folder, Workstream} from './protocol';
+import type {Channel, Provider} from './protocol';
 import {describe, StatusDot} from './Sidebar';
+import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 
 const ROW = 38;
 const GAP = 2;
 const LIST = 340;
 
-type JumpProps = {folders: Folder[]; workstreams: Workstream[]; onOpen: (id: string) => void; onClose: () => void};
+type JumpProps = {channels: Channel[]; providers: Provider[]; onOpen: (id: string) => void; onClose: () => void};
 
-function JumpBody({folders, workstreams, onOpen, onClose}: JumpProps) {
+function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
   const {colors} = useTheme(); const styles = useStyles();
   useEscape(onClose);
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
-  const shown = jumpList(folders, workstreams, query);
+  const model = (channel: Channel) => (channel.model ? agentModelName({...channel.model, name: channel.model.provider}, providers) : '');
+  const shown = jumpList(channels, query, model);
   const at = Math.min(index, Math.max(0, shown.length - 1));
   const list = useRef<ScrollView>(null);
   const offset = useRef(0);
@@ -48,19 +52,19 @@ function JumpBody({folders, workstreams, onOpen, onClose}: JumpProps) {
   };
   const desktopKeys = desktop ? keyProps(['ArrowDown', 'ArrowUp', 'Enter', 'Escape'], onKey) : {};
   const field = useCursorOver('field');
-  const name = (id: string) => folders.find(folder => folder.id === id)?.name ?? '';
+  const where = (channel: Channel) => [model(channel), channel.folder ? folderName(channel.folder) : ''].filter(Boolean).join(' · ');
 
   return <>
     <FadeBackdrop style={StyleSheet.absoluteFill}>
       <Backdrop label="Close dialog" onPress={onClose} style={styles.backdrop} />
     </FadeBackdrop>
     <View style={styles.place} pointerEvents="box-none">
-      <Appear origin="top" from={0.97} response={SPRING.modal} accessibilityLabel="Jump to a workstream" accessibilityViewIsModal style={styles.sheet}>
+      <Appear origin="top" from={0.97} response={SPRING.modal} accessibilityLabel="Jump to a channel" accessibilityViewIsModal style={styles.sheet}>
         <View {...field} style={styles.search}>
           <Icon name="search" color={colors.muted} size={16} />
           <TextInput autoFocus {...noFocusRing} spellCheck={false} value={query} onChangeText={text => { setQuery(text); setIndex(0); }}
-            placeholder="Jump to a workstream…" placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
-            accessibilityLabel="Jump to a workstream" style={styles.input}
+            placeholder="Jump to a channel or DM…" placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
+            accessibilityLabel="Jump to a channel" style={styles.input}
             onSubmitEditing={() => { if (shown[at]) pick(shown[at].id); }}
             onKeyPress={event => { if (!desktop && onKey(pressedKey(event))) event.preventDefault(); }} {...desktopKeys} />
         </View>
@@ -68,25 +72,26 @@ function JumpBody({folders, workstreams, onOpen, onClose}: JumpProps) {
           scrollEventThrottle={16} onScroll={event => { offset.current = event.nativeEvent.contentOffset.y; }}>
           {shown.map((item, row) => {
             const state = dot(item);
-            return <Hoverable key={item.id} accessibilityRole="button" accessibilityLabel={`${describe(item, hasDraft(item.id))}, in ${name(item.folderId)}`}
+            return <Hoverable key={item.id} accessibilityRole="button" accessibilityLabel={`${describe(item, hasDraft(item.id))}${where(item) ? `, ${where(item)}` : ''}`}
               onPress={() => pick(item.id)}
               style={({hovered, pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, row === at && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.85}]}>
-              <View style={styles.tile}><Text selectable={false} style={styles.initials}>{folderInitials(name(item.folderId))}</Text></View>
+              {item.model ? <Avatar provider={item.model.provider} size={22} />
+                : <View style={styles.tile}><Icon name="hash" color={colors.secondary} size={13} /></View>}
               <View style={styles.nameWrap}>
                 <Text selectable={false} numberOfLines={1} style={[styles.name, outstanding(item) && styles.bold]}>{item.name}</Text>
               </View>
-              <Text selectable={false} numberOfLines={1} style={styles.folder}>{name(item.folderId)}</Text>
+              <Text selectable={false} numberOfLines={1} style={styles.folder}>{where(item)}</Text>
               <View style={styles.dot}>{state ? <StatusDot state={state} /> : null}</View>
             </Hoverable>;
           })}
-          {!shown.length ? <Text selectable={false} style={styles.none}>No workstream matches.</Text> : null}
+          {!shown.length ? <Text selectable={false} style={styles.none}>Nothing matches.</Text> : null}
         </ScrollView>
       </Appear>
     </View>
   </>;
 }
 
-/** ⌘K: every folder's workstreams with their dots, found by typing a part of a name and opened with Enter or a click. */
+/** ⌘K: every channel and DM chat with its dot, found by typing a part of a name and opened with Enter or a click. */
 export function Jump(props: JumpProps) {
   return <Portal><JumpBody {...props} /></Portal>;
 }
@@ -102,8 +107,7 @@ const useStyles = themed(colors => StyleSheet.create({
   list: {maxHeight: LIST, marginTop: 8},
   rows: {gap: GAP},
   row: {height: ROW, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 12, borderRadius: 7},
-  tile: {width: 24, height: 24, borderRadius: 7, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
-  initials: {fontSize: 10, fontWeight: '600', color: colors.secondary},
+  tile: {width: 22, height: 22, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
   nameWrap: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center'},
   name: {flexShrink: 1, minWidth: 0, fontSize: 14, color: colors.text},
   bold: {fontWeight: '600'},

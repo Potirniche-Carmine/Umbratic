@@ -1,7 +1,6 @@
 import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Animated, Easing, Image, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
-import {Avatar, AvatarStack, CircleFill} from './Avatar';
-import {ContextRing} from './ContextRing';
+import {Avatar, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {pressEscape} from './escape';
 import {canDictate, cursorStyle, desktop, fileUri, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, onPastedImages, pressedKey, scrollCaretIntoView, secondaryProps, startNativeDictation, startWebDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
@@ -13,10 +12,8 @@ import {continueMarkdownList} from './listEdit';
 import {MenuRow, MenuRule, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
-import {commandsFor, type Command} from './commands';
-import type {ContextUsage, ImageAttachment, Provider, ProviderId, Skill, TeamChoice, Workstream} from './protocol';
-import {agentModelName, effortLabel, mentionsFor, modelOffers, modelPicks, teamChoice, teamMode, teamPillProviders, type Efforts, type Mention, type ModelPick} from './team';
-import {TeamEditor} from './TeamEditor';
+import type {Channel, ImageAttachment, ProviderId, Skill} from './protocol';
+import {mentionsFor, type Mention} from './team';
 
 export const COMPOSER_WIDTH = 860;
 const MIN_COMPOSER_WIDTH = 440;
@@ -27,45 +24,33 @@ const MAX_LINES = 8;
 const MAX_HEIGHT = LINE * MAX_LINES + 4;
 
 /** What the shortcuts do to the composer from outside it. */
-export type ComposerHandle = {focus: () => void; toggleTeam: () => void};
+export type ComposerHandle = {focus: () => void};
 
 export type ComposerProps = {
-  workstream: Workstream; context?: ContextUsage | null; providers: Provider[]; sendWithEnter: boolean;
-  /** Focus the message field when this workstream opens. */
+  channel: Channel; sendWithEnter: boolean;
+  /** Who a DM's messages go to: its model's name. Absent in a channel, where they go to the lead. */
+  agentName?: string;
+  /** Focus the message field when this channel opens. */
   autoFocus?: boolean;
   /** Tooltips, with the shortcuts as they are now. */
-  tips: {send: string; stop: string; team: string};
-  onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void; onSetTeam: (team: TeamChoice) => void;
+  tips: {send: string; stop: string};
+  onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
   /** Opens the folder browser on files; `insert` puts the chosen path in the draft. */
   onPickFile: (insert: (relative: string) => void) => void;
   /** Opens the folder browser on folders; `insert` puts the chosen path in the draft. */
   onPickFolder?: (insert: (relative: string) => void) => void;
-  /** The subagents at work: a draft that starts with `@` offers them, and what opens with one's handle is written to it.
-   * On Direct, while nobody works, `@` offers the models of the connected CLIs instead, and `/` Umbratic's commands. */
+  /** The subagents at work: a draft that starts with `@` offers them, and what opens with one's handle is written to it. */
   mentions?: Mention[];
-  /** The effort last chosen for each model on Direct: what `@` offers a model at. */
-  efforts?: Efforts;
-  /** Enabled skills and slash commands of the team's lead provider, shown under `+ -> Actions`. */
+  /** Enabled skills and slash commands of the lead's provider, shown under `+ -> Actions`. */
   leadActions?: Skill[];
   /** Lazily loads lead actions if background preloading has not cached the lead CLI yet. */
   onEnsureLeadActions?: () => void;
-  /** Show the lead's context ring in the chat's lower right corner (Expert › Settings › General). */
-  showContext?: boolean;
-  /** Whether Expert mode is enabled, unlocking Custom teams and Access levels. */
-  expert?: boolean;
-  /** Compacts the lead's saved CLI session for this workstream. */
-  onCompact?: () => void;
-  /** Clears saved CLI sessions for this workstream so the next turn starts fresh. */
-  onNewSession?: () => void;
   /** Persisted horizontal width from Settings, if the person dragged the sides. */
   savedWidth?: number | null;
   /** Called on drag release to persist the chosen horizontal width in SQLite Settings. */
   onSaveWidth?: (width: number) => void;
-  /** Error returned by the engine when a team change could not be applied. */
-  teamError?: string | null;
-  onClearTeamError?: () => void;
-  /** The team editor or context menu opened or closed: while open, shortcuts are held. */
-  onTeamEditor?: (open: boolean) => void;
+  /** A menu or a picture over the composer opened or closed: while one is open, shortcuts are held. */
+  onHeld?: (open: boolean) => void;
   /** Called when the composer input receives focus (used to activate its split pane). */
   onFocus?: () => void;
 };
@@ -241,31 +226,18 @@ function PlusMenu(props: PlusMenuProps) {
 /** A draft that is so far only an unfinished `@name`: what follows the `@`. A model's name can have a dot in it. */
 const NAMING = /^\s*@([\p{L}\p{N}_.-]*)$/u;
 
-/** What the message box offers over itself while the draft is only an unfinished `@name` or `/name`: a subagent at
- * work to write to, a model to put a Direct agent on, or a command to open the message with. */
-type Offer =
-  | {kind: 'subagent'; key: string; mention: Mention}
-  | {kind: 'model'; key: string; model: ModelPick}
-  | {kind: 'command'; key: string; command: Command};
+/** What the message box offers over itself while the draft is only an unfinished `@name`: a subagent at work to
+ * write to. */
+type Offer = {kind: 'subagent'; key: string; mention: Mention};
 
-const OFFERS = {subagent: 'Subagents at work', model: 'Models', command: 'Commands'};
 const OFFER_ROW = 29;
 const OFFER_ROWS = 8;
-/** A model's row has its effort at its right, and is as much wider. */
-const OFFER_WIDTH = {subagent: 252, model: 300, command: 252};
+const OFFER_WIDTH = 252;
 
 /** How an offer reads: whose face it has, its name, what stands at its right, and what a screen reader says of it. */
 function offerRow(offer: Offer): {provider?: ProviderId | null; name: string; tail?: string; label: string} {
-  switch (offer.kind) {
-    case 'subagent': return {provider: offer.mention.provider, name: offer.mention.name, tail: `#${offer.mention.number}`,
-      label: `Write to ${offer.mention.name}, subagent ${offer.mention.number}`};
-    case 'model': {
-      const effort = offer.model.efforts.length ? effortLabel(offer.model.effort) : undefined;
-      return {provider: offer.model.provider, name: offer.model.name, tail: effort,
-        label: `Switch to ${offer.model.name}${effort ? `, ${effort} effort` : ''}`};
-    }
-    case 'command': return {name: offer.command.name, tail: offer.command.hint, label: `${offer.command.name}, ${offer.command.hint}`};
-  }
+  return {provider: offer.mention.provider, name: offer.mention.name, tail: `#${offer.mention.number}`,
+    label: `Write to ${offer.mention.name}, subagent ${offer.mention.number}`};
 }
 
 /** What the draft being typed could be, over the message box. The field keeps the keys: the arrows move `picked`, and
@@ -275,23 +247,21 @@ function OfferMenu({anchor, offers, picked, onPick, onClose}: {
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const list = useRef<ScrollView>(null);
-  // A long list of models scrolls: the arrows keep the one they are on in view.
+  // A long list scrolls: the arrows keep the one they are on in view.
   useEffect(() => {
     list.current?.scrollTo({y: Math.max(0, (picked - OFFER_ROWS + 2) * OFFER_ROW), animated: false});
   }, [picked]);
   return <Portal>
-    <PopoverSheet above anchor={anchor} width={OFFER_WIDTH[offers[0].kind]} offset={8} label={OFFERS[offers[0].kind]} onClose={onClose} style={styles.plusMenu}>
+    <PopoverSheet above anchor={anchor} width={OFFER_WIDTH} offset={8} label="Subagents at work" onClose={onClose} style={styles.plusMenu}>
       <ScrollView ref={list} {...noFocusRing} style={styles.offers} keyboardShouldPersistTaps="handled">
         {offers.map((offer, index) => {
           const row = offerRow(offer);
-          const current = offer.kind === 'model' && offer.model.current;
           return <Hoverable key={offer.key} accessibilityRole="menuitem" accessibilityLabel={row.label}
-            accessibilityState={{selected: index === picked, checked: current || undefined}} onPress={() => onPick(offer)}
+            accessibilityState={{selected: index === picked}} onPress={() => onPick(offer)}
             style={({hovered}) => [styles.mention, index === picked ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.menuField}]}>
             {row.provider !== undefined ? <Avatar provider={row.provider} size={18} /> : null}
             <Text selectable={false} numberOfLines={1} style={styles.mentionName}>{row.name}</Text>
             {row.tail ? <Text selectable={false} numberOfLines={1} style={styles.mentionNumber}>{row.tail}</Text> : null}
-            {current ? <><View style={styles.spacer} /><Icon name="check" color={colors.muted} size={13} stroke={2} /></> : null}
           </Hoverable>;
         })}
       </ScrollView>
@@ -301,14 +271,14 @@ function OfferMenu({anchor, offers, picked, onPick, onClose}: {
 
 /**
  * Where the person writes to the lead. With Send with Enter on, Enter sends and Shift-Enter starts a new line;
- * off, Enter starts a new line and Mod-Enter sends. + opens Files, Folder, and Actions; the team pill opens the team
- * editor; the mic starts voice dictation. While the team works, the send button stops it, and Enter still sends (the
+ * off, Enter starts a new line and Mod-Enter sends. + opens Files, Folder, and Actions; the mic starts voice
+ * dictation. While the team works, the send button stops it, and Enter still sends (the
  * message waits for the lead). On macOS the field hands over only the keys it is told of (`keyDownEvents`), with
  * exactly their modifiers, so the others stay the field's own.
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
-  workstream, context, providers, sendWithEnter, autoFocus, tips, onSend, onStop, onSetTeam,
-  onPickFile, onPickFolder, mentions, efforts, leadActions, onEnsureLeadActions, showContext, expert, onCompact, onNewSession, savedWidth, onSaveWidth, teamError, onClearTeamError, onTeamEditor, onFocus,
+  channel, agentName, sendWithEnter, autoFocus, tips, onSend, onStop,
+  onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -316,7 +286,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const boxWidthRef = useRef(COMPOSER_WIDTH);
   const [webBoxWidth, setWebBoxWidth] = useState(0);
   const [wideEnoughToResizeX, setWideEnoughToResizeX] = useState(true);
-  const [draft, setDraft] = useState(() => draftOf(workstream.id));
+  const [draft, setDraft] = useState(() => draftOf(channel.id));
   const [height, setHeight] = useState(MIN_HEIGHT);
   const [selection, setSelection] = useState<{start: number; end: number} | undefined>(undefined);
   const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
@@ -326,14 +296,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [micHovered, setMicHovered] = useState(false);
   const [dictating, setDictating] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [teamAnchor, setTeamAnchor] = useState<Rect | null>(null);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
   const [mentionAnchor, setMentionAnchor] = useState<Rect | null>(null);
   const [mentionPicked, setMentionPicked] = useState(0);
   const [mentionsClosed, setMentionsClosed] = useState(false);
-  const teamMeasureRef = useRef(0);
   const plusMeasureRef = useRef(0);
-  const [contextOpen, setContextOpen] = useState(false);
   const [previewImageUri, setPreviewImageUri] = useState<string | null>(null);
   const closeImagePreview = useCallback(() => setPreviewImageUri(null), []);
   const [images, setImages] = useState<(ImageAttachment & {id: number})[]>([]);
@@ -343,7 +310,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const input = useRef<TextInput>(null);
   const box = useRef<View>(null);
   const plus = useRef<View>(null);
-  const pill = useRef<View>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const caretRef = useRef(draft.length);
@@ -363,8 +329,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (!resizingX && savedWidth !== undefined) setUserWidth(savedWidth);
   }, [savedWidth, resizingX]);
   const shownHeight = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, height));
-  const leadContext = context ?? workstream.context ?? null;
-  const ring = !!showContext && !!leadContext && !!onCompact && !!onNewSession;
   const side = 16;
   const preferredWidth = Math.max(MIN_COMPOSER_WIDTH, Math.min(MAX_COMPOSER_WIDTH, userWidth ?? COMPOSER_WIDTH));
 
@@ -499,32 +463,14 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const panLeft = useMemo(() => makeSidePan('left'), []);
   const panRight = useMemo(() => makeSidePan('right'), []);
 
-  // The composer is drawn afresh for each workstream (its `key`) and starts from that workstream's draft.
-  useEffect(() => { keepDraft(workstream.id, draft); }, [workstream.id, draft]);
-  useEffect(() => () => { void flushDrafts(workstream.id); }, [workstream.id]);
-  useEffect(() => { onTeamEditor?.(!!teamAnchor || !!plusAnchor || contextOpen || !!previewImageUri); }, [teamAnchor, plusAnchor, contextOpen, previewImageUri, onTeamEditor]);
-  useEffect(() => () => onTeamEditor?.(false), [onTeamEditor]);
-  const closeTeam = useCallback(() => {
-    teamMeasureRef.current++;
-    setTeamAnchor(null);
-    onClearTeamError?.();
-  }, [onClearTeamError]);
-  const openTeam = useCallback(() => {
-    plusMeasureRef.current++;
-    setPlusAnchor(null);
-    const token = ++teamMeasureRef.current;
-    measure(pill).then(rect => {
-      if (teamMeasureRef.current === token) setTeamAnchor(rect);
-    });
-  }, []);
-  const toggleTeam = useCallback(() => {
-    if (teamAnchor) closeTeam();
-    else openTeam();
-  }, [teamAnchor, closeTeam, openTeam]);
+  // The composer is drawn afresh for each channel (its `key`) and starts from that channel's draft.
+  useEffect(() => { keepDraft(channel.id, draft); }, [channel.id, draft]);
+  useEffect(() => () => { void flushDrafts(channel.id); }, [channel.id]);
+  useEffect(() => { onHeld?.(!!plusAnchor || !!previewImageUri); }, [plusAnchor, previewImageUri, onHeld]);
+  useEffect(() => () => onHeld?.(false), [onHeld]);
   useImperativeHandle(ref, () => ({
     focus: () => input.current?.focus(),
-    toggleTeam,
-  }), [toggleTeam]);
+  }), []);
 
   useEffect(() => {
     if (!autoFocus) return;
@@ -699,7 +645,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     pendingWebCursorRef.current = null;
     imagesRef.current = [];
     setSelection(undefined);
-    markDraftCleared(workstream.id);
+    markDraftCleared(channel.id);
     setDraft('');
     setImages([]);
     setHeight(MIN_HEIGHT);
@@ -717,34 +663,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     requestAnimationFrame(() => input.current?.focus());
   }, []);
 
-  // While the draft is only an unfinished @name or /name, what it could be is offered over the box: on Direct a command
-  // for `/`, and for `@` the models of the connected CLIs while nobody works; the subagents at work for `@` otherwise.
-  // A model is offered at an effort, and at each of its efforts once a name is typed after `@`.
+  // While the draft is only an unfinished @name, the subagents at work it could be are offered over the box.
   const naming = NAMING.exec(draft);
   const named = naming?.[1];
-  const leadSeat = teamChoice(workstream.team).lead;
-  const onDirect = teamMode(workstream.team) === 'direct';
-  const switching = onDirect && !workstream.working;
-  const offered = useMemo<Offer[]>(() => {
-    if (named === undefined) {
-      return onDirect ? commandsFor(draft).map(command => ({kind: 'command' as const, key: command.name, command})) : [];
-    }
-    if (switching) {
-      return modelOffers(modelPicks(leadSeat, providers, efforts), named)
-        .map(model => ({kind: 'model' as const, key: `${model.provider} ${model.model} ${model.effort}`, model}));
-    }
-    return mentions?.length ? mentionsFor(mentions, named).map(mention => ({kind: 'subagent' as const, key: mention.handle, mention})) : [];
-  }, [draft, named, onDirect, switching, leadSeat.provider, leadSeat.model, leadSeat.effort, providers, efforts, mentions]);
+  const offered = useMemo<Offer[]>(() => (named !== undefined && mentions?.length
+    ? mentionsFor(mentions, named).map(mention => ({kind: 'subagent' as const, key: mention.handle, mention})) : []), [named, mentions]);
   const offering = offered.length > 0 && !mentionsClosed;
   const picked = Math.min(mentionPicked, offered.length - 1);
   // A menu closed with Esc or a click outside comes back as soon as the name is typed on.
   useEffect(() => {
     setMentionsClosed(false);
   }, [draft]);
-  // The arrows start from the first offer, or among one model's efforts from the one Enter would have taken anyway.
-  useEffect(() => {
-    setMentionPicked(Math.max(0, offered.findIndex(offer => offer.kind === 'model' && offer.model.preferred)));
-  }, [named, offered[0]?.kind]);
+  // The arrows start from the first offer.
+  useEffect(() => { setMentionPicked(0); }, [named]);
   useEffect(() => {
     if (!offering) { setMentionAnchor(null); setMentionPicked(0); return; }
     let open = true;
@@ -759,17 +690,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setDraft(next);
     requestAnimationFrame(() => input.current?.focus());
   };
-  /** A subagent's handle or a command is written into the box to go on from; a model is switched to, at the effort
-   * its row names, and the box is empty again. */
-  const take = (offer: Offer) => {
-    if (offer.kind === 'subagent') return write(`@${offer.mention.handle} `);
-    if (offer.kind === 'command') return write(`${offer.command.name} `);
-    if (!offer.model.current) {
-      const {provider, model, effort} = offer.model;
-      onSetTeam({...teamChoice(workstream.team), lead: {provider, model, effort}});
-    }
-    write('');
-  };
+  /** A subagent's handle is written into the box to go on from. */
+  const take = (offer: Offer) => write(`@${offer.mention.handle} `);
 
   const insertAction = useCallback((name: string) => {
     const slug = name.replace(/^\/+/, '');
@@ -860,7 +782,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
   const openPlus = () => {
-    closeTeam();
     if (plusAnchor) { closePlus(); return; }
     onEnsureLeadActions?.();
     const token = ++plusMeasureRef.current;
@@ -871,15 +792,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const pickFiles = useCallback(() => onPickFile(insertPath), [onPickFile, insertPath]);
   const pickFolder = useCallback(() => (onPickFolder ?? onPickFile)(insertPath), [onPickFolder, onPickFile, insertPath]);
 
-  const leadAgent = workstream.team.agents.find(agent => agent.role === 'lead') ?? workstream.team.agents[0];
-  const leadName = leadAgent ? agentModelName(leadAgent, providers) : 'Lead';
-  const mode = teamMode(workstream.team);
-  const isDirect = mode === 'direct';
-  // On Direct there is one agent and no team to name: the button says which model it is.
-  const modeLabel = mode === 'direct' ? leadName : mode === 'auto' ? 'Auto' : 'Custom';
+  const isDirect = !!agentName;
+  const leadName = agentName ?? 'Lead';
   const dictateAvailable = canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
-  const working = workstream.working;
+  const working = channel.working;
   const empty = !draft.trim() && images.length === 0;
 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
@@ -923,22 +840,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             </Hoverable>
           </Tip>
         </View>
-        <View ref={pill} collapsable={false} style={styles.teamTip}>
-          <Tip text={tips.team} style={styles.teamTip}>
-            <Hoverable accessibilityRole="button" accessibilityLabel={isDirect ? `${modeLabel}. Choose model` : `${modeLabel}. Edit team`} accessibilityState={{expanded: !!teamAnchor}}
-              onPress={toggleTeam}
-              style={({hovered, pressed}) => [styles.team, (hovered || pressed || teamAnchor) && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.8}]}>
-              <AvatarStack providers={teamPillProviders(workstream.team)} ring={teamAnchor ? colors.menuSelected : colors.fill} />
-              <Text selectable={false} numberOfLines={1} style={styles.teamText}>{modeLabel}</Text>
-              <Icon name="chevronDown" color={colors.secondary} size={13} stroke={2} />
-            </Hoverable>
-          </Tip>
-        </View>
         <View style={styles.spacer} />
-        {ring && leadContext && onCompact && onNewSession && (
-          <ContextRing context={leadContext} leadName={leadName} direct={isDirect} working={working}
-            onCompact={onCompact} onNewSession={onNewSession} onOpenChange={setContextOpen} />
-        )}
         <Tip text={micTip}>
           <Hoverable accessibilityRole="button"
             accessibilityLabel={dictating ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
@@ -994,8 +896,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
     {offering && mentionAnchor && <OfferMenu anchor={mentionAnchor} offers={offered} picked={picked} onPick={take} onClose={closeMentions} />}
-    {teamAnchor && <TeamEditor anchor={teamAnchor} team={workstream.pendingTeam ?? workstream.team} providers={providers} working={working} error={teamError}
-      expert={expert} onChange={onSetTeam} onClose={closeTeam} />}
   </View>;
 }));
 
@@ -1019,9 +919,6 @@ const useStyles = themed(colors => StyleSheet.create({
   inputDesktop: {minHeight: MIN_HEIGHT, maxHeight: MAX_HEIGHT},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 28, marginTop: 10, marginBottom: 8, paddingHorizontal: 10},
   plus: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
-  team: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 28, borderRadius: 14, paddingLeft: 3, paddingRight: 10, backgroundColor: colors.fill, flexShrink: 1},
-  teamText: {fontSize: 14, color: colors.text, flexShrink: 1},
-  teamTip: {flexShrink: 1, minWidth: 0},
   spacer: {flex: 1, minWidth: 0},
   mic: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   micDisabled: {opacity: 0.45},

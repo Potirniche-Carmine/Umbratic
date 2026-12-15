@@ -8,7 +8,7 @@ test('what an agent says it is doing is kept in its own words, and gone when it 
   tellNote('w1', {handle: 'lead', working: true, note: 'Show uncommitted diff and recent history'});
   assert.equal(noteOf('w1', 'lead'), 'Show uncommitted diff and recent history');
   assert.equal(heard, 1);
-  // The same note again is no news, and another workstream's lead is another agent.
+  // The same note again is no news, and another channel's lead is another agent.
   tellNote('w1', {handle: 'lead', working: true, note: 'Show uncommitted diff and recent history'});
   assert.equal(heard, 1);
   assert.equal(noteOf('w2', 'lead'), '');
@@ -17,7 +17,7 @@ test('what an agent says it is doing is kept in its own words, and gone when it 
   tellNote('w1', {handle: 'lead', working: false, note: 'Writing'});
   assert.equal(noteOf('w1', 'lead'), '');
   assert.equal(heard, 2);
-  // Opening a workstream replaces what was kept of it with what the engine says of it now.
+  // Opening a channel replaces what was kept of it with what the engine says of it now.
   tellNote('w1', {handle: 'worker-1', working: true, note: 'Running npm test'});
   tellNote('w2', {handle: 'lead', working: true, note: 'Thinking'});
   keepNotes('w1', [{handle: 'reviewer', working: true, note: 'Reading a.rs'}, {handle: 'lead', working: false, note: ''}]);

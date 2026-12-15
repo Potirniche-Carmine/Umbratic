@@ -35,9 +35,9 @@ export function binding(id: string, overrides: Overrides): string | null {
   return overrides[id] ?? null;
 }
 
-/** Every chord a shortcut answers to: one, or Mod+1 to Mod+9 for the jump to a workstream. */
+/** Every chord a shortcut answers to: one, or Mod+1 to Mod+9 for the jump to a channel. */
 export function chordsOf(id: string, overrides: Overrides): string[] {
-  if (id === 'workstream.jump') return Array.from({length: 9}, (_, index) => `Mod+${index + 1}`);
+  if (id === 'channel.jump') return Array.from({length: 9}, (_, index) => `Mod+${index + 1}`);
   const chord = binding(id, overrides);
   return chord ? [chord] : [];
 }
@@ -64,7 +64,7 @@ export function shortcutAction(event: ShortcutEvent, overrides: Overrides): Shor
     const chords = chordsOf(item.id, overrides);
     const index = chords.indexOf(event.chord);
     if (index < 0) continue;
-    return item.id === 'workstream.jump' ? {id: item.id, index} : {id: item.id};
+    return item.id === 'channel.jump' ? {id: item.id, index} : {id: item.id};
   }
   return null;
 }

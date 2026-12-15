@@ -1,60 +1,54 @@
-import type {Folder, Workstream} from './protocol';
+import type {Channel} from './protocol';
 
 /**
- * The one dot a workstream shows, the most pressing first: yellow while it waits on the person (the lead asked a
- * question, or the run stopped with an error), blue while a reply to them is unread, grey while its team works.
+ * The one dot a channel or DM shows, the most pressing first: yellow while it waits on the person (the lead asked a
+ * question, or the run stopped with an error), blue while a reply to them is unread, grey while its agents work.
  */
 export type Dot = 'waiting' | 'unread' | 'working';
 
-export function dot(workstream: Workstream): Dot | null {
-  if (workstream.waiting) return 'waiting';
-  if (workstream.unread > 0) return 'unread';
-  return workstream.working ? 'working' : null;
+export function dot(channel: Channel): Dot | null {
+  if (channel.waiting) return 'waiting';
+  if (channel.unread > 0) return 'unread';
+  return channel.working ? 'working' : null;
 }
 
-/** The dot of a folder's square, and of the logo for every folder: yellow before blue. A team at work shows none. */
-export function summary(workstreams: Workstream[]): 'waiting' | 'unread' | null {
-  if (workstreams.some(workstream => workstream.waiting)) return 'waiting';
-  return workstreams.some(workstream => workstream.unread > 0) ? 'unread' : null;
+/** The dot of Home for every channel and DM: yellow before blue. Agents at work show none. */
+export function summary(channels: Channel[]): 'waiting' | 'unread' | null {
+  if (channels.some(channel => channel.waiting)) return 'waiting';
+  return channels.some(channel => channel.unread > 0) ? 'unread' : null;
 }
 
 /** Yellow or blue: what waits to be looked at. */
-export function outstanding(workstream: Workstream): boolean {
-  return !!workstream.waiting || workstream.unread > 0;
+export function outstanding(channel: Channel): boolean {
+  return !!channel.waiting || channel.unread > 0;
 }
 
 /** Blue, which reading clears. A question stays until it is answered, and a stop until the person writes again. */
-export function readable(workstream: Workstream): boolean {
-  return !workstream.waiting && workstream.unread > 0;
+export function readable(channel: Channel): boolean {
+  return !channel.waiting && channel.unread > 0;
 }
 
 /** One of Home's lists. */
-export type HomeSection = {id: 'waiting' | 'unread' | 'working' | 'recent'; title: string; workstreams: Workstream[]};
-
-/** How many workstreams Home's last list goes back. */
-const RECENT = 6;
+export type HomeSection = {id: 'waiting' | 'unread' | 'working'; title: string; channels: Channel[]};
 
 /**
- * Home's lists, each workstream in the first one it fits and a list left out while it is empty: what waits on the
- * person, what is unread, whose team is at work, and the ones last replied in. All but the working ones have the
- * newest reply first.
+ * Home's lists, each channel or DM in the first one it fits and a list left out while it is empty: what waits on the
+ * person, what is unread, and what is at work. The first two have the newest reply first.
  */
-export function homeSections(workstreams: Workstream[]): HomeSection[] {
-  const newest = (a: Workstream, b: Workstream) => (b.repliedAt ?? 0) - (a.repliedAt ?? 0);
-  const quiet = workstreams.filter(workstream => !outstanding(workstream));
+export function homeSections(channels: Channel[]): HomeSection[] {
+  const newest = (a: Channel, b: Channel) => (b.repliedAt ?? 0) - (a.repliedAt ?? 0);
   const sections: HomeSection[] = [
-    {id: 'waiting', title: 'Needs you', workstreams: workstreams.filter(workstream => workstream.waiting).sort(newest)},
-    {id: 'unread', title: 'Unread', workstreams: workstreams.filter(readable).sort(newest)},
-    {id: 'working', title: 'Working', workstreams: quiet.filter(workstream => workstream.working)},
-    {id: 'recent', title: 'Recent', workstreams: quiet.filter(workstream => !workstream.working && workstream.repliedAt).sort(newest).slice(0, RECENT)},
+    {id: 'waiting', title: 'Needs you', channels: channels.filter(channel => channel.waiting).sort(newest)},
+    {id: 'unread', title: 'Unread', channels: channels.filter(readable).sort(newest)},
+    {id: 'working', title: 'Working', channels: channels.filter(channel => !outstanding(channel) && channel.working)},
   ];
-  return sections.filter(section => section.workstreams.length > 0);
+  return sections.filter(section => section.channels.length > 0);
 }
 
-/** What a row of Home says beside a workstream: why it waits on the person, or that its changes are still to be placed. */
-export function homeNote(workstream: Workstream): string | null {
-  if (workstream.waiting) return workstream.waiting === 'question' ? 'Question' : 'Stopped';
-  switch (workstream.landing?.status) {
+/** What a row of Home says beside a channel: why it waits on the person, or that its changes are still to be placed. */
+export function homeNote(channel: Channel): string | null {
+  if (channel.waiting) return channel.waiting === 'question' ? 'Question' : 'Stopped';
+  switch (channel.landing?.status) {
     case 'ready': return 'Changes ready';
     case 'conflict': return 'Conflict';
     case 'pushBlocked': return 'Upload blocked';
@@ -62,42 +56,38 @@ export function homeNote(workstream: Workstream): string | null {
   }
 }
 
-/** Every workstream as the folders list them, folder by folder. */
-export function inFolderOrder(folders: Folder[], workstreams: Workstream[]): Workstream[] {
-  return folders.flatMap(folder => workstreams.filter(workstream => workstream.folderId === folder.id));
-}
-
-/** What ⌘K lists for what has been typed: every workstream in folder order whose name or folder's name holds it. */
-export function jumpList(folders: Folder[], workstreams: Workstream[], query: string): Workstream[] {
-  const typed = query.trim().toLowerCase();
-  const names = new Map(folders.map(folder => [folder.id, folder.name.toLowerCase()]));
-  return inFolderOrder(folders, workstreams).filter(workstream => !typed
-    || workstream.name.toLowerCase().includes(typed) || (names.get(workstream.folderId) ?? '').includes(typed));
+/** Channels and DMs in the sidebar's order: the channels as they were made, then the DM chats, newest first. */
+export function sidebarOrder(channels: Channel[]): Channel[] {
+  const dms = channels.filter(channel => channel.kind === 'dm');
+  dms.sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt));
+  return [...channels.filter(channel => channel.kind === 'channel'), ...dms];
 }
 
 /**
- * The waiting workstream after the open one (`direction` 1) or before it (-1), going round the end. From no open
- * workstream it starts at the first, or at the last going back. The open one itself is never the answer.
+ * What ⌘K lists for what has been typed: every channel and DM in the sidebar's order whose name, folder or (for a DM)
+ * model holds it. `model` names a DM's model.
  */
-export function nextWaiting(ordered: Workstream[], currentId: string | null, direction: 1 | -1): Workstream | null {
+export function jumpList(channels: Channel[], query: string, model: (channel: Channel) => string = () => ''): Channel[] {
+  const typed = query.trim().toLowerCase();
+  return sidebarOrder(channels).filter(channel => !typed
+    || channel.name.toLowerCase().includes(typed)
+    || (channel.folder ?? '').toLowerCase().includes(typed)
+    || (channel.kind === 'dm' && model(channel).toLowerCase().includes(typed)));
+}
+
+/**
+ * The waiting channel after the open one (`direction` 1) or before it (-1), going round the end. From none open it
+ * starts at the first, or at the last going back. The open one itself is never the answer.
+ */
+export function nextWaiting(ordered: Channel[], currentId: string | null, direction: 1 | -1): Channel | null {
   const count = ordered.length;
-  let at = ordered.findIndex(workstream => workstream.id === currentId);
+  let at = ordered.findIndex(channel => channel.id === currentId);
   if (at < 0) at = direction > 0 ? -1 : count;
   for (let step = 1; step <= count; step++) {
     const candidate = ordered[(((at + direction * step) % count) + count) % count];
     if (candidate.id !== currentId && candidate.waiting) return candidate;
   }
   return null;
-}
-
-/** A folder's square: the first letters of its name's first two words, or its first two letters. */
-export function folderInitials(name: string): string {
-  const words = name.split(/[-_\s.]+/u).filter(Boolean);
-  if (!words.length) return '';
-  const letters = (word: string) => Array.from(word);
-  if (words.length > 1) return (letters(words[0])[0] + letters(words[1])[0]).toUpperCase();
-  const [first, second = ''] = letters(words[0]);
-  return first.toUpperCase() + second.toLowerCase();
 }
 
 /** How long ago something was, as short as a list has room for: now, 4m, 3h, 2d, 5w. */

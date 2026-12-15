@@ -5,7 +5,7 @@
 //! Agents know each other by handle alone. Nothing here says which CLI or model sits in a seat, so a worker cannot
 //! write for the reviewer it expects, and a reviewer cannot go easy on its own kind. Only the person sees that.
 
-use crate::model::{Agent, MessageKind, ReviewCadence, Role, Verdict, Waiting, LEAD, REVIEWER};
+use crate::model::{Agent, MessageKind, Role, Verdict, Waiting, LEAD, REVIEWER};
 
 /// How often the lead may delegate for one request before it has to answer.
 pub const DELEGATION_ROUNDS: usize = 8;
@@ -30,7 +30,7 @@ pub fn user_handle(user_name: &str) -> String {
 }
 
 /// What an agent is told once, at the start of its session.
-pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence: ReviewCadence, isolated: bool) -> String {
+pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, isolated: bool) -> String {
     let teammates: Vec<String> = team.iter().filter(|other| other.role != Role::Lead).map(|other| format!("@{}", other.handle)).collect();
     let has_reviewer = team.iter().any(|other| other.role == Role::Reviewer);
     // The same for everyone, with the thing that agent writes for a teammate to read.
@@ -42,16 +42,11 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence:
     };
     match agent.role {
         Role::Lead => {
-            let reviewed = match (has_reviewer, cadence) {
-                (true, ReviewCadence::Completion) => format!(
+            let reviewed = if has_reviewer {
+                format!(
                     "When your work changes files, @{REVIEWER} runs one completion check on the unified diff before your final answer reaches @{person}. \
                      You can also ask @{REVIEWER} mid-run if you want an early check. "
-                ),
-                (true, ReviewCadence::PerWorker) => format!("A worker's result is verified by @{REVIEWER} before it comes back to you. "),
-                _ => String::new(),
-            };
-            let question_routing = if has_reviewer && cadence == ReviewCadence::PerWorker {
-                format!("Those questions come straight to you without going through @{REVIEWER}. ")
+                )
             } else {
                 String::new()
             };
@@ -71,7 +66,7 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence:
                  A reply with no line that starts with a handle is your answer to @{person}; start it with @{person}. They do not read what your teammates wrote, so make it complete. \
                  An @ with a teammate's handle sends work, so when you only speak of a teammate, to @{person} or inside a task, write the name without it: worker-1, reviewer.\n\n\
                  A worker that has something to ask you before it finishes replies with `QUESTION:` and what it asks, in place of a report. \
-                 {question_routing}To answer, give that worker its task again with your answer in it.\n\n\
+                 To answer, give that worker its task again with your answer in it.\n\n\
                  {by_handle}",
                 team = teammates.join(", "),
                 by_handle = by_handle("a task"),
@@ -83,54 +78,27 @@ pub fn brief(agent: &Agent, team: &[Agent], folder: &str, person: &str, cadence:
             } else {
                 format!("@{LEAD} leads it and gives you tasks, which other workers may be doing beside you in the same folder: touch only what your task needs.")
             };
-            let (reviewed, question_routing) = if has_reviewer && cadence == ReviewCadence::PerWorker {
-                (
-                    format!(" Your report goes to @{REVIEWER}, who verifies the work before it reaches the lead. If @{REVIEWER} sends it back, fix what they found and report again."),
-                    format!("Questions to @{LEAD} go straight to @{LEAD} without going through @{REVIEWER}; "),
-                )
-            } else {
-                (format!(" Your report goes back to @{LEAD}."), String::new())
-            };
             format!(
                 "You are @{handle}, a worker on a team of coding agents in Umbratic. The team works in the folder {folder}. {workspace_note}\n\n\
-                 Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open.{reviewed}\n\n\
+                 Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open. Your report goes back to @{LEAD}.\n\n\
                  To ask @{LEAD} something before you finish, start your reply with `QUESTION:` and what you ask. \
-                 {question_routing}@{LEAD} answers with your task again.\n\n\
+                 @{LEAD} answers with your task again.\n\n\
                  {by_handle}",
                 handle = agent.handle,
                 by_handle = by_handle("a report"),
             )
         }
-        Role::Reviewer => match cadence {
-            ReviewCadence::Completion => format!(
-                "You are @{REVIEWER}, the reviewer on a team of coding agents in Umbratic. The team works in the folder {folder}. \
-                 You run one completion check when @{LEAD} is ready to answer and files have changed: read the user's request, @{LEAD}'s proposed answer, \
-                 and the unified diff, and verify the integrated result in this folder without editing files yourself.\n\n\
-                 Pass by default when the diff satisfies the user's request cleanly, integrates across parts without regressions or broken checks, and stays on plan. \
-                 Use `VERDICT: FAIL` only for real defects: broken behavior, failing tests or builds, missing requirements, regressions, or plan drift. \
-                 Do not fail for style preferences, minor wording tweaks, unrequested refactors, or extra abstractions — note small caveats briefly for @{LEAD} and pass.\n\n\
-                 End every review with a single line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, list only the blocking issues concisely.\n\n\
-                 {by_handle}",
-                by_handle = by_handle("a review"),
-            ),
-            ReviewCadence::PerWorker | ReviewCadence::Off => {
-                let shared_note = if isolated {
-                    String::new()
-                } else {
-                    " Workers work in this folder at the same time, each on a task of its own: a file or change that the task did not ask for may be another worker's, so name it in your review but do not fail the work for it.".to_owned()
-                };
-                format!(
-                    "You are @{REVIEWER}, the reviewer on a team of coding agents in Umbratic. The team works in the folder {folder}. \
-                     You receive a task and the report of the worker who did it. Verify the work yourself before it reaches @{LEAD}, and do not fix anything yourself.{shared_note}\n\n\
-                     Pass by default when the work meets the task requirements cleanly. Use `VERDICT: FAIL` only for blocking problems that the worker must fix before @{LEAD} can use the result: \
-                     broken or wrong code, failing tests or builds, missing task requirements, regressions, or major factual errors that would mislead @{LEAD}'s decision. \
-                     Do not fail for minor wording tweaks, style preferences, unrequested refactors, or small caveats you can simply clarify in a sentence or two for @{LEAD} — note those briefly and pass.\n\n\
-                     End every review with a single line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, list only the blocking items that must change.\n\n\
-                     {by_handle}",
-                    by_handle = by_handle("a review"),
-                )
-            }
-        },
+        Role::Reviewer => format!(
+            "You are @{REVIEWER}, the reviewer on a team of coding agents in Umbratic. The team works in the folder {folder}. \
+             You run one completion check when @{LEAD} is ready to answer and files have changed: read the user's request, @{LEAD}'s proposed answer, \
+             and the unified diff, and verify the integrated result in this folder without editing files yourself.\n\n\
+             Pass by default when the diff satisfies the user's request cleanly, integrates across parts without regressions or broken checks, and stays on plan. \
+             Use `VERDICT: FAIL` only for real defects: broken behavior, failing tests or builds, missing requirements, regressions, or plan drift. \
+             Do not fail for style preferences, minor wording tweaks, unrequested refactors, or extra abstractions — note small caveats briefly for @{LEAD} and pass.\n\n\
+             End every review with a single line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, list only the blocking issues concisely.\n\n\
+             {by_handle}",
+            by_handle = by_handle("a review"),
+        ),
     }
 }
 
@@ -194,31 +162,17 @@ pub fn subagent_followup_prompt(messages: &[String]) -> String {
 
 /// What an agent's brief says of its teammates, said again for a session that continues after the team changed.
 /// Empty when the brief says nothing that a change of team alters, as the reviewer's.
-pub fn roster(agent: &Agent, team: &[Agent], cadence: ReviewCadence) -> String {
-    if team.len() <= 1 {
+pub fn roster(agent: &Agent, team: &[Agent]) -> String {
+    if team.len() <= 1 || agent.role != Role::Lead {
         return String::new();
     }
-    let has_reviewer = team.iter().any(|other| other.role == Role::Reviewer);
-    match agent.role {
-        Role::Lead => {
-            let teammates: Vec<String> = team.iter().filter(|other| other.role != Role::Lead).map(|other| format!("@{}", other.handle)).collect();
-            let reviewed = match (has_reviewer, cadence) {
-                (true, ReviewCadence::Completion) => {
-                    format!("When your work changes files, @{REVIEWER} runs one completion check on the unified diff before your final answer.")
-                }
-                (true, ReviewCadence::PerWorker) => format!("A worker's result is verified by @{REVIEWER} before it comes back to you."),
-                _ => "No reviewer checks results before your answer.".to_owned(),
-            };
-            format!("The team changed. Your team is now: {}. {reviewed}", teammates.join(", "))
-        }
-        Role::Worker if cadence == ReviewCadence::PerWorker && has_reviewer => {
-            format!("The team changed. Your report goes to @{REVIEWER}, who verifies the work before it reaches the lead.")
-        }
-        Role::Worker if cadence == ReviewCadence::PerWorker => {
-            "The team changed. There is no reviewer now: your report goes back to whoever gave you the task.".to_owned()
-        }
-        Role::Worker | Role::Reviewer => String::new(),
-    }
+    let teammates: Vec<String> = team.iter().filter(|other| other.role != Role::Lead).map(|other| format!("@{}", other.handle)).collect();
+    let reviewed = if team.iter().any(|other| other.role == Role::Reviewer) {
+        format!("When your work changes files, @{REVIEWER} runs one completion check on the unified diff before your final answer.")
+    } else {
+        "No reviewer checks results before your answer.".to_owned()
+    };
+    format!("The team changed. Your team is now: {}. {reviewed}", teammates.join(", "))
 }
 
 /// Work one agent hands to another.
@@ -330,36 +284,8 @@ pub fn task_prompt(body: &str) -> String {
     format!("Task from @{LEAD}:\n\n{body}")
 }
 
-pub fn review_prompt(worker: &str, task: &str, report: &str, round: usize) -> String {
-    let again = if round > 1 {
-        format!(
-            " This is round {round}: you sent the earlier result back. Focus on whether the blocking issues from your earlier review are resolved without regressions; \
-             note any remaining minor caveats for @{LEAD} and pass rather than sending it back for small nits."
-        )
-    } else {
-        String::new()
-    };
-    format!("Verify the work of @{worker}.{again}\n\nThe task they were given:\n\n{task}\n\nTheir report:\n\n{report}\n\nEnd with `VERDICT: PASS` or `VERDICT: FAIL`.")
-}
-
-pub fn rework_prompt(review: &str) -> String {
-    format!(
-        "@{REVIEWER} verified your work and sent it back:\n\n{review}\n\nFix what they found, then report again. If it cannot be fixed within your task, \
-         because the task itself has to change, do not repeat the work: start your reply with `BLOCKED:` and say what the lead has to decide."
-    )
-}
-
-/// A worker's answer to the reviewer that says the task itself has to change: more rounds of review would change
-/// nothing.
-pub fn blocked(report: &str) -> bool {
-    report
-        .trim_start_matches(|letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>'))
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("BLOCKED"))
-}
-
-/// A worker's reply asking the lead a question before finishing the task: goes straight to the lead without going
-/// through the reviewer. Accepts optional markdown wrappers or a leading `@lead` address.
+/// A worker's reply asking the lead a question before finishing the task. Accepts optional markdown wrappers or a
+/// leading `@lead` address.
 pub fn asks_lead(report: &str) -> bool {
     let mut rest = report.trim_start_matches(|letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>'));
     if let Some(after) = rest.strip_prefix('@') {
@@ -426,16 +352,12 @@ fn asks_person(body: &str) -> bool {
     false
 }
 
-/// What the reviewer made of a worker's result.
+/// How a task's report came back.
 pub enum Checked {
-    /// The team has no reviewer, or the task was not a worker's.
+    /// A report of the work done.
     NotAsked,
-    /// The worker stopped to ask the lead a question before finishing; skipped the reviewer.
+    /// The worker stopped to ask the lead a question before finishing.
     AskedLead,
-    /// The reviewer's last review, its verdict, and the rounds it took.
-    Reviewed(Verdict, String, usize),
-    /// The reviewer could not review it. Why is the person's to read: it names the CLI.
-    Unavailable,
 }
 
 /// How one task ended, as the one who gave it is told.
@@ -447,32 +369,22 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// The outcome in full: who, how the reviewer judged it, the report, and the review. A turn that failed is told
-    /// without its error, which names the CLI that sits in the seat: the person reads that in the thread.
+    /// The outcome in full: who, and the report. A turn that failed is told without its error, which names the CLI
+    /// that sits in the seat: the person reads that in the thread.
     pub fn told(&self) -> String {
         // Names without the @: the lead writes its answer in the words it was told the results in, and a
         // line of an answer that starts with a handle would hand out work.
         let name = self.handle.as_str();
-        let (heading, review) = match (&self.report, &self.checked) {
-            (Err(_), _) => (format!("{name} could not do the task"), None),
-            (_, Checked::NotAsked) => (name.to_owned(), None),
-            (_, Checked::AskedLead) => (format!("{name} · asked you a question (not yet reviewed)"), None),
-            (_, Checked::Reviewed(Verdict::Pass, review, rounds)) => {
-                (format!("{name} · verified by the reviewer{}", if *rounds > 1 { format!(" in round {rounds}") } else { String::new() }), Some(review.as_str()))
-            }
-            (_, Checked::Reviewed(Verdict::Fail, review, rounds)) => {
-                (format!("{name} · NOT verified: the reviewer still found problems after {rounds} round(s)"), Some(review.as_str()))
-            }
-            (_, Checked::Unavailable) => {
-                (format!("{name} · NOT verified: the reviewer could not review it"), Some("The reviewer's turn could not finish. The person can see why."))
-            }
+        let heading = match (&self.report, &self.checked) {
+            (Err(_), _) => format!("{name} could not do the task"),
+            (_, Checked::NotAsked) => name.to_owned(),
+            (_, Checked::AskedLead) => format!("{name} · asked you a question"),
         };
         let report = match &self.report {
             Ok(report) => report,
             Err(_) => "Their turn could not finish. The person can see why.",
         };
-        let review = review.map(|review| format!("\n\nThe review:\n\n{review}")).unwrap_or_default();
-        format!("### {heading}\n\n{report}{review}")
+        format!("### {heading}\n\n{report}")
     }
 }
 
@@ -526,7 +438,7 @@ pub fn completion_rework_prompt(review: &str, person: &str) -> String {
     )
 }
 
-/// Prompt given to a worker when integrating its branch hits merge conflicts against the workstream branch.
+/// Prompt given to a worker when integrating its branch hits merge conflicts against the team branch.
 pub fn conflict_prompt(files: &[String]) -> String {
     let list = if files.is_empty() {
         "- (run `git status` to inspect unmerged paths)".to_owned()
@@ -534,8 +446,8 @@ pub fn conflict_prompt(files: &[String]) -> String {
         files.iter().map(|file| format!("- {file}")).collect::<Vec<_>>().join("\n")
     };
     format!(
-        "Integrating your changes into the workstream branch hit merge conflicts in:\n{list}\n\n\
-         The workstream branch has been merged into your checkout leaving conflict markers. \
+        "Integrating your changes into the team branch hit merge conflicts in:\n{list}\n\n\
+         The team branch has been merged into your checkout leaving conflict markers. \
          Resolve the conflicts in those files, verify the code still passes checks, and reply with what you resolved."
     )
 }
@@ -577,7 +489,7 @@ pub fn steering_prompt(still_working: &[String], finished: &[Outcome], messages:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{agents, Access, ProviderId, Seat, TeamChoice};
+    use crate::model::{agents, Access, ProviderId, Seat, Seating};
     use crate::providers::agent_name;
 
     /// A reply waits on the person when it ends with a question and its choices, or with a `QUESTION:` line; an
@@ -613,16 +525,13 @@ mod tests {
 
     /// One seat on each CLI, each on a model whose name is nowhere else.
     fn team() -> Vec<Agent> {
-        let seat = |provider, model: &str| Seat { provider, model: model.into(), effort: "xhigh".into() };
+        let seat = |provider, model: &str| Seat { provider, model: model.into(), effort: "xhigh".into(), fast: false };
         let workers = vec![seat(ProviderId::Codex, "gpt-6.2-sol"), seat(ProviderId::Grok, "grok-4.6")];
-        let team = TeamChoice {
+        let team = Seating {
             lead: seat(ProviderId::Claude, "fable"),
             workers,
             reviewer: Some(seat(ProviderId::Antigravity, "gemini-4-neon-high")),
             access: Access::Auto,
-            auto: None,
-            mode: None,
-            customized: true,
         };
         agents(&team, agent_name)
     }
@@ -675,24 +584,22 @@ mod tests {
     fn agents_know_each_other_by_handle_alone() {
         let team = team();
         let outcomes = [
-            Outcome { handle: "worker-1".into(), report: Ok("Built the parser.".into()), checked: Checked::Reviewed(Verdict::Pass, "VERDICT: PASS".into(), 1) },
+            Outcome { handle: "worker-1".into(), report: Ok("Built the parser.".into()), checked: Checked::NotAsked },
             // A failed turn's error names the CLI, as `providers::run` writes it.
             Outcome { handle: "worker-2".into(), report: Err("Codex could not run: gpt-6.2-sol is not available.".into()), checked: Checked::NotAsked },
-            Outcome { handle: "worker-1".into(), report: Ok("Wrote the docs.".into()), checked: Checked::Unavailable },
+            Outcome { handle: "worker-1".into(), report: Ok("QUESTION: Which docs?".into()), checked: Checked::AskedLead },
         ];
         let mut read: Vec<String> = team
             .iter()
             .flat_map(|agent| {
                 [
-                    brief(agent, &team, "/work/project", "Carmine", ReviewCadence::Completion, true),
-                    brief(agent, &team, "/work/project", "Carmine", ReviewCadence::PerWorker, false),
+                    brief(agent, &team, "/work/project", "Carmine", true),
+                    brief(agent, &team, "/work/project", "Carmine", false),
                 ]
             })
             .collect();
         read.extend([
             task_prompt("Build the parser."),
-            review_prompt("worker-1", "Build the parser.", "Built the parser.", 2),
-            rework_prompt("The tests are missing.\nVERDICT: FAIL"),
             completion_review_prompt("Add export.", "@Carmine Done.", " 1 file changed", "+pub fn export() {}", 2),
             completion_rework_prompt("Missing test.\nVERDICT: FAIL", "Carmine"),
             conflict_prompt(&["src/lib.rs".into()]),
@@ -700,8 +607,7 @@ mod tests {
             followup_prompt(&["Also the docs.".into()]),
             steering_prompt(&["worker-1".into()], &outcomes[..1], &["Keep the old flag.".into()], false, "Carmine"),
         ]);
-        read.extend(team.iter().map(|agent| roster(agent, &team, ReviewCadence::Completion)));
-        read.extend(team.iter().map(|agent| roster(agent, &team, ReviewCadence::PerWorker)));
+        read.extend(team.iter().map(|agent| roster(agent, &team)));
         let names: Vec<String> =
             team.iter().flat_map(|agent| [agent.name.clone(), agent.model.clone(), agent.provider.as_str().to_owned(), agent.effort.clone()]).collect();
         for text in &read {
@@ -724,19 +630,16 @@ mod tests {
         let no_reviewer = |team: &[Agent]| team.iter().filter(|agent| agent.role != Role::Reviewer).cloned().collect::<Vec<_>>();
         let (lead, worker, reviewer) = (&before[0], &before[1], &before[3]);
         assert_eq!(
-            roster(lead, &fewer(&before), ReviewCadence::PerWorker),
-            "The team changed. Your team is now: @worker-1, @reviewer. A worker's result is verified by @reviewer before it comes back to you."
+            roster(lead, &fewer(&before)),
+            "The team changed. Your team is now: @worker-1, @reviewer. When your work changes files, @reviewer runs one completion check on the unified diff before your final answer."
         );
-        assert_ne!(roster(lead, &before, ReviewCadence::Completion), roster(lead, &fewer(&before), ReviewCadence::Completion));
-        assert!(roster(lead, &before, ReviewCadence::Completion).contains("completion check"));
-        // In Completion mode workers always report to @lead, so toggling reviewer alters nothing in their brief.
-        assert_eq!(roster(worker, &before, ReviewCadence::Completion), "");
-        assert_eq!(roster(worker, &no_reviewer(&before), ReviewCadence::Completion), "");
-        // In PerWorker mode a worker's brief names only the lead and the reviewer.
-        assert_eq!(roster(worker, &before, ReviewCadence::PerWorker), roster(worker, &fewer(&before), ReviewCadence::PerWorker));
-        assert_ne!(roster(worker, &before, ReviewCadence::PerWorker), roster(worker, &no_reviewer(&before), ReviewCadence::PerWorker));
-        assert!(roster(worker, &no_reviewer(&before), ReviewCadence::PerWorker).contains("There is no reviewer now"));
-        assert_eq!(roster(reviewer, &before, ReviewCadence::Completion), "");
+        assert_ne!(roster(lead, &before), roster(lead, &fewer(&before)));
+        assert!(roster(lead, &no_reviewer(&before)).contains("No reviewer checks results"));
+        // Workers always report to @lead and the reviewer checks the whole diff, so a change of team alters nothing
+        // in their briefs.
+        assert_eq!(roster(worker, &before), "");
+        assert_eq!(roster(worker, &no_reviewer(&before)), "");
+        assert_eq!(roster(reviewer, &before), "");
     }
 
     #[test]
@@ -790,23 +693,16 @@ mod tests {
     #[test]
     fn results_name_teammates_without_the_at() {
         let outcomes = [
-            Outcome { handle: "worker-1".into(), report: Ok("Built the parser.".into()), checked: Checked::Reviewed(Verdict::Pass, "VERDICT: PASS".into(), 2) },
-            Outcome { handle: "worker-2".into(), report: Ok("Wrote the docs.".into()), checked: Checked::Reviewed(Verdict::Fail, "VERDICT: FAIL".into(), 3) },
+            Outcome { handle: "worker-1".into(), report: Ok("Built the parser.".into()), checked: Checked::NotAsked },
+            Outcome { handle: "worker-2".into(), report: Ok("Wrote the docs.".into()), checked: Checked::NotAsked },
             Outcome { handle: REVIEWER.into(), report: Err("The CLI stopped.".into()), checked: Checked::NotAsked },
         ];
         for last_round in [false, true] {
             let told = results_prompt(&outcomes, last_round, "You");
-            assert!(told.contains("### worker-1 · verified by the reviewer in round 2") && told.contains("### reviewer could not do the task"));
+            assert!(told.contains("### worker-1\n\nBuilt the parser.") && told.contains("### reviewer could not do the task"));
             assert!(told.contains("@You"));
             assert!(delegation(&told, &team(), LEAD).is_empty());
         }
-    }
-
-    #[test]
-    fn a_worker_can_say_the_task_has_to_change() {
-        assert!(blocked("BLOCKED: package.json says ES modules, the task says CommonJS."));
-        assert!(blocked("\n**Blocked:** the lead has to decide."));
-        assert!(!blocked("Fixed it. Nothing is blocked now."));
     }
 
     #[test]
@@ -827,7 +723,7 @@ mod tests {
             checked: Checked::AskedLead,
         }];
         let told = results_prompt(&outcomes, false, "Carmine");
-        assert!(told.contains("### worker-1 · asked you a question (not yet reviewed)"), "{told}");
+        assert!(told.contains("### worker-1 · asked you a question"), "{told}");
         assert!(told.contains("answer them by delegating back to their @handle"), "{told}");
         assert!(told.contains("Only if you are also unsure, or only @Carmine can decide, stop and ask @Carmine"), "{told}");
         assert!(delegation(&told, &team(), LEAD).is_empty());
@@ -836,9 +732,9 @@ mod tests {
     #[test]
     fn briefs_are_unhobbled_and_skip_git_workarounds() {
         let team = team();
-        let lead_brief = brief(&team[0], &team, "/work/project", "Carmine", ReviewCadence::Completion, true);
-        let worker_brief = brief(&team[1], &team, "/work/project", "Carmine", ReviewCadence::Completion, true);
-        let reviewer_brief = brief(&team[3], &team, "/work/project", "Carmine", ReviewCadence::Completion, true);
+        let lead_brief = brief(&team[0], &team, "/work/project", "Carmine", true);
+        let worker_brief = brief(&team[1], &team, "/work/project", "Carmine", true);
+        let reviewer_brief = brief(&team[3], &team, "/work/project", "Carmine", true);
         let outcomes = [Outcome {
             handle: "worker-1".into(),
             report: Ok("Done.".into()),

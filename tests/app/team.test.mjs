@@ -1,62 +1,84 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, agentStatus, agentSummary, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, modelOffers, modelPicks, modelPicksFor, roleLabel, seatOn, seatOnModel, subagentsAtWork, teamChoice, teamMode, teamPillProviders} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, pickModel, roleLabel, sameSeat, seatSummary, subagentsAtWork, teamPreview, teamSetup} from '../../packages/app/src/team.ts';
 
-const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true, models,
+const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true,
+  models: models.map(model => ({fast: false, ...model})),
   install: '', signIn: '', canSignIn: true, busy: null, link: null, needsCode: false, signInCode: null, error: null});
 const providers = [
-  provider('claude', [{id: 'opus', label: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
+  provider('claude', [{id: 'opus', label: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: true}, {id: 'fable', label: 'Fable', efforts: ['low', 'medium', 'high', 'xhigh', 'max']}, {id: 'haiku', label: 'Haiku', efforts: ['low', 'high']}]),
   provider('antigravity', [{id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh']}, {id: 'gemini-4-plain', label: 'Gemini 4 Plain', efforts: []}]),
   provider('codex', [{id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: ['medium', 'high']}]),
   provider('grok', [{id: 'grok-4.7', label: 'grok-4.7', efforts: ['low', 'medium', 'high']}]),
 ];
-const agent = (handle, role, provider, model, effort) => ({handle, role, name: provider, provider, model, effort});
-const team = {access: 'auto', auto: null, mode: 'custom', agents: [
+const agent = (handle, role, provider, model, effort, more = {}) => ({handle, role, name: provider, provider, model, effort, fast: false, auto: false, ...more});
+const team = {access: 'auto', agents: [
   agent('lead', 'lead', 'claude', 'fable', 'max'),
   agent('worker-1', 'worker', 'claude', 'haiku', 'high'),
   agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon', 'xhigh'),
   agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'),
 ]};
+const seat = (provider, model, effort = 'default', fast = false) => ({provider, model, effort, fast});
 
-test('a team goes back to the engine with each seat\'s model and effort', () => {
-  assert.deepEqual(teamChoice(team), {
-    lead: {provider: 'claude', model: 'fable', effort: 'max'},
-    workers: [{provider: 'claude', model: 'haiku', effort: 'high'}, {provider: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh'}],
-    reviewer: {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'},
+test('a team goes back to the engine as a setup: pinned seats as they are, Auto seats as null', () => {
+  assert.deepEqual(teamSetup(team), {
+    lead: seat('claude', 'fable', 'max'),
+    workers: [seat('claude', 'haiku', 'high'), seat('antigravity', 'gemini-4-neon', 'xhigh')],
+    reviewer: seat('antigravity', 'gemini-4-plain'),
+    review: true,
     access: 'auto',
-    auto: null,
-    mode: 'custom',
   });
-  const auto = {lead: 'codex', workers: null, reviewer: null, speed: 'fast'};
-  assert.deepEqual(teamChoice({...team, auto, mode: 'auto'}).auto, auto);
-  assert.equal(teamChoice({...team, auto, mode: 'auto'}).mode, 'auto');
-  assert.equal(teamMode({auto: null}), 'custom');
-  assert.equal(teamMode({auto}), 'auto');
-  assert.equal(teamMode({auto: null, mode: 'direct'}), 'direct');
-  assert.deepEqual(teamChoice({access: 'auto', auto: null, mode: 'direct', agents: [team.agents[0]]}), {
-    lead: {provider: 'claude', model: 'fable', effort: 'max'},
-    workers: [],
-    reviewer: null,
-    access: 'auto',
-    auto: null,
-    mode: 'direct',
-  });
-  assert.deepEqual(teamPillProviders(team), ['claude', 'claude', 'antigravity', 'antigravity']);
-  assert.deepEqual(teamPillProviders({...team, agents: team.agents.map(item => ({...item, provider: 'grok'}))}), ['grok']);
+  const auto = {access: 'full', agents: team.agents.map(item => item.role === 'reviewer' ? item : {...item, auto: true})};
+  assert.deepEqual(teamSetup(auto), {lead: null, workers: [null, null], reviewer: seat('antigravity', 'gemini-4-plain'), review: true, access: 'full'});
+  // With review off the reviewer kept from before it went off stays, ready to turn it back on.
+  const noReview = {access: 'auto', agents: team.agents.filter(item => item.role !== 'reviewer')};
+  assert.equal(teamSetup(noReview).review, false);
+  assert.equal(teamSetup(noReview).reviewer, null);
+  assert.deepEqual(teamSetup(noReview, seat('codex', 'gpt-6.2-sol')).reviewer, seat('codex', 'gpt-6.2-sol'));
+  // A team with no worker still has one seat for a worker.
+  assert.deepEqual(teamSetup({access: 'auto', agents: [team.agents[0]]}).workers, [null]);
 });
 
-test('a seat offers the efforts its model takes, and a new seat picks a concrete model and effort', () => {
+test('a setup shows at once as the team it makes, Auto seats on the agent that sat there', () => {
+  const setup = {...teamSetup(team), lead: seat('codex', 'gpt-6.2-sol', 'high'), workers: [null, null, seat('grok', 'grok-4.7')], review: false};
+  const preview = teamPreview(setup, team, providers);
+  assert.deepEqual(preview.agents.map(item => [item.handle, item.provider, item.model, item.auto]), [
+    ['lead', 'codex', 'gpt-6.2-sol', false],
+    ['worker-1', 'claude', 'haiku', true],
+    ['worker-2', 'antigravity', 'gemini-4-neon', true],
+    ['worker-3', 'grok', 'grok-4.7', false],
+  ]);
+  assert.equal(preview.agents[0].name, 'codex');
+  // A worker added on Auto looks like the last worker until the engine seats it.
+  const added = teamPreview({...teamSetup(team), workers: [...teamSetup(team).workers, null]}, team, providers);
+  assert.deepEqual(added.agents.filter(item => item.role === 'worker').map(item => [item.handle, item.model]),
+    [['worker-1', 'haiku'], ['worker-2', 'gemini-4-neon'], ['worker-3', 'gemini-4-neon']]);
+  assert.equal(added.agents[added.agents.length - 1].handle, 'reviewer');
+});
+
+test('picking a model keeps the effort and fast mode where the model takes them', () => {
+  const [opus, fable, haiku] = providers[0].models;
+  assert.deepEqual(pickModel(seat('claude', 'fable', 'max', false), 'claude', opus), seat('claude', 'opus', 'max', false));
+  assert.deepEqual(pickModel(seat('claude', 'opus', 'xhigh', true), 'claude', haiku), seat('claude', 'haiku', 'default', false));
+  assert.deepEqual(pickModel(seat('claude', 'haiku', 'high', true), 'claude', opus), seat('claude', 'opus', 'high', true));
+  assert.deepEqual(pickModel(null, 'claude', fable), seat('claude', 'fable'));
+  assert.ok(sameSeat(seat('claude', 'opus'), seat('claude', 'opus')));
+  assert.ok(!sameSeat(seat('claude', 'opus'), seat('claude', 'opus', 'default', true)));
+  assert.ok(sameSeat(null, undefined));
+  assert.ok(!sameSeat(null, seat('claude', 'opus')));
+  assert.equal(seatSummary(seat('claude', 'opus', 'high', true), providers), 'Claude Opus 5.5 · High · Fast');
+  assert.equal(seatSummary(seat('claude', 'fable', 'default', true), providers), 'Claude Fable');
+  assert.equal(seatSummary(seat('codex', 'gpt-6.2-sol', 'medium'), providers), 'GPT-6.2 Sol · Medium');
+  assert.equal(effortKey(seat('claude', 'opus')), 'claude/opus');
+});
+
+test('a seat offers the efforts its model takes, and models read by their names', () => {
   assert.deepEqual(effortsOf({provider: 'claude', model: 'haiku', effort: 'high'}, providers), ['low', 'high']);
   assert.deepEqual(effortsOf({provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'}, providers), []);
   assert.deepEqual(effortsOf({provider: 'codex', model: 'gpt-5', effort: 'default'}, providers), []);
-  assert.deepEqual(seatOn(providers[0]), {provider: 'claude', model: 'opus', effort: 'medium'});
-  // Picking a model, on the same CLI or another, keeps the effort when the model takes it and else takes a concrete one.
-  assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'high'}, 'claude', 'haiku', providers), {provider: 'claude', model: 'haiku', effort: 'high'});
-  assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'max'}, 'codex', 'gpt-6.2-sol', providers), {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium'});
-  assert.deepEqual(seatOnModel({provider: 'claude', model: 'opus', effort: 'max'}, 'antigravity', 'gemini-4-plain', providers), {provider: 'antigravity', model: 'gemini-4-plain', effort: 'default'});
-  assert.equal(modelLabel({id: 'opus', label: 'Opus 5.5', efforts: []}), 'Opus 5.5');
-  assert.equal(modelLabel({id: 'grok-4.7', label: 'grok-4.7', efforts: []}), 'Grok 4.7');
-  assert.equal(modelLabel({id: 'grok-4.7-fast', label: '', efforts: []}), 'Grok 4.7 Fast');
+  assert.equal(modelLabel({id: 'opus', label: 'Opus 5.5', efforts: [], fast: false}), 'Opus 5.5');
+  assert.equal(modelLabel({id: 'grok-4.7', label: 'grok-4.7', efforts: [], fast: false}), 'Grok 4.7');
+  assert.equal(modelLabel({id: 'grok-4.7-fast', label: '', efforts: [], fast: false}), 'Grok 4.7 Fast');
   assert.equal(agentModelName({...agent('lead', 'lead', 'claude', 'opus', 'xhigh'), name: 'Claude'}, providers), 'Claude Opus 5.5');
   assert.equal(agentModelName({...agent('worker-1', 'worker', 'antigravity', 'gemini-4-hydrogen', 'high'), name: 'Antigravity'}, providers), 'Gemini 4 Hydrogen');
   assert.equal(agentModelName({...agent('worker-2', 'worker', 'antigravity', 'default', 'default'), name: 'Antigravity'}, []), 'Gemini');
@@ -68,14 +90,11 @@ test('a seat offers the efforts its model takes, and a new seat picks a concrete
   assert.equal(authorModelName({role: 'lead', name: 'Claude', provider: 'claude', model: 'opus'}, 'lead', team.agents, providers), 'Claude Opus 5.5');
   assert.equal(authorModelName({role: 'lead', name: 'Claude', provider: 'claude', model: 'default'}, 'lead', team.agents, providers), 'Claude Opus 5.5');
   assert.equal(authorModelName({role: 'lead', name: 'Codex', provider: 'codex', model: 'gpt-6.2-sol'}, 'lead', team.agents, providers), 'GPT-6.2 Sol');
-  // An agent with no seat on the team, as a Direct agent's subagent, is named by the model it ran on.
+  // A subagent has no seat on the team, and is named by the model it ran on.
   assert.equal(authorModelName({role: 'worker', name: 'Grok Build', provider: 'grok', model: 'grok-4.7'}, 'subagent-1', [team.agents[0]], providers), 'Grok 4.7');
-  assert.equal(authorModelName({role: 'worker', name: 'Codex', provider: 'codex', model: 'gpt-6.2-sol'}, 'subagent-2', [team.agents[0]], providers), 'GPT-6.2 Sol');
   assert.equal(authorModelName({role: 'worker', name: 'Grok Build', provider: 'grok', model: 'default'}, 'subagent-3', [team.agents[0]], []), 'Grok Build');
   assert.equal(agentEffortLabel({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Extra high');
   assert.equal(agentEffortLabel({...agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), name: 'Antigravity'}, providers), null);
-  assert.equal(agentSummary({...agent('lead', 'lead', 'claude', 'fable', 'xhigh'), name: 'Claude'}, providers), 'Claude Fable Extra');
-  assert.equal(agentSummary({...agent('worker-2', 'worker', 'antigravity', 'gemini-4-neon', 'xhigh'), name: 'Antigravity'}, providers), 'Gemini 4 Neon Extra');
 });
 
 test('a seat kept by a model\'s short name is on the model its CLI lists by the whole one', () => {
@@ -86,10 +105,6 @@ test('a seat kept by a model\'s short name is on the model its CLI lists by the 
   assert.equal(agentModelName(on('claude-fable-5-2[1m]'), listed), 'Claude Fable 5.2');
   assert.equal(agentModelName(on('claude-mythos-5-2'), listed), 'Claude Mythos 5.2');
   assert.deepEqual(effortsOf({provider: 'claude', model: 'fable', effort: 'max'}, listed), ['low', 'max']);
-  assert.equal(agentSummary(on('fable'), listed), 'Claude Fable 5.2 Max');
-  // The model picker marks it as the one the seat is on, and every listed model is offered.
-  const picks = modelPicks({provider: 'claude', model: 'fable'}, listed);
-  assert.deepEqual(picks.map(item => [item.name, item.current]), [['Claude Opus 5.5', false], ['Claude Fable 5.2', true], ['Claude Mythos 5.2', false]]);
   // A name no listed model has stays as it was kept.
   assert.equal(agentModelName(on('sonnet'), listed), 'Claude sonnet');
   assert.deepEqual(effortsOf({provider: 'claude', model: 'sonnet', effort: 'max'}, listed), []);
@@ -100,7 +115,7 @@ test('efforts read as words, also one a CLI adds later', () => {
 });
 
 test('leadWaitNote describes who the lead is waiting on during delegation', () => {
-  const active = handle => ({workstreamId: 'w1', handle, working: true, note: 'Working'});
+  const active = handle => ({channelId: 'w1', handle, working: true, note: 'Working'});
   const singleWorkerAgents = [team.agents[0], team.agents[1], team.agents[3]];
   assert.equal(leadWaitNote(team.agents, {}, false), null);
   assert.equal(leadWaitNote(team.agents, {lead: active('lead'), 'worker-1': active('worker-1')}, true), null);
@@ -116,9 +131,9 @@ test('agentStatus abstracts raw tool notes into clean workflow states', () => {
   const lead = {...team.agents[0], name: 'Claude'};
   const worker = {...team.agents[1], name: 'Antigravity'};
   const reviewer = {...team.agents[3], name: 'Antigravity'};
-  const active = (handle, note) => ({workstreamId: 'w1', handle, working: true, note});
+  const active = (handle, note) => ({channelId: 'w1', handle, working: true, note});
   const msg = (from, to, kind, body = '', extras = {}) => ({
-    id: `${from}-${kind}`, seq: 1, workstreamId: 'w1', runId: 'r1', from, to, kind, body, main: false, createdAt: 0, ...extras,
+    id: `${from}-${kind}`, seq: 1, channelId: 'w1', runId: 'r1', from, to, kind, body, main: false, createdAt: 0, ...extras,
   });
 
   // Idle with no messages shows no redundant provider/CLI subtitle under the model name.
@@ -156,7 +171,7 @@ test('agentStatus abstracts raw tool notes into clean workflow states', () => {
 
 test('the subagents at work are the ones the message box offers to write to', () => {
   const grok = {name: 'Grok Build', role: 'worker', provider: 'grok', model: 'grok-4.7'};
-  const doing = (handle, working, author) => ({workstreamId: 'w1', handle, working, note: '', ...(author ? {author} : null)});
+  const doing = (handle, working, author) => ({channelId: 'w1', handle, working, note: '', ...(author ? {author} : null)});
   const atWork = subagentsAtWork({
     lead: doing('lead', true),
     'subagent-10': doing('subagent-10', true, grok),
@@ -180,59 +195,4 @@ test('the subagents at work are the ones the message box offers to write to', ()
   assert.deepEqual(handles('3'), ['subagent-3']);
   assert.deepEqual(handles('gro'), ['subagent-10']);
   assert.deepEqual(handles('nobody'), []);
-});
-
-test('on Direct the message box offers every model of the connected CLIs for @', () => {
-  const products = {claude: 'Claude Code', antigravity: 'Antigravity', codex: 'Codex', grok: 'Grok Build'};
-  const connected = providers.map(item => ({...item, name: products[item.id], signedIn: item.id !== 'antigravity'}));
-  const picks = modelPicks({provider: 'claude', model: 'fable'}, connected);
-  // A row to a model, CLI by CLI as the team editor lists them, without the CLI that is not signed in.
-  assert.deepEqual(picks.map(item => item.name), ['Claude Opus 5.5', 'Claude Fable', 'Claude Haiku', 'GPT-6.2 Sol', 'Grok 4.7']);
-  assert.deepEqual(picks[3], {provider: 'codex', model: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', cli: 'Codex', effort: 'medium', efforts: ['medium', 'high'], current: false});
-  assert.deepEqual(picks.filter(item => item.current).map(item => item.model), ['fable']);
-  // A seat left on its CLI's default is on the first model listed.
-  assert.deepEqual(modelPicks({provider: 'claude', model: 'default'}, connected).filter(item => item.current).map(item => item.model), ['opus']);
-  assert.deepEqual(modelPicks({provider: 'claude', model: 'fable'}, []), []);
-  // What is typed after the @ narrows them by the model's name, without its spaces, by its id, or by its CLI.
-  const names = typed => modelPicksFor(picks, typed).map(item => item.name);
-  assert.equal(names('').length, 5);
-  assert.deepEqual(names('op'), ['Claude Opus 5.5']);
-  assert.deepEqual(names('Claude'), ['Claude Opus 5.5', 'Claude Fable', 'Claude Haiku']);
-  assert.deepEqual(names('claudefable'), ['Claude Fable']);
-  assert.deepEqual(names('gpt-6.2'), ['GPT-6.2 Sol']);
-  assert.deepEqual(names('codex'), ['GPT-6.2 Sol']);
-  assert.deepEqual(names('GrokBuild'), ['Grok 4.7']);
-  assert.deepEqual(names('gemini'), []);
-});
-
-test('@ offers a model at an effort, and at each of its efforts once the name is that model alone', () => {
-  const lead = {provider: 'claude', model: 'fable', effort: 'max'};
-  const efforts = picks => Object.fromEntries(picks.map(item => [item.model, item.effort]));
-  // A model has the effort the agent is on when it takes it, and else a concrete one of its own.
-  assert.deepEqual(efforts(modelPicks(lead, providers)), {opus: 'max', fable: 'max', haiku: 'high', 'gemini-4-hydrogen': 'high',
-    'gemini-4-neon': 'high', 'gemini-4-plain': 'default', 'gpt-6.2-sol': 'medium', 'grok-4.7': 'medium'});
-  // The effort last chosen for a model comes first, while that model still takes it; the open model keeps its own.
-  const last = {[effortKey({provider: 'antigravity', model: 'gemini-4-neon'})]: 'xhigh', 'claude/opus': 'low', 'claude/fable': 'low', 'claude/haiku': 'max'};
-  const picks = modelPicks(lead, providers, last);
-  assert.deepEqual(efforts(picks), {opus: 'low', fable: 'max', haiku: 'high', 'gemini-4-hydrogen': 'high',
-    'gemini-4-neon': 'xhigh', 'gemini-4-plain': 'default', 'gpt-6.2-sol': 'medium', 'grok-4.7': 'medium'});
-  assert.deepEqual(seatOnModel(lead, 'antigravity', 'gemini-4-neon', providers, last), {provider: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh'});
-
-  // Only `@`: one row to each model. A name typed: a row to each effort of each model it could be, the one each would
-  // have had marked, so another match (as Orchestrator (Neon) is beside Gemini 4 Neon) does not hide them.
-  assert.equal(modelOffers(picks, '').length, picks.length);
-  assert.deepEqual(modelOffers(picks, 'gemini').map(item => `${item.model} ${item.effort}`),
-    ['gemini-4-hydrogen low', 'gemini-4-hydrogen high', 'gemini-4-hydrogen xhigh', 'gemini-4-neon low', 'gemini-4-neon high', 'gemini-4-neon xhigh', 'gemini-4-plain default']);
-  assert.deepEqual(modelOffers(picks, 'gemini').filter(item => item.preferred).map(item => `${item.model} ${item.effort}`),
-    ['gemini-4-hydrogen high', 'gemini-4-neon xhigh']);
-  const neon = modelOffers(picks, 'neon');
-  assert.deepEqual(neon.map(item => item.effort), ['low', 'high', 'xhigh']);
-  assert.deepEqual(neon.map(item => !!item.preferred), [false, false, true]);
-  assert.ok(neon.every(item => item.model === 'gemini-4-neon' && !item.current));
-  // The model the agent is on: the effort it has there is the one marked, and the only one that is the current.
-  const fable = modelOffers(picks, 'fable');
-  assert.deepEqual(fable.filter(item => item.current).map(item => item.effort), ['max']);
-  assert.deepEqual(fable.filter(item => item.preferred).map(item => item.effort), ['max']);
-  // A model with no effort to choose stays one row.
-  assert.deepEqual(modelOffers(picks, 'plain').map(item => item.effort), ['default']);
 });

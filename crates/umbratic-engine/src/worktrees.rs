@@ -1,7 +1,7 @@
-//! Engine-owned git worktree isolation per workstream and per agent seat.
+//! Engine-owned git worktree isolation per channel and per agent seat.
 //!
-//! All worktrees live strictly under `<data_dir>/worktrees/<workstream_id>/` (`team/` for lead & completion
-//! reviewer, `worker-N/` for parallel workers, and lazy `reviewer/` only under `ReviewCadence::PerWorker`).
+//! All worktrees live strictly under `<data_dir>/worktrees/<channel_id>/` (`team/` for the lead and the
+//! reviewer, and `worker-N/` for parallel workers).
 //! Umbratic never writes its own files into the user's project folder, and executes every `git` command through
 //! `Paths::git` in `providers.rs`.
 
@@ -16,7 +16,6 @@ use crate::providers::{GitOutput, Paths};
 use crate::store::{SeatState, Store};
 
 pub const TEAM_SEAT: &str = "team";
-pub const REVIEWER_SEAT: &str = "reviewer";
 pub const MAX_COPY_IGNORED_BYTES: u64 = 256 * 1024;
 const MAX_DIFF_CHARS: usize = 24_000;
 const MAX_FS_ENTRIES: usize = 5_000;
@@ -116,16 +115,16 @@ pub enum FolderBaseline {
     Fs(Vec<(String, u64, u128)>),
 }
 
-pub fn workstream_root(data_dir: &Path, workstream_id: &str) -> PathBuf {
-    data_dir.join("worktrees").join(workstream_id)
+pub fn channel_root(data_dir: &Path, channel_id: &str) -> PathBuf {
+    data_dir.join("worktrees").join(channel_id)
 }
 
-pub fn seat_dir(data_dir: &Path, workstream_id: &str, seat: &str) -> PathBuf {
-    workstream_root(data_dir, workstream_id).join(seat)
+pub fn seat_dir(data_dir: &Path, channel_id: &str, seat: &str) -> PathBuf {
+    channel_root(data_dir, channel_id).join(seat)
 }
 
-pub fn team_dir(data_dir: &Path, workstream_id: &str) -> PathBuf {
-    seat_dir(data_dir, workstream_id, TEAM_SEAT)
+pub fn team_dir(data_dir: &Path, channel_id: &str) -> PathBuf {
+    seat_dir(data_dir, channel_id, TEAM_SEAT)
 }
 
 /// Removes a workspace folder of Umbratic's own, and nothing that is not one.
@@ -147,11 +146,11 @@ async fn forget_missing_workspaces(paths: &Paths, repo_root: &Path, data_dir: &P
     }
 }
 
-pub fn seat_ref(workstream_id: &str, handle: &str) -> String {
-    format!("refs/umbratic/{workstream_id}/{handle}")
+pub fn seat_ref(channel_id: &str, handle: &str) -> String {
+    format!("refs/umbratic/{channel_id}/{handle}")
 }
 
-/// Converts a workstream name into a safe branch slug capped at 40 ASCII characters.
+/// Converts a channel name into a safe branch slug capped at 40 ASCII characters.
 pub fn branch_slug(name: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = true;
@@ -384,7 +383,7 @@ async fn allocate_branch(paths: &Paths, repo_root: &Path, name: &str, ws_id: &st
             return Ok(candidate);
         }
     }
-    Err("Could not pick a free branch name for this workstream.".to_owned())
+    Err("Could not pick a free branch name for this channel.".to_owned())
 }
 
 fn is_safe_pattern(raw: &str) -> Option<String> {
@@ -485,7 +484,7 @@ fn copy_ignored_for_worktree(repo_root: &Path, rel_prefix: &Path, dst_worktree: 
     }
 }
 
-/// Lazily provisions (or reuses) the workstream's persistent `team/` worktree on branch `umbratic/<slug>`.
+/// Lazily provisions (or reuses) the channel's persistent `team/` worktree on branch `umbratic/<slug>`.
 /// Returns `Ok(None)` for non-git folders, 0-commit repos, or read-only runs before any worktree exists.
 #[allow(clippy::too_many_arguments)]
 pub async fn ensure_team_worktree(
@@ -508,7 +507,7 @@ pub async fn ensure_team_worktree(
         return Ok(None);
     };
     let t_dir = team_dir(data_dir, ws_id);
-    // The team's changes are for the branch the folder is on now, whichever it was on when the workstream began. A
+    // The team's changes are for the branch the folder is on now, whichever it was on when the channel began. A
     // folder on no branch keeps the one remembered.
     let base_branch = match stored_base_branch {
         Some(stored) if info.detached => stored.to_owned(),
@@ -522,12 +521,12 @@ pub async fn ensure_team_worktree(
                 if !sym.success || sym.stdout.trim() != branch {
                     let checkout = paths.git(&t_dir, &["checkout", branch]).await?;
                     if !checkout.success {
-                        return Err(git_err("Could not switch the workstream workspace to its branch", &checkout));
+                        return Err(git_err("Could not switch the channel workspace to its branch", &checkout));
                     }
                 }
                 let base_commit = stored_base_commit.unwrap_or(&info.base_commit).to_owned();
                 if stored_base_branch != Some(base_branch.as_str()) {
-                    store.set_workstream_git(ws_id, branch, &base_branch, &base_commit)?;
+                    store.set_channel_git(ws_id, branch, &base_branch, &base_commit)?;
                 }
                 let run_base_commit = rev_parse(paths, &t_dir, "HEAD").await?;
                 return Ok(Some(ActiveWorktree {
@@ -545,7 +544,7 @@ pub async fn ensure_team_worktree(
 
     remove_workspace(data_dir, &t_dir);
     forget_missing_workspaces(paths, &info.root, data_dir).await;
-    let ws_root = workstream_root(data_dir, ws_id);
+    let ws_root = channel_root(data_dir, ws_id);
     std::fs::create_dir_all(&ws_root).map_err(|error| format!("Could not create workspace folder {}: {error}.", ws_root.display()))?;
 
     let existing_branch = match stored_branch {
@@ -557,7 +556,7 @@ pub async fn ensure_team_worktree(
     let (branch, base_branch, base_commit) = if let Some(branch) = existing_branch {
         let added = paths.git(&info.root, &["worktree", "add", &t_dir_str, &branch]).await?;
         if !added.success {
-            return Err(git_err("Could not prepare the workstream workspace", &added));
+            return Err(git_err("Could not prepare the channel workspace", &added));
         }
         (branch, base_branch, stored_base_commit.unwrap_or(&info.base_commit).to_owned())
     } else {
@@ -566,13 +565,13 @@ pub async fn ensure_team_worktree(
             .git(&info.root, &["worktree", "add", "-b", &branch, &t_dir_str, &info.base_commit])
             .await?;
         if !added.success {
-            return Err(git_err("Could not create the workstream workspace", &added));
+            return Err(git_err("Could not create the channel workspace", &added));
         }
         (branch, info.base_branch, info.base_commit)
     };
 
     copy_ignored_for_worktree(&info.root, &info.rel_prefix, &t_dir, copy_ignored);
-    store.set_workstream_git(ws_id, &branch, &base_branch, &base_commit)?;
+    store.set_channel_git(ws_id, &branch, &base_branch, &base_commit)?;
     let run_base_commit = rev_parse(paths, &t_dir, "HEAD").await?;
 
     Ok(Some(ActiveWorktree {
@@ -631,7 +630,7 @@ pub async fn prepare_worker_worktree(
     if !dir.exists() || !is_git_worktree(paths, &dir).await {
         remove_workspace(data_dir, &dir);
         forget_missing_workspaces(paths, repo_root, data_dir).await;
-        std::fs::create_dir_all(workstream_root(data_dir, ws_id))
+        std::fs::create_dir_all(channel_root(data_dir, ws_id))
             .map_err(|error| format!("Could not prepare worker workspace: {error}."))?;
         let dir_str = dir.to_string_lossy().into_owned();
         let added = paths.git(repo_root, &["worktree", "add", "--detach", &dir_str, &ws_tip]).await?;
@@ -653,40 +652,6 @@ pub async fn prepare_worker_worktree(
         store.set_seat_state(ws_id, handle, SeatState::Clean, Some(&ws_tip))?;
     }
 
-    Ok(dir)
-}
-
-/// Lazily provisions or resets `<data_dir>/worktrees/<ws_id>/reviewer/` for `ReviewCadence::PerWorker`.
-pub async fn prepare_reviewer_worktree(
-    paths: &Paths,
-    data_dir: &Path,
-    repo_root: &Path,
-    rel_prefix: &Path,
-    ws_id: &str,
-    target_rev: &str,
-    copy_ignored: &[String],
-) -> Result<PathBuf, String> {
-    let dir = seat_dir(data_dir, ws_id, REVIEWER_SEAT);
-    if !dir.exists() || !is_git_worktree(paths, &dir).await {
-        remove_workspace(data_dir, &dir);
-        forget_missing_workspaces(paths, repo_root, data_dir).await;
-        std::fs::create_dir_all(workstream_root(data_dir, ws_id))
-            .map_err(|error| format!("Could not prepare reviewer workspace: {error}."))?;
-        let dir_str = dir.to_string_lossy().into_owned();
-        let added = paths.git(repo_root, &["worktree", "add", "--detach", &dir_str, target_rev]).await?;
-        if !added.success {
-            return Err(git_err("Could not create the reviewer workspace", &added));
-        }
-        copy_ignored_for_worktree(repo_root, rel_prefix, &dir, copy_ignored);
-    } else {
-        let _ = paths.git(&dir, &["merge", "--abort"]).await;
-        let reset = paths.git(&dir, &["reset", "--hard", target_rev]).await?;
-        if !reset.success {
-            return Err(git_err("Could not update the reviewer workspace", &reset));
-        }
-        clean_worktree_preserving(paths, &dir, copy_ignored).await?;
-        copy_ignored_for_worktree(repo_root, rel_prefix, &dir, copy_ignored);
-    }
     Ok(dir)
 }
 
@@ -801,7 +766,7 @@ pub async fn snapshot_seat(
     Ok(SeatSnapshot { head, committed })
 }
 
-/// Merges `worker_ref` into `team_dir` (`umbratic/<slug>`). Caller must hold the workstream's merge lock and
+/// Merges `worker_ref` into `team_dir` (`umbratic/<slug>`). Caller must hold the channel's merge lock and
 /// lead turn lock so `team/` files are never mutated beneath an active lead turn.
 #[allow(clippy::too_many_arguments)]
 pub async fn merge_worker_into_team(
@@ -943,7 +908,7 @@ fn walk_folder_snapshot(root: &Path) -> Vec<(String, u64, u128)> {
     out
 }
 
-/// Captures a lightweight baseline for non-isolated runs (when worktrees are off or the folder is not a git repo).
+/// Captures a lightweight baseline for non-isolated runs (a DM in its folder, or a folder that is not a git repo).
 pub async fn capture_direct_baseline(paths: &Paths, folder: &Path) -> FolderBaseline {
     if is_git_worktree(paths, folder).await {
         let head = paths
@@ -1074,7 +1039,7 @@ pub async fn direct_changes_since(paths: &Paths, folder: &Path, baseline: &Folde
     }
 }
 
-/// Resolves the `team/` workspace `cwd` for an existing workstream if its isolated worktree exists,
+/// Resolves the `team/` workspace `cwd` for an existing channel if its isolated worktree exists,
 /// or returns `None` to fall back to `folder_path`.
 pub async fn existing_team_cwd(paths: &Paths, data_dir: &Path, folder_path: &Path, ws_id: &str) -> Option<PathBuf> {
     let t_dir = team_dir(data_dir, ws_id);
@@ -1098,9 +1063,9 @@ pub async fn existing_team_cwd(paths: &Paths, data_dir: &Path, folder_path: &Pat
     }
 }
 
-/// Removes all worktrees and hidden `refs/umbratic/<ws_id>/*` refs for a deleted workstream.
+/// Removes all worktrees and hidden `refs/umbratic/<ws_id>/*` refs for a deleted channel.
 /// Deletes `branch` ONLY if it is already fully merged into `base_branch` — never drops unmerged work.
-pub async fn cleanup_workstream(
+pub async fn cleanup_channel(
     paths: &Paths,
     data_dir: &Path,
     folder_path: &Path,
@@ -1120,8 +1085,8 @@ pub async fn cleanup_workstream(
         None
     };
 
-    let ws_root = workstream_root(data_dir, ws_id);
-    // An id that leads anywhere but to a workstream's own folder has no workspaces to remove.
+    let ws_root = channel_root(data_dir, ws_id);
+    // An id that leads anywhere but to a channel's own folder has no workspaces to remove.
     if !crate::store::is_inside(&data_dir.join("worktrees"), &ws_root) {
         return;
     }
@@ -1247,7 +1212,7 @@ fn plain_push_error(stderr: &str, branch: &str, remote_label: &str) -> String {
 }
 
 /// Computes diff statistics between `base_branch` (or fallback `base_commit`) and `branch`.
-/// Returns `Ok(None)` if the workstream branch has zero net file changes or zero ahead commits.
+/// Returns `Ok(None)` if the channel branch has zero net file changes or zero ahead commits.
 pub async fn landing_summary(
     paths: &Paths,
     repo_root: &Path,
@@ -1415,7 +1380,7 @@ fn asked_again(current: &Landing, now: String) -> Landing {
     }
 }
 
-/// Applies the workstream branch (`branch`) to the branch the person's folder is on (`base_branch`) inside
+/// Applies the channel branch (`branch`) to the branch the person's folder is on (`base_branch`) inside
 /// `repo_root`, never switching the folder to another branch and never leaving conflict markers in it on failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_to_base(
@@ -1567,7 +1532,7 @@ pub async fn prepare_conflict_resolution(
     copy_ignored: &[String],
 ) -> Result<ConflictPrep, String> {
     if !is_git_worktree(paths, team_dir).await {
-        return Err("This workstream does not have an active workspace yet.".to_owned());
+        return Err("This channel does not have an active workspace yet.".to_owned());
     }
     let base_ref = format!("refs/heads/{base_branch}");
     if !ref_exists(paths, repo_root, &base_ref).await? {
@@ -1594,7 +1559,7 @@ pub async fn prepare_conflict_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ProviderId, Seat, TeamChoice};
+    use crate::model::ChannelKind;
 
     async fn setup_repo(dir: &Path, branch: &str) -> Paths {
         let paths = Paths::resolve(false).await;
@@ -1611,9 +1576,9 @@ mod tests {
         paths
     }
 
-    fn dummy_team(access: Access) -> TeamChoice {
-        let seat = Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "medium".into() };
-        TeamChoice { lead: seat.clone(), workers: vec![seat], reviewer: None, access, auto: None, mode: None, customized: false }
+    /// A channel in `repo` kept in `store`: its id.
+    fn channel(store: &Store, repo: &Path, name: &str) -> String {
+        store.add_channel(ChannelKind::Channel, name, Some(repo.to_str().unwrap()), None, false).unwrap().id
     }
 
     #[test]
@@ -1669,9 +1634,8 @@ mod tests {
 
         std::fs::create_dir_all(&data).unwrap();
         let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
-        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
-        let ws1 = store.add_workstream(&folder.id, "Login Fix", &dummy_team(Access::Auto)).unwrap();
-        let ws2 = store.add_workstream(&folder.id, "Login Fix", &dummy_team(Access::Read)).unwrap();
+        let ws1 = channel(&store, &repo, "Login Fix");
+        let ws2 = channel(&store, &repo, "Login Fix");
 
         let info = inspect_repo(&paths, &repo).await.unwrap().unwrap();
         assert_eq!(info.base_branch, "release/1.2");
@@ -1721,7 +1685,7 @@ mod tests {
         assert!(!wt1.team_dir.join("huge.env").exists());
         assert!(!wt1.team_dir.join(".env.link").exists());
 
-        // Second workstream with same name allocates suffixed branch.
+        // Second channel with same name allocates suffixed branch.
         let wt2 = ensure_team_worktree(
             &paths,
             &store,
@@ -1758,8 +1722,7 @@ mod tests {
 
         std::fs::create_dir_all(&data).unwrap();
         let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
-        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
-        let ws = store.add_workstream(&folder.id, "Feature", &dummy_team(Access::Auto)).unwrap();
+        let ws = channel(&store, &repo, "Feature");
 
         let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Feature", None, None, None, Access::Auto, &[".env".into()])
             .await
@@ -1849,14 +1812,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(w1.join("wip.txt")).unwrap(), "keep wip");
 
         // Cleanup removes worktrees and hidden refs, while keeping unmerged branch.
-        cleanup_workstream(&paths, &data, &repo, &ws, Some(&wt.branch), Some(&wt.base_branch)).await;
-        assert!(!workstream_root(&data, &ws).exists());
+        cleanup_channel(&paths, &data, &repo, &ws, Some(&wt.branch), Some(&wt.base_branch)).await;
+        assert!(!channel_root(&data, &ws).exists());
         assert!(ref_exists(&paths, &repo, &format!("refs/heads/{}", wt.branch)).await.unwrap());
         assert!(!ref_exists(&paths, &repo, &r1).await.unwrap());
 
         // Once merged into base_branch, cleanup deletes the branch cleanly.
         assert!(paths.git(&repo, &["merge", "--no-verify", &wt.branch]).await.unwrap().success);
-        cleanup_workstream(&paths, &data, &repo, &ws, Some(&wt.branch), Some(&wt.base_branch)).await;
+        cleanup_channel(&paths, &data, &repo, &ws, Some(&wt.branch), Some(&wt.base_branch)).await;
         assert!(!ref_exists(&paths, &repo, &format!("refs/heads/{}", wt.branch)).await.unwrap());
     }
 
@@ -1868,8 +1831,7 @@ mod tests {
         let paths = setup_repo(&repo, "main").await;
         std::fs::create_dir_all(&data).unwrap();
         let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
-        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
-        let ws = store.add_workstream(&folder.id, "Feature", &dummy_team(Access::Auto)).unwrap();
+        let ws = channel(&store, &repo, "Feature");
 
         let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Feature", None, None, None, Access::Auto, &[".env".into()])
             .await
@@ -1940,8 +1902,8 @@ mod tests {
         assert_eq!(applied.error, None);
         assert_eq!(std::fs::read_to_string(repo.join("added.txt")).unwrap(), "one\ntwo\n");
 
-        // The next run is for the branch the folder is on then, and the workstream remembers it.
-        let again = |stored: crate::store::StoredWorkstream| {
+        // The next run is for the branch the folder is on then, and the channel remembers it.
+        let again = |stored: crate::store::StoredChannel| {
             let (paths, store, data, repo, ws) = (&paths, &store, &data, &repo, &ws);
             async move {
                 let (branch, base_branch, base_commit) = (stored.branch.as_deref(), stored.base_branch.as_deref(), stored.base_commit.as_deref());
@@ -1951,13 +1913,13 @@ mod tests {
                     .unwrap()
             }
         };
-        assert_eq!(store.workstream(&ws).unwrap().base_branch.as_deref(), Some("main"));
+        assert_eq!(store.channel(&ws).unwrap().base_branch.as_deref(), Some("main"));
         assert!(paths.git(&repo, &["checkout", "feature/next"]).await.unwrap().success);
-        assert_eq!(again(store.workstream(&ws).unwrap()).await.base_branch, "feature/next");
-        assert_eq!(store.workstream(&ws).unwrap().base_branch.as_deref(), Some("feature/next"));
+        assert_eq!(again(store.channel(&ws).unwrap()).await.base_branch, "feature/next");
+        assert_eq!(store.channel(&ws).unwrap().base_branch.as_deref(), Some("feature/next"));
         // A folder on no branch keeps the one remembered.
         assert!(paths.git(&repo, &["checkout", "--detach", "HEAD"]).await.unwrap().success);
-        assert_eq!(again(store.workstream(&ws).unwrap()).await.base_branch, "feature/next");
+        assert_eq!(again(store.channel(&ws).unwrap()).await.base_branch, "feature/next");
     }
 
     #[cfg(unix)]
@@ -1971,8 +1933,7 @@ mod tests {
         std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
-        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
-        let ws = store.add_workstream(&folder.id, "Links", &dummy_team(Access::Auto)).unwrap();
+        let ws = channel(&store, &repo, "Links");
         let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Links", None, None, None, Access::Auto, &[]).await.unwrap().unwrap();
 
         // The agent borrows the project's dependencies: `node_modules/` in .gitignore does not cover a link.
@@ -2000,8 +1961,7 @@ mod tests {
         let paths = setup_repo(&repo, "main").await;
         std::fs::create_dir_all(&data).unwrap();
         let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
-        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
-        let ws = store.add_workstream(&folder.id, "Mine", &dummy_team(Access::Auto)).unwrap();
+        let ws = channel(&store, &repo, "Mine");
 
         // The person has two worktrees of their own. One is away, as on a drive that is not plugged in; the other
         // holds work that is not saved yet.
@@ -2016,7 +1976,7 @@ mod tests {
         }
         let theirs = |list: &str| list.lines().filter(|line| line.starts_with("worktree ") && (line.ends_with("/away") || line.ends_with("/here"))).count();
 
-        // A workspace of Umbratic's whose folder was lost is made anew, and one is removed with its workstream.
+        // A workspace of Umbratic's whose folder was lost is made anew, and one is removed with its channel.
         let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Mine", None, None, None, Access::Auto, &[]).await.unwrap().unwrap();
         std::fs::remove_dir_all(&wt.team_dir).unwrap();
         let again =
@@ -2029,16 +1989,16 @@ mod tests {
         prepare_worker_worktree(&paths, &store, &data, &repo, Path::new(""), &ws, "worker-1", &wt.branch, &[]).await.unwrap();
         assert_eq!(theirs(&listed(&paths, &repo).await), 2);
 
-        cleanup_workstream(&paths, &data, &repo, &ws, Some(&wt.branch), Some(&wt.base_branch)).await;
+        cleanup_channel(&paths, &data, &repo, &ws, Some(&wt.branch), Some(&wt.base_branch)).await;
         let after = listed(&paths, &repo).await;
         assert!(!after.contains("/worktrees/"), "{after}");
         assert_eq!(theirs(&after), 2, "{after}");
         assert_eq!(std::fs::read_to_string(here.join("unsaved.txt")).unwrap(), "mine\n");
 
         // An id that leads out of Umbratic's own folder, here to where the person's worktree is, removes nothing.
-        cleanup_workstream(&paths, &data, &repo, scratch.path().to_str().unwrap(), None, None).await;
-        cleanup_workstream(&paths, &data, &repo, "..", None, None).await;
-        cleanup_workstream(&paths, &data, &repo, "", None, None).await;
+        cleanup_channel(&paths, &data, &repo, scratch.path().to_str().unwrap(), None, None).await;
+        cleanup_channel(&paths, &data, &repo, "..", None, None).await;
+        cleanup_channel(&paths, &data, &repo, "", None, None).await;
         assert_eq!(theirs(&listed(&paths, &repo).await), 2);
         assert_eq!(std::fs::read_to_string(here.join("unsaved.txt")).unwrap(), "mine\n");
         assert!(data.join("umbratic.sqlite").is_file());
@@ -2052,8 +2012,7 @@ mod tests {
         let paths = setup_repo(&repo, "main").await;
         std::fs::create_dir_all(&data).unwrap();
         let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
-        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
-        let ws = store.add_workstream(&folder.id, "Local", &dummy_team(Access::Auto)).unwrap();
+        let ws = channel(&store, &repo, "Local");
         let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Local", None, None, None, Access::Auto, &[]).await.unwrap().unwrap();
 
         // The person's folder holds what .gitignore keeps out of git: installed dependencies and a local secret.
@@ -2061,7 +2020,7 @@ mod tests {
         std::fs::write(repo.join("node_modules/pkg/index.js"), "installed").unwrap();
         std::fs::write(repo.join(".env"), "SECRET=mine\n").unwrap();
 
-        // The workstream's branch carries a file at each of those places.
+        // The channel's branch carries a file at each of those places.
         std::fs::write(wt.team_dir.join("node_modules"), "a file where the folder is\n").unwrap();
         std::fs::write(wt.team_dir.join(".env"), "SECRET=theirs\n").unwrap();
         std::fs::write(wt.team_dir.join("added.txt"), "one\n").unwrap();
@@ -2113,8 +2072,7 @@ mod tests {
 
         std::fs::create_dir_all(&data).unwrap();
         let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
-        let folder = store.add_folder("repo", repo.to_str().unwrap()).unwrap();
-        let ws = store.add_workstream(&folder.id, "ConflictFeature", &dummy_team(Access::Auto)).unwrap();
+        let ws = channel(&store, &repo, "ConflictFeature");
 
         let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "ConflictFeature", None, None, None, Access::Auto, &[".env".into()])
             .await
@@ -2193,7 +2151,7 @@ mod tests {
             assert!(!msg.to_ascii_lowercase().contains("origin"), "{msg}");
             assert!(!msg.to_ascii_lowercase().contains("worktree"), "{msg}");
 
-            // Pushing the separate workstream branch succeeds!
+            // Pushing the separate channel branch succeeds!
             let spec = format!("refs/heads/{0}:refs/heads/{0}", wt.branch);
             let branch_pushed = push_branch_to_remote(&paths, &repo, &wt.base_branch, &spec, &wt.branch, true, blocked)
                 .await

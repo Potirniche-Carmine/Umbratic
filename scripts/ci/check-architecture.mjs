@@ -21,17 +21,12 @@ const FUNC_COLOR = /\b(?:rgba?|hsla?)\s*\(/i;
 const FORBIDDEN_STORAGE = new Set(['localStorage', 'sessionStorage', 'AsyncStorage', 'indexedDB']);
 const FORBIDDEN_HTTP_CRATES = ['reqwest', 'ureq', 'surf', 'isahc', 'hyper-tls', 'awc'];
 
-// Internal-only Rust fields serialized to SQLite, not sent by the interface on the wire.
-const INTERNAL_ONLY_FIELDS = {
-  TeamChoice: new Set(['customized']),
-};
-
 // Rust enums whose wire values appear as inline string-literal unions on a specific TS type field.
 const INLINE_ENUM_FIELDS = {
   Busy: ['Provider', 'busy'],
   ExtensionKind: ['Extend', 'kind'],
   ExtensionAction: ['Extend', 'action'],
-  Waiting: ['Workstream', 'waiting'],
+  Waiting: ['Channel', 'waiting'],
   Verdict: ['Message', 'verdict'],
   StepKind: ['Step', 'kind'],
 };
@@ -117,7 +112,7 @@ export function parseRustModel(source) {
         if (!line || line.startsWith('//')) continue;
         const field = /^pub\s+([a-zA-Z0-9_]+)\s*:/.exec(line);
         if (field) {
-          if (!skip && !INTERNAL_ONLY_FIELDS[name]?.has(field[1])) {
+          if (!skip) {
             fields.push(fieldRename ?? renameRustIdent(field[1], renameAll, false));
           }
           fieldRename = null;

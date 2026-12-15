@@ -1,6 +1,7 @@
 import React from 'react';
 import Svg, {Circle, Path, Rect} from 'react-native-svg';
 import ArrowUpIcon from 'lucide-react-native/icons/arrow-up';
+import SwapIcon from 'lucide-react-native/icons/arrow-left-right';
 import BookOpenIcon from 'lucide-react-native/icons/book-open';
 import CheckIcon from 'lucide-react-native/icons/check';
 import ChevronDownIcon from 'lucide-react-native/icons/chevron-down';
@@ -15,6 +16,8 @@ import MoreIcon from 'lucide-react-native/icons/ellipsis';
 import ExternalIcon from 'lucide-react-native/icons/external-link';
 import FileIcon from 'lucide-react-native/icons/file';
 import FolderIcon from 'lucide-react-native/icons/folder';
+import HashIcon from 'lucide-react-native/icons/hash';
+import HouseIcon from 'lucide-react-native/icons/house';
 import PaperclipIcon from 'lucide-react-native/icons/paperclip';
 import PencilIcon from 'lucide-react-native/icons/pencil';
 import PlugIcon from 'lucide-react-native/icons/plug';
@@ -73,21 +76,6 @@ function PanelRightOpenGlyph({size = 16, color = 'currentColor', accessible = fa
   </Svg>;
 }
 
-function SplitViewGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
-  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
-    <Rect x={1.75} y={2.25} width={12.5} height={11.5} rx={2.5} stroke={color} strokeWidth={1.5} />
-    <Path d="M8 2.5v11" stroke={color} strokeWidth={1.5} />
-  </Svg>;
-}
-
-function SplitViewOpenGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
-  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
-    <Rect x={1.75} y={2.25} width={12.5} height={11.5} rx={2.5} stroke={color} strokeWidth={1.5} />
-    <Path d="M8 2.25H11.75A2.5 2.5 0 0 1 14.25 4.75V11.25A2.5 2.5 0 0 1 11.75 13.75H8V2.25Z" fill={color} fillOpacity={0.28} />
-    <Path d="M8 2.5v11" stroke={color} strokeWidth={1.5} />
-  </Svg>;
-}
-
 function ArrowLeftGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
   return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
     <Path d="M13 8H3.25M7.25 4L3.25 8l4 4" stroke={color} strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" />
@@ -122,9 +110,9 @@ const icons = {
   chatDots: ChatDotsGlyph, chevronDown: ChevronDownIcon,
   chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
+  hash: HashIcon, home: HouseIcon, swap: SwapIcon,
   mic: MicIcon, micOff: MicOffIcon,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
-  splitView: SplitViewGlyph, splitViewOpen: SplitViewOpenGlyph,
   paperclip: PaperclipIcon, pencil: PencilIcon,
   plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
   shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon,

@@ -7,13 +7,12 @@ import {SingleLineInput} from './Dialog';
 import {copyText, cursorStyle, fileUri, hoverProps, noFocusRing, secondaryProps, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu, suggestedImageName} from './ImageLightbox';
-import {Markdown, mentioned} from './Markdown';
+import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import {isControlClick, measure, type Rect} from './Menu';
 import {landingView} from './landing';
 import type {Activity, Agent, Landing, LandingAction, Message, MessageImage, Provider} from './protocol';
-import {commanded} from './commands';
 import {chosen, groupRuns, modelStarts, names, question, recommended, timeline, took, type Choice, type Moment, type Run} from './runs';
 import {agentModelName, authorModelName, roleLabel} from './team';
 import {useNote} from './Work';
@@ -331,8 +330,8 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
   </View>;
 });
 
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, direct, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
-  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; direct?: boolean; asked: AskedQuestion; answer: string | null;
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, onChoose, onOpenAgent, onOpenFile, onReadImage, onPreviewImage}: {
+  message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
   onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (preview: ImagePreview) => void;
 }) {
@@ -342,9 +341,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const hover = useMemo(() => hoverProps(setHovered), []);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const author = message.author;
-  // What the person opened with a command on Direct shows the command as a chip, and their words after it.
-  const command = direct && !author ? commanded(message.body) : null;
-  const body = command ? command.rest : message.body;
+  const body = message.body;
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!message.body && (hovered || keepCopy);
   return <View {...hover} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
@@ -370,7 +367,6 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
       </> : (message.kind === 'error'
         ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
         : <>
-          {command ? <Text selectable={false} style={styles.command}>{mentioned(command.command)}</Text> : null}
           {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         </>)}
     </View>
@@ -395,7 +391,7 @@ const Line = memo(function Line({text, live, paused, onPress}: {text: string; li
   </Hoverable>;
 });
 
-/** One quiet line naming the model that starts there in a Direct chat. */
+/** One quiet line naming the model that starts there in a DM. */
 const ModelLine = memo(function ModelLine({name, last}: {name: string; last?: boolean}) {
   const styles = useStyles();
   return <View accessibilityRole="text" accessibilityLabel={`${name} starts here`} style={[styles.model, last && styles.modelLast]}>
@@ -417,8 +413,8 @@ const StepLine = memo(function StepLine({step, runId, onOpenThreads, onOpenAgent
 });
 
 /** Who is at work now, abstracted to a quiet status line as the last line of the newest run. */
-const LiveLine = memo(function LiveLine({workstreamId, runId, activity, agents, providers, direct, paused, onOpenAgent, onOpenThreads}: {
-  workstreamId: string | null; runId: string; activity: Record<string, Activity>; agents: Agent[]; providers?: Provider[]; direct?: boolean; paused?: boolean;
+const LiveLine = memo(function LiveLine({channelId, runId, activity, agents, providers, direct, paused, onOpenAgent, onOpenThreads}: {
+  channelId: string | null; runId: string; activity: Record<string, Activity>; agents: Agent[]; providers?: Provider[]; direct?: boolean; paused?: boolean;
   onOpenAgent: (handle: string, runId?: string) => void; onOpenThreads: (runId: string) => void;
 }) {
   const known = new Set(agents.map(agent => agent.handle));
@@ -431,7 +427,7 @@ const LiveLine = memo(function LiveLine({workstreamId, runId, activity, agents, 
   const busyFirst = showSubagents ? extraBusy[0] : (busy[0] ?? 'lead');
   const many = showSubagents ? extraBusy.length > 1 : busy.length > 1;
   // One agent at work says what it is doing in its own words; several are only named.
-  const note = useNote(workstreamId, many ? '' : busyFirst);
+  const note = useNote(channelId, many ? '' : busyFirst);
   const who = showSubagents ? names(extraBusy)
     : many ? names(busy)
       : direct && agents[0] ? agentModelName(agents[0], providers ?? [])
@@ -443,25 +439,25 @@ const LiveLine = memo(function LiveLine({workstreamId, runId, activity, agents, 
 });
 
 /**
- * In Direct mode, the agent's work between two messages, as one line: that it is working while it goes on, and how
+ * In a DM, the agent's work between two messages, as one line: that it is working while it goes on, and how
  * long it worked once what it wrote is in. The line opens what it did in the Team panel.
  */
-const Work = memo(function Work({workstreamId, runId, ms, live, activity, agents, providers, paused, onOpenThreads, onOpenAgent}: {
-  workstreamId: string | null; runId: string; ms: number; live: boolean; activity: Record<string, Activity>; agents: Agent[]; providers: Provider[]; paused?: boolean;
+const Work = memo(function Work({channelId, runId, ms, live, activity, agents, providers, paused, onOpenThreads, onOpenAgent}: {
+  channelId: string | null; runId: string; ms: number; live: boolean; activity: Record<string, Activity>; agents: Agent[]; providers: Provider[]; paused?: boolean;
   onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
 }) {
   const styles = useStyles();
   const open = useCallback(() => onOpenAgent('lead', runId), [onOpenAgent, runId]);
   return <View style={styles.steps}>
     {live
-      ? <LiveLine workstreamId={workstreamId} runId={runId} activity={activity} agents={agents} providers={providers} direct paused={paused}
+      ? <LiveLine channelId={channelId} runId={runId} activity={activity} agents={agents} providers={providers} direct paused={paused}
         onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} />
       : <Line text={`Worked for ${took(ms)}`} onPress={open} />}
   </View>;
 });
 
 /**
- * What the chat draws, top to bottom: a message, or the steps between two of them. In Direct mode the steps are the
+ * What the chat draws, top to bottom: a message, or the steps between two of them. In a DM the steps are the
  * agent's work, and `ms` how long it took.
  */
 type Block =
@@ -473,12 +469,12 @@ type Block =
 type Thread = {key: string; blocks: Block[]; model?: string};
 
 /**
- * The main chat of the open workstream, newest at the bottom, a thread for each request: what the person asked, a
+ * The main chat of the open channel, newest at the bottom, a thread for each request: what the person asked, a
  * line for each step the team took, and what the lead answered, on one line down the page. It follows new
  * messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({workstreamId, working, agents, messages, runs: precomputedRuns, landing, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
-  workstreamId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; landing?: Landing | null; providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
+export const Chat = memo(function Chat({channelId, working, agents, messages, runs: precomputedRuns, landing, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenFile, onReadImage}: {
+  channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; landing?: Landing | null; providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
 }) {
@@ -493,7 +489,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
 
   useEffect(() => {
     setShownThreads(INITIAL_THREADS);
-  }, [workstreamId]);
+  }, [channelId]);
 
   const showEarlier = useCallback(() => {
     atBottom.current = false;
@@ -503,7 +499,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
   const lead = agents[0];
   const {threads, nextModel} = useMemo(() => {
     const runs = precomputedRuns ?? groupRuns(messages);
-    // On Direct the model that starts with a run is named over it, in a thread of its own.
+    // In a DM the model that starts with a run is named over it, in a thread of its own.
     const starts = direct ? modelStarts(runs, lead, providers) : null;
     const out: Thread[] = [];
     // The message drawn last, and whether it asked the person something: what they write next answers it.
@@ -529,13 +525,13 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
         if (moment.type === 'message') {
           const message = moment.message;
           if (before && message.from === 'user' && (blocks[blocks.length - 1] === before || (asked && !blocks.length))) before.answer = message.body;
-          // In Direct mode the agent's work up to what it wrote folds under a line over it, steps or none.
+          // In a DM the agent's work up to what it wrote folds under a line over it, steps or none.
           if (direct && message.from !== 'user') {
             const work = open() ?? {type: 'steps' as const, key: `work-${run.id}-${blocks.length}`, steps: [], runId: run.id, live: false, ms: 0};
             if (work !== blocks[blocks.length - 1]) blocks.push(work);
             work.ms = message.at - since;
           }
-          // In Direct mode what the person writes while the agent works goes above that work, which stays one piece
+          // In a DM what the person writes while the agent works goes above that work, which stays one piece
           // and is timed from where it began.
           const at = direct && message.from === 'user' && open() ? blocks.length - 1 : blocks.length;
           const last = blocks[at - 1];
@@ -560,10 +556,10 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
     return {threads: out, nextModel: starts?.next ?? null};
   }, [precomputedRuns, messages, working, direct, lead?.provider, lead?.model, providers]);
 
-  // What was here when the workstream opened is drawn in place with zero animation wrapper overhead; what comes
+  // What was here when the channel opened is drawn in place with zero animation wrapper overhead; what comes
   // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
   const seen = useRef<{id: string | null; keys: Set<string> | null; arrived: Set<string>}>({id: null, keys: null, arrived: new Set()});
-  if (seen.current.id !== workstreamId) seen.current = {id: workstreamId, keys: null, arrived: new Set()};
+  if (seen.current.id !== channelId) seen.current = {id: channelId, keys: null, arrived: new Set()};
   const shouldArrive = (key: string) => {
     if (seen.current.arrived.has(key)) return true;
     if (seen.current.keys && !seen.current.keys.has(key)) {
@@ -580,7 +576,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
   }, [threads, landing]);
 
   const lastY = useRef(0);
-  useEffect(() => { atBottom.current = true; lastY.current = 0; }, [workstreamId]);
+  useEffect(() => { atBottom.current = true; lastY.current = 0; }, [channelId]);
   // Only scrolling up lets go of the end. The scroll that follows a message arrives after the scroll to the end and
   // can find the next message already there, a little short of the end it measures by then: that is still the end.
   const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -623,12 +619,12 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
           if (block.type === 'message') {
             const sender = block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person;
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} sender={sender} direct={direct} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              userName={userName} sender={sender} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
               onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
           if (direct) {
-            return <Work key={block.key} workstreamId={workstreamId} runId={block.runId} ms={block.ms} live={block.live} activity={activity} agents={agents}
+            return <Work key={block.key} channelId={channelId} runId={block.runId} ms={block.ms} live={block.live} activity={activity} agents={agents}
               providers={providers} paused={paused} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
           }
           return <View key={block.key} style={styles.steps}>
@@ -636,7 +632,7 @@ export const Chat = memo(function Chat({workstreamId, working, agents, messages,
               const stepEl = <StepLine key={step.key} step={step} runId={block.runId} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
               return shouldArrive(step.key) ? <Arrive key={step.key} fresh>{stepEl}</Arrive> : stepEl;
             })}
-            {block.live ? <LiveLine workstreamId={workstreamId} runId={block.runId} activity={activity} agents={agents} providers={providers} direct={direct} paused={paused}
+            {block.live ? <LiveLine channelId={channelId} runId={block.runId} activity={activity} agents={agents} providers={providers} direct={direct} paused={paused}
               onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} /> : null}
           </View>;
         })}
@@ -670,7 +666,6 @@ const useStyles = themed(colors => StyleSheet.create({
   copyBtnText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
   floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
   // A command the person opened a message with: a mention's colours, on a line of its own over their words.
-  command: {alignSelf: 'flex-start', fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.link, backgroundColor: colors.mention, borderRadius: 4, marginBottom: 2},
   // The model that starts here: its name between two hairlines, across the column.
   model: {flexDirection: 'row', alignItems: 'center', gap: 12, maxWidth: TEXT_WIDTH, marginBottom: 20},
   modelLast: {marginTop: THREAD, marginBottom: 0},

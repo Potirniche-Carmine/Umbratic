@@ -1,11 +1,11 @@
 //! Reproducible before/after benchmarks modeling real user-experienced operations in Umbratic:
-//! - Cold startup (`Store::open` + initial `snapshot_data`) on a populated multi-folder database
+//! - Cold startup (`Store::open` + initial `snapshot_data`) on a populated database
 //! - Sending a message & lead replying (`post` + sidebar `snapshot_data`)
-//! - Switching workstreams (`open_workstream`)
+//! - Switching channels (`open_channel`)
 //! - Opening & scrolling agent activity logs (`steps_page`)
 //! - Parallel 4-worker step storm with concurrent UI reads
-//! - Direct-mode handoff queries (`main_messages_between`, `last_reply_seq`, `newest_team`)
-//! - Disk footprint after deleting workstreams (SQLite + WAL + SHM bytes)
+//! - Handoff queries (`latest_main_seq_before`, `main_messages_between`)
+//! - Disk footprint after deleting channels (SQLite + WAL + SHM bytes)
 //! - App <-> Engine AES-256-GCM WebSocket link sealing/opening
 //! - End-to-end Engine <-> CLI stdout stream parsing + step persistence (mock CLI subprocess)
 
@@ -20,7 +20,7 @@ use rusqlite::Connection;
 use serde_json::json;
 use umbratic_engine::link::Key;
 use umbratic_engine::model::{
-    Access, Author, Auto, MessageKind, ProviderId, Role, Seat, Speed, StepKind, TeamChoice, TeamMode, LEAD, USER,
+    Access, Author, ChannelKind, MessageKind, ProviderId, Role, StepKind, LEAD, USER,
 };
 use umbratic_engine::providers::{self, Heard, Paths, Turn};
 use umbratic_engine::store::{Draft, Store};
@@ -64,28 +64,14 @@ fn db_disk_bytes(db_path: &Path) -> u64 {
     total
 }
 
-fn sample_team() -> TeamChoice {
-    TeamChoice {
-        lead: Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "high".into() },
-        workers: vec![
-            Seat { provider: ProviderId::Antigravity, model: "gemini-4-hydrogen".into(), effort: "medium".into() },
-            Seat { provider: ProviderId::Codex, model: "gpt-6.2-sol".into(), effort: "medium".into() },
-        ],
-        reviewer: Some(Seat { provider: ProviderId::Codex, model: "gpt-6.2-astra".into(), effort: "high".into() }),
-        access: Access::Auto,
-        auto: Some(Auto { lead: Some(ProviderId::Claude), workers: Some(ProviderId::Antigravity), reviewer: Some(ProviderId::Codex), speed: Speed::Balanced }),
-        mode: Some(TeamMode::Auto),
-        customized: false,
-    }
-}
-
 /// Seeds a realistic power-user database:
-/// - 10 folders, 50 workstreams (5 per folder)
-/// - 20,000 messages (400 per workstream: 25% main, 75% internal tasks/reports/reviews)
-/// - 80,000 steps (1,600 per workstream across 20 runs × 4 agents)
-/// - 100 sessions across workstreams
+/// - 50 channels in 10 folders (5 per folder)
+/// - 20,000 messages (400 per channel: 25% main, 75% internal tasks/reports/reviews)
+/// - 80,000 steps (1,600 per channel across 20 runs × 4 agents)
+/// - 100 sessions across channels
+///
 /// Uses direct SQL inside a single transaction for fast deterministic fixture setup, then reopens via `Store::open`.
-fn seed_realistic_db(db_path: &Path) -> (Vec<String>, Vec<String>) {
+fn seed_realistic_db(db_path: &Path) -> Vec<String> {
     // Initialize schema via Store::open first so schema is always current.
     let store = Store::open(db_path).expect("open empty store");
     drop(store);
@@ -93,7 +79,6 @@ fn seed_realistic_db(db_path: &Path) -> (Vec<String>, Vec<String>) {
     let conn = Connection::open(db_path).expect("open raw conn");
     conn.execute_batch("pragma journal_mode = wal; pragma synchronous = normal; pragma foreign_keys = on;")
         .expect("pragmas");
-    let team_json = serde_json::to_string(&sample_team()).unwrap();
     let lead_author = serde_json::to_string(&Author {
         name: "Claude".into(),
         role: Role::Lead,
@@ -122,26 +107,27 @@ fn seed_realistic_db(db_path: &Path) -> (Vec<String>, Vec<String>) {
     let cmd_output = "running 42 tests\ntest store::tests::steps_page ... ok\ntest result: ok. 42 passed; 0 failed\n".repeat(12);
 
     let tx = conn.unchecked_transaction().expect("begin tx");
-    let mut folder_ids = Vec::with_capacity(10);
     let mut ws_ids = Vec::with_capacity(50);
 
     {
-        let mut ins_folder = tx.prepare("insert into folders (id, name, path, created_at) values (?1, ?2, ?3, ?4)").unwrap();
         let mut ins_ws = tx
-            .prepare("insert into workstreams (id, folder_id, name, team, read_seq, created_at, draft) values (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+            .prepare(
+                "insert into channels (id, kind, name, folder, read_seq, last_seq, created_at, draft)
+                 values (?1, 'channel', ?2, ?3, ?4, 400, ?5, ?6)",
+            )
             .unwrap();
         let mut ins_msg = tx
             .prepare(
-                "insert into messages (id, workstream_id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images)
+                "insert into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images)
                  values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, null)",
             )
             .unwrap();
         let mut ins_sess = tx
-            .prepare("insert into sessions (workstream_id, handle, provider, session, roster, last_seq, since_seq) values (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+            .prepare("insert into sessions (channel_id, handle, provider, session, roster, last_seq) values (?1, ?2, ?3, ?4, ?5, ?6)")
             .unwrap();
         let mut ins_step = tx
             .prepare(
-                "insert into steps (workstream_id, run_id, handle, after_seq, kind, body, detail, at)
+                "insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at)
                  values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .unwrap();
@@ -150,11 +136,7 @@ fn seed_realistic_db(db_path: &Path) -> (Vec<String>, Vec<String>) {
         let mut msg_counter = 0u64;
 
         for f in 0..10 {
-            let fid = format!("folder-{f:02}");
-            ins_folder
-                .execute(rusqlite::params![fid, format!("project-{f}"), format!("/workspace/project-{f}"), base_ts + f as i64])
-                .unwrap();
-            folder_ids.push(fid.clone());
+            let folder = format!("/workspace/project-{f}");
 
             for w in 0..5 {
                 let idx = f * 5 + w;
@@ -162,11 +144,11 @@ fn seed_realistic_db(db_path: &Path) -> (Vec<String>, Vec<String>) {
                 let read_seq = if idx % 3 == 0 { 360 } else { 400 };
                 let draft = if idx % 5 == 0 { Some("WIP follow-up prompt") } else { None };
                 ins_ws
-                    .execute(rusqlite::params![wid, fid, format!("Workstream {idx}"), team_json, read_seq, base_ts + idx as i64, draft])
+                    .execute(rusqlite::params![wid, format!("Channel {idx}"), folder, read_seq, base_ts + idx as i64, draft])
                     .unwrap();
                 ws_ids.push(wid.clone());
 
-                // 400 messages per workstream = 50 runs × 8 messages (2 main, 6 internal)
+                // 400 messages per channel = 50 runs × 8 messages (2 main, 6 internal)
                 for run in 0..50 {
                     let run_id = format!("run-{idx:03}-{run:03}");
                     let seq_base = (run * 8) as i64;
@@ -241,15 +223,15 @@ fn seed_realistic_db(db_path: &Path) -> (Vec<String>, Vec<String>) {
                         .unwrap();
                 }
 
-                // 2 sessions per workstream (lead + worker-1)
+                // 2 sessions per channel (lead + worker-1)
                 ins_sess
-                    .execute(rusqlite::params![wid, LEAD, "claude", format!("sess-lead-{idx}"), "roster", 400, 0])
+                    .execute(rusqlite::params![wid, LEAD, "claude", format!("sess-lead-{idx}"), "roster", 400])
                     .unwrap();
                 ins_sess
-                    .execute(rusqlite::params![wid, "worker-1", "antigravity", format!("sess-w1-{idx}"), "roster", 395, 0])
+                    .execute(rusqlite::params![wid, "worker-1", "antigravity", format!("sess-w1-{idx}"), "roster", 395])
                     .unwrap();
 
-                // 1,600 steps per workstream: 20 runs × 4 handles × 20 steps (mix of tool, output, text)
+                // 1,600 steps per channel: 20 runs × 4 handles × 20 steps (mix of tool, output, text)
                 for run in 30..50 {
                     let run_id = format!("run-{idx:03}-{run:03}");
                     let after_seq = (run * 8 + 1) as i64;
@@ -270,29 +252,22 @@ fn seed_realistic_db(db_path: &Path) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    // Reset user_version to force any summary/index backfill on next Store::open if schema expects it.
     tx.execute("insert or replace into settings (key, value) values (?1, ?2)", rusqlite::params![CURRENT_KEY, ws_ids[0]])
         .unwrap();
     tx.commit().expect("commit seed");
-    // Ensure seeded DB has current summary columns populated if present by running a quick version-12 backfill trigger if needed.
-    // To keep fixture portable across before & after, downgrade user_version to 12 so v13+ migrations backfill naturally!
-    let ver: i64 = conn.query_row("pragma user_version", [], |r| r.get(0)).unwrap();
-    if ver > 12 {
-        conn.execute_batch("pragma user_version = 12;").unwrap();
-    }
     drop(conn);
 
-    (folder_ids, ws_ids)
+    ws_ids
 }
 
 fn bench_database() {
-    println!("=== 1. DATABASE BENCHMARKS (10 folders, 50 workstreams, 20,000 messages, 80,000 steps) ===");
+    println!("=== 1. DATABASE BENCHMARKS (50 channels, 20,000 messages, 80,000 steps) ===");
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("umbratic.sqlite");
-    let (folder_ids, ws_ids) = seed_realistic_db(&db_path);
+    let ws_ids = seed_realistic_db(&db_path);
     let initial_bytes = db_disk_bytes(&db_path);
 
-    // 1a. Cold startup: Store::open + first snapshot_data (note: first open after seed may migrate; reopen cleanly to measure steady-state cold startup)
+    // 1a. Cold startup: Store::open + first snapshot_data
     let first_open_start = Instant::now();
     let store = Store::open(&db_path).expect("initial open");
     let first_open = first_open_start.elapsed();
@@ -307,12 +282,12 @@ fn bench_database() {
         let t1 = Instant::now();
         let snap = s.snapshot_data(SETTINGS_KEY, CURRENT_KEY).expect("cold snap");
         cold_snap_times.push(t1.elapsed());
-        assert_eq!(snap.workstreams.len(), 50);
+        assert_eq!(snap.channels.len(), 50);
     }
     open_times.sort();
     cold_snap_times.sort();
     println!(
-        "  First open (incl. migration if any): {:>10}",
+        "  First open:                          {:>10}",
         fmt_us(first_open)
     );
     println!(
@@ -344,7 +319,7 @@ fn bench_database() {
         let t0 = Instant::now();
         let _ = store
             .post(Draft {
-                workstream_id: ws,
+                channel_id: ws,
                 run_id: "bench-run",
                 from: USER,
                 to: vec![LEAD.into()],
@@ -374,7 +349,7 @@ fn bench_database() {
         let t0 = Instant::now();
         let _ = store
             .post(Draft {
-                workstream_id: ws,
+                channel_id: ws,
                 run_id: "bench-run",
                 from: LEAD,
                 to: vec![USER.into()],
@@ -396,17 +371,17 @@ fn bench_database() {
         fmt_us(percentile(&reply_refresh, 0.95))
     );
 
-    // 1e. Switching workstreams (`open_workstream`, 400+ msgs, clearing unread)
+    // 1e. Switching channels (`open_channel`, 400+ msgs, clearing unread)
     let mut switch_times = Vec::with_capacity(50);
     for ws in &ws_ids {
         let t0 = Instant::now();
-        let opened = store.open_workstream(ws, CURRENT_KEY, false, true).unwrap();
+        let opened = store.open_channel(ws, CURRENT_KEY, false, true).unwrap();
         switch_times.push(t0.elapsed());
         assert!(opened.messages.len() >= 400);
     }
     switch_times.sort();
     println!(
-        "  Switch workstream open (p50/p95):    {:>10} / {:>10}",
+        "  Switch channel open (p50/p95):       {:>10} / {:>10}",
         fmt_us(percentile(&switch_times, 0.5)),
         fmt_us(percentile(&switch_times, 0.95))
     );
@@ -436,21 +411,19 @@ fn bench_database() {
         fmt_us(percentile(&step_page_times, 0.95))
     );
 
-    // 1g. Direct-mode handoff & folder queries (`main_messages_between`, `last_reply_seq`, `newest_team`)
+    // 1g. Handoff queries (`latest_main_seq_before`, `main_messages_between`)
     let mut handoff_times = Vec::with_capacity(200);
     for i in 0..200 {
         let ws = &ws_ids[i % ws_ids.len()];
-        let folder = &folder_ids[i % folder_ids.len()];
         let t0 = Instant::now();
-        let last_rep = store.last_reply_seq(ws, 390).unwrap();
+        let last_rep = store.latest_main_seq_before(ws, LEAD, 390).unwrap();
         let msgs = store.main_messages_between(ws, 0, last_rep, 24).unwrap();
-        let _ = store.newest_team(folder).unwrap();
         handoff_times.push(t0.elapsed());
         assert!(!msgs.is_empty());
     }
     handoff_times.sort();
     println!(
-        "  Handoff + newest_team (p50/p95):     {:>10} / {:>10}",
+        "  Handoff queries (p50/p95):           {:>10} / {:>10}",
         fmt_us(percentile(&handoff_times, 0.5)),
         fmt_us(percentile(&handoff_times, 0.95))
     );
@@ -470,7 +443,7 @@ fn bench_database() {
             snap_lat.push(t0.elapsed());
 
             let t1 = Instant::now();
-            let _ = ui_store.open_workstream(&ui_ws, CURRENT_KEY, false, false).unwrap();
+            let _ = ui_store.open_channel(&ui_ws, CURRENT_KEY, false, false).unwrap();
             open_lat.push(t1.elapsed());
 
             let _ = ui_store.steps_page(&ui_heavy, "heavy-run", "worker-1", Some(40), None).unwrap();
@@ -520,17 +493,17 @@ fn bench_database() {
         open_lat.len()
     );
 
-    // 1i. Disk footprint before & after deleting half the folders (5 folders = 25 workstreams)
+    // 1i. Disk footprint before & after deleting half the channels
     let before_del_bytes = db_disk_bytes(&db_path);
     let del_start = Instant::now();
-    for fid in &folder_ids[..5] {
-        store.remove_folder(fid).unwrap();
+    for id in &ws_ids[..25] {
+        store.remove_channel(id).unwrap();
     }
     let del_elapsed = del_start.elapsed();
     drop(store);
     let after_del_bytes = db_disk_bytes(&db_path);
     println!(
-        "  Delete 5 folders (25 ws, 50% data):  {:>10}",
+        "  Delete 25 channels (50% data):       {:>10}",
         fmt_us(del_elapsed)
     );
     println!(
@@ -552,7 +525,7 @@ fn bench_link() {
         "event": "step",
         "data": {
             "id": 12345,
-            "workstreamId": "ws-001",
+            "channelId": "ws-001",
             "runId": "run-001",
             "handle": "worker-1",
             "after": 400,
@@ -665,8 +638,7 @@ fn bench_cli_stream() {
         let paths = Paths::resolve(false).await;
         let db_path = dir.path().join("cli-bench.sqlite");
         let store = Store::open(&db_path).unwrap();
-        let folder = store.add_folder("repo", work_dir.to_str().unwrap()).unwrap();
-        let ws = store.add_workstream(&folder.id, "CLI Bench", &sample_team()).unwrap();
+        let ws = store.add_channel(ChannelKind::Channel, "CLI Bench", Some(work_dir.to_str().unwrap()), None, false).unwrap().id;
 
         let mut run_times = Vec::new();
         let mut step_count = 0usize;
@@ -678,6 +650,7 @@ fn bench_cli_stream() {
                 provider: ProviderId::Claude,
                 model: "opus",
                 effort: "default",
+                fast: false,
                 access: Access::Auto,
                 folder: &work_dir,
                 session: None,

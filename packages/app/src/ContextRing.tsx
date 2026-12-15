@@ -14,15 +14,14 @@ const RING = 18;
 const STROKE = 2;
 
 /**
- * Compact radial gauge of the lead's CLI session placed inside the composer toolbar next to dictation when
- * Settings › General shows it. Opens a popover above with token usage, prompt-cache hit rate, Compact, and New session.
+ * Compact radial gauge of a DM's CLI session in its header. Opens a card below with token usage, prompt-cache hit
+ * rate, Compact, and New session.
  */
 export const ContextRing = memo(function ContextRing({
-  context, leadName, direct = false, working, onCompact, onNewSession, onOpenChange,
+  context, leadName, working, onCompact, onNewSession, onOpenChange,
 }: {
   context: ContextUsage;
   leadName: string;
-  direct?: boolean;
   working: boolean;
   onCompact: () => void;
   onNewSession: () => void;
@@ -48,9 +47,9 @@ export const ContextRing = memo(function ContextRing({
     measure(ringRef).then(setAnchor);
   };
 
-  const title = direct ? 'Context' : 'Lead context';
+  const title = 'Context';
   const tipText = context.compacting
-    ? (direct ? 'Compacting session…' : 'Compacting lead session…')
+    ? 'Compacting session…'
     : context.used > 0
       ? `${title} · ${pct}% (${formatTokens(context.used)} / ${formatTokens(context.window)})`
       : `${title} · Fresh session`;
@@ -77,7 +76,7 @@ export const ContextRing = memo(function ContextRing({
     <View ref={ringRef} collapsable={false}>
       {anchor ? button : <Tip text={tipText}>{button}</Tip>}
     </View>
-    {anchor && <Popover anchor={anchor} width={CARD} above offset={10} instant label={title} onClose={() => setAnchor(null)}>
+    {anchor && <Popover anchor={{...anchor, x: anchor.x + anchor.width - CARD}} width={CARD} offset={8} instant label={title} onClose={() => setAnchor(null)}>
       <View style={styles.card}>
         <View style={styles.head}>
           <Text selectable={false} style={styles.title}>{title}</Text>

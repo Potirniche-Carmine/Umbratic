@@ -16,14 +16,14 @@ use umbratic_engine::engine::Engine;
 const BRAIN: &str = r#"
 match_prompt="$prompt"
 case "$prompt" in
-  *'Context handoff from earlier in this workstream'*|*'Updates from another model while your session was paused'*)
+  *'Context handoff from earlier in this chat'*|*'Updates from another model while your session was paused'*)
     match_prompt=$(printf '%s\n' "$prompt" | awk '!seen && $0=="---"{seen=1; buf=""; next} {buf = (buf=="" ? $0 : buf "\n" $0)} END{print buf}') ;;
 esac
 case "$match_prompt" in
   *'End with `VERDICT: PASS`'*)
     case "$prompt" in
-      *'part three'*) reply='Part three cannot work as it was asked.\nVERDICT: FAIL' ;;
-      *'first try'*) reply='The tests are missing.\nVERDICT: FAIL' ;;
+      *'completion check round'*) reply='Ran the tests; they pass.\nVERDICT: PASS' ;;
+      *'part_one.txt'*) reply='The tests are missing.\nVERDICT: FAIL' ;;
       *) reply='Ran the tests; they pass.\nVERDICT: PASS' ;;
     esac ;;
   *'Results from your team:'*'JSON or CSV'*) reply='@worker-1 Use JSON for part five.' ;;
@@ -32,19 +32,16 @@ case "$match_prompt" in
   *'Results from your team:'*'Built part five with JSON'*) reply='@You Part five is done with JSON.' ;;
   *'Results from your team:'*) reply='All done: both parts are verified.' ;;
   *'While your team was working'*'Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
-  *'sent it back'*'cannot work'*) reply='BLOCKED: the task has to change before this can pass.' ;;
-  *'sent it back'*) reply='Did part one again, with tests. Fixed.' ;;
+  *'sent it back'*) printf '%s\n' 'with tests' > part_one.txt; reply='@You Part one is done, with tests.' ;;
   *'Task from'*'gated slow task'*) : > "$UMBRATIC_STAND_IN/gated.started"; while [ ! -f "$UMBRATIC_STAND_IN/gated.go" ]; do sleep 0.05; done; reply='Steered worker finished.' ;;
   *'Task from'*'Use JSON for part five'*) reply='Built part five with JSON.' ;;
   *'Task from'*'part five'*) reply='QUESTION: Should part five use JSON or CSV?' ;;
   *'Task from'*'part six'*) reply='QUESTION: Should part six target prod or staging?' ;;
-  *'Task from'*'part one'*) reply='Did part one, first try.' ;;
+  *'Task from'*'part one'*) printf '%s\n' 'first try' > part_one.txt; reply='Did part one, first try.' ;;
   *'Task from'*'part two'*) reply='Did part two.' ;;
-  *'Task from'*'part three'*) reply='Did part three.' ;;
   *'Task from'*'part four'*) echo "error: model gpt-stand-in is overloaded" >&2; exit 1 ;;
   *'Take your time'*) echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
   *'Run gated task'*) reply='Starting worker-1.\n\n@worker-1 Do the gated slow task.' ;;
-  *'Ship part three'*) reply='@worker-1 Do part three.' ;;
   *'Ship part four'*) reply='@worker-1 Do part four.' ;;
   *'Ship part five'*) reply='@worker-1 Do part five.' ;;
   *'Ship part six'*) reply='@worker-1 Do part six.' ;;
@@ -335,13 +332,13 @@ async fn refresh_extensions(engine: &Arc<Engine>, provider: &str) -> (Value, Val
     (answered, listed.await.unwrap_or_else(|_| panic!("{provider} did not emit an extensions event on refresh")))
 }
 
-/// Sends a message and waits for the team to be done with it. Returns the workstream's whole chat.
-async fn request(engine: &Arc<Engine>, workstream: &str, body: &str) -> Vec<Value> {
-    ask(engine, "send", json!({"workstreamId": workstream, "body": body})).await;
+/// Sends a message and waits for the team to be done with it. Returns the channel's whole chat.
+async fn request(engine: &Arc<Engine>, channel: &str, body: &str) -> Vec<Value> {
+    ask(engine, "send", json!({"channelId": channel, "body": body})).await;
     for _ in 0..400 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if ask(engine, "snapshot", json!({})).await["workstreams"][0]["working"] == false {
-            return chat(engine, workstream).await;
+        if ask(engine, "snapshot", json!({})).await["channels"][0]["working"] == false {
+            return chat(engine, channel).await;
         }
     }
     panic!("the team never finished “{body}”");
@@ -384,18 +381,23 @@ async fn settled(engine: &Arc<Engine>, index: usize) -> Value {
     panic!("the engine never finished with CLI {index}");
 }
 
-async fn chat(engine: &Arc<Engine>, workstream: &str) -> Vec<Value> {
-    ask(engine, "workstreams.open", json!({"id": workstream})).await["messages"].as_array().cloned().unwrap()
+async fn chat(engine: &Arc<Engine>, channel: &str) -> Vec<Value> {
+    ask(engine, "channels.open", json!({"id": channel})).await["messages"].as_array().cloned().unwrap()
 }
 
-/// The verdicts the reviewer gave one worker in a run, in order.
-fn verdicts<'a>(messages: &'a [Value], run: &Value, worker: &str) -> Vec<&'a str> {
-    let reviews = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "review" && message["to"] == json!([worker]));
+/// The verdicts the reviewer gave one agent in a run, in order.
+fn verdicts<'a>(messages: &'a [Value], run: &Value, agent: &str) -> Vec<&'a str> {
+    let reviews = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "review" && message["to"] == json!([agent]));
     reviews.map(|review| review["verdict"].as_str().unwrap()).collect()
 }
 
+/// The run's future is large, so it is kept on the heap rather than on the test thread's stack.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
+    Box::pin(whole_run()).await;
+}
+
+async fn whole_run() {
     let scratch = tempfile::tempdir().unwrap();
     let place = |name: &str| {
         let place = scratch.path().join(name);
@@ -439,19 +441,19 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     assert_eq!(
         providers[1]["models"],
         json!([
-            {"id": "gpt-stand-in", "label": "GPT Stand-in", "efforts": ["low", "high"]},
-            {"id": "gpt-small", "label": "GPT Small", "efforts": ["low"]},
+            {"id": "gpt-stand-in", "label": "GPT Stand-in", "efforts": ["low", "high"], "fast": false},
+            {"id": "gpt-small", "label": "GPT Small", "efforts": ["low"], "fast": false},
         ])
     );
     // Claude Code's are the ones it says it offers the account, by the names it gives them, its default first.
     assert_eq!(models(0), ["opus", "claude-fable-5-2[1m]", "sonnet", "haiku"]);
     assert_eq!(providers[0]["models"][1]["label"], "Fable 5.2");
-    assert_eq!(providers[0]["models"][3], json!({"id": "haiku", "label": "Haiku 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"]}));
+    assert_eq!(providers[0]["models"][3], json!({"id": "haiku", "label": "Haiku 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"], "fast": false}));
     assert_eq!(providers[2]["models"][0]["efforts"], json!([]));
     assert_eq!((&providers[3]["name"], &providers[3]["version"]), (&json!("Grok Build"), &json!("9.9.9")));
     assert_eq!(models(3), ["grok-stand-in", "grok-small"]);
     // Grok Build's names and efforts are the ones it tells a program that embeds it, each model its own.
-    assert_eq!(providers[3]["models"][0], json!({"id": "grok-stand-in", "label": "Grok Stand-in", "efforts": ["low", "medium", "high", "xhigh"]}));
+    assert_eq!(providers[3]["models"][0], json!({"id": "grok-stand-in", "label": "Grok Stand-in", "efforts": ["low", "medium", "high", "xhigh"], "fast": false}));
     assert_eq!(providers[3]["models"][1]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(providers[3]["models"][1]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
@@ -484,81 +486,54 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     // It stays said when the window looks again and nothing about the CLI has changed.
     assert_eq!(ask(&engine, "providers.refresh", json!({})).await["providers"][1]["error"], failed["error"]);
 
-    // A folder comes with a first workstream named "Default"; its team is put on three of the CLIs.
-    ask(&engine, "folders.add", json!({"path": project})).await;
-    let snapshot = ask(&engine, "snapshot", json!({})).await;
-    assert_eq!(snapshot["workstreams"][0]["name"], "Default");
-    let workstream = snapshot["workstreams"][0]["id"].as_str().unwrap().to_owned();
-    std::fs::write(state.join("folder"), snapshot["folders"][0]["path"].as_str().unwrap()).unwrap();
-    // That team is automatic: the lead on the best CLI that is signed in (on Opus at balanced speed), as many
-    // workers as Settings allows, which is three, on the best CLI for them, and the reviewer on another CLI than
-    // the lead's.
+    // A channel works in a folder, with the one team every channel has.
+    let created = ask(&engine, "channels.create", json!({"name": "general", "folder": project})).await;
+    assert_eq!((&created["name"], &created["kind"]), (&json!("general"), &json!("channel")));
+    let channel = created["id"].as_str().unwrap().to_owned();
+    std::fs::write(state.join("folder"), project.display().to_string()).unwrap();
+    // That team starts on Auto: the lead on the best CLI that is signed in (on Opus at a balanced effort), one worker
+    // on the best CLI for it, and the reviewer on another CLI than the lead's.
     let seats = |team: &Value| {
         let seat = |agent: &Value| ["handle", "provider", "model", "effort"].map(|field| agent[field].as_str().unwrap().to_owned()).join(" ");
         team["agents"].as_array().unwrap().iter().map(seat).collect::<Vec<_>>()
     };
-    let automatic = &snapshot["workstreams"][0]["team"];
-    assert_eq!(automatic["auto"], json!({"lead": null, "workers": null, "reviewer": null, "speed": "balanced"}));
-    let seated = seats(automatic);
-    assert_eq!((seated.len(), seated[0].as_str(), seated[4].as_str()), (5, "lead claude opus medium", "reviewer antigravity stand-in-pro default"));
-    assert!(seated[1..4].iter().enumerate().all(|(index, seat)| *seat == format!("worker-{} antigravity stand-in-pro default", index + 1)), "{seated:?}");
-    // Settings has the most workers of an automatic team.
-    ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;
-    assert_eq!(seats(&ask(&engine, "snapshot", json!({})).await["workstreams"][0]["team"]).len(), 3);
-    ask(&engine, "settings.set", json!({"maxWorkers": 3})).await;
-    // The person chooses the CLI of the lead and of the workers, and how fast the team works: the models are not
-    // theirs to choose, the reviewer stays off the lead's CLI, and the seats sent with that are not read.
-    let unread = json!({"provider": "grok", "model": "grok-small", "effort": "low"});
-    let choice = |auto: Value| json!({"id": workstream, "team": {"lead": unread, "workers": [unread], "reviewer": null, "access": "read", "auto": auto}});
-    let chosen = json!({"lead": "codex", "workers": "grok", "reviewer": null, "speed": "thorough"});
-    let set = ask(&engine, "workstreams.setTeam", choice(chosen.clone())).await;
-    let seated = seats(&set["team"]);
-    assert_eq!((&set["team"]["access"], &set["team"]["auto"]), (&json!("read"), &chosen));
+    let automatic = ask(&engine, "snapshot", json!({})).await["team"].clone();
     assert_eq!(
-        (seated[0].as_str(), seated[3].as_str(), seated[4].as_str()),
-        ("lead codex gpt-stand-in high", "worker-3 grok grok-stand-in high", "reviewer antigravity stand-in-pro default")
+        seats(&automatic),
+        ["lead claude opus medium", "worker-1 antigravity stand-in-pro default", "reviewer antigravity stand-in-pro default"]
     );
-    // Switched to Custom for the first time, the team seeds from the active automatic seats with a single worker.
-    let own = ask(&engine, "workstreams.setTeam", choice(Value::Null)).await;
-    assert_eq!(own["team"]["auto"], Value::Null);
+    assert!(automatic["agents"].as_array().unwrap().iter().all(|agent| agent["auto"] == true));
+    assert_eq!(automatic["access"], "auto");
+    // A seat the person pins stays as they pinned it, and the others stay the engine's choice.
+    let pinned = json!({"provider": "grok", "model": "grok-small", "effort": "low"});
+    let mixed = ask(&engine, "team.set", json!({"lead": null, "workers": [null, pinned], "reviewer": null, "review": true, "access": "read"})).await;
     assert_eq!(
-        seats(&own["team"]),
+        seats(&mixed),
         [
-            "lead codex gpt-stand-in high",
-            "worker-1 grok grok-stand-in high",
+            "lead claude opus medium",
+            "worker-1 antigravity stand-in-pro default",
+            "worker-2 grok grok-small low",
             "reviewer antigravity stand-in-pro default"
         ]
     );
-    // Each seat has an effort; worker-2's is one its model does not take, and a team kept before efforts has none.
+    assert_eq!(mixed["agents"].as_array().unwrap().iter().map(|agent| agent["auto"] == true).collect::<Vec<_>>(), [true, true, false, true]);
+    assert_eq!(mixed["access"], "read");
+    // Each seat has an effort; worker-2's is one its model does not take, and a seat kept without one has its model's.
     let team = json!({
         "lead": {"provider": "antigravity", "model": "default"},
         "workers": [{"provider": "codex", "model": "gpt-stand-in", "effort": "high"}, {"provider": "claude", "model": "default", "effort": "ultra"}],
         "reviewer": {"provider": "claude", "model": "haiku", "effort": "max"},
+        "review": true,
         "access": "auto",
     });
-    let set = ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
-    let efforts: Vec<&str> = set["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["effort"].as_str().unwrap()).collect();
+    let set = ask(&engine, "team.set", team.clone()).await;
+    let efforts: Vec<&str> = set["agents"].as_array().unwrap().iter().map(|agent| agent["effort"].as_str().unwrap()).collect();
     assert_eq!(efforts, ["default", "high", "ultra", "max"]);
-    // Returning to Auto and back to Custom restores the person's customized two-worker team intact.
-    let back_auto = ask(&engine, "workstreams.setTeam", choice(chosen.clone())).await;
-    assert_eq!(back_auto["team"]["saved"]["workers"].as_array().unwrap().len(), 2);
-    let back_custom = ask(&engine, "workstreams.setTeam", choice(Value::Null)).await;
-    assert_eq!(
-        seats(&back_custom["team"]),
-        [
-            "lead antigravity default default",
-            "worker-1 codex gpt-stand-in high",
-            "worker-2 claude default ultra",
-            "reviewer claude haiku max",
-        ]
-    );
-    // Restore Auto access setting to `auto` for the run below, and test per-worker review gating explicitly.
-    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
-    ask(&engine, "settings.set", json!({"reviewCadence": "perWorker"})).await;
+    assert_eq!(ask(&engine, "snapshot", json!({})).await["team"], set);
 
-    // One request: the lead says what it is starting and hands out two tasks, the reviewer sends the first back once,
-    // and the answer comes last.
-    let messages = request(&engine, &workstream, "Ship the feature").await;
+    // One request: the lead says what it is starting and hands out two tasks, and the reviewer checks the finished
+    // change once, sends it back once, and passes it; the answer comes last.
+    let messages = request(&engine, &channel, "Ship the feature").await;
     let run = &messages[0]["runId"];
     let said = |from: &str, kind: &str| messages.iter().filter(|message| message["from"] == from && message["kind"] == kind).collect::<Vec<_>>();
     assert_eq!((messages[0]["from"].as_str(), messages[0]["main"].as_bool()), (Some("user"), Some(true)));
@@ -567,17 +542,14 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         tasks.iter().map(|task| (&task["to"][0], &task["body"])).collect::<Vec<_>>(),
         [(&json!("worker-1"), &json!("Do part one.")), (&json!("worker-2"), &json!("Do part two."))]
     );
-    assert_eq!(
-        said("worker-1", "report").iter().map(|report| &report["body"]).collect::<Vec<_>>(),
-        ["Did part one, first try.", "Did part one again, with tests. Fixed."]
-    );
+    assert_eq!(said("worker-1", "report").iter().map(|report| &report["body"]).collect::<Vec<_>>(), ["Did part one, first try."]);
     assert_eq!(said("worker-2", "report").len(), 1);
-    assert!(said("worker-1", "report").iter().all(|report| report["to"] == json!(["reviewer"]) && report["main"] == false));
-    assert_eq!(verdicts(&messages, run, "worker-1"), ["fail", "pass"]);
-    assert_eq!(verdicts(&messages, run, "worker-2"), ["pass"]);
+    assert!(said("worker-1", "report").iter().all(|report| report["to"] == json!(["lead"]) && report["main"] == false));
+    assert_eq!(verdicts(&messages, run, "lead"), ["fail", "pass"]);
     let answer = messages.last().unwrap();
     assert_eq!((answer["from"].as_str(), answer["to"][0].as_str(), answer["main"].as_bool()), (Some("lead"), Some("user"), Some(true)));
-    assert_eq!(answer["body"], "All done: both parts are verified.");
+    assert_eq!(answer["body"], "@You Part one is done, with tests.");
+    assert_eq!(std::fs::read_to_string(project.join("part_one.txt")).unwrap(), "with tests\n");
     // What the lead wrote before its tasks reached the person before the team started.
     let shown: Vec<&Value> = messages.iter().filter(|message| message["main"] == true).collect();
     assert_eq!(shown.len(), 3);
@@ -594,7 +566,6 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         "--output-format stream-json --mode auto --sandbox",
         "--conversation agy-",
         "codex exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model gpt-stand-in -c model_reasoning_effort=\"high\" -",
-        "--model gpt-stand-in -c model_reasoning_effort=\"high\" resume codex-",
         "claude -p --output-format stream-json --verbose --permission-prompts none --permission-mode auto\n",
         "--permission-mode auto --model haiku --effort max --resume claude-",
     ] {
@@ -638,40 +609,40 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         }
         shown += usize::from(event["event"] == "step");
     }
-    for expected in ["worker-1 Running npm test", "reviewer Running cargo test", "lead Writing"] {
+    for expected in ["worker-1 Working", "reviewer Working", "lead Writing"] {
         assert!(notes.iter().any(|note| note == expected), "no `{expected}` in {notes:?}");
     }
 
     // Everything an agent did is kept as its log: each tool it used and what its commands printed, turn after turn,
     // each between the message that set the turn off and the one it ended in. Its answer is the message, not a step.
-    // A file in the workstream's folder is told from the folder.
+    // A file in the channel's folder is told from the folder.
     let log = |handle: &'static str| {
         let engine = &engine;
-        let asked = json!({"workstreamId": workstream, "runId": run, "handle": handle});
+        let asked = json!({"channelId": channel, "runId": run, "handle": handle});
         async move { ask(engine, "steps", asked).await.as_array().cloned().unwrap() }
     };
     let did = |steps: &[Value]| steps.iter().map(|step| format!("{}: {}", step["kind"].as_str().unwrap(), step["body"].as_str().unwrap())).collect::<Vec<_>>();
     let worker = log("worker-1").await;
-    assert_eq!(did(&worker), ["tool: Running npm test", "output: 3 passing", "tool: Running npm test", "output: 3 passing"]);
+    assert_eq!(did(&worker), ["tool: Running npm test", "output: 3 passing"]);
     let reports: Vec<i64> = said("worker-1", "report").iter().map(|report| report["seq"].as_i64().unwrap()).collect();
     let after: Vec<i64> = worker.iter().map(|step| step["after"].as_i64().unwrap()).collect();
-    assert!(after[1] < reports[0] && reports[0] <= after[2] && after[3] < reports[1], "{after:?} around {reports:?}");
+    assert!(after[1] < reports[0], "{after:?} around {reports:?}");
     let reviewer = log("reviewer").await;
-    assert_eq!(did(&reviewer), ["tool: Reading app.ts", "tool: Running cargo test", "output: test result: ok. 3 passed"].repeat(3));
+    assert_eq!(did(&reviewer), ["tool: Reading app.ts", "tool: Running cargo test", "output: test result: ok. 3 passed"].repeat(2));
     assert_eq!((&reviewer[0]["detail"], &reviewer[1]["detail"], &worker[0]["detail"]), (&json!("src/app.ts"), &Value::Null, &Value::Null));
     // What one turn did stays together, whatever arrived while it went on: its steps share one place, before the
     // review the turn ended in.
     let places: Vec<i64> = reviewer.iter().map(|step| step["after"].as_i64().unwrap()).collect();
     let reviews: Vec<i64> = said("reviewer", "review").iter().map(|review| review["seq"].as_i64().unwrap()).collect();
-    assert_eq!(reviews.len(), 3);
+    assert_eq!(reviews.len(), 2);
     assert!(
         places.chunks(3).zip(&reviews).all(|(turn, review)| turn.iter().all(|place| *place == turn[0]) && turn[0] < *review),
         "{places:?} before {reviews:?}"
     );
     assert!(log("lead").await.is_empty());
     assert_eq!(shown, worker.len() + reviewer.len() + log("worker-2").await.len());
-    // A workstream opens with the last tool each of its agents used, for the list of who is in the chat.
-    let opened = ask(&engine, "workstreams.open", json!({"id": workstream})).await;
+    // A channel opens with the last tool each of its agents used, for the list of who is in the chat.
+    let opened = ask(&engine, "channels.open", json!({"id": channel})).await;
     let last: Vec<String> =
         opened["last"].as_array().unwrap().iter().map(|step| format!("{} {}", step["handle"].as_str().unwrap(), step["body"].as_str().unwrap())).collect();
     assert!(!last.iter().any(|step| step.starts_with("lead ")), "{last:?}");
@@ -680,56 +651,34 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     }
 
     // Whoever the person names, it is the lead they write to: it reads the message as it is and decides.
-    let messages = request(&engine, &workstream, "@worker-2 Say hello.").await;
+    let messages = request(&engine, &channel, "@worker-2 Say hello.").await;
     let answer = messages.last().unwrap();
     assert_eq!((answer["from"].as_str(), answer["main"].as_bool(), answer["body"].as_str()), (Some("lead"), Some(true), Some("Hello.")));
     let asked: Vec<&Value> = messages.iter().filter(|message| message["runId"] == answer["runId"]).collect();
     assert_eq!(asked.len(), 2);
     assert_eq!((asked[0]["from"].as_str(), &asked[0]["to"]), (Some("user"), &json!(["lead"])));
 
-    // A team of the person's own has the workers they chose, whatever Settings has as the most of an automatic one,
-    // and at most eight. The lead, whose session goes on, is told its team changed at its next turn, once.
-    let handles =
-        |snapshot: &Value| snapshot["workstreams"][0]["team"]["agents"].as_array().unwrap().iter().map(|agent| agent["handle"].clone()).collect::<Vec<_>>();
+    // A team has the workers the person chose, at most eight. The lead, whose session goes on, is told its team
+    // changed at its next turn, once.
+    let handles = |team: &Value| team["agents"].as_array().unwrap().iter().map(|agent| agent["handle"].clone()).collect::<Vec<_>>();
     let retold =
         |roster: &str| std::fs::read_to_string(state.join("prompts")).unwrap().matches(&format!("The team changed. Your team is now: {roster}.")).count();
     assert_eq!(retold("@worker-1, @reviewer"), 0);
-    ask(&engine, "settings.set", json!({"maxWorkers": 1})).await;
-    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["lead", "worker-1", "worker-2", "reviewer"]);
-    assert!(engine.call("settings.set", &json!({"maxWorkers": 9})).await.is_err());
     let with = |workers: usize| {
         let mut team = team.clone();
         team["workers"] = json!(vec![team["workers"][0].clone(); workers]);
-        json!({"id": workstream, "team": team})
+        team
     };
-    assert_eq!(engine.call("workstreams.setTeam", &with(9)).await.unwrap_err(), "A team has between 1 and 8 workers.");
-    ask(&engine, "workstreams.setTeam", with(1)).await;
-    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["lead", "worker-1", "reviewer"]);
-    request(&engine, &workstream, "Hello there").await;
-    request(&engine, &workstream, "Hello again").await;
+    assert_eq!(engine.call("team.set", &with(9)).await.unwrap_err(), "A team has between 1 and 8 workers.");
+    assert_eq!(engine.call("team.set", &with(0)).await.unwrap_err(), "A team has between 1 and 8 workers.");
+    assert_eq!(handles(&ask(&engine, "team.set", with(1)).await), ["lead", "worker-1", "reviewer"]);
+    request(&engine, &channel, "Hello there").await;
+    request(&engine, &channel, "Hello again").await;
     assert_eq!(retold("@worker-1, @reviewer"), 1);
-    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
-    assert_eq!(handles(&ask(&engine, "snapshot", json!({})).await), ["lead", "worker-1", "worker-2", "reviewer"]);
-
-    // With one round of the reviewer, a result the reviewer fails goes back to the lead as it is.
-    ask(&engine, "settings.set", json!({"reviewRounds": 1})).await;
-    let messages = request(&engine, &workstream, "Ship the feature").await;
-    assert_eq!(verdicts(&messages, &messages.last().unwrap()["runId"], "worker-1"), ["fail"]);
-    assert_eq!(messages.last().unwrap()["body"], "All done: both parts are verified.");
-
-    // A worker who tells the reviewer that the task itself has to change goes straight back to the lead.
-    ask(&engine, "settings.set", json!({"reviewRounds": 5})).await;
-    let messages = request(&engine, &workstream, "Ship part three").await;
-    let run = &messages.last().unwrap()["runId"];
-    assert_eq!(verdicts(&messages, run, "worker-1"), ["fail"]);
-    let reports: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "report").collect();
-    assert_eq!(
-        reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
-        [("reviewer", "Did part three."), ("lead", "BLOCKED: the task has to change before this can pass."),]
-    );
+    assert_eq!(handles(&ask(&engine, "team.set", team.clone()).await), ["lead", "worker-1", "worker-2", "reviewer"]);
 
     // A worker whose CLI fails shows the person why; the lead hears only that the turn did not finish.
-    let messages = request(&engine, &workstream, "Ship part four").await;
+    let messages = request(&engine, &channel, "Ship part four").await;
     let run = &messages.last().unwrap()["runId"];
     let failed: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "error").collect();
     assert_eq!(failed[0]["from"], "worker-1");
@@ -741,36 +690,33 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         assert!(!told.to_lowercase().contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
 
-    // A worker who is unsure asks the lead directly (skipping the reviewer). When the lead knows the answer,
-    // it delegates the decision back to the worker and finishes without prompting the person.
-    let messages = request(&engine, &workstream, "Ship part five").await;
+    // A worker who is unsure asks the lead. When the lead knows the answer, it gives it to the worker and finishes
+    // without asking the person.
+    let messages = request(&engine, &channel, "Ship part five").await;
     let run = &messages.last().unwrap()["runId"];
     let reports: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "report").collect();
     assert_eq!(
         reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
-        [("lead", "QUESTION: Should part five use JSON or CSV?"), ("reviewer", "Built part five with JSON.")]
+        [("lead", "QUESTION: Should part five use JSON or CSV?"), ("lead", "Built part five with JSON.")]
     );
-    assert_eq!(verdicts(&messages, run, "worker-1"), ["pass"]);
     assert_eq!(messages.last().unwrap()["body"], "@You Part five is done with JSON.");
 
-    // When the lead is also unsure after a worker's question, the lead stops and asks the person directly (still
-    // without sending the worker's unanswered question to the reviewer).
-    let messages = request(&engine, &workstream, "Ship part six").await;
+    // When the lead is also unsure after a worker's question, the lead stops and asks the person.
+    let messages = request(&engine, &channel, "Ship part six").await;
     let run = &messages.last().unwrap()["runId"];
     let reports: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "report").collect();
     assert_eq!(
         reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
         [("lead", "QUESTION: Should part six target prod or staging?")]
     );
-    assert!(verdicts(&messages, run, "worker-1").is_empty());
     assert!(messages.last().unwrap()["body"].as_str().unwrap().contains("QUESTION: Should part six target prod or staging?"));
 
     // A run that ends in a question waits on the person until they answer it; a failed turn of the lead waits too.
-    let waiting = |snapshot: &Value| (snapshot["workstreams"][0]["waiting"].clone(), snapshot["workstreams"][0]["repliedAt"].clone());
+    let waiting = |snapshot: &Value| (snapshot["channels"][0]["waiting"].clone(), snapshot["channels"][0]["repliedAt"].clone());
     assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("question"), messages.last().unwrap()["at"].clone()));
-    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Staging, please."})).await;
+    ask(&engine, "send", json!({"channelId": channel, "body": "Staging, please."})).await;
     assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await).0, Value::Null);
-    let messages = request(&engine, &workstream, "Ship part seven").await;
+    let messages = request(&engine, &channel, "Ship part seven").await;
     assert_eq!(messages.last().unwrap()["kind"], "error");
     assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("stopped"), messages.last().unwrap()["at"].clone()));
 
@@ -780,16 +726,17 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         "lead": {"provider": "grok", "model": "grok-stand-in", "effort": "high"},
         "workers": [{"provider": "grok", "model": "default"}],
         "reviewer": null,
+        "review": false,
         "access": "read",
     });
-    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": on_grok})).await;
-    let messages = request(&engine, &workstream, "Hello, team").await;
+    assert_eq!(handles(&ask(&engine, "team.set", on_grok).await), ["lead", "worker-1"]);
+    let messages = request(&engine, &channel, "Hello, team").await;
     let answer = messages.last().unwrap();
     assert_eq!(
         (answer["body"].as_str(), answer["author"]["name"].as_str(), answer["author"]["provider"].as_str()),
         (Some("Hello."), Some("Grok"), Some("grok"))
     );
-    request(&engine, &workstream, "Hello once more").await;
+    request(&engine, &channel, "Hello once more").await;
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     for expected in ["grok --output-format streaming-json --permission-mode plan --sandbox read-only --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
@@ -804,10 +751,10 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     assert_eq!((&providers[2]["account"], &providers[2]["planLink"]), (&Value::Null, &Value::Null));
     assert_eq!(providers.as_array().unwrap().iter().map(|provider| provider["canSignOut"] == true).collect::<Vec<_>>(), [true, true, false, true]);
     assert_eq!(providers[3]["planLink"], "https://grok.com/?_s=billing");
-    ask(&engine, "workstreams.setTeam", json!({"id": workstream, "team": team})).await;
+    ask(&engine, "team.set", team.clone()).await;
 
     // Stopping a team ends its CLI and says so in the chat.
-    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Take your time"})).await;
+    ask(&engine, "send", json!({"channelId": channel, "body": "Take your time"})).await;
     let slow = state.join("slow.pid");
     for _ in 0..100 {
         if slow.exists() {
@@ -817,15 +764,15 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     }
     let process: i32 = std::fs::read_to_string(&slow).expect("the slow turn started").trim().parse().unwrap();
     assert!(alive(process));
-    ask(&engine, "stop", json!({"workstreamId": workstream})).await;
-    let messages = chat(&engine, &workstream).await;
+    ask(&engine, "stop", json!({"channelId": channel})).await;
+    let messages = chat(&engine, &channel).await;
     assert_eq!(
         (messages.last().unwrap()["kind"].as_str(), messages.last().unwrap()["body"].as_str()),
         (Some("error"), Some("Stopped before the team finished."))
     );
     // The person stopped it themselves, so it waits on nobody.
     let snapshot = ask(&engine, "snapshot", json!({})).await;
-    assert_eq!((&snapshot["workstreams"][0]["working"], &snapshot["workstreams"][0]["waiting"]), (&json!(false), &Value::Null));
+    assert_eq!((&snapshot["channels"][0]["working"], &snapshot["channels"][0]["waiting"]), (&json!(false), &Value::Null));
     for _ in 0..40 {
         if !alive(process) {
             break;
@@ -838,7 +785,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     // and the workers still complete and report back afterwards.
     let gated_started = state.join("gated.started");
     let gated_go = state.join("gated.go");
-    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Run gated task"})).await;
+    ask(&engine, "send", json!({"channelId": channel, "body": "Run gated task"})).await;
     for _ in 0..100 {
         if gated_started.exists() {
             break;
@@ -846,10 +793,10 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(gated_started.exists(), "gated worker did not start");
-    ask(&engine, "send", json!({"workstreamId": workstream, "body": "Steer check"})).await;
+    ask(&engine, "send", json!({"channelId": channel, "body": "Steer check"})).await;
     let mut steered = false;
     for _ in 0..100 {
-        let msgs = chat(&engine, &workstream).await;
+        let msgs = chat(&engine, &channel).await;
         if msgs.iter().any(|m| m["body"].as_str() == Some("@You Heard you while worker-1 is still running.")) {
             steered = true;
             break;
@@ -857,15 +804,15 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(steered, "lead did not answer steering message while worker was still running");
-    assert_eq!(ask(&engine, "snapshot", json!({})).await["workstreams"][0]["working"], json!(true));
+    assert_eq!(ask(&engine, "snapshot", json!({})).await["channels"][0]["working"], json!(true));
     std::fs::write(&gated_go, "go").unwrap();
     for _ in 0..100 {
-        if ask(&engine, "snapshot", json!({})).await["workstreams"][0]["working"] == json!(false) {
+        if ask(&engine, "snapshot", json!({})).await["channels"][0]["working"] == json!(false) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let messages = chat(&engine, &workstream).await;
+    let messages = chat(&engine, &channel).await;
     assert_eq!(messages.last().unwrap()["body"].as_str(), Some("@You All finished after steering."));
 
     // A CLI's plugins, connectors and skills are its own: its own commands list and change them, for the person
@@ -1007,7 +954,7 @@ async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
     let kept: Vec<String> = std::fs::read_dir(&data).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert!(kept.iter().all(|name| name.starts_with("umbratic.sqlite")), "{kept:?}");
     assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0, "something was written to the home folder");
-    assert!(only_holds(&project, &[]), "the stand-ins write nothing, so the project stays empty");
+    assert!(only_holds(&project, &["part_one.txt"]), "the project holds only what the team wrote");
 }
 
 fn alive(process: i32) -> bool {

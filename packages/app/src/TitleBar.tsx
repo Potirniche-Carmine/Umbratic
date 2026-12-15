@@ -79,16 +79,14 @@ function BarButton({icon, label, tip, active, disabled, size = 16, onPress}: {
 }
 
 /**
- * Compact top bar: left sidebar toggle, back/forward history, quick search, clean `Project / Chat` breadcrumb,
- * draggable empty span, notices, and the right team-sidebar toggle.
+ * Compact top bar: left sidebar toggle, back/forward history, quick search, a short breadcrumb, the draggable empty
+ * span, and notices.
  */
 export const TitleBar = memo(function TitleBar({
   crumbs, notice, update, onUpdate,
   sidebarOpen, onToggleSidebar, sidebarTip,
   canBack = false, canForward = false, onBack, onForward,
   onSearch, searchTip,
-  splitOpen, onToggleSplit, splitTip,
-  panelOpen, onTogglePanel, panelTip,
 }: {
   crumbs: string[];
   notice?: string | null;
@@ -96,18 +94,16 @@ export const TitleBar = memo(function TitleBar({
   sidebarOpen?: boolean; onToggleSidebar?: () => void; sidebarTip?: string;
   canBack?: boolean; canForward?: boolean; onBack?: () => void; onForward?: () => void;
   onSearch?: () => void; searchTip?: string;
-  splitOpen?: boolean; onToggleSplit?: () => void; splitTip?: string;
-  panelOpen?: boolean; onTogglePanel?: () => void; panelTip?: string;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const hasNav = !!(onToggleSidebar || onBack || onForward || onSearch);
   return <View style={styles.bar}>
     {hasNav ? <View style={styles.leftControls}>
-      {onToggleSidebar ? <BarButton icon={sidebarOpen ? 'panelLeftOpen' : 'panelLeft'} label={sidebarOpen ? 'Hide chats' : 'Show chats'}
-        tip={sidebarTip ?? (sidebarOpen ? 'Hide chats' : 'Show chats')} active={sidebarOpen} onPress={onToggleSidebar} /> : null}
+      {onToggleSidebar ? <BarButton icon={sidebarOpen ? 'panelLeftOpen' : 'panelLeft'} label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+        tip={sidebarTip ?? (sidebarOpen ? 'Hide sidebar' : 'Show sidebar')} active={sidebarOpen} onPress={onToggleSidebar} /> : null}
       {onBack ? <BarButton icon="arrowLeft" label="Back" tip="Back" disabled={!canBack} onPress={onBack} /> : null}
       {onForward ? <BarButton icon="arrowRight" label="Forward" tip="Forward" disabled={!canForward} onPress={onForward} /> : null}
-      {onSearch ? <BarButton icon="search" label="Search chats" tip={searchTip ?? 'Search chats'} onPress={onSearch} /> : null}
+      {onSearch ? <BarButton icon="search" label="Jump to a channel" tip={searchTip ?? 'Jump to a channel'} onPress={onSearch} /> : null}
     </View> : null}
     {crumbs.length > 0 ? <View style={[styles.crumbs, hasNav && styles.crumbsAfterNav]}>
       {crumbs.map((crumb, index) => <React.Fragment key={index}>
@@ -117,19 +113,13 @@ export const TitleBar = memo(function TitleBar({
         </Text>
       </React.Fragment>)}
     </View> : null}
-    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onToggleSidebar}/${!!onToggleSplit}/${!!onTogglePanel}/${!!onSearch}`} />
+    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onToggleSidebar}/${!!onSearch}`} />
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
     {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
       style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
       <CircleDot size={7} color={colors.unread} />
       <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
     </Hoverable> : null}
-    {onToggleSplit || onTogglePanel ? <View style={styles.rightControls}>
-      {onToggleSplit ? <BarButton icon={splitOpen ? 'splitViewOpen' : 'splitView'} label={splitOpen ? 'Close split view' : 'Split view'}
-        tip={splitTip ?? (splitOpen ? 'Close split view' : 'Split view')} active={splitOpen} onPress={onToggleSplit} /> : null}
-      {onTogglePanel ? <BarButton icon={panelOpen ? 'panelRightOpen' : 'panelRight'} label={panelOpen ? 'Hide the team' : 'Show the team'}
-        tip={panelTip ?? (panelOpen ? 'Hide the team' : 'Show the team')} active={panelOpen} onPress={onTogglePanel} /> : null}
-    </View> : null}
     {windows ? <WindowControls /> : null}
   </View>;
 });
@@ -149,7 +139,6 @@ const useStyles = themed(colors => StyleSheet.create({
   update: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 24, paddingHorizontal: 9, marginLeft: 8, borderRadius: 12,
     backgroundColor: colors.fill},
   updateText: {fontSize: 12, fontWeight: '500', color: colors.text},
-  rightControls: {flexDirection: 'row', alignItems: 'center', gap: 4, marginLeft: 8, marginRight: windows ? 6 : 0},
   captionGroup: {flexDirection: 'row', alignSelf: 'stretch', alignItems: 'stretch'},
   captionButton: {width: 46, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center'},
   closeHover: {backgroundColor: colors.closeHover},

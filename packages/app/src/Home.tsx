@@ -1,55 +1,56 @@
 import React, {memo, useEffect, useMemo, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
-import {dot, folderInitials, homeNote, homeSections, outstanding, readable, since} from './attention';
+import {Avatar} from './Avatar';
+import {dot, homeNote, homeSections, outstanding, readable, since} from './attention';
 import {Logo} from './Connect';
 import {Button, Hoverable, Tip} from './controls';
+import {folderName} from './dms';
 import {hasDraft} from './drafts';
 import {hoverProps, noFocusRing} from './host';
 import {Icon} from './Icon';
-import type {Folder, Provider, Workstream} from './protocol';
+import type {Channel, Provider} from './protocol';
 import {describe, StatusDot, useDrafts} from './Sidebar';
-import {agentModelName, teamMode} from './team';
+import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 
-/** What a row says of a workstream's team beside its folder: nothing of an automatic one, which most are. */
-function teamLabel(workstream: Workstream, providers: Provider[]): string | null {
-  const mode = teamMode(workstream.team);
-  if (mode === 'auto') return null;
-  const lead = workstream.team.agents.find(agent => agent.role === 'lead') ?? workstream.team.agents[0];
-  return mode === 'direct' && lead ? agentModelName(lead, providers) : 'Custom';
+/** What a row says under a name: a DM's model, then the folder. */
+function whereOf(channel: Channel, providers: Provider[]): string {
+  const model = channel.model ? agentModelName({...channel.model, name: channel.model.provider}, providers) : null;
+  return [model, channel.folder ? folderName(channel.folder) : null].filter(Boolean).join(' · ');
 }
 
-const Row = memo(function Row({workstream, folder, providers, now, onOpen, onMarkRead}: {
-  workstream: Workstream; folder: Folder | undefined; providers: Provider[]; now: number;
-  onOpen: (id: string) => void; onMarkRead: (workstream: Workstream) => void;
+const Row = memo(function Row({channel, providers, now, onOpen, onMarkRead}: {
+  channel: Channel; providers: Provider[]; now: number;
+  onOpen: (id: string) => void; onMarkRead: (channel: Channel) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
-  const state = dot(workstream);
-  const draft = hasDraft(workstream.id);
-  const clears = readable(workstream);
-  const note = homeNote(workstream);
-  const where = [folder?.name, teamLabel(workstream, providers)].filter(Boolean).join(' · ');
+  const state = dot(channel);
+  const draft = hasDraft(channel.id);
+  const clears = readable(channel);
+  const note = homeNote(channel);
+  const where = whereOf(channel, providers);
   return <View {...hover}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${describe(workstream, draft)}${note ? `, ${note}` : ''}, in ${folder?.name ?? ''}`}
-      onPress={() => onOpen(workstream.id)}
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${describe(channel, draft)}${note ? `, ${note}` : ''}${where ? `, ${where}` : ''}`}
+      onPress={() => onOpen(channel.id)}
       style={({pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.85}]}>
-      <View style={styles.tile}><Text selectable={false} style={styles.initials}>{folderInitials(folder?.name ?? '')}</Text></View>
+      {channel.model ? <Avatar provider={channel.model.provider} size={32} />
+        : <View style={styles.tile}><Icon name="hash" color={colors.secondary} size={16} /></View>}
       <View style={styles.copy}>
-        <Text selectable={false} numberOfLines={1} style={[styles.name, outstanding(workstream) && styles.bold]}>{workstream.name}</Text>
-        <Text selectable={false} numberOfLines={1} style={styles.where}>{where}</Text>
+        <Text selectable={false} numberOfLines={1} style={[styles.name, outstanding(channel) && styles.bold]}>{channel.name}</Text>
+        {where ? <Text selectable={false} numberOfLines={1} style={styles.where}>{where}</Text> : null}
       </View>
       <View style={[styles.status, hovered && clears && styles.hidden]}>
         {note ? <Text selectable={false} numberOfLines={1} style={styles.note}>{note}</Text> : null}
         {draft ? <Icon name="pencil" color={colors.muted} size={13} /> : null}
-        {workstream.repliedAt ? <Text selectable={false} style={styles.time}>{since(workstream.repliedAt, now)}</Text> : null}
+        {channel.repliedAt ? <Text selectable={false} style={styles.time}>{since(channel.repliedAt, now)}</Text> : null}
         {state ? <StatusDot state={state} /> : null}
       </View>
     </Hoverable>
     {clears ? <View style={[styles.clear, !hovered && styles.hidden]} pointerEvents={hovered ? 'auto' : 'none'}>
       <Tip text="Mark read">
-        <Hoverable accessibilityRole="button" accessibilityLabel={`Mark ${workstream.name} read`} onPress={() => onMarkRead(workstream)}
+        <Hoverable accessibilityRole="button" accessibilityLabel={`Mark ${channel.name} read`} onPress={() => onMarkRead(channel)}
           style={({hovered: over, pressed}) => [styles.clearButton, over && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
           <Icon name="check" color={colors.secondary} size={15} />
         </Hoverable>
@@ -59,16 +60,12 @@ const Row = memo(function Row({workstream, folder, providers, now, onOpen, onMar
 });
 
 /**
- * What the Umbratic logo opens, every folder's workstreams in up to four lists: **Needs you**, those that wait on the
- * person; **Unread**, those with a reply they have not read; **Working**, those whose team is at work; and **Recent**,
- * the ones last replied in. A row names its workstream and folder, the team when it is not an automatic one, why it
- * waits or that its changes are still to be placed, and how long ago its last reply was. A check on an unread row
- * marks it read; a question stays until it is answered. With nothing to list it says so, and with no folder yet it
- * offers to add one.
+ * Home, at the top of the sidebar: the channels and DMs that need the person, have a reply they have not read, or are
+ * at work. A check on an unread row marks it read; a question stays until it is answered.
  */
-export const Home = memo(function Home({folders, workstreams, providers, onOpen, onMarkRead, onAddFolder}: {
-  folders: Folder[]; workstreams: Workstream[]; providers: Provider[];
-  onOpen: (id: string) => void; onMarkRead: (workstreams: Workstream[]) => void; onAddFolder: () => void;
+export const Home = memo(function Home({channels, providers, onOpen, onMarkRead, onNewChannel}: {
+  channels: Channel[]; providers: Provider[];
+  onOpen: (id: string) => void; onMarkRead: (channels: Channel[]) => void; onNewChannel: () => void;
 }) {
   const styles = useStyles();
   useDrafts();
@@ -77,14 +74,14 @@ export const Home = memo(function Home({folders, workstreams, providers, onOpen,
     const tick = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(tick);
   }, []);
-  const sections = useMemo(() => homeSections(workstreams), [workstreams]);
-  const markOne = useMemo(() => (workstream: Workstream) => onMarkRead([workstream]), [onMarkRead]);
+  const sections = useMemo(() => homeSections(channels), [channels]);
+  const markOne = useMemo(() => (channel: Channel) => onMarkRead([channel]), [onMarkRead]);
 
-  if (!folders.length || !sections.length) {
+  if (!sections.length) {
     return <View style={[styles.page, styles.empty]}>
       <Logo style={styles.logo} />
-      {folders.length ? <Text selectable={false} style={styles.caughtUp}>You’re all caught up.</Text>
-        : <Button label="Add folder" primary onPress={onAddFolder} style={styles.button} />}
+      {channels.length ? <Text selectable={false} style={styles.caughtUp}>You’re all caught up.</Text>
+        : <Button label="New channel" primary onPress={onNewChannel} style={styles.button} />}
     </View>;
   }
   const caughtUp = !sections.some(section => section.id === 'waiting' || section.id === 'unread');
@@ -93,11 +90,10 @@ export const Home = memo(function Home({folders, workstreams, providers, onOpen,
     {sections.map(section => <View key={section.id} style={styles.section}>
       <View style={styles.head}>
         <Text selectable={false} accessibilityRole="header" style={styles.title}>{section.title}</Text>
-        {section.id === 'unread' ? <Button label="Mark all read" quiet onPress={() => onMarkRead(section.workstreams)} style={styles.markAll} /> : null}
+        {section.id === 'unread' ? <Button label="Mark all read" quiet onPress={() => onMarkRead(section.channels)} style={styles.markAll} /> : null}
       </View>
       <View style={styles.card}>
-        {section.workstreams.map(item => <Row key={item.id} workstream={item} folder={folders.find(folder => folder.id === item.folderId)}
-          providers={providers} now={now} onOpen={onOpen} onMarkRead={markOne} />)}
+        {section.channels.map(item => <Row key={item.id} channel={item} providers={providers} now={now} onOpen={onOpen} onMarkRead={markOne} />)}
       </View>
     </View>)}
   </ScrollView>;
@@ -118,8 +114,7 @@ const useStyles = themed(colors => StyleSheet.create({
   card: {backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, borderRadius: 14, padding: 6, gap: 1,
     shadowColor: colors.shadow, shadowOpacity: 0.04, shadowRadius: 2, shadowOffset: {width: 0, height: 1}},
   row: {height: 54, flexDirection: 'row', alignItems: 'center', gap: 12, paddingLeft: 10, paddingRight: 14, borderRadius: 9},
-  tile: {width: 32, height: 32, borderRadius: 9, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
-  initials: {fontSize: 12, fontWeight: '600', color: colors.secondary},
+  tile: {width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
   copy: {flex: 1, minWidth: 0, gap: 1},
   name: {fontSize: 14, fontWeight: '500', color: colors.text},
   bold: {fontWeight: '600'},

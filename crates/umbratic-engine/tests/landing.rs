@@ -1,7 +1,6 @@
-//! End-to-end integration tests for Phase 2 plain-language landing flow:
+//! End-to-end integration tests for the plain-language landing flow:
 //! `apply`, `push`, `applyAndPush`, `keep`, `pushBranch`, protected-branch push block,
-//! divergent `base_branch` conflict resolution in `team/`, zero-diff preservation,
-//! and automatic `ApplyLocal` / `ApplyAndPush` landing modes.
+//! divergent `base_branch` conflict resolution in `team/`, and zero-diff preservation.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -30,14 +29,8 @@ case "$prompt" in
     printf '%s\n' 'protected push test' > protected.txt
     reply='@You Added protected.txt.' ;;
   *'Edit shared conflict'*)
-    printf '%s\n' 'from workstream' > shared.txt
+    printf '%s\n' 'from channel' > shared.txt
     reply='@You Updated shared.txt.' ;;
-  *'Edit auto local'*)
-    printf '%s\n' 'auto local edit' > auto_local.txt
-    reply='@You Added auto_local.txt.' ;;
-  *'Edit auto push'*)
-    printf '%s\n' 'auto push edit' > auto_push.txt
-    reply='@You Added auto_push.txt.' ;;
   *'Zero diff question'*)
     reply='@You Answering without modifying any files.' ;;
   *)
@@ -108,30 +101,30 @@ async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
     engine.call(method, &params).await.unwrap_or_else(|error| panic!("{method}: {error}"))
 }
 
-async fn wait_workstream_idle(engine: &Arc<Engine>, ws_id: &str) -> Value {
+async fn wait_idle(engine: &Arc<Engine>, ws_id: &str) -> Value {
     for _ in 0..400 {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let snap = ask(engine, "snapshot", json!({})).await;
-        if let Some(ws) = snap["workstreams"].as_array().and_then(|list| list.iter().find(|w| w["id"] == ws_id)) {
+        if let Some(ws) = snap["channels"].as_array().and_then(|list| list.iter().find(|w| w["id"] == ws_id)) {
             if ws["working"] == false {
                 return ws.clone();
             }
         }
     }
-    panic!("workstream {ws_id} never became idle");
+    panic!("channel {ws_id} never became idle");
 }
 
 async fn run_prompt(engine: &Arc<Engine>, ws_id: &str, body: &str) -> Value {
-    ask(engine, "send", json!({"workstreamId": ws_id, "body": body})).await;
-    wait_workstream_idle(engine, ws_id).await
+    ask(engine, "send", json!({"channelId": ws_id, "body": body})).await;
+    wait_idle(engine, ws_id).await
 }
 
 async fn land(engine: &Arc<Engine>, ws_id: &str, action: &str) -> Value {
-    ask(engine, "workstreams.land", json!({"id": ws_id, "action": action})).await
+    ask(engine, "channels.land", json!({"id": ws_id, "action": action})).await
 }
 
-async fn create_ws(engine: &Arc<Engine>, folder_id: &str, name: &str) -> String {
-    ask(engine, "workstreams.create", json!({"folderId": folder_id, "name": name}))
+async fn create_ws(engine: &Arc<Engine>, folder: &Path, name: &str) -> String {
+    ask(engine, "channels.create", json!({"folder": folder, "name": name}))
         .await["id"]
         .as_str()
         .unwrap()
@@ -191,14 +184,9 @@ async fn landing_flow_end_to_end() {
     let engine = Engine::start(&data, false).unwrap();
     engine.ready().await;
 
-    let folder = ask(&engine, "folders.add", json!({"path": repo})).await;
-    let folder_id = folder["id"].as_str().unwrap().to_owned();
-    let ws1 = ask(&engine, "snapshot", json!({})).await["workstreams"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let ws1 = create_ws(&engine, &repo, "general").await;
 
-    // 1. Default LandingMode::Ask: edit on `release/1.2` -> `ready`, user repo untouched;
+    // 1. An edit on `release/1.2` -> `ready`, user repo untouched;
     //    `apply` -> `appliedLocal`; `push` -> `appliedPushed`.
     let ws1_after = run_prompt(&engine, &ws1, "Edit feature one").await;
     let landing1 = &ws1_after["landing"];
@@ -218,9 +206,9 @@ async fn landing_flow_end_to_end() {
     assert_eq!(ws1_pushed["landing"]["status"], "appliedPushed");
     assert!(git_ok(&remote, &["cat-file", "-e", "refs/heads/release/1.2:feature1.txt"]));
 
-    // 2. Zero-diff Q&A on fresh workstream -> `landing == null`;
+    // 2. Zero-diff Q&A on a fresh channel -> `landing == null`;
     //    Zero-diff Q&A after `keep` preserves `"keptSeparate"`.
-    let ws_qa = create_ws(&engine, &folder_id, "QA Stream").await;
+    let ws_qa = create_ws(&engine, &repo, "QA Stream").await;
     let ws_qa_zero = run_prompt(&engine, &ws_qa, "Zero diff question").await;
     assert!(ws_qa_zero["landing"].is_null(), "zero-diff Q&A must not create a landing card");
 
@@ -247,7 +235,7 @@ async fn landing_flow_end_to_end() {
 
     // 4. Protected branch pre-receive rejection during `applyAndPush`:
     //    applies locally, returns `pushBlocked` with plain error (no `origin`/`worktree`), then `pushBranch` -> `branchPushed`.
-    let ws_blocked = create_ws(&engine, &folder_id, "Protected Stream").await;
+    let ws_blocked = create_ws(&engine, &repo, "Protected Stream").await;
     let ws_blocked_ready = run_prompt(&engine, &ws_blocked, "Edit protected branch").await;
     let blocked_branch = ws_blocked_ready["landing"]["branch"].as_str().unwrap().to_owned();
 
@@ -270,7 +258,7 @@ async fn landing_flow_end_to_end() {
     //    `apply` -> `conflict` while user repo stays clean;
     //    `resolveConflicts` runs in `team/` -> fresh `ready` card;
     //    next `apply` -> `appliedLocal` cleanly into `release/1.2`.
-    let ws_conflict = create_ws(&engine, &folder_id, "Conflict Stream").await;
+    let ws_conflict = create_ws(&engine, &repo, "Conflict Stream").await;
     let ws_conflict_ready = run_prompt(&engine, &ws_conflict, "Edit shared conflict").await;
     assert_eq!(ws_conflict_ready["landing"]["status"], "ready");
 
@@ -289,7 +277,7 @@ async fn landing_flow_end_to_end() {
 
     let resolving = land(&engine, &ws_conflict, "resolveConflicts").await;
     assert_eq!(resolving["working"], true);
-    let resolved_idle = wait_workstream_idle(&engine, &ws_conflict).await;
+    let resolved_idle = wait_idle(&engine, &ws_conflict).await;
     assert_eq!(resolved_idle["landing"]["status"], "ready");
     let team_dir = PathBuf::from(&data).join("worktrees").join(&ws_conflict).join("team");
     assert_eq!(std::fs::read_to_string(team_dir.join("shared.txt")).unwrap(), "resolved both shared edits\n");
@@ -298,20 +286,4 @@ async fn landing_flow_end_to_end() {
     assert_eq!(ws_conflict_applied["landing"]["status"], "appliedLocal");
     assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "resolved both shared edits\n");
 
-    // Sync `release/1.2` to remote before `ApplyLocal` / `ApplyAndPush` auto-landing tests.
-    git(&repo, &["push", "origin", "release/1.2"]);
-
-    // 6. Auto-landing modes: `ApplyLocal` and `ApplyAndPush`.
-    ask(&engine, "settings.set", json!({"landingMode": "applyLocal"})).await;
-    let ws_auto_local = create_ws(&engine, &folder_id, "Auto Local").await;
-    let ws_auto_local_done = run_prompt(&engine, &ws_auto_local, "Edit auto local").await;
-    assert_eq!(ws_auto_local_done["landing"]["status"], "appliedLocal");
-    assert_eq!(std::fs::read_to_string(repo.join("auto_local.txt")).unwrap(), "auto local edit\n");
-
-    ask(&engine, "settings.set", json!({"landingMode": "applyAndPush"})).await;
-    let ws_auto_push = create_ws(&engine, &folder_id, "Auto Push").await;
-    let ws_auto_push_done = run_prompt(&engine, &ws_auto_push, "Edit auto push").await;
-    assert_eq!(ws_auto_push_done["landing"]["status"], "appliedPushed");
-    assert_eq!(std::fs::read_to_string(repo.join("auto_push.txt")).unwrap(), "auto push edit\n");
-    assert!(git_ok(&remote, &["cat-file", "-e", "refs/heads/release/1.2:auto_push.txt"]));
 }

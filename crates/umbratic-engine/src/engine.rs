@@ -6,11 +6,9 @@
 //! it; all results of a round go back to the lead together; a reply with no task in it is the answer.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::io::Read;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -26,19 +24,23 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::auto;
 use crate::handoff::{self, TopicDecision};
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, ContextUsage, Extensions, FileView, ImageAttachment, Landing,
-    LandingAction, LandingMode, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, ReviewCadence, Role, SavedSeats, Settings,
-    Snapshot, Team, TeamChoice, TeamMode, Theme, Verdict, Waiting, Workstream, DEFAULT, LEAD, USER,
+    agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView,
+    ImageAttachment, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
+    Settings, Snapshot, Team, TeamSetup, Theme, Verdict, Waiting, DEFAULT, LEAD, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Steering, Turn, TurnUsage};
-use crate::store::{random_id, Draft, SeatState, Store};
+use crate::store::{random_id, Draft, SeatState, Store, StoredChannel};
 use crate::team::{self, Checked, Outcome, Task};
 use crate::worktrees::{self, ActiveWorktree, FolderBaseline, MergeOutcome};
 
 const CURRENT: &str = "current";
 const SETTINGS: &str = "settings";
+/// The settings key the global team is kept under.
+const TEAM: &str = "team";
 const CONNECTED_PROVIDERS: &str = "connected_providers";
 const STILL_BUSY: &str = "Umbratic is still busy with that one.";
+/// What a DM is called until its first message names it.
+const NEW_CHAT: &str = "New chat";
 /// How often the engine looks for newer versions of the CLIs while it runs, after the look as it starts.
 const LOOK_FOR_UPDATES: Duration = Duration::from_secs(10 * 60 * 60);
 /// How often the engine refreshes each CLI's plugins, connectors and skills in the background.
@@ -51,8 +53,10 @@ const REFRESH_COOLDOWN: Duration = Duration::from_secs(8);
 const CONNECTORS_GRACE: Duration = Duration::from_millis(250);
 /// The least time between two askings of one CLI for its limits.
 const ASK_LIMITS: Duration = Duration::from_secs(60);
+/// How often the reviewer may send the team's work back before the lead's answer reaches the person as it is.
+const REVIEW_ROUNDS: usize = 2;
 
-/// Lead context-window tracking held in memory per workstream, tagged with the lead's provider and model so switching
+/// Lead context-window tracking held in memory per channel, tagged with the lead's provider and model so switching
 /// seats resets stale token counts cleanly.
 #[derive(Clone)]
 struct KeptContext {
@@ -65,7 +69,7 @@ struct KeptContext {
 #[derive(Clone, Debug)]
 pub struct BroadcastEvent {
     pub line: Arc<String>,
-    /// Present only for `"step"` events: `(workstream_id, run_id, handle)`.
+    /// Present only for `"step"` events: `(channel_id, run_id, handle)`.
     pub step: Option<(String, String, String)>,
 }
 
@@ -83,7 +87,7 @@ impl AsRef<str> for BroadcastEvent {
     }
 }
 
-/// Tracks which `(workstream_id, run_id, handle)` agent logs connected windows currently have open.
+/// Tracks which `(channel_id, run_id, handle)` agent logs connected windows currently have open.
 /// Lets `emit_step` skip JSON serialization and broadcast channel traffic when nobody is watching that log.
 #[derive(Default)]
 struct StepWatchers {
@@ -91,7 +95,7 @@ struct StepWatchers {
     registered: usize,
     /// Connections that have not sent `steps.watch` yet (legacy wildcard listeners).
     wildcard: usize,
-    /// Active refcounts per watched `(workstream_id, run_id, handle)`.
+    /// Active refcounts per watched `(channel_id, run_id, handle)`.
     targets: HashMap<(String, String, String), usize>,
 }
 
@@ -174,22 +178,22 @@ pub struct Engine {
     events: broadcast::Sender<BroadcastEvent>,
     /// Active `steps.watch` subscriptions across connected WebSocket windows.
     step_watchers: Arc<Mutex<StepWatchers>>,
-    /// The run of each workstream whose team is at work.
+    /// The run of each channel whose team is at work.
     runs: Mutex<HashMap<String, Run>>,
     /// What each working agent is doing.
     activity: Mutex<Vec<Activity>>,
     /// An agent takes one turn at a time: its CLI session is one conversation.
-    turns: Mutex<HashMap<Seat, Arc<tokio::sync::Mutex<()>>>>,
+    turns: Mutex<HashMap<Member, Arc<tokio::sync::Mutex<()>>>>,
     jobs: Mutex<Jobs>,
     /// When each CLI was last asked for its limits, and whether an asking is waiting for its minute to pass.
     asked: Mutex<HashMap<ProviderId, (Option<Instant>, bool)>>,
     /// What each CLI last listed of its plugins, connectors and skills. In memory only, as the limits are: it is
     /// the CLI's to say again.
     extensions: Mutex<HashMap<ProviderId, Kept>>,
-    /// Live context-window usage of each workstream's lead CLI session, kept in memory only.
+    /// Live context-window usage of each channel's lead CLI session, kept in memory only.
     contexts: Mutex<HashMap<String, KeptContext>>,
     /// Most recently observed context window per `(provider, model)` reported directly by a CLI, so new turns and
-    /// workstreams start with the true capacity instead of jumping between fallback and reported windows.
+    /// channels start with the true capacity instead of jumping between fallback and reported windows.
     observed_windows: Mutex<HashMap<(ProviderId, String), u64>>,
     /// One-shot compaction summary to prepend to the lead's next fresh session (used when a CLI compacts by handoff).
     handoffs: Mutex<HashMap<String, String>>,
@@ -207,12 +211,8 @@ pub struct Engine {
     bridge_sync_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes extension listings/refreshes per CLI so manual refreshes never collide with background preloads.
     extension_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
-    /// Serializes `workstreams.setTeam` edits and pending-team application per workstream.
-    team_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Serializes worker->`team/` snapshots and merges per workstream (`merge_lock` -> `turns[(ws, lead)]`).
+    /// Serializes worker->`team/` snapshots and merges per channel (`merge_lock` -> `turns[(ws, lead)]`).
     merge_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Serializes lazy `reviewer/` worktree setup + review turns per workstream in `PerWorker` mode.
-    reviewer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Leaf locks per canonical repo root serializing `git worktree add/remove/prune`.
     repo_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -294,8 +294,8 @@ impl Jobs {
     }
 }
 
-/// An agent of a workstream: the workstream's id and the agent's handle.
-type Seat = (String, String);
+/// An agent of a channel: the channel's id and the agent's handle.
+type Member = (String, String);
 
 struct Run {
     id: String,
@@ -314,35 +314,27 @@ struct Run {
     steer: Arc<Notify>,
     /// Signals deterministic cancellation so Stop interrupts active turns and worker JoinSets promptly.
     cancel: Arc<Notify>,
-    /// Team change requested while this run is in flight, applied once the run finishes or stops.
-    pending_team: Option<TeamChoice>,
 }
 
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
 #[derive(Clone)]
 struct Context {
-    workstream_id: String,
+    channel_id: String,
     run_id: String,
     folder: PathBuf,
     team_cwd: PathBuf,
     worktree: Option<ActiveWorktree>,
     team: Vec<Agent>,
-    team_mode: TeamMode,
+    /// A DM: its one agent works alone, and spawns subagents over the MCP bridge.
+    direct: bool,
     access: Access,
     browser: BrowserSettings,
-    /// How often the reviewer may send a worker's result back before the lead gets it as it is.
-    review_rounds: usize,
-    review_cadence: ReviewCadence,
-    landing_mode: LandingMode,
     copy_ignored: Vec<String>,
     want_worktrees: bool,
-    auto_new_topic: bool,
-    auto_new_topic_direct: bool,
-    bring_chat_on_switch: bool,
     was_waiting_question: bool,
     session_boundary_seq: i64,
     user_msg_seq: i64,
-    workstream_name: String,
+    channel_name: String,
     stored_branch: Option<String>,
     stored_base_branch: Option<String>,
     stored_base_commit: Option<String>,
@@ -410,6 +402,28 @@ fn named(params: &Value, what: &str) -> Answer<String> {
     }
 }
 
+/// The `folder` a request names: an absolute folder on this computer, or `None` for a scratch folder.
+fn folder_param(params: &Value) -> Answer<Option<String>> {
+    match &params["folder"] {
+        Value::Null => Ok(None),
+        Value::String(path) => {
+            let place = Path::new(path);
+            if place.is_absolute() && place.is_dir() {
+                Ok(Some(path.clone()))
+            } else {
+                Err(format!("{path} is not a folder on this computer."))
+            }
+        }
+        _ => Err("That `folder` value is not the right shape.".to_owned()),
+    }
+}
+
+/// What a DM is called once its first message is sent: that message's first line, at most 60 characters.
+fn chat_name(body: &str) -> Option<String> {
+    let line = body.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(line.chars().take(60).collect::<String>().trim_end().to_owned())
+}
+
 fn answer<T: Serialize>(value: T) -> Answer {
     serde_json::to_value(value).map_err(|error| error.to_string())
 }
@@ -420,7 +434,7 @@ impl Engine {
         std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
         only_mine(data);
         let store = Store::open(&data.join("umbratic.sqlite"))?;
-        let cleaned = store.cleanup_orphans(data);
+        let cleaned = store.cleanup_orphans();
         if cleaned > 0 {
             crate::log_debug!("engine", "removed {cleaned} orphaned attachment/worktree folder(s) on startup");
         }
@@ -456,9 +470,7 @@ impl Engine {
             bridge_synced: Mutex::default(),
             bridge_sync_locks: Mutex::default(),
             extension_locks: Mutex::default(),
-            team_locks: Mutex::default(),
             merge_locks: Mutex::default(),
-            reviewer_locks: Mutex::default(),
             repo_locks: Mutex::default(),
         }))
     }
@@ -530,10 +542,6 @@ impl Engine {
         held(&self.merge_locks).entry(ws_id.to_owned()).or_default().clone()
     }
 
-    fn reviewer_lock(&self, ws_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        held(&self.reviewer_locks).entry(ws_id.to_owned()).or_default().clone()
-    }
-
     fn repo_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         held(&self.repo_locks).entry(key).or_default().clone()
@@ -595,7 +603,7 @@ impl Engine {
         if receivers == 0 {
             return;
         }
-        let target = (step.workstream_id.clone(), step.run_id.clone(), step.handle.clone());
+        let target = (step.channel_id.clone(), step.run_id.clone(), step.handle.clone());
         {
             let watchers = held(&self.step_watchers);
             // If every active receiver is a registered WebSocket client (none are unregistered test subscribers),
@@ -622,24 +630,24 @@ impl Engine {
         }
     }
 
-    fn emit_context(&self, workstream_id: &str, context: &ContextUsage) {
+    fn emit_context(&self, channel_id: &str, context: &ContextUsage) {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct ContextEvent<'a> {
-            workstream_id: &'a str,
+            channel_id: &'a str,
             context: &'a ContextUsage,
         }
-        self.emit("context", &ContextEvent { workstream_id, context });
+        self.emit("context", &ContextEvent { channel_id, context });
     }
 
-    fn record_lead_usage(&self, workstream_id: &str, lead: &Agent, reported: TurnUsage) {
+    fn record_lead_usage(&self, channel_id: &str, lead: &Agent, reported: TurnUsage) {
         if let Some(window) = reported.context_window.filter(|w| *w > 0) {
             self.remember_window(lead.provider, &lead.model, window);
         }
         let fallback_window = self.context_window(lead.provider, &lead.model);
         let updated = {
             let mut map = held(&self.contexts);
-            let entry = map.entry(workstream_id.to_owned()).or_insert_with(|| KeptContext {
+            let entry = map.entry(channel_id.to_owned()).or_insert_with(|| KeptContext {
                 provider: lead.provider,
                 model: lead.model.clone(),
                 usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true },
@@ -664,46 +672,60 @@ impl Engine {
             entry.usage.has_session = true;
             entry.usage.clone()
         };
-        self.emit_context(workstream_id, &updated);
+        self.emit_context(channel_id, &updated);
     }
 
-    fn build_team(choice: &TeamChoice, connected_list: &[auto::Connected<'_>], max_workers: usize) -> Team {
-        let seated = auto::seated(choice, connected_list, max_workers);
-        let seated_agents = agents(&seated, providers::agent_name);
-        let mode = choice.resolved_mode();
-        let saved = (mode != TeamMode::Custom && choice.customized).then(|| SavedSeats {
-            lead: choice.lead.clone(),
-            workers: choice.workers.clone(),
-            reviewer: choice.reviewer.clone(),
-        });
-        Team { agents: seated_agents, access: seated.access, auto: seated.auto, mode, saved }
+    /// The global team as the person set it on the members panel.
+    fn setup(&self) -> TeamSetup {
+        self.store.setting(TEAM).ok().flatten().and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default()
+    }
+
+    /// The global team as it works now, each seat on Auto marked as such.
+    fn global_team(setup: &TeamSetup, connected_list: &[auto::Connected<'_>]) -> Team {
+        let seating = auto::seated(setup, connected_list);
+        let mut all = agents(&seating, providers::agent_name);
+        let mut workers = setup.workers.iter();
+        for agent in &mut all {
+            agent.auto = match agent.role {
+                Role::Lead => setup.lead.is_none(),
+                Role::Worker => workers.next().is_some_and(Option::is_none),
+                Role::Reviewer => setup.reviewer.is_none(),
+            };
+        }
+        Team { agents: all, access: seating.access }
+    }
+
+    /// The team a channel works with: the global team, or the one model a DM chats with.
+    fn team_of(stored: &StoredChannel, setup: &TeamSetup, connected_list: &[auto::Connected<'_>]) -> Team {
+        match stored.model.clone().filter(|_| stored.kind == ChannelKind::Dm) {
+            Some(lead) => {
+                let seating = Seating { lead, workers: Vec::new(), reviewer: None, access: setup.access };
+                Team { agents: agents(&seating, providers::agent_name), access: setup.access }
+            }
+            None => Self::global_team(setup, connected_list),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_workstream(
-        stored: &crate::store::StoredWorkstream,
+    fn build_channel(
+        stored: &StoredChannel,
         data: &crate::store::SnapshotData,
         providers: &[Provider],
-        connected_list: &[auto::Connected<'_>],
+        team: &Team,
         working: bool,
-        pending: Option<&TeamChoice>,
         handoffs: &HashMap<String, String>,
         contexts: &HashMap<String, KeptContext>,
         observed_windows: &HashMap<(ProviderId, String), u64>,
-    ) -> Workstream {
-        let team = Self::build_team(&stored.team, connected_list, data.settings.max_workers);
-        let pending_team = pending.map(|choice| Self::build_team(choice, connected_list, data.settings.max_workers));
+    ) -> Channel {
         let context = team.agents.first().map(|lead| {
             let catalog = providers.iter().find(|known| known.id == lead.provider).map(|known| known.models.as_slice()).unwrap_or_default();
             let fallback_window = observed_windows
                 .get(&(lead.provider, lead.model.clone()))
                 .copied()
                 .unwrap_or_else(|| providers::context_window_for(lead.provider, &lead.model, catalog));
-            // A Direct agent on another model than its sessions are for has none: its first message starts one.
-            let away = stored.left_model.is_some();
-            let has_session = !away
-                && (data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead.provider.as_str())) || handoffs.contains_key(&stored.id));
-            if let Some(kept) = contexts.get(&stored.id).filter(|_| !away) {
+            let has_session =
+                data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead.provider.as_str())) || handoffs.contains_key(&stored.id);
+            if let Some(kept) = contexts.get(&stored.id) {
                 if kept.provider == lead.provider {
                     let mut usage = kept.usage.clone();
                     if usage.window == 0 || kept.model != lead.model {
@@ -715,90 +737,66 @@ impl Engine {
             }
             ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
         });
-        Workstream {
-            working,
-            team,
-            pending_team,
+        Channel {
             id: stored.id.clone(),
-            folder_id: stored.folder_id.clone(),
+            kind: stored.kind,
             name: stored.name.clone(),
+            folder: stored.folder.clone(),
+            model: stored.model.clone(),
+            worktree: stored.worktree,
+            working,
             unread: stored.unread,
             waiting: stored.waiting,
             replied_at: stored.replied_at,
             context,
             landing: stored.landing.clone(),
+            created_at: stored.created_at,
         }
     }
 
-    fn single_workstream(&self, id: &str) -> Answer<Workstream> {
+    fn single_channel(&self, id: &str) -> Answer<Channel> {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
-        let stored = data.workstreams.iter().find(|ws| ws.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())?;
-        let (working, pending) = {
-            let runs = held(&self.runs);
-            match runs.get(id) {
-                Some(run) => (true, run.pending_team.clone()),
-                None => (false, None),
-            }
-        };
+        let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
+        let working = held(&self.runs).contains_key(id);
         let providers = held(&self.providers).clone();
-        let connected_list = connected(&providers);
+        let team = Self::team_of(stored, &self.setup(), &connected(&providers));
         let handoffs = held(&self.handoffs);
         let contexts = held(&self.contexts);
         let observed_windows = held(&self.observed_windows);
-        Ok(Self::build_workstream(stored, &data, &providers, &connected_list, working, pending.as_ref(), &handoffs, &contexts, &observed_windows))
+        Ok(Self::build_channel(stored, &data, &providers, &team, working, &handoffs, &contexts, &observed_windows))
     }
 
     fn snapshot(&self) -> Answer<Snapshot> {
-        let mut data = self.store.snapshot_data(SETTINGS, CURRENT)?;
-        // Guarantee every folder always has at least one workstream ("Default"), even for databases saved before this rule.
-        let mut repaired = false;
-        for folder in &data.folders {
-            if !data.workstreams.iter().any(|workstream| workstream.folder_id == folder.id) {
-                self.store.add_workstream(&folder.id, "Default", &self.first_team()?)?;
-                repaired = true;
-            }
-        }
-        if repaired {
-            data = self.store.snapshot_data(SETTINGS, CURRENT)?;
-        }
-        let active: HashMap<String, Option<TeamChoice>> =
-            held(&self.runs).iter().map(|(id, run)| (id.clone(), run.pending_team.clone())).collect();
+        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        let active: HashSet<String> = held(&self.runs).keys().cloned().collect();
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
+        let setup = self.setup();
+        let team = Self::global_team(&setup, &connected_list);
         let handoffs = held(&self.handoffs);
         let contexts = held(&self.contexts);
         let observed_windows = held(&self.observed_windows);
-        let workstreams: Vec<Workstream> = data
-            .workstreams
+        let channels: Vec<Channel> = data
+            .channels
             .iter()
             .map(|stored| {
-                let entry = active.get(&stored.id);
-                Self::build_workstream(
-                    stored,
-                    &data,
-                    &providers,
-                    &connected_list,
-                    entry.is_some(),
-                    entry.and_then(|pending| pending.as_ref()),
-                    &handoffs,
-                    &contexts,
-                    &observed_windows,
-                )
+                let own = Self::team_of(stored, &setup, &connected_list);
+                Self::build_channel(stored, &data, &providers, &own, active.contains(&stored.id), &handoffs, &contexts, &observed_windows)
             })
             .collect();
         drop(observed_windows);
         drop(contexts);
         drop(handoffs);
-        let current = data.current.as_ref().filter(|id| workstreams.iter().any(|workstream| &workstream.id == *id)).cloned();
+        let current = data.current.as_ref().filter(|id| channels.iter().any(|channel| &channel.id == *id)).cloned();
         let drafts: std::collections::BTreeMap<String, String> = data
-            .workstreams
+            .channels
             .iter()
             .filter_map(|ws| ws.draft.as_ref().filter(|text| !text.trim().is_empty()).map(|text| (ws.id.clone(), text.clone())))
             .collect();
         Ok(Snapshot {
             providers,
-            folders: data.folders.clone(),
-            workstreams,
+            channels,
+            team,
             current,
             settings: data.settings.clone(),
             drafts,
@@ -890,21 +888,7 @@ impl Engine {
         let settings: Settings = serde_json::from_value(merged).map_err(|_| "Those settings cannot be kept.".to_owned())?;
         settings.check()?;
         self.store.set_settings(SETTINGS, &settings)?;
-        if settings.worktrees != prev.worktrees {
-            for ws in self.store.workstreams()? {
-                if !held(&self.runs).contains_key(&ws.id) {
-                    let _ = self.store.clear_sessions(&ws.id);
-                    held(&self.handoffs).remove(&ws.id);
-                    held(&self.contexts).remove(&ws.id);
-                }
-            }
-            self.changed();
-        } else if settings.max_workers != prev.max_workers {
-            // Changing `max_workers` re-seats automatic teams across all workstreams.
-            self.changed();
-        } else {
-            self.emit("settings", &settings);
-        }
+        self.emit("settings", &settings);
         if settings.browser.active_for(ProviderId::Claude) {
             let _ = providers::ensure_playwright_mcp_config(&self.data_dir);
         }
@@ -918,118 +902,13 @@ impl Engine {
         Ok(settings)
     }
 
-    fn validate_team_choice(team: &TeamChoice) -> Answer<()> {
-        if team.resolved_mode() != TeamMode::Direct && (team.workers.is_empty() || team.workers.len() > Settings::MOST_WORKERS) {
-            return Err(format!("A team has between 1 and {} workers.", Settings::MOST_WORKERS));
-        }
-        Ok(())
-    }
-
-    /// Resolves an incoming `TeamChoice` against `kept` (either the stored team or an already-queued pending team).
-    fn resolve_team_choice(&self, kept: &TeamChoice, mut team: TeamChoice) -> Answer<TeamChoice> {
-        let prev_mode = kept.resolved_mode();
-        let next_mode = team.resolved_mode();
-        let kept_repairable = kept.workers.is_empty() || prev_mode == TeamMode::Direct || (prev_mode == TeamMode::Auto && kept.customized);
-        match (prev_mode, next_mode) {
-            // Staying automatic: only access and the auto choices change; remembered custom seats stay untouched.
-            (TeamMode::Auto, TeamMode::Auto) => {
-                team = TeamChoice { access: team.access, mode: Some(TeamMode::Auto), auto: team.auto.or_else(|| kept.auto.clone()), ..kept.clone() };
-            }
-            // Switching Custom -> Auto: remember the custom seats (including legacy teams that predate `customized`).
-            (TeamMode::Custom, TeamMode::Auto) => {
-                team = TeamChoice { access: team.access, mode: Some(TeamMode::Auto), auto: Some(team.auto.unwrap_or_default()), customized: true, ..kept.clone() };
-            }
-            // Switching Direct -> Auto: use provided auto choices or remembered/default automatic configuration.
-            (TeamMode::Direct, TeamMode::Auto) => {
-                team = TeamChoice {
-                    access: team.access,
-                    mode: Some(TeamMode::Auto),
-                    auto: Some(team.auto.unwrap_or_else(|| kept.auto.clone().unwrap_or_default())),
-                    ..kept.clone()
-                };
-            }
-            // Switching Auto -> Custom: restore previously customized seats, or start fresh from the active
-            // automatic seats with a single worker on first use.
-            (TeamMode::Auto, TeamMode::Custom) => {
-                if kept.customized {
-                    team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..kept.clone() };
-                } else {
-                    let mut seeded = self.seated(kept, 1);
-                    seeded.workers.truncate(1);
-                    team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..seeded };
-                }
-            }
-            // Switching Direct -> Custom: restore previously customized seats, or seed 1 worker from auto choices.
-            (TeamMode::Direct, TeamMode::Custom) => {
-                if kept.customized {
-                    team = TeamChoice { access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..kept.clone() };
-                } else {
-                    let auto_basis = TeamChoice { mode: Some(TeamMode::Auto), auto: Some(kept.auto.clone().unwrap_or_default()), ..kept.clone() };
-                    let mut seeded = self.seated(&auto_basis, 1);
-                    seeded.workers.truncate(1);
-                    team = TeamChoice { lead: kept.lead.clone(), access: team.access, mode: Some(TeamMode::Custom), auto: None, customized: true, ..seeded };
-                }
-            }
-            // Editing Custom seats directly: keep the person's seats and mark as customized.
-            (TeamMode::Custom, TeamMode::Custom) => {
-                team.mode = Some(TeamMode::Custom);
-                team.auto = None;
-                team.customized = true;
-            }
-            // Switching Custom -> Direct: preserve saved custom seats while allowing lead/access updates.
-            (TeamMode::Custom, TeamMode::Direct) => {
-                team = TeamChoice { lead: team.lead, access: team.access, mode: Some(TeamMode::Direct), auto: None, customized: true, ..kept.clone() };
-            }
-            // Switching Auto -> Direct or updating Direct seat/access.
-            (TeamMode::Auto | TeamMode::Direct, TeamMode::Direct) => {
-                team = TeamChoice { lead: team.lead, access: team.access, mode: Some(TeamMode::Direct), auto: None, ..kept.clone() };
-            }
-        }
-        // Automatic teams and restored legacy rows (including older Custom rows saved with `workers: []`)
-        // must never block Access or mode edits; repair an empty worker list automatically outside Direct mode.
-        if next_mode != TeamMode::Direct && (team.auto.is_some() || kept_repairable) {
-            if team.workers.is_empty() {
-                let fallback = self.seated(&team, 1).workers.into_iter().next().unwrap_or_else(|| team.lead.clone());
-                team.workers.push(fallback);
-            } else if team.workers.len() > Settings::MOST_WORKERS {
-                team.workers.truncate(Settings::MOST_WORKERS);
-            }
-        }
-        Self::validate_team_choice(&team)?;
-        Ok(team)
-    }
-
-    fn commit_team_choice(&self, id: &str, stored: &crate::store::StoredWorkstream, team: &TeamChoice) -> Answer<()> {
-        Self::validate_team_choice(team)?;
-        let prev_mode = stored.team.resolved_mode();
-        let next_mode = team.resolved_mode();
-        self.store.set_team(id, team)?;
-        if (prev_mode == TeamMode::Direct) != (next_mode == TeamMode::Direct) {
-            self.store.clear_sessions(id)?;
-            held(&self.handoffs).remove(id);
-            held(&self.contexts).remove(id);
-        } else if next_mode == TeamMode::Direct {
-            // A Direct agent starts blank on another model, also one of the same CLI or one it was on before.
-            // The sessions kept are dropped with the first message it gets there (`run`): until then they
-            // stay those of the model it left, and put back on that one it goes on in them. Another effort
-            // alone is no other model.
-            let prev_model = self.seat_model(&stored.team.lead);
-            let model = |(provider, model): (ProviderId, String)| format!("{}:{model}", provider.as_str());
-            let now = model(self.seat_model(&team.lead));
-            let left = stored.left_model.clone().unwrap_or_else(|| model(prev_model));
-            self.store.set_left_model(id, (left != now).then_some(left.as_str()))?;
-        }
-        Ok(())
-    }
-
-    fn apply_pending_team(&self, id: &str, pending: TeamChoice) -> bool {
-        let result = self.store.workstream(id).and_then(|stored| self.commit_team_choice(id, &stored, &pending));
-        if let Err(error) = result {
-            eprintln!("Umbratic: could not apply pending team for {id}: {error}");
-            false
-        } else {
-            true
-        }
+    /// Keeps the global team. A run at work goes on with the team it started with; the next one sits on this.
+    fn set_team(&self, setup: &TeamSetup) -> Answer<Team> {
+        setup.check()?;
+        let raw = serde_json::to_string(setup).map_err(|error| error.to_string())?;
+        self.store.set_setting(TEAM, &raw)?;
+        self.changed();
+        Ok(Self::global_team(setup, &connected(&held(&self.providers))))
     }
 
     /// Tells every window what there is now.
@@ -1039,29 +918,11 @@ impl Engine {
         }
     }
 
-    /// Pushes a lightweight single-workstream update instead of broadcasting the entire snapshot.
-    fn changed_workstream(&self, id: &str) {
-        if let Ok(workstream) = self.single_workstream(id) {
-            self.emit("workstream", &workstream);
+    /// Pushes a lightweight single-channel update instead of broadcasting the entire snapshot.
+    fn changed_channel(&self, id: &str) {
+        if let Ok(channel) = self.single_channel(id) {
+            self.emit("channel", &channel);
         }
-    }
-
-    /// A team as it works now: `auto.rs` seats an automatic one on the CLIs that are signed in.
-    fn seated(&self, team: &TeamChoice, most: usize) -> TeamChoice {
-        auto::seated(team, &connected(&held(&self.providers)), most)
-    }
-
-    /// The CLI and model a seat is on. A seat left on its CLI's default model is on the first one the CLI lists, as
-    /// the interface shows it.
-    fn seat_model(&self, seat: &crate::model::Seat) -> (ProviderId, String) {
-        let model = if seat.model.is_empty() || seat.model == DEFAULT {
-            let providers = held(&self.providers);
-            let first = providers.iter().find(|provider| provider.id == seat.provider).and_then(|provider| provider.models.first());
-            first.map_or_else(|| seat.model.clone(), |model| model.id.clone())
-        } else {
-            seat.model.clone()
-        };
-        (seat.provider, model)
     }
 
     /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.
@@ -1070,29 +931,18 @@ impl Engine {
         match method {
             "browse" => return answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
             "files.read" => {
-                let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
+                let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
                 let path: String = given(params, "path")?;
-                if let Some(ws_id) = params.get("workstreamId").and_then(Value::as_str) {
-                    if worktrees::team_dir(&self.data_dir, ws_id).is_dir()
-                        && self.settings().map(|settings| settings.worktrees).unwrap_or(true)
-                        && self
-                            .store
-                            .snapshot_data(SETTINGS, CURRENT)
-                            .ok()
-                            .and_then(|snap| snap.workstreams.iter().find(|ws| ws.id == ws_id).map(|ws| ws.folder_id == folder.id && ws.team.resolved_mode() != TeamMode::Direct))
-                            .unwrap_or_else(|| {
-                                self.store.workstream(ws_id).is_ok_and(|ws| ws.folder_id == folder.id && ws.team.resolved_mode() != TeamMode::Direct)
-                            })
-                    {
-                        let paths = self.ready().await;
-                        if let Some(team_cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, Path::new(&folder.path), ws_id).await {
-                            if let Ok(view) = read_file(&team_cwd, &path) {
-                                return answer(view);
-                            }
+                let folder = self.folder_of(&stored);
+                if Self::isolated(&stored) && worktrees::team_dir(&self.data_dir, &stored.id).is_dir() {
+                    let paths = self.ready().await;
+                    if let Some(team_cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, &folder, &stored.id).await {
+                        if let Ok(view) = read_file(&team_cwd, &path) {
+                            return answer(view);
                         }
                     }
                 }
-                return answer(read_file(Path::new(&folder.path), &path)?);
+                return answer(read_file(&folder, &path)?);
             }
             "skills.read" => {
                 let path: String = given(params, "path")?;
@@ -1110,7 +960,7 @@ impl Engine {
                 let limit = params["limit"].as_u64().map(|n| n as usize);
                 let before_id = params["beforeId"].as_i64();
                 return answer(self.store.steps_page(
-                    &given::<String>(params, "workstreamId")?,
+                    &given::<String>(params, "channelId")?,
                     &given::<String>(params, "runId")?,
                     &given::<String>(params, "handle")?,
                     limit,
@@ -1118,18 +968,18 @@ impl Engine {
                 )?);
             }
             "steps.watch" => return Ok(Value::Null),
-            "workstreams.open" => {
+            "channels.open" => {
                 let id: String = given(params, "id")?;
                 let include_last = params["includeLast"].as_bool() != Some(false);
                 let set_current = params["setCurrent"].as_bool() != Some(false);
-                let opened = self.store.open_workstream(&id, CURRENT, include_last, set_current)?;
+                let opened = self.store.open_channel(&id, CURRENT, include_last, set_current)?;
                 if opened.unread_cleared && self.paths.initialized() {
-                    self.changed_workstream(&id);
+                    self.changed_channel(&id);
                 }
-                let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.workstream_id == id).cloned().collect();
+                let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.channel_id == id).cloned().collect();
                 return Ok(json!({"messages": opened.messages, "activity": activity, "last": opened.last}));
             }
-            "workstreams.setDraft" => {
+            "channels.setDraft" => {
                 let id: String = given(params, "id")?;
                 let body: String = given(params, "body")?;
                 let body = if body.len() > 262_144 { body.chars().take(65_536).collect::<String>() } else { body };
@@ -1203,144 +1053,112 @@ impl Engine {
                 Ok(Value::Null)
             }
             "settings.set" => answer(self.set_settings(params)?),
-            "folders.add" => {
-                let path: String = given(params, "path")?;
-                let place = Path::new(&path);
-                if !place.is_absolute() || !place.is_dir() {
-                    return Err(format!("{path} is not a folder on this computer."));
-                }
-                let name = match params["name"].as_str().map(str::trim) {
-                    Some(name) if !name.is_empty() => name.to_owned(),
-                    _ => place.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone()),
-                };
-                let folder = self.store.add_folder(&name, &path)?;
-                self.store.add_workstream(&folder.id, "Default", &self.first_team()?)?;
+            "team.set" => answer(self.set_team(&serde_json::from_value(params.clone()).map_err(|_| "That team cannot be kept.".to_owned())?)?),
+            "channels.create" => {
+                let folder = folder_param(params)?;
+                let stored = self.store.add_channel(ChannelKind::Channel, &named(params, "channel")?, folder.as_deref(), None, false)?;
                 self.changed();
-                answer(folder)
+                answer(self.single_channel(&stored.id)?)
             }
-            "folders.rename" => {
-                self.store.rename_folder(&given::<String>(params, "id")?, &named(params, "folder")?)?;
-                self.changed();
+            "channels.rename" => {
+                let id: String = given(params, "id")?;
+                self.store.rename_channel(&id, &named(params, "channel")?)?;
+                self.changed_channel(&id);
                 Ok(Value::Null)
             }
-            "folders.remove" => {
+            "channels.remove" => {
                 let id: String = given(params, "id")?;
-                let folder = self.store.folder(&id).ok();
-                let removed: Vec<_> = self.store.workstreams()?.into_iter().filter(|workstream| workstream.folder_id == id).collect();
-                for ws in &removed {
-                    self.stop(&ws.id, false).await;
-                    held(&self.contexts).remove(&ws.id);
-                    held(&self.handoffs).remove(&ws.id);
-                    held(&self.merge_locks).remove(&ws.id);
-                    held(&self.reviewer_locks).remove(&ws.id);
-                    held(&self.team_locks).remove(&ws.id);
+                if let Ok(stored) = self.store.channel(&id) {
+                    self.let_go(&stored, paths).await;
                 }
-                if let Some(folder) = folder.as_ref().filter(|_| !removed.is_empty()) {
-                    let folder_path = Path::new(&folder.path);
-                    let repo_lock = self.repo_lock_for_folder(paths, folder_path).await;
-                    let _repo = repo_lock.lock().await;
-                    for ws in &removed {
-                        worktrees::cleanup_workstream(paths, &self.data_dir, folder_path, &ws.id, ws.branch.as_deref(), ws.base_branch.as_deref()).await;
-                    }
-                }
-                self.store.remove_folder(&id)?;
+                self.store.remove_channel(&id)?;
                 self.changed();
                 Ok(Value::Null)
             }
-            "workstreams.create" => {
-                let folder = self.store.folder(&given::<String>(params, "folderId")?)?;
-                let team = match self.store.newest_team(&folder.id)? {
-                    Some(team) => team,
-                    None => self.first_team()?,
-                };
-                let id = self.store.add_workstream(&folder.id, &named(params, "workstream")?, &team)?;
-                let snap = self.snapshot()?;
-                self.emit("snapshot", &snap);
-                let workstream =
-                    snap.workstreams.into_iter().find(|workstream| workstream.id == id).ok_or_else(|| "That workstream no longer exists.".to_owned())?;
-                answer(workstream)
-            }
-            "workstreams.rename" => {
+            "channels.setFolder" => {
                 let id: String = given(params, "id")?;
-                self.store.rename_workstream(&id, &named(params, "workstream")?)?;
-                self.changed_workstream(&id);
-                Ok(Value::Null)
+                let folder = folder_param(params)?;
+                let stored = self.store.channel(&id)?;
+                if held(&self.runs).contains_key(&id) {
+                    return Err(STILL_BUSY.to_owned());
+                }
+                if stored.kind == ChannelKind::Dm && self.store.newest(&id)? > 0 {
+                    return Err("A chat keeps the folder it started in. Start a new chat for another one.".to_owned());
+                }
+                if stored.folder != folder {
+                    self.let_go(&stored, paths).await;
+                    self.store.clear_sessions(&id)?;
+                    self.store.clear_handoff(&id)?;
+                    self.store.set_channel_folder(&id, folder.as_deref())?;
+                }
+                let channel = self.single_channel(&id)?;
+                self.emit("channel", &channel);
+                answer(channel)
             }
-            "workstreams.remove" => {
+            "dms.open" => answer(self.open_dm(params)?),
+            "dms.newSession" => answer(self.new_chat(&given::<String>(params, "id")?)?),
+            "dms.past" => {
+                let provider: ProviderId = given(params, "provider")?;
+                let model: String = given(params, "model")?;
+                let mut past: Vec<StoredChannel> =
+                    self.store.snapshot_data(SETTINGS, CURRENT)?.channels.iter().filter(|stored| Self::chats_with(stored, provider, &model)).cloned().collect();
+                past.sort_by_key(|stored| std::cmp::Reverse((stored.created_at, stored.id.clone())));
+                let channels: Vec<Channel> = past.iter().filter_map(|stored| self.single_channel(&stored.id).ok()).collect();
+                answer(channels)
+            }
+            "dms.setWorkspace" => {
                 let id: String = given(params, "id")?;
-                let removed = self.store.workstream(&id).ok();
-                let folder = removed.as_ref().and_then(|ws| self.store.folder(&ws.folder_id).ok());
-                self.stop(&id, false).await;
-                held(&self.contexts).remove(&id);
-                held(&self.handoffs).remove(&id);
-                held(&self.merge_locks).remove(&id);
-                held(&self.reviewer_locks).remove(&id);
-                held(&self.team_locks).remove(&id);
-                if let (Some(ws), Some(folder)) = (&removed, &folder) {
-                    let folder_path = Path::new(&folder.path);
-                    let repo_lock = self.repo_lock_for_folder(paths, folder_path).await;
-                    let _repo = repo_lock.lock().await;
-                    worktrees::cleanup_workstream(paths, &self.data_dir, folder_path, &id, ws.branch.as_deref(), ws.base_branch.as_deref()).await;
+                let worktree: bool = given(params, "worktree")?;
+                let stored = self.store.channel(&id)?;
+                if stored.kind != ChannelKind::Dm {
+                    return Err("Only a DM has a workspace to choose.".to_owned());
                 }
-                self.store.remove_workstream(&id)?;
-                // Always keep at least one workstream in a folder: if the last one was removed, recreate "Default".
-                if let Some(removed) = removed {
-                    let remaining = self.store.workstreams()?.into_iter().any(|item| item.folder_id == removed.folder_id);
-                    if !remaining && self.store.folder(&removed.folder_id).is_ok() {
-                        let fallback_id = self.store.add_workstream(&removed.folder_id, "Default", &self.first_team()?)?;
-                        let _ = self.store.set_setting(CURRENT, &fallback_id);
-                    }
+                if self.store.newest(&id)? > 0 {
+                    return Err("A chat keeps the workspace it started in. Start a new chat for another one.".to_owned());
                 }
-                self.changed();
-                Ok(Value::Null)
+                self.store.set_channel_worktree(&id, worktree)?;
+                let channel = self.single_channel(&id)?;
+                self.emit("channel", &channel);
+                answer(channel)
             }
-            "workstreams.setTeam" => {
+            "dms.setEffort" => {
                 let id: String = given(params, "id")?;
-                let lock = held(&self.team_locks).entry(id.clone()).or_default().clone();
-                let _edit = held(&lock);
-                let incoming: TeamChoice = given(params, "team")?;
-                let stored = self.store.workstream(&id)?;
-                let active_pending = held(&self.runs).get(&id).map(|run| run.pending_team.clone());
-                match active_pending {
-                    Some(existing) => {
-                        let resolved = self.resolve_team_choice(existing.as_ref().unwrap_or(&stored.team), incoming)?;
-                        if let Some(run) = held(&self.runs).get_mut(&id) {
-                            run.pending_team = Some(resolved);
-                        }
-                    }
-                    None => {
-                        let resolved = self.resolve_team_choice(&stored.team, incoming)?;
-                        self.commit_team_choice(&id, &stored, &resolved)?;
-                    }
+                let stored = self.store.channel(&id)?;
+                let mut model = stored.model.filter(|_| stored.kind == ChannelKind::Dm).ok_or_else(|| "Only a DM has a model of its own.".to_owned())?;
+                if let Some(effort) = params["effort"].as_str() {
+                    model.effort = effort.to_owned();
                 }
-                drop(_edit);
-                let workstream = self.single_workstream(&id)?;
-                self.emit("workstream", &workstream);
-                answer(workstream)
+                if let Some(fast) = params["fast"].as_bool() {
+                    model.fast = fast;
+                }
+                self.store.set_channel_model(&id, &model)?;
+                let channel = self.single_channel(&id)?;
+                self.emit("channel", &channel);
+                answer(channel)
             }
-            "workstreams.land" => {
+            "channels.land" => {
                 let id: String = given(params, "id")?;
                 let action: LandingAction = given(params, "action")?;
-                answer(self.land_workstream(&id, action, paths).await?)
+                answer(self.land_channel(&id, action, paths).await?)
             }
-            "workstreams.read" => {
+            "channels.read" => {
                 let id: String = given(params, "id")?;
                 self.store.mark_read(&id)?;
-                self.changed_workstream(&id);
+                self.changed_channel(&id);
                 Ok(Value::Null)
             }
-            "workstreams.compact" => answer(self.compact_workstream(&given::<String>(params, "id")?, paths).await?),
-            "workstreams.newSession" => answer(self.new_session(&given::<String>(params, "id")?)?),
+            "channels.compact" => answer(self.compact_channel(&given::<String>(params, "id")?, paths).await?),
+            "channels.newSession" => answer(self.new_session(&given::<String>(params, "id")?)?),
             "send" => {
                 let images: Vec<ImageAttachment> = match params.get("images") {
                     Some(value) if !value.is_null() => serde_json::from_value(value.clone()).map_err(|_| "That `images` value is not the right shape.".to_owned())?,
                     _ => Vec::new(),
                 };
-                answer(self.send(&given::<String>(params, "workstreamId")?, &given::<String>(params, "body")?, &images)?)
+                answer(self.send(&given::<String>(params, "channelId")?, &given::<String>(params, "body")?, &images)?)
             }
             "images.read" => answer(self.store.read_image(&given::<String>(params, "path")?)?),
             "stop" => {
-                self.stop(&given::<String>(params, "workstreamId")?, true).await;
+                self.stop(&given::<String>(params, "channelId")?, true).await;
                 Ok(Value::Null)
             }
             _ => Err(format!("The engine does not know `{method}`.")),
@@ -1602,10 +1420,91 @@ impl Engine {
         });
     }
 
-    /// The team a folder's first workstream starts with.
-    fn first_team(&self) -> Answer<TeamChoice> {
-        let access = self.settings()?.access;
-        Ok(auto::first(&connected(&held(&self.providers)), access))
+    // ---- Channels and DMs
+
+    /// The folder a channel works in: its own, or its scratch folder.
+    fn folder_of(&self, stored: &StoredChannel) -> PathBuf {
+        stored.folder.as_ref().map_or_else(|| self.store.scratch(&stored.id), PathBuf::from)
+    }
+
+    /// The team a channel works with now.
+    fn team_now(&self, stored: &StoredChannel) -> Team {
+        Self::team_of(stored, &self.setup(), &connected(&held(&self.providers)))
+    }
+
+    /// Whether a channel's runs work in a git worktree of its own: a channel's team always, a DM when set to.
+    fn isolated(stored: &StoredChannel) -> bool {
+        stored.kind == ChannelKind::Channel || stored.worktree
+    }
+
+    /// Whether a stored chat is a DM with `model` of `provider`.
+    fn chats_with(stored: &StoredChannel, provider: ProviderId, model: &str) -> bool {
+        stored.kind == ChannelKind::Dm && stored.model.as_ref().is_some_and(|seat| seat.provider == provider && seat.model == model)
+    }
+
+    /// Stops a channel's run and removes the worktrees it had, with what the engine kept in memory for it.
+    async fn let_go(&self, stored: &StoredChannel, paths: &Paths) {
+        self.stop(&stored.id, false).await;
+        held(&self.contexts).remove(&stored.id);
+        held(&self.handoffs).remove(&stored.id);
+        held(&self.merge_locks).remove(&stored.id);
+        let folder = self.folder_of(stored);
+        let repo_lock = self.repo_lock_for_folder(paths, &folder).await;
+        let _repo = repo_lock.lock().await;
+        worktrees::cleanup_channel(paths, &self.data_dir, &folder, &stored.id, stored.branch.as_deref(), stored.base_branch.as_deref()).await;
+    }
+
+    /// The latest chat with a model in a folder (`None` for scratch), or a new one there.
+    fn open_dm(&self, params: &Value) -> Answer<Channel> {
+        let provider: ProviderId = given(params, "provider")?;
+        let model: String = given(params, "model")?;
+        let folder = folder_param(params)?;
+        let latest = self
+            .store
+            .snapshot_data(SETTINGS, CURRENT)?
+            .channels
+            .iter()
+            .filter(|stored| Self::chats_with(stored, provider, &model) && stored.folder == folder)
+            .max_by_key(|stored| (stored.replied_at.unwrap_or(0).max(stored.created_at), stored.created_at))
+            .cloned();
+        let id = match latest {
+            Some(stored) => {
+                let mut seat = stored.model.clone().unwrap_or_else(|| Seat { provider, model: model.clone(), effort: DEFAULT.to_owned(), fast: false });
+                let kept = seat.clone();
+                if let Some(effort) = params["effort"].as_str() {
+                    seat.effort = effort.to_owned();
+                }
+                if let Some(fast) = params["fast"].as_bool() {
+                    seat.fast = fast;
+                }
+                if seat != kept {
+                    self.store.set_channel_model(&stored.id, &seat)?;
+                }
+                stored.id
+            }
+            None => {
+                let effort = match params["effort"].as_str() {
+                    Some(effort) => effort.to_owned(),
+                    None => self.settings()?.efforts.get(&format!("{}/{model}", provider.as_str())).cloned().unwrap_or_else(|| DEFAULT.to_owned()),
+                };
+                let seat = Seat { provider, model, effort, fast: params["fast"].as_bool() == Some(true) };
+                let stored = self.store.add_channel(ChannelKind::Dm, NEW_CHAT, folder.as_deref(), Some(&seat), false)?;
+                self.changed();
+                stored.id
+            }
+        };
+        self.single_channel(&id)
+    }
+
+    /// A new chat with a DM's model, in its folder and workspace.
+    fn new_chat(&self, id: &str) -> Answer<Channel> {
+        let stored = self.store.channel(id)?;
+        if stored.kind != ChannelKind::Dm {
+            return Err("Only a DM starts a new chat.".to_owned());
+        }
+        let fresh = self.store.add_channel(ChannelKind::Dm, NEW_CHAT, stored.folder.as_deref(), stored.model.as_ref(), stored.worktree)?;
+        self.changed();
+        self.single_channel(&fresh.id)
     }
 
     /// Records any currently signed-in CLIs in SQLite (at most once per CLI) and stamps `was_connected` on each provider.
@@ -1906,24 +1805,33 @@ impl Engine {
 
     // ---- A run
 
-    /// The person writes in a workstream.
-    fn send(self: &Arc<Self>, workstream_id: &str, body: &str, attachments: &[ImageAttachment]) -> Answer<Message> {
+    /// The person writes in a channel.
+    fn send(self: &Arc<Self>, channel_id: &str, body: &str, attachments: &[ImageAttachment]) -> Answer<Message> {
         let body = body.trim();
         if body.is_empty() && attachments.is_empty() {
             return Err("There is nothing to send.".to_owned());
         }
-        let stored = self.store.workstream(workstream_id)?;
-        let folder = self.store.folder(&stored.folder_id)?;
+        let stored = self.store.channel(channel_id)?;
         let settings = self.settings()?;
-        let images = self.store.save_images(workstream_id, attachments)?;
+        let images = self.store.save_images(channel_id, attachments)?;
+        // A DM is named by its first message.
+        if stored.kind == ChannelKind::Dm && stored.name == NEW_CHAT && self.store.newest(channel_id)? == 0 {
+            if let Some(name) = chat_name(body) {
+                self.store.rename_channel(channel_id, &name)?;
+            }
+        }
+        let folder = self.folder_of(&stored);
+        if stored.folder.is_none() {
+            std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
+        }
 
         let mut runs = held(&self.runs);
-        let message = match runs.get_mut(workstream_id) {
+        let message = match runs.get_mut(channel_id) {
             // The team is at work. What opens with the handle of a subagent at work is for that subagent's next turn.
             // Anything else is the lead's: its CLI reads it as its turn runs if it can, a lead waiting on teammates
             // is woken by it, and otherwise it is what the lead reads next. With messages queued it is always next.
             Some(run) => {
-                let mut draft = written(workstream_id, &run.id, body, images.clone());
+                let mut draft = written(channel_id, &run.id, body, images.clone());
                 let subagent = team::addressed(body).filter(|handle| run.asked.contains_key(handle));
                 if let Some(handle) = &subagent {
                     draft.to = vec![handle.clone()];
@@ -1933,10 +1841,7 @@ impl Engine {
                     Some(inbox) => inbox.push((body.to_owned(), images)),
                     None => {
                         let queued = settings.queue_messages;
-                        // A Direct agent reads `/context` with the chat's summary, which only its next turn brings.
-                        let summarized = stored.team.resolved_mode() == TeamMode::Direct && handoff::after_context_command(body).is_some();
                         let read = !queued
-                            && !summarized
                             && run.live.as_ref().is_some_and(|live| live.write(&team::followup_prompt(&[body.to_owned()]), body, &images));
                         if !read {
                             run.waiting.push((body.to_owned(), images));
@@ -1950,14 +1855,14 @@ impl Engine {
             }
             None => {
                 let run_id = random_id(8);
-                let message = self.store.post(written(workstream_id, &run_id, body, images.clone()))?;
-                let context = self.context(stored, PathBuf::from(folder.path), &settings, run_id.clone(), message.seq);
+                let message = self.store.post(written(channel_id, &run_id, body, images.clone()))?;
+                let context = self.context(stored, folder, &settings, run_id.clone(), message.seq);
                 let steer = Arc::new(Notify::new());
                 let cancel = Arc::new(Notify::new());
                 let task = tokio::spawn(self.clone().run(context, body.to_owned(), images, steer.clone(), cancel.clone()));
                 runs.insert(
-                    workstream_id.to_owned(),
-                    Run { id: run_id, task, waiting: Vec::new(), live: None, steered: Vec::new(), asked: HashMap::new(), steer, cancel, pending_team: None },
+                    channel_id.to_owned(),
+                    Run { id: run_id, task, waiting: Vec::new(), live: None, steered: Vec::new(), asked: HashMap::new(), steer, cancel },
                 );
                 message
             }
@@ -1969,31 +1874,24 @@ impl Engine {
     }
 
     /// What a run knows from its start: the team as it is now, and the settings it works by.
-    fn context(&self, stored: crate::store::StoredWorkstream, folder_path: PathBuf, settings: &Settings, run_id: String, user_msg_seq: i64) -> Arc<Context> {
-        let team = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
+    fn context(&self, stored: StoredChannel, folder: PathBuf, settings: &Settings, run_id: String, user_msg_seq: i64) -> Arc<Context> {
+        let Team { agents: team, access } = self.team_now(&stored);
         Arc::new(Context {
-            workstream_id: stored.id,
+            direct: stored.kind == ChannelKind::Dm,
+            want_worktrees: Self::isolated(&stored),
+            channel_id: stored.id,
             run_id,
-            team_cwd: folder_path.clone(),
-            folder: folder_path,
+            team_cwd: folder.clone(),
+            folder,
             worktree: None,
             team,
-            team_mode: stored.team.resolved_mode(),
-            access: stored.team.access,
+            access,
             browser: settings.browser.clone(),
-            review_rounds: settings.review_rounds,
-            review_cadence: settings.review_cadence,
-            landing_mode: settings.landing_mode,
             copy_ignored: settings.copy_ignored.clone(),
-            // A Direct agent works in the folder itself, and does there what git it is asked for.
-            want_worktrees: settings.worktrees && stored.team.resolved_mode() != TeamMode::Direct,
-            auto_new_topic: settings.auto_new_topic,
-            auto_new_topic_direct: settings.auto_new_topic_direct,
-            bring_chat_on_switch: settings.bring_chat_on_switch,
             was_waiting_question: stored.waiting == Some(Waiting::Question),
             session_boundary_seq: stored.session_boundary_seq,
             user_msg_seq,
-            workstream_name: stored.name,
+            channel_name: stored.name,
             stored_branch: stored.branch,
             stored_base_branch: stored.base_branch,
             stored_base_commit: stored.base_commit,
@@ -2002,68 +1900,16 @@ impl Engine {
         })
     }
 
-    /// Goes on with what the person wrote meanwhile as the team they chose while the last one worked. It is the
-    /// same run, with its seats, mode and access read anew. `land` puts up what the team before changed, as a run
-    /// that ended there would.
-    fn restart(
-        self: Arc<Self>,
-        before: Arc<Context>,
-        waiting: Vec<(String, Vec<MessageImage>)>,
-        land: bool,
-        steer: Arc<Notify>,
-        cancel: Arc<Notify>,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(async move {
-            let workstream_id = &before.workstream_id;
-            held(&self.bridge_grants).retain(|_, grant| &grant.context.workstream_id != workstream_id);
-            if let (true, Some(wt)) = (land, &before.worktree) {
-                self.finalize_run_landing(&before, wt).await;
-            }
-            let context = (|| -> Answer<Arc<Context>> {
-                let stored = self.store.workstream(workstream_id)?;
-                let folder = self.store.folder(&stored.folder_id)?;
-                let settings = self.settings()?;
-                // This part of the run starts at the first message of those it has not answered.
-                let written = self.store.messages(workstream_id)?.into_iter().rev().filter(|message| message.from == USER).nth(waiting.len().saturating_sub(1));
-                let user_msg_seq = written.map_or(before.user_msg_seq, |message| message.seq);
-                Ok(self.context(stored, PathBuf::from(folder.path), &settings, before.run_id.clone(), user_msg_seq))
-            })();
-            match context {
-                Ok(context) => {
-                    self.changed();
-                    let (bodies, images) = split_waiting(waiting);
-                    self.clone().run(context, bodies.join("\n\n"), images, steer, cancel).await;
-                }
-                Err(error) => {
-                    self.say_with_snapshot(&before, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                    let _ = self.finish(workstream_id);
-                    self.changed();
-                }
-            }
-        })
-    }
-
-    /// Stops a workstream's team. `say` leaves a line in the chat where the work was cut off.
-    async fn stop(&self, workstream_id: &str, say: bool) {
-        let (mut run, lead_author) = {
-            let edit_lock = held(&self.team_locks).entry(workstream_id.to_owned()).or_default().clone();
-            let _edit = held(&edit_lock);
-            let Some(mut run) = held(&self.runs).remove(workstream_id) else { return };
-            let lead_author = if say {
-                self.store
-                    .workstream(workstream_id)
-                    .ok()
-                    .map(|stored| Author::from(&agents(&self.seated(&stored.team, 1), providers::agent_name).remove(0)))
-            } else {
-                None
-            };
-            if let Some(pending) = run.pending_team.take() {
-                self.apply_pending_team(workstream_id, pending);
-            }
-            (run, lead_author)
+    /// Stops a channel's team. `say` leaves a line in the chat where the work was cut off.
+    async fn stop(&self, channel_id: &str, say: bool) {
+        let Some(mut run) = held(&self.runs).remove(channel_id) else { return };
+        let lead_author = if say {
+            self.store.channel(channel_id).ok().and_then(|stored| self.team_now(&stored).agents.first().map(Author::from))
+        } else {
+            None
         };
         run.cancel.notify_waiters();
-        held(&self.bridge_grants).retain(|_, grant| grant.context.workstream_id != workstream_id);
+        held(&self.bridge_grants).retain(|_, grant| grant.context.channel_id != channel_id);
         run.task.abort();
         // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle. Bound the wait so Stop
         // can never hang the interface even if a subprocess takes a moment to unwind.
@@ -2072,9 +1918,9 @@ impl Engine {
             let mut activity = held(&self.activity);
             let mut removed = Vec::new();
             activity.retain(|item| {
-                if item.workstream_id == workstream_id {
+                if item.channel_id == channel_id {
                     removed.push(Activity {
-                        workstream_id: item.workstream_id.clone(),
+                        channel_id: item.channel_id.clone(),
                         handle: item.handle.clone(),
                         working: false,
                         note: String::new(),
@@ -2092,7 +1938,7 @@ impl Engine {
         }
         if let Some(author) = lead_author {
             let draft = Draft {
-                workstream_id,
+                channel_id,
                 run_id: &run.id,
                 from: LEAD,
                 to: vec![USER.to_owned()],
@@ -2112,16 +1958,16 @@ impl Engine {
 
     /// Takes any messages the person wrote while the team was at work without ending the run. Queued, they stay
     /// where they are until the run has its answer.
-    fn take_waiting(&self, workstream_id: &str) -> Vec<(String, Vec<MessageImage>)> {
+    fn take_waiting(&self, channel_id: &str) -> Vec<(String, Vec<MessageImage>)> {
         if self.queues() {
             return Vec::new();
         }
-        held(&self.runs).get_mut(workstream_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default()
+        held(&self.runs).get_mut(channel_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default()
     }
 
     /// What the person wrote that the lead read while its turn ran, as it joins the request the work is checked against.
-    fn steered(&self, workstream_id: &str) -> String {
-        let read = held(&self.runs).get_mut(workstream_id).map(|run| std::mem::take(&mut run.steered)).unwrap_or_default();
+    fn steered(&self, channel_id: &str) -> String {
+        let read = held(&self.runs).get_mut(channel_id).map(|run| std::mem::take(&mut run.steered)).unwrap_or_default();
         if read.is_empty() {
             String::new()
         } else {
@@ -2134,34 +1980,27 @@ impl Engine {
         self.settings().is_ok_and(|settings| settings.queue_messages)
     }
 
-    /// Ends a run, unless the person wrote meanwhile: then that is what the lead reads next. A team the person chose
-    /// while it worked is the team from here on. `true` says there is such a team and more to read, so the run has to
-    /// go on as that team (`restart`).
-    fn finish(&self, workstream_id: &str) -> (Vec<(String, Vec<MessageImage>)>, bool) {
-        let edit_lock = held(&self.team_locks).entry(workstream_id.to_owned()).or_default().clone();
-        let _edit = held(&edit_lock);
-        let (waiting, pending, finished) = {
+    /// Ends a run, unless the person wrote meanwhile: then that is what the lead reads next.
+    fn finish(&self, channel_id: &str) -> Vec<(String, Vec<MessageImage>)> {
+        let (waiting, finished) = {
             let mut runs = held(&self.runs);
-            let (waiting, pending) =
-                runs.get_mut(workstream_id).map(|run| (std::mem::take(&mut run.waiting), run.pending_team.take())).unwrap_or_default();
-            let finished = if waiting.is_empty() { runs.remove(workstream_id) } else { None };
-            (waiting, pending, finished)
+            let waiting = runs.get_mut(channel_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
+            let finished = if waiting.is_empty() { runs.remove(channel_id) } else { None };
+            (waiting, finished)
         };
         if waiting.is_empty() {
-            held(&self.bridge_grants).retain(|_, grant| grant.context.workstream_id != workstream_id);
+            held(&self.bridge_grants).retain(|_, grant| grant.context.channel_id != channel_id);
             let keep_run = finished.as_ref().map(|run| run.id.as_str());
-            let _ = self.store.prune_steps(workstream_id, keep_run, 4_000);
+            let _ = self.store.prune_steps(channel_id, keep_run, 4_000);
         }
-        let changed = pending.is_some_and(|team| self.apply_pending_team(workstream_id, team));
-        let restart = changed && !waiting.is_empty();
-        (waiting, restart)
+        waiting
     }
 
     /// What the person wrote to a subagent since it last looked. With nothing there it stops listening: what is
     /// written to it from then on is the lead's to read.
-    fn asked(&self, workstream_id: &str, run_id: &str, handle: &str) -> Vec<(String, Vec<MessageImage>)> {
+    fn asked(&self, channel_id: &str, run_id: &str, handle: &str) -> Vec<(String, Vec<MessageImage>)> {
         let mut runs = held(&self.runs);
-        let Some(run) = runs.get_mut(workstream_id).filter(|run| run.id == run_id) else { return Vec::new() };
+        let Some(run) = runs.get_mut(channel_id).filter(|run| run.id == run_id) else { return Vec::new() };
         match run.asked.get_mut(handle) {
             Some(inbox) if !inbox.is_empty() => std::mem::take(inbox),
             _ => {
@@ -2171,8 +2010,8 @@ impl Engine {
         }
     }
 
-    fn has_waiting(&self, workstream_id: &str) -> bool {
-        held(&self.runs).get(workstream_id).is_some_and(|run| !run.waiting.is_empty())
+    fn has_waiting(&self, channel_id: &str) -> bool {
+        held(&self.runs).get(channel_id).is_some_and(|run| !run.waiting.is_empty())
     }
 
     async fn finalize_run_landing(&self, context: &Context, wt: &ActiveWorktree) {
@@ -2186,65 +2025,19 @@ impl Engine {
             return;
         };
         let Some(landing) = summary else {
-            let _ = self.store.set_workstream_landing(&context.workstream_id, None);
+            let _ = self.store.set_channel_landing(&context.channel_id, None);
             return;
         };
-        let final_landing = match context.landing_mode {
-            LandingMode::Ask => landing,
-            LandingMode::ApplyLocal | LandingMode::ApplyAndPush => {
-                let merge_lock = self.merge_lock(&context.workstream_id);
-                let _merge = merge_lock.lock().await;
-                let repo_lock = self.repo_lock(&wt.repo_root);
-                let _repo = repo_lock.lock().await;
-                match worktrees::apply_to_base(
-                    self.paths(),
-                    &wt.repo_root,
-                    &wt.team_dir,
-                    &context.workstream_name,
-                    &landing.branch,
-                    &landing.base_branch,
-                    &context.copy_ignored,
-                    landing.clone(),
-                )
-                .await
-                {
-                    Ok(applied) => {
-                        if context.landing_mode == LandingMode::ApplyAndPush
-                            && applied.status == LandingStatus::AppliedLocal
-                            && applied.remote_label.is_some()
-                        {
-                            let refspec = format!("refs/heads/{}", applied.base_branch);
-                            let base_branch = applied.base_branch.clone();
-                            worktrees::push_branch_to_remote(
-                                self.paths(),
-                                &wt.repo_root,
-                                &base_branch,
-                                &refspec,
-                                &base_branch,
-                                false,
-                                applied.clone(),
-                            )
-                            .await
-                            .unwrap_or(applied)
-                        } else {
-                            applied
-                        }
-                    }
-                    Err(error) => Landing { status: LandingStatus::Conflict, error: Some(error), ..landing },
-                }
-            }
-        };
-        let _ = self.store.set_workstream_landing(&context.workstream_id, Some(&final_landing));
+        let _ = self.store.set_channel_landing(&context.channel_id, Some(&landing));
     }
 
-    async fn land_workstream(self: &Arc<Self>, id: &str, action: LandingAction, paths: &Paths) -> Answer<Workstream> {
+    async fn land_channel(self: &Arc<Self>, id: &str, action: LandingAction, paths: &Paths) -> Answer<Channel> {
         if held(&self.runs).contains_key(id) {
             return Err("Wait for the team to finish before applying changes.".to_owned());
         }
-        let stored = self.store.workstream(id)?;
-        let folder = self.store.folder(&stored.folder_id)?;
+        let stored = self.store.channel(id)?;
         let settings = self.settings()?;
-        let folder_path = PathBuf::from(&folder.path);
+        let folder_path = self.folder_of(&stored);
         let team_dir = worktrees::team_dir(&self.data_dir, id);
         let repo_root = worktrees::inspect_repo(paths, &folder_path).await?.map(|info| info.root).unwrap_or_else(|| folder_path.clone());
 
@@ -2259,7 +2052,7 @@ impl Engine {
             },
         };
         let Some(mut landing) = resolved else {
-            return Err("There are no changes to apply for this workstream.".to_owned());
+            return Err("There are no changes to apply for this channel.".to_owned());
         };
 
         let prep: Answer<Option<(Vec<String>, String)>> = {
@@ -2349,8 +2142,8 @@ impl Engine {
         };
 
         if let Some((files, base_branch)) = prep? {
-            self.store.set_workstream_landing(id, None)?;
-            self.changed_workstream(id);
+            self.store.set_channel_landing(id, None)?;
+            self.changed_channel(id);
             let list = files.join(", ");
             let prompt = format!(
                 "Applying our changes to `{base_branch}` hit merge conflicts in: {list}.\n\n\
@@ -2358,17 +2151,17 @@ impl Engine {
                  Resolve every conflict cleanly in your workspace, verify tests or checks pass, and do not switch branches."
             );
             let _ = self.send(id, &prompt, &[])?;
-            return self.single_workstream(id);
+            return self.single_channel(id);
         }
 
         // The branch of the folder the changes are for is kept with them: it may be another than the last run's.
         if stored.base_branch.as_deref() != Some(landing.base_branch.as_str()) {
-            self.store.set_workstream_git(id, &landing.branch, &landing.base_branch, stored.base_commit.as_deref().unwrap_or_default())?;
+            self.store.set_channel_git(id, &landing.branch, &landing.base_branch, stored.base_commit.as_deref().unwrap_or_default())?;
         }
-        self.store.set_workstream_landing(id, Some(&landing))?;
-        let workstream = self.single_workstream(id)?;
-        self.emit("workstream", &workstream);
-        Ok(workstream)
+        self.store.set_channel_landing(id, Some(&landing))?;
+        let channel = self.single_channel(id)?;
+        self.emit("channel", &channel);
+        Ok(channel)
     }
 
     /// Snapshots uncommitted changes made directly by `@lead` in `team/` under `merge_lock` -> `turns[(ws_id, lead)]`.
@@ -2376,35 +2169,35 @@ impl Engine {
         let Some(wt) = &context.worktree else {
             return Ok(());
         };
-        let merge_lock = self.merge_lock(&context.workstream_id);
+        let merge_lock = self.merge_lock(&context.channel_id);
         let _merge = merge_lock.lock().await;
-        let lead_turn = held(&self.turns).entry((context.workstream_id.clone(), LEAD.to_owned())).or_default().clone();
+        let lead_turn = held(&self.turns).entry((context.channel_id.clone(), LEAD.to_owned())).or_default().clone();
         let _lead = lead_turn.lock().await;
         worktrees::snapshot_seat(self.paths(), &wt.team_dir, None, "umbratic: lead edits", &context.copy_ignored)
             .await
             .map(|_| ())
     }
 
-    /// Decides whether the upcoming run starts fresh on a topic reset or carries bounded cross-provider context. A team
-    /// whose lead changed CLI carries it on its own. A Direct agent carries it only when `asked` with `/context`, or
-    /// into a session it starts with `bring_chat_on_switch` on.
-    async fn prepare_run_session(&self, context: &Context, prompt: &str, has_images: bool, asked: bool) -> Option<(String, bool)> {
+    /// Decides whether the upcoming run of a team starts fresh on a topic reset or carries bounded cross-provider
+    /// context: a team whose lead changed CLI carries it on its own. A DM's chat is one session on one model.
+    async fn prepare_run_session(&self, context: &Context, prompt: &str, has_images: bool) -> Option<(String, bool)> {
+        if context.direct {
+            return None;
+        }
         let prev_seq = context.user_msg_seq.saturating_sub(1);
         let boundary = context.session_boundary_seq;
-        let prior_messages = self.store.main_messages_between(&context.workstream_id, boundary, prev_seq, 24).unwrap_or_default();
+        let prior_messages = self.store.main_messages_between(&context.channel_id, boundary, prev_seq, 24).unwrap_or_default();
         if prior_messages.is_empty() {
             return None;
         }
         let lead = &context.team[0];
-        let current_session = self.store.session_info(&context.workstream_id, LEAD, lead.provider).ok().flatten();
+        let current_session = self.store.session_info(&context.channel_id, LEAD, lead.provider).ok().flatten();
         let last_lead_msg = prior_messages.iter().rev().find(|msg| msg.from == LEAD);
         let prev_provider = last_lead_msg.and_then(|msg| msg.author.as_ref().map(|author| author.provider));
-        let has_compaction_handoff = held(&self.handoffs).contains_key(&context.workstream_id);
-        let direct = context.team_mode == TeamMode::Direct;
+        let has_compaction_handoff = held(&self.handoffs).contains_key(&context.channel_id);
         let starts_session = current_session.is_none() && !has_compaction_handoff;
-        let switched_provider = !direct && (prev_provider.is_some_and(|p| p != lead.provider) || starts_session);
-        let auto_topic_enabled = if direct { context.auto_new_topic_direct } else { context.auto_new_topic };
-        let should_check_topic = !context.was_waiting_question && !asked && (auto_topic_enabled || switched_provider);
+        let switched_provider = prev_provider.is_some_and(|p| p != lead.provider) || starts_session;
+        let should_check_topic = !context.was_waiting_question && switched_provider;
         if should_check_topic {
             let changed_files = if let Some(wt) = &context.worktree {
                 worktrees::branch_changed_files(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit).await
@@ -2412,14 +2205,9 @@ impl Engine {
                 Vec::new()
             };
             if handoff::check_topic_continuity(prompt, has_images, &prior_messages, &changed_files) == TopicDecision::NewTopic {
-                if auto_topic_enabled {
-                    let _ = self.store.clear_sessions(&context.workstream_id);
-                    held(&self.handoffs).remove(&context.workstream_id);
-                } else {
-                    let _ = self.store.set_session(&context.workstream_id, LEAD, lead.provider, None, "");
-                }
-                let _ = self.store.clear_handoff(&context.workstream_id);
-                let _ = self.store.set_session_boundary(&context.workstream_id, prev_seq);
+                let _ = self.store.set_session(&context.channel_id, LEAD, lead.provider, None, "");
+                let _ = self.store.clear_handoff(&context.channel_id);
+                let _ = self.store.set_session_boundary(&context.channel_id, prev_seq);
                 let usage = ContextUsage {
                     used: 0,
                     window: self.context_window(lead.provider, &lead.model),
@@ -2428,16 +2216,12 @@ impl Engine {
                     has_session: false,
                 };
                 held(&self.contexts).insert(
-                    context.workstream_id.clone(),
+                    context.channel_id.clone(),
                     KeptContext { provider: lead.provider, model: lead.model.clone(), usage: usage.clone() },
                 );
-                self.emit_context(&context.workstream_id, &usage);
+                self.emit_context(&context.channel_id, &usage);
                 return None;
             }
-        }
-        if direct {
-            let bring = asked || (context.bring_chat_on_switch && starts_session);
-            return if bring { self.chat_summary(context, context.user_msg_seq).await.map(|summary| (summary, false)) } else { None };
         }
         if has_compaction_handoff && prev_provider == Some(lead.provider) {
             return None;
@@ -2451,24 +2235,24 @@ impl Engine {
             let latest_lead_seq = last_lead_msg.map(|msg| msg.seq).unwrap_or(0);
             if latest_lead_seq > info.last_seq && prev_provider.is_some_and(|p| p != lead.provider) {
                 let delta_after = info.last_seq.max(boundary);
-                let delta_msgs = self.store.main_messages_between(&context.workstream_id, delta_after, prev_seq, 24).unwrap_or_default();
+                let delta_msgs = self.store.main_messages_between(&context.channel_id, delta_after, prev_seq, 24).unwrap_or_default();
                 let delta = handoff::build_delta_handoff(&delta_msgs, diff_stat.as_deref());
                 return (!delta.is_empty()).then_some((delta, true));
             }
             return None;
         }
-        let cached = self.store.handoff(&context.workstream_id).ok().flatten();
+        let cached = self.store.handoff(&context.channel_id).ok().flatten();
         let summary = match cached {
             Some(cached) if cached.up_to_seq == prev_seq && cached.up_to_seq > boundary => cached.summary,
             Some(cached) if cached.up_to_seq > boundary && cached.up_to_seq < prev_seq => {
                 let delta = self
                     .store
-                    .main_messages_between(&context.workstream_id, cached.up_to_seq, prev_seq, 24)
+                    .main_messages_between(&context.channel_id, cached.up_to_seq, prev_seq, 24)
                     .unwrap_or_default();
                 let built = handoff::build_bounded_handoff(Some(&cached.summary), &delta, diff_stat.as_deref());
                 if !built.is_empty() {
                     let _ = self.store.set_handoff(
-                        &context.workstream_id,
+                        &context.channel_id,
                         prev_seq,
                         &built,
                         prev_provider.unwrap_or(lead.provider),
@@ -2480,7 +2264,7 @@ impl Engine {
                 let built = handoff::build_bounded_handoff(None, &prior_messages, diff_stat.as_deref());
                 if !built.is_empty() {
                     let _ = self.store.set_handoff(
-                        &context.workstream_id,
+                        &context.channel_id,
                         prev_seq,
                         &built,
                         prev_provider.unwrap_or(lead.provider),
@@ -2490,45 +2274,6 @@ impl Engine {
             }
         };
         (!summary.is_empty()).then_some((summary, false))
-    }
-
-    /// The summary of the chat a Direct agent's session never saw: up to where the session began, or with no session
-    /// yet, up to the agent's last reply before `up_to_seq`. `None` when the session has seen all of the chat.
-    async fn chat_summary(&self, context: &Context, up_to_seq: i64) -> Option<String> {
-        let id = &context.workstream_id;
-        let boundary = self.store.workstream(id).ok()?.session_boundary_seq;
-        let end = match self.store.session_info(id, LEAD, context.team[0].provider).ok()? {
-            Some(session) => session.since_seq,
-            None => self.store.last_reply_seq(id, up_to_seq).ok()?,
-        };
-        let messages = self.store.main_messages_between(id, boundary, end, 24).unwrap_or_default();
-        if messages.is_empty() {
-            return None;
-        }
-        let diff_stat = if let Some(wt) = &context.worktree {
-            worktrees::branch_diff_stat(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit).await
-        } else {
-            None
-        };
-        let summary = handoff::build_bounded_handoff(None, &messages, diff_stat.as_deref());
-        (!summary.is_empty()).then_some(summary)
-    }
-
-    /// What the person wrote while the team worked, as the lead reads it next. A Direct agent reads a message that
-    /// opens with `/context` without the command, and with the chat's summary.
-    async fn followup(&self, context: &Context, bodies: &[String]) -> (String, Option<(String, bool)>) {
-        if context.team_mode != TeamMode::Direct || !bodies.iter().any(|body| handoff::after_context_command(body).is_some()) {
-            return (team::followup_prompt(bodies), None);
-        }
-        let summary = self.chat_summary(context, self.store.newest(&context.workstream_id).unwrap_or(0)).await;
-        let said: Vec<String> =
-            bodies.iter().map(|body| handoff::after_context_command(body).unwrap_or(body).to_owned()).filter(|body| !body.is_empty()).collect();
-        match (said.is_empty(), summary) {
-            // With no chat to bring and nothing after the command, the message stays as it was written.
-            (true, None) => (team::followup_prompt(bodies), None),
-            (true, Some(summary)) => (String::new(), Some((summary, false))),
-            (false, summary) => (team::followup_prompt(&said), summary.map(|summary| (summary, false))),
-        }
     }
 
     /// Runs one lead turn, returning delegated tasks, a proposed final answer (not yet posted), `Error`, or `Cancelled`.
@@ -2548,7 +2293,7 @@ impl Engine {
         };
         match result {
             Ok(reply) => {
-                let tasks = if context.team_mode == TeamMode::Direct || rounds >= team::DELEGATION_ROUNDS {
+                let tasks = if context.direct || rounds >= team::DELEGATION_ROUNDS {
                     Vec::new()
                 } else {
                     team::delegation(&reply, &context.team, LEAD)
@@ -2573,34 +2318,28 @@ impl Engine {
 
     async fn run(self: Arc<Self>, context: Arc<Context>, request: String, mut images: Vec<MessageImage>, steer: Arc<Notify>, cancel: Arc<Notify>) {
         // Ensure the active run entry is always cleared if this task exits or unwinds unexpectedly,
-        // so the workstream can never stay permanently locked as `working: true`.
+        // so the channel can never stay permanently locked as `working: true`.
         struct RunGuard {
             engine: Arc<Engine>,
-            workstream_id: String,
+            channel_id: String,
             run_id: String,
         }
         impl Drop for RunGuard {
             fn drop(&mut self) {
-                let edit_lock = held(&self.engine.team_locks).entry(self.workstream_id.clone()).or_default().clone();
-                let _edit = held(&edit_lock);
                 let removed = {
                     let mut runs = held(&self.engine.runs);
-                    if runs.get(&self.workstream_id).is_some_and(|run| run.id == self.run_id) {
-                        runs.remove(&self.workstream_id)
+                    if runs.get(&self.channel_id).is_some_and(|run| run.id == self.run_id) {
+                        runs.remove(&self.channel_id)
                     } else {
                         None
                     }
                 };
-                if let Some(mut run) = removed {
-                    if let Some(pending) = run.pending_team.take() {
-                        self.engine.apply_pending_team(&self.workstream_id, pending);
-                    }
-                    drop(_edit);
+                if removed.is_some() {
                     self.engine.changed();
                 }
             }
         }
-        let _run_guard = RunGuard { engine: self.clone(), workstream_id: context.workstream_id.clone(), run_id: context.run_id.clone() };
+        let _run_guard = RunGuard { engine: self.clone(), channel_id: context.channel_id.clone(), run_id: context.run_id.clone() };
 
         let context = if context.want_worktrees {
             let repo_lock = self.repo_lock_for_folder(self.paths(), &context.folder).await;
@@ -2611,8 +2350,8 @@ impl Engine {
                     &self.store,
                     &self.data_dir,
                     &context.folder,
-                    &context.workstream_id,
-                    &context.workstream_name,
+                    &context.channel_id,
+                    &context.channel_name,
                     context.stored_branch.as_deref(),
                     context.stored_base_branch.as_deref(),
                     context.stored_base_commit.as_deref(),
@@ -2630,7 +2369,7 @@ impl Engine {
                 Ok(None) => context,
                 Err(error) => {
                     self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                    let _ = self.finish(&context.workstream_id);
+                    let _ = self.finish(&context.channel_id);
                     self.changed();
                     return;
                 }
@@ -2640,7 +2379,7 @@ impl Engine {
         };
 
         let mut _bridge_guard: Option<BridgeGrantGuard> = None;
-        let context = if context.team_mode == TeamMode::Direct {
+        let context = if context.direct {
             match self.ensure_bridge_listener().await {
                 Ok(port) => {
                     let token = crate::link::fresh_token();
@@ -2661,7 +2400,7 @@ impl Engine {
                 }
                 Err(error) => {
                     self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                    let _ = self.finish(&context.workstream_id);
+                    let _ = self.finish(&context.channel_id);
                     self.changed();
                     return;
                 }
@@ -2670,24 +2409,11 @@ impl Engine {
             context
         };
 
-        // A Direct agent put on another model than its sessions are for starts blank with this message.
-        if context.team_mode == TeamMode::Direct && self.store.workstream(&context.workstream_id).is_ok_and(|kept| kept.left_model.is_some()) {
-            let _ = self.store.clear_sessions(&context.workstream_id);
-            held(&self.handoffs).remove(&context.workstream_id);
-            held(&self.contexts).remove(&context.workstream_id);
-        }
-        // A Direct agent reads a message that opens with `/context` without the command, and with the chat's summary.
-        let said = if context.team_mode == TeamMode::Direct { handoff::after_context_command(&request) } else { None };
-        let mut run_handoff = self.prepare_run_session(&context, said.unwrap_or(&request), !images.is_empty(), said.is_some()).await;
-        // With no chat to bring and nothing after the command, the message stays as it was written.
-        let request = match said {
-            Some(said) if run_handoff.is_some() || !said.is_empty() || !images.is_empty() => said.to_owned(),
-            _ => request,
-        };
+        let mut run_handoff = self.prepare_run_session(&context, &request, !images.is_empty()).await;
         let has_reviewer = context.team.iter().any(|agent| agent.role == Role::Reviewer);
         let mut run_base_commit: Option<String> = context.worktree.as_ref().map(|wt| wt.run_base_commit.clone());
         let mut direct_baseline: Option<FolderBaseline> =
-            if context.worktree.is_none() && context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
+            if context.worktree.is_none() && has_reviewer && context.access != Access::Read {
                 Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await)
             } else {
                 None
@@ -2710,16 +2436,15 @@ impl Engine {
                     &cancel,
                 )
                 .await;
-            original_request.push_str(&self.steered(&context.workstream_id));
+            original_request.push_str(&self.steered(&context.channel_id));
             let tasks = match turned {
                 LeadTurnResult::Cancelled => return,
                 LeadTurnResult::Delegated(tasks) => tasks,
                 LeadTurnResult::Error => {
-                    let waiting = match self.finish(&context.workstream_id) {
-                        (waiting, _) if waiting.is_empty() => return self.changed(),
-                        (waiting, true) => return self.clone().restart(context.clone(), waiting, false, steer.clone(), cancel.clone()).await,
-                        (waiting, false) => waiting,
-                    };
+                    let waiting = self.finish(&context.channel_id);
+                    if waiting.is_empty() {
+                        return self.changed();
+                    }
                     self.changed();
                     let (bodies, next_images) = split_waiting(waiting);
                     original_request = bodies.join("\n\n");
@@ -2729,19 +2454,16 @@ impl Engine {
                                 run_base_commit = Some(out.stdout.trim().to_owned());
                             }
                         }
-                    } else if context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
+                    } else if has_reviewer && context.access != Access::Read {
                         direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
                     }
-                    let (next_prompt, next_handoff) = self.followup(&context, &bodies).await;
-                    run_handoff = next_handoff;
-                    (prompt, images, rounds, completion_reviews) = (next_prompt, next_images, 0, 0);
+                    (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
                     continue;
                 }
                 LeadTurnResult::FinalAnswer(answer) => {
                     let _ = self.snapshot_team(&context).await;
-                    if context.team_mode != TeamMode::Direct
-                        && context.review_cadence == ReviewCadence::Completion
-                        && completion_reviews < context.review_rounds
+                    if !context.direct
+                        && completion_reviews < REVIEW_ROUNDS
                         && team::waiting(MessageKind::Message, &answer).is_none()
                     {
                         if let Some(reviewer) = context.team.iter().find(|agent| agent.role == Role::Reviewer) {
@@ -2765,9 +2487,9 @@ impl Engine {
                                     Ok(review) => {
                                         let verdict = team::verdict(&review);
                                         self.say(&context, &reviewer.handle, &[LEAD], MessageKind::Review, false, &review, Some(verdict));
-                                        if verdict == Verdict::Fail && completion_reviews < context.review_rounds {
+                                        if verdict == Verdict::Fail && completion_reviews < REVIEW_ROUNDS {
                                             let mut next_prompt = team::completion_rework_prompt(&review, &context.person);
-                                            let waiting = self.take_waiting(&context.workstream_id);
+                                            let waiting = self.take_waiting(&context.channel_id);
                                             if !waiting.is_empty() {
                                                 let (bodies, next_images) = split_waiting(waiting);
                                                 next_prompt = format!("{next_prompt}\n\n{}", team::followup_prompt(&bodies));
@@ -2790,16 +2512,15 @@ impl Engine {
                         // snapshot with `working: false` instead of broadcasting `working: true` then `false`.
                         self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Message, true, &answer, None, false);
                     }
-                    if !answer_waits && !self.has_waiting(&context.workstream_id) {
+                    if !answer_waits && !self.has_waiting(&context.channel_id) {
                         if let Some(wt) = &context.worktree {
                             self.finalize_run_landing(&context, wt).await;
                         }
                     }
-                    let waiting = match self.finish(&context.workstream_id) {
-                        (waiting, _) if waiting.is_empty() => return self.changed(),
-                        (waiting, true) => return self.clone().restart(context.clone(), waiting, !answer_waits, steer.clone(), cancel.clone()).await,
-                        (waiting, false) => waiting,
-                    };
+                    let waiting = self.finish(&context.channel_id);
+                    if waiting.is_empty() {
+                        return self.changed();
+                    }
                     self.changed();
                     let (bodies, next_images) = split_waiting(waiting);
                     original_request = bodies.join("\n\n");
@@ -2809,12 +2530,10 @@ impl Engine {
                                 run_base_commit = Some(out.stdout.trim().to_owned());
                             }
                         }
-                    } else if context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
+                    } else if has_reviewer && context.access != Access::Read {
                         direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
                     }
-                    let (next_prompt, next_handoff) = self.followup(&context, &bodies).await;
-                    run_handoff = next_handoff;
-                    (prompt, images, rounds, completion_reviews) = (next_prompt, next_images, 0, 0);
+                    (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
                     continue;
                 }
             };
@@ -2839,7 +2558,7 @@ impl Engine {
             // Wait for workers to finish, while waking the lead immediately if the person sends a steering message.
             while !in_flight.is_empty() {
                 // Check if a steering message arrived while the lead was mid-turn before entering select.
-                let arrived = self.take_waiting(&context.workstream_id);
+                let arrived = self.take_waiting(&context.channel_id);
                 if !arrived.is_empty() {
                     let (bodies, steer_images) = split_waiting(arrived);
                     original_request.push_str(&format!("\n\nFollow-up:\n{}", bodies.join("\n\n")));
@@ -2848,7 +2567,7 @@ impl Engine {
                     let still = unique_in_team_order(&active_handles, &context.team);
                     let steer_prompt = team::steering_prompt(&still, &finished_now, &bodies, rounds >= team::DELEGATION_ROUNDS, &context.person);
                     let turned = self.lead_turn(&context, &steer_prompt, &steer_images, None, rounds, &cancel).await;
-                    original_request.push_str(&self.steered(&context.workstream_id));
+                    original_request.push_str(&self.steered(&context.channel_id));
                     match turned {
                         LeadTurnResult::Cancelled => {
                             in_flight.shutdown().await;
@@ -2889,11 +2608,10 @@ impl Engine {
             }
 
             if completed.is_empty() {
-                let waiting = match self.finish(&context.workstream_id) {
-                    (waiting, _) if waiting.is_empty() => return self.changed(),
-                    (waiting, true) => return self.clone().restart(context.clone(), waiting, false, steer.clone(), cancel.clone()).await,
-                    (waiting, false) => waiting,
-                };
+                let waiting = self.finish(&context.channel_id);
+                if waiting.is_empty() {
+                    return self.changed();
+                }
                 let (bodies, next_images) = split_waiting(waiting);
                 original_request = bodies.join("\n\n");
                 if let Some(wt) = &context.worktree {
@@ -2902,7 +2620,7 @@ impl Engine {
                             run_base_commit = Some(out.stdout.trim().to_owned());
                         }
                     }
-                } else if context.review_cadence == ReviewCadence::Completion && has_reviewer && context.access != Access::Read {
+                } else if has_reviewer && context.access != Access::Read {
                     direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
                 }
                 (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
@@ -2910,7 +2628,7 @@ impl Engine {
             }
             completed.sort_by_key(|o| context.team.iter().position(|a| a.handle == o.handle));
             prompt = team::results_prompt(&completed, rounds >= team::DELEGATION_ROUNDS, &context.person);
-            let waiting = self.take_waiting(&context.workstream_id);
+            let waiting = self.take_waiting(&context.channel_id);
             if !waiting.is_empty() {
                 let (bodies, next_images) = split_waiting(waiting);
                 original_request.push_str(&format!("\n\nFollow-up:\n{}", bodies.join("\n\n")));
@@ -2920,8 +2638,8 @@ impl Engine {
         }
     }
 
-    /// One task of the lead's from start to end: each worker executes in an isolated worktree (`worker-N/`), runs an
-    /// optional per-worker review in lazy `reviewer/` when `ReviewCadence::PerWorker` is active, and merges back into `team/`.
+    /// One task of the lead's from start to end: each worker executes in an isolated worktree (`worker-N/`) and its
+    /// work merges back into `team/`.
     async fn task(self: &Arc<Self>, context: &Context, task: Task) -> Outcome {
         let from = LEAD;
         let handle = task.to.clone();
@@ -2939,7 +2657,7 @@ impl Engine {
                         &self.data_dir,
                         &wt.repo_root,
                         &wt.rel_prefix,
-                        &context.workstream_id,
+                        &context.channel_id,
                         &handle,
                         &wt.branch,
                         &context.copy_ignored,
@@ -2963,131 +2681,35 @@ impl Engine {
             (None, context.team_cwd.clone())
         };
 
-        let per_worker_reviewer = context
-            .team
-            .iter()
-            .find(|other| other.role == Role::Reviewer)
-            .filter(|_| agent.role == Role::Worker && context.review_cadence == ReviewCadence::PerWorker);
-
-        let mut prompt = team::task_prompt(&task.body);
-        let mut round = 1;
-        let mut sent_back: Option<String> = None;
-
-        let (mut final_report, checked, reported_to_reviewer) = loop {
-            let report = match self.turn_in(context, &cwd, agent, &prompt, &[], None).await {
-                Ok(report) => report,
-                Err(error) => {
-                    self.say(context, &handle, &[from], MessageKind::Error, false, &error, None);
-                    return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
-                }
-            };
-            // A worker asking the lead a question goes straight back to the lead without going through the reviewer or merging.
-            if agent.role == Role::Worker && team::asks_lead(&report) {
-                if seat_dir.is_some() {
-                    let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
-                }
-                self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
-                return Outcome { handle, report: Ok(report), checked: Checked::AskedLead };
+        let mut final_report = match self.turn_in(context, &cwd, agent, &team::task_prompt(&task.body), &[], None).await {
+            Ok(report) => report,
+            Err(error) => {
+                self.say(context, &handle, &[from], MessageKind::Error, false, &error, None);
+                return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
             }
-            // A worker who says the task itself has to change goes straight back to the lead (carrying the prior review).
-            if agent.role == Role::Worker && team::blocked(&report) && per_worker_reviewer.is_some() {
-                if seat_dir.is_some() {
-                    let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
-                }
-                self.say(context, &handle, &[from], MessageKind::Report, false, &report, None);
-                let checked = match sent_back.take() {
-                    Some(review) => Checked::Reviewed(Verdict::Fail, review, round - 1),
-                    None => Checked::NotAsked,
-                };
-                return Outcome { handle, report: Ok(report), checked };
-            }
-            let Some(reviewer) = per_worker_reviewer else {
-                break (report, Checked::NotAsked, false);
-            };
-            self.say(context, &handle, &[reviewer.handle.as_str()], MessageKind::Report, false, &report, None);
-            let rev_result = if let (Some(wt), Some(w_dir)) = (&context.worktree, &seat_dir) {
-                let worker_ref = worktrees::seat_ref(&context.workstream_id, &handle);
-                if let Err(error) = worktrees::snapshot_seat(
-                    self.paths(),
-                    w_dir,
-                    Some(&worker_ref),
-                    &format!("umbratic: {handle} work"),
-                    &context.copy_ignored,
-                )
-                .await
-                {
-                    let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
-                    self.say(context, &reviewer.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
-                    return Outcome { handle, report: Ok(report), checked: Checked::Unavailable };
-                }
-                let reviewer_lock = self.reviewer_lock(&context.workstream_id);
-                let _reviewer_guard = reviewer_lock.lock().await;
-                let rev_dir = {
-                    let repo_lock = self.repo_lock(&wt.repo_root);
-                    let _repo = repo_lock.lock().await;
-                    worktrees::prepare_reviewer_worktree(
-                        self.paths(),
-                        &self.data_dir,
-                        &wt.repo_root,
-                        &wt.rel_prefix,
-                        &context.workstream_id,
-                        &worker_ref,
-                        &context.copy_ignored,
-                    )
-                    .await
-                };
-                match rev_dir {
-                    Ok(dir) => {
-                        let rev_cwd = wt.seat_cwd(&dir);
-                        self.turn_in(context, &rev_cwd, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[], None).await
-                    }
-                    Err(error) => Err(error),
-                }
-            } else {
-                self.turn_in(context, &context.team_cwd, reviewer, &team::review_prompt(&handle, &task.body, &report, round), &[], None).await
-            };
-            let review = match rev_result {
-                Ok(review) => review,
-                Err(error) => {
-                    if seat_dir.is_some() {
-                        let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
-                    }
-                    self.say(context, &reviewer.handle, &[handle.as_str()], MessageKind::Error, false, &error, None);
-                    return Outcome { handle, report: Ok(report), checked: Checked::Unavailable };
-                }
-            };
-            let verdict = team::verdict(&review);
-            self.say(context, &reviewer.handle, &[handle.as_str()], MessageKind::Review, false, &review, Some(verdict));
-            if verdict == Verdict::Pass {
-                break (report, Checked::Reviewed(Verdict::Pass, review, round), true);
-            }
-            if round >= context.review_rounds {
-                if seat_dir.is_some() {
-                    let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
-                }
-                return Outcome { handle, report: Ok(report), checked: Checked::Reviewed(Verdict::Fail, review, round) };
-            }
-            if seat_dir.is_some() {
-                let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
-            }
-            prompt = team::rework_prompt(&review);
-            sent_back = Some(review);
-            round += 1;
         };
+        // A worker asking the lead a question goes straight back to the lead without merging.
+        if agent.role == Role::Worker && team::asks_lead(&final_report) {
+            if seat_dir.is_some() {
+                let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Dirty, None);
+            }
+            self.say(context, &handle, &[from], MessageKind::Report, false, &final_report, None);
+            return Outcome { handle, report: Ok(final_report), checked: Checked::AskedLead };
+        }
 
         if let (Some(wt), Some(w_dir)) = (&context.worktree, &seat_dir) {
-            let worker_ref = worktrees::seat_ref(&context.workstream_id, &handle);
+            let worker_ref = worktrees::seat_ref(&context.channel_id, &handle);
             let snapshot_msg = format!("umbratic: {handle} work");
             let snap_res = worktrees::snapshot_seat(self.paths(), w_dir, Some(&worker_ref), &snapshot_msg, &context.copy_ignored).await;
             if let Err(err) = snap_res {
-                let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Dirty, None);
                 final_report.push_str(&format!("\n\n[Note: Umbratic could not snapshot changes from {handle}: {err}]"));
             } else {
                 for attempt in 0..=2 {
                     let merge_res = {
-                        let merge_lock = self.merge_lock(&context.workstream_id);
+                        let merge_lock = self.merge_lock(&context.channel_id);
                         let _merge = merge_lock.lock().await;
-                        let lead_turn = held(&self.turns).entry((context.workstream_id.clone(), LEAD.to_owned())).or_default().clone();
+                        let lead_turn = held(&self.turns).entry((context.channel_id.clone(), LEAD.to_owned())).or_default().clone();
                         let _lead = lead_turn.lock().await;
                         worktrees::merge_worker_into_team(
                             self.paths(),
@@ -3102,15 +2724,15 @@ impl Engine {
                     };
                     match merge_res {
                         Ok(MergeOutcome::NoChanges) => {
-                            let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Clean, None);
+                            let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Clean, None);
                             break;
                         }
                         Ok(MergeOutcome::Merged { head }) => {
-                            let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Clean, Some(&head));
+                            let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Clean, Some(&head));
                             break;
                         }
                         Ok(MergeOutcome::Conflict { files }) => {
-                            let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                            let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Dirty, None);
                             if attempt < 2 {
                                 let conflict_prompt = team::conflict_prompt(&files);
                                 match self.turn_in(context, &cwd, agent, &conflict_prompt, &[], None).await {
@@ -3146,7 +2768,7 @@ impl Engine {
                             }
                         }
                         Err(err) => {
-                            let _ = self.store.set_seat_state(&context.workstream_id, &handle, SeatState::Dirty, None);
+                            let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Dirty, None);
                             final_report.push_str(&format!("\n\n[Note: Could not integrate changes from {handle}: {err}]"));
                             break;
                         }
@@ -3154,23 +2776,19 @@ impl Engine {
                 }
             }
         }
-        if !reported_to_reviewer {
-            self.say(context, &handle, &[from], MessageKind::Report, false, &final_report, None);
-        }
-        Outcome { handle, report: Ok(final_report), checked }
+        self.say(context, &handle, &[from], MessageKind::Report, false, &final_report, None);
+        Outcome { handle, report: Ok(final_report), checked: Checked::NotAsked }
     }
 
-    /// Compacts the lead's saved CLI session for a workstream and updates live context usage.
-    async fn compact_workstream(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<ContextUsage> {
+    /// Compacts the lead's saved CLI session for a channel and updates live context usage.
+    async fn compact_channel(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<ContextUsage> {
         if held(&self.runs).contains_key(id) {
             return Err("Wait for the team to finish before compacting.".to_owned());
         }
-        let stored = self.store.workstream(id)?;
-        let folder = self.store.folder(&stored.folder_id)?;
-        let settings = self.settings()?;
-        let team_agents = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name);
-        let lead = team_agents[0].clone();
-        let Some((session, _)) = self.store.session(id, LEAD, lead.provider)?.filter(|_| stored.left_model.is_none()) else {
+        let stored = self.store.channel(id)?;
+        let team = self.team_now(&stored);
+        let lead = team.agents[0].clone();
+        let Some((session, _)) = self.store.session(id, LEAD, lead.provider)? else {
             return Err("There is no active lead session to compact yet.".to_owned());
         };
 
@@ -3200,7 +2818,7 @@ impl Engine {
 
         struct CompactingGuard<'a> {
             engine: &'a Engine,
-            workstream_id: String,
+            channel_id: String,
             active: bool,
         }
         impl Drop for CompactingGuard<'_> {
@@ -3210,17 +2828,17 @@ impl Engine {
                 }
                 let updated = {
                     let mut map = held(&self.engine.contexts);
-                    map.get_mut(&self.workstream_id).map(|entry| {
+                    map.get_mut(&self.channel_id).map(|entry| {
                         entry.usage.compacting = false;
                         entry.usage.clone()
                     })
                 };
                 if let Some(usage) = updated {
-                    self.engine.emit_context(&self.workstream_id, &usage);
+                    self.engine.emit_context(&self.channel_id, &usage);
                 }
             }
         }
-        let mut guard = CompactingGuard { engine: self, workstream_id: id.to_owned(), active: true };
+        let mut guard = CompactingGuard { engine: self, channel_id: id.to_owned(), active: true };
 
         let one_at_a_time = held(&self.turns).entry((id.to_owned(), LEAD.to_owned())).or_default().clone();
         let _turn = one_at_a_time.lock().await;
@@ -3231,16 +2849,15 @@ impl Engine {
             provider.id == lead.provider && crate::model::listed(&provider.models, &lead.model).is_some_and(|model| model.efforts.contains(&lead.effort))
         };
         let effort = if held(&self.providers).iter().any(takes) { lead.effort.as_str() } else { DEFAULT };
-        let compact_cwd = if settings.worktrees && stored.team.resolved_mode() != TeamMode::Direct {
-            worktrees::existing_team_cwd(paths, &self.data_dir, Path::new(&folder.path), id)
-                .await
-                .unwrap_or_else(|| PathBuf::from(&folder.path))
+        let folder = self.folder_of(&stored);
+        let compact_cwd = if Self::isolated(&stored) {
+            worktrees::existing_team_cwd(paths, &self.data_dir, &folder, id).await.unwrap_or(folder)
         } else {
-            PathBuf::from(&folder.path)
+            folder
         };
-        let reply = providers::compact(paths, lead.provider, &lead.model, effort, stored.team.access, &compact_cwd, &session).await?;
+        let reply = providers::compact(paths, lead.provider, &lead.model, effort, team.access, &compact_cwd, &session).await?;
 
-        let roster = team::roster(&lead, &team_agents, settings.review_cadence);
+        let roster = team::roster(&lead, &team.agents);
         if let Some(handoff) = reply.handoff {
             self.store.set_session(id, LEAD, lead.provider, None, "")?;
             held(&self.handoffs).insert(id.to_owned(), handoff);
@@ -3276,17 +2893,20 @@ impl Engine {
         Ok(updated)
     }
 
-    /// Clears every agent's saved CLI session in a workstream so the next turn starts cleanly with an empty context.
-    fn new_session(&self, id: &str) -> Answer<ContextUsage> {
+    /// Starts a new session: a channel's agents start their next turns with an empty context, and a DM goes on in a
+    /// new chat with its model, in its folder and workspace.
+    fn new_session(&self, id: &str) -> Answer<Channel> {
+        let stored = self.store.channel(id)?;
+        if stored.kind == ChannelKind::Dm {
+            return self.new_chat(id);
+        }
         if held(&self.runs).contains_key(id) {
             return Err("Stop the team before starting a new session.".to_owned());
         }
         if held(&self.contexts).get(id).is_some_and(|entry| entry.usage.compacting) {
             return Err("Wait for compaction to finish before starting a new session.".to_owned());
         }
-        let stored = self.store.workstream(id)?;
-        let settings = self.settings()?;
-        let lead = agents(&self.seated(&stored.team, settings.max_workers), providers::agent_name).remove(0);
+        let lead = self.team_now(&stored).agents.remove(0);
         self.store.clear_sessions(id)?;
         self.store.clear_handoff(id)?;
         self.store.set_session_boundary(id, self.store.newest(id)?)?;
@@ -3294,10 +2914,10 @@ impl Engine {
         let usage = ContextUsage { used: 0, window: self.context_window(lead.provider, &lead.model), cached: 0, compacting: false, has_session: false };
         held(&self.contexts).insert(id.to_owned(), KeptContext { provider: lead.provider, model: lead.model, usage: usage.clone() });
         self.emit_context(id, &usage);
-        Ok(usage)
+        self.single_channel(id)
     }
 
-    /// One turn of one agent inside the workstream's `team/` folder (or project folder when non-isolated).
+    /// One turn of one agent inside the channel's `team/` folder (or project folder when non-isolated).
     async fn turn(self: &Arc<Self>, context: &Context, agent: &Agent, prompt: &str, images: &[MessageImage], handoff: Option<(&str, bool)>) -> Answer<String> {
         self.turn_in(context, &context.team_cwd, agent, prompt, images, handoff).await
     }
@@ -3312,18 +2932,18 @@ impl Engine {
         images: &[MessageImage],
         handoff: Option<(&str, bool)>,
     ) -> Answer<String> {
-        let key = (context.workstream_id.clone(), agent.handle.clone());
+        let key = (context.channel_id.clone(), agent.handle.clone());
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
-        let _working = Working::start(self, &context.workstream_id, &agent.handle);
+        let _working = Working::start(self, &context.channel_id, &agent.handle);
         // The lead's CLI may read what the person writes while this turn runs.
         let live = (agent.handle == LEAD && Steering::takes(agent.provider)).then(|| Live::start(self, context));
         let steering = live.as_ref().map(|live| live.steering.as_ref());
         let (session, told) =
-            self.store.session(&context.workstream_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
+            self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
         // If a prior compaction produced a handoff summary for the lead, fold it into the first turn of the fresh session.
         let pending_handoff = if agent.handle == LEAD && session.is_none() {
-            held(&self.handoffs).remove(&context.workstream_id)
+            held(&self.handoffs).remove(&context.channel_id)
         } else {
             None
         };
@@ -3335,7 +2955,7 @@ impl Engine {
         let prompt = prompt_with_handoff.as_deref().unwrap_or(prompt);
         // A session that goes on after its team changed, or from before what it was told was kept, hears the team
         // as it is now, once: its brief named the team as it was.
-        let roster = team::roster(agent, &context.team, context.review_cadence);
+        let roster = team::roster(agent, &context.team);
         let retold = (!roster.is_empty() && told.as_deref() != Some(roster.as_str())).then(|| format!("{roster}\n\n{prompt}"));
         let retold = retold.as_deref();
         // An effort the seat's model does not take, because the model was changed since, is left to the model.
@@ -3343,13 +2963,16 @@ impl Engine {
             provider.id == agent.provider && crate::model::listed(&provider.models, &agent.model).is_some_and(|model| model.efforts.contains(&agent.effort))
         };
         let effort = if held(&self.providers).iter().any(takes) { agent.effort.as_str() } else { DEFAULT };
+        // Fast mode only on a model its CLI lists one for.
+        let has_fast = |provider: &Provider| provider.id == agent.provider && crate::model::listed(&provider.models, &agent.model).is_some_and(|model| model.fast);
+        let fast = agent.fast && held(&self.providers).iter().any(has_fast);
         let told = AtomicBool::new(false);
         let told = &told;
         // What the agent does in this turn goes in its log after the message that is the newest now, all of it
         // together, whatever else arrives while it works.
-        let after = self.store.newest(&context.workstream_id)?;
+        let after = self.store.newest(&context.channel_id)?;
         let browser = context.browser.active_for(agent.provider);
-        let bridge_env = if agent.handle == LEAD && context.team_mode == TeamMode::Direct {
+        let bridge_env = if agent.handle == LEAD && context.direct {
             context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str() })
         } else {
             None
@@ -3368,7 +2991,7 @@ impl Engine {
                 self.sync_bridge_provider(agent.provider).await;
             }
         }
-        let connected_providers: Vec<&'static str> = if context.team_mode == TeamMode::Direct {
+        let connected_providers: Vec<&'static str> = if context.direct {
             held(&self.providers)
                 .iter()
                 .filter(|provider| provider.installed && provider.signed_in)
@@ -3384,10 +3007,10 @@ impl Engine {
             let prompt = match session {
                 Some(_) => retold.unwrap_or(prompt),
                 None => {
-                    let brief_text = if context.team_mode == TeamMode::Direct {
+                    let brief_text = if context.direct {
                         team::direct_brief(&cwd.display().to_string(), &context.person, connected_slice)
                     } else {
-                        team::brief(agent, &context.team, &cwd.display().to_string(), &context.person, context.review_cadence, context.worktree.is_some())
+                        team::brief(agent, &context.team, &cwd.display().to_string(), &context.person, context.worktree.is_some())
                     };
                     briefed = format!("{brief_text}\n\n{prompt}");
                     &briefed
@@ -3397,6 +3020,7 @@ impl Engine {
                 provider: agent.provider,
                 model: &agent.model,
                 effort,
+                fast,
                 access: context.access,
                 folder: cwd,
                 session: session.as_deref(),
@@ -3406,16 +3030,16 @@ impl Engine {
                 browser_mcp_config: browser_mcp_ref,
                 bridge: bridge_env,
                 live: steering,
-                teammates: agent.handle == LEAD && context.team_mode != TeamMode::Direct && context.team.iter().any(|other| other.role == Role::Worker),
+                teammates: agent.handle == LEAD && !context.direct && context.team.iter().any(|other| other.role == Role::Worker),
             };
             let heard = |heard| match heard {
-                Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
+                Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
                 Heard::Did(batch) => {
                     // What a team's lead writes to the person as it works is a message in the chat, there as it is
                     // written, and no step of the lead's log. A Direct agent's work is in the chat already.
                     let to_person = |did: &providers::Did| {
                         agent.handle == LEAD
-                            && context.team_mode != TeamMode::Direct
+                            && !context.direct
                             && did.kind == crate::model::StepKind::Text
                             && team::to_person(&did.body, &context.person)
                     };
@@ -3423,8 +3047,8 @@ impl Engine {
                     for said in &said {
                         self.say(context, LEAD, &[USER], MessageKind::Message, true, &said.body, None);
                     }
-                    // A workstream removed while its team worked has nowhere to keep this.
-                    if let Ok(steps) = self.store.add_steps_batch(&context.workstream_id, &context.run_id, &agent.handle, after, batch) {
+                    // A channel removed while its team worked has nowhere to keep this.
+                    if let Ok(steps) = self.store.add_steps_batch(&context.channel_id, &context.run_id, &agent.handle, after, batch) {
                         for step in &steps {
                             self.emit_step(step);
                         }
@@ -3436,20 +3060,16 @@ impl Engine {
                 }
                 Heard::Usage(usage) => {
                     if agent.handle == LEAD {
-                        self.record_lead_usage(&context.workstream_id, agent, usage);
+                        self.record_lead_usage(&context.channel_id, agent, usage);
                     }
                 }
             };
             providers::run(self.paths(), turn, heard).await
         };
-        let mut began = session.is_none();
         let reply = match attempt(session.clone()).await {
             // A session the CLI no longer has cannot be continued: the agent starts a new one. If that fails too,
             // the first failure is the one to report.
-            Err(error) if session.is_some() => {
-                began = true;
-                attempt(None).await.map_err(|_| error)
-            }
+            Err(error) if session.is_some() => attempt(None).await.map_err(|_| error),
             reply => reply,
         };
         // A CLI that did not say its limits as the turn went is asked for them.
@@ -3460,7 +3080,7 @@ impl Engine {
             Ok(reply) => reply,
             Err(error) => {
                 if let Some(summary) = pending_handoff {
-                    held(&self.handoffs).insert(context.workstream_id.clone(), summary);
+                    held(&self.handoffs).insert(context.channel_id.clone(), summary);
                 }
                 if providers::is_auth_error(&error) {
                     let engine = self.clone();
@@ -3478,18 +3098,13 @@ impl Engine {
                 return Err(error);
             }
         };
-        let last_seq = self.store.newest(&context.workstream_id).unwrap_or(0);
-        self.store.set_session_with_seq(&context.workstream_id, &agent.handle, agent.provider, reply.session.as_deref(), &roster, last_seq)?;
-        // Where the lead's session began is kept: the chat before it is what `/context` brings.
-        if agent.handle == LEAD && began && reply.session.is_some() {
-            let since = self.store.last_reply_seq(&context.workstream_id, after).unwrap_or(0);
-            let _ = self.store.set_session_since(&context.workstream_id, LEAD, agent.provider, since);
-        }
+        let last_seq = self.store.newest(&context.channel_id).unwrap_or(0);
+        self.store.set_session_with_seq(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &roster, last_seq)?;
         if agent.handle == LEAD && reply.session.is_some() {
             let fallback_window = self.context_window(agent.provider, &agent.model);
             let updated = {
                 let mut map = held(&self.contexts);
-                let entry = map.entry(context.workstream_id.clone()).or_insert_with(|| KeptContext {
+                let entry = map.entry(context.channel_id.clone()).or_insert_with(|| KeptContext {
                     provider: agent.provider,
                     model: agent.model.clone(),
                     usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: false },
@@ -3502,25 +3117,25 @@ impl Engine {
                 }
             };
             if let Some(usage) = updated {
-                self.emit_context(&context.workstream_id, &usage);
+                self.emit_context(&context.channel_id, &usage);
             }
         }
         Ok(reply.text)
     }
 
     /// Shows what an agent is doing, or with no note that it is done.
-    fn doing(&self, workstream_id: &str, handle: &str, note: Option<String>) {
-        self.doing_as(workstream_id, handle, note, None);
+    fn doing(&self, channel_id: &str, handle: &str, note: Option<String>) {
+        self.doing_as(channel_id, handle, note, None);
     }
 
     /// Shows what an agent is doing and, for one without a seat on the team, who it is. Once said, who it is stays
     /// with what it does next.
-    fn doing_as(&self, workstream_id: &str, handle: &str, note: Option<String>, author: Option<Author>) {
+    fn doing_as(&self, channel_id: &str, handle: &str, note: Option<String>, author: Option<Author>) {
         let mut now =
-            Activity { workstream_id: workstream_id.to_owned(), handle: handle.to_owned(), working: note.is_some(), note: note.unwrap_or_default(), author };
+            Activity { channel_id: channel_id.to_owned(), handle: handle.to_owned(), working: note.is_some(), note: note.unwrap_or_default(), author };
         {
             let mut activity = held(&self.activity);
-            if let Some(at) = activity.iter().position(|doing| doing.workstream_id == now.workstream_id && doing.handle == now.handle) {
+            if let Some(at) = activity.iter().position(|doing| doing.channel_id == now.channel_id && doing.handle == now.handle) {
                 if now.working && activity[at].note == now.note {
                     return;
                 }
@@ -3534,7 +3149,7 @@ impl Engine {
         self.emit("activity", &now);
     }
 
-    /// Keeps a message and shows it. A reply to the person also changes the workstream's unread count.
+    /// Keeps a message and shows it. A reply to the person also changes the channel's unread count.
     #[allow(clippy::too_many_arguments)]
     fn say(&self, context: &Context, from: &str, to: &[&str], kind: MessageKind, main: bool, body: &str, verdict: Option<Verdict>) {
         self.say_with_snapshot(context, from, to, kind, main, body, verdict, true);
@@ -3553,7 +3168,7 @@ impl Engine {
         broadcast_snapshot: bool,
     ) {
         let draft = Draft {
-            workstream_id: &context.workstream_id,
+            channel_id: &context.channel_id,
             run_id: &context.run_id,
             from,
             to: to.iter().map(|handle| (*handle).to_owned()).collect(),
@@ -3564,11 +3179,11 @@ impl Engine {
             verdict,
             author: context.agent(from).map(Author::from),
         };
-        // A workstream removed while its team worked has nowhere to keep this.
+        // A channel removed while its team worked has nowhere to keep this.
         if let Ok(message) = self.store.post(draft) {
             if main && from == LEAD {
                 if let Some(lead) = context.team.first() {
-                    let _ = self.store.touch_session_last_seq(&context.workstream_id, LEAD, lead.provider, message.seq);
+                    let _ = self.store.touch_session_last_seq(&context.channel_id, LEAD, lead.provider, message.seq);
                 }
             }
             self.emit("message", &message);
@@ -3588,7 +3203,7 @@ impl Engine {
         author: Option<Author>,
     ) {
         let draft = Draft {
-            workstream_id: &context.workstream_id,
+            channel_id: &context.channel_id,
             run_id: &context.run_id,
             from,
             to: to.iter().map(|handle| (*handle).to_owned()).collect(),
@@ -3881,6 +3496,8 @@ impl Engine {
                 provider: provider_id,
                 model,
                 effort: DEFAULT.to_owned(),
+                fast: false,
+                auto: false,
             };
             planned.push((agent, spec));
         }
@@ -3900,14 +3517,14 @@ impl Engine {
 
     /// One turn of a subagent, with what it does kept in its log. It ends when the run is stopped.
     async fn subagent_turn(&self, context: &Context, agent: &Agent, turn: Turn<'_>, cancel: &Notify) -> Answer<providers::Reply> {
-        let after = self.store.newest(&context.workstream_id).unwrap_or(0);
+        let after = self.store.newest(&context.channel_id).unwrap_or(0);
         tokio::select! {
             biased;
             _ = cancel.notified() => Err("Stopped before finishing.".to_owned()),
             outcome = providers::run(self.paths(), turn, |heard| match heard {
-                Heard::Doing(note) => self.doing(&context.workstream_id, &agent.handle, Some(note)),
+                Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
                 Heard::Did(batch) => {
-                    if let Ok(steps) = self.store.add_steps_batch(&context.workstream_id, &context.run_id, &agent.handle, after, batch) {
+                    if let Ok(steps) = self.store.add_steps_batch(&context.channel_id, &context.run_id, &agent.handle, after, batch) {
                         for step in &steps {
                             self.emit_step(step);
                         }
@@ -3971,21 +3588,21 @@ impl Engine {
 
         let _doing_guard = DoingGuard {
             engine: &self,
-            ws_id: &context.workstream_id,
+            ws_id: &context.channel_id,
             handle: &agent.handle,
         };
         // It can be written to from before it is shown at work, so whoever sees it working can already write to it.
-        if let Some(run) = held(&self.runs).get_mut(&context.workstream_id).filter(|run| run.id == context.run_id) {
+        if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
             run.asked.insert(agent.handle.clone(), Vec::new());
         }
         let _asked_guard = AskedGuard {
             engine: &self,
-            ws_id: &context.workstream_id,
+            ws_id: &context.channel_id,
             run_id: &context.run_id,
             handle: &agent.handle,
         };
         let starting_note = label.as_ref().map(|label| format!("Working on {label}…")).unwrap_or_default();
-        self.doing_as(&context.workstream_id, &agent.handle, Some(starting_note), Some(Author::from(&agent)));
+        self.doing_as(&context.channel_id, &agent.handle, Some(starting_note), Some(Author::from(&agent)));
 
         let access = if spec.read_only { Access::Read } else { context.access };
         // It works where the agent that started it does: in the folder itself.
@@ -4016,6 +3633,7 @@ impl Engine {
             provider: agent.provider,
             model: &agent.model,
             effort: &agent.effort,
+            fast: false,
             access,
             folder: cwd,
             session: None,
@@ -4027,7 +3645,7 @@ impl Engine {
             live: None,
             teammates: false,
         };
-        if !held(&self.runs).contains_key(&context.workstream_id) {
+        if !held(&self.runs).contains_key(&context.channel_id) {
             let error = "Stopped before finishing.".to_owned();
             self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
             return SubagentOutcome::err(&agent, label.as_deref(), &error);
@@ -4061,7 +3679,7 @@ impl Engine {
         // What the person wrote to it meanwhile is its next turn, in the same session, until there is no more: its
         // report to the lead says what was asked of it and what it did about it.
         loop {
-            let written = self.asked(&context.workstream_id, &context.run_id, &agent.handle);
+            let written = self.asked(&context.channel_id, &context.run_id, &agent.handle);
             if written.is_empty() {
                 break;
             }
@@ -4131,8 +3749,8 @@ fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<St
 }
 
 /// What the person wrote, ready to be kept. It is the lead they write to.
-fn written<'a>(workstream_id: &'a str, run_id: &'a str, body: &'a str, images: Vec<MessageImage>) -> Draft<'a> {
-    Draft { workstream_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, images, verdict: None, author: None }
+fn written<'a>(channel_id: &'a str, run_id: &'a str, body: &'a str, images: Vec<MessageImage>) -> Draft<'a> {
+    Draft { channel_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, images, verdict: None, author: None }
 }
 
 fn unique_in_team_order(handles: &[String], team: &[Agent]) -> Vec<String> {
@@ -4170,7 +3788,7 @@ fn split_waiting(waiting: Vec<(String, Vec<MessageImage>)>) -> (Vec<String>, Vec
 /// and never read is what the lead reads next.
 struct Live<'a> {
     engine: &'a Engine,
-    workstream_id: &'a str,
+    channel_id: &'a str,
     run_id: &'a str,
     steering: Arc<Steering>,
 }
@@ -4178,10 +3796,10 @@ struct Live<'a> {
 impl<'a> Live<'a> {
     fn start(engine: &'a Engine, context: &'a Context) -> Self {
         let steering = Arc::new(Steering::default());
-        if let Some(run) = held(&engine.runs).get_mut(&context.workstream_id).filter(|run| run.id == context.run_id) {
+        if let Some(run) = held(&engine.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
             run.live = Some(steering.clone());
         }
-        Live { engine, workstream_id: &context.workstream_id, run_id: &context.run_id, steering }
+        Live { engine, channel_id: &context.channel_id, run_id: &context.run_id, steering }
     }
 }
 
@@ -4189,7 +3807,7 @@ impl Drop for Live<'_> {
     fn drop(&mut self) {
         let (unread, read) = self.steering.end();
         let mut runs = held(&self.engine.runs);
-        let Some(run) = runs.get_mut(self.workstream_id).filter(|run| run.id == self.run_id) else { return };
+        let Some(run) = runs.get_mut(self.channel_id).filter(|run| run.id == self.run_id) else { return };
         run.live = None;
         run.steered.extend(read);
         if !unread.is_empty() {
@@ -4200,20 +3818,20 @@ impl Drop for Live<'_> {
 
 struct Working<'a> {
     engine: &'a Engine,
-    workstream_id: &'a str,
+    channel_id: &'a str,
     handle: &'a str,
 }
 
 impl<'a> Working<'a> {
-    fn start(engine: &'a Engine, workstream_id: &'a str, handle: &'a str) -> Working<'a> {
-        engine.doing(workstream_id, handle, Some("Starting".to_owned()));
-        Working { engine, workstream_id, handle }
+    fn start(engine: &'a Engine, channel_id: &'a str, handle: &'a str) -> Working<'a> {
+        engine.doing(channel_id, handle, Some("Starting".to_owned()));
+        Working { engine, channel_id, handle }
     }
 }
 
 impl Drop for Working<'_> {
     fn drop(&mut self) {
-        self.engine.doing(self.workstream_id, self.handle, None);
+        self.engine.doing(self.channel_id, self.handle, None);
     }
 }
 
@@ -4624,7 +4242,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, SignInSignal, MAX_FILE_BYTES};
-    use crate::model::{Access, Extensions, ProviderId, Skill, TeamChoice, DEFAULT};
+    use crate::model::{Extensions, ProviderId, Skill, DEFAULT};
     use crate::providers::extensions;
     use crate::store::random_id;
 
@@ -4788,146 +4406,213 @@ mod tests {
         assert_eq!(res["skills"][0]["name"], "preloaded-skill");
     }
 
-    #[tokio::test]
-    async fn workstreams_create_and_set_team_emit_single_snapshot() {
+    /// Starts an engine on a fresh data folder, with a project folder beside it.
+    async fn started() -> (tempfile::TempDir, std::path::PathBuf, std::sync::Arc<Engine>) {
         let scratch = tempfile::tempdir().unwrap();
-        let data = scratch.path().join("data");
         let project = scratch.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&data, false).unwrap();
+        let engine = Engine::start(&scratch.path().join("data"), false).unwrap();
         engine.ready().await;
+        (scratch, project, engine)
+    }
 
-        engine.call("folders.add", &json!({"path": project})).await.unwrap();
-        let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        let folder_id = snap["folders"][0]["id"].as_str().unwrap().to_owned();
-        let mut events = engine.events();
+    async fn channel_in(engine: &std::sync::Arc<Engine>, folder: &std::path::Path) -> String {
+        let created = engine.call("channels.create", &json!({"name": "general", "folder": folder})).await.unwrap();
+        created["id"].as_str().unwrap().to_owned()
+    }
 
-        let created = engine.call("workstreams.create", &json!({"folderId": folder_id, "name": "Second"})).await.unwrap();
-        let ev1: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
-        assert_eq!(ev1["event"], "snapshot");
-        assert!(events.try_recv().is_err(), "workstreams.create should emit only one snapshot event");
-        assert!(ev1["data"]["workstreams"].as_array().unwrap().contains(&created));
-
-        let id = created["id"].as_str().unwrap();
-        let team = json!({
-            "lead": {"provider": "claude", "model": "default", "effort": "default"},
-            "workers": [{"provider": "claude", "model": "default", "effort": "default"}],
-            "reviewer": null,
-            "access": "read",
-            "auto": null,
-        });
-        let updated = engine.call("workstreams.setTeam", &json!({"id": id, "team": team})).await.unwrap();
-        let ev2: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
-        assert_eq!(ev2["event"], "workstream");
-        assert!(events.try_recv().is_err(), "workstreams.setTeam should emit only one workstream event");
-        assert_eq!(ev2["data"], updated);
-
-        let next_settings = engine.call("settings.set", &json!({"theme": "dark"})).await.unwrap();
-        let ev3: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
-        assert_eq!(ev3["event"], "settings");
-        assert!(events.try_recv().is_err(), "settings.set should emit only one settings event");
-        assert_eq!(ev3["data"], next_settings);
+    fn run(cancel: std::sync::Arc<tokio::sync::Notify>, steer: std::sync::Arc<tokio::sync::Notify>) -> super::Run {
+        super::Run {
+            id: "r1".to_owned(),
+            task: tokio::spawn(async {}),
+            waiting: Vec::new(),
+            live: None,
+            steered: Vec::new(),
+            asked: Default::default(),
+            steer,
+            cancel,
+        }
     }
 
     #[tokio::test]
-    async fn custom_starts_with_one_worker_until_customized_and_handles_legacy_teams() {
-        let scratch = tempfile::tempdir().unwrap();
-        let data = scratch.path().join("data");
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&data, false).unwrap();
-        engine.ready().await;
+    async fn channels_are_made_in_a_folder_or_a_scratch_one() {
+        let (scratch, project, engine) = started().await;
+        let mut events = engine.events();
 
-        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let created = engine.call("channels.create", &json!({"name": "general", "folder": project})).await.unwrap();
+        let ev: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["event"], "snapshot");
+        assert!(events.try_recv().is_err(), "channels.create should emit only one snapshot event");
+        assert!(ev["data"]["channels"].as_array().unwrap().contains(&created));
+        assert_eq!(created["kind"], "channel");
+        assert_eq!(created["folder"], project.display().to_string());
+        assert_eq!(created["model"], Value::Null);
+        assert!(!scratch.path().join("data/scratch").join(created["id"].as_str().unwrap()).exists());
+
+        let loose = engine.call("channels.create", &json!({"name": "ideas"})).await.unwrap();
+        let id = loose["id"].as_str().unwrap();
+        assert_eq!(loose["folder"], Value::Null);
+        let own = scratch.path().join("data/scratch").join(id);
+        assert!(own.is_dir());
+
+        // The snapshot has one team for every channel, the person's or the engine's choice.
         let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
-        // Fresh Auto workstream has no saved custom seats yet.
-        assert!(snap["workstreams"][0]["team"]["saved"].is_null());
+        assert_eq!(snap["channels"].as_array().unwrap().len(), 2);
+        let agents = snap["team"]["agents"].as_array().unwrap();
+        assert_eq!(agents.iter().map(|agent| agent["handle"].as_str().unwrap()).collect::<Vec<_>>(), ["lead", "worker-1", "reviewer"]);
+        assert!(agents.iter().all(|agent| agent["auto"] == true && agent["fast"] == false));
+        assert_eq!(snap["team"]["access"], "auto");
 
-        // Simulate a legacy pre-`customized` automatic workstream stored with 2 default workers.
-        let legacy = TeamChoice {
-            lead: crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
-            workers: vec![
-                crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
-                crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
-            ],
-            reviewer: Some(crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() }),
-            access: Access::Auto,
-            mode: None,
-            auto: Some(crate::model::Auto::default()),
-            customized: false,
-        };
-        engine.store.set_team(&id, &legacy).unwrap();
+        // A channel's scratch folder goes with it.
+        engine.call("channels.remove", &json!({"id": id})).await.unwrap();
+        assert!(!own.exists());
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        assert_eq!(snap["channels"].as_array().unwrap().len(), 1);
+    }
 
-        let worker_count = |ws: &Value| ws["team"]["agents"].as_array().unwrap().iter().filter(|a| a["role"] == "worker").count();
+    #[tokio::test]
+    async fn a_channel_moves_only_to_a_folder_on_this_computer() {
+        let (scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-1"), "").unwrap();
 
-        // First switch Auto -> Custom starts with 1 worker even for legacy uncustomized teams.
-        let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
-        let first_custom = engine
-            .call(
-                "workstreams.setTeam",
-                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy, dummy, dummy], "reviewer": dummy, "access": "auto", "auto": null}}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(worker_count(&first_custom), 1);
+        let missing = scratch.path().join("nowhere");
+        let error = engine.call("channels.setFolder", &json!({"id": id, "folder": missing})).await.unwrap_err();
+        assert_eq!(error, format!("{} is not a folder on this computer.", missing.display()));
+        assert!(engine.call("channels.setFolder", &json!({"id": id, "folder": "relative/path"})).await.is_err());
+        let file = scratch.path().join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(engine.call("channels.setFolder", &json!({"id": id, "folder": file})).await.is_err());
+        assert!(engine.store.has_session(&id, crate::model::LEAD, ProviderId::Claude).unwrap());
 
-        // User adds two more workers in Custom (3 total).
-        let custom_three = engine
-            .call(
-                "workstreams.setTeam",
-                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy, dummy, dummy], "reviewer": null, "access": "full", "auto": null}}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(worker_count(&custom_three), 3);
+        // To scratch: its agents start over there.
+        let moved = engine.call("channels.setFolder", &json!({"id": id, "folder": null})).await.unwrap();
+        assert_eq!(moved["folder"], Value::Null);
+        assert!(scratch.path().join("data/scratch").join(&id).is_dir());
+        assert!(!engine.store.has_session(&id, crate::model::LEAD, ProviderId::Claude).unwrap());
 
-        // Switch back to Auto: saved preview carries the 3 custom workers & null reviewer.
-        let auto_again = engine
-            .call(
-                "workstreams.setTeam",
-                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "full", "auto": {"lead": null, "workers": null, "reviewer": null, "speed": "balanced"}}}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(auto_again["team"]["saved"]["workers"].as_array().unwrap().len(), 3);
-        assert!(auto_again["team"]["saved"]["reviewer"].is_null());
+        let back = engine.call("channels.setFolder", &json!({"id": id, "folder": project})).await.unwrap();
+        assert_eq!(back["folder"], project.display().to_string());
+    }
 
-        // Returning to Custom restores all 3 custom workers and null reviewer.
-        let custom_again = engine
-            .call(
-                "workstreams.setTeam",
-                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "full", "auto": null}}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(worker_count(&custom_again), 3);
-        assert!(custom_again["team"]["agents"].as_array().unwrap().iter().all(|a| a["role"] != "reviewer"));
+    #[tokio::test]
+    async fn the_team_is_kept_and_seats_left_to_auto_are_the_engines() {
+        let (scratch, _project, engine) = started().await;
+        let pinned = json!({"provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "fast": true});
+        let team = json!({"lead": pinned, "workers": [null, pinned], "reviewer": null, "review": false, "access": "full"});
+        let mut events = engine.events();
+        let set = engine.call("team.set", &team).await.unwrap();
+        let ev: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["event"], "snapshot");
+        assert_eq!(ev["data"]["team"], set);
+
+        let agents = set["agents"].as_array().unwrap();
+        assert_eq!(agents.iter().map(|agent| agent["handle"].as_str().unwrap()).collect::<Vec<_>>(), ["lead", "worker-1", "worker-2"]);
+        assert_eq!((agents[0]["model"].as_str(), agents[0]["auto"].as_bool(), agents[0]["fast"].as_bool()), (Some("gpt-6.2-astra"), Some(false), Some(true)));
+        assert_eq!((agents[1]["auto"].as_bool(), agents[1]["fast"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(agents[2]["auto"], false);
+        assert_eq!(set["access"], "full");
+
+        assert!(engine.call("team.set", &json!({"lead": null, "workers": [], "reviewer": null, "review": true, "access": "auto"})).await.is_err());
+        let nine: Vec<Value> = vec![Value::Null; 9];
+        assert!(engine.call("team.set", &json!({"lead": null, "workers": nine, "reviewer": null, "review": true, "access": "auto"})).await.is_err());
+
+        // It is there on the next start.
+        drop(engine);
+        let again = Engine::start(&scratch.path().join("data"), false).unwrap();
+        again.ready().await;
+        let snap = again.call("snapshot", &json!({})).await.unwrap();
+        assert_eq!(snap["team"], set);
+    }
+
+    #[tokio::test]
+    async fn a_dm_opens_its_latest_chat_and_starts_new_ones() {
+        let (scratch, project, engine) = started().await;
+        let first = engine.call("dms.open", &json!({"provider": "claude", "model": "opus"})).await.unwrap();
+        assert_eq!(first["kind"], "dm");
+        assert_eq!(first["name"], "New chat");
+        assert_eq!(first["folder"], Value::Null);
+        assert_eq!(first["worktree"], false);
+        assert_eq!(first["model"], json!({"provider": "claude", "model": "opus", "effort": "default", "fast": false}));
+        let id = first["id"].as_str().unwrap().to_owned();
+        assert!(scratch.path().join("data/scratch").join(&id).is_dir());
+
+        // The same model in the same place is the same chat; a DM's team is its model alone.
+        let again = engine.call("dms.open", &json!({"provider": "claude", "model": "opus", "folder": null})).await.unwrap();
+        assert_eq!(again["id"], first["id"]);
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        assert_eq!(snap["channels"].as_array().unwrap().len(), 1);
+        let elsewhere = engine.call("dms.open", &json!({"provider": "claude", "model": "opus", "folder": project})).await.unwrap();
+        assert_ne!(elsewhere["id"], first["id"]);
+        assert_eq!(elsewhere["folder"], project.display().to_string());
+        let other = engine.call("dms.open", &json!({"provider": "claude", "model": "haiku", "effort": "low"})).await.unwrap();
+        assert_ne!(other["id"], first["id"]);
+        assert_eq!(other["model"]["effort"], "low");
+
+        // Its workspace is chosen before its first message, and its effort and speed at any time.
+        let isolated = engine.call("dms.setWorkspace", &json!({"id": id, "worktree": true})).await.unwrap();
+        assert_eq!(isolated["worktree"], true);
+        let faster = engine.call("dms.setEffort", &json!({"id": id, "effort": "high", "fast": true})).await.unwrap();
+        assert_eq!(faster["model"], json!({"provider": "claude", "model": "opus", "effort": "high", "fast": true}));
+        let channel = channel_in(&engine, &project).await;
+        assert!(engine.call("dms.setWorkspace", &json!({"id": channel, "worktree": true})).await.is_err());
+
+        // Its first message names it, and from then on it keeps its folder and workspace.
+        engine.store.post(crate::store::Draft {
+            channel_id: &id,
+            run_id: "r1",
+            from: crate::model::USER,
+            to: vec![crate::model::LEAD.to_owned()],
+            kind: crate::model::MessageKind::Message,
+            main: true,
+            body: "x",
+            images: Vec::new(),
+            verdict: None,
+            author: None,
+        })
+        .unwrap();
+        assert!(engine.call("dms.setWorkspace", &json!({"id": id, "worktree": false})).await.is_err());
+        assert!(engine.call("channels.setFolder", &json!({"id": id, "folder": project})).await.is_err());
+
+        // A new session is a new chat with the same model, folder and workspace; past chats lists both, newest first.
+        let fresh = engine.call("dms.newSession", &json!({"id": id})).await.unwrap();
+        assert_ne!(fresh["id"], first["id"]);
+        assert_eq!(fresh["model"], faster["model"]);
+        assert_eq!(fresh["worktree"], true);
+        assert_eq!(fresh["folder"], Value::Null);
+        let also = engine.call("channels.newSession", &json!({"id": fresh["id"]})).await.unwrap();
+        assert_ne!(also["id"], fresh["id"]);
+        let past = engine.call("dms.past", &json!({"provider": "claude", "model": "opus"})).await.unwrap();
+        let ids: Vec<&str> = past.as_array().unwrap().iter().map(|chat| chat["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.contains(&id.as_str()) && ids.contains(&fresh["id"].as_str().unwrap()));
+        assert!(!ids.contains(&other["id"].as_str().unwrap()));
+        assert!(engine.call("dms.newSession", &json!({"id": channel})).await.is_err());
+    }
+
+    #[test]
+    fn a_chat_is_named_by_its_first_line() {
+        assert_eq!(super::chat_name("\n  Fix the login page\nIt breaks on Safari.").as_deref(), Some("Fix the login page"));
+        assert_eq!(super::chat_name("\n\n  "), None);
+        assert_eq!(super::chat_name(&"x".repeat(80)).unwrap().chars().count(), 60);
     }
 
     #[tokio::test]
     async fn context_usage_resets_on_new_session_and_compact_requires_session() {
-        let scratch = tempfile::tempdir().unwrap();
-        let data = scratch.path().join("data");
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&data, false).unwrap();
-        engine.ready().await;
-
-        engine.call("folders.add", &json!({"path": project})).await.unwrap();
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
         let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
-        let lead_provider: ProviderId = serde_json::from_value(snap["workstreams"][0]["team"]["agents"][0]["provider"].clone()).unwrap();
-        let lead_model = snap["workstreams"][0]["team"]["agents"][0]["model"].as_str().unwrap().to_owned();
+        let lead_provider: ProviderId = serde_json::from_value(snap["team"]["agents"][0]["provider"].clone()).unwrap();
+        let lead_model = snap["team"]["agents"][0]["model"].as_str().unwrap().to_owned();
 
         // Snapshot populates initial lead context with a positive window and no session yet.
-        let initial = &snap["workstreams"][0]["context"];
+        let initial = &snap["channels"][0]["context"];
         assert!(initial["window"].as_u64().unwrap() > 0);
         assert_eq!(initial["used"], 0);
         assert_eq!(initial["hasSession"], false);
 
         // Compacting without an active lead session fails cleanly.
-        assert!(engine.call("workstreams.compact", &json!({"id": id})).await.is_err());
+        assert!(engine.call("channels.compact", &json!({"id": id})).await.is_err());
 
         // Simulate an active lead session with live context usage and a pending handoff.
         engine.store.set_session(&id, crate::model::LEAD, lead_provider, Some("sess-1"), "").unwrap();
@@ -4942,27 +4627,30 @@ mod tests {
                 provider: lead_provider,
                 model: lead_model,
                 effort: DEFAULT.to_owned(),
+                fast: false,
+                auto: true,
             },
             crate::providers::TurnUsage { context_tokens: 42_000, cached_tokens: 38_000, context_window: Some(200_000) },
         );
 
         let snap2 = engine.call("snapshot", &json!({})).await.unwrap();
-        assert_eq!(snap2["workstreams"][0]["context"]["used"], 42_000);
-        assert_eq!(snap2["workstreams"][0]["context"]["cached"], 38_000);
-        assert_eq!(snap2["workstreams"][0]["context"]["hasSession"], true);
+        assert_eq!(snap2["channels"][0]["context"]["used"], 42_000);
+        assert_eq!(snap2["channels"][0]["context"]["cached"], 38_000);
+        assert_eq!(snap2["channels"][0]["context"]["hasSession"], true);
 
         // Starting a new session clears every agent's stored session, clears handoffs, resets context, and emits `context`.
         let mut events = engine.events();
-        let reset = engine.call("workstreams.newSession", &json!({"id": id})).await.unwrap();
-        assert_eq!(reset["used"], 0);
-        assert_eq!(reset["cached"], 0);
-        assert_eq!(reset["hasSession"], false);
+        let reset = engine.call("channels.newSession", &json!({"id": id})).await.unwrap();
+        assert_eq!(reset["id"], id);
+        assert_eq!(reset["context"]["used"], 0);
+        assert_eq!(reset["context"]["cached"], 0);
+        assert_eq!(reset["context"]["hasSession"], false);
         assert!(engine.store.session(&id, crate::model::LEAD, lead_provider).unwrap().is_none());
         assert!(engine.store.session(&id, "worker-1", lead_provider).unwrap().is_none());
         assert!(!held(&engine.handoffs).contains_key(&id));
         let ev: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
         assert_eq!(ev["event"], "context");
-        assert_eq!(ev["data"]["workstreamId"], id);
+        assert_eq!(ev["data"]["channelId"], id);
         assert_eq!(ev["data"]["context"]["hasSession"], false);
 
         // Saved theme is readable immediately on startup for flash-free host window chrome.
@@ -4971,55 +4659,14 @@ mod tests {
         assert_eq!(engine.initial_theme(), crate::model::Theme::Dark);
     }
 
-    #[tokio::test]
-    async fn removing_last_workstream_recreates_default() {
-        let scratch = tempfile::tempdir().unwrap();
-        let data = scratch.path().join("data");
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&data, false).unwrap();
-        engine.ready().await;
-
-        let folder = engine.call("folders.add", &json!({"path": project})).await.unwrap();
-        let folder_id = folder["id"].as_str().unwrap().to_owned();
-        let snap1 = engine.call("snapshot", &json!({})).await.unwrap();
-        let first_id = snap1["workstreams"][0]["id"].as_str().unwrap().to_owned();
-        assert_eq!(snap1["workstreams"][0]["name"], "Default");
-
-        // Remove the only workstream: a fresh "Default" workstream is created immediately so the folder is never empty.
-        engine.call("workstreams.remove", &json!({"id": first_id})).await.unwrap();
-        let snap2 = engine.call("snapshot", &json!({})).await.unwrap();
-        let in_folder: Vec<&Value> = snap2["workstreams"].as_array().unwrap().iter().filter(|w| w["folderId"] == folder_id).collect();
-        assert_eq!(in_folder.len(), 1);
-        assert_eq!(in_folder[0]["name"], "Default");
-        assert_ne!(in_folder[0]["id"], first_id);
-    }
-
     /// What opens with the handle of a subagent at work is that subagent's to read, once; anything else is the lead's.
     #[tokio::test]
     async fn a_message_that_opens_with_a_working_subagents_handle_is_for_it() {
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&scratch.path().join("data"), false).unwrap();
-        engine.ready().await;
-        engine.call("folders.add", &json!({"path": project})).await.unwrap();
-        let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
-        held(&engine.runs).insert(
-            id.clone(),
-            super::Run {
-                id: "r1".to_owned(),
-                task: tokio::spawn(async {}),
-                waiting: Vec::new(),
-                live: None,
-                steered: Vec::new(),
-                asked: [("subagent-1".to_owned(), Vec::new())].into(),
-                steer: std::sync::Arc::new(tokio::sync::Notify::new()),
-                cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
-                pending_team: None,
-            },
-        );
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let mut at_work = run(Default::default(), Default::default());
+        at_work.asked = [("subagent-1".to_owned(), Vec::new())].into();
+        held(&engine.runs).insert(id.clone(), at_work);
 
         let to_it = engine.send(&id, "@Subagent-1, use blue instead", &[]).unwrap();
         assert_eq!(to_it.to, ["subagent-1"]);
@@ -5039,17 +4686,13 @@ mod tests {
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 3);
     }
 
-    /// A workstream's changes are for the branch its folder is on. Found on another than the card names, the folder
+    /// A channel's changes are for the branch its folder is on. Found on another than the card names, the folder
     /// is asked about again with that branch named, and applying leaves it on that branch.
     #[tokio::test]
     async fn changes_go_to_the_branch_the_folder_is_on() {
         use crate::model::{Landing, LandingStatus};
 
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&scratch.path().join("data"), false).unwrap();
-        engine.ready().await;
+        let (_scratch, project, engine) = started().await;
         let paths = engine.paths();
         let git = |args: &'static [&'static str]| {
             let project = &project;
@@ -5068,19 +4711,17 @@ mod tests {
         git(&["commit", "--no-verify", "-m", "initial"]).await;
         let main = git(&["rev-parse", "main"]).await;
         // The team's work on its own branch, and the folder since moved from main to a branch of the person's.
-        git(&["checkout", "-b", "umbratic/default"]).await;
+        git(&["checkout", "-b", "umbratic/general"]).await;
         std::fs::write(project.join("notes.txt"), "Notes\nhello\n").unwrap();
         git(&["commit", "--no-verify", "-am", "work"]).await;
         git(&["checkout", "-b", "feature/next", "main"]).await;
 
-        engine.call("folders.add", &json!({"path": project})).await.unwrap();
-        let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
-        engine.store.set_workstream_git(&id, "umbratic/default", "main", &main).unwrap();
+        let id = channel_in(&engine, &project).await;
+        engine.store.set_channel_git(&id, "umbratic/general", "main", &main).unwrap();
         let landing = Landing {
             status: LandingStatus::Ready,
             run_id: "r1".to_owned(),
-            branch: "umbratic/default".to_owned(),
+            branch: "umbratic/general".to_owned(),
             base_branch: "main".to_owned(),
             remote_label: None,
             files_changed: 1,
@@ -5088,51 +4729,32 @@ mod tests {
             deletions: 0,
             error: None,
         };
-        engine.store.set_workstream_landing(&id, Some(&landing)).unwrap();
+        engine.store.set_channel_landing(&id, Some(&landing)).unwrap();
 
-        let asked = engine.call("workstreams.land", &json!({"id": id, "action": "apply"})).await.unwrap();
+        let asked = engine.call("channels.land", &json!({"id": id, "action": "apply"})).await.unwrap();
         assert_eq!(asked["landing"]["status"], "ready");
         assert_eq!(asked["landing"]["baseBranch"], "feature/next");
         assert_eq!(asked["landing"]["error"], "Your folder is on feature/next now, not on main.");
         assert_eq!(std::fs::read_to_string(project.join("notes.txt")).unwrap(), "Notes\n");
 
-        let applied = engine.call("workstreams.land", &json!({"id": id, "action": "apply"})).await.unwrap();
+        let applied = engine.call("channels.land", &json!({"id": id, "action": "apply"})).await.unwrap();
         assert_eq!(applied["landing"]["status"], "appliedLocal");
         assert_eq!(applied["landing"]["baseBranch"], "feature/next");
         assert_eq!(applied["landing"]["error"], Value::Null);
         assert_eq!(std::fs::read_to_string(project.join("notes.txt")).unwrap(), "Notes\nhello\n");
         assert_eq!(git(&["symbolic-ref", "--short", "HEAD"]).await, "feature/next");
         assert_eq!(git(&["rev-parse", "main"]).await, main);
-        assert_eq!(engine.store.workstream(&id).unwrap().base_branch.as_deref(), Some("feature/next"));
+        assert_eq!(engine.store.channel(&id).unwrap().base_branch.as_deref(), Some("feature/next"));
     }
 
     /// With messages queued, what is written during a run wakes nobody and is not taken by the work under way: it is
     /// there when the run has its answer.
     #[tokio::test]
     async fn a_queued_message_waits_for_the_runs_answer() {
-        let scratch = tempfile::tempdir().unwrap();
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&scratch.path().join("data"), false).unwrap();
-        engine.ready().await;
-        engine.call("folders.add", &json!({"path": project})).await.unwrap();
-        let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
         let steer = std::sync::Arc::new(tokio::sync::Notify::new());
-        held(&engine.runs).insert(
-            id.clone(),
-            super::Run {
-                id: "r1".to_owned(),
-                task: tokio::spawn(async {}),
-                waiting: Vec::new(),
-                live: None,
-                steered: Vec::new(),
-                asked: Default::default(),
-                steer: steer.clone(),
-                cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
-                pending_team: None,
-            },
-        );
+        held(&engine.runs).insert(id.clone(), run(Default::default(), steer.clone()));
         let woken = || async { tokio::time::timeout(std::time::Duration::from_millis(20), steer.notified()).await.is_ok() };
 
         // As it comes, a message steers: the lead is woken and reads it with the work under way.
@@ -5145,335 +4767,21 @@ mod tests {
         assert!(!woken().await);
         assert!(engine.take_waiting(&id).is_empty());
         let left = engine.finish(&id);
-        assert_eq!(left.0.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["and then add a test"]);
+        assert_eq!(left.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["and then add a test"]);
     }
 
+    /// A channel's team works in its own worktree, and `files.read` reads there once it exists, else the folder.
     #[tokio::test]
-    async fn set_team_refuses_active_run_and_allows_after_run_ends() {
-        let scratch = tempfile::tempdir().unwrap();
-        let data = scratch.path().join("data");
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&data, false).unwrap();
-        engine.ready().await;
-
-        // Mark all four CLIs signed in so Auto seating can place the reviewer on any chosen CLI.
-        for provider in held(&engine.providers).iter_mut() {
-            provider.signed_in = true;
-        }
-
-        engine.call("folders.add", &json!({"path": project})).await.unwrap();
-        let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
-
-        // Seed chat messages, a lead session, and a finished run the way a real chat would.
-        engine
-            .store
-            .post(crate::store::Draft {
-                workstream_id: &id,
-                run_id: "r1",
-                from: crate::model::USER,
-                to: vec![crate::model::LEAD.to_owned()],
-                kind: crate::model::MessageKind::Message,
-                main: true,
-                body: "Hello",
-                verdict: None,
-                author: None,
-                images: Vec::new(),
-            })
-            .unwrap();
-        engine
-            .store
-            .post(crate::store::Draft {
-                workstream_id: &id,
-                run_id: "r1",
-                from: crate::model::LEAD,
-                to: vec![crate::model::USER.to_owned()],
-                kind: crate::model::MessageKind::Message,
-                main: true,
-                body: "Done.",
-                verdict: None,
-                author: None,
-                images: Vec::new(),
-            })
-            .unwrap();
-        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-1"), "r1").unwrap();
-
-        let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
-        let next_team = json!({
-            "lead": dummy,
-            "workers": [dummy],
-            "reviewer": dummy,
-            "access": "full",
-            "auto": {"lead": null, "workers": null, "reviewer": "grok", "speed": "thorough"},
-        });
-
-        // While a run is active on the workstream, changing team settings queues it as pending without changing the active team.
-        let task = tokio::spawn(async {});
-        held(&engine.runs).insert(
-            id.clone(),
-            super::Run {
-                id: "r1".to_owned(),
-                task,
-                waiting: Vec::new(),
-                live: None,
-                steered: Vec::new(),
-                asked: Default::default(),
-                steer: std::sync::Arc::new(tokio::sync::Notify::new()),
-                cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
-                pending_team: None,
-            },
-        );
-        let queued = engine.call("workstreams.setTeam", &json!({"id": id, "team": next_team})).await.unwrap();
-        assert_eq!(queued["working"], true);
-        assert_eq!(queued["team"]["access"], "auto");
-        assert_eq!(queued["pendingTeam"]["access"], "full");
-        assert_eq!(queued["pendingTeam"]["auto"]["reviewer"], "grok");
-        assert_eq!(queued["pendingTeam"]["auto"]["speed"], "thorough");
-
-        // Once the run finishes via `finish()`, the pending team is applied and `pendingTeam` clears.
-        assert!(engine.finish(&id).0.is_empty());
-        let after = engine.call("snapshot", &json!({})).await.unwrap();
-        let ws = after["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
-        assert_eq!(ws["working"], false);
-        assert!(ws.get("pendingTeam").is_none());
-        assert_eq!(ws["team"]["access"], "full");
-        assert_eq!(ws["team"]["auto"]["reviewer"], "grok");
-        assert_eq!(ws["team"]["auto"]["speed"], "thorough");
-        let reviewer = ws["team"]["agents"].as_array().unwrap().iter().find(|a| a["role"] == "reviewer").unwrap();
-        assert_eq!(reviewer["provider"], "grok");
-    }
-
-    #[tokio::test]
-    async fn set_team_locked_while_working_and_repairs_legacy_auto_workers() {
-        let scratch = tempfile::tempdir().unwrap();
-        let data = scratch.path().join("data");
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&data, false).unwrap();
-        engine.ready().await;
-
-        engine.call("folders.add", &json!({"path": project})).await.unwrap();
-        let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
-
-        // Simulate a legacy Auto row with an empty backup workers list: Auto speed/CLI & Access edits must still work.
-        let legacy = TeamChoice {
-            lead: crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
-            workers: Vec::new(),
-            reviewer: None,
-            access: Access::Auto,
-            mode: None,
-            auto: Some(crate::model::Auto::default()),
-            customized: false,
-        };
-        engine.store.set_team(&id, &legacy).unwrap();
-
-        let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
-        let edited = engine
-            .call(
-                "workstreams.setTeam",
-                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": null, "access": "full", "auto": {"lead": "codex", "workers": null, "reviewer": null, "speed": "thorough"}}}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(edited["team"]["access"], "full");
-        assert_eq!(edited["team"]["auto"]["speed"], "thorough");
-        assert_eq!(edited["team"]["auto"]["lead"], "codex");
-
-        // While the workstream has an active run, editing team/access succeeds as a pending team and applies when the run ends.
-        let cancel = super::Arc::new(super::Notify::new());
-        let wait = cancel.clone();
-        let handle = tokio::spawn(async move { wait.notified().await });
-        held(&engine.runs).insert(
-            id.clone(),
-            super::Run { id: "run-1".to_owned(), task: handle, waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone(), pending_team: None },
-        );
-        let queued = engine
-            .call(
-                "workstreams.setTeam",
-                &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": null, "access": "read", "auto": {"lead": "codex", "workers": null, "reviewer": null, "speed": "fast"}}}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(queued["team"]["access"], "full");
-        assert_eq!(queued["team"]["auto"]["speed"], "thorough");
-        assert_eq!(queued["pendingTeam"]["access"], "read");
-        assert_eq!(queued["pendingTeam"]["auto"]["speed"], "fast");
-
-        assert!(engine.finish(&id).0.is_empty());
-        cancel.notify_waiters();
-        let after = engine.call("snapshot", &json!({})).await.unwrap();
-        let ws = after["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
-        assert_eq!(ws["team"]["access"], "read");
-        assert_eq!(ws["team"]["auto"]["speed"], "fast");
-        assert!(ws.get("pendingTeam").is_none());
-    }
-
-    #[tokio::test]
-    async fn pending_team_preserves_sessions_last_edit_wins_and_applies_on_finish_stop_and_invalid() {
-        let scratch = tempfile::tempdir().unwrap();
-        let data = scratch.path().join("data");
-        let project = scratch.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = Engine::start(&data, false).unwrap();
-        engine.ready().await;
-        for provider in held(&engine.providers).iter_mut() {
-            provider.signed_in = true;
-        }
-        engine.call("folders.add", &json!({"path": project})).await.unwrap();
-        let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        let id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
-
-        // Seed a session, handoff, and context on the active Auto team.
-        let lead_provider: ProviderId = serde_json::from_value(snap["workstreams"][0]["team"]["agents"][0]["provider"].clone()).unwrap();
-        engine.store.set_session(&id, crate::model::LEAD, lead_provider, Some("sess-1"), "r1").unwrap();
-        held(&engine.handoffs).insert(id.clone(), "handoff".to_owned());
-        held(&engine.contexts).insert(
-            id.clone(),
-            super::KeptContext {
-                provider: lead_provider,
-                model: "default".to_owned(),
-                usage: crate::model::ContextUsage { used: 100, window: 200_000, cached: 0, compacting: false, has_session: true },
-            },
-        );
-
-        let dummy = json!({"provider": "claude", "model": "default", "effort": "default"});
-        let codex = json!({"provider": "codex", "model": "default", "effort": "default"});
-        let cancel = super::Arc::new(super::Notify::new());
-        let wait = cancel.clone();
-        held(&engine.runs).insert(
-            id.clone(),
-            super::Run { id: "r1".to_owned(), task: tokio::spawn(async move { wait.notified().await }), waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone(), pending_team: None },
-        );
-
-        // 1. Multiple edits during a run: Auto -> Custom (adds worker) -> Direct.
-        // Running team, sessions, handoff, and context must remain intact while the run is active.
-        let first = engine
-            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "auto", "auto": null, "mode": "custom"}}))
-            .await
-            .unwrap();
-        assert_eq!(first["team"]["mode"], "auto");
-        assert_eq!(first["pendingTeam"]["mode"], "custom");
-
-        let second = engine
-            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": dummy, "workers": [dummy, codex], "reviewer": null, "access": "full", "auto": null, "mode": "custom"}}))
-            .await
-            .unwrap();
-        assert_eq!(second["pendingTeam"]["agents"].as_array().unwrap().iter().filter(|a| a["role"] == "worker").count(), 2);
-
-        let third = engine
-            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": codex, "workers": [dummy, codex], "reviewer": null, "access": "read", "auto": null, "mode": "direct"}}))
-            .await
-            .unwrap();
-        assert_eq!(third["team"]["mode"], "auto");
-        assert_eq!(third["pendingTeam"]["mode"], "direct");
-        assert_eq!(third["pendingTeam"]["agents"][0]["provider"], "codex");
-        assert_eq!(third["pendingTeam"]["access"], "read");
-        assert!(engine.store.has_session(&id, crate::model::LEAD, lead_provider).unwrap());
-        assert!(held(&engine.handoffs).contains_key(&id));
-        assert!(held(&engine.contexts).contains_key(&id));
-
-        // 2. When the run ends, the last change wins, sessions/handoff/context clear for Direct, and workstream broadcasts.
-        assert!(engine.finish(&id).0.is_empty());
-        cancel.notify_waiters();
-        let ended = engine.call("snapshot", &json!({})).await.unwrap();
-        let ws_ended = ended["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
-        assert_eq!(ws_ended["working"], false);
-        assert_eq!(ws_ended["team"]["mode"], "direct");
-        assert_eq!(ws_ended["team"]["agents"][0]["provider"], "codex");
-        assert_eq!(ws_ended["team"]["access"], "read");
-        assert!(ws_ended.get("pendingTeam").is_none());
-        assert!(!engine.store.has_session(&id, crate::model::LEAD, lead_provider).unwrap());
-        assert!(!held(&engine.handoffs).contains_key(&id));
-        assert!(!held(&engine.contexts).contains_key(&id));
-        // Saved custom seats from edit 2 were preserved even through Direct!
-        assert_eq!(engine.store.workstream(&id).unwrap().team.workers.len(), 2);
-
-        // 3. Stop also applies the pending team (after posting STOPPED with the running team's lead).
-        let cancel2 = super::Arc::new(super::Notify::new());
-        let wait2 = cancel2.clone();
-        held(&engine.runs).insert(
-            id.clone(),
-            super::Run { id: "r2".to_owned(), task: tokio::spawn(async move { wait2.notified().await }), waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel2.clone(), pending_team: None },
-        );
-        engine
-            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": dummy, "workers": [dummy], "reviewer": dummy, "access": "full", "auto": {"lead": "claude", "workers": null, "reviewer": null, "speed": "fast"}, "mode": "auto"}}))
-            .await
-            .unwrap();
-        engine.stop(&id, true).await;
-        let after_stop = engine.call("snapshot", &json!({})).await.unwrap();
-        let ws_stop = after_stop["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
-        assert_eq!(ws_stop["working"], false);
-        assert_eq!(ws_stop["team"]["mode"], "auto");
-        assert_eq!(ws_stop["team"]["access"], "full");
-        assert_eq!(ws_stop["team"]["auto"]["speed"], "fast");
-        assert!(ws_stop.get("pendingTeam").is_none());
-
-        // 4. An invalid pending team at finish keeps the old team and does not crash.
-        held(&engine.runs).insert(
-            id.clone(),
-            super::Run {
-                id: "r3".to_owned(),
-                task: tokio::spawn(async {}),
-                waiting: Vec::new(),
-                live: None,
-                steered: Vec::new(),
-                asked: Default::default(),
-                steer: super::Arc::new(super::Notify::new()),
-                cancel: super::Arc::new(super::Notify::new()),
-                pending_team: Some(TeamChoice {
-                    lead: crate::model::Seat { provider: ProviderId::Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned() },
-                    workers: Vec::new(),
-                    reviewer: None,
-                    access: Access::Read,
-                    auto: None,
-                    mode: Some(crate::model::TeamMode::Custom),
-                    customized: true,
-                }),
-            },
-        );
-        assert!(engine.finish(&id).0.is_empty());
-        let after_invalid = engine.call("snapshot", &json!({})).await.unwrap();
-        let ws_invalid = after_invalid["workstreams"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
-        assert_eq!(ws_invalid["working"], false);
-        assert_eq!(ws_invalid["team"]["mode"], "auto");
-        assert_eq!(ws_invalid["team"]["access"], "full");
-        assert!(ws_invalid.get("pendingTeam").is_none());
-
-        // 5. With a message queued, the run goes on: the pending team is applied, and `finish` says the run has to
-        // go on as that team.
-        assert_eq!(engine.call("settings.set", &json!({"queueMessages": true})).await.unwrap()["queueMessages"], true);
-        held(&engine.runs).insert(
-            id.clone(),
-            super::Run {
-                id: "r4".to_owned(),
-                task: tokio::spawn(async {}),
-                waiting: Vec::new(),
-                live: None,
-                steered: Vec::new(),
-                asked: Default::default(),
-                steer: super::Arc::new(super::Notify::new()),
-                cancel: super::Arc::new(super::Notify::new()),
-                pending_team: None,
-            },
-        );
-        engine.send(&id, "next task", &[]).unwrap();
-        engine
-            .call("workstreams.setTeam", &json!({"id": id, "team": {"lead": codex, "workers": [dummy], "reviewer": null, "access": "read", "auto": null, "mode": "direct"}}))
-            .await
-            .unwrap();
-        let (queued_waiting, restart) = engine.finish(&id);
-        assert_eq!(queued_waiting.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["next task"]);
-        assert!(restart);
-        assert!(held(&engine.runs).get(&id).is_some_and(|run| run.id == "r4" && run.pending_team.is_none()));
-        assert_eq!(engine.store.workstream(&id).unwrap().team.resolved_mode(), crate::model::TeamMode::Direct);
-
-        // Without a pending team, a queued message is read by the same team.
-        engine.send(&id, "one more", &[]).unwrap();
-        let (queued_waiting, restart) = engine.finish(&id);
-        assert_eq!(queued_waiting.len(), 1);
-        assert!(!restart);
+    async fn files_are_read_from_the_teams_worktree_once_it_has_one() {
+        let (scratch, project, engine) = started().await;
+        std::fs::write(project.join("note.txt"), "host copy\n").unwrap();
+        let id = channel_in(&engine, &project).await;
+        let host = engine.call("files.read", &json!({"channelId": id, "path": "note.txt"})).await.unwrap();
+        assert_eq!(host["content"], "host copy\n");
+        let loose = engine.call("channels.create", &json!({"name": "ideas"})).await.unwrap();
+        std::fs::write(scratch.path().join("data/scratch").join(loose["id"].as_str().unwrap()).join("idea.md"), "idea\n").unwrap();
+        let idea = engine.call("files.read", &json!({"channelId": loose["id"], "path": "idea.md"})).await.unwrap();
+        assert_eq!(idea["content"], "idea\n");
     }
 
     #[tokio::test]
@@ -5522,9 +4830,8 @@ mod tests {
         let engine = Engine::start(&data, false).unwrap();
         engine.ready().await;
 
-        let folder = engine.call("folders.add", &json!({"path": workspace})).await.unwrap();
-        let ws = engine.call("workstreams.create", &json!({"folderId": folder["id"], "name": "Audit"})).await.unwrap();
-        engine.call("workstreams.open", &json!({"id": ws["id"]})).await.unwrap();
+        let ws = engine.call("channels.create", &json!({"folder": workspace, "name": "Audit"})).await.unwrap();
+        engine.call("channels.open", &json!({"id": ws["id"]})).await.unwrap();
         engine.call("settings.set", &json!({"theme": "dark", "userName": "Tester"})).await.unwrap();
 
         // Workspace folder must contain only the pre-existing file — Umbratic never writes into workspace folders.
@@ -5572,77 +4879,5 @@ mod tests {
         let snap = reloaded.call("snapshot", &json!({})).await.unwrap();
         let entry = snap["providers"].as_array().unwrap().iter().find(|p| p["id"] == "grok").unwrap();
         assert_eq!(entry["wasConnected"], true);
-    }
-
-    #[tokio::test]
-    async fn expert_mode_preserves_behavior_and_isolation_follows_settings() {
-        let scratch = tempfile::tempdir().unwrap();
-        let data = scratch.path().join("data");
-        let repo = scratch.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("note.txt"), "host copy\n").unwrap();
-
-        let engine = Engine::start(&data, false).unwrap();
-        engine.ready().await;
-
-        let snap0 = engine.call("snapshot", &json!({})).await.unwrap();
-        assert_eq!(snap0["settings"]["expert"], false);
-        assert_eq!(snap0["settings"]["worktrees"], true);
-        assert_eq!(snap0["settings"]["reviewCadence"], "completion");
-        assert_eq!(snap0["settings"]["landingMode"], "ask");
-        assert_eq!(snap0["settings"]["showContext"], false);
-
-        let folder = engine.call("folders.add", &json!({"path": repo})).await.unwrap();
-        let folder_id = folder["id"].as_str().unwrap().to_owned();
-        let ws1 = engine.call("workstreams.create", &json!({"folderId": folder_id, "name": "Inherit"})).await.unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let ws2 = engine.call("workstreams.create", &json!({"folderId": folder_id, "name": "Explicit"})).await.unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-
-        // Populate saved sessions + a dummy team/ worktree file on ws1.
-        let ws1_team = data.join("worktrees").join(&ws1).join("team");
-        std::fs::create_dir_all(&ws1_team).unwrap();
-        std::fs::write(ws1_team.join(".git"), "gitdir: /tmp/mock\n").unwrap();
-        std::fs::write(ws1_team.join("note.txt"), "worktree copy\n").unwrap();
-        engine.store.set_session(&ws1, crate::model::LEAD, ProviderId::Claude, Some("sess-ws1"), "r1").unwrap();
-        engine.store.set_session(&ws2, crate::model::LEAD, ProviderId::Claude, Some("sess-ws2"), "r1").unwrap();
-
-        // Enabling Expert mode changes zero behavior or active settings other than `expert`.
-        let enabled = engine.call("settings.set", &json!({"expert": true})).await.unwrap();
-        assert_eq!(enabled["expert"], true);
-        assert_eq!(enabled["worktrees"], true);
-        assert_eq!(enabled["reviewCadence"], "completion");
-        assert_eq!(enabled["landingMode"], "ask");
-        assert_eq!(enabled["showContext"], false);
-        assert!(engine.store.has_session(&ws1, crate::model::LEAD, ProviderId::Claude).unwrap());
-
-        // A workstream at work keeps its session when `Isolate workstreams` flips; every other one starts fresh.
-        let cancel = super::Arc::new(super::Notify::new());
-        let waiting = cancel.clone();
-        let handle = tokio::spawn(async move { waiting.notified().await });
-        held(&engine.runs).insert(
-            ws2.clone(),
-            super::Run { id: "run-iso".to_owned(), task: handle, waiting: Vec::new(), live: None, steered: Vec::new(), asked: Default::default(), steer: super::Arc::new(super::Notify::new()), cancel: cancel.clone(), pending_team: None },
-        );
-        let no_wt = engine.call("settings.set", &json!({"worktrees": false})).await.unwrap();
-        assert_eq!(no_wt["worktrees"], false);
-        assert!(!engine.store.has_session(&ws1, crate::model::LEAD, ProviderId::Claude).unwrap());
-        assert!(engine.store.has_session(&ws2, crate::model::LEAD, ProviderId::Claude).unwrap());
-        held(&engine.runs).remove(&ws2);
-        cancel.notify_waiters();
-
-        // Switched off, `files.read` goes to the folder itself, and no workstream carries a switch of its own.
-        let read_host = engine
-            .call("files.read", &json!({"folderId": folder_id, "path": "note.txt", "workstreamId": ws1}))
-            .await
-            .unwrap();
-        assert_eq!(read_host["content"], "host copy\n");
-        let snap = engine.call("snapshot", &json!({})).await.unwrap();
-        assert!(snap["workstreams"].as_array().unwrap().iter().all(|ws| ws.get("isolated").is_none()));
-        assert!(engine.call("workstreams.setIsolation", &json!({"id": ws1, "isolated": true})).await.is_err());
     }
 }

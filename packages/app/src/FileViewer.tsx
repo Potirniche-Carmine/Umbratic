@@ -61,10 +61,10 @@ function formatBytes(bytes: number): string {
 }
 
 type FileViewerProps = {
-  folderId: string;
-  workstreamId?: string;
+  /** The channel whose folder the file is in. */
+  channelId: string;
   reference: string;
-  load: (folderId: string, path: string, workstreamId?: string) => Promise<FileView>;
+  load: (channelId: string, path: string) => Promise<FileView>;
   directFile?: FileView;
   onClose: () => void;
 };
@@ -208,7 +208,7 @@ function WrappedCode({tokenized, cells, charWidth, fallbackWidth, viewHeight, gu
   </ScrollView>;
 }
 
-function FileViewerSheet({folderId, workstreamId, reference, load, directFile, onClose}: FileViewerProps) {
+function FileViewerSheet({channelId, reference, load, directFile, onClose}: FileViewerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
   const parsed = useMemo(() => parseFileRef(reference), [reference]);
@@ -239,12 +239,12 @@ function FileViewerSheet({folderId, workstreamId, reference, load, directFile, o
     setLoading(true);
     setError(null);
     setFile(null);
-    load(folderId, parsed.path, workstreamId).then(
+    load(channelId, parsed.path).then(
       loaded => { if (active) { setFile(loaded); setLoading(false); } },
       cause => { if (active) { setError(cause instanceof Error ? cause.message : String(cause)); setLoading(false); } },
     );
     return () => { active = false; };
-  }, [folderId, workstreamId, parsed.path, load, directFile]);
+  }, [channelId, parsed.path, load, directFile]);
 
   useEffect(() => {
     if (loading || !file || file.binary) {

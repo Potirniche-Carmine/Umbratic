@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Phase 5 Direct-mode built-in `--mcp-bridge` and cross-CLI subagents.
+//! End-to-end integration tests for a DM's built-in `--mcp-bridge` and cross-CLI subagents.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -161,17 +161,17 @@ async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
     engine.call(method, &params).await.unwrap_or_else(|error| panic!("{method}: {error}"))
 }
 
-async fn wait_workstream_idle(engine: &Arc<Engine>, ws_id: &str) -> Value {
+async fn wait_idle(engine: &Arc<Engine>, ws_id: &str) -> Value {
     for _ in 0..400 {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let snap = ask(engine, "snapshot", json!({})).await;
-        if let Some(ws) = snap["workstreams"].as_array().and_then(|list| list.iter().find(|w| w["id"] == ws_id)) {
+        if let Some(ws) = snap["channels"].as_array().and_then(|list| list.iter().find(|w| w["id"] == ws_id)) {
             if ws["working"] == false {
                 return ws.clone();
             }
         }
     }
-    panic!("workstream {ws_id} never became idle");
+    panic!("channel {ws_id} never became idle");
 }
 
 fn run_bridge_cli(bin: &str, port: Option<&str>, token: Option<&str>, requests: &[Value]) -> Vec<Value> {
@@ -209,7 +209,7 @@ fn run_bridge_cli(bin: &str, port: Option<&str>, token: Option<&str>, requests: 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
+async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     let scratch = tempfile::tempdir().unwrap();
     let bin = scratch.path().join("bin");
     let state = scratch.path().join("state");
@@ -242,34 +242,14 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     let engine = Engine::start(&data, false).unwrap();
     engine.ready().await;
 
-    let folder = ask(&engine, "folders.add", json!({"path": repo})).await;
-    let folder_id = folder["id"].as_str().unwrap().to_owned();
-    let snap = ask(&engine, "snapshot", json!({})).await;
-    let ws_id = snap["workstreams"][0]["id"].as_str().unwrap().to_owned();
-    assert!(!folder_id.is_empty());
-
-    let direct_team = ask(
-        &engine,
-        "workstreams.setTeam",
-        json!({
-            "id": ws_id,
-            "team": {
-                "lead": {"provider": "claude", "model": "default", "effort": "default"},
-                "workers": [],
-                "reviewer": null,
-                "access": "auto",
-                "auto": null,
-                "mode": "direct"
-            }
-        }),
-    )
-    .await;
-    assert_eq!(direct_team["team"]["mode"], "direct");
+    let dm = ask(&engine, "dms.open", json!({"provider": "claude", "model": "default", "folder": repo})).await;
+    let ws_id = dm["id"].as_str().unwrap().to_owned();
+    assert_eq!(dm["kind"], "dm");
 
     ask(
         &engine,
         "send",
-        json!({"workstreamId": ws_id, "body": "Coordinate parallel grok, codex, and read-only claude subagents"}),
+        json!({"channelId": ws_id, "body": "Coordinate parallel grok, codex, and read-only claude subagents"}),
     )
     .await;
 
@@ -277,19 +257,19 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     let mut codex_at_work = false;
     for _ in 0..400 {
         tokio::time::sleep(Duration::from_millis(40)).await;
-        let opened = ask(&engine, "workstreams.open", json!({"id": ws_id})).await;
+        let opened = ask(&engine, "channels.open", json!({"id": ws_id})).await;
         codex_at_work = opened["activity"].as_array().unwrap().iter().any(|doing| doing["handle"] == "subagent-2" && doing["working"] == true);
         if codex_at_work {
             break;
         }
     }
     assert!(codex_at_work, "the Codex subagent never started");
-    let written = ask(&engine, "send", json!({"workstreamId": ws_id, "body": "@subagent-2 Also create codex_second.txt"})).await;
+    let written = ask(&engine, "send", json!({"channelId": ws_id, "body": "@subagent-2 Also create codex_second.txt"})).await;
     assert_eq!(written["to"], json!(["subagent-2"]));
     assert_eq!(written["main"], true);
     std::fs::write(state.join("codex_go"), "").unwrap();
 
-    let finished = wait_workstream_idle(&engine, &ws_id).await;
+    let finished = wait_idle(&engine, &ws_id).await;
 
     // 1. The agent and its subagents worked in the folder itself: what they wrote is there, and Umbratic made no copy
     //    of the folder, no branch, no commit and no card for it.
@@ -329,7 +309,7 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     assert!(!bridge_port.is_empty() && !bridge_token.is_empty());
     assert!(!mcp_cfg_raw.contains(&bridge_token));
 
-    // 4. Verify real --mcp-bridge MCP conversation succeeded during the Direct run.
+    // 4. Verify real --mcp-bridge MCP conversation succeeded during the DM run.
     let mcp_replies: Vec<Value> = std::fs::read_to_string(state.join("mcp_replies.jsonl"))
         .unwrap()
         .lines()
@@ -360,7 +340,7 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     }
 
     // 6. Verify real internal Task / Report messages with proper per-subagent Authors.
-    let opened = ask(&engine, "workstreams.open", json!({"id": ws_id})).await;
+    let opened = ask(&engine, "channels.open", json!({"id": ws_id})).await;
     let messages = opened["messages"].as_array().unwrap();
     for (handle, provider) in [("subagent-1", "grok"), ("subagent-2", "codex"), ("subagent-3", "claude")] {
         assert!(
@@ -394,7 +374,7 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     assert!(calls.lines().any(|line| line.starts_with("codex ") && line.contains(" resume codex-")), "{calls}");
     assert_eq!(turns_of("claude "), 2, "{calls}");
 
-    // 7. Verify bridge token is revoked immediately once the Direct run completes.
+    // 7. Verify bridge token is revoked immediately once the DM run completes.
     let revoked_replies = run_bridge_cli(
         bridge_bin,
         Some(&bridge_port),
@@ -407,7 +387,7 @@ async fn direct_mode_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     assert_eq!(revoked_replies.len(), 2);
     assert_eq!(revoked_replies[1]["result"]["isError"], true);
 
-    // 8. Verify --mcp-bridge still answers initialize and tools/list outside Direct mode (only tools/call fails).
+    // 8. Verify --mcp-bridge still answers initialize and tools/list outside a DM (only tools/call fails).
     let no_env_replies = run_bridge_cli(
         bridge_bin,
         None,

@@ -23,8 +23,9 @@
 
 export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok';
 
-/** Something a CLI can run. `efforts` are the reasoning efforts it takes, lowest first; empty when it has none to choose. */
-export type Model = {id: string; label: string; efforts: string[]; contextWindow?: number};
+/** Something a CLI can run. `efforts` are the reasoning efforts it takes, lowest first; empty when it has none to choose.
+ * `fast`: it has a fast mode. */
+export type Model = {id: string; label: string; efforts: string[]; contextWindow?: number; fast: boolean};
 
 /** One window of a CLI's usage limit, as the CLI itself reports it. */
 export type Limit = {
@@ -174,25 +175,15 @@ export type Role = 'lead' | 'worker' | 'reviewer';
 /** What a team's agents may do unattended in their folder: only read, each CLI's own auto mode, or everything. */
 export type Access = 'read' | 'auto' | 'full';
 
-/** A place on a team, as the person chooses it. `model` and `effort` are "default" when left to the CLI. */
-export type Seat = {provider: ProviderId; model: string; effort: string};
-
-/** How fast an automatic team works: the reasoning effort of every seat. */
-export type Speed = 'fast' | 'balanced' | 'thorough';
+/** A CLI on a model, as the person pins it. `model` and `effort` are "default" when left to the CLI. `fast` runs the
+ * model's fast mode, where its CLI lists one. */
+export type Seat = {provider: ProviderId; model: string; effort: string; fast: boolean};
 
 /**
- * A team the engine seats itself. A role is on the CLI chosen for it here while that one is signed in, and else on
- * the one the engine finds best for it; the model is the engine's choice either way.
+ * The one team every channel has, as the person set it: what "team.set" takes. A seat that is null is on Auto, and the
+ * engine seats it on the best CLI that is signed in. With `review` off the team has no reviewer.
  */
-export type Auto = {lead: ProviderId | null; workers: ProviderId | null; reviewer: ProviderId | null; speed: Speed};
-
-export type TeamMode = 'auto' | 'custom' | 'direct';
-
-/**
- * What "workstreams.setTeam" takes. The seats are read only when the team is the person's own before and after: an
- * automatic team keeps the seats it had, and has them again once `auto` is null.
- */
-export type TeamChoice = {lead: Seat; workers: Seat[]; reviewer: Seat | null; access: Access; auto: Auto | null; mode?: TeamMode | null};
+export type TeamSetup = {lead: Seat | null; workers: (Seat | null)[]; reviewer: Seat | null; review: boolean; access: Access};
 
 export type Agent = Seat & {
   /** What follows the @: "lead", "worker-1", "worker-2", "reviewer". */
@@ -200,31 +191,17 @@ export type Agent = Seat & {
   role: Role;
   /** The provider's `agent` name. */
   name: string;
+  /** Seated by the engine, not pinned by the person. */
+  auto: boolean;
 };
-
-/** Previously customized seats carried on an automatic team so switching back to Custom previews them at once. */
-export type SavedSeats = {lead: Seat; workers: Seat[]; reviewer: Seat | null};
 
 /**
  * The lead first, then the workers in order, then the reviewer when there is one. Only the person sees who sits where:
  * the agents are told each other's handles and nothing of the CLI, model or effort behind one.
  */
-export type Team = {
-  /** The seats as they work now. On an automatic team they are the engine's choice, with as many workers as
-   * Settings allows, of whom the lead starts as many as a request needs. */
-  agents: Agent[];
-  access: Access;
-  /** Set while the team is automatic. */
-  auto: Auto | null;
-  mode: TeamMode;
-  /** Set while the team is automatic and this workstream has already used Custom: the seats Custom will restore. */
-  saved?: SavedSeats | null;
-};
+export type Team = {agents: Agent[]; access: Access};
 
-/** A folder on disk the agents work in. */
-export type Folder = {id: string; name: string; path: string};
-
-/** Live context window usage of a workstream's lead CLI session. */
+/** Live context window usage of a channel's lead CLI session. */
 export type ContextUsage = {
   /** Tokens currently filling the lead's context window (uncached + cache read + cache write input tokens). */
   used: number;
@@ -242,8 +219,6 @@ export type LandingStatus = 'ready' | 'appliedLocal' | 'appliedPushed' | 'keptSe
 
 export type LandingAction = 'apply' | 'applyAndPush' | 'push' | 'keep' | 'pushBranch' | 'resolveConflicts';
 
-export type LandingMode = 'ask' | 'applyLocal' | 'applyAndPush';
-
 export type Landing = {
   status: LandingStatus;
   runId: string;
@@ -256,15 +231,20 @@ export type Landing = {
   error: string | null;
 };
 
-/** A channel inside a folder: one chat with one team. */
-export type Workstream = {
+/** A channel runs the team; a DM is a chat with one CLI on one model. */
+export type ChannelKind = 'channel' | 'dm';
+
+export type Channel = {
   id: string;
-  folderId: string;
+  kind: ChannelKind;
   name: string;
-  team: Team;
-  /** Team change queued while a run is active, shown in the picker and applied once the current turn ends. */
-  pendingTeam?: Team | null;
-  /** Its team is at work now. */
+  /** The folder it works in. Null works in a scratch folder of its own in Umbratic's data folder. */
+  folder: string | null;
+  /** The model a DM chats with. Null on a channel. */
+  model: Seat | null;
+  /** A DM works in a git worktree of its own instead of in the folder itself. A channel's team always does. */
+  worktree: boolean;
+  /** Its agents are at work now. */
   working: boolean;
   /** Replies to the person that have not been looked at. */
   unread: number;
@@ -279,11 +259,11 @@ export type Workstream = {
   context?: ContextUsage | null;
   /** Pending or completed end-of-task landing card for branch changes. */
   landing?: Landing | null;
+  /** Milliseconds since 1970. */
+  createdAt: number;
 };
 
 export type Theme = 'system' | 'light' | 'dark';
-
-export type ReviewCadence = 'completion' | 'perWorker' | 'off';
 
 /** Browser access through Playwright MCP: globally and for each CLI individually. */
 export type BrowserSettings = {
@@ -299,12 +279,6 @@ export type Settings = {
   theme: Theme;
   /** Enter sends and Shift+Enter starts a line; off, Enter starts a line and Mod+Enter sends. */
   sendWithEnter: boolean;
-  /** How often the reviewer may send a worker's result back before the lead gets it unverified: 1 to 5. */
-  reviewRounds: number;
-  /** The most workers a team has, 1 to 8. Lowering it shortens every team with more workers to its first ones. */
-  maxWorkers: number;
-  /** The access the team of a new folder starts with. */
-  access: Access;
   /** Look for a new version of Umbratic and of the CLIs without being asked: as it opens, then every five hours. */
   checkUpdates: boolean;
   /** The chords that differ from the shipped ones, by shortcut id. Null: the shortcut is off. */
@@ -315,44 +289,32 @@ export type Settings = {
   composerWidth: number | null;
   /** Saved horizontal width of the right-hand team panel; null uses the default. */
   panelWidth: number | null;
-  /** Saved width of the workstreams beside the folders, 200 to 400; null uses the default. */
+  /** Saved width of the sidebar, 200 to 400; null uses the default. */
   sidebarWidth: number | null;
-  /** Show the lead's context ring in the chat's corner. */
-  showContext: boolean;
   /** Prevent idle system sleep while Umbratic is open. */
   keepAwake: boolean;
   /** Browser access through Playwright MCP, globally and per CLI. */
   browser: BrowserSettings;
-  /** Isolate workstreams and parallel workers in per-seat git worktrees. */
-  worktrees: boolean;
   /** Relative paths or patterns of small local ignored files copied into fresh worktrees. */
   copyIgnored: string[];
-  /** When the reviewer runs: once at completion, after each worker task, or off. */
-  reviewCadence: ReviewCadence;
-  /** How isolated workstream changes are landed when a run finishes. */
-  landingMode: LandingMode;
-  /** Unlocks custom teams, access controls, context ring, and workspace settings. */
-  expert: boolean;
-  /** Starts a fresh background CLI session when beginning an unrelated task in Team mode. */
-  autoNewTopic: boolean;
-  /** Also auto-resets background CLI sessions on unrelated tasks in Direct mode. */
-  autoNewTopicDirect: boolean;
-  /** On Direct, the first message after switching models carries a summary of the chat so far. */
-  bringChatOnSwitch: boolean;
   /** What is written while the team works waits for the run's answer, instead of steering it. */
   queueMessages: boolean;
-  /** The effort last chosen for a model on Direct, by `provider/model`: what `@` offers that model at. */
+  /** The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at. */
   efforts: Record<string, string>;
+  /** The models the person keeps in the list of DMs. */
+  dmModels: Seat[];
 };
 
 export type Snapshot = {
   providers: Provider[];
-  folders: Folder[];
-  workstreams: Workstream[];
-  /** The workstream last opened, if it still exists. */
+  /** Channels and DM chats, oldest first. */
+  channels: Channel[];
+  /** The team every channel has, each seat resolved to a CLI and a model. */
+  team: Team;
+  /** The channel last opened, if it still exists. */
   current: string | null;
   settings: Settings;
-  /** Saved unsent composer drafts keyed by workstream id (only non-empty drafts). */
+  /** Saved unsent composer drafts keyed by channel id (only non-empty drafts). */
   drafts: Record<string, string>;
   /** The person's home directory, where the folder browser starts. */
   home: string;
@@ -366,8 +328,8 @@ export type Snapshot = {
  * - `message`: the main chat. From the person, or the lead's to the person: what it says as it hands work
  *   out, and its answer.
  * - `task`: work handed to an agent (`to` is that agent).
- * - `report`: what a worker did (`to` is the reviewer when the team has one, otherwise whoever asked).
- * - `review`: the reviewer's verdict on a report (`to` is the worker, `verdict` is set).
+ * - `report`: what a worker did (`to` is whoever asked).
+ * - `review`: the reviewer's verdict on the team's finished work (`to` is the lead, `verdict` is set).
  * - `error`: a turn that could not run or failed.
  */
 export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error';
@@ -389,10 +351,10 @@ export type MessageImage = {
 
 export type Message = {
   id: string;
-  workstreamId: string;
+  channelId: string;
   /** Everything one request set off shares a run: the person's message, the delegation under it, and the answer. */
   runId: string;
-  /** Rises by one per message in a workstream. */
+  /** Rises by one per message in a channel. */
   seq: number;
   /** "user" or an agent's handle. */
   from: string;
@@ -414,10 +376,10 @@ export type Message = {
 /** One thing an agent did in a turn, as its CLI said it: the detail behind its thread. */
 export type Step = {
   id: number;
-  workstreamId: string;
+  channelId: string;
   runId: string;
   handle: string;
-  /** The `seq` of the workstream's newest message when the turn this happened in began: the step comes after that message. */
+  /** The `seq` of the channel's newest message when the turn this happened in began: the step comes after that message. */
   after: number;
   /** Something written on the way to the answer, a tool used, or what a command printed. */
   kind: 'text' | 'tool' | 'output';
@@ -428,12 +390,12 @@ export type Step = {
   at: number;
 };
 
-/** What an agent is doing right now. Not kept: it is sent as it changes and with "workstreams.open". */
+/** What an agent is doing right now. Not kept: it is sent as it changes and with "channels.open". */
 export type Activity = {
-  workstreamId: string;
+  channelId: string;
   handle: string;
   working: boolean;
-  /** A few words: "Thinking", "Running npm test", "Editing src/app.ts". Empty when idle. */
+  /** A few words: "Thinking", "Writing", "Working". Empty when idle. */
   note: string;
   /** Who is at work, for an agent with no seat on the team: a subagent, which no message names until it reports. */
   author?: Author | null;
@@ -442,7 +404,7 @@ export type Activity = {
 export type BrowseEntry = {name: string; path: string; folder: boolean};
 export type Browse = {path: string; parent: string | null; entries: BrowseEntry[]};
 
-/** One file read from a workspace folder for the in-app file viewer. */
+/** One file read from a channel's folder for the in-app file viewer. */
 export type FileView = {
   path: string;
   relativePath: string;
@@ -491,58 +453,71 @@ export type Methods = {
   'providers.extend': {params: Extend; result: Extensions};
   /** Changes the settings named and keeps the others. */
   'settings.set': {params: Partial<Settings>; result: Settings};
+  /** Keeps the team every channel has. A run at work goes on with the team it started with. */
+  'team.set': {params: TeamSetup; result: Team};
   /** Lists a directory, folders first. No path: the home directory. `files` also lists files. */
   'browse': {params: {path?: string; files?: boolean}; result: Browse};
-  /** Reads a file inside one of the workspace folders for the in-app file viewer. */
-  'files.read': {params: {folderId: string; path: string; workstreamId?: string}; result: FileView};
+  /** Reads a file in a channel's folder, or in its team's worktree once it has one, for the in-app file viewer. */
+  'files.read': {params: {channelId: string; path: string}; result: FileView};
   /** Reads the markdown body of a single skill or command file on demand. */
   'skills.read': {params: {path: string}; result: string};
-  /** Adds a folder on disk to the list, with a first workstream named "Default". `name` defaults to the folder's own. */
-  'folders.add': {params: {path: string; name?: string}; result: Folder};
-  'folders.rename': {params: {id: string; name: string}; result: null};
-  /** Takes it off the list with its workstreams. Nothing on disk is touched. */
-  'folders.remove': {params: {id: string}; result: null};
-  /** The new workstream gets the team of the folder's newest workstream, or an automatic one. */
-  'workstreams.create': {params: {folderId: string; name: string}; result: Workstream};
-  'workstreams.rename': {params: {id: string; name: string}; result: null};
-  'workstreams.remove': {params: {id: string}; result: null};
-  'workstreams.setTeam': {params: {id: string; team: TeamChoice}; result: Workstream};
-  /** Applies, pushes, or keeps separate a workstream's branch changes in plain English. */
-  'workstreams.land': {params: {id: string; action: LandingAction}; result: Workstream};
-  /** Saves or clears a workstream's unsent composer draft without broadcasting a snapshot. */
-  'workstreams.setDraft': {params: {id: string; body: string}; result: null};
-  /** Compacts the workstream lead's CLI session using its CLI's own compaction command. */
-  'workstreams.compact': {params: {id: string}; result: ContextUsage};
-  /** Clears saved CLI sessions for a workstream so the next message starts fresh at 0% context. */
-  'workstreams.newSession': {params: {id: string}; result: ContextUsage};
+  /** A channel in a folder on this computer, or with none in a scratch folder of its own. */
+  'channels.create': {params: {name: string; folder?: string | null}; result: Channel};
+  'channels.rename': {params: {id: string; name: string}; result: null};
+  /** Takes it off the list with its chat, its worktrees and its scratch folder. Nothing in the person's folder is touched. */
+  'channels.remove': {params: {id: string}; result: null};
+  /** Moves a channel to an absolute folder on this computer, or to a scratch folder with null; its agents start
+   * over there. A DM keeps its folder once it has a message. */
+  'channels.setFolder': {params: {id: string; folder: string | null}; result: Channel};
+  /** Applies, pushes, or keeps separate a channel's branch changes in plain English. */
+  'channels.land': {params: {id: string; action: LandingAction}; result: Channel};
+  /** Saves or clears a channel's unsent composer draft without broadcasting a snapshot. */
+  'channels.setDraft': {params: {id: string; body: string}; result: null};
+  /** Compacts the lead's CLI session using its CLI's own compaction command. */
+  'channels.compact': {params: {id: string}; result: ContextUsage};
+  /** A channel's agents start their next turns with an empty context; a DM goes on in a new chat with its model,
+   * folder and workspace, which is the result. */
+  'channels.newSession': {params: {id: string}; result: Channel};
   /** Its whole chat, oldest first, what its agents are doing, and optionally the `last` tool each of them used. Marks it
    * read, and makes it `current` unless `setCurrent` is false (e.g. a secondary split pane). */
-  'workstreams.open': {params: {id: string; includeLast?: boolean; setCurrent?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
-  /** Everything one agent did in a run, oldest first. Optional `limit` and `beforeId` fetch the newest page cleanly. */
-  'steps': {params: {workstreamId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
-  /** Subscribes this window to live `step` events for the agent logs it has open, and to none of them with no targets. */
-  'steps.watch': {params: {targets?: {workstreamId: string; runId: string; handle: string}[]}; result: null};
+  'channels.open': {params: {id: string; includeLast?: boolean; setCurrent?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
   /** Marks it read, for replies that arrive while it is on screen. */
-  'workstreams.read': {params: {id: string}; result: null};
-  /** The person writes in a workstream: to its lead, whoever the message names. */
-  'send': {params: {workstreamId: string; body: string; images?: ImageAttachment[]}; result: Message};
+  'channels.read': {params: {id: string}; result: null};
+  /** The latest chat with a model in a folder (none: scratch), or a new one there named "New chat" until its first
+   * message names it. `effort` and `fast` also change an existing chat's. */
+  'dms.open': {params: {provider: ProviderId; model: string; effort?: string; fast?: boolean; folder?: string | null}; result: Channel};
+  /** A new chat with a DM's model, in its folder and workspace. */
+  'dms.newSession': {params: {id: string}; result: Channel};
+  /** Every chat with a model, newest first. */
+  'dms.past': {params: {provider: ProviderId; model: string}; result: Channel[]};
+  /** Works in the folder itself or in a worktree of its own. Only before the chat's first message. */
+  'dms.setWorkspace': {params: {id: string; worktree: boolean}; result: Channel};
+  /** Changes a DM's effort or fast mode; the chat goes on in the same session. */
+  'dms.setEffort': {params: {id: string; effort?: string; fast?: boolean}; result: Channel};
+  /** Everything one agent did in a run, oldest first. Optional `limit` and `beforeId` fetch the newest page cleanly. */
+  'steps': {params: {channelId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
+  /** Subscribes this window to live `step` events for the agent logs it has open, and to none of them with no targets. */
+  'steps.watch': {params: {targets?: {channelId: string; runId: string; handle: string}[]}; result: null};
+  /** The person writes in a channel: to its lead, whoever the message names. */
+  'send': {params: {channelId: string; body: string; images?: ImageAttachment[]}; result: Message};
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
   'images.read': {params: {path: string}; result: string};
-  /** Stops the team's work in a workstream. */
-  'stop': {params: {workstreamId: string}; result: null};
+  /** Stops the agents' work in a channel. */
+  'stop': {params: {channelId: string}; result: null};
 };
 
 export type Events = {
   snapshot: Snapshot;
-  /** Targeted update for a single workstream (team, name, or unread state) without re-sending the entire snapshot. */
-  workstream: Workstream;
-  /** Targeted update when settings change without altering automatic team seating. */
+  /** Targeted update for a single channel (name, folder, workspace, model or unread state) without re-sending the
+   * entire snapshot. */
+  channel: Channel;
+  /** Targeted update when settings change. */
   settings: Settings;
   message: Message;
   activity: Activity;
-  /** Live context window usage update for a workstream's lead session. */
-  context: {workstreamId: string; context: ContextUsage};
-  /** In any workstream; the interface keeps each agent's last tool, and those of the agent whose log is open. */
+  /** Live context window usage update for a channel's lead session. */
+  context: {channelId: string; context: ContextUsage};
+  /** In any channel; the interface keeps each agent's last tool, and those of the agent whose log is open. */
   step: Step;
   /** What a CLI lists now, asked behind its page. Not sent for a listing that a change has overtaken. */
   extensions: Extensions;

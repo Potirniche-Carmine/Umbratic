@@ -1,4 +1,4 @@
-//! The Umbratic engine: it keeps the folders, workstreams and chats, runs the teams' agents through the Claude
+//! The Umbratic engine: it keeps the channels, DMs and chats, runs the agents through the Claude
 //! Code, Codex, Antigravity and Grok Build CLIs, and talks to the interface over one sealed WebSocket on this
 //! computer.
 
