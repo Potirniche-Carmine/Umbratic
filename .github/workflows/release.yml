@@ -1,5 +1,5 @@
 # Builds, signs and checks Umbratic for macOS and Windows (arm64 and x64 each), then puts all 8 files on the
-# draft release of the pushed tag; publish the draft on the Releases page (README.md, "Releasing"). Run it by
+# release of the pushed tag and publishes it as the latest (README.md, "Releasing"). Run it by
 # hand ("Run workflow") for an unsigned trial build: its packages stay in the run's artifacts. Every push to main
 # makes such a trial build too, which keeps the build caches current: a tag's run can only use caches saved on main.
 #
@@ -274,7 +274,7 @@ jobs:
           retention-days: 14
 
   publish:
-    name: Add to the draft release
+    name: Publish the release
     needs: [macos, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -293,7 +293,7 @@ jobs:
           pattern: packages-*
           merge-multiple: true
           path: dist/packages
-      - name: Upload all 8 files to the draft release
+      - name: Upload all 8 files and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: npm run release -- "${GITHUB_REF_NAME#v}" --prebuilt
+        run: npm run release -- "${GITHUB_REF_NAME#v}" --prebuilt --publish

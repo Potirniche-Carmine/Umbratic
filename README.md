@@ -60,7 +60,7 @@ npm run install:windows                                                  # build
 
 ### Releasing
 
-Pushing a version tag on `main` builds, signs and notarizes Umbratic for macOS and Windows on GitHub and puts all eight files on a draft release (one-time setup: the top of [`.github/workflows/release.yml`](.github/workflows/release.yml)).
+Pushing a version tag on `main` builds, signs and notarizes Umbratic for macOS and Windows on GitHub, puts all eight files on the release and publishes it (one-time setup: the top of [`.github/workflows/release.yml`](.github/workflows/release.yml)).
 
 ```sh
 npm run version:prepare -- 0.2.1   # then write docs/releases/0.2.1.md and CHANGELOG.md, commit, and push main
@@ -68,7 +68,7 @@ git tag v0.2.1
 git push origin v0.2.1
 ```
 
-When the [Release run](https://github.com/Potirniche-Carmine/Umbratic/actions/workflows/release.yml) finishes (about an hour), open the draft on [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases) and press **Publish release**. **Run workflow** on that page makes an unsigned trial build instead. `npm run release -- VERSION` on the Mac and the Windows PC still releases without GitHub's runners.
+The [Release run](https://github.com/Potirniche-Carmine/Umbratic/actions/workflows/release.yml) publishes the release on [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases) when it finishes; a run that fails leaves a draft or nothing, never a release missing files. **Run workflow** on that page makes an unsigned trial build instead. `npm run release -- VERSION` on the Mac and the Windows PC still releases without GitHub's runners.
 
 ### Diagnostic logging (opt-in)
 
