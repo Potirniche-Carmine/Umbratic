@@ -22,7 +22,7 @@ use umbratic_engine::link::Key;
 use umbratic_engine::model::{
     Access, Author, ChannelKind, MessageKind, ProviderId, Role, StepKind, LEAD, USER,
 };
-use umbratic_engine::providers::{self, Heard, Paths, Turn};
+use umbratic_engine::providers::{self, Did, Heard, Paths, Turn};
 use umbratic_engine::store::{Draft, Store};
 
 const SETTINGS_KEY: &str = "settings";
@@ -392,9 +392,9 @@ fn bench_database() {
     // Seed one heavy run with 2,000 steps for realistic log pagination
     let heavy_ws = &ws_ids[0];
     for i in 0..2000 {
-        let _ = store.add_step(heavy_ws, "heavy-run", "worker-1", 400, StepKind::Tool, "Running cargo test", Some("cargo test --workspace")).unwrap();
+        let _ = store.add_step(heavy_ws, "heavy-run", "worker-1", 400, did(StepKind::Tool, "Running cargo test", Some("cargo test --workspace"))).unwrap();
         if i % 10 == 0 {
-            let _ = store.add_step(heavy_ws, "heavy-run", "worker-1", 400, StepKind::Output, "test result: ok", None).unwrap();
+            let _ = store.add_step(heavy_ws, "heavy-run", "worker-1", 400, did(StepKind::Output, "test result: ok", None)).unwrap();
         }
     }
     let mut step_page_times = Vec::with_capacity(100);
@@ -463,7 +463,7 @@ fn bench_database() {
             for s in 0..250 {
                 let kind = if s % 2 == 0 { StepKind::Tool } else { StepKind::Output };
                 let detail = (kind == StepKind::Tool).then_some("crates/umbratic-engine/src/engine.rs");
-                let _ = w_store.add_step(&ws, "storm-run", &handle, 400, kind, "Running build check", detail).unwrap();
+                let _ = w_store.add_step(&ws, "storm-run", &handle, 400, did(kind, "Running build check", detail)).unwrap();
             }
         }));
     }
@@ -692,4 +692,9 @@ fn main() {
     bench_database();
     bench_link();
     bench_cli_stream();
+}
+
+/// One step of an agent's own, as a CLI tells it.
+fn did(kind: StepKind, body: &str, detail: Option<&str>) -> Did {
+    Did { kind, body: body.to_owned(), detail: detail.map(str::to_owned), call: None, within: None }
 }

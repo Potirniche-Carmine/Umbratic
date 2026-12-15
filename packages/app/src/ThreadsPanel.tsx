@@ -11,7 +11,7 @@ import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
-import {agentLog, caption, firstLines, subAgents, thread, threadBody, type LogItem, type Run} from './runs';
+import {agentLog, caption, firstLines, leadLog, subAgents, thread, threadBody, type Run} from './runs';
 import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 import {Steps, useNote, useSteps, type StepsSource} from './Work';
@@ -25,7 +25,8 @@ const EMPTY_MESSAGES: Message[] = [];
 export type PanelView =
   | {kind: 'roster'}
   | {kind: 'threads'; runId: string}
-  | {kind: 'agent'; handle: string; runId?: string; backToThreads?: boolean}
+  /** `back` is what Back returns to: the sub-agent threads or the log the agent was opened from. */
+  | {kind: 'agent'; handle: string; runId?: string; back?: PanelView}
   | {kind: 'task'; taskId: string}
   | {kind: 'diff'; taskId: string}
   | {kind: 'notes'};
@@ -42,33 +43,6 @@ export const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, s
     {({hovered}) => <Icon name={icon} color={hovered ? colors.text : colors.secondary} size={size} />}
   </Hoverable>;
 });
-
-/** Full activity log for the lead, including tool steps and incoming reports in order while hiding the user prompt,
- * delegated tasks/reviewer handoffs (shown in those agents' own views), and what the lead wrote to the person, which
- * the chat shows. */
-function leadLog(run: Run, steps: Step[]): LogItem[] {
-  const did = steps.filter(step => step.runId === run.id && step.handle === 'lead').sort((a, b) => a.id - b.id);
-  const relevant = run.messages.filter(message => {
-    if (message.from === 'user' || message.kind === 'skill' || message.kind === 'scheduled') return false;
-    if (message.from === 'lead' && !message.main && (message.kind === 'task' || message.to.includes('reviewer'))) return false;
-    return message.from === 'lead' || message.to.includes('lead');
-  });
-  const items: LogItem[] = [];
-  let next = 0;
-  let last = 'start';
-  const work = (before: number) => {
-    const from = next;
-    while (next < did.length && did[next].after < before) next++;
-    if (next > from) items.push({type: 'work', key: `after-${last}`, steps: did.slice(from, next)});
-  };
-  for (const message of relevant) {
-    work(message.seq);
-    if (!(message.from === 'lead' && message.main)) items.push({type: 'message', message});
-    last = message.id;
-  }
-  work(Infinity);
-  return items;
-}
 
 /** Who an agent is in a run: as what it wrote there says, else as the engine said when it set to work, else by its seat. */
 export function whoIs(handle: string, run: Run | null, agents: Agent[], providers: Provider[], seen: Record<string, Activity>): {provider: Provider['id'] | null; name: string} {
@@ -231,14 +205,16 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
   const canGoBack = view.kind !== 'roster';
   const goRoster = useCallback(() => onView({kind: 'roster'}), [onView]);
   const goBack = useCallback(() => {
-    if (view.kind === 'agent' && view.backToThreads && view.runId) onView({kind: 'threads', runId: view.runId});
-    else onView({kind: 'roster'});
+    onView(view.kind === 'agent' && view.back ? view.back : {kind: 'roster'});
   }, [view, onView]);
   useEscape(goBack, open && canGoBack);
 
   const selectAgentFromThreads = useCallback((handle: string, runId: string) => {
-    onView({kind: 'agent', handle, runId, backToThreads: true});
+    onView({kind: 'agent', handle, runId, back: {kind: 'threads', runId}});
   }, [onView]);
+  const selectAgentFromLog = useCallback((handle: string, runId: string) => {
+    if (view.kind === 'agent') onView({kind: 'agent', handle, runId, back: view});
+  }, [view, onView]);
 
   const latestRun = runs[runs.length - 1] ?? null;
   const threadsRun = view.kind === 'threads' ? runs.find(run => run.id === view.runId) ?? null : null;
@@ -270,8 +246,8 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
         <AgentView channelId={channelId} handle={view.handle} run={agentRun} agents={agents} providers={providers}
           seen={!agentRun || agentRun === latestRun ? activity : NOBODY} direct={direct}
           doingLabel={agentDoingLabel} steps={steps} paused={paused}
-          backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back'}
-          onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
+          backLabel={view.back?.kind === 'threads' ? 'Back to sub-agent threads' : 'Back'}
+          onBack={goBack} onOpenAgent={selectAgentFromLog} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (view.kind === 'task' || view.kind === 'diff' || view.kind === 'notes') && side ? side : home}
     </View>
   </Animated.View>;
@@ -378,9 +354,9 @@ const ThreadsView = memo(function ThreadsView({run, agents, providers, activity,
 });
 
 /** One agent: its model name, role tag, effort, and full interleaved thread + tool activity log. */
-const AgentView = memo(function AgentView({channelId, handle, run, agents, providers, seen, direct, doingLabel, steps, paused, backLabel, onBack, onOpenFile, onDismiss}: {
+const AgentView = memo(function AgentView({channelId, handle, run, agents, providers, seen, direct, doingLabel, steps, paused, backLabel, onBack, onOpenAgent, onOpenFile, onDismiss}: {
   channelId: string; handle: string; run: Run | null; agents: Agent[]; providers: Provider[]; seen: Record<string, Activity>; direct?: boolean; doingLabel?: string; steps: StepsSource;
-  paused?: boolean; backLabel: string; onBack: () => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
+  paused?: boolean; backLabel: string; onBack: () => void; onOpenAgent: (handle: string, runId: string) => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const styles = useStyles();
   const agent = agents.find(item => item.handle === handle);
@@ -405,7 +381,8 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
       </View>
     </View>
     {run
-      ? <AgentLog key={`${run.id}:${handle}`} channelId={channelId} run={run} handle={handle} doingLabel={doingLabel} steps={steps} paused={paused} onOpenFile={onOpenFile} />
+      ? <AgentLog key={`${run.id}:${handle}`} channelId={channelId} run={run} handle={handle} agents={agents} providers={providers} seen={seen}
+        doingLabel={doingLabel} steps={steps} paused={paused} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />
       : <View style={styles.emptyAgent}>
         {doingLabel
           ? <Now channelId={channelId} handle={handle} label={doingLabel} paused={paused} />
@@ -502,8 +479,27 @@ const Now = memo(function Now({channelId, handle, label, paused}: {channelId: st
   </View>;
 });
 
-const AgentLog = memo(function AgentLog({channelId, run, handle, doingLabel, steps: source, paused, onOpenFile}: {
-  channelId: string; run: Run; handle: string; doingLabel?: string; steps: StepsSource; paused?: boolean; onOpenFile?: (path: string) => void;
+/** A sub-agent the agent handed work to, in the agent's log: who it is and what it was asked, which opens its log. */
+const SubAgentRow = memo(function SubAgentRow({handle, runId, provider, name, asked, onOpen}: {
+  handle: string; runId: string; provider: Provider['id'] | null; name: string; asked: string; onOpen: (handle: string, runId: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`Everything ${roleLabel(handle)} did`} onPress={() => onOpen(handle, runId)}
+    style={({hovered, pressed}) => [styles.logEntryCard, styles.subAgentRow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+    {({hovered}) => <>
+      <Face provider={provider} size={22} />
+      <View style={styles.agentCardIdentity}>
+        <Text selectable={false} numberOfLines={1} style={styles.subAgentName}>{name}</Text>
+        {asked ? <Text selectable={false} numberOfLines={1} style={styles.subAgentAsked}>{asked}</Text> : null}
+      </View>
+      <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={14} />
+    </>}
+  </Hoverable>;
+});
+
+const AgentLog = memo(function AgentLog({channelId, run, handle, agents, providers, seen, doingLabel, steps: source, paused, onOpenAgent, onOpenFile}: {
+  channelId: string; run: Run; handle: string; agents: Agent[]; providers: Provider[]; seen: Record<string, Activity>; doingLabel?: string; steps: StepsSource;
+  paused?: boolean; onOpenAgent: (handle: string, runId: string) => void; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const {steps, loading, hasMore, loadingEarlier, loadEarlier} = useSteps(source, run.id, handle);
@@ -524,7 +520,10 @@ const AgentLog = memo(function AgentLog({channelId, run, handle, doingLabel, ste
         <Text selectable={false} style={styles.logToggleText}>{loadingEarlier ? 'Loading earlier steps…' : 'Show earlier steps'}</Text>
       </Hoverable>
     ) : null}
-    {items.map(item => (item.type === 'message'
+    {items.map(item => (item.type === 'agent'
+      ? <SubAgentRow key={`agent-${item.handle}`} handle={item.handle} runId={run.id} asked={item.asked} onOpen={onOpenAgent}
+        {...whoIs(item.handle, run, agents, providers, seen)} />
+      : item.type === 'message'
       ? <View key={item.message.id} style={[
         styles.logEntryCard,
         item.message.kind === 'review' && [
@@ -604,6 +603,9 @@ const useStyles = themed(colors => StyleSheet.create({
   logEntryCard: {width: '100%', minWidth: 0, backgroundColor: colors.raised, borderRadius: 11, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline,
     paddingHorizontal: 12, paddingVertical: 10, overflow: 'hidden'},
   reviewEntryCard: {borderLeftWidth: 3, borderColor: colors.inputBorder},
+  subAgentRow: {flexDirection: 'row', alignItems: 'center', gap: 9, paddingVertical: 8},
+  subAgentName: {fontSize: 13, lineHeight: 17, fontWeight: '600', color: colors.text, flexShrink: 1},
+  subAgentAsked: {fontSize: 12, lineHeight: 16, color: colors.muted, flexShrink: 1},
   work: {marginLeft: 6, paddingLeft: 16, paddingVertical: 2, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
   now: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 20},
   nowText: {fontSize: 13, color: colors.muted, flexShrink: 1},

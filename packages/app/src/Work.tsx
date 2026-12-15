@@ -7,7 +7,7 @@ import {Icon} from './Icon';
 import {FileLink, Markdown, namesFile} from './Markdown';
 import {listenNotes, noteOf} from './notes';
 import type {Step} from './protocol';
-import {outputEnd, stepRows} from './runs';
+import {outputEnd, stepRows, type StepRow} from './runs';
 import {themed, useTheme} from './theme';
 
 /** The lines of a command, and of what it printed, that show before the rest is asked for. */
@@ -162,15 +162,23 @@ export function useSteps(source: StepsSource, runId: string, handle: string): {
 /** An agent's steps, in the order it took them. */
 export const Steps = memo(function Steps({steps, onOpenFile}: {steps: Step[]; onOpenFile?: (path: string) => void}) {
   const rows = useMemo(() => stepRows(steps), [steps]);
-  return <>{rows.map(row => <Did key={row.step.id} step={row.step} output={row.output} onOpenFile={onOpenFile} />)}</>;
+  return <>{rows.map(row => <Did key={row.step.id} step={row.step} output={row.output} inner={row.inner} onOpenFile={onOpenFile} />)}</>;
 });
+
+/** How many steps are under a step, all the way down. */
+function count(rows: StepRow[]): number {
+  let total = 0;
+  for (const row of rows) total += 1 + (row.inner ? count(row.inner) : 0);
+  return total;
+}
 
 /**
  * One step of a turn: a tool with what it was given, what a command printed, or something the agent wrote. A tool's
  * node sits on the line down its log. A command is one line until it is pressed: then it shows with the start of
- * itself and the end of what it printed, and pressed again, with all of both.
+ * itself and the end of what it printed, and pressed again, with all of both. A step that started a sub-agent of the
+ * CLI's own is one line with how many steps that sub-agent took, which shows them on a line of their own.
  */
-const Did = memo(function Did({step, output, onOpenFile}: {step: Step; output?: Step; onOpenFile?: (path: string) => void}) {
+const Did = memo(function Did({step, output, inner, onOpenFile}: {step: Step; output?: Step; inner?: StepRow[]; onOpenFile?: (path: string) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [shown, setShown] = useState<Shown>('none');
   if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} onFilePress={onOpenFile} />;
@@ -178,15 +186,17 @@ const Did = memo(function Did({step, output, onOpenFile}: {step: Step; output?: 
   const detailLines = step.detail ? step.detail.split('\n').map(line => line.trim()).filter(Boolean) : [];
   const detailFiles = onOpenFile && detailLines.length > 0 && detailLines.length <= 20 && detailLines.every(namesFile) ? detailLines : null;
   const command = detailFiles ? null : step.detail;
-  if (command || output) {
+  if (command || output || inner) {
     const long = (!!command && (command.length > GIVEN_LETTERS || outputStart(command, GIVEN_LINES).cut))
       || (!!output && outputEnd(output.body, OUTPUT_LINES).cut);
+    const steps = inner ? count(inner) : 0;
     return <View style={styles.tool}>
       <View style={styles.node}><View style={styles.nodeDot} /></View>
       <Hoverable accessibilityRole="button" accessibilityState={{expanded: shown !== 'none'}}
         onPress={() => setShown(now => (now === 'none' ? 'some' : now === 'some' && long ? 'all' : 'none'))}
         style={({hovered, pressed}) => [styles.fold, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
         <Text selectable={false} numberOfLines={shown === 'none' ? 2 : undefined} style={styles.toolText}>{step.body}</Text>
+        {steps ? <Text selectable={false} style={styles.count}>{steps === 1 ? '1 step' : `${steps} steps`}</Text> : null}
         <Icon name={shown === 'none' ? 'chevronRight' : 'chevronDown'} color={colors.faint} size={11} />
       </Hoverable>
       {shown !== 'none' && command
@@ -194,6 +204,11 @@ const Did = memo(function Did({step, output, onOpenFile}: {step: Step; output?: 
         : null}
       {shown !== 'none' && output
         ? <Mono text={output.body} most={OUTPUT_LINES} end boxed whole={shown === 'all'} onWhole={whole => setShown(whole ? 'all' : 'some')} />
+        : null}
+      {shown !== 'none' && inner
+        ? <View style={styles.inner}>
+          {inner.map(row => <Did key={row.step.id} step={row.step} output={row.output} inner={row.inner} onOpenFile={onOpenFile} />)}
+        </View>
         : null}
     </View>;
   }
@@ -268,6 +283,9 @@ const useStyles = themed(colors => StyleSheet.create({
   detailFiles: {gap: 2, alignItems: 'flex-start', minWidth: 0, maxWidth: '100%'},
   detailFileRow: {flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%', paddingHorizontal: 6, paddingVertical: 2, marginLeft: -6, borderRadius: 6},
   detailFileText: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.link, flexShrink: 1},
+  count: {fontSize: 12, lineHeight: 19, color: colors.faint, flexShrink: 0},
+  // What a sub-agent of the CLI's own did: on a line of its own under the step that started it, as the log is.
+  inner: {marginTop: 6, marginBottom: 2, paddingLeft: 16, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
   said: {fontSize: 13, lineHeight: 19, color: colors.secondary},
   monoWrap: {minWidth: 0, maxWidth: '100%'},
   mono: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.muted, flexShrink: 1},

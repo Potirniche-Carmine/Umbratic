@@ -1141,6 +1141,10 @@ pub struct Did {
     pub kind: StepKind,
     pub body: String,
     pub detail: Option<String>,
+    /// The id its CLI gave a tool call that started a sub-agent of the CLI's own.
+    pub call: Option<String>,
+    /// The `call` that started the CLI's own sub-agent this was done by.
+    pub within: Option<String>,
 }
 
 /// The MCP server name Umbratic uses for managed Playwright browser access so it never collides with a user's own
@@ -1727,7 +1731,7 @@ impl Progress {
             Some((end, _)) => format!("{}…", &trimmed[..end]),
             None => trimmed.to_owned(),
         };
-        self.did.push(Did { kind: StepKind::Text, body, detail: None });
+        self.did.push(Did { kind: StepKind::Text, body, detail: None, call: None, within: None });
     }
 
     /// A tool the agent used: `doing` is the few words shown as it works, `given` the whole of what the tool got, with
@@ -1752,7 +1756,7 @@ impl Progress {
             Some((end, _)) => format!("{}…", &given[..end]),
             None => given.to_owned(),
         });
-        self.did.push(Did { kind: StepKind::Tool, body: doing.to_owned(), detail });
+        self.did.push(Did { kind: StepKind::Tool, body: doing.to_owned(), detail, call: None, within: None });
     }
 
     fn printed(&mut self, output: &str) {
@@ -1764,7 +1768,16 @@ impl Progress {
             Some((before, letter)) => format!("…{}", &output[before + letter.len_utf8()..]),
             None => output.to_owned(),
         };
-        self.did.push(Did { kind: StepKind::Output, body, detail: None });
+        self.did.push(Did { kind: StepKind::Output, body, detail: None, call: None, within: None });
+    }
+
+    /// What went in the log from `from` on was done by the CLI's own sub-agent that the call `within` started.
+    fn within(&mut self, from: usize, within: Option<String>) {
+        if within.is_some() {
+            for did in &mut self.did[from..] {
+                did.within.clone_from(&within);
+            }
+        }
     }
 
     /// The step that was being told is over: it goes in the log as it was last told.
@@ -1815,6 +1828,9 @@ impl Did {
     /// ellipsis for the rest: it is the answer's when the answer has what was kept. An ellipsis the agent wrote
     /// itself is part of what it wrote.
     fn said_in(&self, answer: &str) -> bool {
+        if self.within.is_some() {
+            return false;
+        }
         let cut = self.body.chars().count() > TEXT_STEP_CAP;
         self.kind == StepKind::Text && answer.contains(if cut { self.body.strip_suffix('…').unwrap_or(&self.body) } else { &self.body })
     }
@@ -1937,41 +1953,48 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 None
             }
             "assistant" => {
-                // What a sub-agent of the CLI's own does stays inside the tool call that started it.
-                let own = event["parent_tool_use_id"].is_null();
-                if own {
+                // What a sub-agent of the CLI's own does goes in the log under the tool call that started it; its
+                // usage is not this agent's.
+                let within = text_of(&event["parent_tool_use_id"]);
+                if within.is_none() {
                     if let Some((total, cached)) = additive_usage(&event["message"]["usage"]) {
                         progress.record_usage(total, cached, None);
                     }
                 }
+                let from = progress.did.len();
                 let mut doing = None;
                 for block in event["message"]["content"].as_array()? {
                     match block["type"].as_str() {
                         Some("tool_use") => {
                             let (name, input) = (block["name"].as_str().unwrap_or_default(), &block["input"]);
                             let tool = claude_tool(name, input);
-                            if own && matches!(name, "Bash" | "PowerShell") {
+                            if matches!(name, "Bash" | "PowerShell") {
                                 progress.ran(&tool, input["command"].as_str().unwrap_or_default());
                                 progress.commands.extend(block["id"].as_str().map(str::to_owned));
-                            } else if own {
+                            } else {
                                 progress.used(&tool, claude_given(name, input));
+                                if matches!(name, "Task" | "Agent") {
+                                    if let Some(started) = progress.did.last_mut() {
+                                        started.call = text_of(&block["id"]);
+                                    }
+                                }
                             }
                             doing = Some(tool);
                         }
                         Some("thinking") => doing = Some("Thinking".to_owned()),
                         Some("text") => {
-                            if own {
-                                progress.wrote(block["text"].as_str().unwrap_or_default());
-                            }
+                            progress.wrote(block["text"].as_str().unwrap_or_default());
                             doing = Some("Writing".to_owned());
                         }
                         _ => {}
                     }
                 }
+                progress.within(from, within);
                 doing
             }
             // What its tools gave back. A command's output is kept; a file read or a search is not.
             "user" => {
+                let from = progress.did.len();
                 for block in event["message"]["content"].as_array()? {
                     if block["type"] == "tool_result" && block["tool_use_id"].as_str().is_some_and(|id| progress.commands.remove(id)) {
                         let said = &block["content"];
@@ -1979,6 +2002,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         progress.printed(parts.as_deref().or(said.as_str()).unwrap_or_default());
                     }
                 }
+                progress.within(from, text_of(&event["parent_tool_use_id"]));
                 None
             }
             "rate_limit_event" => {
@@ -3237,6 +3261,50 @@ mod tests {
         assert_eq!(told[0], (StepKind::Text, "Checking the parser…".to_owned(), None));
     }
 
+    /// What Claude Code's own sub-agent does is kept under the Task call that started it: its tools, what its commands
+    /// printed and what it wrote, even what reads like the answer. Its usage is not the agent's.
+    #[test]
+    fn claude_sub_agent_steps_are_kept_under_their_call() {
+        let lines = [
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"usage": {"input_tokens": 100}, "content": [
+                {"type": "tool_use", "id": "toolu_task", "name": "Task", "input": {"description": "Find the tests", "prompt": "Find the tests.", "subagent_type": "Explore"}}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_task", "message": {"usage": {"input_tokens": 90000}, "content": [
+                {"type": "tool_use", "id": "toolu_sub_1", "name": "Grep", "input": {"pattern": "describe\\("}}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_task", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_sub_2", "name": "Bash", "input": {"command": "ls tests"}}]}}),
+            json!({"type": "user", "parent_tool_use_id": "toolu_task", "message": {"content": [
+                {"tool_use_id": "toolu_sub_2", "type": "tool_result", "content": "app.test.ts\n"}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_task", "message": {"content": [{"type": "text", "text": "The tests are in tests/."}]}}),
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
+                {"tool_use_id": "toolu_task", "type": "tool_result", "content": [{"type": "text", "text": "The tests are in tests/."}]}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "The tests are in tests/."}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "The tests are in tests/.", "session_id": "s-1"}),
+        ];
+        let mut progress = Progress { folder: PathBuf::from("/work"), ..Progress::default() };
+        let mut told = Vec::new();
+        for line in &lines {
+            read(ProviderId::Claude, line, &mut progress);
+            told.extend(progress.ready());
+        }
+        told.extend(progress.rest());
+        let got: Vec<(StepKind, &str, Option<&str>, Option<&str>)> =
+            told.iter().map(|did| (did.kind, did.body.as_str(), did.call.as_deref(), did.within.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                (StepKind::Tool, "Working with a sub-agent", Some("toolu_task"), None),
+                (StepKind::Tool, "Searching the folder", None, Some("toolu_task")),
+                (StepKind::Tool, "Running ls tests", None, Some("toolu_task")),
+                (StepKind::Output, "app.test.ts", None, Some("toolu_task")),
+                // The sub-agent's report is its own step; the agent's answer that says the same is the reply.
+                (StepKind::Text, "The tests are in tests/.", None, Some("toolu_task")),
+            ]
+        );
+        assert_eq!(told[1].detail.as_deref(), Some("describe\\("));
+        // The sub-agent's context is not the agent's.
+        assert_eq!(progress.last_usage.map(|usage| usage.context_tokens), Some(100));
+    }
+
     /// Claude Code's lines are the ones version 2.1.337 writes; the others are the shapes in their makers' documentation
     /// and source.
     #[test]
@@ -3258,7 +3326,7 @@ mod tests {
                 json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [{"tool_use_id": "toolu_2", "type": "tool_result", "content": "1\thello"}]}}),
                 json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
                     {"type": "tool_use", "id": "toolu_3", "name": "Agent", "input": {"description": "Look around", "prompt": "Find the tests."}}]}}),
-                // Inside the CLI's own sub-agent: not this agent's step.
+                // Inside the CLI's own sub-agent: its step, kept under the call that started it.
                 json!({"type": "assistant", "parent_tool_use_id": "toolu_3", "message": {"content": [
                     {"type": "tool_use", "id": "toolu_4", "name": "Bash", "input": {"command": "find . -name '*.test.*'"}}]}}),
                 json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
@@ -3282,6 +3350,7 @@ mod tests {
                 step(Tool, "Reading note.txt", Some("docs/note.txt")),
                 step(Tool, "Editing note.txt", None),
                 step(Tool, "Working with a sub-agent", Some("Find the tests.")),
+                step(Tool, "Running find . -name '*.test.*'", None),
                 // The few words say the whole command, so nothing is added to them.
                 step(Tool, "Running npm test", None),
                 step(Output, "14 passed", None),

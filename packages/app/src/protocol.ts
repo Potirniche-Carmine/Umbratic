@@ -493,6 +493,10 @@ export type Step = {
   /** The whole of what a tool was given, when the few words leave some out: the command, the path, the search. */
   detail: string | null;
   at: number;
+  /** The id its CLI gave a tool call that started a sub-agent of the CLI's own, on the step for that call. */
+  call: string | null;
+  /** On a step a CLI's own sub-agent did: the `call` that started it. */
+  within: string | null;
 };
 
 /** What an agent is doing right now. Not kept: it is sent as it changes and with "channels.open". */

@@ -1,10 +1,16 @@
 // What a team says and does in the demo: one request's run, written out. The demo engine (`engine.ts`) plays it
 // beat by beat, the way the engine's turns arrive from the CLIs, so the interface draws it as it draws a real one.
 
-import type {ProviderId} from '../../../../packages/app/src/protocol';
+import type {Author, ProviderId} from '../../../../packages/app/src/protocol';
 
-/** One thing an agent does in a turn, as a CLI says it: a tool it used, what a command printed, or words on the way. */
-export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: string};
+/** One thing an agent does in a turn, as a CLI says it: a tool it used, what a command printed, or words on the way.
+ * `call` names a tool call that started a sub-agent of the CLI's own; `within`, the call a step of that sub-agent is
+ * under. */
+export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: string; call?: string; within?: string};
+
+/** A subagent a DM's agent hands work to while it works, through Umbratic: who it is, what it is asked, what it does
+ * and what it reports. */
+export type Helper = {author: Author; task: string; does: Did[]; says: string};
 
 /** One turn of an agent: what it does, then what it writes. */
 export type Turn = {does: Did[]; says: string};
@@ -38,18 +44,23 @@ export type Script = {
   /** A task that stops at a usage limit after its first turn's steps, and goes on this many minutes from now. */
   pauses?: Record<string, number>;
   answer?: Turn;
+  /** Subagents the agent hands work to before it answers, in a run without tasks. */
+  helpers?: Helper[];
 };
 
 export const tool = (body: string, detail?: string): Did => ({kind: 'tool', body, detail});
 export const output = (body: string): Did => ({kind: 'output', body});
 export const text = (body: string): Did => ({kind: 'text', body});
+/** What a sub-agent of the CLI's own did, under the call that started it. */
+export const under = (call: string, did: Did): Did => ({...did, within: call});
 
 /** One step the demo engine takes, `at` milliseconds into the run. `task` is the key of the task it is in, if any. */
 export type Beat =
   | {at: number; type: 'busy'; handle: string; note: string; task?: string}
   | {at: number; type: 'idle'; handle: string; task?: string}
   | {at: number; type: 'step'; handle: string; did: Did; task?: string}
-  | {at: number; type: 'post'; from: string; to: string[]; kind: 'message' | 'report' | 'review'; main: boolean; body: string; verdict: 'pass' | 'fail' | null; task?: string}
+  | {at: number; type: 'post'; from: string; to: string[]; kind: 'message' | 'report' | 'review' | 'task'; main: boolean; body: string; verdict: 'pass' | 'fail' | null;
+    task?: string; author?: Author}
   | {at: number; type: 'task'; task: string; handle: string; title: string; body: string}
   | {at: number; type: 'status'; task: string; status: 'done' | 'waiting'; changes?: Changes}
   | {at: number; type: 'moved'; task: string; from: ProviderId; to: ProviderId}
@@ -97,6 +108,14 @@ export function beats(script: Script, workers: string[], reviewer: boolean): Bea
     .replace(/\bWorker (\d)\b/g, (_, n) => `Worker ${seat(`worker-${n}`).slice(7)}`);
 
   let at = turn(out, 'lead', 250, script.lead.does);
+  (script.helpers ?? []).forEach((helper, index) => {
+    const handle = `subagent-${index + 1}`;
+    out.push({at, type: 'post', from: 'lead', to: [handle], kind: 'task', main: false, body: helper.task, verdict: null});
+    at = turn(out, handle, at + 200, helper.does, 'Reading the task');
+    out.push({at, type: 'post', from: handle, to: ['lead'], kind: 'report', main: false, body: helper.says, verdict: null, author: helper.author},
+      {at, type: 'idle', handle});
+    at += 400;
+  });
   if (!wanted.length || !workers.length) {
     out.push({at, type: 'post', from: 'lead', to: ['user'], kind: 'message', main: true, body: named(script.lead.says), verdict: null});
     out.push({at, type: 'idle', handle: 'lead'}, {at, type: 'done'});

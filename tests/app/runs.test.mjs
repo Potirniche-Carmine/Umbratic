@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, firstLines, groupRuns, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepRows, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, firstLines, groupRuns, leadLog, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepRows, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -274,4 +274,62 @@ test('a long message of a log is cut to its first lines, a short one is whole', 
   assert.equal(cut.split("\n").length, 3);
   const one = firstLines('word '.repeat(600));
   assert.ok(one.length <= 1203 && one.endsWith('word\n\n…'));
+});
+
+test('the agent\'s log has a row for each subagent it handed work to, where it handed it, and keeps its report', () => {
+  const list = [
+    message('h', 'user', ['lead'], 'message', true),
+    message('h', 'lead', ['subagent-1'], 'task', false, {body: '@subagent-1\n\n**Check the webhook retries.**\nThen say what the order looks like.'}),
+    message('h', 'lead', ['subagent-2'], 'task', false, {body: 'Read the email helper.'}),
+    message('h', 'subagent-1', ['lead'], 'report', false),
+    message('h', 'lead', ['subagent-1'], 'task', false, {body: 'Now the refunds.'}),
+    message('h', 'lead', ['worker-1'], 'task', false),
+    message('h', 'lead', ['reviewer'], 'message', false),
+    message('h', 'lead', ['user'], 'message', true),
+  ];
+  const [run] = groupRuns(list);
+  let id = 0;
+  const did = (after, body) => ({id: ++id, channelId: 'w1', runId: 'h', handle: 'lead', after, kind: 'tool', body, detail: null, at: id, call: null, within: null});
+  const steps = [did(list[0].seq, 'Reading webhook.ts'), did(list[2].seq, 'Searching the folder'), did(list[3].seq, 'Reading the report')];
+  const shape = leadLog(run, steps).map(item => (item.type === 'agent' ? `${item.handle}: ${item.asked}`
+    : item.type === 'message' ? item.message.id : item.steps.map(step => step.body)));
+  assert.deepEqual(shape, [
+    ['Reading webhook.ts'],
+    'subagent-1: Check the webhook retries.',
+    'subagent-2: Read the email helper.',
+    ['Searching the folder'],
+    list[3].id,
+    ['Reading the report'],
+  ]);
+  // What was done keeps its key as subagents are handed work.
+  const keys = leadLog(run, steps).filter(item => item.type === 'work').map(item => item.key);
+  assert.deepEqual(keys, ['after-start', `after-${list[2].id}`, `after-${list[3].id}`]);
+});
+
+test('what a CLI\'s own sub-agent did goes under the step that started it', () => {
+  let id = 0;
+  const did = (kind, body, extra = {}) => ({id: ++id, channelId: 'w', runId: 'r', handle: 'lead', after: 1, kind, body, detail: null, at: id, call: null, within: null, ...extra});
+  const steps = [
+    did('tool', 'Working with a sub-agent', {detail: 'Find the tests.', call: 'a'}),
+    did('tool', 'Working with a sub-agent', {detail: 'Find the docs.', call: 'b'}),
+    did('tool', 'Running ls tests', {within: 'a'}),
+    did('tool', 'Reading README.md', {within: 'b'}),
+    did('output', 'app.test.ts', {within: 'a'}),
+    did('tool', 'Working with a sub-agent', {call: 'c', within: 'b'}),
+    did('text', 'Nothing in docs/.', {within: 'c'}),
+    did('text', 'The tests are in tests/.', {within: 'a'}),
+    did('tool', 'Running npm test'),
+    did('output', '3 passed'),
+  ];
+  const told = rows => rows.map(row => {
+    const line = row.output ? `${row.step.body} > ${row.output.body}` : row.step.body;
+    return row.inner ? [line, told(row.inner)] : line;
+  });
+  assert.deepEqual(told(stepRows(steps)), [
+    ['Working with a sub-agent', ['Running ls tests > app.test.ts', 'The tests are in tests/.']],
+    ['Working with a sub-agent', ['Reading README.md', ['Working with a sub-agent', ['Nothing in docs/.']]]],
+    'Running npm test > 3 passed',
+  ]);
+  // On a page of a long log without the step that started it, a sub-agent's step stands with the agent's own.
+  assert.deepEqual(told(stepRows(steps.slice(2, 5))), ['Running ls tests > app.test.ts', 'Reading README.md']);
 });

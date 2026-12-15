@@ -249,10 +249,10 @@ export class Engine {
   }
 
   private say(kept: Kept, runId: string, from: string, to: string[], kind: MessageKind, main: boolean, body: string, verdict: Message['verdict'], at: number,
-    images?: Message['images'], thread: string | null = null): Message {
+    images?: Message['images'], thread: string | null = null, author?: Message['author']): Message {
     const agent = this.agents(kept).find(item => item.handle === from);
     const message: Message = {id: this.id('message'), channelId: kept.id, runId: thread ? `task-${thread}` : runId, seq: ++kept.seq, from, to, kind, main, body, verdict,
-      author: agent ? {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model} : null, thread, at,
+      author: author ?? (agent ? {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model} : null), thread, at,
       ...(images?.length ? {images} : {})};
     kept.messages.push(message);
     // A skill the lead saved is a quiet line, not a reply.
@@ -351,7 +351,7 @@ export class Engine {
       case 'idle': this.doing(kept, beat.handle, false, ''); break;
       case 'step': {
         const step: Step = {id: ++this.stepId, channelId: kept.id, runId: taskId ? `task-${taskId}` : runId, handle: beat.handle, after: kept.seq,
-          kind: beat.did.kind, body: beat.did.body, detail: beat.did.detail ?? null, at};
+          kind: beat.did.kind, body: beat.did.body, detail: beat.did.detail ?? null, at, call: beat.did.call ?? null, within: beat.did.within ?? null};
         kept.steps.push(step);
         this.emit('step', step);
         break;
@@ -392,7 +392,7 @@ export class Engine {
           this.taskChanged(kept, task, at);
         }
         break;
-      case 'post': this.say(kept, runId, beat.from, beat.to, beat.kind, beat.main, beat.body, beat.verdict, at, undefined, taskId); break;
+      case 'post': this.say(kept, runId, beat.from, beat.to, beat.kind, beat.main, beat.body, beat.verdict, at, undefined, taskId, beat.author); break;
       case 'done': this.finish(kept); break;
     }
   }

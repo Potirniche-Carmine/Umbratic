@@ -1,6 +1,6 @@
 import type {Agent, Message, Provider, Step} from './protocol';
 import {namesFile} from './syntax';
-import {agentModelName, authorModelName, roleLabel} from './team';
+import {SUBAGENT, agentModelName, authorModelName, roleLabel} from './team';
 
 /** Everything one request set off, in the order it was written. */
 export type Run = {id: string; messages: Message[]};
@@ -273,9 +273,56 @@ export function firstLines(body: string): string | null {
   return `${cut.trimEnd()}\n\n…`;
 }
 
-/** A part of an agent's log: a message of its thread, or what it did between two of them. `key` is the same for
- * as long as the work is in the log. */
-export type LogItem = {type: 'message'; message: Message} | {type: 'work'; key: string; steps: Step[]};
+/** A part of an agent's log: a message of its thread, what it did between two of them, or a sub-agent it handed
+ * work to, with the first line of what it asked, which opens that sub-agent's log. `key` is the same for as long as
+ * the work is in the log. */
+export type LogItem =
+  | {type: 'message'; message: Message}
+  | {type: 'work'; key: string; steps: Step[]}
+  | {type: 'agent'; handle: string; asked: string};
+
+/** The first line of what a message says that has words in it. */
+function opening(body: string): string {
+  for (const line of body.split('\n')) {
+    const words = line.replace(/^[\s#>*_`-]+|[\s*_`]+$/g, '');
+    if (words) return words;
+  }
+  return '';
+}
+
+/** The lead's whole log in a run: its tool steps and the messages to and from it in order, with a row for each
+ * subagent where it first handed it work. It leaves out what the person wrote and what the lead wrote them, which the
+ * chat shows, and tasks and reviewer handoffs, which are in those agents' own logs. */
+export function leadLog(run: Run, steps: Step[]): LogItem[] {
+  const did = steps.filter(step => step.runId === run.id && step.handle === 'lead').sort((a, b) => a.id - b.id);
+  const items: LogItem[] = [];
+  const handed = new Set<string>();
+  let next = 0;
+  let last = 'start';
+  const work = (before: number) => {
+    const from = next;
+    while (next < did.length && did[next].after < before) next++;
+    if (next > from) items.push({type: 'work', key: `after-${last}`, steps: did.slice(from, next)});
+  };
+  for (const message of run.messages) {
+    if (message.from === 'user' || message.kind === 'skill' || message.kind === 'scheduled') continue;
+    if (message.from === 'lead' && !message.main && (message.kind === 'task' || message.to.includes('reviewer'))) {
+      const handle = message.kind === 'task' && message.to.length === 1 ? message.to[0] : null;
+      if (!handle || !SUBAGENT.test(handle) || handed.has(handle)) continue;
+      handed.add(handle);
+      work(message.seq);
+      items.push({type: 'agent', handle, asked: opening(threadBody(message))});
+      last = message.id;
+      continue;
+    }
+    if (message.from !== 'lead' && !message.to.includes('lead')) continue;
+    work(message.seq);
+    if (!(message.from === 'lead' && message.main)) items.push({type: 'message', message});
+    last = message.id;
+  }
+  work(Infinity);
+  return items;
+}
 
 /** One sub-agent's whole log in a run: its thread, with what it did in each turn where it did it. */
 export function agentLog(run: Run, handle: string, steps: Step[]): LogItem[] {
@@ -344,8 +391,9 @@ export function outputEnd(output: string, most: number): {text: string; lines: n
   return {text: output.slice(cutPos + 1), lines: newlines + 1, cut: true};
 }
 
-/** A step of an agent's log, with what its command printed when it ran one. */
-export type StepRow = {step: Step; output?: Step};
+/** A step of an agent's log, with what its command printed when it ran one, and when it started a sub-agent of its
+ * CLI's own, what that sub-agent did. */
+export type StepRow = {step: Step; output?: Step; inner?: StepRow[]};
 
 /** Whether a tool step ran a command: it says so, or was given something that is not a list of files. */
 function ranCommand(step: Step): boolean {
@@ -354,10 +402,10 @@ function ranCommand(step: Step): boolean {
 }
 
 /**
- * An agent's steps as its log draws them: what a command printed goes with the command. A CLI tells a command, then
- * what it printed; commands it ran side by side it tells together, and then what each printed in the same order.
+ * Steps with what a command printed going with the command. A CLI tells a command, then what it printed; commands it
+ * ran side by side it tells together, and then what each printed in the same order.
  */
-export function stepRows(steps: Step[]): StepRow[] {
+function pairRows(steps: Step[]): StepRow[] {
   const rows: StepRow[] = [];
   let at = 0;
   while (at < steps.length) {
@@ -378,4 +426,40 @@ export function stepRows(steps: Step[]): StepRow[] {
     while (at < end) rows.push({step: steps[at++]});
   }
   return rows;
+}
+
+
+/**
+ * An agent's steps as its log draws them: what a command printed goes with the command, and what a sub-agent of its
+ * CLI's own did goes under the step that started it. A sub-agent's step whose start is not in `steps`, as on a page
+ * of a long log, stands with the agent's own.
+ */
+export function stepRows(steps: Step[]): StepRow[] {
+  const calls = new Set<string>();
+  for (const step of steps) if (step.call) calls.add(step.call);
+  if (!calls.size) return pairRows(steps);
+  const own: Step[] = [];
+  const within = new Map<string, Step[]>();
+  for (const step of steps) {
+    const parent = step.within;
+    if (!parent || !calls.has(parent) || parent === step.call) {
+      own.push(step);
+      continue;
+    }
+    const list = within.get(parent);
+    if (list) list.push(step);
+    else within.set(parent, [step]);
+  }
+  const nest = (list: Step[]): StepRow[] => {
+    const rows = pairRows(list);
+    for (const row of rows) {
+      const inner = row.step.call ? within.get(row.step.call) : undefined;
+      if (inner) {
+        within.delete(row.step.call!);
+        row.inner = nest(inner);
+      }
+    }
+    return rows;
+  };
+  return nest(own);
 }

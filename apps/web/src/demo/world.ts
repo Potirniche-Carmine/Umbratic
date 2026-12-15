@@ -1,7 +1,7 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
 import type {Automation, Model, Provider, ProviderId, Seat, SkillText} from '../../../../packages/app/src/protocol';
-import {output, text, tool, type Changes, type Script} from './script';
+import {output, text, tool, under, type Changes, type Script} from './script';
 
 export const HOME = '/Users/you';
 
@@ -633,8 +633,29 @@ const lateFees: Script = {
 
 const said = (says: string, ...does: ReturnType<typeof tool>[]): Script => ({lead: {does, says}});
 
-const receiptsAnswer = said('When the payment provider calls `src/server/payments/webhook.ts`, the order is marked paid. No email goes out yet: there is a `sendEmail` helper in `src/server/email.ts`, but nothing calls it for receipts.',
-  tool('Reading src/server/payments/webhook.ts'), tool('Searching for "sendEmail"', 'rg -n "sendEmail" src'));
+/** Claude Code's own sub-agent, started by the call `EXPLORE`, and a subagent handed work through Umbratic. */
+const EXPLORE = 'toolu_demo_explore';
+const receiptsAnswer: Script = {
+  lead: {
+    does: [
+      tool('Reading src/server/payments/webhook.ts'),
+      {...tool('Working with a sub-agent', 'Find every place that emails a customer, and say what sets each one off.'), call: EXPLORE},
+      under(EXPLORE, tool('Searching the folder', 'sendEmail\\(')),
+      under(EXPLORE, tool('Reading src/server/email.ts')),
+      under(EXPLORE, tool('Running rg -n "sendEmail(" src')),
+      under(EXPLORE, output('src/server/auth/reset.ts:41:  await sendEmail(user.email, resetLink(token));')),
+      under(EXPLORE, text('Only the password reset sends an email. Nothing emails the customer when an order is paid.')),
+      tool('Searching for "sendEmail"', 'rg -n "sendEmail" src'),
+    ],
+    says: 'When the payment provider calls `src/server/payments/webhook.ts`, the order is marked paid. No email goes out yet: there is a `sendEmail` helper in `src/server/email.ts`, but nothing calls it for receipts. The provider can send the same payment twice, and `markPaid` already ignores the second, so a receipt sent from there would go out once.',
+  },
+  helpers: [{
+    author: {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt-6.2-sol'},
+    task: 'Check whether the payment provider sends the paid webhook more than once, and what happens to the order when it does.',
+    does: [tool('Reading src/server/payments/webhook.ts'), tool('Running npm test -- webhook', 'npm test -- webhook'), output(' ✓ tests/webhook.test.ts (6)\n      Tests  6 passed (6)')],
+    says: 'The provider retries the webhook up to three times. `markPaid` is safe to call twice: the second call finds the order already paid and returns.',
+  }],
+};
 const roundingAnswer = said('Discounts are worked out in cents and rounded down once, at the end, in `src/server/orders.ts`. A 15% code on $9.99 comes to $8.49.',
   tool('Reading src/server/orders.ts'));
 const moneyAnswer = said('`formatPrice` and `toCents` were each written twice. I kept the ones in `src/money.ts` and pointed everything at them. Nothing else changed.',

@@ -816,6 +816,10 @@ pub struct Step {
     /// The whole of what a tool was given, when the few words leave some out: the command, the path, the search.
     pub detail: Option<String>,
     pub at: i64,
+    /// The id its CLI gave a tool call that started a sub-agent of the CLI's own, on the step for that call.
+    pub call: Option<String>,
+    /// On a step a CLI's own sub-agent did: the `call` that started it.
+    pub within: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
