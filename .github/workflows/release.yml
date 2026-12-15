@@ -13,9 +13,10 @@
 # 2. Azure (Windows signing):
 #    a. https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade → New registration,
 #       name "Umbratic GitHub release" → Register. Copy its Application (client) ID and Directory (tenant) ID.
-#    b. In it: Certificates & secrets → Federated credentials → Add credential → scenario "GitHub Actions
-#       deploying Azure resources"; Organization Potirniche-Carmine, Repository Umbratic, Entity type
-#       Environment, environment name release; Name umbratic-release → Add.
+#    b. In it: Certificates & secrets → Federated credentials → Add credential → scenario "Other issuer";
+#       Issuer https://token.actions.githubusercontent.com, Subject identifier
+#       repo:Potirniche-Carmine@86137383/Umbratic@1226020349:environment:release (this repository's GitHub
+#       sign-ins name its owner and itself by ID too), Name umbratic-release → Add.
 #    c. https://portal.azure.com/#@/resource/subscriptions/36aaaf05-877f-4d84-8bbc-8639e76711d4/resourceGroups/Relua/providers/Microsoft.CodeSigning/codeSigningAccounts/Relua/users
 #       → Access control (IAM) → Add → Add role assignment → "Artifact Signing Certificate Profile Signer" →
 #       Next → Select members → "Umbratic GitHub release" → Review + assign.
