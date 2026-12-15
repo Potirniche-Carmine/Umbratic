@@ -520,7 +520,8 @@ void UmbraticStopEngine(void)
 {
   _statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
   NSImage *image = [NSImage imageNamed:@"MenuBarIcon"];
-  image.template = YES;
+  // `template` is a C++ keyword, so this Objective-C++ file sets the property by its setter.
+  [image setTemplate:YES];
   image.accessibilityDescription = @"Umbratic";
   _statusItem.button.image = image;
   NSMenu *menu = [NSMenu new];
