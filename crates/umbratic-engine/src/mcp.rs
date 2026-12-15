@@ -1,10 +1,11 @@
-//! Built-in stdio MCP server (`umbratic-engine --mcp-bridge`) for Direct mode cross-CLI subagents.
+//! Built-in stdio MCP server (`umbratic-engine --mcp-bridge`): the tools Umbratic gives a DM's agent and a
+//! channel's lead.
 //!
-//! Each Direct-mode CLI runs with `umbratic` registered as an MCP stdio server and receives
-//! `UMBRATIC_BRIDGE_PORT` + an ephemeral `UMBRATIC_BRIDGE_TOKEN` in its process environment. When the
-//! CLI calls `umbratic_list_providers` or `umbratic_spawn_agents`, this process forwards the request
-//! over loopback TCP (`127.0.0.1`) to the live engine, which runs the requested subagents in the folder
-//! the Direct agent works in.
+//! The CLI runs with `umbratic` registered as an MCP stdio server and receives `UMBRATIC_BRIDGE_PORT`, an ephemeral
+//! `UMBRATIC_BRIDGE_TOKEN` and `UMBRATIC_BRIDGE_TOOLS` in its process environment. A DM's agent gets
+//! `umbratic_list_providers` and `umbratic_spawn_agents`; a channel's lead gets `start_task`, `message_task`,
+//! `finish_task`, `stop_task` and `update_notes`; a CLI run without them (a worker, a reviewer) gets none. Each call is
+//! forwarded over loopback TCP (`127.0.0.1`) to the live engine.
 
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ use tokio::net::TcpStream;
 pub const ENV_PORT: &str = "UMBRATIC_BRIDGE_PORT";
 /// Env var carrying the per-run bearer token for the loopback bridge.
 pub const ENV_TOKEN: &str = "UMBRATIC_BRIDGE_TOKEN";
+/// Env var naming the tools the CLI gets: `lead` for a channel's lead, `dm` for a DM's agent.
+pub const ENV_TOOLS: &str = "UMBRATIC_BRIDGE_TOOLS";
 /// MCP server name registered in provider configs.
 pub const SERVER_NAME: &str = "umbratic";
 
@@ -56,6 +59,45 @@ pub enum BridgeRequest {
         token: String,
         agents: Vec<SpawnAgentSpec>,
     },
+    StartTask {
+        token: String,
+        title: String,
+        prompt: String,
+        writes: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<String>,
+    },
+    MessageTask {
+        token: String,
+        task: String,
+        body: String,
+    },
+    FinishTask {
+        token: String,
+        task: String,
+    },
+    StopTask {
+        token: String,
+        task: String,
+    },
+    UpdateNotes {
+        token: String,
+        notes: String,
+    },
+}
+
+impl BridgeRequest {
+    pub fn token(&self) -> &str {
+        match self {
+            BridgeRequest::ListProviders { token }
+            | BridgeRequest::SpawnAgents { token, .. }
+            | BridgeRequest::StartTask { token, .. }
+            | BridgeRequest::MessageTask { token, .. }
+            | BridgeRequest::FinishTask { token, .. }
+            | BridgeRequest::StopTask { token, .. }
+            | BridgeRequest::UpdateNotes { token, .. } => token,
+        }
+    }
 }
 
 /// JSON-line response returned from the engine's loopback bridge listener to `--mcp-bridge`.
@@ -97,8 +139,15 @@ struct SpawnAgentsArgs {
     agents: Vec<SpawnAgentSpec>,
 }
 
+/// The tools a CLI is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tools {
+    Dm,
+    Lead,
+}
+
 enum BridgeConfig {
-    Ready { port: u16, token: String },
+    Ready { port: u16, token: String, tools: Tools },
     Unavailable(String),
 }
 
@@ -106,14 +155,13 @@ impl BridgeConfig {
     fn from_env() -> Self {
         let port_raw = std::env::var(ENV_PORT).ok().filter(|value| !value.trim().is_empty());
         let token = std::env::var(ENV_TOKEN).ok().filter(|value| !value.trim().is_empty());
+        let tools = if std::env::var(ENV_TOOLS).is_ok_and(|value| value == "lead") { Tools::Lead } else { Tools::Dm };
         match (port_raw, token) {
             (Some(port_str), Some(token)) => match port_str.trim().parse::<u16>() {
-                Ok(port) if port > 0 => Self::Ready { port, token },
+                Ok(port) if port > 0 => Self::Ready { port, token, tools },
                 _ => Self::Unavailable(format!("Invalid {ENV_PORT} value.")),
             },
-            _ => Self::Unavailable(
-                "Umbratic subagent tools are only active inside a running Direct mode session.".to_owned(),
-            ),
+            _ => Self::Unavailable("Umbratic tools are only active inside a running DM or a channel's lead.".to_owned()),
         }
     }
 }
@@ -293,7 +341,14 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
             )
         }
         "ping" => json_result(id, json!({})),
-        "tools/list" => json_result(id, json!({ "tools": tool_definitions() })),
+        "tools/list" => {
+            let tools = match config {
+                BridgeConfig::Ready { tools: Tools::Dm, .. } => dm_tools(),
+                BridgeConfig::Ready { tools: Tools::Lead, .. } => lead_tools(),
+                BridgeConfig::Unavailable(_) => json!([]),
+            };
+            json_result(id, json!({ "tools": tools }))
+        }
         "tools/call" => match serde_json::from_value::<CallToolParams>(request.params) {
             Ok(params) => {
                 let result = call_tool(params, config, conn).await;
@@ -338,7 +393,7 @@ fn tool_result(text: String, is_error: bool) -> Value {
     })
 }
 
-fn tool_definitions() -> Value {
+fn dm_tools() -> Value {
     json!([
         {
             "name": "umbratic_list_providers",
@@ -396,14 +451,113 @@ fn tool_definitions() -> Value {
     ])
 }
 
+fn lead_tools() -> Value {
+    let task = json!({ "type": "string", "description": "The task's number." });
+    json!([
+        {
+            "name": "start_task",
+            "description": "Start a task: a worker does it in the background and its report comes back to you. Returns at once with the task's number and worker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "A few words naming the task." },
+                    "prompt": { "type": "string", "description": "What the worker is to do, standing on its own: the goal, the files, what done looks like." },
+                    "writes": { "type": "boolean", "description": "Whether the task changes files. False for one that only reads." },
+                    "worker": { "type": "string", "description": "The worker to give it to, as worker-2. Leave it out for any free one." }
+                },
+                "required": ["title", "prompt", "writes"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "message_task",
+            "description": "Write to a task's worker. A worker mid-turn reads it when its turn ends.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "task": task, "body": { "type": "string" } },
+                "required": ["task", "body"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "finish_task",
+            "description": "Finish a task once its worker reported and you checked the result: brings a writing task's work in, has it reviewed if the team has a reviewer, and says whether it passed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "task": task },
+                "required": ["task"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "stop_task",
+            "description": "Stop a task and its worker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "task": task },
+                "required": ["task"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "update_notes",
+            "description": "Replace the channel's Notes: what the person wants, what was decided, what is under way. Your next session starts from them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "notes": { "type": "string", "description": "The whole Notes, at most 8,000 characters." } },
+                "required": ["notes"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+/// A string argument of a tool call; a task's number may come as a number.
+fn text_arg(arguments: &Value, key: &str) -> Option<String> {
+    match &arguments[key] {
+        Value::String(text) => Some(text.trim().to_owned()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// The request a lead's tool call makes of the engine, or what is wrong with it.
+fn lead_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequest, String> {
+    let token = token.to_owned();
+    let needs = |key: &str| text_arg(arguments, key).ok_or_else(|| format!("`{name}` needs `{key}`."));
+    Ok(match name {
+        "start_task" => BridgeRequest::StartTask {
+            token,
+            title: needs("title")?,
+            prompt: needs("prompt")?,
+            writes: arguments["writes"].as_bool().ok_or_else(|| "`start_task` needs `writes`, true or false.".to_owned())?,
+            worker: text_arg(arguments, "worker").filter(|worker| !worker.is_empty()),
+        },
+        "message_task" => BridgeRequest::MessageTask { token, task: needs("task")?, body: needs("body")? },
+        "finish_task" => BridgeRequest::FinishTask { token, task: needs("task")? },
+        "stop_task" => BridgeRequest::StopTask { token, task: needs("task")? },
+        "update_notes" => BridgeRequest::UpdateNotes { token, notes: needs("notes")? },
+        other => return Err(format!("Unknown Umbratic tool `{other}`.")),
+    })
+}
+
 async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Option<BridgeConn>) -> Value {
-    let BridgeConfig::Ready { port, token } = config else {
+    let BridgeConfig::Ready { port, token, tools } = config else {
         let BridgeConfig::Unavailable(message) = config else {
             return tool_result("Umbratic bridge is unavailable.".to_owned(), true);
         };
         return tool_result(message.clone(), true);
     };
 
+    if *tools == Tools::Lead {
+        return match lead_request(&params.name, &params.arguments, token) {
+            Ok(request) => match forward_to_engine(*port, &request, conn).await {
+                Ok(response) => tool_result(response.text, !response.ok),
+                Err(error) => tool_result(error, true),
+            },
+            Err(error) => tool_result(error, true),
+        };
+    }
     let request = match params.name.as_str() {
         "umbratic_list_providers" => BridgeRequest::ListProviders { token: token.clone() },
         "umbratic_spawn_agents" => {
@@ -538,9 +692,8 @@ mod tests {
         assert_eq!(replies[1]["result"], json!({}));
 
         assert_eq!(replies[2]["id"], 3);
-        let tools = replies[2]["result"]["tools"].as_array().expect("tools array");
-        let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert_eq!(names, vec!["umbratic_list_providers", "umbratic_spawn_agents"]);
+        // A CLI run without Umbratic's tools, as a worker is, gets none.
+        assert_eq!(replies[2]["result"]["tools"], json!([]));
 
         assert_eq!(replies[3]["id"], 4);
         assert_eq!(replies[3]["error"]["code"], -32601);
@@ -607,6 +760,7 @@ mod tests {
                         ok: ct_eq(token.as_bytes(), b"secret-123") && agents.len() == 1,
                         text: format!("ran {} subagent(s)", agents.len()),
                     },
+                    other => panic!("unexpected {other:?}"),
                 };
                 requests.push(req);
                 let mut out = serde_json::to_string(&response).expect("json");
@@ -648,6 +802,7 @@ mod tests {
             BridgeConfig::Ready {
                 port,
                 token: "secret-123".into(),
+                tools: Tools::Dm,
             },
         )
         .await;
@@ -719,6 +874,7 @@ mod tests {
             BridgeConfig::Ready {
                 port,
                 token: "keep-alive-token".into(),
+                tools: Tools::Dm,
             },
         )
         .await;
@@ -727,5 +883,50 @@ mod tests {
         assert_eq!(replies[1]["result"]["content"][0]["text"], "call-2");
         assert_eq!(replies[2]["result"]["content"][0]["text"], "call-3");
         assert_eq!(server.await.expect("server join"), 3);
+    }
+
+    /// A channel's lead gets its five tools, each call forwarded with its token; a wrong call never leaves the bridge.
+    #[tokio::test]
+    async fn a_lead_gets_its_tools_and_they_are_forwarded() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = TokioBufReader::new(read_half);
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("read line");
+                requests.push(serde_json::from_str::<BridgeRequest>(line.trim()).expect("BridgeRequest"));
+                let mut out = serde_json::to_string(&BridgeResponse { ok: true, text: "done".into() }).expect("json");
+                out.push('\n');
+                write_half.write_all(out.as_bytes()).await.expect("write");
+            }
+            requests
+        });
+        let call = |id: u32, name: &str, arguments: Value| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}).to_string()
+        };
+        let input = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(),
+            call(2, "start_task", json!({"title": "Fix login", "prompt": "Fix it.", "writes": true})),
+            call(3, "finish_task", json!({"task": 3})),
+            call(4, "message_task", json!({"task": "3"})),
+            call(5, "umbratic_spawn_agents", json!({"agents": []})),
+        ]
+        .join("\n")
+            + "\n";
+        let replies = roundtrip_ndjson(&input, BridgeConfig::Ready { port, token: "lead-token".into(), tools: Tools::Lead }).await;
+        let names: Vec<_> = replies[0]["result"]["tools"].as_array().expect("tools").iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert_eq!(names, ["start_task", "message_task", "finish_task", "stop_task", "update_notes"]);
+        assert_eq!(replies[1]["result"]["isError"], false);
+        assert_eq!(replies[2]["result"]["isError"], false);
+        assert_eq!(replies[3]["result"]["isError"], true);
+        assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("needs `body`"));
+        assert_eq!(replies[4]["result"]["isError"], true);
+        let captured = server.await.expect("server join");
+        assert!(matches!(&captured[0], BridgeRequest::StartTask { token, title, writes: true, worker: None, .. } if token == "lead-token" && title == "Fix login"));
+        assert!(matches!(&captured[1], BridgeRequest::FinishTask { task, .. } if task == "3"));
     }
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, firstLines, groupRuns, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepRows, subAgents, thread, threadBody, timeline, took} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, firstLines, groupRuns, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepRows, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -20,7 +20,7 @@ test('groups messages into runs in the order the runs started, each in sequence'
   assert.deepEqual(groupRuns([]), []);
 });
 
-test('a delegated run lists its sub-agents, threads, verdict and the steps the chat shows', () => {
+test('a delegated run lists its sub-agents, threads and verdict', () => {
   const list = [
     message('r', 'user', ['lead'], 'message', true),
     message('r', 'lead', ['worker-1'], 'task', false),
@@ -37,42 +37,10 @@ test('a delegated run lists its sub-agents, threads, verdict and the steps the c
   assert.deepEqual(subAgents(run), ['worker-1', 'worker-2', 'reviewer']);
   assert.equal(thread(run, 'worker-1').length, 5);
   assert.deepEqual(review(run), {passed: true, by: 'Codex'});
-  const shown = timeline(run);
-  assert.deepEqual(shown.map(moment => (moment.type === 'message' ? moment.message.from : moment.text)), [
-    'user',
-    'Worker 1 and Worker 2 started',
-    'Worker 1 sent its work to the reviewer',
-    "The reviewer sent Worker 1's work back",
-    'Worker 1 sent its work to the reviewer',
-    "The reviewer passed Worker 1's work",
-    'Worker 2 sent its work to the reviewer',
-    "The reviewer passed Worker 2's work",
-    'lead',
-  ]);
-  // The tasks of a round are one line, about every worker that was handed one; any other line is about one agent.
-  assert.deepEqual(shown[1].handles, ['worker-1', 'worker-2']);
-  assert.deepEqual(shown[3].handles, ['worker-1']);
-  assert.equal(shown[1].key, list[1].id);
 });
 
-test('the steps say when there is no reviewer, when a worker is blocked or fails, and nothing without delegation', () => {
-  const text = list => timeline(groupRuns(list)[0]).filter(moment => moment.type === 'step').map(moment => moment.text);
-  assert.deepEqual(text([
-    message('n', 'lead', ['worker-1'], 'task', false),
-    message('n', 'worker-1', ['lead'], 'report', false),
-    message('n', 'lead', ['worker-1'], 'task', false),
-    message('n', 'worker-1', ['lead'], 'report', false, {body: 'QUESTION: Should the export use JSON or CSV?'}),
-    message('n', 'lead', ['worker-1'], 'task', false),
-    message('n', 'worker-1', ['lead'], 'report', false, {body: 'BLOCKED: the task has to change.'}),
-    message('n', 'lead', ['worker-2'], 'task', false),
-    message('n', 'worker-2', ['lead'], 'error', false),
-    message('n', 'lead', ['worker-3'], 'task', false),
-    message('n', 'worker-3', ['reviewer'], 'report', false),
-    message('n', 'reviewer', ['worker-3'], 'error', false),
-  ]), ['Worker 1 started', 'Worker 1 finished', 'Worker 1 started', 'Worker 1 asked the lead a question', 'Worker 1 started', 'Worker 1 says the task has to change', 'Worker 2 started', 'Worker 2 could not finish',
-    'Worker 3 started', 'Worker 3 sent its work to the reviewer', "The reviewer could not check Worker 3's work"]);
+test('a run without delegation has no sub-agents, and names read as a list', () => {
   const direct = groupRuns([message('d', 'user', ['lead'], 'message', true), message('d', 'lead', ['user'], 'message', true)])[0];
-  assert.deepEqual(timeline(direct).map(moment => moment.type), ['message', 'message']);
   assert.deepEqual(subAgents(direct), []);
   assert.equal(names(['worker-1']), 'Worker 1');
   assert.equal(names(['worker-1', 'worker-2', 'reviewer']), 'Worker 1, Worker 2 and Reviewer');
@@ -211,7 +179,7 @@ test('threadBody strips redundant routing mentions on reports and tasks while pr
   assert.equal(threadBody(message('t', 'reviewer', ['worker-1'], 'review', false, {body: 'Looks good.\nVERDICT: PASS', verdict: 'pass'})), 'Looks good.');
 });
 
-test('completion-level reviews targeting lead show clean timeline steps and captions', () => {
+test('completion-level reviews targeting lead show clean captions', () => {
   const list = [
     message('c1', 'user', ['lead'], 'message', true),
     message('c1', 'lead', ['worker-1'], 'task', false),
@@ -223,17 +191,6 @@ test('completion-level reviews targeting lead show clean timeline steps and capt
     message('c1', 'reviewer', ['lead'], 'error', false, {body: 'Reviewer failed.'}),
     message('c1', 'lead', ['user'], 'message', true),
   ];
-  const [run] = groupRuns(list);
-  const steps = timeline(run).filter(moment => moment.type === 'step');
-  assert.deepEqual(steps.map(step => [step.text, step.handles]), [
-    ['Worker 1 started', ['worker-1']],
-    ['Worker 1 finished', ['worker-1']],
-    ['The reviewer sent the changes back', ['reviewer']],
-    ['Worker 1 started', ['worker-1']],
-    ['Worker 1 finished', ['worker-1']],
-    ['The reviewer passed the changes', ['reviewer']],
-    ['The reviewer could not check the changes', ['reviewer']],
-  ]);
   assert.deepEqual(caption(list[3], 'reviewer'), {text: 'Completion review · Sent back', tone: 'fail'});
   assert.deepEqual(caption(list[6], 'reviewer'), {text: 'Completion review · Passed', tone: 'pass'});
   assert.deepEqual(caption(list[6], 'lead'), {text: 'Review · Passed', tone: 'pass'});
@@ -253,8 +210,7 @@ test('what the person writes to a subagent in the chat is part of that subagent\
   assert.deepEqual(ids(thread(run, 'subagent-2')), [list[2].id, list[3].id, list[4].id]);
   assert.deepEqual(ids(thread(run, 'subagent-1')), [list[1].id]);
   assert.deepEqual(caption(list[3], 'subagent-2'), {text: 'You to Subagent 2', tone: 'plain'});
-  // It is still a message of the chat, and what the person wrote to the agent itself is in no thread.
-  assert.deepEqual(ids(timeline(run).filter(moment => moment.type === 'message').map(moment => moment.message)), [list[0].id, list[3].id, list[5].id]);
+  // What the person wrote to the agent itself is in no thread.
   assert.deepEqual(subAgents(run), ['subagent-1', 'subagent-2']);
   assert.deepEqual(thread(run, 'lead').filter(item => item.main), []);
   // In its log the message stands between the turn it was written during and the turn that read it.

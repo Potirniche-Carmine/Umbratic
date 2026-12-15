@@ -25,7 +25,9 @@ const EMPTY_MESSAGES: Message[] = [];
 export type PanelView =
   | {kind: 'roster'}
   | {kind: 'threads'; runId: string}
-  | {kind: 'agent'; handle: string; runId?: string; backToThreads?: boolean};
+  | {kind: 'agent'; handle: string; runId?: string; backToThreads?: boolean}
+  | {kind: 'task'; taskId: string}
+  | {kind: 'notes'};
 
 const NOBODY: Record<string, Activity> = {};
 
@@ -192,7 +194,7 @@ const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth
  * roster or named in the chat, and opens a run's sub-agent threads. Always stays docked beside the chat at a constant
  * user-resizable width without dimming or covering the conversation.
  */
-export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, width, runs, agents, direct, home, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile}: {
+export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, width, runs, agents, direct, home, side, providers, activity, working, steps, paused, onView, onResize, onResizeEnd, onOpenFile}: {
   open: boolean;
   channelId: string;
   view: PanelView;
@@ -203,6 +205,8 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
   direct?: boolean;
   /** What the panel shows when no agent or thread is open: the members of a channel, or a DM's past chats. */
   home: React.ReactNode;
+  /** What it shows for a task's thread or the Notes: drawn by the caller. */
+  side?: React.ReactNode;
   providers: Provider[];
   activity: Record<string, Activity>;
   working: boolean;
@@ -267,7 +271,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
           doingLabel={agentDoingLabel} steps={steps} paused={paused}
           backLabel={view.backToThreads ? 'Back to sub-agent threads' : 'Back'}
           onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
-      ) : home}
+      ) : (view.kind === 'task' || view.kind === 'notes') && side ? side : home}
     </View>
   </Animated.View>;
 });

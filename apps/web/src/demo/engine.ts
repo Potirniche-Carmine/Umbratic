@@ -2,10 +2,10 @@
 // (`apps/web/build.mjs --demo` swaps it in): the same calls and events, answered in the page from the sample world in
 // `world.ts`, with each run played from a script. Nothing is stored and nothing goes over the network.
 import type {Activity, Agent, Channel, Events, Extensions, FileView, Message, MessageKind, Methods, ProviderId, Role, Seat, Settings,
-  Snapshot, Step, Team, TeamSetup} from '../../../../packages/app/src/protocol';
+  Snapshot, Step, Task, Team, TeamSetup} from '../../../../packages/app/src/protocol';
 import {question} from '../../../../packages/app/src/runs';
-import {beats, type Beat, type Script} from './script';
-import {anything, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, PROVIDERS, receipt, search, type Start} from './world';
+import {beats, followUp, type Beat, type Script} from './script';
+import {anything, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, PROVIDERS, receipt, type Start} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -35,9 +35,13 @@ function teamOf(setup: TeamSetup): Team {
   ]};
 }
 
-/** A channel as the demo keeps it: what the interface sees, its chat and log, and the run it is playing. */
+/** A channel as the demo keeps it: what the interface sees, its chat and log, its tasks, and the run it is playing. */
 type Kept = Omit<Channel, 'context'> & {
-  messages: Message[]; steps: Step[]; activity: Map<string, Activity>; seq: number;
+  messages: Message[]; steps: Step[]; activity: Map<string, Activity>; seq: number; tasks: Task[];
+  /** What is still to come in each task, by its id: what stopping it calls off. */
+  taskTimers: Map<string, ReturnType<typeof setTimeout>[]>;
+  /** The tasks the run's lead started in its turn: they hang under what it says as the turn ends. */
+  started: string[];
   timers: ReturnType<typeof setTimeout>[]; run: string | null; queue: {body: string; runId: string}[];
   /** The script for what the person writes next here, when there is one: the draft's, or the rest of a question's. */
   next: ((body: string) => Script | null) | null;
@@ -119,7 +123,7 @@ export class Engine {
       : null;
     return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, model: item.model, worktree: item.worktree,
       working: item.working, unread: item.unread, waiting: item.waiting, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
-      createdAt: item.createdAt};
+      notes: item.notes, createdAt: item.createdAt};
   }
 
   private snapshot(): Snapshot {
@@ -138,8 +142,8 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, working: false, unread: 0, waiting: null, repliedAt: null, landing: null, createdAt,
-      messages: [], steps: [], activity: new Map(), seq: 0, timers: [], run: null, queue: [], next: null};
+    const kept: Kept = {...fields, working: false, unread: 0, waiting: null, repliedAt: null, landing: null, notes: '', createdAt,
+      messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
   }
@@ -149,10 +153,13 @@ export class Engine {
     const began = start.past[0]?.at ?? Date.now() - (start.live?.started ?? 0);
     const kept = this.add({id: start.id, kind: start.model ? 'dm' : 'channel', name: start.name, folder: start.folder ? `${PROJECTS}/${start.folder}` : null,
       model: start.model ?? null, worktree: !!start.worktree}, began - 60_000);
+    kept.notes = start.notes ?? '';
     for (const past of start.past) {
       const runId = this.id('run');
       this.say(kept, runId, 'user', ['lead'], 'message', true, past.body, null, past.at);
-      for (const beat of this.beatsFor(kept, past.script)) this.play(kept, runId, beat, past.at + beat.at);
+      const beatsOf = this.beatsFor(kept, past.script);
+      const ids = this.taskIds(kept, beatsOf);
+      for (const beat of beatsOf) this.play(kept, runId, beat, past.at + beat.at, ids);
     }
     if (start.live) {
       const runId = this.id('run');
@@ -160,10 +167,7 @@ export class Engine {
       this.run(kept, runId, start.live.script, start.live.started);
     }
     kept.unread = start.unread ?? 0;
-    const asked = kept.waiting === 'question';
-    if (start.id === DRAFT.channel || asked) {
-      kept.next = body => (start.id === DRAFT.channel && body.trim() === DRAFT.body ? receipt : asked ? search(body) : null);
-    }
+    if (start.id === DRAFT.channel) kept.next = body => (body.trim() === DRAFT.body ? receipt : null);
   }
 
   private beatsFor(kept: Kept, script: Script): Beat[] {
@@ -172,23 +176,54 @@ export class Engine {
     return beats(script, workers, agents.some(agent => agent.role === 'reviewer'));
   }
 
-  /** Plays a script in a channel, `skip` milliseconds in: what came before that at once, the rest as it comes. */
+  /** The number each task of a run will have in the channel, by its key in the script. */
+  private taskIds(kept: Kept, list: Beat[]): Map<string, string> {
+    const ids = new Map<string, string>();
+    let next = kept.tasks.length;
+    for (const beat of list) if (beat.type === 'task' && !ids.has(beat.task)) ids.set(beat.task, String(++next));
+    return ids;
+  }
+
+  /** Plays beats in a channel, `skip` milliseconds in: what came before that at once, the rest as it comes. */
+  private schedule(kept: Kept, runId: string, list: Beat[], ids: Map<string, string>, skip = 0) {
+    const started = Date.now() - skip;
+    for (const beat of list) {
+      if (beat.at <= skip) { this.play(kept, runId, beat, started + beat.at, ids); continue; }
+      const timer = setTimeout(() => this.play(kept, runId, beat, Date.now(), ids), beat.at - skip);
+      kept.timers.push(timer);
+      const task = 'task' in beat && beat.task ? ids.get(beat.task) : undefined;
+      if (task) kept.taskTimers.set(task, [...(kept.taskTimers.get(task) ?? []), timer]);
+    }
+  }
+
+  /** Plays a script in a channel, `skip` milliseconds in. */
   private run(kept: Kept, runId: string, script: Script, skip = 0) {
     kept.working = true;
     kept.run = runId;
-    const started = Date.now() - skip;
-    for (const beat of this.beatsFor(kept, script)) {
-      if (beat.at <= skip) { this.play(kept, runId, beat, started + beat.at); continue; }
-      kept.timers.push(setTimeout(() => this.play(kept, runId, beat, Date.now()), beat.at - skip));
-    }
+    kept.started = [];
+    const list = this.beatsFor(kept, script);
+    this.schedule(kept, runId, list, this.taskIds(kept, list), skip);
     this.changed();
   }
 
+  private task(kept: Kept, id: string): Task {
+    const found = kept.tasks.find(item => item.id === id);
+    if (!found) throw new Error(`There is no task ${id} in this channel.`);
+    return found;
+  }
+
+  /** A task changed: the interface hears of it as it is now. */
+  private taskChanged(kept: Kept, task: Task, at = Date.now()) {
+    task.updatedAt = Math.max(task.updatedAt, at);
+    this.emit('task', {...task});
+  }
+
   private say(kept: Kept, runId: string, from: string, to: string[], kind: MessageKind, main: boolean, body: string, verdict: Message['verdict'], at: number,
-    images?: Message['images']): Message {
+    images?: Message['images'], thread: string | null = null): Message {
     const agent = this.agents(kept).find(item => item.handle === from);
-    const message: Message = {id: this.id('message'), channelId: kept.id, runId, seq: ++kept.seq, from, to, kind, main, body, verdict,
-      author: agent ? {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model} : null, at, ...(images?.length ? {images} : {})};
+    const message: Message = {id: this.id('message'), channelId: kept.id, runId: thread ? `task-${thread}` : runId, seq: ++kept.seq, from, to, kind, main, body, verdict,
+      author: agent ? {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model} : null, thread, at,
+      ...(images?.length ? {images} : {})};
     kept.messages.push(message);
     const replied = main && from === 'lead';
     if (replied) {
@@ -198,8 +233,30 @@ export class Engine {
     }
     // The interface marks a reply read as it arrives in the open channel: the count is up by then.
     this.emit('message', message);
+    if (thread) {
+      const task = this.task(kept, thread);
+      task.replies += 1;
+      this.taskChanged(kept, task, at);
+    }
+    // What the lead says as its turn ends is where the tasks it started in that turn hang.
+    if (replied && kind === 'message') {
+      for (const id of kept.started.splice(0)) {
+        const task = this.task(kept, id);
+        task.rootSeq = message.seq;
+        this.taskChanged(kept, task, at);
+      }
+    }
     if (replied) this.changed();
     return message;
+  }
+
+  /** The latest thing the lead said to the person: where a task started now hangs until the lead says more. */
+  private leadSeq(kept: Kept): number {
+    for (let at = kept.messages.length - 1; at >= 0; at--) {
+      const message = kept.messages[at];
+      if (message.main && message.from === 'lead') return message.seq;
+    }
+    return 0;
   }
 
   private doing(kept: Kept, handle: string, working: boolean, note: string) {
@@ -208,18 +265,35 @@ export class Engine {
     this.emit('activity', activity);
   }
 
-  private play(kept: Kept, runId: string, beat: Beat, at: number) {
+  private play(kept: Kept, runId: string, beat: Beat, at: number, ids: Map<string, string>) {
+    const taskId = 'task' in beat && beat.task ? ids.get(beat.task) ?? null : null;
+    const task = taskId ? kept.tasks.find(item => item.id === taskId) : undefined;
+    if (task?.status === 'stopped') return;
     switch (beat.type) {
       case 'busy': this.doing(kept, beat.handle, true, beat.note); break;
       case 'idle': this.doing(kept, beat.handle, false, ''); break;
       case 'step': {
-        const step: Step = {id: ++this.stepId, channelId: kept.id, runId, handle: beat.handle, after: kept.seq, kind: beat.did.kind,
-          body: beat.did.body, detail: beat.did.detail ?? null, at};
+        const step: Step = {id: ++this.stepId, channelId: kept.id, runId: taskId ? `task-${taskId}` : runId, handle: beat.handle, after: kept.seq,
+          kind: beat.did.kind, body: beat.did.body, detail: beat.did.detail ?? null, at};
         kept.steps.push(step);
         this.emit('step', step);
         break;
       }
-      case 'post': this.say(kept, runId, beat.from, beat.to, beat.kind, beat.main, beat.body, beat.verdict, at); break;
+      case 'task': {
+        if (!taskId) break;
+        const agent = this.agents(kept).find(item => item.handle === beat.handle) ?? this.agents(kept)[0];
+        const made: Task = {id: taskId, channelId: kept.id, handle: beat.handle, title: beat.title, status: 'working', writes: true, request: beat.body,
+          author: {name: agent.name, role: agent.role, provider: agent.provider, model: agent.model}, replies: 0, rootSeq: this.leadSeq(kept),
+          createdAt: at, updatedAt: at};
+        kept.tasks.push(made);
+        kept.started.push(taskId);
+        this.say(kept, runId, 'lead', [beat.handle], 'task', false, beat.body, null, at, undefined, taskId);
+        break;
+      }
+      case 'status':
+        if (task) { task.status = beat.status; this.taskChanged(kept, task, at); }
+        break;
+      case 'post': this.say(kept, runId, beat.from, beat.to, beat.kind, beat.main, beat.body, beat.verdict, at, undefined, taskId); break;
       case 'done': this.finish(kept); break;
     }
   }
@@ -242,16 +316,57 @@ export class Engine {
   }
 
   private stop(kept: Kept) {
-    if (!kept.working || !kept.run) return;
+    if (!kept.working) return;
     kept.timers.forEach(clearTimeout);
     kept.timers = [];
+    kept.taskTimers.clear();
     kept.queue = [];
     for (const [handle, activity] of kept.activity) if (activity.working) this.doing(kept, handle, false, '');
+    for (const task of kept.tasks) if (task.status === 'working') { task.status = 'stopped'; this.taskChanged(kept, task); }
     const runId = kept.run;
     kept.working = false;
     kept.run = null;
-    this.say(kept, runId, 'lead', ['user'], 'error', true, STOPPED, null, Date.now());
+    if (runId) this.say(kept, runId, 'lead', ['user'], 'error', true, STOPPED, null, Date.now());
     this.changed();
+  }
+
+  /** Stops one task: what was still to come in it is called off, and its worker is free. */
+  private stopTask(kept: Kept, id: string) {
+    const task = this.task(kept, id);
+    if (task.status !== 'working' && task.status !== 'waiting') return;
+    kept.taskTimers.get(id)?.forEach(clearTimeout);
+    kept.taskTimers.delete(id);
+    if (kept.activity.get(task.handle)?.working) this.doing(kept, task.handle, false, '');
+    task.status = 'stopped';
+    this.taskChanged(kept, task);
+    this.settle(kept);
+  }
+
+  /** With no run going and no task at work, the channel is no longer at work. */
+  private settle(kept: Kept) {
+    if (kept.run || kept.tasks.some(task => task.status === 'working')) return;
+    if (!kept.working) return;
+    kept.working = false;
+    this.changed();
+  }
+
+  /** The person writes in a task's thread: its worker reads it and goes on. */
+  private reply(kept: Kept, id: string, body: string, images?: Message['images']): Message {
+    const task = this.task(kept, id);
+    if (task.status === 'done' || task.status === 'stopped') throw new Error(`Task ${id} is over: start a new task for more.`);
+    const message = this.say(kept, kept.run ?? this.id('run'), 'user', [task.handle], 'message', false, body, null, Date.now(), images, id);
+    if (task.status !== 'working') {
+      task.status = 'working';
+      this.taskChanged(kept, task);
+      kept.working = true;
+      this.changed();
+      const list = followUp(task.handle, body.trim(), this.agents(kept).some(agent => agent.role === 'reviewer'));
+      const ids = new Map([['reply', id]]);
+      this.schedule(kept, `task-${id}`, list, ids);
+      const end = Math.max(...list.map(beat => beat.at)) + 10;
+      kept.timers.push(setTimeout(() => this.settle(kept), end));
+    }
+    return message;
   }
 
   private file(kept: Kept, path: string): FileView {
@@ -365,7 +480,15 @@ export class Engine {
         if (kept.unread) { kept.unread = 0; this.emit('channel', this.view(kept)); }
         const last = new Map<string, Step>();
         for (const step of kept.steps) if (step.kind === 'tool') last.set(step.handle, step);
-        return {messages: [...kept.messages], activity: [...kept.activity.values()].filter(item => item.working), last: [...last.values()]};
+        return {messages: [...kept.messages], activity: [...kept.activity.values()].filter(item => item.working), last: [...last.values()],
+          tasks: kept.tasks.map(task => ({...task}))};
+      }
+      case 'channels.setNotes': {
+        const {id, notes} = params as Methods['channels.setNotes']['params'];
+        const kept = this.find(id);
+        kept.notes = notes;
+        this.emit('channel', this.view(kept));
+        return null;
       }
       case 'channels.read': {
         const kept = this.find((params as Methods['channels.read']['params']).id);
@@ -415,8 +538,12 @@ export class Engine {
       case 'steps.watch':
         return null;
       case 'send': {
-        const {channelId, body, images} = params as Methods['send']['params'];
+        const {channelId, body, images, threadId} = params as Methods['send']['params'];
         const kept = this.find(channelId);
+        if (threadId) {
+          const pictures = images?.map(image => ({path: image.uri, mediaType: image.mediaType ?? 'image/png'}));
+          return this.reply(kept, threadId, body, pictures);
+        }
         delete this.drafts[channelId];
         const runId = this.id('run');
         if (kept.waiting) kept.waiting = null;
@@ -430,7 +557,9 @@ export class Engine {
         return message;
       }
       case 'stop': {
-        this.stop(this.find((params as Methods['stop']['params']).channelId));
+        const {channelId, taskId} = params as Methods['stop']['params'];
+        if (taskId) this.stopTask(this.find(channelId), taskId);
+        else this.stop(this.find(channelId));
         return null;
       }
     }

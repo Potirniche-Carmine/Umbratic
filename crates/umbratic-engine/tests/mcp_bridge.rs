@@ -387,7 +387,7 @@ async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     assert_eq!(revoked_replies.len(), 2);
     assert_eq!(revoked_replies[1]["result"]["isError"], true);
 
-    // 8. Verify --mcp-bridge still answers initialize and tools/list outside a DM (only tools/call fails).
+    // 8. Verify --mcp-bridge still answers initialize and tools/list outside a DM, with no tools to list, and a call fails.
     let no_env_replies = run_bridge_cli(
         bridge_bin,
         None,
@@ -401,6 +401,6 @@ async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     );
     assert_eq!(no_env_replies.len(), 3);
     assert_eq!(no_env_replies[0]["result"]["serverInfo"]["name"], "umbratic");
-    assert_eq!(no_env_replies[1]["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(no_env_replies[1]["result"]["tools"].as_array().unwrap().len(), 0);
     assert_eq!(no_env_replies[2]["result"]["isError"], true);
 }

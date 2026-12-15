@@ -18,11 +18,14 @@ import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {Members} from './Members';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
 import {NewChannelDialog} from './NewChannel';
+import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
-import type {Activity, Agent, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat} from './protocol';
+import type {Activity, Agent, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat, Task} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
+import {TaskThread} from './TaskThread';
+import {openTaskOf, taskThread, withWaitingTasks} from './tasks';
 import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksWhileTyping, type ShortcutEvent} from './shortcuts';
 import {Sidebar, SIDEBAR_WIDTH} from './Sidebar';
 import {ThemeProvider, themed, useTheme} from './theme';
@@ -53,6 +56,7 @@ const SPINNER_RADIUS = (SPINNER_SIZE - SPINNER_STROKE) / 2;
 const SPINNER_AROUND = 2 * Math.PI * SPINNER_RADIUS;
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
+const EMPTY_TASKS: Task[] = [];
 
 function Centered({children}: {children: string}) {
   const styles = useStyles();
@@ -149,7 +153,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const {colors} = useTheme(); const styles = useStyles();
   const {
     status, snapshot, home: homeChosen, channel, liveContexts,
-    messagesById, loadingById, activityById, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions,
+    messagesById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions,
   } = api;
   const [connecting, setConnecting] = useState(false);
   /** A channel's menu is open. */
@@ -235,10 +239,12 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
 
   const providers = snapshot?.providers;
-  const channels = snapshot?.channels;
+  // A channel with a task waiting on the person waits on them in the sidebar, on Home and for the shortcuts.
+  const channels = useMemo(() => (snapshot ? withWaitingTasks(snapshot.channels, tasksById) : undefined), [snapshot?.channels, tasksById]);
   const messages = channel ? (messagesById[channel.id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
   const runs = useMemo(() => groupRuns(messages), [messages]);
   const activity = channelId ? (activityById[channelId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;
+  const tasks = channelId ? (tasksById[channelId] ?? EMPTY_TASKS) : EMPTY_TASKS;
   const loading = channelId ? !!loadingById[channelId] : false;
   const dm = channel?.kind === 'dm' && channel.model ? channel as Channel & {model: Seat} : null;
   const dmName = dm && providers
@@ -265,8 +271,20 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     setPanelView({kind: 'threads', runId});
     setPanelOpen(true);
   }, []);
+  const openTask = useCallback((taskId: string) => {
+    setPanelView({kind: 'task', taskId});
+    setPanelOpen(true);
+  }, []);
+  // A worker on a task opens that task's thread; anyone else what they did.
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
   const openAgent = useCallback((handle: string, runId?: string) => {
-    setPanelView({kind: 'agent', handle, runId});
+    const task = openTaskOf(tasksRef.current, handle);
+    setPanelView(task ? {kind: 'task', taskId: task.id} : {kind: 'agent', handle, runId});
+    setPanelOpen(true);
+  }, []);
+  const onToggleNotes = useCallback(() => {
+    setPanelView(view => (view.kind === 'notes' ? {kind: 'roster'} : {kind: 'notes'}));
     setPanelOpen(true);
   }, []);
   const openFile = useCallback((path: string) => {
@@ -368,7 +386,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       case 'home.open': onCloseSettings(); actions.goHome(); return;
       case 'channel.switch': setDialog({kind: 'jump'}); return;
       case 'waiting.next': case 'waiting.previous': {
-        const target = nextWaiting(sidebarOrder(snapshot.channels), atHome ? null : channelId, action.id === 'waiting.next' ? 1 : -1);
+        const target = nextWaiting(sidebarOrder(channels ?? snapshot.channels), atHome ? null : channelId, action.id === 'waiting.next' ? 1 : -1);
         if (target) onOpenChannel(target.id);
         return;
       }
@@ -480,7 +498,10 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onRemoveChannel = useCallback((item: Channel) => setDialog({kind: 'removeChannel', channel: item}), []);
   const onMarkRead = useCallback((item: Channel) => actions.markRead(item.id), [actions]);
   const onSidebarWidth = useCallback((sidebarWidth: number) => actions.setSettings({sidebarWidth}), [actions]);
-  const onSelectAgent = useCallback((handle: string) => setPanelView({kind: 'agent', handle}), []);
+  const onSelectAgent = useCallback((handle: string) => openAgent(handle), [openAgent]);
+  const onStopTask = useCallback((taskId: string) => { if (channelId) actions.stop(channelId, taskId); }, [actions, channelId]);
+  const onReplyTask = useCallback((body: string, taskId: string) => { if (channelId) actions.send(body, undefined, channelId, taskId); }, [actions, channelId]);
+  const onPanelHome = useCallback(() => setPanelView({kind: 'roster'}), []);
   const onPickModel = useCallback((seat: Seat) => {
     if (!dm) return;
     if (seat.provider === dm.model.provider && seat.model === dm.model.model) {
@@ -504,7 +525,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
-    body = <Home channels={snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onMarkRead={onMarkAllRead} onNewChannel={onNewChannel} />;
+    body = <Home channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onMarkRead={onMarkAllRead} onNewChannel={onNewChannel} />;
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
     const panelHome = dm
@@ -513,16 +534,25 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         latestRun={runs[runs.length - 1] ?? null} activity={activity} working={channel.working} paused={!!settingsAt}
         onSelectAgent={onSelectAgent} onSetTeam={actions.setTeam} onClose={onClosePanel} />;
     const shownError = error ?? teamError;
+    const openedTask = !dm && panelView.kind === 'task' ? tasks.find(item => item.id === panelView.taskId) ?? null : null;
+    const panelSide = openedTask
+      ? <TaskThread channelId={channel.id} task={openedTask} messages={taskThread(messages, openedTask.id)} agents={agents} providers={snapshot.providers}
+        activity={activity} steps={stepsSource} userName={settings.userName} paused={!!settingsAt}
+        onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={openFile} />
+      : !dm && panelView.kind === 'notes'
+        ? <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} />
+        : null;
     body = <View style={styles.workspace}>
       <View style={styles.chatColumn}>
         {dm ? <DmHeader channel={dm} fresh={!loading && messages.length === 0} context={liveContexts[dm.id] ?? dm.context ?? null}
           providers={snapshot.providers} working={dm.working} panelOpen={panelOpen} panelTip={panelTip}
           onPickModel={onPickModel} onBrowseFolder={onBrowseFolder} onWorkspace={onWorkspace} onEffort={onDmEffort}
           onCompact={onCompact} onNewSession={onNewChat} onTogglePanel={onTogglePanel} />
-          : <ChannelHeader channel={channel} panelOpen={panelOpen} panelTip={panelTip} onBrowseFolder={onBrowseFolder} onTogglePanel={onTogglePanel} />}
-        <Chat channelId={channel.id} working={channel.working} agents={agents} messages={messages} runs={runs}
+          : <ChannelHeader channel={channel} panelOpen={panelOpen} panelTip={panelTip} notesOpen={panelOpen && panelView.kind === 'notes'}
+            onBrowseFolder={onBrowseFolder} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
+        <Chat channelId={channel.id} working={channel.working} agents={agents} messages={messages} runs={runs} tasks={tasks}
           landing={channel.landing} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
-          onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenFile={openFile} onReadImage={actions.readImage} />
+          onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onReadImage={actions.readImage} />
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
           <Text accessibilityRole="alert" style={styles.error} onPress={error ? actions.dismissError : actions.dismissTeamError}>{shownError}</Text>
@@ -535,7 +565,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           onPickFile={onPickFile} onPickFolder={onPickFolder} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
-        direct={!!dm} home={panelHome} providers={snapshot.providers} activity={activity}
+        direct={!!dm} home={panelHome} side={panelSide} providers={snapshot.providers} activity={activity}
         working={channel.working} steps={stepsSource}
         onView={setPanelView} onResize={setPanelWidth} onResizeEnd={onResizeEnd} onOpenFile={openFile} />
     </View>;
@@ -562,7 +592,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       searchTip={tip('Jump to a channel', 'channel.switch')}
       update={update} onUpdate={onOpenUpdates} />
     <View style={styles.body}>
-      {navShown && sidebarOpen && <Sidebar channels={snapshot.channels} dms={dms} currentId={channelId} homeOpen={atHome}
+      {navShown && sidebarOpen && <Sidebar channels={channels ?? snapshot.channels} dms={dms} currentId={channelId} homeOpen={atHome}
         width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot.providers} userName={settings.userName}
         newTip={tip('New channel', 'channel.new')} homeTip={tip('Home', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt}
         onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={onNewChannel}
@@ -610,7 +640,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       body="Its chat goes with it. Nothing in its folder is touched." onConfirm={() => actions.removeChannel(dialog.channel.id)} />}
     {dialog?.kind === 'profile' && <PromptDialog title="Your name" initial={settings.userName} placeholder="Your name" confirm="Save" allowEmpty onClose={close}
       onSubmit={userName => actions.setSettings({userName})} />}
-    {dialog?.kind === 'jump' && snapshot && <Jump channels={snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onClose={close} />}
+    {dialog?.kind === 'jump' && snapshot && <Jump channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
     {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
       load={actions.readFile} onClose={closeViewer} />}

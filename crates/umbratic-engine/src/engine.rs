@@ -1,9 +1,11 @@
 //! The engine itself: it answers the interface's requests and runs the teams.
 //!
-//! A run is what one request from the person sets off. The lead gets the request, whoever it names; each
-//! line of its reply that starts with a teammate's handle is a task for that teammate, and what it wrote before the
-//! first of them is shown to the person at once; a worker's report goes to the reviewer until the reviewer passes
-//! it; all results of a round go back to the lead together; a reply with no task in it is the answer.
+//! A channel's lead is its front desk. What reaches it (the person's messages, workers' reports, the person's replies
+//! in a task's thread, a task that failed) waits in the channel's inbox, and the lead takes it all in its next turn,
+//! one turn at a time. It answers the person itself, and hands work out with the tools Umbratic gives it over the MCP
+//! bridge: a task runs in the background on a worker, in a thread of its own, and its report comes back to the lead's
+//! inbox. Finishing a task brings its work into the channel's branch and, with a reviewer on the team, has it checked.
+//! A DM's agent works alone, and spawns subagents over the same bridge.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -19,18 +21,18 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Notify};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 
 use crate::auto;
-use crate::handoff::{self, TopicDecision};
+use crate::handoff;
 use crate::model::{
     agents, Access, Activity, Agent, Author, Browse, BrowseEntry, BrowserSettings, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView,
     ImageAttachment, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
-    Settings, Snapshot, Team, TeamSetup, Theme, Verdict, Waiting, DEFAULT, LEAD, USER,
+    Settings, Snapshot, Task, TaskStatus, Team, TeamSetup, Theme, Verdict, DEFAULT, LEAD, REVIEWER, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Steering, Turn, TurnUsage};
-use crate::store::{random_id, Draft, SeatState, Store, StoredChannel};
-use crate::team::{self, Checked, Outcome, Task};
+use crate::store::{random_id, Draft, SeatState, Store, StoredChannel, StoredTask};
+use crate::team;
 use crate::worktrees::{self, ActiveWorktree, FolderBaseline, MergeOutcome};
 
 const CURRENT: &str = "current";
@@ -53,8 +55,14 @@ const REFRESH_COOLDOWN: Duration = Duration::from_secs(8);
 const CONNECTORS_GRACE: Duration = Duration::from_millis(250);
 /// The least time between two askings of one CLI for its limits.
 const ASK_LIMITS: Duration = Duration::from_secs(60);
-/// How often the reviewer may send the team's work back before the lead's answer reaches the person as it is.
-const REVIEW_ROUNDS: usize = 2;
+/// How often the reviewer checks one task: after the second check it is finished with what is still open.
+const REVIEW_ROUNDS: u32 = 2;
+/// How much of its context window a lead's session may fill before its next turn starts a fresh one, in percent.
+const LEAD_CONTEXT_BUDGET: u64 = 50;
+/// The most a channel's Notes may hold, in characters.
+const MAX_NOTES: usize = 8_000;
+/// The longest prompt a task may be given, in characters.
+const MAX_TASK_PROMPT: usize = 20_000;
 
 /// Lead context-window tracking held in memory per channel, tagged with the lead's provider and model so switching
 /// seats resets stale token counts cleanly.
@@ -178,8 +186,12 @@ pub struct Engine {
     events: broadcast::Sender<BroadcastEvent>,
     /// Active `steps.watch` subscriptions across connected WebSocket windows.
     step_watchers: Arc<Mutex<StepWatchers>>,
-    /// The run of each channel whose team is at work.
+    /// The run of each channel whose lead, or DM's agent, is at work.
     runs: Mutex<HashMap<String, Run>>,
+    /// The worker of each task at work.
+    workers: Mutex<HashMap<TaskKey, Worker>>,
+    /// What a writing task's folder held when it started, for its review, when the folder is not a git repository.
+    baselines: Mutex<HashMap<TaskKey, FolderBaseline>>,
     /// What each working agent is doing.
     activity: Mutex<Vec<Activity>>,
     /// An agent takes one turn at a time: its CLI session is one conversation.
@@ -296,23 +308,39 @@ impl Jobs {
 
 /// An agent of a channel: the channel's id and the agent's handle.
 type Member = (String, String);
+/// A task of a channel: the channel's id and the task's number.
+type TaskKey = (String, String);
+
+/// What reaches a lead for its next turn.
+struct Item {
+    /// As the lead reads it: in a DM what the person wrote, in a channel worded by `team`.
+    text: String,
+    images: Vec<MessageImage>,
+    /// Written by the person to the lead. A turn on nothing of the person's posts only what the person needs to hear.
+    person: bool,
+}
 
 struct Run {
     id: String,
     task: JoinHandle<()>,
-    /// What the person wrote while the team was at work, for the lead's next turn: it wakes a lead that is waiting
-    /// on workers, unless messages are queued.
-    waiting: Vec<(String, Vec<MessageImage>)>,
+    /// What reached the lead since its turn started, for its next turn.
+    waiting: Vec<Item>,
     /// The lead's turn, while its CLI reads what the person writes as it goes.
     live: Option<Arc<Steering>>,
-    /// What the person wrote that the lead read while its turn ran.
-    steered: Vec<String>,
     /// What the person wrote to a Direct agent's subagent, by its handle, for the subagent's next turn. A handle is
     /// here only while its subagent can still read what is put under it.
     asked: HashMap<String, Vec<(String, Vec<MessageImage>)>>,
-    /// Wakes the run loop immediately when the person sends a steering message while workers are running.
-    steer: Arc<Notify>,
-    /// Signals deterministic cancellation so Stop interrupts active turns and worker JoinSets promptly.
+    /// The tasks the lead started in its turn under way: their threads hang from what it says at the end of it.
+    started: Vec<String>,
+    /// Signals deterministic cancellation so Stop interrupts active turns promptly.
+    cancel: Arc<Notify>,
+}
+
+/// A task's worker at work.
+struct Worker {
+    task: JoinHandle<()>,
+    /// What was written to it since its turn started, for its next turn in the same session.
+    queued: Vec<(String, Vec<MessageImage>)>,
     cancel: Arc<Notify>,
 }
 
@@ -331,16 +359,10 @@ struct Context {
     browser: BrowserSettings,
     copy_ignored: Vec<String>,
     want_worktrees: bool,
-    was_waiting_question: bool,
-    session_boundary_seq: i64,
-    user_msg_seq: i64,
     channel_name: String,
-    stored_branch: Option<String>,
-    stored_base_branch: Option<String>,
-    stored_base_commit: Option<String>,
     /// The person's `@`-mention handle so the lead can address them directly.
     person: String,
-    /// Ephemeral `(port, token)` for Direct mode's `--mcp-bridge`; always `None` outside active Direct runs.
+    /// Ephemeral `(port, token)` for the MCP bridge of a DM's agent or a channel's lead, while it runs.
     bridge: Option<(u16, String)>,
 }
 
@@ -368,11 +390,14 @@ impl Context {
     }
 }
 
-enum LeadTurnResult {
-    Cancelled,
-    Error,
-    Delegated(Vec<Task>),
-    FinalAnswer(String),
+/// The run a task's thread and its agents' logs are kept under.
+fn task_run(id: &str) -> String {
+    format!("task-{id}")
+}
+
+/// Whether a task is still to be finished: it holds its worker's seat until then.
+fn unfinished(status: TaskStatus) -> bool {
+    matches!(status, TaskStatus::Working | TaskStatus::Waiting)
 }
 
 type Answer<T = Value> = Result<T, String>;
@@ -455,6 +480,8 @@ impl Engine {
             events: broadcast::channel(1024).0,
             step_watchers: Arc::new(Mutex::default()),
             runs: Mutex::default(),
+            workers: Mutex::default(),
+            baselines: Mutex::default(),
             activity: Mutex::default(),
             turns: Mutex::default(),
             jobs: Mutex::default(),
@@ -750,14 +777,23 @@ impl Engine {
             replied_at: stored.replied_at,
             context,
             landing: stored.landing.clone(),
+            notes: stored.notes.clone(),
             created_at: stored.created_at,
         }
+    }
+
+    /// Whether anyone of a channel is at work: its lead, or a task's worker.
+    fn busy(&self, id: &str) -> bool {
+        // Workers first: one that ends wakes the lead before it lets go of its seat, so the channel is never seen idle
+        // in between.
+        let working = held(&self.workers).keys().any(|(channel, _)| channel == id);
+        working || held(&self.runs).contains_key(id)
     }
 
     fn single_channel(&self, id: &str) -> Answer<Channel> {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
-        let working = held(&self.runs).contains_key(id);
+        let working = self.busy(id);
         let providers = held(&self.providers).clone();
         let team = Self::team_of(stored, &self.setup(), &connected(&providers));
         let handoffs = held(&self.handoffs);
@@ -768,7 +804,8 @@ impl Engine {
 
     fn snapshot(&self) -> Answer<Snapshot> {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
-        let active: HashSet<String> = held(&self.runs).keys().cloned().collect();
+        let mut active: HashSet<String> = held(&self.runs).keys().cloned().collect();
+        active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
         let setup = self.setup();
@@ -977,7 +1014,13 @@ impl Engine {
                     self.changed_channel(&id);
                 }
                 let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.channel_id == id).cloned().collect();
-                return Ok(json!({"messages": opened.messages, "activity": activity, "last": opened.last}));
+                let tasks: Vec<Task> = self.store.tasks(&id)?.into_iter().map(|kept| kept.task).collect();
+                return Ok(json!({"messages": opened.messages, "activity": activity, "last": opened.last, "tasks": tasks}));
+            }
+            "channels.setNotes" => {
+                let id: String = given(params, "id")?;
+                self.set_notes(&id, &given::<String>(params, "notes")?)?;
+                return Ok(Value::Null);
             }
             "channels.setDraft" => {
                 let id: String = given(params, "id")?;
@@ -1079,7 +1122,7 @@ impl Engine {
                 let id: String = given(params, "id")?;
                 let folder = folder_param(params)?;
                 let stored = self.store.channel(&id)?;
-                if held(&self.runs).contains_key(&id) {
+                if self.busy(&id) {
                     return Err(STILL_BUSY.to_owned());
                 }
                 if stored.kind == ChannelKind::Dm && self.store.newest(&id)? > 0 {
@@ -1088,7 +1131,6 @@ impl Engine {
                 if stored.folder != folder {
                     self.let_go(&stored, paths).await;
                     self.store.clear_sessions(&id)?;
-                    self.store.clear_handoff(&id)?;
                     self.store.set_channel_folder(&id, folder.as_deref())?;
                 }
                 let channel = self.single_channel(&id)?;
@@ -1154,11 +1196,21 @@ impl Engine {
                     Some(value) if !value.is_null() => serde_json::from_value(value.clone()).map_err(|_| "That `images` value is not the right shape.".to_owned())?,
                     _ => Vec::new(),
                 };
-                answer(self.send(&given::<String>(params, "channelId")?, &given::<String>(params, "body")?, &images)?)
+                let thread = params["threadId"].as_str();
+                answer(self.send(&given::<String>(params, "channelId")?, &given::<String>(params, "body")?, &images, thread)?)
             }
             "images.read" => answer(self.store.read_image(&given::<String>(params, "path")?)?),
             "stop" => {
-                self.stop(&given::<String>(params, "channelId")?, true).await;
+                let channel_id: String = given(params, "channelId")?;
+                match params["taskId"].as_str() {
+                    Some(task_id) => {
+                        let kept = self.stop_task(&channel_id, task_id).await?;
+                        let person = team::user_handle(&self.settings()?.user_name);
+                        let named = team::named_task(&kept.task.id, &kept.task.title);
+                        self.tell_lead(&channel_id, Item { text: team::person_stopped(&person, &named), images: Vec::new(), person: false });
+                    }
+                    None => self.stop(&channel_id, true).await,
+                }
                 Ok(Value::Null)
             }
             _ => Err(format!("The engine does not know `{method}`.")),
@@ -1805,13 +1857,16 @@ impl Engine {
 
     // ---- A run
 
-    /// The person writes in a channel.
-    fn send(self: &Arc<Self>, channel_id: &str, body: &str, attachments: &[ImageAttachment]) -> Answer<Message> {
+    /// The person writes in a channel, or with `thread` in the thread of one of its tasks.
+    fn send(self: &Arc<Self>, channel_id: &str, body: &str, attachments: &[ImageAttachment], thread: Option<&str>) -> Answer<Message> {
         let body = body.trim();
         if body.is_empty() && attachments.is_empty() {
             return Err("There is nothing to send.".to_owned());
         }
         let stored = self.store.channel(channel_id)?;
+        if let Some(task_id) = thread {
+            return self.send_to_task(stored, task_id, body, attachments);
+        }
         let settings = self.settings()?;
         let images = self.store.save_images(channel_id, attachments)?;
         // A DM is named by its first message.
@@ -1824,12 +1879,15 @@ impl Engine {
         if stored.folder.is_none() {
             std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
         }
+        let direct = stored.kind == ChannelKind::Dm;
+        // What the lead reads of it: a DM's agent the words themselves, a channel's lead who wrote them and where.
+        let text = if direct { body.to_owned() } else { team::from_person(&team::user_handle(&settings.user_name), &stored.name, body) };
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(channel_id) {
-            // The team is at work. What opens with the handle of a subagent at work is for that subagent's next turn.
-            // Anything else is the lead's: its CLI reads it as its turn runs if it can, a lead waiting on teammates
-            // is woken by it, and otherwise it is what the lead reads next. With messages queued it is always next.
+            // The lead is at work. What opens with the handle of a DM's subagent at work is for that subagent's next
+            // turn. Anything else is the lead's: its CLI reads it as its turn runs if it can, and otherwise it is
+            // what the lead reads next. With messages queued it is always next.
             Some(run) => {
                 let mut draft = written(channel_id, &run.id, body, images.clone());
                 let subagent = team::addressed(body).filter(|handle| run.asked.contains_key(handle));
@@ -1840,14 +1898,10 @@ impl Engine {
                 match subagent.and_then(|handle| run.asked.get_mut(&handle)) {
                     Some(inbox) => inbox.push((body.to_owned(), images)),
                     None => {
-                        let queued = settings.queue_messages;
-                        let read = !queued
-                            && run.live.as_ref().is_some_and(|live| live.write(&team::followup_prompt(&[body.to_owned()]), body, &images));
+                        let said = if direct { team::followup_prompt(&[body.to_owned()]) } else { text.clone() };
+                        let read = !settings.queue_messages && run.live.as_ref().is_some_and(|live| live.write(&said, &text, &images));
                         if !read {
-                            run.waiting.push((body.to_owned(), images));
-                            if !queued {
-                                run.steer.notify_one();
-                            }
+                            run.waiting.push(Item { text, images, person: true });
                         }
                     }
                 }
@@ -1856,14 +1910,7 @@ impl Engine {
             None => {
                 let run_id = random_id(8);
                 let message = self.store.post(written(channel_id, &run_id, body, images.clone()))?;
-                let context = self.context(stored, folder, &settings, run_id.clone(), message.seq);
-                let steer = Arc::new(Notify::new());
-                let cancel = Arc::new(Notify::new());
-                let task = tokio::spawn(self.clone().run(context, body.to_owned(), images, steer.clone(), cancel.clone()));
-                runs.insert(
-                    channel_id.to_owned(),
-                    Run { id: run_id, task, waiting: Vec::new(), live: None, steered: Vec::new(), asked: HashMap::new(), steer, cancel },
-                );
+                self.start_run(&mut runs, stored, folder, &settings, run_id, vec![Item { text, images, person: true }]);
                 message
             }
         };
@@ -1873,8 +1920,64 @@ impl Engine {
         Ok(message)
     }
 
+    /// The person writes in a task's thread: its worker reads it in its session, and the lead hears of it.
+    fn send_to_task(self: &Arc<Self>, stored: StoredChannel, task_id: &str, body: &str, attachments: &[ImageAttachment]) -> Answer<Message> {
+        let kept = self.task_to_go_on(&stored.id, task_id)?;
+        let settings = self.settings()?;
+        let person = team::user_handle(&settings.user_name);
+        let images = self.store.save_images(&stored.id, attachments)?;
+        let run_id = task_run(&kept.task.id);
+        let draft = Draft {
+            channel_id: &stored.id,
+            run_id: &run_id,
+            from: USER,
+            to: vec![kept.task.handle.clone()],
+            kind: MessageKind::Message,
+            main: false,
+            body,
+            images: images.clone(),
+            verdict: None,
+            author: None,
+            thread: Some(&kept.task.id),
+        };
+        let message = self.store.post(draft)?;
+        self.emit("message", &message);
+        self.task_changed(&stored.id, &kept.task.id);
+        let named = team::named_task(&kept.task.id, &kept.task.title);
+        let channel_id = stored.id.clone();
+        let folder = self.folder_of(&stored);
+        let context = self.context(stored, folder, &settings, run_id);
+        self.tell_worker(context, &kept, team::task_message(&person, body), images);
+        self.tell_lead(&channel_id, Item { text: team::from_person_in_task(&person, &named, body), images: Vec::new(), person: false });
+        Ok(message)
+    }
+
+    /// Starts a channel's lead, or a DM's agent, on what reached it. Called with `runs` held, so the run is there
+    /// before it can end.
+    fn start_run(self: &Arc<Self>, runs: &mut HashMap<String, Run>, stored: StoredChannel, folder: PathBuf, settings: &Settings, run_id: String, items: Vec<Item>) {
+        let channel_id = stored.id.clone();
+        let context = self.context(stored, folder, settings, run_id.clone());
+        let cancel = Arc::new(Notify::new());
+        let task = tokio::spawn(self.clone().run(context, items, cancel.clone()));
+        runs.insert(channel_id, Run { id: run_id, task, waiting: Vec::new(), live: None, asked: HashMap::new(), started: Vec::new(), cancel });
+    }
+
+    /// Puts what reached a channel's lead in its inbox, and starts the lead on it when it is not at work.
+    fn tell_lead(self: &Arc<Self>, channel_id: &str, item: Item) {
+        let mut runs = held(&self.runs);
+        if let Some(run) = runs.get_mut(channel_id) {
+            run.waiting.push(item);
+            return;
+        }
+        let (Ok(stored), Ok(settings)) = (self.store.channel(channel_id), self.settings()) else { return };
+        let folder = self.folder_of(&stored);
+        self.start_run(&mut runs, stored, folder, &settings, random_id(8), vec![item]);
+        drop(runs);
+        self.changed_channel(channel_id);
+    }
+
     /// What a run knows from its start: the team as it is now, and the settings it works by.
-    fn context(&self, stored: StoredChannel, folder: PathBuf, settings: &Settings, run_id: String, user_msg_seq: i64) -> Arc<Context> {
+    fn context(&self, stored: StoredChannel, folder: PathBuf, settings: &Settings, run_id: String) -> Arc<Context> {
         let Team { agents: team, access } = self.team_now(&stored);
         Arc::new(Context {
             direct: stored.kind == ChannelKind::Dm,
@@ -1888,32 +1991,47 @@ impl Engine {
             access,
             browser: settings.browser.clone(),
             copy_ignored: settings.copy_ignored.clone(),
-            was_waiting_question: stored.waiting == Some(Waiting::Question),
-            session_boundary_seq: stored.session_boundary_seq,
-            user_msg_seq,
             channel_name: stored.name,
-            stored_branch: stored.branch,
-            stored_base_branch: stored.base_branch,
-            stored_base_commit: stored.base_commit,
             person: team::user_handle(&settings.user_name),
             bridge: None,
         })
     }
 
-    /// Stops a channel's team. `say` leaves a line in the chat where the work was cut off.
+    /// Stops a channel's lead and every task of it. `say` leaves a line in the chat where the work was cut off.
     async fn stop(&self, channel_id: &str, say: bool) {
-        let Some(mut run) = held(&self.runs).remove(channel_id) else { return };
+        let run = held(&self.runs).remove(channel_id);
+        let workers: Vec<Worker> = {
+            let mut workers = held(&self.workers);
+            let keys: Vec<TaskKey> = workers.keys().filter(|(channel, _)| channel == channel_id).cloned().collect();
+            keys.iter().filter_map(|key| workers.remove(key)).collect()
+        };
+        let open: Vec<StoredTask> = self.store.tasks(channel_id).unwrap_or_default().into_iter().filter(|kept| unfinished(kept.task.status)).collect();
+        if run.is_none() && workers.is_empty() && open.is_empty() {
+            return;
+        }
         let lead_author = if say {
             self.store.channel(channel_id).ok().and_then(|stored| self.team_now(&stored).agents.first().map(Author::from))
         } else {
             None
         };
-        run.cancel.notify_waiters();
         held(&self.bridge_grants).retain(|_, grant| grant.context.channel_id != channel_id);
-        run.task.abort();
-        // Its turns end as it is dropped: each CLI is stopped and its agent shown as idle. Bound the wait so Stop
-        // can never hang the interface even if a subprocess takes a moment to unwind.
-        let _ = tokio::time::timeout(Duration::from_secs(3), &mut run.task).await;
+        let mut stopping: Vec<JoinHandle<()>> = Vec::new();
+        if let Some(run) = &run {
+            run.cancel.notify_waiters();
+        }
+        let run_id = run.as_ref().map_or_else(|| random_id(8), |run| run.id.clone());
+        if let Some(run) = run {
+            run.task.abort();
+            stopping.push(run.task);
+        }
+        for worker in workers {
+            worker.cancel.notify_waiters();
+            worker.task.abort();
+            stopping.push(worker.task);
+        }
+        // Their turns end as they are dropped: each CLI is stopped and its agent shown as idle. Bound the wait so
+        // Stop can never hang the interface even if a subprocess takes a moment to unwind.
+        let _ = tokio::time::timeout(Duration::from_secs(3), join_all(stopping)).await;
         let cleared: Vec<Activity> = {
             let mut activity = held(&self.activity);
             let mut removed = Vec::new();
@@ -1936,10 +2054,13 @@ impl Engine {
         for idle in cleared {
             self.emit("activity", &idle);
         }
+        for kept in &open {
+            self.end_task(kept, TaskStatus::Stopped);
+        }
         if let Some(author) = lead_author {
             let draft = Draft {
                 channel_id,
-                run_id: &run.id,
+                run_id: &run_id,
                 from: LEAD,
                 to: vec![USER.to_owned()],
                 kind: MessageKind::Error,
@@ -1948,6 +2069,7 @@ impl Engine {
                 images: Vec::new(),
                 verdict: None,
                 author: Some(author),
+                thread: None,
             };
             if let Ok(message) = self.store.post(draft) {
                 self.emit("message", &message);
@@ -1956,32 +2078,8 @@ impl Engine {
         self.changed();
     }
 
-    /// Takes any messages the person wrote while the team was at work without ending the run. Queued, they stay
-    /// where they are until the run has its answer.
-    fn take_waiting(&self, channel_id: &str) -> Vec<(String, Vec<MessageImage>)> {
-        if self.queues() {
-            return Vec::new();
-        }
-        held(&self.runs).get_mut(channel_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default()
-    }
-
-    /// What the person wrote that the lead read while its turn ran, as it joins the request the work is checked against.
-    fn steered(&self, channel_id: &str) -> String {
-        let read = held(&self.runs).get_mut(channel_id).map(|run| std::mem::take(&mut run.steered)).unwrap_or_default();
-        if read.is_empty() {
-            String::new()
-        } else {
-            format!("\n\nFollow-up:\n{}", read.join("\n\n"))
-        }
-    }
-
-    /// Whether what the person writes while the team works waits for the run's answer.
-    fn queues(&self) -> bool {
-        self.settings().is_ok_and(|settings| settings.queue_messages)
-    }
-
-    /// Ends a run, unless the person wrote meanwhile: then that is what the lead reads next.
-    fn finish(&self, channel_id: &str) -> Vec<(String, Vec<MessageImage>)> {
+    /// Ends a run, unless something reached the lead meanwhile: then that is what it reads next.
+    fn finish(&self, channel_id: &str) -> Vec<Item> {
         let (waiting, finished) = {
             let mut runs = held(&self.runs);
             let waiting = runs.get_mut(channel_id).map(|run| std::mem::take(&mut run.waiting)).unwrap_or_default();
@@ -2014,21 +2112,16 @@ impl Engine {
         held(&self.runs).get(channel_id).is_some_and(|run| !run.waiting.is_empty())
     }
 
-    async fn finalize_run_landing(&self, context: &Context, wt: &ActiveWorktree) {
+    /// Shows the landing card for what the channel's branch holds now, when `wt` changed since it was opened.
+    async fn finalize_run_landing(&self, channel_id: &str, run_id: &str, wt: &ActiveWorktree) {
         let changed = worktrees::diff_since(self.paths(), &wt.team_dir, &wt.run_base_commit).await.ok().flatten().is_some();
         if !changed {
             return;
         }
-        let Ok(summary) =
-            worktrees::landing_summary(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit, &context.run_id).await
-        else {
+        let Ok(summary) = worktrees::landing_summary(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit, run_id).await else {
             return;
         };
-        let Some(landing) = summary else {
-            let _ = self.store.set_channel_landing(&context.channel_id, None);
-            return;
-        };
-        let _ = self.store.set_channel_landing(&context.channel_id, Some(&landing));
+        let _ = self.store.set_channel_landing(channel_id, summary.as_ref());
     }
 
     async fn land_channel(self: &Arc<Self>, id: &str, action: LandingAction, paths: &Paths) -> Answer<Channel> {
@@ -2145,12 +2238,22 @@ impl Engine {
             self.store.set_channel_landing(id, None)?;
             self.changed_channel(id);
             let list = files.join(", ");
-            let prompt = format!(
-                "Applying our changes to `{base_branch}` hit merge conflicts in: {list}.\n\n\
-                 `{base_branch}` has already been merged into this workspace with conflict markers in place. \
-                 Resolve every conflict cleanly in your workspace, verify tests or checks pass, and do not switch branches."
-            );
-            let _ = self.send(id, &prompt, &[])?;
+            let prompt = if stored.kind == ChannelKind::Dm {
+                format!(
+                    "Applying our changes to `{base_branch}` hit merge conflicts in: {list}.\n\n\
+                     `{base_branch}` has already been merged into this workspace with conflict markers in place. \
+                     Resolve every conflict cleanly in your workspace, verify tests or checks pass, and do not switch branches."
+                )
+            } else {
+                // A channel's lead only reads: a worker resolves them in a worktree of its own, and finishing its task
+                // brings the resolution in.
+                let _ = paths.git(&team_dir, &["merge", "--abort"]).await;
+                format!(
+                    "Applying our changes to `{base_branch}` hit merge conflicts in: {list}.\n\n\
+                     Start a writing task that merges `{base_branch}` into its worktree, resolves every conflict cleanly and checks the result, then finish it."
+                )
+            };
+            let _ = self.send(id, &prompt, &[], None)?;
             return self.single_channel(id);
         }
 
@@ -2164,7 +2267,7 @@ impl Engine {
         Ok(channel)
     }
 
-    /// Snapshots uncommitted changes made directly by `@lead` in `team/` under `merge_lock` -> `turns[(ws_id, lead)]`.
+    /// Snapshots uncommitted changes a DM's agent made in its worktree under `merge_lock` -> `turns[(ws_id, lead)]`.
     async fn snapshot_team(&self, context: &Context) -> Answer<()> {
         let Some(wt) = &context.worktree else {
             return Ok(());
@@ -2178,145 +2281,85 @@ impl Engine {
             .map(|_| ())
     }
 
-    /// Decides whether the upcoming run of a team starts fresh on a topic reset or carries bounded cross-provider
-    /// context: a team whose lead changed CLI carries it on its own. A DM's chat is one session on one model.
-    async fn prepare_run_session(&self, context: &Context, prompt: &str, has_images: bool) -> Option<(String, bool)> {
-        if context.direct {
-            return None;
-        }
-        let prev_seq = context.user_msg_seq.saturating_sub(1);
-        let boundary = context.session_boundary_seq;
-        let prior_messages = self.store.main_messages_between(&context.channel_id, boundary, prev_seq, 24).unwrap_or_default();
-        if prior_messages.is_empty() {
-            return None;
-        }
+    /// The channel's worktree on its branch: made for `access` that writes, and only found for one that reads.
+    /// `None` for a folder that is not a git repository, or one whose channel has no branch yet to read.
+    async fn team_worktree(&self, context: &Context, access: Access) -> Answer<Option<ActiveWorktree>> {
+        let stored = self.store.channel(&context.channel_id)?;
+        let repo_lock = self.repo_lock_for_folder(self.paths(), &context.folder).await;
+        let _repo = repo_lock.lock().await;
+        worktrees::ensure_team_worktree(
+            self.paths(),
+            &self.store,
+            &self.data_dir,
+            &context.folder,
+            &context.channel_id,
+            &context.channel_name,
+            stored.branch.as_deref(),
+            stored.base_branch.as_deref(),
+            stored.base_commit.as_deref(),
+            access,
+            &context.copy_ignored,
+        )
+        .await
+    }
+
+    /// Starts the lead of a channel on a fresh session when its seat changed (another CLI or model) or its session
+    /// filled more of its context window than `LEAD_CONTEXT_BUDGET`. Its brief then tells it what it needs.
+    fn fresh_lead(&self, context: &Context) {
         let lead = &context.team[0];
-        let current_session = self.store.session_info(&context.channel_id, LEAD, lead.provider).ok().flatten();
-        let last_lead_msg = prior_messages.iter().rev().find(|msg| msg.from == LEAD);
-        let prev_provider = last_lead_msg.and_then(|msg| msg.author.as_ref().map(|author| author.provider));
-        let has_compaction_handoff = held(&self.handoffs).contains_key(&context.channel_id);
-        let starts_session = current_session.is_none() && !has_compaction_handoff;
-        let switched_provider = prev_provider.is_some_and(|p| p != lead.provider) || starts_session;
-        let should_check_topic = !context.was_waiting_question && switched_provider;
-        if should_check_topic {
-            let changed_files = if let Some(wt) = &context.worktree {
-                worktrees::branch_changed_files(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit).await
-            } else {
-                Vec::new()
-            };
-            if handoff::check_topic_continuity(prompt, has_images, &prior_messages, &changed_files) == TopicDecision::NewTopic {
-                let _ = self.store.set_session(&context.channel_id, LEAD, lead.provider, None, "");
-                let _ = self.store.clear_handoff(&context.channel_id);
-                let _ = self.store.set_session_boundary(&context.channel_id, prev_seq);
-                let usage = ContextUsage {
-                    used: 0,
-                    window: self.context_window(lead.provider, &lead.model),
-                    cached: 0,
-                    compacting: false,
-                    has_session: false,
-                };
-                held(&self.contexts).insert(
-                    context.channel_id.clone(),
-                    KeptContext { provider: lead.provider, model: lead.model.clone(), usage: usage.clone() },
-                );
-                self.emit_context(&context.channel_id, &usage);
-                return None;
-            }
+        let id = &context.channel_id;
+        let Ok(data) = self.store.snapshot_data(SETTINGS, CURRENT) else { return };
+        let Some(kept) = data.lead_sessions.get(id) else { return };
+        let other_cli = kept.iter().any(|provider| provider != lead.provider.as_str());
+        let other_model = self.store.session_info(id, LEAD, lead.provider).ok().flatten().is_some_and(|info| info.model != lead.model);
+        let full = held(&self.contexts)
+            .get(id)
+            .is_some_and(|kept| kept.provider == lead.provider && kept.usage.used * 100 > kept.usage.window.max(1) * LEAD_CONTEXT_BUDGET);
+        if !(other_cli || other_model || full) {
+            return;
         }
-        if has_compaction_handoff && prev_provider == Some(lead.provider) {
-            return None;
-        }
-        let diff_stat = if let Some(wt) = &context.worktree {
-            worktrees::branch_diff_stat(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit).await
-        } else {
-            None
-        };
-        if let Some(info) = current_session {
-            let latest_lead_seq = last_lead_msg.map(|msg| msg.seq).unwrap_or(0);
-            if latest_lead_seq > info.last_seq && prev_provider.is_some_and(|p| p != lead.provider) {
-                let delta_after = info.last_seq.max(boundary);
-                let delta_msgs = self.store.main_messages_between(&context.channel_id, delta_after, prev_seq, 24).unwrap_or_default();
-                let delta = handoff::build_delta_handoff(&delta_msgs, diff_stat.as_deref());
-                return (!delta.is_empty()).then_some((delta, true));
-            }
-            return None;
-        }
-        let cached = self.store.handoff(&context.channel_id).ok().flatten();
-        let summary = match cached {
-            Some(cached) if cached.up_to_seq == prev_seq && cached.up_to_seq > boundary => cached.summary,
-            Some(cached) if cached.up_to_seq > boundary && cached.up_to_seq < prev_seq => {
-                let delta = self
-                    .store
-                    .main_messages_between(&context.channel_id, cached.up_to_seq, prev_seq, 24)
-                    .unwrap_or_default();
-                let built = handoff::build_bounded_handoff(Some(&cached.summary), &delta, diff_stat.as_deref());
-                if !built.is_empty() {
-                    let _ = self.store.set_handoff(
-                        &context.channel_id,
-                        prev_seq,
-                        &built,
-                        prev_provider.unwrap_or(lead.provider),
-                    );
-                }
-                built
-            }
-            _ => {
-                let built = handoff::build_bounded_handoff(None, &prior_messages, diff_stat.as_deref());
-                if !built.is_empty() {
-                    let _ = self.store.set_handoff(
-                        &context.channel_id,
-                        prev_seq,
-                        &built,
-                        prev_provider.unwrap_or(lead.provider),
-                    );
-                }
-                built
-            }
-        };
-        (!summary.is_empty()).then_some((summary, false))
+        let _ = self.store.clear_session(id, LEAD);
+        held(&self.handoffs).remove(id);
+        let usage = ContextUsage { used: 0, window: self.context_window(lead.provider, &lead.model), cached: 0, compacting: false, has_session: false };
+        held(&self.contexts).insert(id.clone(), KeptContext { provider: lead.provider, model: lead.model.clone(), usage: usage.clone() });
+        self.emit_context(id, &usage);
     }
 
-    /// Runs one lead turn, returning delegated tasks, a proposed final answer (not yet posted), `Error`, or `Cancelled`.
-    async fn lead_turn(
-        self: &Arc<Self>,
-        context: &Arc<Context>,
-        prompt: &str,
-        images: &[MessageImage],
-        handoff: Option<(&str, bool)>,
-        rounds: usize,
-        cancel: &Notify,
-    ) -> LeadTurnResult {
-        let result = tokio::select! {
-            biased;
-            _ = cancel.notified() => return LeadTurnResult::Cancelled,
-            result = self.turn(context, &context.team[0], prompt, images, handoff) => result,
-        };
-        match result {
-            Ok(reply) => {
-                let tasks = if context.direct || rounds >= team::DELEGATION_ROUNDS {
-                    Vec::new()
-                } else {
-                    team::delegation(&reply, &context.team, LEAD)
-                };
-                if tasks.is_empty() {
-                    LeadTurnResult::FinalAnswer(reply)
-                } else {
-                    // With tasks, what comes before them is for the person immediately while workers work.
-                    let said = team::opening(&reply, &context.team, LEAD);
-                    if !said.is_empty() {
-                        self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &said, None, true);
-                    }
-                    LeadTurnResult::Delegated(tasks)
-                }
-            }
-            Err(error) => {
-                self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                LeadTurnResult::Error
-            }
-        }
+    /// What a channel's lead is told at the start of a session: its role, the channel's Notes, its open tasks and
+    /// the conversation since the latest `New session`.
+    fn lead_brief(&self, context: &Context, cwd: &Path) -> String {
+        let id = &context.channel_id;
+        let stored = self.store.channel(id).ok();
+        let notes = stored.as_ref().map(|stored| stored.notes.clone()).unwrap_or_default();
+        let boundary = stored.as_ref().map_or(0, |stored| stored.session_boundary_seq);
+        let newest = self.store.newest(id).unwrap_or(0);
+        let messages = self.store.main_messages_between(id, boundary, newest, 24).unwrap_or_default();
+        let recent = handoff::build_bounded_handoff(None, &messages, None);
+        let open_tasks: Vec<String> = self
+            .store
+            .tasks(id)
+            .unwrap_or_default()
+            .iter()
+            .filter(|kept| unfinished(kept.task.status))
+            .map(|kept| {
+                let status = if kept.task.status == TaskStatus::Waiting { "waiting" } else { "working" };
+                format!("- {}: {}, {status}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle)
+            })
+            .collect();
+        team::lead_brief(&team::LeadBrief {
+            person: &context.person,
+            channel: &context.channel_name,
+            folder: &cwd.display().to_string(),
+            team: &context.team,
+            notes: &notes,
+            open_tasks: &open_tasks,
+            recent: &recent,
+        })
     }
 
-    async fn run(self: Arc<Self>, context: Arc<Context>, request: String, mut images: Vec<MessageImage>, steer: Arc<Notify>, cancel: Arc<Notify>) {
+    /// The lead at work: one turn on everything that reached it, then another on what reached it meanwhile, until
+    /// nothing is left.
+    async fn run(self: Arc<Self>, context: Arc<Context>, mut items: Vec<Item>, cancel: Arc<Notify>) {
         // Ensure the active run entry is always cleared if this task exits or unwinds unexpectedly,
         // so the channel can never stay permanently locked as `working: true`.
         struct RunGuard {
@@ -2341,31 +2384,11 @@ impl Engine {
         }
         let _run_guard = RunGuard { engine: self.clone(), channel_id: context.channel_id.clone(), run_id: context.run_id.clone() };
 
+        // A channel's lead reads in the channel's worktree once there is one, and never makes it: a writing task does.
         let context = if context.want_worktrees {
-            let repo_lock = self.repo_lock_for_folder(self.paths(), &context.folder).await;
-            let ensured = {
-                let _repo = repo_lock.lock().await;
-                worktrees::ensure_team_worktree(
-                    self.paths(),
-                    &self.store,
-                    &self.data_dir,
-                    &context.folder,
-                    &context.channel_id,
-                    &context.channel_name,
-                    context.stored_branch.as_deref(),
-                    context.stored_base_branch.as_deref(),
-                    context.stored_base_commit.as_deref(),
-                    context.access,
-                    &context.copy_ignored,
-                )
-                .await
-            };
-            match ensured {
-                Ok(Some(wt)) => Arc::new(Context {
-                    team_cwd: wt.team_cwd(),
-                    worktree: Some(wt),
-                    ..(*context).clone()
-                }),
+            let access = if context.direct { context.access } else { Access::Read };
+            match self.team_worktree(&context, access).await {
+                Ok(Some(wt)) => Arc::new(Context { team_cwd: wt.team_cwd(), worktree: Some(wt), ..(*context).clone() }),
                 Ok(None) => context,
                 Err(error) => {
                     self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
@@ -2378,406 +2401,551 @@ impl Engine {
             context
         };
 
-        let mut _bridge_guard: Option<BridgeGrantGuard> = None;
-        let context = if context.direct {
-            match self.ensure_bridge_listener().await {
-                Ok(port) => {
-                    let token = crate::link::fresh_token();
-                    let next = Arc::new(Context {
-                        bridge: Some((port, token.clone())),
-                        ..(*context).clone()
-                    });
-                    held(&self.bridge_grants).insert(
-                        token.clone(),
-                        BridgeGrant {
-                            context: next.clone(),
-                            cancel: cancel.clone(),
-                            subagent_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                        },
-                    );
-                    _bridge_guard = Some(BridgeGrantGuard { engine: self.clone(), token });
-                    next
+        let _bridge_guard: BridgeGrantGuard;
+        let context = match self.ensure_bridge_listener().await {
+            Ok(port) => {
+                let token = crate::link::fresh_token();
+                let next = Arc::new(Context { bridge: Some((port, token.clone())), ..(*context).clone() });
+                held(&self.bridge_grants).insert(
+                    token.clone(),
+                    BridgeGrant { context: next.clone(), cancel: cancel.clone(), subagent_seq: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)) },
+                );
+                _bridge_guard = BridgeGrantGuard { engine: self.clone(), token };
+                next
+            }
+            Err(error) => {
+                self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
+                let _ = self.finish(&context.channel_id);
+                self.changed();
+                return;
+            }
+        };
+
+        let mut first = true;
+        loop {
+            let person = items.iter().any(|item| item.person);
+            let (texts, images) = split_waiting(items.into_iter().map(|item| (item.text, item.images)).collect());
+            let prompt = if context.direct {
+                if first { texts.join("\n\n") } else { team::followup_prompt(&texts) }
+            } else if person {
+                texts.join("\n\n")
+            } else {
+                team::wake_prompt(&texts.join("\n\n"), &context.person)
+            };
+            first = false;
+            if !context.direct {
+                self.fresh_lead(&context);
+            }
+            let turned = tokio::select! {
+                biased;
+                _ = cancel.notified() => return,
+                turned = self.turn_in(&context, &context.team_cwd, &context.team[0], &prompt, &images) => turned,
+            };
+            match turned {
+                Ok(reply) => {
+                    if context.direct {
+                        let _ = self.snapshot_team(&context).await;
+                    }
+                    // A turn on nothing of the person's says only what they need to hear.
+                    let quiet = reply.trim().is_empty() || (!person && reply.trim() == team::NOTHING);
+                    let said = if quiet {
+                        None
+                    } else {
+                        self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Message, true, &reply, None, false)
+                    };
+                    let started = held(&self.runs)
+                        .get_mut(&context.channel_id)
+                        .filter(|run| run.id == context.run_id)
+                        .map(|run| std::mem::take(&mut run.started))
+                        .unwrap_or_default();
+                    if let Some(said) = &said {
+                        for id in started {
+                            let _ = self.store.set_task_root(&context.channel_id, &id, said.seq);
+                            self.task_changed(&context.channel_id, &id);
+                        }
+                    }
+                    let waits = team::waiting(MessageKind::Message, &reply).is_some();
+                    if let (true, false, Some(wt)) = (context.direct, waits || self.has_waiting(&context.channel_id), &context.worktree) {
+                        self.finalize_run_landing(&context.channel_id, &context.run_id, wt).await;
+                    }
                 }
                 Err(error) => {
                     self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                    let _ = self.finish(&context.channel_id);
-                    self.changed();
-                    return;
                 }
             }
-        } else {
-            context
-        };
-
-        let mut run_handoff = self.prepare_run_session(&context, &request, !images.is_empty()).await;
-        let has_reviewer = context.team.iter().any(|agent| agent.role == Role::Reviewer);
-        let mut run_base_commit: Option<String> = context.worktree.as_ref().map(|wt| wt.run_base_commit.clone());
-        let mut direct_baseline: Option<FolderBaseline> =
-            if context.worktree.is_none() && has_reviewer && context.access != Access::Read {
-                Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await)
-            } else {
-                None
-            };
-        let mut original_request = request.clone();
-        let mut completion_reviews = 0usize;
-        let mut prompt = request;
-        let mut rounds = 0;
-
-        loop {
-            let lead_images = std::mem::take(&mut images);
-            let turn_handoff = run_handoff.take();
-            let turned = self
-                .lead_turn(
-                    &context,
-                    &prompt,
-                    &lead_images,
-                    turn_handoff.as_ref().map(|(text, is_delta)| (text.as_str(), *is_delta)),
-                    rounds,
-                    &cancel,
-                )
-                .await;
-            original_request.push_str(&self.steered(&context.channel_id));
-            let tasks = match turned {
-                LeadTurnResult::Cancelled => return,
-                LeadTurnResult::Delegated(tasks) => tasks,
-                LeadTurnResult::Error => {
-                    let waiting = self.finish(&context.channel_id);
-                    if waiting.is_empty() {
-                        return self.changed();
-                    }
-                    self.changed();
-                    let (bodies, next_images) = split_waiting(waiting);
-                    original_request = bodies.join("\n\n");
-                    if let Some(wt) = &context.worktree {
-                        if let Ok(out) = self.paths().git(&wt.team_dir, &["rev-parse", "--verify", "HEAD"]).await {
-                            if out.success {
-                                run_base_commit = Some(out.stdout.trim().to_owned());
-                            }
-                        }
-                    } else if has_reviewer && context.access != Access::Read {
-                        direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
-                    }
-                    (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
-                    continue;
-                }
-                LeadTurnResult::FinalAnswer(answer) => {
-                    let _ = self.snapshot_team(&context).await;
-                    if !context.direct
-                        && completion_reviews < REVIEW_ROUNDS
-                        && team::waiting(MessageKind::Message, &answer).is_none()
-                    {
-                        if let Some(reviewer) = context.team.iter().find(|agent| agent.role == Role::Reviewer) {
-                            let diff = if let (Some(wt), Some(base)) = (&context.worktree, run_base_commit.as_deref()) {
-                                worktrees::diff_since(self.paths(), &wt.team_dir, base).await.ok().flatten()
-                            } else if let Some(baseline) = direct_baseline.as_ref() {
-                                worktrees::direct_changes_since(self.paths(), &context.folder, baseline).await.ok().flatten()
-                            } else {
-                                None
-                            };
-                            if let Some(diff) = diff {
-                                completion_reviews += 1;
-                                let review_prompt =
-                                    team::completion_review_prompt(&original_request, &answer, &diff.stat, &diff.diff, completion_reviews);
-                                let rev_result = tokio::select! {
-                                    biased;
-                                    _ = cancel.notified() => return,
-                                    res = self.turn_in(&context, &context.team_cwd, reviewer, &review_prompt, &[], None) => res,
-                                };
-                                match rev_result {
-                                    Ok(review) => {
-                                        let verdict = team::verdict(&review);
-                                        self.say(&context, &reviewer.handle, &[LEAD], MessageKind::Review, false, &review, Some(verdict));
-                                        if verdict == Verdict::Fail && completion_reviews < REVIEW_ROUNDS {
-                                            let mut next_prompt = team::completion_rework_prompt(&review, &context.person);
-                                            let waiting = self.take_waiting(&context.channel_id);
-                                            if !waiting.is_empty() {
-                                                let (bodies, next_images) = split_waiting(waiting);
-                                                next_prompt = format!("{next_prompt}\n\n{}", team::followup_prompt(&bodies));
-                                                images = next_images;
-                                            }
-                                            (prompt, rounds) = (next_prompt, 0);
-                                            continue;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        self.say(&context, &reviewer.handle, &[LEAD], MessageKind::Error, false, &error, None);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let answer_waits = team::waiting(MessageKind::Message, &answer).is_some();
-                    if !answer.is_empty() {
-                        // When the lead gives its final answer, let `self.changed()` right after `finish` emit one
-                        // snapshot with `working: false` instead of broadcasting `working: true` then `false`.
-                        self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Message, true, &answer, None, false);
-                    }
-                    if !answer_waits && !self.has_waiting(&context.channel_id) {
-                        if let Some(wt) = &context.worktree {
-                            self.finalize_run_landing(&context, wt).await;
-                        }
-                    }
-                    let waiting = self.finish(&context.channel_id);
-                    if waiting.is_empty() {
-                        return self.changed();
-                    }
-                    self.changed();
-                    let (bodies, next_images) = split_waiting(waiting);
-                    original_request = bodies.join("\n\n");
-                    if let Some(wt) = &context.worktree {
-                        if let Ok(out) = self.paths().git(&wt.team_dir, &["rev-parse", "--verify", "HEAD"]).await {
-                            if out.success {
-                                run_base_commit = Some(out.stdout.trim().to_owned());
-                            }
-                        }
-                    } else if has_reviewer && context.access != Access::Read {
-                        direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
-                    }
-                    (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
-                    continue;
-                }
-            };
-            let _ = self.snapshot_team(&context).await;
-            rounds += 1;
-            let mut in_flight: JoinSet<Outcome> = JoinSet::new();
-            let mut active_handles: Vec<String> = Vec::new();
-            let mut completed: Vec<Outcome> = Vec::new();
-            let spawn_tasks = |tasks: Vec<Task>, in_flight: &mut JoinSet<Outcome>, active_handles: &mut Vec<String>| {
-                for task in tasks {
-                    if context.agent(&task.to).is_some() {
-                        self.say(&context, LEAD, &[task.to.as_str()], MessageKind::Task, false, &task.body, None);
-                    }
-                    active_handles.push(task.to.clone());
-                    let engine = self.clone();
-                    let ctx = context.clone();
-                    in_flight.spawn(async move { engine.task(&ctx, task).await });
-                }
-            };
-            spawn_tasks(tasks, &mut in_flight, &mut active_handles);
-
-            // Wait for workers to finish, while waking the lead immediately if the person sends a steering message.
-            while !in_flight.is_empty() {
-                // Check if a steering message arrived while the lead was mid-turn before entering select.
-                let arrived = self.take_waiting(&context.channel_id);
-                if !arrived.is_empty() {
-                    let (bodies, steer_images) = split_waiting(arrived);
-                    original_request.push_str(&format!("\n\nFollow-up:\n{}", bodies.join("\n\n")));
-                    let mut finished_now = std::mem::take(&mut completed);
-                    finished_now.sort_by_key(|o| context.team.iter().position(|a| a.handle == o.handle));
-                    let still = unique_in_team_order(&active_handles, &context.team);
-                    let steer_prompt = team::steering_prompt(&still, &finished_now, &bodies, rounds >= team::DELEGATION_ROUNDS, &context.person);
-                    let turned = self.lead_turn(&context, &steer_prompt, &steer_images, None, rounds, &cancel).await;
-                    original_request.push_str(&self.steered(&context.channel_id));
-                    match turned {
-                        LeadTurnResult::Cancelled => {
-                            in_flight.shutdown().await;
-                            return;
-                        }
-                        LeadTurnResult::Error => self.changed(),
-                        LeadTurnResult::FinalAnswer(reply) => {
-                            if !reply.is_empty() {
-                                self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Message, true, &reply, None, true);
-                            } else {
-                                self.changed();
-                            }
-                        }
-                        LeadTurnResult::Delegated(steer_tasks) => {
-                            let _ = self.snapshot_team(&context).await;
-                            rounds += 1;
-                            spawn_tasks(steer_tasks, &mut in_flight, &mut active_handles);
-                        }
-                    }
-                    continue;
-                }
-                tokio::select! {
-                    biased;
-                    _ = cancel.notified() => {
-                        in_flight.shutdown().await;
-                        return;
-                    }
-                    Some(joined) = in_flight.join_next() => {
-                        if let Ok(outcome) = joined {
-                            if let Some(pos) = active_handles.iter().position(|handle| handle == &outcome.handle) {
-                                active_handles.remove(pos);
-                            }
-                            completed.push(outcome);
-                        }
-                    }
-                    _ = steer.notified() => {}
-                }
+            items = self.finish(&context.channel_id);
+            if items.is_empty() {
+                return self.changed();
             }
-
-            if completed.is_empty() {
-                let waiting = self.finish(&context.channel_id);
-                if waiting.is_empty() {
-                    return self.changed();
-                }
-                let (bodies, next_images) = split_waiting(waiting);
-                original_request = bodies.join("\n\n");
-                if let Some(wt) = &context.worktree {
-                    if let Ok(out) = self.paths().git(&wt.team_dir, &["rev-parse", "--verify", "HEAD"]).await {
-                        if out.success {
-                            run_base_commit = Some(out.stdout.trim().to_owned());
-                        }
-                    }
-                } else if has_reviewer && context.access != Access::Read {
-                    direct_baseline = Some(worktrees::capture_direct_baseline(self.paths(), &context.folder).await);
-                }
-                (prompt, images, rounds, completion_reviews) = (team::followup_prompt(&bodies), next_images, 0, 0);
-                continue;
-            }
-            completed.sort_by_key(|o| context.team.iter().position(|a| a.handle == o.handle));
-            prompt = team::results_prompt(&completed, rounds >= team::DELEGATION_ROUNDS, &context.person);
-            let waiting = self.take_waiting(&context.channel_id);
-            if !waiting.is_empty() {
-                let (bodies, next_images) = split_waiting(waiting);
-                original_request.push_str(&format!("\n\nFollow-up:\n{}", bodies.join("\n\n")));
-                prompt = format!("{prompt}\n\n{}", team::followup_prompt(&bodies));
-                images = next_images;
-            }
+            self.changed();
         }
     }
 
-    /// One task of the lead's from start to end: each worker executes in an isolated worktree (`worker-N/`) and its
-    /// work merges back into `team/`.
-    async fn task(self: &Arc<Self>, context: &Context, task: Task) -> Outcome {
-        let from = LEAD;
-        let handle = task.to.clone();
-        let Some(agent) = context.agent(&handle) else {
-            return Outcome { handle, report: Err("That teammate is not on the team.".to_owned()), checked: Checked::NotAsked };
-        };
-        let (seat_dir, cwd) = if agent.role == Role::Worker {
-            if let Some(wt) = &context.worktree {
-                let repo_lock = self.repo_lock(&wt.repo_root);
-                let prepared = {
-                    let _repo = repo_lock.lock().await;
-                    worktrees::prepare_worker_worktree(
-                        self.paths(),
-                        &self.store,
-                        &self.data_dir,
-                        &wt.repo_root,
-                        &wt.rel_prefix,
-                        &context.channel_id,
-                        &handle,
-                        &wt.branch,
-                        &context.copy_ignored,
-                    )
-                    .await
-                };
-                match prepared {
-                    Ok(dir) => {
-                        let seat_cwd = wt.seat_cwd(&dir);
-                        (Some(dir), seat_cwd)
-                    }
-                    Err(error) => {
-                        self.say(context, &handle, &[from], MessageKind::Error, false, &error, None);
-                        return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
-                    }
-                }
-            } else {
-                (None, context.team_cwd.clone())
-            }
-        } else {
-            (None, context.team_cwd.clone())
-        };
+    // ---- Tasks
 
-        let mut final_report = match self.turn_in(context, &cwd, agent, &team::task_prompt(&task.body), &[], None).await {
-            Ok(report) => report,
-            Err(error) => {
-                self.say(context, &handle, &[from], MessageKind::Error, false, &error, None);
-                return Outcome { handle, report: Err(error), checked: Checked::NotAsked };
-            }
-        };
-        // A worker asking the lead a question goes straight back to the lead without merging.
-        if agent.role == Role::Worker && team::asks_lead(&final_report) {
-            if seat_dir.is_some() {
-                let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Dirty, None);
-            }
-            self.say(context, &handle, &[from], MessageKind::Report, false, &final_report, None);
-            return Outcome { handle, report: Ok(final_report), checked: Checked::AskedLead };
+    /// Shows a task as it is now.
+    fn task_changed(&self, channel_id: &str, id: &str) {
+        if let Ok(Some(kept)) = self.store.task(channel_id, id) {
+            self.emit("task", &kept.task);
         }
+    }
 
-        if let (Some(wt), Some(w_dir)) = (&context.worktree, &seat_dir) {
-            let worker_ref = worktrees::seat_ref(&context.channel_id, &handle);
-            let snapshot_msg = format!("umbratic: {handle} work");
-            let snap_res = worktrees::snapshot_seat(self.paths(), w_dir, Some(&worker_ref), &snapshot_msg, &context.copy_ignored).await;
-            if let Err(err) = snap_res {
-                let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Dirty, None);
-                final_report.push_str(&format!("\n\n[Note: Umbratic could not snapshot changes from {handle}: {err}]"));
+    /// A task that can still be worked on: one not done and not stopped.
+    fn task_to_go_on(&self, channel_id: &str, id: &str) -> Answer<StoredTask> {
+        let id = id.trim().trim_start_matches('#');
+        let kept = self.store.task(channel_id, id)?.ok_or_else(|| format!("There is no task {id} in this channel."))?;
+        if matches!(kept.task.status, TaskStatus::Done | TaskStatus::Stopped) {
+            return Err(format!("{} is over: start a new task for more.", team::named_task(&kept.task.id, &kept.task.title)));
+        }
+        Ok(kept)
+    }
+
+    /// Keeps a message in a task's thread and shows it.
+    #[allow(clippy::too_many_arguments)]
+    fn say_in_task(&self, kept: &StoredTask, from: &str, to: &str, kind: MessageKind, body: &str, verdict: Option<Verdict>, author: Option<Author>) {
+        let run_id = task_run(&kept.task.id);
+        let draft = Draft {
+            channel_id: &kept.task.channel_id,
+            run_id: &run_id,
+            from,
+            to: vec![to.to_owned()],
+            kind,
+            main: false,
+            body,
+            images: Vec::new(),
+            verdict,
+            author,
+            thread: Some(&kept.task.id),
+        };
+        if let Ok(message) = self.store.post(draft) {
+            self.emit("message", &message);
+            self.task_changed(&kept.task.channel_id, &kept.task.id);
+        }
+    }
+
+    /// Ends a task: its seat is free again, and what a writing one left in its seat's worktree goes with its next task.
+    fn end_task(&self, kept: &StoredTask, status: TaskStatus) {
+        let channel_id = &kept.task.channel_id;
+        if status != TaskStatus::Done && kept.task.writes && kept.worktree.is_some() {
+            let _ = self.store.set_seat_state(channel_id, &kept.task.handle, SeatState::Clean, None);
+        }
+        held(&self.baselines).remove(&(channel_id.clone(), kept.task.id.clone()));
+        let _ = self.store.set_task_status(channel_id, &kept.task.id, status);
+        self.task_changed(channel_id, &kept.task.id);
+    }
+
+    /// Where a task's worker works, and what it may do there.
+    async fn task_place(&self, context: &Context, kept: &StoredTask) -> (PathBuf, Access) {
+        if !kept.task.writes {
+            let cwd = if context.want_worktrees {
+                worktrees::existing_team_cwd(self.paths(), &self.data_dir, &context.folder, &context.channel_id).await
             } else {
-                for attempt in 0..=2 {
-                    let merge_res = {
-                        let merge_lock = self.merge_lock(&context.channel_id);
-                        let _merge = merge_lock.lock().await;
-                        let lead_turn = held(&self.turns).entry((context.channel_id.clone(), LEAD.to_owned())).or_default().clone();
-                        let _lead = lead_turn.lock().await;
-                        worktrees::merge_worker_into_team(
+                None
+            };
+            return (cwd.unwrap_or_else(|| context.folder.clone()), Access::Read);
+        }
+        (kept.worktree.as_ref().map_or_else(|| context.folder.clone(), PathBuf::from), context.access)
+    }
+
+    /// The lead starts a task: it picks the worker, makes the task and its thread, and sets the worker going. It
+    /// returns as soon as the worker is at work.
+    async fn start_task(self: &Arc<Self>, context: &Arc<Context>, title: &str, prompt: &str, writes: bool, worker: Option<&str>) -> Answer<String> {
+        let title: String = title.trim().chars().take(80).collect::<String>().trim().to_owned();
+        let prompt = prompt.trim();
+        if title.is_empty() || prompt.is_empty() {
+            return Err("A task needs a title and a prompt.".to_owned());
+        }
+        let length = prompt.chars().count();
+        if length > MAX_TASK_PROMPT {
+            return Err(format!(
+                "That prompt is {length} characters, and a task's prompt can be at most {MAX_TASK_PROMPT}: say what the worker needs and let it read the rest."
+            ));
+        }
+        let workers: Vec<&Agent> = context.team.iter().filter(|agent| agent.role == Role::Worker).collect();
+        if workers.is_empty() {
+            return Err("This team has no workers, so it cannot start tasks.".to_owned());
+        }
+        if writes && context.access == Access::Read {
+            return Err("This team only reads, so a task cannot write.".to_owned());
+        }
+        let tasks = self.store.tasks(&context.channel_id)?;
+        let open: Vec<&StoredTask> = tasks.iter().filter(|kept| unfinished(kept.task.status)).collect();
+        let busy = |handle: &str| open.iter().find(|kept| kept.task.handle == handle);
+        let named = |kept: &StoredTask| team::named_task(&kept.task.id, &kept.task.title);
+        let agent = match worker.map(|name| name.trim().trim_start_matches('@').to_ascii_lowercase()) {
+            Some(name) => {
+                let Some(agent) = workers.iter().find(|agent| agent.handle == name) else {
+                    let handles: Vec<&str> = workers.iter().map(|agent| agent.handle.as_str()).collect();
+                    return Err(format!("There is no {name} on this team. Its workers are {}.", handles.join(", ")));
+                };
+                if let Some(kept) = busy(&agent.handle) {
+                    return Err(format!("{name} is busy with {}.", named(kept)));
+                }
+                *agent
+            }
+            None => match workers.iter().find(|agent| busy(&agent.handle).is_none()) {
+                Some(agent) => *agent,
+                None => {
+                    let busy: Vec<String> = open.iter().map(|kept| format!("{} on {}", kept.task.handle, named(kept))).collect();
+                    return Err(format!("Every worker is busy: {}.", busy.join(", ")));
+                }
+            },
+        };
+
+        // A writing task works in a worktree of its own, from the channel's branch. Without git it works in the
+        // folder itself, alone.
+        let mut seat: Option<(PathBuf, String)> = None;
+        if writes {
+            match self.team_worktree(context, context.access).await? {
+                Some(wt) => {
+                    let dir = {
+                        let repo_lock = self.repo_lock(&wt.repo_root);
+                        let _repo = repo_lock.lock().await;
+                        worktrees::prepare_worker_worktree(
                             self.paths(),
-                            &wt.team_dir,
-                            w_dir,
+                            &self.store,
+                            &self.data_dir,
+                            &wt.repo_root,
+                            &wt.rel_prefix,
+                            &context.channel_id,
+                            &agent.handle,
                             &wt.branch,
-                            &handle,
-                            &worker_ref,
                             &context.copy_ignored,
                         )
-                        .await
+                        .await?
                     };
-                    match merge_res {
-                        Ok(MergeOutcome::NoChanges) => {
-                            let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Clean, None);
-                            break;
-                        }
-                        Ok(MergeOutcome::Merged { head }) => {
-                            let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Clean, Some(&head));
-                            break;
-                        }
-                        Ok(MergeOutcome::Conflict { files }) => {
-                            let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Dirty, None);
-                            if attempt < 2 {
-                                let conflict_prompt = team::conflict_prompt(&files);
-                                match self.turn_in(context, &cwd, agent, &conflict_prompt, &[], None).await {
-                                    Ok(resolution) => {
-                                        if !resolution.trim().is_empty() {
-                                            final_report = format!("{final_report}\n\n{resolution}");
-                                        }
-                                        if let Err(err) = worktrees::snapshot_seat(
-                                            self.paths(),
-                                            w_dir,
-                                            Some(&worker_ref),
-                                            "umbratic: resolve conflict",
-                                            &context.copy_ignored,
-                                        )
-                                        .await
-                                        {
-                                            final_report.push_str(&format!("\n\n[Note: Umbratic could not snapshot conflict resolution: {err}]"));
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        final_report.push_str(&format!("\n\n[Note: Merge conflicts in {} could not be resolved: {err}]", files.join(", ")));
-                                        break;
-                                    }
-                                }
-                            } else {
-                                final_report.push_str(&format!(
-                                    "\n\n[Note: Merge conflicts in {} remain unresolved after retries and were kept in {handle}'s workspace.]",
-                                    files.join(", ")
-                                ));
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            let _ = self.store.set_seat_state(&context.channel_id, &handle, SeatState::Dirty, None);
-                            final_report.push_str(&format!("\n\n[Note: Could not integrate changes from {handle}: {err}]"));
-                            break;
-                        }
+                    let head = self.paths().git(&dir, &["rev-parse", "HEAD"]).await?;
+                    seat = Some((wt.seat_cwd(&dir), head.stdout.trim().to_owned()));
+                }
+                None => {
+                    if let Some(kept) = open.iter().find(|kept| kept.task.writes) {
+                        return Err(format!(
+                            "{} is not a git repository, so one writing task works in it at a time, and {} is writing there now.",
+                            context.folder.display(),
+                            named(kept)
+                        ));
                     }
                 }
             }
         }
-        self.say(context, &handle, &[from], MessageKind::Report, false, &final_report, None);
-        Outcome { handle, report: Ok(final_report), checked: Checked::NotAsked }
+
+        let lead_author = context.team.first().map(Author::from);
+        let root = self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX)?;
+        let mut kept = self.store.add_task(&context.channel_id, &agent.handle, &title, writes, prompt, &Author::from(agent), root)?;
+        match &seat {
+            Some((cwd, base)) => {
+                let cwd = cwd.display().to_string();
+                self.store.set_task_worktree(&context.channel_id, &kept.task.id, Some(&cwd), Some(base))?;
+                (kept.worktree, kept.base) = (Some(cwd), Some(base.clone()));
+            }
+            None if writes => {
+                let baseline = worktrees::capture_direct_baseline(self.paths(), &context.folder).await;
+                held(&self.baselines).insert((context.channel_id.clone(), kept.task.id.clone()), baseline);
+            }
+            None => {}
+        }
+        if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
+            run.started.push(kept.task.id.clone());
+        }
+        self.task_changed(&context.channel_id, &kept.task.id);
+        self.say_in_task(&kept, LEAD, &agent.handle, MessageKind::Task, prompt, None, lead_author);
+
+        let (cwd, _) = self.task_place(context, &kept).await;
+        let notes = self.store.channel(&context.channel_id).map(|stored| stored.notes).unwrap_or_default();
+        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), seat.is_some(), writes, &notes, prompt);
+        self.tell_worker(context.clone(), &kept, brief, Vec::new());
+        Ok(format!("Started {} on {}.", named(&kept), agent.handle))
+    }
+
+    /// Gives a task's worker what was written to it: in the turn after the one under way, or in a turn of its own
+    /// in the task's session. True when it waits for the turn under way.
+    fn tell_worker(self: &Arc<Self>, context: Arc<Context>, kept: &StoredTask, text: String, images: Vec<MessageImage>) -> bool {
+        let key = (kept.task.channel_id.clone(), kept.task.id.clone());
+        let mut workers = held(&self.workers);
+        if let Some(worker) = workers.get_mut(&key) {
+            worker.queued.push((text, images));
+            return true;
+        }
+        if kept.task.status != TaskStatus::Working {
+            let _ = self.store.set_task_status(&key.0, &key.1, TaskStatus::Working);
+        }
+        let cancel = Arc::new(Notify::new());
+        let task = tokio::spawn(self.clone().work(context, key.1.clone(), text, images, cancel.clone()));
+        workers.insert(key.clone(), Worker { task, queued: Vec::new(), cancel });
+        drop(workers);
+        self.task_changed(&key.0, &key.1);
+        self.changed_channel(&key.0);
+        false
+    }
+
+    /// A task's worker at work: a turn on what it was given, then one on what was written to it meanwhile, until
+    /// nothing is left. Its last reply is its report to the lead.
+    async fn work(self: Arc<Self>, context: Arc<Context>, task_id: String, mut prompt: String, mut images: Vec<MessageImage>, cancel: Arc<Notify>) {
+        let channel_id = context.channel_id.clone();
+        let key = (channel_id.clone(), task_id.clone());
+        /// Frees the task's seat in `workers` however its work ends, unless another worker took the task since.
+        struct Done<'a> {
+            engine: &'a Engine,
+            key: &'a TaskKey,
+            cancel: &'a Arc<Notify>,
+        }
+        impl Done<'_> {
+            /// Frees it, unless written to meanwhile: then it takes what was written, for its next turn.
+            fn release(&self) -> Vec<(String, Vec<MessageImage>)> {
+                self.take(true)
+            }
+
+            /// What was written to it meanwhile, letting go of its seat only when `free` and nothing was.
+            fn take(&self, free: bool) -> Vec<(String, Vec<MessageImage>)> {
+                let mut workers = held(&self.engine.workers);
+                let Some(worker) = workers.get_mut(self.key).filter(|worker| Arc::ptr_eq(&worker.cancel, self.cancel)) else { return Vec::new() };
+                let queued = std::mem::take(&mut worker.queued);
+                if free && queued.is_empty() {
+                    workers.remove(self.key);
+                    drop(workers);
+                    self.engine.changed_channel(&self.key.0);
+                }
+                queued
+            }
+        }
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                while !self.release().is_empty() {}
+            }
+        }
+        let done = Done { engine: &self, key: &key, cancel: &cancel };
+        loop {
+            let Ok(Some(kept)) = self.store.task(&channel_id, &task_id) else { return };
+            let named = team::named_task(&kept.task.id, &kept.task.title);
+            let Some(agent) = context.agent(&kept.task.handle).cloned() else {
+                let error = format!("{} is no longer on the team.", kept.task.handle);
+                self.say_in_task(&kept, &kept.task.handle, LEAD, MessageKind::Error, &error, None, None);
+                self.end_task(&kept, TaskStatus::Failed);
+                self.tell_lead(&channel_id, Item { text: team::worker_failed(&kept.task.handle, &named, &context.person), images: Vec::new(), person: false });
+                return;
+            };
+            let (cwd, access) = self.task_place(&context, &kept).await;
+            let turned = tokio::select! {
+                biased;
+                _ = cancel.notified() => return,
+                turned = self.task_turn(&context, &kept.task.id, &agent, &cwd, access, kept.session.as_deref(), &prompt, &images) => turned,
+            };
+            let reply = match turned {
+                Ok(reply) => reply,
+                Err(error) => {
+                    self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Error, &error, None, Some(Author::from(&agent)));
+                    self.end_task(&kept, TaskStatus::Failed);
+                    self.tell_lead(&channel_id, Item { text: team::worker_failed(&agent.handle, &named, &context.person), images: Vec::new(), person: false });
+                    return;
+                }
+            };
+            if let Some(session) = reply.session.as_deref() {
+                let _ = self.store.set_task_session(&channel_id, &task_id, Some(session));
+            }
+            self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Report, &reply.text, None, Some(Author::from(&agent)));
+            // What was written to it meanwhile is its next turn. With nothing, its report wakes the lead and it is done
+            // until written to again.
+            let mut queued = done.take(false);
+            if queued.is_empty() {
+                let asks = team::asks(&reply.text);
+                if asks {
+                    let _ = self.store.set_task_status(&channel_id, &task_id, TaskStatus::Waiting);
+                    self.task_changed(&channel_id, &task_id);
+                }
+                self.tell_lead(&channel_id, Item { text: team::worker_report(&agent.handle, &named, &reply.text, asks), images: Vec::new(), person: false });
+                queued = done.release();
+                if queued.is_empty() {
+                    return;
+                }
+                let _ = self.store.set_task_status(&channel_id, &task_id, TaskStatus::Working);
+                self.task_changed(&channel_id, &task_id);
+            }
+            let (texts, next_images) = split_waiting(queued);
+            (prompt, images) = (texts.join("\n\n"), next_images);
+        }
+    }
+
+    /// One turn of a task's worker, or of the reviewer checking it, kept in the task's log.
+    #[allow(clippy::too_many_arguments)]
+    async fn task_turn(
+        self: &Arc<Self>,
+        context: &Context,
+        task_id: &str,
+        agent: &Agent,
+        cwd: &Path,
+        access: Access,
+        session: Option<&str>,
+        prompt: &str,
+        images: &[MessageImage],
+    ) -> Answer<providers::Reply> {
+        let one_at_a_time = held(&self.turns).entry((context.channel_id.clone(), agent.handle.clone())).or_default().clone();
+        let _turn = one_at_a_time.lock().await;
+        let _working = Working::start(self, &context.channel_id, &agent.handle);
+        let (effort, fast) = self.takes(agent);
+        let browser = context.browser.active_for(agent.provider);
+        let claude_mcp = if browser && agent.provider == ProviderId::Claude { providers::ensure_claude_mcp_config(&self.data_dir, true, false)? } else { None };
+        if matches!(agent.provider, ProviderId::Antigravity | ProviderId::Grok) && held(&self.browser_synced).get(&agent.provider).copied().unwrap_or(false) != browser {
+            self.sync_browser_provider(agent.provider, browser).await;
+        }
+        let turn = Turn {
+            provider: agent.provider,
+            model: &agent.model,
+            effort,
+            fast,
+            access,
+            folder: cwd,
+            session,
+            prompt,
+            images,
+            browser,
+            browser_mcp_config: claude_mcp.as_deref(),
+            bridge: None,
+            live: None,
+            teammates: false,
+        };
+        let never = Notify::new();
+        let reply = self.agent_turn(&context.channel_id, &task_run(task_id), agent, turn, &never).await;
+        if let Err(error) = &reply {
+            self.recheck_signed_in(agent.provider, error);
+        }
+        reply
+    }
+
+    /// The lead finishes a task: a writing one's work comes into the channel's branch, the reviewer checks it if the
+    /// team has one, and the task is done unless the reviewer sends it back.
+    async fn finish_task(self: &Arc<Self>, context: &Arc<Context>, task_id: &str) -> Answer<String> {
+        let kept = self.task_to_go_on(&context.channel_id, task_id)?;
+        let (channel_id, handle) = (&context.channel_id, &kept.task.handle);
+        let named = team::named_task(&kept.task.id, &kept.task.title);
+        if held(&self.workers).contains_key(&(channel_id.clone(), kept.task.id.clone())) {
+            return Err(format!("{handle} is still working on {named}: finish it once it reports."));
+        }
+        let mut diff = None;
+        let mut merged: Option<ActiveWorktree> = None;
+        if kept.task.writes {
+            match &kept.worktree {
+                Some(_) => {
+                    let wt = self.team_worktree(context, context.access).await?.ok_or_else(|| "The channel's worktree is gone.".to_owned())?;
+                    let dir = worktrees::seat_dir(&self.data_dir, channel_id, handle);
+                    let worker_ref = worktrees::seat_ref(channel_id, handle);
+                    let outcome = {
+                        let merge_lock = self.merge_lock(channel_id);
+                        let _merge = merge_lock.lock().await;
+                        worktrees::snapshot_seat(self.paths(), &dir, Some(&worker_ref), &format!("umbratic: {handle} work"), &context.copy_ignored).await?;
+                        worktrees::merge_worker_into_team(self.paths(), &wt.team_dir, &dir, &wt.branch, handle, &worker_ref, &context.copy_ignored).await?
+                    };
+                    match outcome {
+                        MergeOutcome::Conflict { files } => {
+                            let _ = self.store.set_seat_state(channel_id, handle, SeatState::Dirty, None);
+                            let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Waiting);
+                            self.task_changed(channel_id, &kept.task.id);
+                            return Err(format!(
+                                "Bringing in {named} hit merge conflicts in {}. {handle}'s worktree has the channel's work merged into it, with conflict markers. \
+                                 The task is waiting: ask {handle} with `message_task` to resolve them, then call `finish_task` again.",
+                                files.join(", ")
+                            ));
+                        }
+                        MergeOutcome::NoChanges => {
+                            let _ = self.store.set_seat_state(channel_id, handle, SeatState::Clean, None);
+                        }
+                        MergeOutcome::Merged { head } => {
+                            let _ = self.store.set_seat_state(channel_id, handle, SeatState::Clean, Some(&head));
+                        }
+                    }
+                    if let Some(base) = &kept.base {
+                        diff = worktrees::diff_since(self.paths(), &dir, base).await.ok().flatten();
+                    }
+                    merged = Some(wt);
+                }
+                None => {
+                    let baseline = held(&self.baselines).remove(&(channel_id.clone(), kept.task.id.clone()));
+                    if let Some(baseline) = baseline {
+                        diff = worktrees::direct_changes_since(self.paths(), &context.folder, &baseline).await.ok().flatten();
+                        held(&self.baselines).insert((channel_id.clone(), kept.task.id.clone()), baseline);
+                    }
+                }
+            }
+        }
+
+        let mut said = format!("{named} is done.");
+        if let (Some(reviewer), Some(diff)) = (context.team.iter().find(|agent| agent.role == Role::Reviewer), diff) {
+            let round = kept.reviews + 1;
+            let _ = self.store.set_task_reviews(channel_id, &kept.task.id, round);
+            let cwd = merged.as_ref().map_or_else(|| context.folder.clone(), ActiveWorktree::team_cwd);
+            let prompt = format!(
+                "{}\n\n{}",
+                team::reviewer_brief(&cwd.display().to_string()),
+                team::completion_review_prompt(&kept.task.request, &diff.stat, &diff.diff, round as usize)
+            );
+            match self.task_turn(context, &kept.task.id, reviewer, &cwd, Access::Read, None, &prompt, &[]).await {
+                Ok(review) => {
+                    let verdict = team::verdict(&review.text);
+                    self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Review, &review.text, Some(verdict), Some(Author::from(reviewer)));
+                    if verdict == Verdict::Fail && round < REVIEW_ROUNDS {
+                        if let Some(wt) = &merged {
+                            self.finalize_run_landing(channel_id, &task_run(&kept.task.id), wt).await;
+                            self.changed_channel(channel_id);
+                        }
+                        return Ok(team::completion_rework_prompt(&review.text, handle, &named));
+                    }
+                    said = match verdict {
+                        Verdict::Pass => format!("PASS: {named} is done.\n\n{}", review.text),
+                        Verdict::Fail => format!("{named} is done after {round} checks, with what {REVIEWER} still found open:\n\n{}", review.text),
+                    };
+                }
+                Err(error) => {
+                    self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Error, &error, None, Some(Author::from(reviewer)));
+                    said = format!("{named} is done; {REVIEWER} could not check it.");
+                }
+            }
+        }
+        self.end_task(&kept, TaskStatus::Done);
+        if let Some(wt) = &merged {
+            self.finalize_run_landing(channel_id, &task_run(&kept.task.id), wt).await;
+            self.changed_channel(channel_id);
+        }
+        Ok(said)
+    }
+
+    /// Stops a task and its worker.
+    async fn stop_task(&self, channel_id: &str, task_id: &str) -> Answer<StoredTask> {
+        let kept = self.task_to_go_on(channel_id, task_id)?;
+        let worker = held(&self.workers).remove(&(channel_id.to_owned(), kept.task.id.clone()));
+        if let Some(worker) = worker {
+            worker.cancel.notify_waiters();
+            worker.task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(3), worker.task).await;
+        }
+        self.end_task(&kept, TaskStatus::Stopped);
+        self.changed_channel(channel_id);
+        Ok(kept)
+    }
+
+    /// The lead writes to a task's worker.
+    fn message_task(self: &Arc<Self>, context: &Arc<Context>, task_id: &str, body: &str) -> Answer<String> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Err("There is nothing to send.".to_owned());
+        }
+        let kept = self.task_to_go_on(&context.channel_id, task_id)?;
+        self.say_in_task(&kept, LEAD, &kept.task.handle, MessageKind::Message, body, None, context.team.first().map(Author::from));
+        let handle = &kept.task.handle;
+        Ok(if self.tell_worker(context.clone(), &kept, team::task_message(LEAD, body), Vec::new()) {
+            format!("{handle} is mid-turn: it reads this when its turn ends.")
+        } else {
+            format!("Sent to {handle}.")
+        })
+    }
+
+    /// Replaces what a channel's lead keeps in mind between sessions.
+    fn set_notes(&self, id: &str, notes: &str) -> Answer<()> {
+        let length = notes.chars().count();
+        if length > MAX_NOTES {
+            return Err(format!("Notes can be at most {MAX_NOTES} characters, and these are {length}: keep what matters."));
+        }
+        self.store.set_notes(id, notes)?;
+        self.changed_channel(id);
+        Ok(())
     }
 
     /// Compacts the lead's saved CLI session for a channel and updates live context usage.
@@ -2859,11 +3027,10 @@ impl Engine {
 
         let roster = team::roster(&lead, &team.agents);
         if let Some(handoff) = reply.handoff {
-            self.store.set_session(id, LEAD, lead.provider, None, "")?;
+            self.store.set_session(id, LEAD, lead.provider, None, "", "")?;
             held(&self.handoffs).insert(id.to_owned(), handoff);
         } else if let Some(new_session) = reply.session.as_deref() {
-            let last_seq = self.store.newest(id)?;
-            self.store.set_session_with_seq(id, LEAD, lead.provider, Some(new_session), &roster, last_seq)?;
+            self.store.set_session(id, LEAD, lead.provider, Some(new_session), &lead.model, &roster)?;
         }
 
         let has_session = self.store.has_session(id, LEAD, lead.provider).unwrap_or(false) || held(&self.handoffs).contains_key(id);
@@ -2900,7 +3067,7 @@ impl Engine {
         if stored.kind == ChannelKind::Dm {
             return self.new_chat(id);
         }
-        if held(&self.runs).contains_key(id) {
+        if self.busy(id) {
             return Err("Stop the team before starting a new session.".to_owned());
         }
         if held(&self.contexts).get(id).is_some_and(|entry| entry.usage.compacting) {
@@ -2908,7 +3075,6 @@ impl Engine {
         }
         let lead = self.team_now(&stored).agents.remove(0);
         self.store.clear_sessions(id)?;
-        self.store.clear_handoff(id)?;
         self.store.set_session_boundary(id, self.store.newest(id)?)?;
         held(&self.handoffs).remove(id);
         let usage = ContextUsage { used: 0, window: self.context_window(lead.provider, &lead.model), cached: 0, compacting: false, has_session: false };
@@ -2917,66 +3083,44 @@ impl Engine {
         self.single_channel(id)
     }
 
-    /// One turn of one agent inside the channel's `team/` folder (or project folder when non-isolated).
-    async fn turn(self: &Arc<Self>, context: &Context, agent: &Agent, prompt: &str, images: &[MessageImage], handoff: Option<(&str, bool)>) -> Answer<String> {
-        self.turn_in(context, &context.team_cwd, agent, prompt, images, handoff).await
+    /// The effort and fast mode an agent's turn runs with: an effort the seat's model does not take, because the
+    /// model was changed since, is left to the model, and fast mode is only for a model its CLI lists one for.
+    fn takes<'a>(&self, agent: &'a Agent) -> (&'a str, bool) {
+        let providers = held(&self.providers);
+        let listed = providers.iter().find(|provider| provider.id == agent.provider).and_then(|provider| crate::model::listed(&provider.models, &agent.model));
+        let effort = if listed.is_some_and(|model| model.efforts.contains(&agent.effort)) { agent.effort.as_str() } else { DEFAULT };
+        (effort, agent.fast && listed.is_some_and(|model| model.fast))
     }
 
-    /// One turn of one agent in `cwd`: its CLI continues the agent's session, or starts one with the agent's brief.
-    async fn turn_in(
-        self: &Arc<Self>,
-        context: &Context,
-        cwd: &Path,
-        agent: &Agent,
-        prompt: &str,
-        images: &[MessageImage],
-        handoff: Option<(&str, bool)>,
-    ) -> Answer<String> {
+    /// One turn of a DM's agent or a channel's lead in `cwd`: its CLI continues the lead's session, or starts one
+    /// with its brief.
+    async fn turn_in(self: &Arc<Self>, context: &Context, cwd: &Path, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<String> {
         let key = (context.channel_id.clone(), agent.handle.clone());
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
         let _working = Working::start(self, &context.channel_id, &agent.handle);
         // The lead's CLI may read what the person writes while this turn runs.
-        let live = (agent.handle == LEAD && Steering::takes(agent.provider)).then(|| Live::start(self, context));
+        let live = Steering::takes(agent.provider).then(|| Live::start(self, context));
         let steering = live.as_ref().map(|live| live.steering.as_ref());
         let (session, told) =
             self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
         // If a prior compaction produced a handoff summary for the lead, fold it into the first turn of the fresh session.
-        let pending_handoff = if agent.handle == LEAD && session.is_none() {
-            held(&self.handoffs).remove(&context.channel_id)
-        } else {
-            None
-        };
-        let prompt_with_handoff = if let Some(summary) = pending_handoff.as_deref() {
-            Some(format!("Summary of earlier session:\n{summary}\n\n{prompt}"))
-        } else {
-            handoff.map(|(summary, is_delta)| handoff::format_handoff_prompt(summary, prompt, is_delta))
-        };
-        let prompt = prompt_with_handoff.as_deref().unwrap_or(prompt);
-        // A session that goes on after its team changed, or from before what it was told was kept, hears the team
-        // as it is now, once: its brief named the team as it was.
+        let pending_handoff = if session.is_none() { held(&self.handoffs).remove(&context.channel_id) } else { None };
+        let with_handoff = pending_handoff.as_deref().map(|summary| format!("Summary of earlier session:\n{summary}\n\n{prompt}"));
+        let prompt = with_handoff.as_deref().unwrap_or(prompt);
+        // A session that goes on after its team changed hears the team as it is now, once: its brief named the team
+        // as it was.
         let roster = team::roster(agent, &context.team);
         let retold = (!roster.is_empty() && told.as_deref() != Some(roster.as_str())).then(|| format!("{roster}\n\n{prompt}"));
         let retold = retold.as_deref();
-        // An effort the seat's model does not take, because the model was changed since, is left to the model.
-        let takes = |provider: &Provider| {
-            provider.id == agent.provider && crate::model::listed(&provider.models, &agent.model).is_some_and(|model| model.efforts.contains(&agent.effort))
-        };
-        let effort = if held(&self.providers).iter().any(takes) { agent.effort.as_str() } else { DEFAULT };
-        // Fast mode only on a model its CLI lists one for.
-        let has_fast = |provider: &Provider| provider.id == agent.provider && crate::model::listed(&provider.models, &agent.model).is_some_and(|model| model.fast);
-        let fast = agent.fast && held(&self.providers).iter().any(has_fast);
+        let (effort, fast) = self.takes(agent);
         let told = AtomicBool::new(false);
         let told = &told;
         // What the agent does in this turn goes in its log after the message that is the newest now, all of it
         // together, whatever else arrives while it works.
         let after = self.store.newest(&context.channel_id)?;
         let browser = context.browser.active_for(agent.provider);
-        let bridge_env = if agent.handle == LEAD && context.direct {
-            context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str() })
-        } else {
-            None
-        };
+        let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str(), lead: !context.direct });
         let browser_mcp_config = if agent.provider == ProviderId::Claude {
             providers::ensure_claude_mcp_config(&self.data_dir, browser, bridge_env.is_some())?
         } else {
@@ -2991,28 +3135,25 @@ impl Engine {
                 self.sync_bridge_provider(agent.provider).await;
             }
         }
-        let connected_providers: Vec<&'static str> = if context.direct {
-            held(&self.providers)
-                .iter()
-                .filter(|provider| provider.installed && provider.signed_in)
-                .map(|provider| provider.id.as_str())
-                .collect()
+        // A DM's agent hears which CLIs it can spawn subagents on; a channel's lead what its channel holds.
+        let brief = if context.direct {
+            let providers = held(&self.providers);
+            let connected: Vec<&'static str> =
+                providers.iter().filter(|provider| provider.installed && provider.signed_in).map(|provider| provider.id.as_str()).collect();
+            team::direct_brief(&cwd.display().to_string(), &context.person, &connected)
         } else {
-            Vec::new()
+            self.lead_brief(context, cwd)
         };
+        let brief = brief.as_str();
+        // A channel's lead reads only: its workers write.
+        let access = if context.direct { context.access } else { Access::Read };
         let browser_mcp_ref = browser_mcp_config.as_deref();
-        let connected_slice = connected_providers.as_slice();
         let attempt = |session: Option<String>| async move {
             let briefed;
             let prompt = match session {
                 Some(_) => retold.unwrap_or(prompt),
                 None => {
-                    let brief_text = if context.direct {
-                        team::direct_brief(&cwd.display().to_string(), &context.person, connected_slice)
-                    } else {
-                        team::brief(agent, &context.team, &cwd.display().to_string(), &context.person, context.worktree.is_some())
-                    };
-                    briefed = format!("{brief_text}\n\n{prompt}");
+                    briefed = format!("{brief}\n\n{prompt}");
                     &briefed
                 }
             };
@@ -3021,7 +3162,7 @@ impl Engine {
                 model: &agent.model,
                 effort,
                 fast,
-                access: context.access,
+                access,
                 folder: cwd,
                 session: session.as_deref(),
                 prompt,
@@ -3030,23 +3171,11 @@ impl Engine {
                 browser_mcp_config: browser_mcp_ref,
                 bridge: bridge_env,
                 live: steering,
-                teammates: agent.handle == LEAD && !context.direct && context.team.iter().any(|other| other.role == Role::Worker),
+                teammates: !context.direct,
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
                 Heard::Did(batch) => {
-                    // What a team's lead writes to the person as it works is a message in the chat, there as it is
-                    // written, and no step of the lead's log. A Direct agent's work is in the chat already.
-                    let to_person = |did: &providers::Did| {
-                        agent.handle == LEAD
-                            && !context.direct
-                            && did.kind == crate::model::StepKind::Text
-                            && team::to_person(&did.body, &context.person)
-                    };
-                    let (said, batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(to_person);
-                    for said in &said {
-                        self.say(context, LEAD, &[USER], MessageKind::Message, true, &said.body, None);
-                    }
                     // A channel removed while its team worked has nowhere to keep this.
                     if let Ok(steps) = self.store.add_steps_batch(&context.channel_id, &context.run_id, &agent.handle, after, batch) {
                         for step in &steps {
@@ -3058,11 +3187,7 @@ impl Engine {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
                 }
-                Heard::Usage(usage) => {
-                    if agent.handle == LEAD {
-                        self.record_lead_usage(&context.channel_id, agent, usage);
-                    }
-                }
+                Heard::Usage(usage) => self.record_lead_usage(&context.channel_id, agent, usage),
             };
             providers::run(self.paths(), turn, heard).await
         };
@@ -3082,25 +3207,12 @@ impl Engine {
                 if let Some(summary) = pending_handoff {
                     held(&self.handoffs).insert(context.channel_id.clone(), summary);
                 }
-                if providers::is_auth_error(&error) {
-                    let engine = self.clone();
-                    let provider_id = agent.provider;
-                    tokio::spawn(async move {
-                        if held(&engine.jobs).busy(provider_id) {
-                            return;
-                        }
-                        let found = providers::detect(provider_id, engine.paths()).await;
-                        if !held(&engine.jobs).busy(provider_id) {
-                            engine.found(found);
-                        }
-                    });
-                }
+                self.recheck_signed_in(agent.provider, &error);
                 return Err(error);
             }
         };
-        let last_seq = self.store.newest(&context.channel_id).unwrap_or(0);
-        self.store.set_session_with_seq(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &roster, last_seq)?;
-        if agent.handle == LEAD && reply.session.is_some() {
+        self.store.set_session(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &agent.model, &roster)?;
+        if reply.session.is_some() {
             let fallback_window = self.context_window(agent.provider, &agent.model);
             let updated = {
                 let mut map = held(&self.contexts);
@@ -3121,6 +3233,23 @@ impl Engine {
             }
         }
         Ok(reply.text)
+    }
+
+    /// A CLI whose turn failed for want of a sign-in is looked at again, so the interface shows it signed out.
+    fn recheck_signed_in(self: &Arc<Self>, provider: ProviderId, error: &str) {
+        if !providers::is_auth_error(error) {
+            return;
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if held(&engine.jobs).busy(provider) {
+                return;
+            }
+            let found = providers::detect(provider, engine.paths()).await;
+            if !held(&engine.jobs).busy(provider) {
+                engine.found(found);
+            }
+        });
     }
 
     /// Shows what an agent is doing, or with no note that it is done.
@@ -3151,11 +3280,6 @@ impl Engine {
 
     /// Keeps a message and shows it. A reply to the person also changes the channel's unread count.
     #[allow(clippy::too_many_arguments)]
-    fn say(&self, context: &Context, from: &str, to: &[&str], kind: MessageKind, main: bool, body: &str, verdict: Option<Verdict>) {
-        self.say_with_snapshot(context, from, to, kind, main, body, verdict, true);
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn say_with_snapshot(
         &self,
         context: &Context,
@@ -3166,7 +3290,7 @@ impl Engine {
         body: &str,
         verdict: Option<Verdict>,
         broadcast_snapshot: bool,
-    ) {
+    ) -> Option<Message> {
         let draft = Draft {
             channel_id: &context.channel_id,
             run_id: &context.run_id,
@@ -3178,19 +3302,15 @@ impl Engine {
             images: Vec::new(),
             verdict,
             author: context.agent(from).map(Author::from),
+            thread: None,
         };
         // A channel removed while its team worked has nowhere to keep this.
-        if let Ok(message) = self.store.post(draft) {
-            if main && from == LEAD {
-                if let Some(lead) = context.team.first() {
-                    let _ = self.store.touch_session_last_seq(&context.channel_id, LEAD, lead.provider, message.seq);
-                }
-            }
-            self.emit("message", &message);
-            if main && broadcast_snapshot {
-                self.changed();
-            }
+        let message = self.store.post(draft).ok()?;
+        self.emit("message", &message);
+        if main && broadcast_snapshot {
+            self.changed();
         }
+        Some(message)
     }
 
     fn post_internal_message(
@@ -3213,6 +3333,7 @@ impl Engine {
             images: Vec::new(),
             verdict: None,
             author,
+            thread: None,
         };
         if let Ok(message) = self.store.post(draft) {
             self.emit("message", &message);
@@ -3322,9 +3443,7 @@ impl Engine {
                 }
             };
 
-            let presented_token = match &request {
-                crate::mcp::BridgeRequest::ListProviders { token } | crate::mcp::BridgeRequest::SpawnAgents { token, .. } => token.as_str(),
-            };
+            let presented_token = request.token();
             let grant = {
                 let grants = held(&self.bridge_grants);
                 grants
@@ -3336,16 +3455,38 @@ impl Engine {
             let response = match grant {
                 None => crate::mcp::BridgeResponse {
                     ok: false,
-                    text: "Umbratic subagent bridge token is invalid or the Direct session has already ended.".to_owned(),
+                    text: "Umbratic bridge token is invalid, or the run it was for has already ended.".to_owned(),
                 },
-                Some(grant) => match request {
-                    crate::mcp::BridgeRequest::ListProviders { .. } => self.bridge_list_providers(),
-                    crate::mcp::BridgeRequest::SpawnAgents { agents, .. } => self.bridge_spawn_agents(grant, agents).await,
-                },
+                Some(grant) => self.bridge_call(grant, request).await,
             };
             if Self::write_bridge_reply(&mut write_half, &response).await.is_err() {
                 return;
             }
+        }
+    }
+
+    /// What one of Umbratic's tools does: a DM's agent has the subagent ones, a channel's lead the task ones.
+    async fn bridge_call(self: &Arc<Self>, grant: BridgeGrant, request: crate::mcp::BridgeRequest) -> crate::mcp::BridgeResponse {
+        use crate::mcp::BridgeRequest as Asked;
+        let context = grant.context.clone();
+        let lead_tool = !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. });
+        if lead_tool == context.direct {
+            return crate::mcp::BridgeResponse { ok: false, text: "That tool is not available here.".to_owned() };
+        }
+        let done = match request {
+            Asked::ListProviders { .. } => return self.bridge_list_providers(),
+            Asked::SpawnAgents { agents, .. } => return self.bridge_spawn_agents(grant, agents).await,
+            Asked::StartTask { title, prompt, writes, worker, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref()).await,
+            Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body),
+            Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
+            Asked::StopTask { task, .. } => {
+                self.stop_task(&context.channel_id, &task).await.map(|kept| format!("Stopped {}.", team::named_task(&kept.task.id, &kept.task.title)))
+            }
+            Asked::UpdateNotes { notes, .. } => self.set_notes(&context.channel_id, &notes).map(|()| "Notes updated.".to_owned()),
+        };
+        match done {
+            Ok(text) => crate::mcp::BridgeResponse { ok: true, text },
+            Err(text) => crate::mcp::BridgeResponse { ok: false, text },
         }
     }
 
@@ -3515,25 +3656,35 @@ impl Engine {
         crate::mcp::BridgeResponse { ok, text }
     }
 
-    /// One turn of a subagent, with what it does kept in its log. It ends when the run is stopped.
-    async fn subagent_turn(&self, context: &Context, agent: &Agent, turn: Turn<'_>, cancel: &Notify) -> Answer<providers::Reply> {
-        let after = self.store.newest(&context.channel_id).unwrap_or(0);
-        tokio::select! {
+    /// One turn of an agent of a channel that keeps no session of the channel's (a subagent, a task's worker, the
+    /// reviewer), with what it does kept in its log under `run_id`. It ends when `cancel` is notified.
+    async fn agent_turn(self: &Arc<Self>, channel_id: &str, run_id: &str, agent: &Agent, turn: Turn<'_>, cancel: &Notify) -> Answer<providers::Reply> {
+        let after = self.store.newest(channel_id).unwrap_or(0);
+        let told = AtomicBool::new(false);
+        let reply = tokio::select! {
             biased;
             _ = cancel.notified() => Err("Stopped before finishing.".to_owned()),
             outcome = providers::run(self.paths(), turn, |heard| match heard {
-                Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
+                Heard::Doing(note) => self.doing(channel_id, &agent.handle, Some(note)),
                 Heard::Did(batch) => {
-                    if let Ok(steps) = self.store.add_steps_batch(&context.channel_id, &context.run_id, &agent.handle, after, batch) {
+                    if let Ok(steps) = self.store.add_steps_batch(channel_id, run_id, &agent.handle, after, batch) {
                         for step in &steps {
                             self.emit_step(step);
                         }
                     }
                 }
-                Heard::Limits(limits) => self.limits(agent.provider, limits, false),
+                Heard::Limits(limits) => {
+                    told.store(true, Ordering::Relaxed);
+                    self.limits(agent.provider, limits, false);
+                }
                 Heard::Usage(_) => {}
             }) => outcome,
+        };
+        // A CLI that did not say its limits as the turn went is asked for them.
+        if !told.load(Ordering::Relaxed) {
+            self.ask_limits(agent.provider);
         }
+        reply
     }
 
     async fn run_mcp_subagent(
@@ -3567,10 +3718,7 @@ impl Engine {
                 let mut runs = held(&self.engine.runs);
                 let Some(run) = runs.get_mut(self.ws_id).filter(|run| run.id == self.run_id) else { return };
                 let unread = run.asked.remove(self.handle).unwrap_or_default();
-                if !unread.is_empty() {
-                    run.waiting.extend(unread);
-                    run.steer.notify_one();
-                }
+                run.waiting.extend(unread.into_iter().map(|(text, images)| Item { text, images, person: true }));
             }
         }
 
@@ -3650,24 +3798,12 @@ impl Engine {
             self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
             return SubagentOutcome::err(&agent, label.as_deref(), &error);
         }
-        let reply = self.subagent_turn(&context, &agent, first, &cancel).await;
+        let reply = self.agent_turn(&context.channel_id, &context.run_id, &agent, first, &cancel).await;
 
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
-                if providers::is_auth_error(&error) {
-                    let engine = self.clone();
-                    let provider_id = agent.provider;
-                    tokio::spawn(async move {
-                        if held(&engine.jobs).busy(provider_id) {
-                            return;
-                        }
-                        let found = providers::detect(provider_id, engine.paths()).await;
-                        if !held(&engine.jobs).busy(provider_id) {
-                            engine.found(found);
-                        }
-                    });
-                }
+                self.recheck_signed_in(agent.provider, &error);
                 self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
                 return SubagentOutcome::err(&agent, label.as_deref(), &error);
             }
@@ -3687,7 +3823,7 @@ impl Engine {
             let asked = bodies.join("\n\n");
             let prompt = team::subagent_followup_prompt(&bodies);
             let next = Turn { session: sub_session.as_deref(), prompt: &prompt, images: &images, ..first };
-            match self.subagent_turn(&context, &agent, next, &cancel).await {
+            match self.agent_turn(&context.channel_id, &context.run_id, &agent, next, &cancel).await {
                 Ok(reply) => {
                     sub_session = reply.session.or(sub_session);
                     final_report.push_str(&format!("\n\n[Note: the person wrote to {} while it worked: {asked}]\n\n{}", agent.handle, reply.text));
@@ -3750,22 +3886,7 @@ fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<St
 
 /// What the person wrote, ready to be kept. It is the lead they write to.
 fn written<'a>(channel_id: &'a str, run_id: &'a str, body: &'a str, images: Vec<MessageImage>) -> Draft<'a> {
-    Draft { channel_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, images, verdict: None, author: None }
-}
-
-fn unique_in_team_order(handles: &[String], team: &[Agent]) -> Vec<String> {
-    let mut out = Vec::new();
-    for agent in team {
-        if handles.iter().any(|handle| handle == &agent.handle) && !out.contains(&agent.handle) {
-            out.push(agent.handle.clone());
-        }
-    }
-    for handle in handles {
-        if !out.contains(handle) {
-            out.push(handle.clone());
-        }
-    }
-    out
+    Draft { channel_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, images, verdict: None, author: None, thread: None }
 }
 
 fn split_waiting(waiting: Vec<(String, Vec<MessageImage>)>) -> (Vec<String>, Vec<MessageImage>) {
@@ -3805,14 +3926,11 @@ impl<'a> Live<'a> {
 
 impl Drop for Live<'_> {
     fn drop(&mut self) {
-        let (unread, read) = self.steering.end();
+        let (unread, _read) = self.steering.end();
         let mut runs = held(&self.engine.runs);
         let Some(run) = runs.get_mut(self.channel_id).filter(|run| run.id == self.run_id) else { return };
         run.live = None;
-        run.steered.extend(read);
-        if !unread.is_empty() {
-            run.waiting.splice(0..0, unread);
-        }
+        run.waiting.splice(0..0, unread.into_iter().map(|(text, images)| Item { text, images, person: true }));
     }
 }
 
@@ -4241,8 +4359,8 @@ mod tests {
 
     use serde_json::{json, Value};
 
-    use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, SignInSignal, MAX_FILE_BYTES};
-    use crate::model::{Extensions, ProviderId, Skill, DEFAULT};
+    use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, KeptContext, SignInSignal, MAX_FILE_BYTES};
+    use crate::model::{Author, ContextUsage, Extensions, ProviderId, Skill, DEFAULT, LEAD};
     use crate::providers::extensions;
     use crate::store::random_id;
 
@@ -4421,16 +4539,15 @@ mod tests {
         created["id"].as_str().unwrap().to_owned()
     }
 
-    fn run(cancel: std::sync::Arc<tokio::sync::Notify>, steer: std::sync::Arc<tokio::sync::Notify>) -> super::Run {
+    fn run() -> super::Run {
         super::Run {
             id: "r1".to_owned(),
             task: tokio::spawn(async {}),
             waiting: Vec::new(),
             live: None,
-            steered: Vec::new(),
             asked: Default::default(),
-            steer,
-            cancel,
+            started: Vec::new(),
+            cancel: Default::default(),
         }
     }
 
@@ -4474,7 +4591,7 @@ mod tests {
     async fn a_channel_moves_only_to_a_folder_on_this_computer() {
         let (scratch, project, engine) = started().await;
         let id = channel_in(&engine, &project).await;
-        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-1"), "").unwrap();
+        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-1"), "m", "").unwrap();
 
         let missing = scratch.path().join("nowhere");
         let error = engine.call("channels.setFolder", &json!({"id": id, "folder": missing})).await.unwrap_err();
@@ -4569,6 +4686,7 @@ mod tests {
             images: Vec::new(),
             verdict: None,
             author: None,
+            thread: None,
         })
         .unwrap();
         assert!(engine.call("dms.setWorkspace", &json!({"id": id, "worktree": false})).await.is_err());
@@ -4615,8 +4733,8 @@ mod tests {
         assert!(engine.call("channels.compact", &json!({"id": id})).await.is_err());
 
         // Simulate an active lead session with live context usage and a pending handoff.
-        engine.store.set_session(&id, crate::model::LEAD, lead_provider, Some("sess-1"), "").unwrap();
-        engine.store.set_session(&id, "worker-1", lead_provider, Some("sess-w1"), "").unwrap();
+        engine.store.set_session(&id, crate::model::LEAD, lead_provider, Some("sess-1"), "m", "").unwrap();
+        engine.store.set_session(&id, "worker-1", lead_provider, Some("sess-w1"), "m", "").unwrap();
         held(&engine.handoffs).insert(id.clone(), "Earlier summary".to_owned());
         engine.record_lead_usage(
             &id,
@@ -4659,30 +4777,31 @@ mod tests {
         assert_eq!(engine.initial_theme(), crate::model::Theme::Dark);
     }
 
-    /// What opens with the handle of a subagent at work is that subagent's to read, once; anything else is the lead's.
+    /// What opens with the handle of a DM's subagent at work is that subagent's to read, once; anything else is the
+    /// agent's.
     #[tokio::test]
     async fn a_message_that_opens_with_a_working_subagents_handle_is_for_it() {
-        let (_scratch, project, engine) = started().await;
-        let id = channel_in(&engine, &project).await;
-        let mut at_work = run(Default::default(), Default::default());
+        let (_scratch, _project, engine) = started().await;
+        let id = engine.call("dms.open", &json!({"provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let mut at_work = run();
         at_work.asked = [("subagent-1".to_owned(), Vec::new())].into();
         held(&engine.runs).insert(id.clone(), at_work);
 
-        let to_it = engine.send(&id, "@Subagent-1, use blue instead", &[]).unwrap();
+        let to_it = engine.send(&id, "@Subagent-1, use blue instead", &[], None).unwrap();
         assert_eq!(to_it.to, ["subagent-1"]);
         assert!(to_it.main);
-        // One that is not at work, and one that is only spoken of, leave the message with the lead.
-        assert_eq!(engine.send(&id, "@subagent-2 use red", &[]).unwrap().to, ["lead"]);
-        assert_eq!(engine.send(&id, "What is @subagent-1 doing?", &[]).unwrap().to, ["lead"]);
+        // One that is not at work, and one that is only spoken of, leave the message with the agent.
+        assert_eq!(engine.send(&id, "@subagent-2 use red", &[], None).unwrap().to, ["lead"]);
+        assert_eq!(engine.send(&id, "What is @subagent-1 doing?", &[], None).unwrap().to, ["lead"]);
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 2);
 
         // Another run's subagent of the same name reads nothing of it.
         assert!(engine.asked(&id, "r0", "subagent-1").is_empty());
         let read = engine.asked(&id, "r1", "subagent-1");
         assert_eq!(read.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["@Subagent-1, use blue instead"]);
-        // With nothing more to read it stops listening: the next one is the lead's.
+        // With nothing more to read it stops listening: the next one is the agent's.
         assert!(engine.asked(&id, "r1", "subagent-1").is_empty());
-        assert_eq!(engine.send(&id, "@subagent-1 and add a test", &[]).unwrap().to, ["lead"]);
+        assert_eq!(engine.send(&id, "@subagent-1 and add a test", &[], None).unwrap().to, ["lead"]);
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 3);
     }
 
@@ -4747,27 +4866,55 @@ mod tests {
         assert_eq!(engine.store.channel(&id).unwrap().base_branch.as_deref(), Some("feature/next"));
     }
 
-    /// With messages queued, what is written during a run wakes nobody and is not taken by the work under way: it is
-    /// there when the run has its answer.
+    /// What the person writes while a channel's lead is at work is what the lead reads next, with who wrote it and
+    /// where; a person's message makes a turn that answers them.
     #[tokio::test]
-    async fn a_queued_message_waits_for_the_runs_answer() {
+    async fn a_message_written_while_the_lead_works_is_read_next() {
         let (_scratch, project, engine) = started().await;
         let id = channel_in(&engine, &project).await;
-        let steer = std::sync::Arc::new(tokio::sync::Notify::new());
-        held(&engine.runs).insert(id.clone(), run(Default::default(), steer.clone()));
-        let woken = || async { tokio::time::timeout(std::time::Duration::from_millis(20), steer.notified()).await.is_ok() };
+        held(&engine.runs).insert(id.clone(), run());
 
-        // As it comes, a message steers: the lead is woken and reads it with the work under way.
-        engine.send(&id, "use blue", &[]).unwrap();
-        assert!(woken().await);
-        assert_eq!(engine.take_waiting(&id).len(), 1);
-
-        assert_eq!(engine.call("settings.set", &json!({"queueMessages": true})).await.unwrap()["queueMessages"], true);
-        engine.send(&id, "and then add a test", &[]).unwrap();
-        assert!(!woken().await);
-        assert!(engine.take_waiting(&id).is_empty());
+        engine.send(&id, "use blue", &[], None).unwrap();
         let left = engine.finish(&id);
-        assert_eq!(left.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["and then add a test"]);
+        assert_eq!(left.iter().map(|item| (item.text.as_str(), item.person)).collect::<Vec<_>>(), [("You (in #general): use blue", true)]);
+        // Read, the run ends with nothing left.
+        assert!(engine.finish(&id).is_empty());
+        assert!(!held(&engine.runs).contains_key(&id));
+        // No thread takes a message for a task that is not there.
+        assert_eq!(engine.send(&id, "use red", &[], Some("7")).unwrap_err(), "There is no task 7 in this channel.");
+    }
+
+    /// A channel's lead starts a fresh session once its session fills more than half its context window, or its seat
+    /// changed; its brief then names the channel's open tasks.
+    #[tokio::test]
+    async fn a_lead_starts_fresh_past_half_its_context_or_on_another_seat() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let settings = engine.settings().unwrap();
+        let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &settings, "r1".into());
+        let lead = context.team[0].clone();
+        let kept = || engine.store.session(&id, LEAD, lead.provider).unwrap().is_some();
+        let used = |used: u64| {
+            let usage = ContextUsage { used, window: 1000, cached: 0, compacting: false, has_session: true };
+            held(&engine.contexts).insert(id.clone(), KeptContext { provider: lead.provider, model: lead.model.clone(), usage });
+        };
+        engine.store.set_session(&id, LEAD, lead.provider, Some("s1"), &lead.model, "").unwrap();
+        used(500);
+        engine.fresh_lead(&context);
+        assert!(kept());
+        used(501);
+        engine.fresh_lead(&context);
+        assert!(!kept());
+        assert_eq!(held(&engine.contexts)[&id].usage.used, 0);
+        // A session on another model of the same CLI is not continued either.
+        engine.store.set_session(&id, LEAD, lead.provider, Some("s2"), "another-model", "").unwrap();
+        used(10);
+        engine.fresh_lead(&context);
+        assert!(!kept());
+
+        engine.store.add_task(&id, "worker-1", "Fix login", true, "Fix the login.", &Author::from(&lead), 0).unwrap();
+        let brief = engine.lead_brief(&context, &project);
+        assert!(brief.contains("Open tasks:\n- task 1 'Fix login': worker-1, working"), "{brief}");
     }
 
     /// A channel's team works in its own worktree, and `files.read` reads there once it exists, else the folder.

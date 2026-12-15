@@ -1,6 +1,7 @@
-//! End-to-end integration tests for worktree-per-seat isolation, completion review on unified diffs, the reviewer
-//! switched off, parallel worker merge conflicts, dirty seat preservation on `QUESTION:`, `files.read` scoping, and
-//! cleanup.
+//! End-to-end integration tests for tasks in a git folder: a writing task's own worktree, a reading task in the
+//! channel's, completion review on unified diffs (passed, sent back and passed, or checked twice and done), the
+//! reviewer switched off, parallel tasks' merge conflicts, a worker's question with work left in its worktree,
+//! `files.read` scoping, and cleanup.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -12,68 +13,67 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use umbratic_engine::engine::Engine;
 
+/// The lead calls its tools through the engine's own `--mcp-bridge` and keeps each answer in `tools`.
 const BRAIN: &str = r#"
+tool() {
+  said=$(printf '%s\n%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"stand-in","version":"1"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
+    | "$UMBRATIC_BRIDGE_BIN" --mcp-bridge | tail -n 1)
+  printf '%s %s\n' "$1" "$said" >> "$UMBRATIC_STAND_IN/tools"
+}
+start() { tool start_task "{\"title\":\"$1\",\"prompt\":\"$2\",\"writes\":$3}"; }
 case "$prompt" in
-  *'Verify the completed changes against the user'\''s request.'*)
+  *'Verify a finished task against its request.'*)
     case "$prompt" in
-      *'DRAFT_WITH_BUG'*)
-        reply='Missing the verification note.\nVERDICT: FAIL' ;;
-      *)
-        reply='Looks good across all modified files.\nVERDICT: PASS' ;;
+      *'DRAFT_WITH_BUG'*|*'ALWAYS_BAD'*) reply='Missing the verification note.\nVERDICT: FAIL' ;;
+      *) reply='Looks good across all modified files.\nVERDICT: PASS' ;;
     esac ;;
-  *'The reviewer checked the completed diff and sent it back:'*)
-    printf '%s\n' 'Fixed after completion review' > app.txt
-    reply='@You Fixed and verified after review.' ;;
-  *'Integrating your changes into the team branch hit merge conflicts'*)
-    printf '%s\n' 'merged from worker 1 and 2' > conflict.txt
-    reply='Resolved conflict in conflict.txt.' ;;
-  *'Results from your team:'*'QUESTION: Which port should we use?'*)
-    reply='@worker-1 Use port 8080.' ;;
-  *'Results from your team:'*'Conflict scenario done'*|*'Results from your team:'*'Resolved conflict in conflict.txt'*)
-    reply='@You Both conflicting edits are resolved and integrated.' ;;
-  *'Results from your team:'*)
-    reply='@You Team completed the parallel changes cleanly.' ;;
-  *'Task from @lead:'*'Write conflict_1'*)
-    printf '%s\n' 'from worker one' > conflict.txt
-    reply='Wrote conflict.txt from worker-1.' ;;
-  *'Task from @lead:'*'Write conflict_2'*)
-    printf '%s\n' 'from worker two' > conflict.txt
-    reply='Wrote conflict.txt from worker-2.' ;;
-  *'Task from @lead:'*'Question task'*)
-    printf '%s\n' 'in-progress question edit' > wip.txt
-    reply='QUESTION: Which port should we use?' ;;
-  *'Task from @lead:'*'Use port 8080.'*)
-    printf '%s\n' 'port=8080' > port.txt
-    reply='Finished with port 8080 and kept wip.txt.' ;;
-  *'Task from @lead:'*'Part alpha'*)
-    printf '%s\n' 'alpha from worker-1' > alpha.txt
-    reply='Completed alpha.txt.' ;;
-  *'Task from @lead:'*'Part beta'*)
-    printf '%s\n' 'beta from worker-2' > beta.txt
-    reply='Completed beta.txt.' ;;
-  *'Parallel build'*)
-    reply='@You Starting both workers.\n\n@worker-1 Part alpha\n@worker-2 Part beta' ;;
-  *'Conflict test'*)
-    reply='@You Starting conflicting workers.\n\n@worker-1 Write conflict_1\n@worker-2 Write conflict_2' ;;
-  *'Question test'*)
-    reply='@You Asking worker-1.\n\n@worker-1 Question task' ;;
-  *'Fail then pass'*)
-    printf '%s\n' 'initial buggy draft' > app.txt
-    reply='@You DRAFT_WITH_BUG ready.' ;;
-  *'Direct edit on stream one'*)
+  *'): Direct edit on stream one'*) start 'Stream one' 'Write stream one.' true; start 'Look around' 'Look around.' false; reply='@You Started.' ;;
+  *'): Direct edit on stream two'*) start 'Stream two' 'Write stream two.' true; reply='@You Started.' ;;
+  *'): Parallel build'*) start Alpha 'Write part alpha.' true; start Beta 'Write part beta.' true; reply='@You Starting both workers.' ;;
+  *'): Fail then pass'*) start Draft 'Write the app draft.' true; reply='@You Started.' ;;
+  *'): Never good'*) start Stubborn 'Write the stubborn part.' true; reply='@You Started.' ;;
+  *'): Review off edit'*) start Off 'Write the review-off part.' true; reply='@You Started.' ;;
+  *'): Conflict test'*) start 'Conflict one' 'Write conflict one.' true; start 'Conflict two' 'Write conflict two.' true; reply='@You Starting conflicting workers.' ;;
+  *'): Question test'*) start Question 'Ask about the port.' true; reply='@You Asking worker-1.' ;;
+  *'reply with only NOTHING.'*)
+    reply=NOTHING
+    printf '%s\n' "$prompt" | grep -E "^worker-[0-9]+ (finished|asks about) task [0-9]+ '" > "$UMBRATIC_STAND_IN/heard.$$"
+    while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed "s/.* task \([0-9][0-9]*\) '.*/\1/")
+      title=$(printf '%s\n' "$line" | sed "s/.* task [0-9][0-9]* '\(.*\)':$/\1/")
+      case "$line" in
+        *'asks about'*) tool message_task "{\"task\":\"$id\",\"body\":\"Use port 8080.\"}" ;;
+        *)
+          tool finish_task "{\"task\":\"$id\"}"
+          case "$said" in
+            *'hit merge conflicts'*) tool message_task "{\"task\":\"$id\",\"body\":\"Resolve the merge conflicts: keep both lines.\"}" ;;
+            *'FAIL: reviewer sent'*) tool message_task "{\"task\":\"$id\",\"body\":\"Fix what the reviewer found in $title.\"}" ;;
+            *) reply="@You $title is in." ;;
+          esac ;;
+      esac
+    done < "$UMBRATIC_STAND_IN/heard.$$" ;;
+  *'wrote to you about your task'*'Resolve the merge conflicts'*) printf '%s\n' 'merged from worker 1 and 2' > conflict.txt; reply='Resolved conflict in conflict.txt.' ;;
+  *'wrote to you about your task'*'found in Draft.'*) printf '%s\n' 'Fixed after completion review' > app.txt; reply='Fixed the draft.' ;;
+  *'wrote to you about your task'*'found in Stubborn.'*) printf '%s\n' 'ALWAYS_BAD again' > stubborn.txt; reply='Tried again.' ;;
+  *'wrote to you about your task'*'Use port 8080.'*) printf '%s\n' 'port=8080' > port.txt; reply='Finished with port 8080 and kept wip.txt.' ;;
+  *'Task:'*'Write stream one.'*)
     printf '%s\n' 'stream one value' > stream.txt
     printf '%s\n' 'modified readme in stream one' > README.md
-    reply='@You Updated stream one.' ;;
-  *'Direct edit on stream two'*)
-    printf '%s\n' 'stream two value' > stream.txt
-    reply='@You Updated stream two.' ;;
-  *'Review off edit'*)
-    printf '%s\n' 'review off edit' > off.txt
-    reply='@You Edited with review off.' ;;
-  *'Zero diff question'*)
-    reply='@You Answering without changing any files.' ;;
-  *)
-    reply='@You Handled.' ;;
+    reply="Wrote stream one in $(pwd)." ;;
+  *'Task:'*'Write stream two.'*) printf '%s\n' 'stream two value' > stream.txt; reply='Wrote stream two.' ;;
+  *'Task:'*'Look around.'*) reply="Looked in $(pwd)." ;;
+  *'Task:'*'Write part alpha.'*) printf '%s\n' 'alpha from a worker' > alpha.txt; reply='Completed alpha.txt.' ;;
+  *'Task:'*'Write part beta.'*) printf '%s\n' 'beta from a worker' > beta.txt; reply='Completed beta.txt.' ;;
+  *'Task:'*'Write the app draft.'*) printf '%s\n' 'initial DRAFT_WITH_BUG' > app.txt; reply='Drafted app.txt.' ;;
+  *'Task:'*'Write the stubborn part.'*) printf '%s\n' 'ALWAYS_BAD' > stubborn.txt; reply='Wrote stubborn.txt.' ;;
+  *'Task:'*'Write the review-off part.'*) printf '%s\n' 'review off edit' > off.txt; reply='Wrote off.txt.' ;;
+  *'Task:'*'Write conflict one.'*) printf '%s\n' 'from worker one' > conflict.txt; reply='Wrote conflict.txt.' ;;
+  *'Task:'*'Write conflict two.'*) printf '%s\n' 'from worker two' > conflict.txt; reply='Wrote conflict.txt.' ;;
+  *'Task:'*'Ask about the port.'*) printf '%s\n' 'in-progress question edit' > wip.txt; reply='QUESTION: Which port should we use?' ;;
+  *) reply='@You Handled.' ;;
 esac
 "#;
 
@@ -159,6 +159,30 @@ async fn request(engine: &Arc<Engine>, ws_id: &str, body: &str) -> Vec<Value> {
     ask(engine, "channels.open", json!({"id": ws_id})).await["messages"].as_array().cloned().unwrap()
 }
 
+/// What the lead's tools answered, in order: each tool's name, whether it refused, and what it said.
+fn tools(state: &Path) -> Vec<(String, bool, String)> {
+    let kept = std::fs::read_to_string(state.join("tools")).unwrap_or_default();
+    kept.lines()
+        .map(|line| {
+            let (name, said) = line.split_once(' ').unwrap();
+            let said: Value = serde_json::from_str(said).unwrap_or_else(|_| panic!("not an answer: {line}"));
+            (name.to_owned(), said["result"]["isError"] == true, said["result"]["content"][0]["text"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+/// The verdicts the reviewer gave a task, in order.
+fn verdicts<'a>(messages: &'a [Value], thread: &str) -> Vec<&'a str> {
+    let reviews = messages.iter().filter(|m| m["thread"] == thread && m["kind"] == "review" && m["from"] == "reviewer" && m["to"] == json!(["lead"]));
+    reviews.map(|m| m["verdict"].as_str().unwrap()).collect()
+}
+
+/// The id of the task with this title in a channel's chat.
+fn task_id(engine_tasks: &Value, title: &str) -> String {
+    let found = engine_tasks.as_array().unwrap().iter().find(|task| task["title"] == title);
+    found.unwrap_or_else(|| panic!("no task {title} in {engine_tasks}"))["id"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn worktree_isolation_end_to_end() {
     let scratch = tempfile::tempdir().unwrap();
@@ -179,6 +203,7 @@ async fn worktree_isolation_end_to_end() {
     std::env::set_var("PATH", format!("{}:{prev_path}", bin.display()));
     std::env::set_var("HOME", &home);
     std::env::set_var("UMBRATIC_STAND_IN", &state);
+    std::env::set_var("UMBRATIC_BRIDGE_BIN", env!("CARGO_BIN_EXE_umbratic-engine"));
 
     // Initialize git repo on branch `release/1.2` with a `.gitignore` + `.env` file.
     git(&repo, &["init", "-b", "release/1.2"]);
@@ -204,8 +229,13 @@ async fn worktree_isolation_end_to_end() {
     let seat = json!({"provider": "claude", "model": "default", "effort": "medium"});
     let team = |review: bool| json!({"lead": seat, "workers": [seat, seat], "reviewer": seat, "review": review, "access": "auto"});
     ask(&engine, "team.set", team(true)).await;
+    let tasks = |ws: String| {
+        let engine = engine.clone();
+        async move { ask(&engine, "channels.open", json!({"id": ws})).await["tasks"].clone() }
+    };
 
     // 1. Two concurrent channels edit the same filename simultaneously without colliding; user's repo stays untouched.
+    // A writing task works in its seat's own worktree and lands in the channel's `team/`; one that reads, in `team/`.
     tokio::join!(
         ask(&engine, "send", json!({"channelId": ws1, "body": "Direct edit on stream one"})),
         ask(&engine, "send", json!({"channelId": ws2, "body": "Direct edit on stream two"})),
@@ -219,69 +249,77 @@ async fn worktree_isolation_end_to_end() {
     assert_eq!(std::fs::read_to_string(ws1_team.join(".env")).unwrap(), "SECRET=local\n");
     assert!(!repo.join("stream.txt").exists(), "user repo must stay untouched");
     assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "original readme\n");
+    let msgs = ask(&engine, "channels.open", json!({"id": ws1})).await["messages"].as_array().cloned().unwrap();
+    let reports: Vec<&str> = msgs.iter().filter(|m| m["kind"] == "report").map(|m| m["body"].as_str().unwrap()).collect();
+    let worker_dir = data.join("worktrees").join(&ws1).join("worker-1");
+    assert!(reports.contains(&format!("Wrote stream one in {}.", worker_dir.display()).as_str()), "{reports:?}");
+    assert!(reports.contains(&format!("Looked in {}.", ws1_team.display()).as_str()), "{reports:?}");
+    assert!(!data.join("worktrees").join(&ws1).join("worker-2").exists(), "a task that reads gets no worktree");
+    assert_eq!(verdicts(&msgs, &task_id(&tasks(ws1.clone()).await, "Stream one")), ["pass"]);
+    assert_eq!(verdicts(&msgs, &task_id(&tasks(ws1.clone()).await, "Look around")), Vec::<&str>::new());
+    // Its landing card shows what the channel's branch holds.
+    let landing = &ask(&engine, "snapshot", json!({})).await["channels"].as_array().unwrap().iter().find(|c| c["id"] == ws1).unwrap()["landing"].clone();
+    assert_eq!((&landing["status"], &landing["filesChanged"], &landing["runId"]), (&json!("ready"), &json!(2), &json!("task-1")), "{landing}");
 
     // 7 (checked here too). `files.read` reads from the channel's `team/`, which leaves the person's folder as it was.
     let read_ws1 = ask(&engine, "files.read", json!({"path": "README.md", "channelId": ws1})).await;
     assert_eq!(read_ws1["content"], "modified readme in stream one\n");
     assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "original readme\n");
 
-    // 2. Parallel workers + single Completion review in `team/` without creating `reviewer/`.
+    // 2. Parallel writing tasks, each reviewed once in `team/` without creating `reviewer/`.
     let msgs = request(&engine, &ws1, "Parallel build").await;
-    let run_id = &msgs.last().unwrap()["runId"];
-    assert_eq!(std::fs::read_to_string(ws1_team.join("alpha.txt")).unwrap(), "alpha from worker-1\n");
-    assert_eq!(std::fs::read_to_string(ws1_team.join("beta.txt")).unwrap(), "beta from worker-2\n");
+    assert_eq!(std::fs::read_to_string(ws1_team.join("alpha.txt")).unwrap(), "alpha from a worker\n");
+    assert_eq!(std::fs::read_to_string(ws1_team.join("beta.txt")).unwrap(), "beta from a worker\n");
     assert!(!data.join("worktrees").join(&ws1).join("reviewer").exists(), "the reviewer works in team/");
-    let completion_reviews: Vec<&Value> = msgs
-        .iter()
-        .filter(|m| m["runId"] == *run_id && m["kind"] == "review" && m["from"] == "reviewer" && m["to"] == json!(["lead"]))
-        .collect();
-    assert_eq!(completion_reviews.len(), 1);
-    assert_eq!(completion_reviews[0]["verdict"], "pass");
+    let listed = tasks(ws1.clone()).await;
+    for title in ["Alpha", "Beta"] {
+        assert_eq!(verdicts(&msgs, &task_id(&listed, title)), ["pass"]);
+    }
+    assert!(msgs.last().unwrap()["body"].as_str().unwrap().ends_with(" is in."));
 
-    // Completion review FAIL -> rework -> PASS does not post the failed draft answer to the user.
-    let fail_pass_msgs = request(&engine, &ws1, "Fail then pass").await;
-    let fp_run = &fail_pass_msgs.last().unwrap()["runId"];
-    let fp_user_replies: Vec<&str> = fail_pass_msgs
-        .iter()
-        .filter(|m| m["runId"] == *fp_run && m["from"] == "lead" && m["to"] == json!(["user"]) && m["kind"] == "message")
-        .map(|m| m["body"].as_str().unwrap())
-        .collect();
-    assert_eq!(fp_user_replies, ["@You Fixed and verified after review."]);
-    assert!(!fp_user_replies.iter().any(|body| body.contains("DRAFT_WITH_BUG")));
-    let fp_verdicts: Vec<&str> = fail_pass_msgs
-        .iter()
-        .filter(|m| m["runId"] == *fp_run && m["kind"] == "review" && m["to"] == json!(["lead"]))
-        .map(|m| m["verdict"].as_str().unwrap())
-        .collect();
-    assert_eq!(fp_verdicts, ["fail", "pass"]);
+    // A review that fails sends the task back to its worker, and the next check passes it.
+    let msgs = request(&engine, &ws1, "Fail then pass").await;
+    let draft = task_id(&tasks(ws1.clone()).await, "Draft");
+    assert_eq!(verdicts(&msgs, &draft), ["fail", "pass"]);
+    assert_eq!(msgs.last().unwrap()["body"], "@You Draft is in.");
     assert_eq!(std::fs::read_to_string(ws1_team.join("app.txt")).unwrap(), "Fixed after completion review\n");
+    let prompts = std::fs::read_to_string(state.join("prompts")).unwrap();
+    assert!(prompts.contains("This is check 2 of this task"), "{prompts}");
 
-    // 3a. Zero-diff Q&A skips @reviewer.
-    let zero_msgs = request(&engine, &ws1, "Zero diff question").await;
-    let zero_run = &zero_msgs.last().unwrap()["runId"];
-    assert!(!zero_msgs.iter().any(|m| m["runId"] == *zero_run && m["kind"] == "review"));
+    // After two checks the task is done all the same, with what the reviewer still found.
+    let msgs = request(&engine, &ws1, "Never good").await;
+    let stubborn = task_id(&tasks(ws1.clone()).await, "Stubborn");
+    assert_eq!(verdicts(&msgs, &stubborn), ["fail", "fail"]);
+    let finished: Vec<String> = tools(&state).into_iter().filter(|(name, ..)| name == "finish_task").map(|(_, _, text)| text).collect();
+    assert!(
+        finished.iter().any(|text| text.starts_with(&format!("task {stubborn} 'Stubborn' is done after 2 checks, with what reviewer still found open:"))),
+        "{finished:?}"
+    );
+    assert_eq!(msgs.last().unwrap()["body"], "@You Stubborn is in.");
 
-    // 3b. With the reviewer off, nothing is reviewed even when files change.
+    // 3. With the reviewer off, nothing is reviewed even when files change.
     ask(&engine, "team.set", team(false)).await;
-    let off_msgs = request(&engine, &ws1, "Review off edit").await;
-    let off_run = &off_msgs.last().unwrap()["runId"];
-    assert!(!off_msgs.iter().any(|m| m["runId"] == *off_run && m["kind"] == "review"));
+    let msgs = request(&engine, &ws1, "Review off edit").await;
+    let off = task_id(&tasks(ws1.clone()).await, "Off");
+    assert!(!msgs.iter().any(|m| m["thread"] == off.as_str() && m["kind"] == "review"));
     assert_eq!(std::fs::read_to_string(ws1_team.join("off.txt")).unwrap(), "review off edit\n");
-
+    assert!(finished_with(&state, &format!("task {off} 'Off' is done.")));
     ask(&engine, "team.set", team(true)).await;
 
-    // 4. Parallel worker merge conflict routes back to the conflicting worker and merges cleanly.
-    let conflict_msgs = request(&engine, &ws1, "Conflict test").await;
-    let c_run = &conflict_msgs.last().unwrap()["runId"];
-    assert_eq!(conflict_msgs.last().unwrap()["body"], "@You Both conflicting edits are resolved and integrated.");
+    // 4. Two tasks that change the same file: the second to finish hits a merge conflict and waits, its worker
+    // resolves it in its worktree, and it merges cleanly.
+    let msgs = request(&engine, &ws1, "Conflict test").await;
+    assert!(msgs.last().unwrap()["body"].as_str().unwrap().starts_with("@You Conflict "));
     assert_eq!(std::fs::read_to_string(ws1_team.join("conflict.txt")).unwrap(), "merged from worker 1 and 2\n");
-    let prompts_log = std::fs::read_to_string(state.join("prompts")).unwrap();
-    assert!(prompts_log.contains("Integrating your changes into the team branch hit merge conflicts"));
-    let _ = c_run;
+    let conflicts: Vec<String> = tools(&state).into_iter().filter(|(name, failed, _)| name == "finish_task" && *failed).map(|(_, _, text)| text).collect();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert!(conflicts[0].contains("hit merge conflicts in conflict.txt") && conflicts[0].contains("The task is waiting"), "{conflicts:?}");
+    let listed = tasks(ws1.clone()).await;
+    assert!(listed.as_array().unwrap().iter().all(|task| task["status"] == "done"), "{listed}");
 
-    // 5. Worker `QUESTION:` preserves dirty worker-1 edits (`wip.txt`) across rounds until answered and merged.
-    let q_msgs = request(&engine, &ws1, "Question test").await;
-    assert_eq!(q_msgs.last().unwrap()["body"], "@You Team completed the parallel changes cleanly.");
+    // 5. A worker's `QUESTION:` keeps what it wrote in its worktree until it is answered and the task is merged.
+    let msgs = request(&engine, &ws1, "Question test").await;
+    assert_eq!(msgs.last().unwrap()["body"], "@You Question is in.");
     assert_eq!(std::fs::read_to_string(ws1_team.join("wip.txt")).unwrap(), "in-progress question edit\n");
     assert_eq!(std::fs::read_to_string(ws1_team.join("port.txt")).unwrap(), "port=8080\n");
 
@@ -308,4 +346,8 @@ async fn worktree_isolation_end_to_end() {
     ask(&engine, "channels.remove", json!({"id": ws2})).await;
     assert!(!data.join("worktrees").join(&ws2).exists());
     assert!(!git_ok(&repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{ws2_branch}")]));
+}
+
+fn finished_with(state: &Path, text: &str) -> bool {
+    tools(state).iter().any(|(name, failed, said)| name == "finish_task" && !failed && said == text)
 }

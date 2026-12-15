@@ -263,7 +263,7 @@ const ago = (minutes: number) => Date.now() - minutes * 60_000;
 export type Past = {body: string; script: Script; at: number};
 
 /** A channel or a DM chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
-export type Start = {id: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean;
+export type Start = {id: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean; notes?: string;
   /** A run that is under way as the page opens, started this many milliseconds before. */
   live?: {body: string; script: Script; started: number}};
 
@@ -276,6 +276,7 @@ const discountCode: Script = {
     'worker-1': 'Add a discount code field to the checkout page, under the order summary. Show the new total as soon as a valid code is applied, and a short message when it is not. Call `POST /api/discounts/check`, which @worker-2 is writing: it takes `{code}` and answers `{valid, percentOff}`.',
     'worker-2': 'Add `POST /api/discounts/check`: it takes `{code}` and answers `{valid, percentOff}` from the `discounts` table. Apply the discount again when the order is placed, so the price the customer pays never comes from the browser. Add tests.',
   },
+  titles: {'worker-1': 'Discount field in checkout', 'worker-2': 'Check discount codes on the server'},
   workers: {
     'worker-1': [{
       does: [tool('Reading src/checkout/Checkout.tsx'), tool('Writing src/checkout/DiscountField.tsx'), tool('Editing src/checkout/Checkout.tsx'),
@@ -313,6 +314,7 @@ export const receipt: Script = {
     'worker-1': 'Create the receipt email in `emails/receipt.tsx`: the logo, the order number, each item with its quantity and price, the discount when there is one, and the total. Plain, and easy to read on a phone.',
     'worker-2': 'When `src/server/payments/webhook.ts` hears that an order is paid, send the customer the receipt from `emails/receipt.tsx` with `sendEmail`. Add a test.',
   },
+  titles: {'worker-1': 'Receipt email', 'worker-2': 'Send the receipt when an order is paid'},
   workers: {
     'worker-1': [{
       does: [tool('Reading emails/welcome.tsx'), tool('Writing emails/receipt.tsx'), tool('Running npm run email:preview -- receipt', 'npm run email:preview -- receipt'),
@@ -343,81 +345,81 @@ export const receipt: Script = {
   },
 };
 
-const searchQuestion: Script = {
+const searchTasks: Script = {
   lead: {
     does: [tool('Reading src/products/list.ts'), tool('Running sqlite3 db/shop.db "select count(*) from products"', 'sqlite3 db/shop.db "select count(*) from products"'), output('2140')],
-    says: '@You One choice before the team starts: the shop has 2,140 products and runs on SQLite.\n\nQUESTION: Which search should I build?\n- **SQLite full-text search (recommended):** fast at this size, nothing new to run or pay for\n- **A hosted search service:** forgives typos and ranks well, but it is one more account and bill\n- **A simple filter:** no index at all, fine under a few hundred products and slow at yours',
-  },
-};
-
-/** The rest of Search, once the visitor has chosen. */
-export function search(choice: string): Script {
-  if (/filter/i.test(choice)) {
-    return {lead: {
-      does: [tool('Editing src/products/list.ts'), tool('Running npm test -- products', 'npm test -- products'), output('      Tests  9 passed (9)')],
-      says: '@You A filter is small enough that I made it myself: the product list now has a box that narrows it by name as you type (`src/products/list.ts`). Nine tests pass.\n\nAt 2,140 products it takes about a third of a second per key. If that starts to feel slow, ask for full-text search and the team will swap it in.',
-    }};
-  }
-  const hosted = /hosted|service/i.test(choice);
-  return {
-    lead: {
-      does: [tool('Reading src/layout/Header.tsx')],
-      says: hosted
-        ? '@You A hosted service it is. @worker-1 puts the search behind one small module, so your key is the only thing to add, and @worker-2 builds the search box.'
-        : '@You SQLite full-text search it is. @worker-1 builds the index and @worker-2 the search box.',
-    },
-    tasks: {
-      'worker-1': hosted
-        ? 'Put product search behind `src/search/index.ts` with one function, `search(query)`, that calls the hosted service when `SEARCH_API_KEY` is set and SQLite full-text search until then. Add `GET /api/search?q=` that returns the 20 best matches. Add tests.'
-        : 'Add a full-text index over product names, tags and descriptions in `db/migrations/0014_products_fts.sql`, keep it current when products change, and add `GET /api/search?q=` that returns the 20 best matches. Add tests.',
-      'worker-2': 'Add a search box to the header in `src/search/SearchBox.tsx`. Show results as the customer types, after two letters, with the photo, name and price. Use `GET /api/search?q=` from @worker-1.',
-    },
-    workers: {
-      'worker-1': [{
-        does: [tool('Reading db/migrations/0012_products.sql'), tool('Writing db/migrations/0014_products_fts.sql'), tool('Writing src/search/index.ts'), tool('Writing tests/search.test.ts'),
-          tool('Running npm test -- search', 'npm test -- search'), output(' ✓ tests/search.test.ts (7 tests) 63ms\n\n      Tests  7 passed (7)')],
-        says: 'Added the index (`db/migrations/0014_products_fts.sql`) and `GET /api/search?q=` in `src/search/index.ts`. It returns the 20 best matches in about 4 ms across all 2,140 products. Seven tests pass, one of them for a product renamed after it was indexed.',
-      }],
-      'worker-2': [{
-        does: [tool('Reading src/layout/Header.tsx'), tool('Writing src/search/SearchBox.tsx'), tool('Editing src/layout/Header.tsx'),
-          tool('Running npm run typecheck', 'npm run typecheck'), output('No errors.')],
-        says: 'The search box is in the header (`src/search/SearchBox.tsx`). Results show after two letters, 150 ms after the last key, with the photo, name and price. The arrow keys and Enter work.',
-      }],
-    },
-    reviews: {
-      'worker-1': [{pass: true, does: [tool('Running npm test -- search', 'npm test -- search'), output('      Tests  7 passed (7)'), text('Tried a typo, a renamed product and an empty search.')],
-        says: 'Fast, ranked, and it stays current when products change. An empty search returns nothing instead of everything, which is right here.\n\nVERDICT: PASS'}],
-      'worker-2': [{pass: true, does: [tool('Reading src/search/SearchBox.tsx')],
-        says: 'Matches the task, waits for two letters, and does not ask the server on every key.\n\nVERDICT: PASS'}],
-    },
-    answer: {
-      does: [],
-      says: `@You Done. The shop has search.\n\n- **In the header:** results show after two letters, with photo, name and price (\`src/search/SearchBox.tsx\`).\n- **Fast:** it finds a product among 2,140 in about 4 ms${hosted ? ', on SQLite until you add `SEARCH_API_KEY`' : ', with nothing new to run'} (\`src/search/index.ts\`).\n- **Checked:** the reviewer tried typos, a renamed product and an empty search. All 69 tests pass.`,
-    },
-  };
-}
-
-const membersShortcut: Script = {
-  lead: {
-    does: [tool('Reading packages/app/src/shortcut-defaults.json'), tool('Reading packages/app/src/Members.tsx')],
-    says: '@You Small one. @worker-1 adds the shortcut and @worker-2 covers it in the shortcut tests; the reviewer checks both.',
+    says: '@You On it: @worker-1 builds a full-text index over the 2,140 products and @worker-2 the search box in the header.',
   },
   tasks: {
-    'worker-1': 'Add Mod+Shift+T to show or hide the Members panel. Put it in `shortcut-defaults.json` under Team, and handle it where the other panel shortcuts are.',
-    'worker-2': 'Add a test in `tests/app/shortcuts.test.mjs` that Mod+Shift+T toggles the Members panel and clashes with nothing.',
+    'worker-1': 'Add a full-text index over product names, tags and descriptions in `db/migrations/0014_products_fts.sql`, keep it current when products change, and add `GET /api/search?q=` that returns the 20 best matches. Add tests.',
+    'worker-2': 'Add a search box to the header in `src/search/SearchBox.tsx`. Show results as the customer types, after two letters, with the photo, name and price. Use `GET /api/search?q=` from @worker-1.',
   },
+  titles: {'worker-1': 'Full-text index for products', 'worker-2': 'Search box in the header'},
   workers: {
-    'worker-1': [{does: [tool('Editing packages/app/src/shortcut-defaults.json'), tool('Editing packages/app/src/App.tsx'),
-      tool('Running npm run typecheck', 'npm run typecheck'), output('No errors.')], says: 'Mod+Shift+T shows and hides Members. Typecheck passes.'}],
-    'worker-2': [{does: [tool('Editing tests/app/shortcuts.test.mjs'), tool('Running npm run test:ui', 'npm run test:ui'), output('# pass 214')],
-      says: 'Added the test. All 214 pass.'}],
+    'worker-1': [{
+      does: [tool('Reading db/migrations/0012_products.sql'), tool('Searching for "tags"', 'rg -n "tags" src db'),
+        output('db/migrations/0012_products.sql:9:  tags text,\nsrc/products/legacy.ts:14:  legacy_tags: string[];')],
+      says: 'Products keep tags in two places: `tags`, and an older `legacy_tags` that 312 products still use and nothing writes any more.\n\nQUESTION: Should search look at `legacy_tags` too?\n- **Yes (recommended):** those 312 products stay findable by their old tags\n- **No:** only `tags`, and I leave a note to move the old ones over',
+    }],
+    'worker-2': [{
+      does: [tool('Reading src/layout/Header.tsx'), tool('Writing src/search/SearchBox.tsx'), tool('Editing src/layout/Header.tsx'),
+        tool('Running npm run typecheck', 'npm run typecheck'), output('No errors.')],
+      says: 'The search box is in the header (`src/search/SearchBox.tsx`). Results show after two letters, 150 ms after the last key, with the photo, name and price. The arrow keys and Enter work.',
+    }],
   },
   reviews: {
-    'worker-1': [{pass: true, does: [tool('Reading packages/app/src/App.tsx')], says: 'Does what was asked.\n\nVERDICT: PASS'}],
-    'worker-2': [{pass: true, does: [tool('Running npm run test:ui', 'npm run test:ui'), output('# pass 214')], says: 'Covers it, and passes.\n\nVERDICT: PASS'}],
+    'worker-2': [{pass: true, does: [tool('Reading src/search/SearchBox.tsx')],
+      says: 'Matches the task, waits for two letters, and does not ask the server on every key.\n\nVERDICT: PASS'}],
   },
-  answer: {does: [], says: '@You Done: **Mod+Shift+T** shows and hides Members, and a test keeps it that way. All 214 tests pass.'},
+  waits: ['worker-1'],
 };
+
+const pinChannels: Script = {
+  lead: {
+    does: [tool('Reading packages/app/src/Sidebar.tsx'), tool('Searching for "sidebarOrder"', 'rg -n "sidebarOrder" packages crates'),
+      output('packages/app/src/attention.ts:63:export function sidebarOrder(channels: Channel[]): Channel[] {')],
+    says: '@You Two tasks: @worker-1 adds pinning to the sidebar and @worker-2 keeps the pin with the channel in the engine.',
+  },
+  tasks: {
+    'worker-1': 'Let the person pin a channel from its menu in the sidebar. Pinned channels go first, in the order they were pinned, and Unpin takes one back to where it was. Order them in `sidebarOrder` in `packages/app/src/attention.ts` and cover it in `tests/app/attention.test.mjs`.',
+    'worker-2': 'Keep whether a channel is pinned with the channel: a `pinned` field on `Channel` in `crates/umbratic-engine/src/model.rs` and `packages/app/src/protocol.ts`, stored in `store.rs`, and a `channels.pin` method. Add tests.',
+  },
+  titles: {'worker-1': 'Pin channels in the sidebar', 'worker-2': 'Keep a channel’s pin in the engine'},
+  workers: {
+    'worker-1': [{
+      does: [tool('Reading packages/app/src/attention.ts'), tool('Editing packages/app/src/attention.ts'), tool('Editing packages/app/src/Sidebar.tsx'),
+        tool('Editing tests/app/attention.test.mjs'), tool('Running npm run test:ui', 'npm run test:ui'), output('# tests 118\n# pass 118\n# fail 0')],
+      says: 'Channels have **Pin** and **Unpin** in their menu. Pinned ones go first in the order they were pinned (`packages/app/src/attention.ts`), and two new tests cover it. All 118 pass.',
+    }],
+    'worker-2': [{
+      does: [tool('Reading crates/umbratic-engine/src/model.rs'), tool('Editing crates/umbratic-engine/src/model.rs'), tool('Editing crates/umbratic-engine/src/store.rs'),
+        tool('Editing crates/umbratic-engine/src/engine.rs'), tool('Editing packages/app/src/protocol.ts'), tool('Writing crates/umbratic-engine/tests/pins.rs'),
+        tool('Running cargo test -p umbratic-engine pins', 'cargo test -p umbratic-engine pins'), output('running 4 tests\ntest result: ok. 4 passed; 0 failed'),
+        tool('Running npm run check:architecture', 'npm run check:architecture'), output('Architecture invariants OK')],
+      says: 'Channels keep `pinned` in the engine and `channels.pin` sets it. Four new tests pass, and the protocol still matches.',
+    }],
+  },
+  reviews: {
+    'worker-1': [{pass: true, does: [tool('Reading packages/app/src/attention.ts'), tool('Running npm run test:ui', 'npm run test:ui'), output('# pass 118')],
+      says: 'Pinned channels come first and Unpin puts one back where it was. The tests cover both.\n\nVERDICT: PASS'}],
+    'worker-2': [{pass: true, does: [tool('Running cargo test --workspace', 'cargo test --workspace'), output('test result: ok. 212 passed; 0 failed')],
+      says: 'The pin is kept and read back, and the protocol matches.\n\nVERDICT: PASS'}],
+  },
+  slow: {'worker-2': 14},
+  answer: {does: [], says: '@You Done: channels can be pinned to the top of the sidebar, and the pin stays with the channel. All tests pass.'},
+};
+
+/** How long before the page opened each live run began: Pin has one task done and one at work; Search's question
+ * for the person comes a moment after the page opens. */
+const PIN_STARTED = 14_000;
+const SEARCH_STARTED = 4_000;
+
+const UMBRATIC_NOTES = [
+  '- The engine is Rust (`crates/umbratic-engine`); the interface is React Native (`packages/app`).',
+  '- Run `npm test` before calling anything done.',
+  '- Keep the interface quiet: no captions or explanations.',
+  '- Small commits on `feature/` branches; never tag a release unless asked.',
+].join('\n');
 
 const offlineQuestion: Script = {
   lead: {
@@ -435,6 +437,7 @@ const onboarding: Script = {
     'worker-1': 'Build the first-run screens in `app/onboarding/Welcome.tsx`: three swipes that say what the app does (find a trail, follow it, the map works with no signal), with dots and a Skip. Show them once.',
     'worker-2': 'After the last onboarding screen, explain why the app wants location and then ask for it. If the person says no, the app still works and the trail screen offers to ask again.',
   },
+  titles: {'worker-1': 'Three onboarding screens', 'worker-2': 'Ask for location after onboarding'},
   workers: {
     'worker-1': [{
       does: [tool('Reading app/ui/Pager.tsx'), tool('Writing app/onboarding/Welcome.tsx'), tool('Editing app/App.tsx'), tool('Running npm test -- onboarding', 'npm test -- onboarding'),
@@ -474,11 +477,12 @@ const sol: Seat = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'default', f
 
 /** The channels and DM chats the demo opens with, oldest first. */
 export const CHANNELS: Start[] = [
-  {id: 'umbratic', name: 'umbratic', folder: 'umbratic', unread: 1,
-    past: [{body: 'Add a shortcut to show or hide the Members panel.', script: membersShortcut, at: ago(12)}]},
+  {id: 'umbratic', name: 'umbratic', folder: 'umbratic', notes: UMBRATIC_NOTES,
+    past: [],
+    live: {body: 'Let me pin channels to the top of the sidebar.', script: pinChannels, started: PIN_STARTED}},
   {id: 'storefront', name: 'storefront', folder: 'storefront',
-    past: [{body: 'Add a discount code field to checkout.', script: discountCode, at: ago(140)},
-      {body: 'Add search to the shop.', script: searchQuestion, at: ago(24)}]},
+    past: [{body: 'Add a discount code field to checkout.', script: discountCode, at: ago(140)}],
+    live: {body: 'Add search to the shop.', script: searchTasks, started: SEARCH_STARTED}},
   {id: 'trail-app', name: 'trail-app', folder: 'trail-app',
     past: [{body: 'How do offline maps work in this app right now?', script: offlineQuestion, at: ago(60 * 26)}],
     live: {body: 'Make the first screen explain the app in three swipes, then ask for location.', script: onboarding, started: 3000}},
@@ -531,6 +535,7 @@ export function anything(body: string, folder: {id: string; name: string}): Scri
       'worker-1': `${asked}\n\nMake the change in \`${code}\` and whatever it touches, in the style of the code around it. Say what you changed.`,
       'worker-2': `Write tests for this change: ${asked}\n\nPut them in \`${tests}\`, run the whole suite and report the result.`,
     },
+    titles: {'worker-1': quoted.length > 60 ? `${quoted.slice(0, 57).trimEnd()}…` : quoted, 'worker-2': 'Tests for the change'},
     workers: {
       'worker-1': [{
         does: [tool(`Reading ${code}`), tool(`Editing ${code}`), tool('Running npm run typecheck', 'npm run typecheck'), output('No errors.')],

@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {needsYou, notesCount, openTaskOf, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
+  withWaitingTasks, workingWho} from '../../packages/app/src/tasks.ts';
+
+const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
+const message = (seq, from, extra = {}) => ({id: `m${seq}`, channelId: 'c', runId: 'r', seq, from, to: [], kind: 'message', main: true, body: '', verdict: null,
+  author: from === 'user' ? null : author, thread: null, at: seq, ...extra});
+const task = (id, more = {}) => ({id, channelId: 'c', handle: 'worker-1', title: `Task ${id}`, status: 'working', writes: true, request: '', author,
+  replies: 1, rootSeq: 0, createdAt: Number(id), updatedAt: Number(id), ...more});
+const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
+  repliedAt: null, notes: '', createdAt: 0, ...more});
+
+test('a task hangs under the lead message it names, else the newest lead message before it, else the newest message', () => {
+  const main = [message(1, 'user'), message(2, 'lead'), message(5, 'user'), message(7, 'lead')];
+  const placed = placeTasks(main, [task('3', {rootSeq: 7}), task('1', {rootSeq: 2}), task('2', {rootSeq: 2}), task('4', {rootSeq: 6})]);
+  assert.deepEqual(Object.fromEntries(Object.entries(placed).map(([id, list]) => [id, list.map(item => item.id)])), {m2: ['1', '2', '4'], m7: ['3']});
+  // Before the lead has said anything, its tasks hang under the newest message.
+  assert.deepEqual(Object.keys(placeTasks([message(1, 'user')], [task('1', {rootSeq: 0})])), ['m1']);
+  assert.deepEqual(placeTasks([], [task('1')]), {});
+  assert.deepEqual(placeTasks(main, []), {});
+  // Tasks under one message are in the order they were started, by number.
+  assert.deepEqual(placeTasks(main, [task('10', {rootSeq: 7}), task('9', {rootSeq: 7})]).m7.map(item => item.id), ['9', '10']);
+});
+
+test("a task's thread is its messages, oldest first", () => {
+  const list = [message(4, 'worker-1', {thread: '1', main: false}), message(1, 'user'), message(2, 'lead', {thread: '1', main: false, kind: 'task'}),
+    message(3, 'worker-2', {thread: '2', main: false})];
+  assert.deepEqual(taskThread(list, '1').map(item => item.seq), [2, 4]);
+  assert.deepEqual(taskThread(list, '3'), []);
+});
+
+test('a status reads as one word, and only a waiting task needs the person', () => {
+  assert.deepEqual(['working', 'waiting', 'done', 'failed', 'stopped'].map(statusWord), ['Working', 'Waiting', 'Done', 'Failed', 'Stopped']);
+  assert.deepEqual(['working', 'waiting', 'done', 'failed', 'stopped'].map(status => taskNeedsYou({status})), [false, true, false, false, false]);
+  assert.deepEqual(['working', 'waiting', 'done', 'failed', 'stopped'].map(status => taskOpen({status})), [true, true, false, true, false]);
+  assert.equal(replyPlaceholder({status: 'working', handle: 'worker-2'}), 'Reply to Worker 2…');
+  assert.equal(replyPlaceholder({status: 'done', handle: 'worker-2'}), 'This task is over');
+  assert.equal(repliesLabel(1), '1 reply');
+  assert.equal(repliesLabel(3), '3 replies');
+});
+
+test('a channel needs the person when its lead asked or one of its tasks waits, and shows it as waiting', () => {
+  assert.equal(needsYou(channel('a'), undefined), false);
+  assert.equal(needsYou(channel('a'), [task('1'), task('2', {status: 'done'})]), false);
+  assert.equal(needsYou(channel('a'), [task('1', {status: 'waiting'})]), true);
+  assert.equal(needsYou(channel('a', {waiting: 'stopped'}), []), true);
+  const list = [channel('a'), channel('b'), channel('c', {waiting: 'stopped'})];
+  const shown = withWaitingTasks(list, {b: [task('1', {status: 'waiting'})], c: [task('1', {status: 'waiting'})]});
+  assert.deepEqual(shown.map(item => item.waiting), [null, 'question', 'stopped']);
+  assert.equal(shown[0], list[0]);
+  // Nothing waits: the same list, so nothing draws again.
+  assert.equal(withWaitingTasks(list, {a: [task('1')]}), list);
+});
+
+test("a worker's open task is its newest one still working or waiting", () => {
+  const list = [task('1', {status: 'done'}), task('2', {status: 'waiting'}), task('3', {handle: 'worker-2'}), task('4', {status: 'stopped'})];
+  assert.equal(openTaskOf(list, 'worker-1')?.id, '2');
+  assert.equal(openTaskOf(list, 'worker-2')?.id, '3');
+  assert.equal(openTaskOf(list, 'worker-3'), null);
+  assert.equal(openTaskOf(undefined, 'worker-1'), null);
+});
+
+test("an agent's steps in a task go with the message they led to, and the rest with the turn it is in", () => {
+  const thread = [message(2, 'lead', {kind: 'task'}), message(5, 'worker-1', {kind: 'report'}), message(6, 'reviewer', {kind: 'review'}), message(9, 'worker-1', {kind: 'report'})];
+  const step = (id, handle, after) => ({id, channelId: 'c', runId: 'task-1', handle, after, kind: 'tool', body: `step ${id}`, detail: null, at: id});
+  const steps = [step(1, 'worker-1', 2), step(2, 'worker-1', 2), step(3, 'reviewer', 5), step(4, 'worker-1', 6), step(5, 'worker-1', 9)];
+  const worker = stepsByMessage(thread, 'worker-1', steps);
+  assert.deepEqual(Object.fromEntries(Object.entries(worker.byMessage).map(([id, list]) => [id, list.map(item => item.id)])), {m5: [1, 2], m9: [4]});
+  assert.deepEqual(worker.rest.map(item => item.id), [5]);
+  const reviewer = stepsByMessage(thread, 'reviewer', steps);
+  assert.deepEqual(reviewer.byMessage.m6.map(item => item.id), [3]);
+  assert.deepEqual(reviewer.rest, []);
+});
+
+test('the working line names the lead first, else the one at work, else how many', () => {
+  assert.deepEqual(workingWho([]), {text: 'Lead', handle: 'lead'});
+  assert.deepEqual(workingWho(['worker-1', 'lead']), {text: 'Lead', handle: 'lead'});
+  assert.deepEqual(workingWho(['worker-2']), {text: 'Worker 2', handle: 'worker-2'});
+  assert.deepEqual(workingWho(['worker-1', 'reviewer']), {text: '2 at work', handle: null});
+});
+
+test('the Notes count shows only once they are near the most they hold', () => {
+  assert.equal(notesCount(''), null);
+  assert.equal(notesCount('x'.repeat(7000)), null);
+  assert.equal(notesCount('x'.repeat(7412)), '7,412 / 8,000');
+});

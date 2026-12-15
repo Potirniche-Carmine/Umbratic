@@ -17,7 +17,9 @@ export const HEADER_HEIGHT = 52;
 const WORKSPACES = [{id: 'local' as const, label: 'Local'}, {id: 'worktree' as const, label: 'Worktree'}];
 
 /** A quiet pill in the header: an icon and a word, pressable or only shown. */
-function Chip({icon, label, menu, accessibilityLabel, onPress}: {icon?: IconName; label: string; menu?: boolean; accessibilityLabel?: string; onPress?: () => void}) {
+function Chip({icon, label, menu, selected, accessibilityLabel, onPress}: {
+  icon?: IconName; label: string; menu?: boolean; selected?: boolean; accessibilityLabel?: string; onPress?: () => void;
+}) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   if (!onPress) {
@@ -26,11 +28,12 @@ function Chip({icon, label, menu, accessibilityLabel, onPress}: {icon?: IconName
       <Text selectable={false} numberOfLines={1} style={styles.chipText}>{label}</Text>
     </View>;
   }
-  return <Hoverable ref={ref} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} onPress={onPress}
-    style={({hovered, pressed}) => [styles.chip, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+  return <Hoverable ref={ref} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} accessibilityState={selected === undefined ? undefined : {selected}}
+    onPress={onPress}
+    style={({hovered, pressed}) => [styles.chip, selected ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
     {({hovered}) => <>
-      {icon ? <Icon name={icon} color={hovered ? colors.text : colors.muted} size={13} /> : null}
-      <Text selectable={false} numberOfLines={1} style={[styles.chipText, hovered && {color: colors.text}]}>{label}</Text>
+      {icon ? <Icon name={icon} color={hovered || selected ? colors.text : colors.muted} size={13} /> : null}
+      <Text selectable={false} numberOfLines={1} style={[styles.chipText, (hovered || selected) && {color: colors.text}]}>{label}</Text>
       {menu ? <Icon name="chevronDown" color={hovered ? colors.text : colors.muted} size={12} /> : null}
     </>}
   </Hoverable>;
@@ -47,9 +50,9 @@ function PanelToggle({open, label, onPress}: {open: boolean; label: string; onPr
   </Tip>;
 }
 
-/** Above a channel's chat: its name, its folder, and the members panel's switch. */
-export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, panelTip, onBrowseFolder, onTogglePanel}: {
-  channel: Channel; panelOpen: boolean; panelTip: string; onBrowseFolder: () => void; onTogglePanel: () => void;
+/** Above a channel's chat: its name, its folder, its Notes, and the members panel's switch. */
+export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, panelTip, notesOpen, onBrowseFolder, onNotes, onTogglePanel}: {
+  channel: Channel; panelOpen: boolean; panelTip: string; notesOpen: boolean; onBrowseFolder: () => void; onNotes: () => void; onTogglePanel: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
@@ -61,6 +64,7 @@ export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, pa
     {channel.folder ? <Chip icon="folder" label={folderName(channel.folder)} accessibilityLabel={`Folder ${channel.folder}. Change folder`} onPress={onBrowseFolder} />
       : hovered ? <Chip icon="folder" label="Add folder" onPress={onBrowseFolder} /> : null}
     <View style={styles.space} />
+    <Chip icon="notes" label="Notes" selected={notesOpen} onPress={onNotes} />
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
   </View>;
 });

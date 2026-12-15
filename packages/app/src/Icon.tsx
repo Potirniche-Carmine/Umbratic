@@ -13,6 +13,7 @@ import CopyIcon from 'lucide-react-native/icons/copy';
 import UpIcon from 'lucide-react-native/icons/corner-left-up';
 import DownloadIcon from 'lucide-react-native/icons/download';
 import MoreIcon from 'lucide-react-native/icons/ellipsis';
+import NotesIcon from 'lucide-react-native/icons/notebook-text';
 import ExternalIcon from 'lucide-react-native/icons/external-link';
 import FileIcon from 'lucide-react-native/icons/file';
 import FolderIcon from 'lucide-react-native/icons/folder';
@@ -113,7 +114,7 @@ const icons = {
   hash: HashIcon, home: HouseIcon, swap: SwapIcon,
   mic: MicIcon, micOff: MicOffIcon,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
-  paperclip: PaperclipIcon, pencil: PencilIcon,
+  notes: NotesIcon, paperclip: PaperclipIcon, pencil: PencilIcon,
   plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
   shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon,
   trash: TrashIcon, users: UsersIcon, close: CloseIcon,

@@ -1277,49 +1277,6 @@ pub async fn landing_summary(
     }))
 }
 
-/// Lists changed file paths between `base_branch` (or fallback `base_commit`) and `branch`.
-pub async fn branch_changed_files(paths: &Paths, repo_root: &Path, branch: &str, base_branch: &str, base_commit: &str) -> Vec<String> {
-    let branch_ref = format!("refs/heads/{branch}");
-    if !ref_exists(paths, repo_root, &branch_ref).await.unwrap_or(false) {
-        return Vec::new();
-    }
-    let base_head_ref = format!("refs/heads/{base_branch}");
-    let base_ref = if ref_exists(paths, repo_root, &base_head_ref).await.unwrap_or(false) {
-        base_head_ref
-    } else {
-        base_commit.to_owned()
-    };
-    let diff_range = format!("{base_ref}...{branch_ref}");
-    let Ok(out) = paths.git(repo_root, &["diff", "--name-only", &diff_range]).await else {
-        return Vec::new();
-    };
-    if !out.success {
-        return Vec::new();
-    }
-    out.stdout.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
-}
-
-/// Computes bounded `git diff --stat` between `base_branch` (or fallback `base_commit`) and `branch`.
-pub async fn branch_diff_stat(paths: &Paths, repo_root: &Path, branch: &str, base_branch: &str, base_commit: &str) -> Option<String> {
-    let branch_ref = format!("refs/heads/{branch}");
-    if !ref_exists(paths, repo_root, &branch_ref).await.unwrap_or(false) {
-        return None;
-    }
-    let base_head_ref = format!("refs/heads/{base_branch}");
-    let base_ref = if ref_exists(paths, repo_root, &base_head_ref).await.unwrap_or(false) {
-        base_head_ref
-    } else {
-        base_commit.to_owned()
-    };
-    let diff_range = format!("{base_ref}...{branch_ref}");
-    let out = paths.git(repo_root, &["diff", "--stat", &diff_range]).await.ok()?;
-    if !out.success {
-        return None;
-    }
-    let trimmed = out.stdout.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
 /// What stands in `repo_root`, tracked by nothing, where merging `branch_ref` into `base_ref` adds a file. Git stops
 /// for the ones it lists as untracked, and replaces the ignored ones (a whole `node_modules`, a `.env`) without a word.
 async fn local_files_in_the_way(paths: &Paths, repo_root: &Path, base_ref: &str, branch_ref: &str) -> Result<Vec<String>, String> {

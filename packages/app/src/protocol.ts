@@ -259,6 +259,8 @@ export type Channel = {
   context?: ContextUsage | null;
   /** Pending or completed end-of-task landing card for branch changes. */
   landing?: Landing | null;
+  /** What the channel's lead keeps in mind between sessions: decisions, preferences, what is where. Empty on a DM. */
+  notes: string;
   /** Milliseconds since 1970. */
   createdAt: number;
 };
@@ -369,8 +371,38 @@ export type Message = {
   verdict: 'pass' | 'fail' | null;
   /** Null when `from` is "user". */
   author: Author | null;
+  /** The task whose thread it is in, or null for the main chat and what is around it. */
+  thread: string | null;
   /** Milliseconds since 1970. */
   at: number;
+};
+
+/** Where a task of a channel stands. `working` lasts until the lead finishes it, after its worker reported; `waiting`
+ * is a worker's question or a merge that hit conflicts; `failed` is a worker's turn that failed. */
+export type TaskStatus = 'working' | 'waiting' | 'done' | 'failed' | 'stopped';
+
+/** Work a channel's lead handed to one worker seat, with the thread it is talked over in. */
+export type Task = {
+  /** Its number in the channel: "1", "2"… */
+  id: string;
+  channelId: string;
+  /** The worker seat it is on: "worker-2". */
+  handle: string;
+  title: string;
+  status: TaskStatus;
+  /** It changes files, in a worktree of its own; else it only reads. */
+  writes: boolean;
+  /** What the lead asked of it: the prompt its worker was given, and what the reviewer checks it against. */
+  request: string;
+  /** The worker it runs on, and its model. */
+  author: Author;
+  /** How many messages its thread holds. */
+  replies: number;
+  /** The `seq` of the lead's message in the main chat it hangs under. */
+  rootSeq: number;
+  /** Milliseconds since 1970. */
+  createdAt: number;
+  updatedAt: number;
 };
 
 /** One thing an agent did in a turn, as its CLI said it: the detail behind its thread. */
@@ -471,6 +503,8 @@ export type Methods = {
   'channels.setFolder': {params: {id: string; folder: string | null}; result: Channel};
   /** Applies, pushes, or keeps separate a channel's branch changes in plain English. */
   'channels.land': {params: {id: string; action: LandingAction}; result: Channel};
+  /** Replaces what a channel's lead keeps in mind between sessions, at most 8000 characters. */
+  'channels.setNotes': {params: {id: string; notes: string}; result: null};
   /** Saves or clears a channel's unsent composer draft without broadcasting a snapshot. */
   'channels.setDraft': {params: {id: string; body: string}; result: null};
   /** Compacts the lead's CLI session using its CLI's own compaction command. */
@@ -478,9 +512,13 @@ export type Methods = {
   /** A channel's agents start their next turns with an empty context; a DM goes on in a new chat with its model,
    * folder and workspace, which is the result. */
   'channels.newSession': {params: {id: string}; result: Channel};
-  /** Its whole chat, oldest first, what its agents are doing, and optionally the `last` tool each of them used. Marks it
-   * read, and makes it `current` unless `setCurrent` is false (e.g. a secondary split pane). */
-  'channels.open': {params: {id: string; includeLast?: boolean; setCurrent?: boolean}; result: {messages: Message[]; activity: Activity[]; last: Step[]}};
+  /** Its whole chat, oldest first, with its tasks' threads, what its agents are doing, its tasks, and optionally the `last`
+   * tool each of them used. Marks it read, and makes it `current` unless `setCurrent` is false (e.g. a secondary split
+   * pane). */
+  'channels.open': {
+    params: {id: string; includeLast?: boolean; setCurrent?: boolean};
+    result: {messages: Message[]; activity: Activity[]; last: Step[]; tasks: Task[]};
+  };
   /** Marks it read, for replies that arrive while it is on screen. */
   'channels.read': {params: {id: string}; result: null};
   /** The latest chat with a model in a folder (none: scratch), or a new one there named "New chat" until its first
@@ -498,12 +536,13 @@ export type Methods = {
   'steps': {params: {channelId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
   /** Subscribes this window to live `step` events for the agent logs it has open, and to none of them with no targets. */
   'steps.watch': {params: {targets?: {channelId: string; runId: string; handle: string}[]}; result: null};
-  /** The person writes in a channel: to its lead, whoever the message names. */
-  'send': {params: {channelId: string; body: string; images?: ImageAttachment[]}; result: Message};
+  /** The person writes in a channel: to its lead, whoever the message names. With `threadId`, in a task's thread: its
+   * worker reads it, and the lead hears of it. */
+  'send': {params: {channelId: string; body: string; images?: ImageAttachment[]; threadId?: string}; result: Message};
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
   'images.read': {params: {path: string}; result: string};
-  /** Stops the agents' work in a channel. */
-  'stop': {params: {channelId: string}; result: null};
+  /** Stops the agents' work in a channel: its lead and every task. With `taskId`, only that task, and the lead hears of it. */
+  'stop': {params: {channelId: string; taskId?: string}; result: null};
 };
 
 export type Events = {
@@ -521,6 +560,8 @@ export type Events = {
   step: Step;
   /** What a CLI lists now, asked behind its page. Not sent for a listing that a change has overtaken. */
   extensions: Extensions;
+  /** A task as it is now: started, changed status, or a new message in its thread. */
+  task: Task;
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

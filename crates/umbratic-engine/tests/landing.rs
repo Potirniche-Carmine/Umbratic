@@ -1,6 +1,6 @@
 //! End-to-end integration tests for the plain-language landing flow:
 //! `apply`, `push`, `applyAndPush`, `keep`, `pushBranch`, protected-branch push block,
-//! divergent `base_branch` conflict resolution in `team/`, and zero-diff preservation.
+//! divergent `base_branch` conflict resolution by a writing task, and zero-diff preservation.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -12,29 +12,40 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use umbratic_engine::engine::Engine;
 
+/// The lead calls its tools through the engine's own `--mcp-bridge`; its workers make the edits.
 const BRAIN: &str = r#"
+tool() {
+  said=$(printf '%s\n%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"stand-in","version":"1"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
+    | "$UMBRATIC_BRIDGE_BIN" --mcp-bridge | tail -n 1)
+}
+start() { tool start_task "{\"title\":\"$1\",\"prompt\":\"$2\",\"writes\":true}"; }
 case "$prompt" in
-  *'Verify the completed changes against the user'\''s request.'*)
+  *'Verify a finished task against its request.'*)
     reply='Looks good across all modified files.\nVERDICT: PASS' ;;
-  *'Applying our changes to'*'hit merge conflicts in:'*)
+  *'): Applying our changes to'*'hit merge conflicts in:'*)
+    start Resolve 'Merge release/1.2 into your worktree and resolve shared.txt.'
+    reply='@You Resolving the conflicts.' ;;
+  *'): Edit feature one'*) start 'Feature one' 'Write feature one.'; reply='@You Started.' ;;
+  *'): Edit keep branch'*) start 'Keep' 'Write the kept change.'; reply='@You Started.' ;;
+  *'): Edit protected branch'*) start 'Protected' 'Write the protected change.'; reply='@You Started.' ;;
+  *'): Edit shared conflict'*) start 'Shared' 'Write the shared change.'; reply='@You Started.' ;;
+  *'reply with only NOTHING.'*)
+    id=$(printf '%s\n' "$prompt" | sed -n "s/^worker-[0-9]* finished task \([0-9][0-9]*\) '.*/\1/p" | head -n 1)
+    reply=NOTHING
+    if [ -n "$id" ]; then tool finish_task "{\"task\":\"$id\"}"; reply='@You Done.'; fi ;;
+  *'Task:'*'Merge release/1.2'*)
+    git merge --no-edit release/1.2 >/dev/null 2>&1
     printf '%s\n' 'resolved both shared edits' > shared.txt
-    reply='@You Resolved merge conflicts cleanly.' ;;
-  *'Edit feature one'*)
-    printf '%s\n' 'feature one v1' > feature1.txt
-    reply='@You Added feature1.txt.' ;;
-  *'Edit keep branch'*)
-    printf '%s\n' 'kept separate change' > keep_me.txt
-    reply='@You Added keep_me.txt.' ;;
-  *'Edit protected branch'*)
-    printf '%s\n' 'protected push test' > protected.txt
-    reply='@You Added protected.txt.' ;;
-  *'Edit shared conflict'*)
-    printf '%s\n' 'from channel' > shared.txt
-    reply='@You Updated shared.txt.' ;;
-  *'Zero diff question'*)
-    reply='@You Answering without modifying any files.' ;;
+    reply='Resolved merge conflicts cleanly.' ;;
+  *'Task:'*'Write feature one.'*) printf '%s\n' 'feature one v1' > feature1.txt; reply='Added feature1.txt.' ;;
+  *'Task:'*'Write the kept change.'*) printf '%s\n' 'kept separate change' > keep_me.txt; reply='Added keep_me.txt.' ;;
+  *'Task:'*'Write the protected change.'*) printf '%s\n' 'protected push test' > protected.txt; reply='Added protected.txt.' ;;
+  *'Task:'*'Write the shared change.'*) printf '%s\n' 'from channel' > shared.txt; reply='Updated shared.txt.' ;;
   *)
-    reply='@You Handled.' ;;
+    reply='@You Answering without modifying any files.' ;;
 esac
 "#;
 
@@ -152,6 +163,7 @@ async fn landing_flow_end_to_end() {
     std::env::set_var("PATH", format!("{}:{prev_path}", bin.display()));
     std::env::set_var("HOME", &home);
     std::env::set_var("UMBRATIC_STAND_IN", &state);
+    std::env::set_var("UMBRATIC_BRIDGE_BIN", env!("CARGO_BIN_EXE_umbratic-engine"));
 
     // Initialize bare remote + user repository on `release/1.2`.
     git(&remote, &["init", "--bare", "-b", "release/1.2"]);
@@ -256,7 +268,7 @@ async fn landing_flow_end_to_end() {
 
     // 5. Divergent `release/1.2` conflict:
     //    `apply` -> `conflict` while user repo stays clean;
-    //    `resolveConflicts` runs in `team/` -> fresh `ready` card;
+    //    `resolveConflicts` asks the lead, whose writing task resolves them -> fresh `ready` card;
     //    next `apply` -> `appliedLocal` cleanly into `release/1.2`.
     let ws_conflict = create_ws(&engine, &repo, "Conflict Stream").await;
     let ws_conflict_ready = run_prompt(&engine, &ws_conflict, "Edit shared conflict").await;

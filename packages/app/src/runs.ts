@@ -112,62 +112,7 @@ export function names(handles: string[]): string {
   return `${labels.slice(0, -1).join(', ')} and ${labels[len - 1]}`;
 }
 
-/** What the main chat shows of a run: what was written to the person and by them, and between those a line for
- * each step the team took. A line opens the log of the agent it is about, or the run's threads for several. */
-export type Moment =
-  | {type: 'message'; message: Message}
-  | {type: 'step'; key: string; text: string; handles: string[]};
-
 const WORKER_QUESTION = /^(?:[*_`#>\s]*)(?:@lead(?:[*_`#>:,—–\-\s]+))?QUESTION[*_` ]*:/i;
-const WORKER_BLOCKED = /^\s*[*_`#>]*\s*BLOCKED\b/i;
-
-/** A run as the main chat shows it. A step is only ever added at the end, so what is above it holds still. */
-export function timeline(run: Run): Moment[] {
-  const out: Moment[] = [];
-  let starting: Extract<Moment, {type: 'step'}> | null = null;
-  const finishStarting = () => {
-    if (starting) {
-      starting.text = `${names(starting.handles)} started`;
-      starting = null;
-    }
-  };
-  const messages = run.messages;
-  for (let i = 0; i < messages.length; i++) {
-    const message = messages[i];
-    if (message.kind !== 'task') finishStarting();
-    if (message.main) { out.push({type: 'message', message}); continue; }
-    const to = message.to[0] ?? '';
-    switch (message.kind) {
-      case 'task':
-        // The tasks of one round, handed out together, are one line.
-        if (!starting) { starting = {type: 'step', key: message.id, text: '', handles: []}; out.push(starting); }
-        if (!starting.handles.includes(to)) starting.handles.push(to);
-        break;
-      case 'report':
-        if (to === 'reviewer') out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} sent its work to the reviewer`, handles: [message.from]});
-        else if (to === 'lead' && WORKER_QUESTION.test(message.body)) out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} asked the lead a question`, handles: [message.from]});
-        else if (WORKER_BLOCKED.test(message.body)) out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} says the task has to change`, handles: [message.from]});
-        else out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} finished`, handles: [message.from]});
-        break;
-      case 'review':
-        if (to === 'lead') {
-          out.push({type: 'step', key: message.id, text: message.verdict === 'pass' ? 'The reviewer passed the changes' : 'The reviewer sent the changes back', handles: ['reviewer']});
-        } else {
-          out.push({type: 'step', key: message.id, text: message.verdict === 'pass' ? `The reviewer passed ${roleLabel(to)}'s work` : `The reviewer sent ${roleLabel(to)}'s work back`, handles: [to]});
-        }
-        break;
-      case 'error':
-        if (message.from === 'reviewer' && to === 'lead') out.push({type: 'step', key: message.id, text: 'The reviewer could not check the changes', handles: ['reviewer']});
-        else if (message.from === 'reviewer' && led(to)) out.push({type: 'step', key: message.id, text: `The reviewer could not check ${roleLabel(to)}'s work`, handles: ['reviewer']});
-        else out.push({type: 'step', key: message.id, text: `${roleLabel(message.from)} could not finish`, handles: [message.from]});
-        break;
-      default:
-        break;
-    }
-  }
-  finishStarting();
-  return out;
-}
 
 const QUESTION = /^[*_`#>\s]*QUESTION[*_`#>\s]*:[*_`\s]*(.*?)[*_`\s]*$/i;
 /** A line that asks: one that ends in a question mark, in bold or not. A heading is a title, and asks nothing. */

@@ -1042,15 +1042,20 @@ pub fn playwright_mcp_command() -> (&'static str, &'static [&'static str]) {
     }
 }
 
-/// MCP server name registered for Umbratic's built-in Direct-mode subagent bridge.
+/// MCP server name registered for Umbratic's built-in tools (a DM's subagents, a channel lead's tasks).
 pub const UMBRATIC_MCP_NAME: &str = crate::mcp::SERVER_NAME;
 
-/// Ephemeral loopback bridge coordinates passed exclusively in child env vars during a Direct-mode run.
+/// Ephemeral loopback bridge coordinates passed exclusively in child env vars during a DM's or a channel lead's run.
 #[derive(Clone, Copy)]
 pub struct BridgeEnv<'a> {
     pub port: u16,
     pub token: &'a str,
+    /// A channel's lead, which gets the task tools; a DM's agent gets the subagent ones.
+    pub lead: bool,
 }
+
+/// How long Codex waits on one of Umbratic's tools: `finish_task` waits for the reviewer.
+const TOOL_TIMEOUT_SECS: u64 = 3600;
 
 /// Resolves the executable path used for `umbratic-engine --mcp-bridge`, honoring `UMBRATIC_BRIDGE_BIN` in tests.
 pub fn bridge_binary() -> Result<String, String> {
@@ -1133,7 +1138,7 @@ pub struct Turn<'a> {
     pub browser: bool,
     /// Path to Umbratic's generated Claude `--mcp-config` inside `UMBRATIC_HOME` (browser and/or subagent bridge).
     pub browser_mcp_config: Option<&'a Path>,
-    /// Ephemeral Direct-mode subagent bridge credentials; `None` for Team turns and spawned subagents.
+    /// Ephemeral bridge credentials for a DM's agent or a channel's lead; `None` for everyone else.
     pub bridge: Option<BridgeEnv<'a>>,
     /// Where the person writes to the turn while it runs, for a CLI that reads as it goes.
     pub live: Option<&'a Steering>,
@@ -1269,8 +1274,12 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
     let prompt_text = if turn.prompt.trim().is_empty() && !turn.images.is_empty() { "See attached image(s)." } else { turn.prompt };
     match turn.provider {
         ProviderId::Claude => {
+            // A lead reads and runs only what needs no yes, edits nothing, and uses Umbratic's tools to hand out work:
+            // plan mode is not documented to let a tool like those through, and `dontAsk` with an allow rule is.
+            let lead = turn.bridge.is_some_and(|bridge| bridge.lead);
             add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--permission-mode"]);
             add(&[match turn.access {
+                _ if lead => "dontAsk",
                 Access::Read => "plan",
                 Access::Auto => "auto",
                 Access::Full => "bypassPermissions",
@@ -1292,9 +1301,19 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if turn.fast {
                 add(&["--settings", r#"{"fastMode":true}"#]);
             }
-            // Its tools that start a sub-agent, as it has named them from one version to the next.
+            // Its tools that start a sub-agent, as it has named them from one version to the next, and a lead's that edit.
+            let mut denied = Vec::new();
             if turn.teammates {
-                add(&["--disallowedTools", "Task,Agent,Workflow"]);
+                denied.extend(["Task", "Agent", "Workflow"]);
+            }
+            if lead {
+                denied.extend(["Edit", "Write", "NotebookEdit"]);
+            }
+            if !denied.is_empty() {
+                add(&["--disallowedTools", &denied.join(",")]);
+            }
+            if lead {
+                add(&["--allowedTools", &format!("mcp__{UMBRATIC_MCP_NAME}")]);
             }
             if turn.browser || turn.bridge.is_some() {
                 if let Some(config) = turn.browser_mcp_config.and_then(|path| path.to_str()) {
@@ -1350,11 +1369,15 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 let cmd_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.command=\"{binary}\"");
                 let args_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.args=[\"--mcp-bridge\"]");
                 let env_override = format!(
-                    "mcp_servers.{UMBRATIC_MCP_NAME}.env_vars=[\"{}\",\"{}\"]",
+                    "mcp_servers.{UMBRATIC_MCP_NAME}.env_vars=[\"{}\",\"{}\",\"{}\"]",
                     crate::mcp::ENV_PORT,
-                    crate::mcp::ENV_TOKEN
+                    crate::mcp::ENV_TOKEN,
+                    crate::mcp::ENV_TOOLS
                 );
-                add(&["-c", &cmd_override, "-c", &args_override, "-c", &env_override]);
+                let timeout_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.tool_timeout_sec={TOOL_TIMEOUT_SECS}");
+                // Without a full-access sandbox, `never` refuses a tool that would need a yes, as Umbratic's would.
+                let approve_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.default_tools_approval_mode=\"approve\"");
+                add(&["-c", &cmd_override, "-c", &args_override, "-c", &env_override, "-c", &timeout_override, "-c", &approve_override]);
             }
             // What applies to the whole run goes before `resume`; `-` reads the prompt from stdin.
             if let Some(session) = turn.session {
@@ -1378,9 +1401,11 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 }
             };
             add(&["-p", &prompt, "--output-format", "stream-json"]);
+            let bridge = turn.bridge.is_some();
             match turn.access {
+                Access::Read if bridge => add(&["--mode", "plan", "--sandbox", "--settings", &antigravity_read_settings()]),
                 Access::Read => add(&["--mode", "plan", "--sandbox"]),
-                Access::Auto => add(&["--mode", "auto", "--sandbox", "--settings", &antigravity_settings(turn.folder)]),
+                Access::Auto => add(&["--mode", "auto", "--sandbox", "--settings", &antigravity_settings(turn.folder, bridge)]),
                 Access::Full => add(&["--mode", "auto", "--dangerously-skip-permissions"]),
             }
             let mut dirs = Vec::new();
@@ -1443,6 +1468,10 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 Access::Auto => add(&["--permission-mode", "auto", "--always-approve", "--sandbox", "workspace"]),
                 Access::Full => add(&["--permission-mode", "bypassPermissions", "--always-approve", "--sandbox", "off"]),
             }
+            // Plan mode holds back only edits; Umbratic's tools are allowed by name so nothing waits on a yes.
+            if turn.bridge.is_some() {
+                add(&["--allow", &format!("MCPTool({UMBRATIC_MCP_NAME}__*)")]);
+            }
             if let Some(model) = model {
                 add(&["--model", model]);
             }
@@ -1477,12 +1506,28 @@ fn claude_message(text: &str, images: &[MessageImage]) -> Result<String, String>
 /// and without it a headless turn is refused each command it would have to ask about: so a command goes ahead
 /// unasked inside its sandbox. The sandbox hides what is outside the folder, where a worktree's repository keeps
 /// its history, so that is allowed by name.
-fn antigravity_settings(folder: &Path) -> String {
+fn antigravity_settings(folder: &Path, bridge: bool) -> String {
     let mut settings = json!({"toolPermission": "proceed-in-sandbox"});
+    let mut allow = Vec::new();
     if let Some(history) = history_outside(folder) {
-        settings["permissions"] = json!({"allow": [format!("write_file({})", history.display().to_string().replace('\\', "/"))]});
+        allow.push(format!("write_file({})", history.display().to_string().replace('\\', "/")));
+    }
+    if bridge {
+        allow.push(antigravity_bridge_rule());
+    }
+    if !allow.is_empty() {
+        settings["permissions"] = json!({"allow": allow});
     }
     settings.to_string()
+}
+
+/// Headless, Antigravity says no to a tool it would ask about, as it would about Umbratic's: they are allowed by name.
+fn antigravity_bridge_rule() -> String {
+    format!("mcp({UMBRATIC_MCP_NAME}/*)")
+}
+
+fn antigravity_read_settings() -> String {
+    json!({"permissions": {"allow": [antigravity_bridge_rule()]}}).to_string()
 }
 
 /// The folder a repository keeps its history in, when that is not inside `folder`: a worktree's is in the
@@ -2353,11 +2398,13 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     if let Some(bridge) = turn.bridge {
         command
             .env(crate::mcp::ENV_PORT, bridge.port.to_string())
-            .env(crate::mcp::ENV_TOKEN, bridge.token);
+            .env(crate::mcp::ENV_TOKEN, bridge.token)
+            .env(crate::mcp::ENV_TOOLS, if bridge.lead { "lead" } else { "dm" });
     } else {
         command
             .env_remove(crate::mcp::ENV_PORT)
-            .env_remove(crate::mcp::ENV_TOKEN);
+            .env_remove(crate::mcp::ENV_TOKEN)
+            .env_remove(crate::mcp::ENV_TOOLS);
     }
     if stdin_payload.is_some() {
         command.stdin(Stdio::piped());
@@ -2490,7 +2537,8 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
                 .args(arguments)
                 .current_dir(folder)
                 .env_remove(crate::mcp::ENV_PORT)
-                .env_remove(crate::mcp::ENV_TOKEN);
+                .env_remove(crate::mcp::ENV_TOKEN)
+                .env_remove(crate::mcp::ENV_TOOLS);
             if stdin_payload.is_some() {
                 command.stdin(Stdio::piped());
             }
@@ -3450,8 +3498,8 @@ mod tests {
         assert_eq!(history_outside(&repo.join("docs")), Some(repo.join(".git")));
         assert_eq!(history_outside(&worktree), Some(repo.join(".git")));
         assert_eq!(history_outside(&worktree.join("src")), Some(repo.join(".git")));
-        assert_eq!(antigravity_settings(&repo), r#"{"toolPermission":"proceed-in-sandbox"}"#);
-        let settings: Value = serde_json::from_str(&antigravity_settings(&worktree)).unwrap();
+        assert_eq!(antigravity_settings(&repo, false), r#"{"toolPermission":"proceed-in-sandbox"}"#);
+        let settings: Value = serde_json::from_str(&antigravity_settings(&worktree, false)).unwrap();
         let history = repo.join(".git").display().to_string().replace('\\', "/");
         assert_eq!(settings, json!({"toolPermission": "proceed-in-sandbox", "permissions": {"allow": [format!("write_file({history})")]}}));
     }
@@ -3534,7 +3582,7 @@ mod tests {
         assert!(parsed_both["mcpServers"].get(UMBRATIC_MCP_NAME).is_some());
 
         let folder = Path::new("/work");
-        let bridge = Some(BridgeEnv { port: 43210, token: "ephemeral-token" });
+        let bridge = Some(BridgeEnv { port: 43210, token: "ephemeral-token", lead: false });
         let claude = arguments(&Turn {
             provider: ProviderId::Claude,
             model: "m",
@@ -3578,12 +3626,63 @@ mod tests {
         let codex_joined = codex.join(" ");
         assert!(codex_joined.contains(&format!("mcp_servers.{UMBRATIC_MCP_NAME}.args=[\"--mcp-bridge\"]")));
         assert!(codex_joined.contains(&format!(
-            "mcp_servers.{UMBRATIC_MCP_NAME}.env_vars=[\"{}\",\"{}\"]",
+            "mcp_servers.{UMBRATIC_MCP_NAME}.env_vars=[\"{}\",\"{}\",\"{}\"]",
             crate::mcp::ENV_PORT,
-            crate::mcp::ENV_TOKEN
+            crate::mcp::ENV_TOKEN,
+            crate::mcp::ENV_TOOLS
         )));
+        assert!(codex_joined.contains(&format!("mcp_servers.{UMBRATIC_MCP_NAME}.tool_timeout_sec=3600")));
+        assert!(!claude.join(" ").contains("--allowedTools"));
         assert!(!codex_joined.contains("ephemeral-token"));
         assert!(codex_joined.find("mcp_servers.").unwrap() < codex_joined.find("resume t-1").unwrap());
+    }
+
+    /// A channel's lead edits nothing and calls Umbratic's tools without a yes on every CLI.
+    #[test]
+    fn a_lead_can_use_umbratics_tools_and_edit_nothing() {
+        let folder = Path::new("/work");
+        let line = |provider, bridge| {
+            arguments(&Turn {
+                provider,
+                model: DEFAULT,
+                effort: DEFAULT,
+                fast: false,
+                access: Access::Read,
+                folder,
+                session: None,
+                prompt: "Coordinate.",
+                images: &[],
+                browser: false,
+                browser_mcp_config: None,
+                bridge,
+                live: None,
+                teammates: true,
+            })
+            .unwrap()
+            .0
+            .join(" ")
+        };
+        let lead = Some(BridgeEnv { port: 43210, token: "t", lead: true });
+        let claude = line(ProviderId::Claude, lead);
+        assert!(claude.contains("--permission-mode dontAsk"));
+        assert!(claude.contains("--disallowedTools Task,Agent,Workflow,Edit,Write,NotebookEdit"));
+        assert!(claude.contains(&format!("--allowedTools mcp__{UMBRATIC_MCP_NAME}")));
+        assert!(line(ProviderId::Claude, None).contains("--permission-mode plan"));
+
+        let approve = format!("mcp_servers.{UMBRATIC_MCP_NAME}.default_tools_approval_mode=\"approve\"");
+        let codex = line(ProviderId::Codex, lead);
+        assert!(codex.contains("--sandbox read-only") && codex.contains(&approve));
+        assert!(!line(ProviderId::Codex, None).contains(&approve));
+
+        let antigravity = line(ProviderId::Antigravity, lead);
+        assert!(antigravity.contains("--mode plan --sandbox --settings"));
+        assert!(antigravity.contains(&format!("mcp({UMBRATIC_MCP_NAME}/*)")));
+        assert!(!line(ProviderId::Antigravity, None).contains("--settings"));
+
+        let grok = line(ProviderId::Grok, lead);
+        assert!(grok.contains("--permission-mode plan --sandbox read-only"));
+        assert!(grok.contains(&format!("--allow MCPTool({UMBRATIC_MCP_NAME}__*)")));
+        assert!(!line(ProviderId::Grok, None).contains("--allow"));
     }
 
     /// All four CLIs take an effort beside the model, and a word that is not an effort's name never reaches a command line.

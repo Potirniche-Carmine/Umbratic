@@ -405,6 +405,8 @@ pub struct Channel {
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
+    /// What the channel's lead keeps in mind between sessions: decisions, preferences, what is where. Empty on a DM.
+    pub notes: String,
     pub created_at: i64,
 }
 
@@ -639,7 +641,48 @@ pub struct Message {
     pub images: Vec<MessageImage>,
     pub verdict: Option<Verdict>,
     pub author: Option<Author>,
+    /// The task whose thread it is in, or none for the main chat and what is around it.
+    pub thread: Option<String>,
     pub at: i64,
+}
+
+/// Where a task of a channel stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskStatus {
+    /// Its worker is at it, or has reported and the lead has not finished it yet.
+    Working,
+    /// Its worker asked something, or merging its work hit conflicts.
+    Waiting,
+    Done,
+    /// Its worker's turn failed.
+    Failed,
+    Stopped,
+}
+
+/// Work the lead handed to one worker seat, with the thread it is talked over in.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    /// Its number in the channel: "1", "2"…
+    pub id: String,
+    pub channel_id: String,
+    /// The worker seat it is on: "worker-2".
+    pub handle: String,
+    pub title: String,
+    pub status: TaskStatus,
+    /// It changes files, in a worktree of its own; else it only reads.
+    pub writes: bool,
+    /// What the lead asked of it: the prompt its worker was given, and what the reviewer checks it against.
+    pub request: String,
+    /// The worker it runs on, and its model.
+    pub author: Author,
+    /// How many messages its thread holds.
+    pub replies: u32,
+    /// The `seq` of the lead's message in the main chat it hangs under.
+    pub root_seq: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 /// What a step of a turn is.

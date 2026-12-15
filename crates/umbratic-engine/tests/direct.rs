@@ -1,6 +1,6 @@
 //! End-to-end integration tests for DMs with stand-in CLIs: one agent on one model, in a folder, a scratch folder or
-//! a worktree of its own; another effort or fast mode goes on in its session, a new session is a new chat, and a team
-//! whose lead changes CLI carries the chat's summary.
+//! a worktree of its own; another effort or fast mode goes on in its session, and a new session is a new chat. A
+//! channel's lead starts a fresh session, with its brief, when another CLI or model sits in its seat.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -299,42 +299,61 @@ async fn a_new_session_is_a_new_chat(engine: &Arc<Engine>, repo: &Path, state: &
     assert_eq!(again.session, first.session);
 }
 
-/// A team whose lead changes CLI carries the summary on its own, and the note of what its paused session missed.
-async fn a_team_keeps_its_handoff(engine: &Arc<Engine>, repo: &Path, state: &Path) {
+/// A channel's lead goes on in its session while its seat stays, and starts a fresh one when another CLI or model sits
+/// in it: its brief then tells it the channel's Notes and the conversation so far.
+async fn a_channel_lead_starts_fresh_with_its_brief(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     let created = ask(engine, "channels.create", json!({"name": "handoff", "folder": repo})).await;
     let channel = created["id"].as_str().unwrap();
+    assert_eq!(created["notes"], "");
     let team = |lead: Value| json!({"lead": lead, "workers": [seat("claude", "opus")], "reviewer": null, "review": false, "access": "auto"});
     ask(engine, "team.set", team(seat("claude", "opus"))).await;
+    ask(engine, "channels.setNotes", json!({"id": channel, "notes": "Retries back off from 250 ms."})).await;
+    let too_long = engine.call("channels.setNotes", &json!({"id": channel, "notes": "x".repeat(8_001)})).await.unwrap_err();
+    assert!(too_long.contains("at most 8000 characters"), "{too_long}");
+
     let first = turn(engine, state, channel, ANALYZE).await;
     assert_eq!((first.provider.as_str(), first.resumed), ("claude", false));
+    assert!(first.prompt.contains("You are lead, the front desk"), "{}", first.prompt);
+    assert!(first.prompt.contains("Notes:\nRetries back off from 250 ms."), "{}", first.prompt);
+    assert!(first.prompt.ends_with(&format!("You (in #handoff): {ANALYZE}")), "{}", first.prompt);
+    // It edits nothing, uses Umbratic's tools without a yes, and its CLI's own sub-agents are off.
+    let call = last_call(state, "claude");
+    assert!(call.contains("--permission-mode dontAsk") && call.contains("--allowedTools mcp__umbratic"), "{call}");
+    assert!(call.contains("--disallowedTools Task,Agent,Workflow,Edit,Write,NotebookEdit") && call.contains("--mcp-config"), "{call}");
 
+    let again = turn(engine, state, channel, SUMMARIZE).await;
+    assert!(again.resumed);
+    assert_eq!(again.session, first.session);
+    assert!(!again.prompt.contains("You are lead"));
+
+    // Another CLI starts fresh, from the brief.
     ask(engine, "team.set", team(seat("codex", "gpt-stand-in"))).await;
     let codex = turn(engine, state, channel, IMPLEMENT).await;
     assert_eq!((codex.provider.as_str(), codex.resumed), ("codex", false));
-    assert!(codex.prompt.contains("Context handoff from earlier in this chat"));
-    assert!(codex.prompt.contains(ANALYZED));
+    assert!(codex.prompt.contains("The conversation so far"), "{}", codex.prompt);
+    assert!(codex.prompt.contains(ANALYZED) && codex.prompt.contains("Retries back off from 250 ms."), "{}", codex.prompt);
+    let call = last_call(state, "codex");
+    assert!(call.contains("--sandbox read-only") && call.contains("mcp_servers.umbratic.tool_timeout_sec=3600"), "{call}");
 
+    // So does the CLI it left, coming back: its old session is not the channel's any more.
     ask(engine, "team.set", team(seat("claude", "opus"))).await;
-    let claude = turn(engine, state, channel, SUMMARIZE).await;
-    assert!(claude.resumed);
-    assert_eq!(claude.session, first.session);
-    assert!(claude.prompt.contains("Updates from another model while your session was paused"));
-    assert!(claude.prompt.contains(IMPLEMENTED));
-    assert!(!claude.prompt.contains(ANALYZE));
+    let back = turn(engine, state, channel, DOCUMENT).await;
+    assert_eq!((back.provider.as_str(), back.resumed), ("claude", false));
+    assert_ne!(back.session, first.session);
+    assert!(back.prompt.contains(IMPLEMENTED), "{}", back.prompt);
 
-    // Another model of the same CLI goes on in the lead's session.
+    // And another model of the same CLI.
     ask(engine, "team.set", team(seat("claude", "fable"))).await;
     let fable = turn(engine, state, channel, DOCUMENT).await;
-    assert_eq!((fable.model.as_str(), fable.resumed), ("fable", true));
-    assert_eq!(fable.session, first.session);
-    assert!(!carries_summary(&fable));
+    assert_eq!((fable.model.as_str(), fable.resumed), ("fable", false));
+    assert!(fable.prompt.contains("You are lead"));
 
     // Answering the lead's question goes on in its session.
     let asked = run_prompt(engine, channel, "Ask question about database migration target").await;
     assert_eq!(asked["waiting"], "question");
     let answered = turn(engine, state, channel, "Configure nginx reverse proxy compression headers instead").await;
     assert!(answered.resumed);
-    assert_eq!(answered.session, first.session);
+    assert_eq!(answered.session, fable.session);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -413,5 +432,5 @@ async fn dms_end_to_end() {
     effort_and_fast_mode_keep_the_session(&engine, &repo, &state).await;
     a_failed_resume_starts_over(&engine, &repo, &state).await;
     a_new_session_is_a_new_chat(&engine, &repo, &state).await;
-    a_team_keeps_its_handoff(&engine, &repo, &state).await;
+    a_channel_lead_starts_fresh_with_its_brief(&engine, &repo, &state).await;
 }

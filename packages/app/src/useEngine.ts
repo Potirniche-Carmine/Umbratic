@@ -3,7 +3,7 @@ import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
 import {onWillTerminate, onWindowBlur} from './host';
 import {keepNotes, tellNote} from './notes';
-import type {Activity, Agent, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, ProviderId, Seat, Settings, Snapshot, Step, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, ProviderId, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -101,6 +101,7 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.waiting === b.waiting
     && a.repliedAt === b.repliedAt
     && a.createdAt === b.createdAt
+    && a.notes === b.notes
     && sameContext(a.context, b.context)
     && sameLanding(a.landing, b.landing);
 }
@@ -194,6 +195,8 @@ export function useEngine(props: EngineProps | undefined) {
   const [messagesById, setMessagesById] = useState<Record<string, Message[]>>({});
   const [loadingById, setLoadingById] = useState<Record<string, boolean>>({});
   const [activityById, setActivityById] = useState<Record<string, Record<string, Activity>>>({});
+  /** The open channel's tasks, and those of channels opened before, kept current by `task` events. */
+  const [tasksById, setTasksById] = useState<Record<string, Task[]>>({});
   /** Live context-window updates per channel, kept separate from `snapshot` so token ticks do not re-render the app. */
   const [liveContexts, setLiveContexts] = useState<Record<string, ContextUsage>>({});
   const [error, setError] = useState<string | null>(null);
@@ -296,6 +299,7 @@ export function useEngine(props: EngineProps | undefined) {
         rememberMessages(id, merged);
         return {...prev, [id]: merged};
       });
+      setTasksById(prev => ({...prev, [id]: result.tasks}));
       keepNotes(id, result.activity);
       const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
       setActivityById(prev => {
@@ -340,6 +344,10 @@ export function useEngine(props: EngineProps | undefined) {
       return Object.fromEntries(Object.entries(prev).filter(([id]) => liveIds.has(id)));
     });
     setActivityById(prev => {
+      if (Object.keys(prev).every(id => liveIds.has(id))) return prev;
+      return Object.fromEntries(Object.entries(prev).filter(([id]) => liveIds.has(id)));
+    });
+    setTasksById(prev => {
       if (Object.keys(prev).every(id => liveIds.has(id))) return prev;
       return Object.fromEntries(Object.entries(prev).filter(([id]) => liveIds.has(id)));
     });
@@ -456,6 +464,16 @@ export function useEngine(props: EngineProps | undefined) {
           return {...prev, [id]: {...map, [item.handle]: item}};
         });
       }),
+      engine.on('task', task => {
+        setTasksById(prev => {
+          const list = prev[task.channelId];
+          // A channel not opened yet keeps the tasks it is heard of: enough to know one waits on the person.
+          if (!list) return {...prev, [task.channelId]: [task]};
+          const index = list.findIndex(item => item.id === task.id);
+          const next = index >= 0 ? list.map(item => (item.id === task.id ? task : item)) : [...list, task];
+          return {...prev, [task.channelId]: next};
+        });
+      }),
       engine.on('context', ({channelId, context}) => {
         setLiveContexts(map => (sameContext(map[channelId], context) ? map : {...map, [channelId]: context}));
       }),
@@ -493,10 +511,11 @@ export function useEngine(props: EngineProps | undefined) {
     goHome,
     /** Marks a channel's replies read without opening it. */
     markRead(id: string) { call('channels.read', {id}).catch(fail); },
-    send(body: string, images?: ImageAttachment[], channelId?: string) {
+    /** Writes to the lead, or with `threadId` in a task's thread, to its worker. */
+    send(body: string, images?: ImageAttachment[], channelId?: string, threadId?: string) {
       const id = channelId ?? openRef.current;
       if (!id) return;
-      call('send', images?.length ? {channelId: id, body, images} : {channelId: id, body}).then(message => {
+      call('send', {channelId: id, body, ...(images?.length ? {images} : null), ...(threadId ? {threadId} : null)}).then(message => {
         if (id !== openRef.current) return;
         const bucket = inFlightByIdRef.current.get(id);
         if (bucket) bucket.push(message);
@@ -511,10 +530,12 @@ export function useEngine(props: EngineProps | undefined) {
       }, fail);
     },
     readImage(path: string): Promise<string> { return call('images.read', {path}); },
-    stop(channelId?: string) {
+    /** Stops a channel's lead and every task, or with `taskId` only that task. */
+    stop(channelId?: string, taskId?: string) {
       const id = channelId ?? openRef.current;
       if (!id) return;
-      call('stop', {channelId: id}).then(() => {
+      call('stop', taskId ? {channelId: id, taskId} : {channelId: id}).then(() => {
+        if (taskId) return;
         if (id === openRef.current) {
           setActivityById(prev => (prev[id] && Object.keys(prev[id]).length ? {...prev, [id]: EMPTY_ACTIVITY} : prev));
         }
@@ -590,6 +611,8 @@ export function useEngine(props: EngineProps | undefined) {
       });
     },
     compact(id: string) { call('channels.compact', {id}).catch(fail); },
+    /** Replaces what a channel's lead keeps in mind between sessions. */
+    setNotes(id: string, notes: string) { return call('channels.setNotes', {id, notes}).then(() => undefined, cause => { fail(cause); throw cause; }); },
     /** The chat with a model: its newest in `folder`, or a new one there. */
     openDm(seat: Seat, folder?: string | null) {
       const params = {provider: seat.provider, model: seat.model, effort: seat.effort, fast: seat.fast};
@@ -691,6 +714,7 @@ export function useEngine(props: EngineProps | undefined) {
     messagesById,
     loadingById,
     activityById,
+    tasksById,
     error,
     teamError,
     settings,

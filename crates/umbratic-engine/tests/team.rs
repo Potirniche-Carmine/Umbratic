@@ -12,41 +12,74 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use umbratic_engine::engine::Engine;
 
-/// What a stand-in answers, written as the inside of a JSON string.
+/// What a stand-in answers, written as the inside of a JSON string. A lead calls its tools through the engine's
+/// own `--mcp-bridge`, as a real CLI would through its MCP client, and keeps each answer in `tools`.
 const BRAIN: &str = r#"
-match_prompt="$prompt"
+tool() {
+  said=$(printf '%s\n%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"stand-in","version":"1"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
+    | "$UMBRATIC_BRIDGE_BIN" --mcp-bridge | tail -n 1)
+  printf '%s %s\n' "$1" "$said" >> "$UMBRATIC_STAND_IN/tools"
+}
 case "$prompt" in
-  *'Context handoff from earlier in this chat'*|*'Updates from another model while your session was paused'*)
-    match_prompt=$(printf '%s\n' "$prompt" | awk '!seen && $0=="---"{seen=1; buf=""; next} {buf = (buf=="" ? $0 : buf "\n" $0)} END{print buf}') ;;
-esac
-case "$match_prompt" in
-  *'End with `VERDICT: PASS`'*)
-    case "$prompt" in
-      *'completion check round'*) reply='Ran the tests; they pass.\nVERDICT: PASS' ;;
-      *'part_one.txt'*) reply='The tests are missing.\nVERDICT: FAIL' ;;
+  *'Verify a finished task against its request.'*)
+    case "$(cat part_one.txt 2>/dev/null)" in
+      'first try') reply='The tests are missing.\nVERDICT: FAIL' ;;
       *) reply='Ran the tests; they pass.\nVERDICT: PASS' ;;
     esac ;;
-  *'Results from your team:'*'JSON or CSV'*) reply='@worker-1 Use JSON for part five.' ;;
-  *'Results from your team:'*'prod or staging'*) reply='@You We need your call before continuing.\n\nQUESTION: Should part six target prod or staging?\n- Staging (recommended): safe to test first\n- Production: deploy live immediately' ;;
-  *'Results from your team:'*'Steered worker finished'*) reply='@You All finished after steering.' ;;
-  *'Results from your team:'*'Built part five with JSON'*) reply='@You Part five is done with JSON.' ;;
-  *'Results from your team:'*) reply='All done: both parts are verified.' ;;
-  *'While your team was working'*'Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
-  *'sent it back'*) printf '%s\n' 'with tests' > part_one.txt; reply='@You Part one is done, with tests.' ;;
-  *'Task from'*'gated slow task'*) : > "$UMBRATIC_STAND_IN/gated.started"; while [ ! -f "$UMBRATIC_STAND_IN/gated.go" ]; do sleep 0.05; done; reply='Steered worker finished.' ;;
-  *'Task from'*'Use JSON for part five'*) reply='Built part five with JSON.' ;;
-  *'Task from'*'part five'*) reply='QUESTION: Should part five use JSON or CSV?' ;;
-  *'Task from'*'part six'*) reply='QUESTION: Should part six target prod or staging?' ;;
-  *'Task from'*'part one'*) printf '%s\n' 'first try' > part_one.txt; reply='Did part one, first try.' ;;
-  *'Task from'*'part two'*) reply='Did part two.' ;;
-  *'Task from'*'part four'*) echo "error: model gpt-stand-in is overloaded" >&2; exit 1 ;;
-  *'Take your time'*) echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
-  *'Run gated task'*) reply='Starting worker-1.\n\n@worker-1 Do the gated slow task.' ;;
-  *'Ship part four'*) reply='@worker-1 Do part four.' ;;
-  *'Ship part five'*) reply='@worker-1 Do part five.' ;;
-  *'Ship part six'*) reply='@worker-1 Do part six.' ;;
-  *'Ship part seven'*) echo "error: the stand-in lead is overloaded" >&2; exit 1 ;;
-  *'Ship the feature'*) reply='Two parts, one each.\n\n@worker-1 Do part one.\n@worker-2 Do part two.' ;;
+  *'(in #general): Ship the feature'*)
+    tool start_task '{"title":"Part one","prompt":"Do part one.","writes":true}'
+    tool start_task '{"title":"Part one again","prompt":"Do part one again.","writes":true}'
+    tool start_task '{"title":"Part two","prompt":"Do part two.","writes":false}'
+    tool start_task '{"title":"Part three","prompt":"Do part three.","writes":false}'
+    tool start_task '{"title":"Part three","prompt":"Do part three.","writes":false,"worker":"worker-1"}'
+    tool start_task '{"title":"Part three","prompt":"Do part three.","writes":false,"worker":"worker-9"}'
+    tool start_task "{\"title\":\"Part three\",\"prompt\":\"$(printf '%20001s' '' | tr ' ' x)\",\"writes\":false}"
+    tool update_notes "{\"notes\":\"$(printf '%8001s' '' | tr ' ' x)\"}"
+    tool update_notes '{"notes":"Ships the feature in two parts."}'
+    reply='Two parts, one each.' ;;
+  *'(in #general): Ship part four'*) tool start_task '{"title":"Part four","prompt":"Do part four.","writes":true}'; reply='Starting part four.' ;;
+  *'(in #general): Ship part five'*) tool start_task '{"title":"Part five","prompt":"Do part five.","writes":true}'; reply='Starting part five.' ;;
+  *'(in #general): Ship part six'*) tool start_task '{"title":"Part six","prompt":"Do part six.","writes":true}'; reply='Starting part six.' ;;
+  *'(in #general): Ship part seven'*) echo "error: the stand-in lead is overloaded" >&2; exit 1 ;;
+  *'(in #general): Take your time'*)
+    tool start_task '{"title":"Slow","prompt":"Take it slow.","writes":false}'
+    echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
+  *'(in #general): Run gated task'*) tool start_task '{"title":"Gated","prompt":"Do the gated slow task.","writes":false}'; reply='Starting worker-1.' ;;
+  *'(in #general): Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
+  *'(in #general): Start the long task'*) tool start_task '{"title":"Long","prompt":"Take it slow.","writes":false}'; reply='Starting the long task.' ;;
+  *'reply with only NOTHING.'*)
+    reply=NOTHING
+    printf '%s\n' "$prompt" | grep -E "^worker-[0-9]+ (finished|asks about|could not go on with) task [0-9]+ '" > "$UMBRATIC_STAND_IN/heard"
+    while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed "s/.* task \([0-9][0-9]*\) '.*/\1/")
+      case "$line" in
+        *'could not go on with'*) reply='@You worker-1 could not do part four.' ;;
+        *"asks about"*"'Part five'"*) tool message_task "{\"task\":$id,\"body\":\"Use JSON for part five.\"}" ;;
+        *"asks about"*"'Part six'"*) reply='@You We need your call before continuing.\n\nQUESTION: Should part six target prod or staging?\n- Staging (recommended): safe to test first\n- Production: deploy live immediately' ;;
+        *'finished'*)
+          tool finish_task "{\"task\":\"$id\"}"
+          case "$line $said" in
+            *"'Part one'"*'FAIL: reviewer sent'*) tool message_task "{\"task\":\"$id\",\"body\":\"Add the tests the reviewer asked for.\"}" ;;
+            *"'Part one'"*) reply='@You Part one is done, with tests.' ;;
+            *"'Part five'"*) reply='@You Part five is done with JSON.' ;;
+            *"'Part six'"*) reply='@You Part six is on staging.' ;;
+            *"'Gated'"*) reply='@You All finished after steering.' ;;
+          esac ;;
+      esac
+    done < "$UMBRATIC_STAND_IN/heard" ;;
+  *'wrote to you about your task'*'Add the tests'*) printf '%s\n' 'with tests' > part_one.txt; reply='Part one now has tests.' ;;
+  *'wrote to you about your task'*'Use JSON'*) reply='Built part five with JSON.' ;;
+  *'wrote to you about your task'*'Staging, please.'*) reply='Deployed part six to staging.' ;;
+  *'Task:'*'Take it slow.'*) echo $$ > "$UMBRATIC_STAND_IN/long.pid"; sleep 30; reply='Done at last.' ;;
+  *'Task:'*'gated slow task'*) : > "$UMBRATIC_STAND_IN/gated.started"; while [ ! -f "$UMBRATIC_STAND_IN/gated.go" ]; do sleep 0.05; done; reply='Steered worker finished.' ;;
+  *'Task:'*'Do part one.'*) printf '%s\n' 'first try' > part_one.txt; reply='Did part one, first try.' ;;
+  *'Task:'*'Do part two.'*) reply='Did part two.' ;;
+  *'Task:'*'Do part four.'*) echo "error: model gpt-stand-in is overloaded" >&2; exit 1 ;;
+  *'Task:'*'Do part five.'*) reply='QUESTION: Should part five use JSON or CSV?' ;;
+  *'Task:'*'Do part six.'*) reply='QUESTION: Should part six target prod or staging?' ;;
   *) reply='Hello.' ;;
 esac
 "#;
@@ -335,13 +368,36 @@ async fn refresh_extensions(engine: &Arc<Engine>, provider: &str) -> (Value, Val
 /// Sends a message and waits for the team to be done with it. Returns the channel's whole chat.
 async fn request(engine: &Arc<Engine>, channel: &str, body: &str) -> Vec<Value> {
     ask(engine, "send", json!({"channelId": channel, "body": body})).await;
+    settle(engine, channel).await
+}
+
+/// Waits for the lead and every worker to be done. Returns the channel's whole chat.
+async fn settle(engine: &Arc<Engine>, channel: &str) -> Vec<Value> {
     for _ in 0..400 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if ask(engine, "snapshot", json!({})).await["channels"][0]["working"] == false {
             return chat(engine, channel).await;
         }
     }
-    panic!("the team never finished “{body}”");
+    panic!("the team never finished");
+}
+
+/// A task of a channel, as it is now.
+async fn task(engine: &Arc<Engine>, channel: &str, id: &str) -> Value {
+    let opened = ask(engine, "channels.open", json!({"id": channel})).await;
+    opened["tasks"].as_array().unwrap().iter().find(|task| task["id"] == id).cloned().unwrap_or_else(|| panic!("no task {id}"))
+}
+
+/// What the lead's tools answered, in order: each tool's name, whether it refused, and what it said.
+fn tools(state: &Path) -> Vec<(String, bool, String)> {
+    let kept = std::fs::read_to_string(state.join("tools")).unwrap_or_default();
+    kept.lines()
+        .map(|line| {
+            let (name, said) = line.split_once(' ').unwrap();
+            let said: Value = serde_json::from_str(said).unwrap_or_else(|_| panic!("not an answer: {line}"));
+            (name.to_owned(), said["result"]["isError"] == true, said["result"]["content"][0]["text"].as_str().unwrap().to_owned())
+        })
+        .collect()
 }
 
 /// Waits until a CLI has said how much of its limits is used. Returns what it said.
@@ -385,16 +441,20 @@ async fn chat(engine: &Arc<Engine>, channel: &str) -> Vec<Value> {
     ask(engine, "channels.open", json!({"id": channel})).await["messages"].as_array().cloned().unwrap()
 }
 
-/// The verdicts the reviewer gave one agent in a run, in order.
-fn verdicts<'a>(messages: &'a [Value], run: &Value, agent: &str) -> Vec<&'a str> {
-    let reviews = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "review" && message["to"] == json!([agent]));
+/// The verdicts the reviewer gave one task, in order.
+fn verdicts<'a>(messages: &'a [Value], thread: &str) -> Vec<&'a str> {
+    let reviews = messages.iter().filter(|message| message["thread"] == thread && message["kind"] == "review" && message["to"] == json!(["lead"]));
     reviews.map(|review| review["verdict"].as_str().unwrap()).collect()
 }
 
-/// The run's future is large, so it is kept on the heap rather than on the test thread's stack.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
-    Box::pin(whole_run()).await;
+/// The whole run is one long function, whose frame in a debug build is larger than a test thread's stack.
+#[test]
+fn a_team_on_every_cli_takes_a_request_through_workers_and_review() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let run = std::thread::Builder::new().stack_size(16 << 20).spawn(move || runtime.block_on(whole_run())).unwrap();
+    if let Err(panic) = run.join() {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 async fn whole_run() {
@@ -416,6 +476,7 @@ async fn whole_run() {
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     std::env::set_var("HOME", &home);
     std::env::set_var("UMBRATIC_STAND_IN", &state);
+    std::env::set_var("UMBRATIC_BRIDGE_BIN", env!("CARGO_BIN_EXE_umbratic-engine"));
 
     let engine = Engine::start(&data, false).unwrap();
     let mut events = engine.events();
@@ -531,46 +592,101 @@ async fn whole_run() {
     assert_eq!(efforts, ["default", "high", "ultra", "max"]);
     assert_eq!(ask(&engine, "snapshot", json!({})).await["team"], set);
 
-    // One request: the lead says what it is starting and hands out two tasks, and the reviewer checks the finished
+    // One request: the lead answers the person and starts a task for each part in the background, each on a worker
+    // that is free. A writing task in a folder without git works there alone. The reviewer checks the finished
     // change once, sends it back once, and passes it; the answer comes last.
     let messages = request(&engine, &channel, "Ship the feature").await;
-    let run = &messages[0]["runId"];
     let said = |from: &str, kind: &str| messages.iter().filter(|message| message["from"] == from && message["kind"] == kind).collect::<Vec<_>>();
     assert_eq!((messages[0]["from"].as_str(), messages[0]["main"].as_bool()), (Some("user"), Some(true)));
+    let answered = tools(&state);
+    let answered: Vec<(&str, bool, String)> = answered.iter().map(|(name, failed, text)| (name.as_str(), *failed, text.clone())).collect();
+    assert_eq!(
+        answered[..9],
+        [
+            ("start_task", false, "Started task 1 'Part one' on worker-1.".to_owned()),
+            (
+                "start_task",
+                true,
+                format!(
+                    "{} is not a git repository, so one writing task works in it at a time, and task 1 'Part one' is writing there now.",
+                    project.display()
+                )
+            ),
+            ("start_task", false, "Started task 2 'Part two' on worker-2.".to_owned()),
+            ("start_task", true, "Every worker is busy: worker-1 on task 1 'Part one', worker-2 on task 2 'Part two'.".to_owned()),
+            ("start_task", true, "worker-1 is busy with task 1 'Part one'.".to_owned()),
+            ("start_task", true, "There is no worker-9 on this team. Its workers are worker-1, worker-2.".to_owned()),
+            (
+                "start_task",
+                true,
+                "That prompt is 20001 characters, and a task's prompt can be at most 20000: say what the worker needs and let it read the rest."
+                    .to_owned()
+            ),
+            ("update_notes", true, "Notes can be at most 8000 characters, and these are 8001: keep what matters.".to_owned()),
+            ("update_notes", false, "Notes updated.".to_owned()),
+        ]
+    );
     let tasks = said("lead", "task");
     assert_eq!(
-        tasks.iter().map(|task| (&task["to"][0], &task["body"])).collect::<Vec<_>>(),
-        [(&json!("worker-1"), &json!("Do part one.")), (&json!("worker-2"), &json!("Do part two."))]
+        tasks.iter().map(|task| (&task["to"][0], &task["body"], &task["thread"])).collect::<Vec<_>>(),
+        [(&json!("worker-1"), &json!("Do part one."), &json!("1")), (&json!("worker-2"), &json!("Do part two."), &json!("2"))]
     );
-    assert_eq!(said("worker-1", "report").iter().map(|report| &report["body"]).collect::<Vec<_>>(), ["Did part one, first try."]);
+    assert_eq!(
+        said("worker-1", "report").iter().map(|report| &report["body"]).collect::<Vec<_>>(),
+        ["Did part one, first try.", "Part one now has tests."]
+    );
     assert_eq!(said("worker-2", "report").len(), 1);
-    assert!(said("worker-1", "report").iter().all(|report| report["to"] == json!(["lead"]) && report["main"] == false));
-    assert_eq!(verdicts(&messages, run, "lead"), ["fail", "pass"]);
+    assert!(messages.iter().filter(|message| message["from"] != "user" && message["from"] != "lead").all(|message| message["main"] == false));
+    assert!(said("worker-1", "report").iter().all(|report| report["to"] == json!(["lead"]) && report["thread"] == "1"));
+    // The reviewer's first verdict sent the task back: the lead told its worker what to fix, in the task's session.
+    assert_eq!(verdicts(&messages, "1"), ["fail", "pass"]);
+    assert_eq!(verdicts(&messages, "2"), Vec::<&str>::new());
+    let fixes: Vec<&Value> = said("lead", "message").into_iter().filter(|message| message["thread"] == "1").collect();
+    assert_eq!(fixes.iter().map(|message| &message["body"]).collect::<Vec<_>>(), ["Add the tests the reviewer asked for."]);
+    let answered = tools(&state);
+    let finished: Vec<&(String, bool, String)> = answered.iter().filter(|(name, ..)| name == "finish_task").collect();
+    assert!(finished.iter().any(|(_, failed, text)| !failed && text.starts_with("FAIL: reviewer sent task 1 'Part one' back:")), "{finished:?}");
+    assert!(finished.iter().any(|(_, failed, text)| !failed && text.starts_with("PASS: task 1 'Part one' is done.")), "{finished:?}");
+    assert!(finished.iter().any(|(_, failed, text)| !failed && text == "task 2 'Part two' is done."), "{finished:?}");
     let answer = messages.last().unwrap();
     assert_eq!((answer["from"].as_str(), answer["to"][0].as_str(), answer["main"].as_bool()), (Some("lead"), Some("user"), Some(true)));
     assert_eq!(answer["body"], "@You Part one is done, with tests.");
     assert_eq!(std::fs::read_to_string(project.join("part_one.txt")).unwrap(), "with tests\n");
-    // What the lead wrote before its tasks reached the person before the team started.
+    // The person sees what the lead wrote to them, and nothing of the turns it woke for with nothing to say.
     let shown: Vec<&Value> = messages.iter().filter(|message| message["main"] == true).collect();
-    assert_eq!(shown.len(), 3);
-    assert_eq!((shown[1]["from"].as_str(), shown[1]["to"][0].as_str(), shown[1]["body"].as_str()), (Some("lead"), Some("user"), Some("Two parts, one each.")));
-    assert!(shown[1]["seq"].as_i64() < tasks[0]["seq"].as_i64());
-    assert!(messages.iter().all(|message| message["runId"] == *run));
+    assert_eq!(shown.iter().map(|message| message["body"].as_str().unwrap()).collect::<Vec<_>>(), ["Ship the feature", "Two parts, one each.", answer["body"].as_str().unwrap()]);
+    assert!(shown[1]["seq"].as_i64() > tasks[1]["seq"].as_i64());
+    // Each task shows under the lead's reply that started it, with its worker, what it was asked and how it ended.
+    let opened = ask(&engine, "channels.open", json!({"id": channel})).await;
+    let kept = |task: &Value| {
+        (task["id"].clone(), task["handle"].clone(), task["title"].clone(), task["status"].clone(), task["writes"].clone(), task["rootSeq"].clone())
+    };
+    assert_eq!(
+        opened["tasks"].as_array().unwrap().iter().map(kept).collect::<Vec<_>>(),
+        [
+            (json!("1"), json!("worker-1"), json!("Part one"), json!("done"), json!(true), shown[1]["seq"].clone()),
+            (json!("2"), json!("worker-2"), json!("Part two"), json!("done"), json!(false), shown[1]["seq"].clone()),
+        ]
+    );
+    assert_eq!(opened["tasks"][0]["replies"], messages.iter().filter(|message| message["thread"] == "1").count());
+    assert_eq!((&opened["tasks"][0]["request"], &opened["tasks"][0]["author"]["provider"]), (&json!("Do part one."), &json!("codex")));
+    assert_eq!(ask(&engine, "snapshot", json!({})).await["channels"][0]["notes"], "Ships the feature in two parts.");
     assert_eq!(answer["author"], json!({"name": "Antigravity", "role": "lead", "provider": "antigravity", "model": "default"}));
     assert_eq!(said("worker-1", "report")[0]["author"]["provider"], "codex");
     assert_eq!(said("reviewer", "review")[0]["author"]["model"], "haiku");
 
-    // Each CLI got its own headless command line, and continued its agent's session on the agent's next turn.
+    // Each CLI got its own headless command line. The lead and the reviewer only read; a worker goes on in its task's
+    // session when its task is written to, and the reviewer starts afresh on each check.
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     for expected in [
-        "--output-format stream-json --mode auto --sandbox",
         "--conversation agy-",
         "codex exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model gpt-stand-in -c model_reasoning_effort=\"high\" -",
-        "claude -p --output-format stream-json --verbose --permission-prompts none --permission-mode auto\n",
-        "--permission-mode auto --model haiku --effort max --resume claude-",
+        "--model gpt-stand-in -c model_reasoning_effort=\"high\" resume codex-",
+        "claude -p --output-format stream-json --verbose --permission-prompts none --permission-mode plan --model haiku --effort max\n",
     ] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
     }
+    assert!(!calls.contains("--model haiku --effort max --resume"), "the reviewer went on in a session:\n{calls}");
     assert!(!calls.contains("ultra"), "an effort the model does not take reached a CLI:\n{calls}");
 
     // Each CLI's usage limits show as the CLI itself gives them: one says the window that moved as its turn goes,
@@ -596,7 +712,7 @@ async fn whole_run() {
 
     // What the agents were told names no CLI, no model and no effort: they know each other by handle alone.
     let told = std::fs::read_to_string(state.join("prompts")).unwrap().replace(&scratch.path().display().to_string(), "").to_lowercase();
-    assert!(told.contains("you are @lead") && told.contains("you are @worker-2") && told.contains("you are @reviewer"), "{told}");
+    assert!(told.contains("you are lead,") && told.contains("you are worker-2,") && told.contains("you are reviewer,"), "{told}");
     for name in ["claude", "codex", "antigravity", "agy", "grok", "gpt", "haiku", "stand-in", "anthropic", "openai", "google", "gemini", "xai"] {
         assert!(!told.contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
@@ -615,19 +731,19 @@ async fn whole_run() {
 
     // Everything an agent did is kept as its log: each tool it used and what its commands printed, turn after turn,
     // each between the message that set the turn off and the one it ended in. Its answer is the message, not a step.
-    // A file in the channel's folder is told from the folder.
-    let log = |handle: &'static str| {
+    // A file in the channel's folder is told from the folder. A task's turns are kept with the task.
+    let log = |run: &'static str, handle: &'static str| {
         let engine = &engine;
         let asked = json!({"channelId": channel, "runId": run, "handle": handle});
         async move { ask(engine, "steps", asked).await.as_array().cloned().unwrap() }
     };
     let did = |steps: &[Value]| steps.iter().map(|step| format!("{}: {}", step["kind"].as_str().unwrap(), step["body"].as_str().unwrap())).collect::<Vec<_>>();
-    let worker = log("worker-1").await;
-    assert_eq!(did(&worker), ["tool: Running npm test", "output: 3 passing"]);
+    let worker = log("task-1", "worker-1").await;
+    assert_eq!(did(&worker), ["tool: Running npm test", "output: 3 passing"].repeat(2));
     let reports: Vec<i64> = said("worker-1", "report").iter().map(|report| report["seq"].as_i64().unwrap()).collect();
     let after: Vec<i64> = worker.iter().map(|step| step["after"].as_i64().unwrap()).collect();
-    assert!(after[1] < reports[0], "{after:?} around {reports:?}");
-    let reviewer = log("reviewer").await;
+    assert!(after[1] < reports[0] && after[3] < reports[1] && after[2] > reports[0], "{after:?} around {reports:?}");
+    let reviewer = log("task-1", "reviewer").await;
     assert_eq!(did(&reviewer), ["tool: Reading app.ts", "tool: Running cargo test", "output: test result: ok. 3 passed"].repeat(2));
     assert_eq!((&reviewer[0]["detail"], &reviewer[1]["detail"], &worker[0]["detail"]), (&json!("src/app.ts"), &Value::Null, &Value::Null));
     // What one turn did stays together, whatever arrived while it went on: its steps share one place, before the
@@ -639,10 +755,11 @@ async fn whole_run() {
         places.chunks(3).zip(&reviews).all(|(turn, review)| turn.iter().all(|place| *place == turn[0]) && turn[0] < *review),
         "{places:?} before {reviews:?}"
     );
-    assert!(log("lead").await.is_empty());
-    assert_eq!(shown, worker.len() + reviewer.len() + log("worker-2").await.len());
+    assert!(log("task-1", "lead").await.is_empty());
+    let lead_run = messages[0]["runId"].as_str().unwrap().to_owned();
+    assert!(ask(&engine, "steps", json!({"channelId": channel, "runId": lead_run, "handle": "lead"})).await.as_array().unwrap().is_empty());
+    assert_eq!(shown, worker.len() + reviewer.len() + log("task-2", "worker-2").await.len());
     // A channel opens with the last tool each of its agents used, for the list of who is in the chat.
-    let opened = ask(&engine, "channels.open", json!({"id": channel})).await;
     let last: Vec<String> =
         opened["last"].as_array().unwrap().iter().map(|step| format!("{} {}", step["handle"].as_str().unwrap(), step["body"].as_str().unwrap())).collect();
     assert!(!last.iter().any(|step| step.starts_with("lead ")), "{last:?}");
@@ -661,9 +778,10 @@ async fn whole_run() {
     // A team has the workers the person chose, at most eight. The lead, whose session goes on, is told its team
     // changed at its next turn, once.
     let handles = |team: &Value| team["agents"].as_array().unwrap().iter().map(|agent| agent["handle"].clone()).collect::<Vec<_>>();
-    let retold =
-        |roster: &str| std::fs::read_to_string(state.join("prompts")).unwrap().matches(&format!("The team changed. Your team is now: {roster}.")).count();
-    assert_eq!(retold("@worker-1, @reviewer"), 0);
+    let retold = |roster: &str| std::fs::read_to_string(state.join("prompts")).unwrap().matches(&format!("The team changed. {roster}")).count();
+    let one = "Your one worker is worker-1. When you finish a task that changed files, reviewer checks";
+    let two = "Your 2 workers are worker-1, worker-2. When you finish a task that changed files, reviewer checks";
+    assert_eq!(retold(one), 0);
     let with = |workers: usize| {
         let mut team = team.clone();
         team["workers"] = json!(vec![team["workers"][0].clone(); workers]);
@@ -674,54 +792,88 @@ async fn whole_run() {
     assert_eq!(handles(&ask(&engine, "team.set", with(1)).await), ["lead", "worker-1", "reviewer"]);
     request(&engine, &channel, "Hello there").await;
     request(&engine, &channel, "Hello again").await;
-    assert_eq!(retold("@worker-1, @reviewer"), 1);
+    assert_eq!(retold(one), 1);
     assert_eq!(handles(&ask(&engine, "team.set", team.clone()).await), ["lead", "worker-1", "worker-2", "reviewer"]);
 
-    // A worker whose CLI fails shows the person why; the lead hears only that the turn did not finish.
+    // A worker whose CLI fails shows the person why in its task's thread; the lead hears only that the turn failed.
     let messages = request(&engine, &channel, "Ship part four").await;
-    let run = &messages.last().unwrap()["runId"];
-    let failed: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "error").collect();
+    let failed: Vec<&Value> = messages.iter().filter(|message| message["thread"] == "3" && message["kind"] == "error").collect();
     assert_eq!(failed[0]["from"], "worker-1");
     assert!(failed[0]["body"].as_str().unwrap().starts_with("Codex could not run: error: model gpt-stand-in is overloaded"), "{failed:?}");
-    assert_eq!(retold("@worker-1, @worker-2, @reviewer"), 1);
+    assert_eq!(messages.last().unwrap()["body"], "@You worker-1 could not do part four.");
+    assert_eq!(task(&engine, &channel, "3").await["status"], "failed");
+    assert_eq!(retold(two), 1);
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
-    assert!(told.contains("### worker-1 could not do the task\n\nTheir turn could not finish."), "{told}");
+    assert!(told.contains("worker-1 could not go on with task 3 'Part four': its turn failed. You can see why in its thread."), "{told}");
     for name in ["codex", "gpt", "overloaded"] {
         assert!(!told.to_lowercase().contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
 
-    // A worker who is unsure asks the lead. When the lead knows the answer, it gives it to the worker and finishes
-    // without asking the person.
+    // A worker who is unsure asks the lead, and its task waits. When the lead knows the answer, it gives it to the
+    // worker and finishes without asking the person.
+    let mut seen = engine.events();
     let messages = request(&engine, &channel, "Ship part five").await;
-    let run = &messages.last().unwrap()["runId"];
-    let reports: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "report").collect();
+    let thread: Vec<(&str, &str)> = messages
+        .iter()
+        .filter(|message| message["thread"] == "4")
+        .map(|message| (message["from"].as_str().unwrap(), message["body"].as_str().unwrap()))
+        .collect();
     assert_eq!(
-        reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
-        [("lead", "QUESTION: Should part five use JSON or CSV?"), ("lead", "Built part five with JSON.")]
+        thread,
+        [
+            ("lead", "Do part five."),
+            ("worker-1", "QUESTION: Should part five use JSON or CSV?"),
+            ("lead", "Use JSON for part five."),
+            ("worker-1", "Built part five with JSON."),
+        ]
     );
     assert_eq!(messages.last().unwrap()["body"], "@You Part five is done with JSON.");
+    let mut statuses = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        let event: Value = serde_json::from_str(&event).unwrap();
+        if event["event"] == "task" && event["data"]["id"] == "4" && statuses.last() != Some(&event["data"]["status"]) {
+            statuses.push(event["data"]["status"].clone());
+        }
+    }
+    assert_eq!(statuses, ["working", "waiting", "working", "done"]);
+    let told = std::fs::read_to_string(state.join("prompts")).unwrap();
+    assert!(told.contains("lead wrote to you about your task:\n\nUse JSON for part five."), "{told}");
 
-    // When the lead is also unsure after a worker's question, the lead stops and asks the person.
+    // When the lead is also unsure after a worker's question, it asks the person, and the channel waits on them.
+    // The person answers in the task's thread: the worker reads it in its task's session, and the lead hears of it.
     let messages = request(&engine, &channel, "Ship part six").await;
-    let run = &messages.last().unwrap()["runId"];
-    let reports: Vec<&Value> = messages.iter().filter(|message| message["runId"] == *run && message["kind"] == "report").collect();
-    assert_eq!(
-        reports.iter().map(|report| (report["to"][0].as_str().unwrap(), report["body"].as_str().unwrap())).collect::<Vec<_>>(),
-        [("lead", "QUESTION: Should part six target prod or staging?")]
-    );
     assert!(messages.last().unwrap()["body"].as_str().unwrap().contains("QUESTION: Should part six target prod or staging?"));
-
-    // A run that ends in a question waits on the person until they answer it; a failed turn of the lead waits too.
+    assert_eq!(task(&engine, &channel, "5").await["status"], "waiting");
     let waiting = |snapshot: &Value| (snapshot["channels"][0]["waiting"].clone(), snapshot["channels"][0]["repliedAt"].clone());
     assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("question"), messages.last().unwrap()["at"].clone()));
-    ask(&engine, "send", json!({"channelId": channel, "body": "Staging, please."})).await;
+    assert_eq!(
+        engine.call("send", &json!({"channelId": channel, "body": "Hm", "threadId": "9"})).await.unwrap_err(),
+        "There is no task 9 in this channel."
+    );
+    assert_eq!(
+        engine.call("send", &json!({"channelId": channel, "body": "Hm", "threadId": "2"})).await.unwrap_err(),
+        "task 2 'Part two' is over: start a new task for more."
+    );
+    let reply = ask(&engine, "send", json!({"channelId": channel, "body": "Staging, please.", "threadId": "5"})).await;
+    assert_eq!((&reply["thread"], &reply["to"], &reply["main"]), (&json!("5"), &json!(["worker-1"]), &json!(false)));
     assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await).0, Value::Null);
+    let messages = settle(&engine, &channel).await;
+    assert_eq!(messages.last().unwrap()["body"], "@You Part six is on staging.");
+    assert_eq!(task(&engine, &channel, "5").await["status"], "done");
+    let told = std::fs::read_to_string(state.join("prompts")).unwrap();
+    assert!(told.contains("You wrote to you about your task:\n\nStaging, please."), "{told}");
+    assert!(told.contains("You (in the thread of task 5 'Part six'): Staging, please."), "{told}");
+    let calls = std::fs::read_to_string(state.join("calls")).unwrap();
+    assert!(calls.lines().rfind(|line| line.starts_with("codex ")).unwrap().contains(" resume codex-"), "{calls}");
+
+    // A failed turn of the lead waits on the person too.
     let messages = request(&engine, &channel, "Ship part seven").await;
     assert_eq!(messages.last().unwrap()["kind"], "error");
     assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("stopped"), messages.last().unwrap()["at"].clone()));
 
     // The fourth CLI takes its prompt inside an option and writes its answer in pieces; what it wrote after its last
-    // tool is the answer, and its next turn continues its session.
+    // tool is the answer, and its next turn continues its session. A lead on another CLI starts a fresh session,
+    // told the channel's Notes and the conversation so far.
     let on_grok = json!({
         "lead": {"provider": "grok", "model": "grok-stand-in", "effort": "high"},
         "workers": [{"provider": "grok", "model": "default"}],
@@ -736,9 +888,13 @@ async fn whole_run() {
         (answer["body"].as_str(), answer["author"]["name"].as_str(), answer["author"]["provider"].as_str()),
         (Some("Hello."), Some("Grok"), Some("grok"))
     );
+    let told = std::fs::read_to_string(state.join("prompts")).unwrap();
+    let brief = &told[told.rfind("You are lead,").unwrap()..];
+    assert!(brief.contains("Notes:\nShips the feature in two parts.") && brief.contains("The conversation so far:"), "{brief}");
+    assert!(brief.contains("Part six is on staging.") && brief.contains("You (in #general): Hello, team"), "{brief}");
     request(&engine, &channel, "Hello once more").await;
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
-    for expected in ["grok --output-format streaming-json --permission-mode plan --sandbox read-only --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
+    for expected in ["grok --output-format streaming-json --permission-mode plan --sandbox read-only --allow MCPTool(umbratic__*) --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
     }
     assert_eq!(limits(&engine, 3).await, json!([{"minutes": 10080, "used": 88.5, "resetsAt": 1900000000}]));
@@ -753,33 +909,30 @@ async fn whole_run() {
     assert_eq!(providers[3]["planLink"], "https://grok.com/?_s=billing");
     ask(&engine, "team.set", team.clone()).await;
 
-    // Stopping a team ends its CLI and says so in the chat.
+    // Stopping a team ends its lead's CLI and its workers', stops its open tasks and says so in the chat.
     ask(&engine, "send", json!({"channelId": channel, "body": "Take your time"})).await;
-    let slow = state.join("slow.pid");
+    let (slow, long) = (state.join("slow.pid"), state.join("long.pid"));
     for _ in 0..100 {
-        if slow.exists() {
+        if slow.exists() && long.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let process: i32 = std::fs::read_to_string(&slow).expect("the slow turn started").trim().parse().unwrap();
-    assert!(alive(process));
+    let worker: i32 = std::fs::read_to_string(&long).expect("the slow task started").trim().parse().unwrap();
+    assert!(alive(process) && alive(worker));
     ask(&engine, "stop", json!({"channelId": channel})).await;
     let messages = chat(&engine, &channel).await;
     assert_eq!(
         (messages.last().unwrap()["kind"].as_str(), messages.last().unwrap()["body"].as_str()),
         (Some("error"), Some("Stopped before the team finished."))
     );
+    assert_eq!(task(&engine, &channel, "6").await["status"], "stopped");
     // The person stopped it themselves, so it waits on nobody.
     let snapshot = ask(&engine, "snapshot", json!({})).await;
     assert_eq!((&snapshot["channels"][0]["working"], &snapshot["channels"][0]["waiting"]), (&json!(false), &Value::Null));
-    for _ in 0..40 {
-        if !alive(process) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(!alive(process), "the stopped turn's CLI is still running");
+    gone(process).await;
+    gone(worker).await;
 
     // Writing while workers are running wakes the lead immediately without waiting for the workers to finish,
     // and the workers still complete and report back afterwards.
@@ -793,8 +946,14 @@ async fn whole_run() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(gated_started.exists(), "gated worker did not start");
-    ask(&engine, "send", json!({"channelId": channel, "body": "Steer check"})).await;
+    for _ in 0..100 {
+        if chat(&engine, &channel).await.iter().any(|m| m["body"].as_str() == Some("Starting worker-1.")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let mut steered = false;
+    ask(&engine, "send", json!({"channelId": channel, "body": "Steer check"})).await;
     for _ in 0..100 {
         let msgs = chat(&engine, &channel).await;
         if msgs.iter().any(|m| m["body"].as_str() == Some("@You Heard you while worker-1 is still running.")) {
@@ -806,14 +965,27 @@ async fn whole_run() {
     assert!(steered, "lead did not answer steering message while worker was still running");
     assert_eq!(ask(&engine, "snapshot", json!({})).await["channels"][0]["working"], json!(true));
     std::fs::write(&gated_go, "go").unwrap();
+    let messages = settle(&engine, &channel).await;
+    assert_eq!(messages.last().unwrap()["body"].as_str(), Some("@You All finished after steering."));
+
+    // The person stops one task: its worker's CLI ends, and the lead hears it.
+    std::fs::remove_file(&long).unwrap();
+    ask(&engine, "send", json!({"channelId": channel, "body": "Start the long task"})).await;
     for _ in 0..100 {
-        if ask(&engine, "snapshot", json!({})).await["channels"][0]["working"] == json!(false) {
+        if long.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let messages = chat(&engine, &channel).await;
-    assert_eq!(messages.last().unwrap()["body"].as_str(), Some("@You All finished after steering."));
+    let worker: i32 = std::fs::read_to_string(&long).expect("the long task started").trim().parse().unwrap();
+    assert_eq!(engine.call("stop", &json!({"channelId": channel, "taskId": "99"})).await.unwrap_err(), "There is no task 99 in this channel.");
+    ask(&engine, "stop", json!({"channelId": channel, "taskId": "8"})).await;
+    gone(worker).await;
+    let messages = settle(&engine, &channel).await;
+    assert_eq!(task(&engine, &channel, "8").await["status"], "stopped");
+    assert_ne!(messages.last().unwrap()["body"], "Stopped before the team finished.");
+    let told = std::fs::read_to_string(state.join("prompts")).unwrap();
+    assert!(told.contains("You stopped task 8 'Long'."), "{told}");
 
     // A CLI's plugins, connectors and skills are its own: its own commands list and change them, for the person
     // and not for a folder. Which plugins there are is what its marketplaces say. An initial non-refresh ask lists
@@ -960,6 +1132,17 @@ async fn whole_run() {
 fn alive(process: i32) -> bool {
     // A stopped process that nobody has waited for yet still answers a signal; its state says it is gone.
     std::fs::read_to_string(format!("/proc/{process}/stat")).map(|stat| !stat.contains(") Z ")).unwrap_or_else(|_| unsafe { libc::kill(process, 0) == 0 })
+}
+
+/// Waits for a process to end.
+async fn gone(process: i32) {
+    for _ in 0..40 {
+        if !alive(process) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the stopped CLI {process} is still running");
 }
 
 fn only_holds(folder: &Path, names: &[&str]) -> bool {

@@ -123,7 +123,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
             )
             .unwrap();
         let mut ins_sess = tx
-            .prepare("insert into sessions (channel_id, handle, provider, session, roster, last_seq) values (?1, ?2, ?3, ?4, ?5, ?6)")
+            .prepare("insert into sessions (channel_id, handle, provider, session, roster, model) values (?1, ?2, ?3, ?4, ?5, ?6)")
             .unwrap();
         let mut ins_step = tx
             .prepare(
@@ -225,10 +225,10 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
 
                 // 2 sessions per channel (lead + worker-1)
                 ins_sess
-                    .execute(rusqlite::params![wid, LEAD, "claude", format!("sess-lead-{idx}"), "roster", 400])
+                    .execute(rusqlite::params![wid, LEAD, "claude", format!("sess-lead-{idx}"), "roster", "opus"])
                     .unwrap();
                 ins_sess
-                    .execute(rusqlite::params![wid, "worker-1", "antigravity", format!("sess-w1-{idx}"), "roster", 395])
+                    .execute(rusqlite::params![wid, "worker-1", "antigravity", format!("sess-w1-{idx}"), "roster", "gemini"])
                     .unwrap();
 
                 // 1,600 steps per channel: 20 runs × 4 handles × 20 steps (mix of tool, output, text)
@@ -329,6 +329,7 @@ fn bench_database() {
                 images: vec![],
                 verdict: None,
                 author: None,
+                thread: None,
             })
             .unwrap();
         let _ = store.snapshot_data(SETTINGS_KEY, CURRENT_KEY).unwrap();
@@ -359,6 +360,7 @@ fn bench_database() {
                 images: vec![],
                 verdict: None,
                 author: Some(lead_author.clone()),
+                thread: None,
             })
             .unwrap();
         let _ = store.snapshot_data(SETTINGS_KEY, CURRENT_KEY).unwrap();
