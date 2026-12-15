@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {basename, dirname, join} from 'node:path';
 import test from 'node:test';
 import {distributionRepository, localTargets, packageDirectory, parseArgs, release} from '../../scripts/release/local-release.mjs';
-import {packageNames, releaseAssetNames} from '../../scripts/release/release.mjs';
+import {packageNames, releaseAssetNames, targets} from '../../scripts/release/release.mjs';
 import {checkVersion, repositoryRoot} from '../../scripts/release/version.mjs';
 
 const commit = 'c'.repeat(40);
@@ -31,7 +31,7 @@ function fixture(t) {
   mkdirSync(join(root, 'docs/releases'), {recursive: true});
   writeFileSync(join(root, `docs/releases/${version}.md`), `Umbratic ${version}\n`);
   const state = {
-    root, version, tag, release: null, dirty: '', commit, branch: 'main', pushed: true,
+    root, version, tag, release: null, dirty: '', commit, branch: 'main', pushed: true, tagCommit: null, tagOnMain: true,
     builds: [], packaged: [], verified: [], writes: [], logs: [], signing: [], profiles: new Set(['Umbratic']), windowsSignOk: true, created: null,
     identities: `  1) ${'A'.repeat(40)} "Developer ID Application: Fixture (TEAM123456)"\n     1 valid identities found\n`,
   };
@@ -47,7 +47,16 @@ function fixture(t) {
     if (program === 'git') {
       if (args[0] === 'status') return state.dirty;
       if (args[0] === 'branch' && args[1] === '--show-current') return `${state.branch}\n`;
-      if (args[0] === 'branch' && args[1] === '--remotes') { assert.equal(args.at(-1), state.commit); return state.pushed ? '  origin/main\n' : ''; }
+      if (args[0] === 'branch' && args[1] === '--remotes') {
+        assert.equal(args[3], state.commit);
+        if (args.includes('--list')) { assert.deepEqual(args.slice(5), ['origin/main', `origin/release/${version}`]); return state.tagOnMain ? '  origin/main\n' : ''; }
+        return state.pushed ? '  origin/main\n' : '';
+      }
+      if (args[0] === 'rev-parse' && args[1] === '--verify') {
+        assert.deepEqual(args, ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}^{commit}`]);
+        if (!state.tagCommit) throw new Error('git rev-parse failed.');
+        return `${state.tagCommit}\n`;
+      }
       assert.deepEqual(args, ['rev-parse', 'HEAD']);
       return `${state.commit}\n`;
     }
@@ -113,6 +122,7 @@ function fixture(t) {
     state.verified.push(basename(args[1]));
     return '';
   };
+  state.write = write;
   state.go = (options = {}, system = 'darwin', extra = {}) => release({version, ...options}, {root, run, platform: system, env: {}, log: line => state.logs.push(line), ...extra});
   state.run = run;
   return state;
@@ -121,7 +131,9 @@ function fixture(t) {
 test('arguments and platform targets', () => {
   assert.deepEqual(parseArgs(['1.2.3', '--publish', '--unsigned', '--arch', 'x64']), {version: '1.2.3', publish: true, unsigned: true, architecture: 'x64'});
   assert.deepEqual(parseArgs(['1.2.3', '--rebuild']), {version: '1.2.3', rebuild: true});
-  for (const args of [[], ['v1.2.3'], ['1.2.3', '1.2.4'], ['1.2.3', '--arch', 'x86'], ['1.2.3', '--force'], ['1.2.3', '--publish', '--no-upload'], ['1.2.3', '--skip-build', '--rebuild']])
+  assert.deepEqual(parseArgs(['1.2.3', '--prebuilt', '--publish']), {version: '1.2.3', prebuilt: true, publish: true});
+  for (const args of [[], ['v1.2.3'], ['1.2.3', '1.2.4'], ['1.2.3', '--arch', 'x86'], ['1.2.3', '--force'], ['1.2.3', '--publish', '--no-upload'], ['1.2.3', '--skip-build', '--rebuild'],
+    ['1.2.3', '--prebuilt', '--arch', 'x64'], ['1.2.3', '--prebuilt', '--skip-build'], ['1.2.3', '--prebuilt', '--rebuild'], ['1.2.3', '--prebuilt', '--unsigned']])
     assert.throws(() => parseArgs(args));
   assert.deepEqual(localTargets('darwin'), ['macos-arm64', 'macos-x64']);
   assert.deepEqual(localTargets('darwin', 'x64'), ['macos-x64']);
@@ -196,6 +208,39 @@ test('a commit GitHub does not have yet is not released', async t => {
   state.pushed = false;
   await assert.rejects(() => state.go(), /Push main first/);
   assert.equal(state.release, null);
+});
+
+test('a detached checkout is released only at the version tag, on main or release/VERSION', async t => {
+  const state = fixture(t);
+  state.branch = '';
+  const refused = /or from the v\d+\.\d+\.\d+ tag on one of them, not a detached checkout/;
+  await assert.rejects(() => state.go({noUpload: true}), refused);
+  state.tagCommit = 'e'.repeat(40);
+  await assert.rejects(() => state.go({noUpload: true}), refused);
+  state.tagCommit = commit; state.tagOnMain = false;
+  await assert.rejects(() => state.go({noUpload: true}), refused);
+  assert.equal(state.builds.length, 0);
+  state.tagOnMain = true;
+  await state.go({noUpload: true, architecture: 'arm64'});
+  assert.equal(state.builds.length, 1);
+});
+
+test('--prebuilt uploads all 8 files built by the release workflow to one draft, building nothing', async t => {
+  const state = fixture(t);
+  state.branch = ''; state.tagCommit = commit;
+  for (const target of targets) state.write(target);
+  const dmg = join(packageDirectory(state.root, 'macos-x64'), 'Umbratic-macos-x64.dmg');
+  rmSync(dmg);
+  await assert.rejects(() => state.go({prebuilt: true}, 'linux'), /Missing package: .*Umbratic-macos-x64\.dmg/);
+  assert.deepEqual(state.writes, []);
+  state.write('macos-x64');
+  const result = await state.go({prebuilt: true}, 'linux');
+  assert.equal(result.published, false);
+  assert.deepEqual(result.missing, []);
+  assert.deepEqual(state.release.assets.map(asset => asset.name).sort(), [...releaseAssetNames].sort());
+  assert.match(state.release.body, new RegExp(`<!-- umbratic-source: ${commit} -->`));
+  assert.deepEqual([state.builds, state.packaged, state.signing], [[], [], []]);
+  assert.equal((await state.go({prebuilt: true, publish: true}, 'linux')).published, true);
 });
 
 test('--no-upload never contacts GitHub on macOS or Windows', async t => {

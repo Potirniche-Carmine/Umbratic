@@ -1,0 +1,266 @@
+# Builds, signs and checks Umbratic for macOS and Windows (arm64 and x64 each), then puts all 8 files on the
+# draft release of the pushed tag; publish the draft on the Releases page (README.md, "Releasing"). Run it by
+# hand ("Run workflow") for an unsigned trial build: its packages stay in the run's artifacts.
+#
+# One-time setup. Nothing secret is in the repository: Windows signs in to Azure through GitHub's OIDC token,
+# and the Mac certificate and notary key are secrets of the "release" environment, which only v* tags (and
+# trial builds from main) can use.
+#
+# 1. GitHub: https://github.com/Potirniche-Carmine/Umbratic/settings/environments → "release" (or New
+#    environment "release") → Deployment branches and tags → Selected branches and tags → add a Tag rule "v*"
+#    and a Branch rule "main".
+#
+# 2. Azure (Windows signing):
+#    a. https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade → New registration,
+#       name "Umbratic GitHub release" → Register. Copy its Application (client) ID and Directory (tenant) ID.
+#    b. In it: Certificates & secrets → Federated credentials → Add credential → scenario "GitHub Actions
+#       deploying Azure resources"; Organization Potirniche-Carmine, Repository Umbratic, Entity type
+#       Environment, environment name release; Name umbratic-release → Add.
+#    c. https://portal.azure.com/#@/resource/subscriptions/36aaaf05-877f-4d84-8bbc-8639e76711d4/resourceGroups/Relua/providers/Microsoft.CodeSigning/codeSigningAccounts/Relua/users
+#       → Access control (IAM) → Add → Add role assignment → "Artifact Signing Certificate Profile Signer" →
+#       Next → Select members → "Umbratic GitHub release" → Review + assign.
+#    d. In the GitHub "release" environment, add the environment variables AZURE_CLIENT_ID (a's client ID),
+#       AZURE_TENANT_ID (a's tenant ID) and AZURE_SUBSCRIPTION_ID (36aaaf05-877f-4d84-8bbc-8639e76711d4).
+#
+# 3. Apple (Mac signing and notarization), on the Mac with `gh auth login` done:
+#    a. Keychain Access → login → My Certificates → right-click "Developer ID Application: …" → Export →
+#       Personal Information Exchange (.p12) → ~/Desktop/umbratic-developer-id.p12, with a password. Then:
+#         base64 -i ~/Desktop/umbratic-developer-id.p12 | gh secret set MACOS_CERTIFICATE_P12 --env release --repo Potirniche-Carmine/Umbratic
+#         gh secret set MACOS_CERTIFICATE_PASSWORD --env release --repo Potirniche-Carmine/Umbratic   # asks for it
+#         rm ~/Desktop/umbratic-developer-id.p12
+#    b. https://appstoreconnect.apple.com/access/integrations/api → Team Keys → + → name "Umbratic GitHub
+#       release", access Developer → Generate → Download (only once). Note its Key ID and the Issuer ID. Then:
+#         gh secret set APPLE_API_KEY_P8 --env release --repo Potirniche-Carmine/Umbratic < ~/Downloads/AuthKey_KEYID.p8
+#         gh secret set APPLE_API_KEY_ID --env release --repo Potirniche-Carmine/Umbratic --body KEYID
+#         gh secret set APPLE_API_ISSUER_ID --env release --repo Potirniche-Carmine/Umbratic --body ISSUERID
+#       Keep the .p8 in a password manager and delete it from Downloads.
+#
+# A tag run missing any of these stops within a minute and names what is missing.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  # Only a pushed tag signs, notarizes and releases.
+  SIGNED: ${{ github.event_name == 'push' }}
+
+jobs:
+  check:
+    name: Check the version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Check the tag, the version and the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          node scripts/ci/check-version.mjs
+          [[ -n "$RELEASE_TAG" ]] || exit 0
+          version="${RELEASE_TAG#v}"
+          [[ -s "docs/releases/$version.md" ]] || { echo "::error::Write the release notes in docs/releases/$version.md first."; exit 1; }
+          [[ -n "$(git branch --remotes --contains HEAD --list origin/main "origin/release/$version")" ]] \
+            || { echo "::error::$RELEASE_TAG is not on main or release/$version."; exit 1; }
+          if [[ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+            echo "::error::$RELEASE_TAG is already published. Published versions are never replaced; release a new version."
+            exit 1
+          fi
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    needs: check
+    runs-on: macos-26
+    environment: release
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    steps:
+      - name: Check the signing secrets
+        if: env.SIGNED == 'true'
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          for name in MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
+            [[ -n "${!name}" ]] || { echo "::error::The release environment has no $name secret. See the top of .github/workflows/release.yml."; exit 1; }
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      # The image's Xcode, Ruby and CocoaPods serve the build as they are.
+      - name: Install dependencies
+        run: |
+          rustup toolchain install
+          bash scripts/bootstrap-macos.sh
+      - name: Build
+        env:
+          UMBRATIC_BUILD_ARCH: ${{ matrix.arch }}
+          UMBRATIC_RELEASE: '1'
+          # The checks run once, with the arm64 build.
+          UMBRATIC_SKIP_TESTS: ${{ matrix.arch == 'x64' && '1' || '0' }}
+        run: bash scripts/build-macos.sh
+      - name: Load the Developer ID certificate and the notary key
+        if: env.SIGNED == 'true'
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -f pkcs12 -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -d user -s "$keychain"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/notary-key.p8"
+          xcrun notarytool store-credentials Umbratic --key "$RUNNER_TEMP/notary-key.p8" --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER_ID" --keychain "$keychain"
+          rm -f "$RUNNER_TEMP/notary-key.p8"
+          identity="$(security find-identity -v -p codesigning "$keychain" | sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "Developer ID Application: .*"$/\1/p')"
+          [[ -n "$identity" && "$(wc -l <<< "$identity")" -eq 1 ]] \
+            || { echo "::error::MACOS_CERTIFICATE_P12 must hold exactly one Developer ID Application certificate with its private key."; exit 1; }
+          echo "UMBRATIC_MACOS_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "UMBRATIC_NOTARY_PROFILE=Umbratic" >> "$GITHUB_ENV"
+      - name: Package (signs, notarizes and staples when releasing)
+        env:
+          UMBRATIC_PACKAGE_ARCH: ${{ matrix.arch }}
+        run: bash scripts/package-macos.sh
+      - name: Check the installer and the update archive
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: bash scripts/ci/verify-macos-install.sh "dist/packages/Umbratic-macos-$ARCH.dmg" "dist/packages/Umbratic-macos-$ARCH.tar.gz" "$RUNNER_TEMP/verify-$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-macos-${{ matrix.arch }}
+          path: dist/packages/Umbratic-macos-${{ matrix.arch }}.*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove the signing keychain
+        if: always() && env.SIGNED == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+  windows:
+    name: Windows ${{ matrix.arch }}
+    needs: check
+    # Windows Server 2022 keeps Visual Studio 2022, which the build requires.
+    runs-on: windows-2022
+    environment: release
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Check the Azure settings
+        if: env.SIGNED == 'true'
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          foreach ($name in 'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID') {
+            if (-not [Environment]::GetEnvironmentVariable($name)) { Write-Output "::error::The release environment has no $name variable. See the top of .github/workflows/release.yml."; exit 1 }
+          }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      # The image's Visual Studio 2022, Windows SDK, Inno Setup, Azure CLI and .NET serve the build as they are.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - name: Build
+        env:
+          ARCH: ${{ matrix.arch }}
+          UMBRATIC_RELEASE: '1'
+        run: |
+          # The checks run once, with the x64 build.
+          $checks = @{ SkipTests = ($env:ARCH -eq 'arm64') }
+          .\scripts\windows\build.ps1 -Architecture $env:ARCH @checks
+      # Signing comes right after the sign-in: GitHub's sign-in token lasts minutes, so the signing token is
+      # fetched at once and the Azure CLI hands that out for the rest of the job.
+      - name: Sign in to Azure
+        if: env.SIGNED == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Fetch the signing token
+        if: env.SIGNED == 'true'
+        run: az account get-access-token --resource https://codesigning.azure.net --output none
+      - name: Package (signs when releasing)
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $sign = @{ Sign = ($env:SIGNED -eq 'true') }
+          .\scripts\windows\package.ps1 -Architecture $env:ARCH @sign
+          .\scripts\windows\setup.ps1 -Architecture $env:ARCH @sign
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-windows-${{ matrix.arch }}
+          path: dist/packages/Umbratic-windows-${{ matrix.arch }}*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Add to the draft release
+    needs: [macos, windows]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist/packages
+      - name: Upload all 8 files to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npm run release -- "${GITHUB_REF_NAME#v}" --prebuilt

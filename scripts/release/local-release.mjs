@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {packageNames, releaseAssetNames} from './release.mjs';
+import {packageNames, releaseAssetNames, targets as releaseTargets} from './release.mjs';
 import {checkVersion, repositoryRoot, validateVersion} from './version.mjs';
 
 // Releases are GitHub Releases of the source repository itself, tagged vX.Y.Z.
@@ -14,21 +14,24 @@ const defaultNotaryProfile = 'Umbratic';
 const fallbackNotaryProfiles = ['Umbratic', 'Relua'];
 const sourceMarker = /<!-- umbratic-source: ([a-f0-9]{40}) -->/;
 
-export const help = `Usage: npm run release -- VERSION [--arch arm64|x64] [--skip-build] [--rebuild] [--no-upload] [--unsigned] [--publish]
+export const help = `Usage: npm run release -- VERSION [--arch arm64|x64] [--skip-build] [--rebuild] [--no-upload] [--unsigned] [--prebuilt] [--publish]
 
 Builds Umbratic for both CPU types of this computer's system (macOS or Windows), checks each
 package, and adds the installers and update archives to the draft release vVERSION in
 ${distributionRepository}. Run it on the Mac and on the Windows PC, in either order, from the
-same commit. The draft stays private until you pass --publish.
+same commit. The draft stays private until you pass --publish. Pushing the tag vVERSION does all
+of this on GitHub instead (.github/workflows/release.yml; see "Releasing" in README.md).
 
 VERSION must be the app's current version. Change it first with: npm run version:prepare -- VERSION
-Run it from a clean checkout of main or release/VERSION, with the commit pushed, and with the
-release notes in docs/releases/VERSION.md.
+Run it from a clean checkout of main or release/VERSION (or of the tag vVERSION on one of them),
+with the commit pushed, and with the release notes in docs/releases/VERSION.md.
 --arch        build and upload one CPU type only
 --skip-build  upload the packages this command already built for this version and commit
 --rebuild     rebuild packages even if they were already built for this version and commit
 --no-upload   build and check the packages without contacting GitHub
 --unsigned    build development packages without signing or notarization
+--prebuilt    build nothing: upload all ${releaseAssetNames.length} files already in dist/packages, built elsewhere
+              (the release workflow's last step)
 --publish     make the draft public once all ${releaseAssetNames.length} files are present
 
 Mac packages are signed with the Developer ID Application certificate in your keychain and
@@ -43,7 +46,7 @@ export function parseArgs(args) {
   const options = {};
   for (let index = 0; index < args.length; index++) {
     const value = args[index];
-    const flag = {'--publish': 'publish', '--skip-build': 'skipBuild', '--rebuild': 'rebuild', '--no-upload': 'noUpload', '--unsigned': 'unsigned'}[value];
+    const flag = {'--publish': 'publish', '--skip-build': 'skipBuild', '--rebuild': 'rebuild', '--no-upload': 'noUpload', '--unsigned': 'unsigned', '--prebuilt': 'prebuilt'}[value];
     if (flag) { assert.ok(!options[flag], `Repeated option: ${value}`); options[flag] = true; }
     else if (value === '--arch') {
       assert.ok(!options.architecture && architectures.includes(args[++index]), 'Use --arch arm64 or --arch x64, once.');
@@ -57,6 +60,7 @@ export function parseArgs(args) {
   assert.ok(options.version, 'Provide the version to release, such as 1.2.3.');
   assert.ok(!(options.publish && options.noUpload), '--publish cannot be combined with --no-upload.');
   assert.ok(!(options.skipBuild && options.rebuild), '--skip-build cannot be combined with --rebuild.');
+  assert.ok(!options.prebuilt || !['architecture', 'skipBuild', 'rebuild', 'unsigned'].some(key => options[key]), '--prebuilt uploads every system\'s signed packages; it takes no --arch, --skip-build, --rebuild or --unsigned.');
   return options;
 }
 
@@ -161,16 +165,23 @@ export async function release(options, dependencies = {}) {
   const root = dependencies.root ?? repositoryRoot, run = dependencies.run ?? execute, log = dependencies.log ?? console.log;
   const runAsync = dependencies.runAsync ?? (dependencies.run ? async (...args) => dependencies.run(...args) : executeAsync);
   const platform = dependencies.platform ?? process.platform;
-  const targets = localTargets(platform, options.architecture);
+  const targets = options.prebuilt ? releaseTargets : localTargets(platform, options.architecture);
   const current = checkVersion(root), tag = `v${options.version}`;
   assert.equal(options.version, current, `The app is at version ${current}. To change it, run: npm run version:prepare -- ${options.version}`);
   const notesFile = join(root, `docs/releases/${options.version}.md`);
   assert.ok(existsSync(notesFile) && readFileSync(notesFile, 'utf8').trim(), `Write the release notes in docs/releases/${options.version}.md first.`);
   const git = args => run('git', args, {cwd: root, capture: true}).trim();
   assert.equal(git(['status', '--porcelain']), '', 'Commit your changes (or remove untracked files) before releasing.');
-  const branch = git(['branch', '--show-current']);
-  assert.ok(branch === 'main' || branch === `release/${options.version}`, `Release from main or release/${options.version}, not ${branch || 'a detached checkout'}.`);
-  const commit = git(['rev-parse', 'HEAD']);
+  const branch = git(['branch', '--show-current']), commit = git(['rev-parse', 'HEAD']);
+  const branches = ['main', `release/${options.version}`];
+  // The release workflow checks out the tag itself, which main or release/VERSION on GitHub must hold.
+  const tagged = () => {
+    try { return git(['rev-parse', '--verify', '--quiet', `refs/tags/${tag}^{commit}`]) === commit; }
+    catch { return false; }
+  };
+  const onReleaseBranch = () => git(['branch', '--remotes', '--contains', commit, '--list', ...branches.map(name => `origin/${name}`)]) !== '';
+  assert.ok(branches.includes(branch) || (!branch && tagged() && onReleaseBranch()),
+    `Release from main or release/${options.version}, or from the ${tag} tag on one of them, not ${branch || 'a detached checkout'}.`);
   const gh = args => run('gh', [...args, '--repo', distributionRepository], {cwd: root, capture: true});
   const draft = () => {
     let text;
@@ -189,7 +200,7 @@ export async function release(options, dependencies = {}) {
   const stamp = target => join(root, '.build/release-stamps', `${target}.json`);
   const identity = JSON.stringify({version: options.version, commit, signed});
   const toBuild = [];
-  for (const target of targets) {
+  for (const target of options.prebuilt ? [] : targets) {
     if (options.skipBuild) {
       assert.ok(existsSync(stamp(target)) && readFileSync(stamp(target), 'utf8') === identity, `No ${signed ? 'signed ' : ''}${target} package was built for ${tag} at this commit. Run again without --skip-build.`);
     } else if (!options.rebuild && hasMatchingPackage(root, target, stamp(target), identity)) {
@@ -276,7 +287,8 @@ export async function release(options, dependencies = {}) {
       return {tag, commit, packages, uploaded: true, published: true, missing, url};
     }
     log(`Draft ${tag}: ${existing.url}`);
-    log(missing.length ? `Still needed: ${missing.join(', ')}` : `All ${releaseAssetNames.length} files are present. Review the draft, then publish with: npm run release -- ${options.version} --skip-build --publish`);
+    const publishWith = options.prebuilt ? 'its Publish release button' : `npm run release -- ${options.version} --skip-build --publish`;
+    log(missing.length ? `Still needed: ${missing.join(', ')}` : `All ${releaseAssetNames.length} files are present. Review the draft, then publish with ${publishWith}.`);
     return {tag, commit, packages, uploaded: true, published: false, missing, url: existing.url};
   } finally {
     rmSync(staging, {recursive: true, force: true});
