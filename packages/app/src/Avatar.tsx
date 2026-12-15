@@ -88,6 +88,7 @@ const faces: Record<ProviderId, {background: string; mark?: string; border: bool
   codex: {background: brandColors.badgeLight, border: true, scale: 0.72},
   antigravity: {background: brandColors.badgeLight, border: true, scale: 0.62},
   grok: {background: brandColors.badgeDark, mark: brandColors.onBrand, border: true, scale: 0.66},
+  opencode: {background: brandColors.badgeDark, mark: brandColors.onBrand, border: true, scale: 0.6},
 };
 
 /** Who wrote something: the person (`provider` absent, showing initials when named) or an agent of a provider. */

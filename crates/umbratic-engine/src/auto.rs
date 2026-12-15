@@ -4,6 +4,10 @@
 //! default when it marks one, so the interface can name it, and otherwise none at all, so the CLI picks. Which CLI
 //! is chosen by how much room each has under its usage limits: the lead on the first CLI with room, the workers
 //! spread across the CLIs with the most, and the reviewer on another CLI than theirs. No model is named here.
+//!
+//! Auto never seats OpenCode: its models are whatever the person set up in it, so it has no default of its own to
+//! sit on, and it reports no usage limits to weigh room by. It is in none of the orders below; a seat the person
+//! pins to it, and a direct message with it, run on it as any other.
 
 use crate::model::ProviderId::{Antigravity, Claude, Codex, Grok};
 use crate::model::{Limit, Model, ProviderId, Seat, Seating, TeamSetup, DEFAULT};
@@ -57,7 +61,7 @@ fn first<'a>(order: &[ProviderId], connected: &[Connected<'a>], keeps: impl Fn(&
 
 /// The CLIs with room, the most room first; ties in the workers' order.
 fn spread<'a>(connected: &[Connected<'a>]) -> Vec<Connected<'a>> {
-    let mut usable: Vec<Connected> = connected.iter().filter(|connected| connected.usable()).copied().collect();
+    let mut usable: Vec<Connected> = connected.iter().filter(|connected| connected.usable() && WORKERS.contains(&connected.id)).copied().collect();
     let rank = |id: ProviderId| WORKERS.iter().position(|each| *each == id).unwrap_or(WORKERS.len());
     usable.sort_by(|a, b| b.headroom().total_cmp(&a.headroom()).then(rank(a.id).cmp(&rank(b.id))));
     usable
@@ -195,6 +199,24 @@ mod tests {
         // Work moved off a CLI goes to the one of the others with the most room.
         assert_eq!(elsewhere(&all, Codex).map(|seat| on(&seat)).as_deref(), Some("grok f default"));
         assert_eq!(elsewhere(&none_left, Claude), None);
+    }
+
+    /// OpenCode is never on an Auto seat, however much room it seems to have: only a seat pinned to it is.
+    #[test]
+    fn auto_never_seats_opencode() {
+        let (open, codex) = (models(&["ollama/qwen3-coder"], None), models(&["c"], None));
+        let (none, busy) = (Vec::new(), used(90.0));
+        let only = [Connected { id: ProviderId::OpenCode, models: &open, limits: &none, exhausted: false }];
+        let auto = TeamSetup { workers: vec![None, None], review: true, ..TeamSetup::default() };
+        let team = seated(&auto, &only);
+        assert_eq!(seats(&team), ("claude default default".into(), vec!["claude default default".into(); 2], Some("claude default default".into())));
+        let both = [only[0], Connected { id: Codex, models: &codex, limits: &busy, exhausted: false }];
+        let team = seated(&auto, &both);
+        assert_eq!(seats(&team), ("codex default default".into(), vec!["codex default default".into(); 2], Some("codex default default".into())));
+        assert_eq!(elsewhere(&both, Codex), None);
+        let pinned = Seat { provider: ProviderId::OpenCode, model: "ollama/qwen3-coder".into(), effort: DEFAULT.into(), fast: false };
+        let team = seated(&TeamSetup { workers: vec![Some(pinned.clone())], ..TeamSetup::default() }, &both);
+        assert_eq!(team.workers, vec![pinned]);
     }
 
     #[test]

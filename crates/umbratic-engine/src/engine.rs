@@ -4481,6 +4481,7 @@ impl Engine {
             "codex" | "openai" => Some(ProviderId::Codex),
             "antigravity" | "agy" => Some(ProviderId::Antigravity),
             "grok" | "grok build" => Some(ProviderId::Grok),
+            "opencode" | "open code" => Some(ProviderId::OpenCode),
             _ => None,
         }
     }
@@ -4527,7 +4528,7 @@ impl Engine {
                     None => {
                         return crate::mcp::BridgeResponse {
                             ok: false,
-                            text: format!("Unknown provider `{name}`. Available providers: claude, codex, antigravity, grok."),
+                            text: format!("Unknown provider `{name}`. Available providers: claude, codex, antigravity, grok, opencode."),
                         };
                     }
                 },
@@ -5895,7 +5896,7 @@ mod tests {
         let initial = engine.call("snapshot", &json!({})).await.unwrap();
         assert_eq!(
             initial["settings"]["browser"],
-            json!({"enabled": false, "claude": true, "codex": true, "antigravity": true, "grok": true})
+            json!({"enabled": false, "claude": true, "codex": true, "antigravity": true, "grok": true, "opencode": true})
         );
         assert!(!data.join("playwright-mcp.json").exists());
 
@@ -5903,7 +5904,7 @@ mod tests {
         let enabled = engine.call("settings.set", &json!({"browser": {"enabled": true}})).await.unwrap();
         assert_eq!(
             enabled["browser"],
-            json!({"enabled": true, "claude": true, "codex": true, "antigravity": true, "grok": true})
+            json!({"enabled": true, "claude": true, "codex": true, "antigravity": true, "grok": true, "opencode": true})
         );
         assert!(data.join("playwright-mcp.json").is_file());
 
@@ -5911,12 +5912,12 @@ mod tests {
         let partial = engine.call("settings.set", &json!({"browser": {"codex": false, "grok": false}})).await.unwrap();
         assert_eq!(
             partial["browser"],
-            json!({"enabled": true, "claude": true, "codex": false, "antigravity": true, "grok": false})
+            json!({"enabled": true, "claude": true, "codex": false, "antigravity": true, "grok": false, "opencode": true})
         );
         let disabled = engine.call("settings.set", &json!({"browser": {"enabled": false}})).await.unwrap();
         assert_eq!(
             disabled["browser"],
-            json!({"enabled": false, "claude": true, "codex": false, "antigravity": true, "grok": false})
+            json!({"enabled": false, "claude": true, "codex": false, "antigravity": true, "grok": false, "opencode": true})
         );
     }
 

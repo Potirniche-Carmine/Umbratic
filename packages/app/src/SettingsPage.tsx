@@ -214,7 +214,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       if (settings.browser.enabled) {
         onSet({browser: {...settings.browser, [opened.id]: next}});
       } else if (next) {
-        onSet({browser: {enabled: true, claude: false, codex: false, antigravity: false, grok: false, [opened.id]: true}});
+        onSet({browser: {enabled: true, claude: false, codex: false, antigravity: false, grok: false, opencode: false, [opened.id]: true}});
       }
     };
     body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}

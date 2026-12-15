@@ -1,6 +1,6 @@
 # Umbratic
 
-Run a team of coding agents — Claude Code, Codex, Antigravity, and Grok Build — in one native desktop chat.
+Run a team of coding agents — Claude Code, Codex, Antigravity, Grok Build, and OpenCode — in one native desktop chat.
 
 Write to a lead agent, or work directly with any model. In team mode, the lead splits larger work across parallel workers in isolated git worktrees, a reviewer verifies the combined changes, and the lead reports back with one-click landing back to your folder. Every agent is a coding CLI you already have signed in on your machine, running headlessly with its own tools.
 
@@ -21,7 +21,7 @@ Write to a lead agent, or work directly with any model. In team mode, the lead s
 
 Download the latest release for macOS (Apple Silicon / Intel) or Windows (x64 / ARM64) from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic checks for updates automatically (when opened and every ten hours) and updates itself in-app.
 
-You need at least one of the four CLIs installed and signed in. Umbratic detects what is installed, installs missing CLIs using their official installers, handles sign-in, and notifies you of CLI updates:
+You need at least one of the five CLIs installed and signed in. Umbratic detects what is installed, installs missing CLIs using their official installers, handles sign-in, and notifies you of CLI updates:
 
 | CLI | Install | Sign in |
 |---|---|---|
@@ -29,6 +29,7 @@ You need at least one of the four CLIs installed and signed in. Umbratic detects
 | Codex | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `codex login` |
 | Antigravity | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | run `agy` once |
 | Grok Build | `curl -fsSL https://x.ai/cli/install.sh \| bash` | `grok login` |
+| OpenCode | `curl -fsSL https://opencode.ai/v2/install \| bash` | `opencode auth login` |
 
 ## Build and test
 

@@ -93,7 +93,7 @@ function Details({provider, now}: {provider: Provider; now: number}) {
   return <View style={styles.details}>
     <Text selectable={false} style={styles.name}>{provider.name}</Text>
     {provider.limits.length ? <LimitBars provider={provider} now={now} /> : <Text selectable={false} style={styles.none}>
-      {provider.tellsLimits ? 'No usage limit reported.' : `${provider.name} shows its limits only in its own /usage.`}
+      No usage limit reported.
     </Text>}
   </View>;
 }
@@ -110,7 +110,8 @@ export const LimitRings = memo(function LimitRings({providers, small, onAsk, onO
   const over = useRef<ProviderId | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
-  const active = providers.filter(provider => provider.signedIn || provider.wasConnected);
+  // A CLI that tells no limits, such as OpenCode, has no ring.
+  const active = providers.filter(provider => provider.tellsLimits && (provider.signedIn || provider.wasConnected));
   const hasTimedLimits = active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
   useEffect(() => {
     if (!hasTimedLimits) return;

@@ -293,7 +293,8 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
         <Switch label={`Browser access for ${provider.name}`} value={!!browserEnabled} onChange={onToggleBrowser} />
       </View>
     </View> : null}
-    {installed ? <>
+    {/* OpenCode keeps its plugins, connectors and skills in its own config, which Umbratic does not change. */}
+    {installed && provider.id !== 'opencode' ? <>
       <View style={styles.bar}>
         <Segmented label={`What ${provider.name} has`} value={tab} options={TABS} onChange={setTab} style={styles.tabs} />
         <View style={styles.barTools}>

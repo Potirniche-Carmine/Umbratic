@@ -21,7 +21,7 @@
  * and {"event": "behind", "data": null} to a window that missed events: it asks for the snapshot and its chat again.
  */
 
-export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok';
+export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok' | 'opencode';
 
 /** Something a CLI can run. `efforts` are the reasoning efforts it takes, lowest first; empty when it has none to choose.
  * `fast`: it has a fast mode. `default`: the CLI says it is its default model; false for every model of a CLI that does
@@ -51,11 +51,11 @@ export type Account = {
 /** One of the CLIs, as found on this computer. */
 export type Provider = {
   id: ProviderId;
-  /** The product that is connected: "Claude Code", "Codex", "Antigravity", "Grok Build". */
+  /** The product that is connected: "Claude Code", "Codex", "Antigravity", "Grok Build", "OpenCode". */
   name: string;
-  /** What an agent it runs is called in a chat: "Claude", "Codex", "Antigravity", "Grok". */
+  /** What an agent it runs is called in a chat: "Claude", "Codex", "Antigravity", "Grok", "OpenCode". */
   agent: string;
-  /** The command: "claude", "codex", "agy", "grok". */
+  /** The command: "claude", "codex", "agy", "grok", "opencode". */
   cli: string;
   installed: boolean;
   /** The installed version's number: "2.1.337". */
@@ -312,6 +312,7 @@ export type BrowserSettings = {
   codex: boolean;
   antigravity: boolean;
   grok: boolean;
+  opencode: boolean;
 };
 
 /** What the person set in Settings. The engine keeps it with everything else. */

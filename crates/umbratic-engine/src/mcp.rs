@@ -440,7 +440,7 @@ fn dm_tools() -> Value {
         },
         {
             "name": "umbratic_spawn_agents",
-            "description": "Spawn one or more subagents in parallel across any connected Umbratic CLI (claude, codex, antigravity, grok). The subagents (subagent-1..N) work at the same time in the folder you work in, so give them parts that do not touch the same files.",
+            "description": "Spawn one or more subagents in parallel across any connected Umbratic CLI (claude, codex, antigravity, grok, opencode). The subagents (subagent-1..N) work at the same time in the folder you work in, so give them parts that do not touch the same files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -454,7 +454,7 @@ fn dm_tools() -> Value {
                             "properties": {
                                 "provider": {
                                     "type": "string",
-                                    "description": "Connected provider id (e.g. 'claude', 'codex', 'antigravity', 'grok'). Defaults to the current Direct session's provider."
+                                    "description": "Connected provider id (e.g. 'claude', 'codex', 'antigravity', 'grok', 'opencode'). Defaults to the current Direct session's provider."
                                 },
                                 "model": {
                                     "type": "string",

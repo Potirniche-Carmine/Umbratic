@@ -55,6 +55,7 @@ case "$prompt" in
     reply='Scheduled the weekly update for Fridays at 9:00 AM.' ;;
   *"Automation 'Weekly update' (in #general), on its schedule: Draft the weekly update from what shipped."*) reply='@You Here is the weekly update.' ;;
   *'(in #general): Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
+  *'(in #general): Ship part eight'*) tool start_task '{"title":"Part eight","prompt":"Do part eight.","writes":false}'; reply='Starting part eight.' ;;
   *'(in #general): Start the long task'*) tool start_task '{"title":"Long","prompt":"Take it slow.","writes":false}'; reply='Starting the long task.' ;;
   *'reply with only NOTHING.'*)
     reply=NOTHING
@@ -73,6 +74,7 @@ case "$prompt" in
             *"'Part five'"*) reply='@You Part five is done with JSON.' ;;
             *"'Part six'"*) reply='@You Part six is on staging.' ;;
             *"'Gated'"*) reply='@You All finished after steering.' ;;
+            *"'Part eight'"*) reply='@You Part eight is done.' ;;
           esac ;;
       esac
     done < "$UMBRATIC_STAND_IN/heard" ;;
@@ -83,6 +85,7 @@ case "$prompt" in
   *'Task:'*'gated slow task'*) : > "$UMBRATIC_STAND_IN/gated.started"; while [ ! -f "$UMBRATIC_STAND_IN/gated.go" ]; do sleep 0.05; done; reply='Steered worker finished.' ;;
   *'Task:'*'Do part one.'*) printf '%s\n' 'first try' > part_one.txt; reply='Did part one, first try.' ;;
   *'Task:'*'Do part two.'*) reply='Did part two.' ;;
+  *'Task:'*'Do part eight.'*) reply='Did part eight.' ;;
   *'Task:'*'Do part four.'*) echo "error: model gpt-stand-in is overloaded" >&2; exit 1 ;;
   *'Task:'*'Do part five.'*) reply='QUESTION: Should part five use JSON or CSV?' ;;
   *'Task:'*'Do part six.'*) reply='QUESTION: Should part six target prod or staging?' ;;
@@ -339,6 +342,27 @@ printf '{"type":"text","data":"%s"}\n' "$reply"
 printf '{"type":"end","stopReason":"end_turn","sessionId":"%s","requestId":"r-1"}\n' "$session"
 "#;
 
+/// OpenCode runs the models of the providers the person set up in it, a local one here; it tells their variants
+/// to a program asking its server, and each part of its answer once it is whole.
+const OPENCODE: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo "opencode v9.9.9"; exit 0 ;;
+  models) printf 'ollama/qwen3-coder\nopencode/big-pickle\n'; exit 0 ;;
+  auth) echo '[]'; exit 0 ;;
+  api) echo '[{"id":"qwen3-coder","providerID":"ollama","variants":[{"id":"high"}],"limit":{"context":262144}}]'; exit 0 ;;
+esac
+echo "opencode $* autoupdate=$OPENCODE_DISABLE_AUTOUPDATE" >> "$UMBRATIC_STAND_IN/calls"
+session=ses_$$
+while [ $# -gt 0 ]; do [ "$1" = -s ] && session=$2; shift; done
+prompt=$(cat)
+printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
+. "$UMBRATIC_STAND_IN/brain"
+printf '{"type":"step_start","timestamp":1,"sessionID":"%s","part":{"type":"step-start"}}\n' "$session"
+printf '{"type":"tool_use","timestamp":2,"sessionID":"%s","part":{"type":"tool","id":"call_1","tool":"read","state":{"status":"completed","input":{"path":"src/main.rs"},"output":"fn main() {}"}}}\n' "$session"
+printf '{"type":"text","timestamp":3,"sessionID":"%s","part":{"type":"text","text":"%s"}}\n' "$session" "$reply"
+printf '{"type":"step_finish","timestamp":4,"sessionID":"%s","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":900,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}}\n' "$session"
+"#;
+
 /// The makers' servers: each CLI's newest version, and Antigravity's installer, which puts `agy` beside the others.
 const CURL: &str = r#"#!/bin/sh
 for last; do :; done
@@ -471,7 +495,7 @@ async fn whole_run() {
         place
     };
     let (bin, state, home, data, project) = (place("bin"), place("state"), place("home"), scratch.path().join("data"), place("project"));
-    for (name, program) in [("claude", CLAUDE), ("codex", CODEX), ("grok", GROK), ("curl", CURL)] {
+    for (name, program) in [("claude", CLAUDE), ("codex", CODEX), ("grok", GROK), ("opencode", OPENCODE), ("curl", CURL)] {
         std::fs::write(bin.join(name), program).unwrap();
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -913,7 +937,7 @@ async fn whole_run() {
     assert_eq!(account(&engine, 3).await, json!({"name": "grok.com", "plan": "SuperGrok"}));
     let providers = ask(&engine, "snapshot", json!({})).await["providers"].clone();
     assert_eq!((&providers[2]["account"], &providers[2]["planLink"]), (&Value::Null, &Value::Null));
-    assert_eq!(providers.as_array().unwrap().iter().map(|provider| provider["canSignOut"] == true).collect::<Vec<_>>(), [true, true, false, true]);
+    assert_eq!(providers.as_array().unwrap().iter().map(|provider| provider["canSignOut"] == true).collect::<Vec<_>>(), [true, true, false, true, false]);
     assert_eq!(providers[3]["planLink"], "https://grok.com/?_s=billing");
     ask(&engine, "team.set", team.clone()).await;
 
@@ -1148,6 +1172,29 @@ async fn whole_run() {
     assert!(ask(&engine, "automations.list", json!({})).await[0]["lastRun"].is_i64());
     ask(&engine, "automations.remove", json!({"id": automation["id"]})).await;
     assert_eq!(ask(&engine, "automations.list", json!({})).await, json!([]));
+
+    // A seat pinned to OpenCode runs on it, on the model the person set up there with its variant; a task that
+    // writes nothing approves nothing it would ask about. OpenCode reports no limits, and Auto never seats it.
+    let pinned = json!({
+        "lead": {"provider": "antigravity", "model": "default"},
+        "workers": [{"provider": "opencode", "model": "ollama/qwen3-coder", "effort": "high"}],
+        "reviewer": null,
+        "review": false,
+        "access": "auto",
+    });
+    assert_eq!(seats(&ask(&engine, "team.set", pinned).await), ["lead antigravity default default", "worker-1 opencode ollama/qwen3-coder high"]);
+    let messages = request(&engine, &channel, "Ship part eight").await;
+    let report = messages.iter().rev().find(|message| message["from"] == "worker-1" && message["kind"] == "report").unwrap();
+    assert_eq!((&report["body"], &report["author"]["name"], &report["author"]["provider"]), (&json!("Did part eight."), &json!("OpenCode"), &json!("opencode")));
+    assert_eq!(messages.last().unwrap()["body"], "@You Part eight is done.");
+    let calls = std::fs::read_to_string(state.join("calls")).unwrap();
+    let call = calls.lines().rfind(|line| line.starts_with("opencode ")).unwrap();
+    assert_eq!(call, "opencode run --standalone --format json -m ollama/qwen3-coder#high autoupdate=1");
+    let task = task(&engine, &channel, "9").await;
+    assert_eq!((&task["title"], &task["status"]), (&json!("Part eight"), &json!("done")));
+    let providers = ask(&engine, "snapshot", json!({})).await["providers"].clone();
+    assert_eq!((&providers[4]["tellsLimits"], &providers[4]["limits"]), (&json!(false), &json!([])));
+    ask(&engine, "team.set", team.clone()).await;
 
     // These are the CLIs' own folders in the person's home, written here by the stand-ins and by this test.
     std::fs::remove_dir_all(home.join(".claude")).unwrap();

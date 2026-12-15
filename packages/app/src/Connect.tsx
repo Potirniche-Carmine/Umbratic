@@ -24,7 +24,7 @@ export const REFRESH_COOLDOWN_MS = 8000;
 /** The command that does in a terminal what the row could not do from here. */
 function terminalCommand(provider: Provider): string {
   if (!provider.installed) return provider.install;
-  return provider.signedIn ? `${provider.cli} update` : provider.signIn;
+  return provider.signedIn ? `${provider.cli} ${provider.id === 'opencode' ? 'upgrade' : 'update'}` : provider.signIn;
 }
 
 /**
@@ -158,7 +158,7 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
   }
   const opens = onOpen && provider.installed ? onOpen : undefined;
   const renderRow = (hovered: boolean) => <>
-    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' || provider.id === 'grok' ? colors.text : undefined} /></View>
+    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' || provider.id === 'grok' || provider.id === 'opencode' ? colors.text : undefined} /></View>
     <View style={styles.copy}>
       <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
       <View style={styles.lineRow}>

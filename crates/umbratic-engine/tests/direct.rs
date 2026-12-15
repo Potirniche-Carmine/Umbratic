@@ -135,6 +135,48 @@ printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","t
 printf '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}\n'
 "#;
 
+/// OpenCode 2 by default, OpenCode 1 once `opencode-version` says so. It lists its models one a line, tells the
+/// efforts each takes its own way, writes each part of its answer once it is whole, and keeps the configuration it
+/// was given for the turn in `opencode-config`.
+const OPENCODE_STAND_IN: &str = r#"#!/bin/sh
+version=$(cat "$UMBRATIC_STAND_IN/opencode-version" 2>/dev/null || echo "opencode v2.9.9")
+case "$1" in
+  --version) echo "$version"; exit 0 ;;
+  models)
+    case "$version" in
+      opencode*) printf 'ollama/qwen3-coder\nopencode/big-pickle\nopenrouter/kimi-k3\n' ;;
+      *) printf 'opencode/big-pickle\n{\n  "id": "big-pickle",\n  "variants": {}\n}\nollama/qwen3-coder\n{\n  "id": "qwen3-coder",\n  "limit": {\n    "context": 262144\n  },\n  "variants": {\n    "high": {}\n  }\n}\n' ;;
+    esac
+    exit 0 ;;
+  auth) echo '[]'; exit 0 ;;
+  api) echo '{"data":[{"id":"qwen3-coder","providerID":"ollama","variants":[{"id":"low"},{"id":"high"}],"limit":{"context":262144}}]}'; exit 0 ;;
+esac
+echo "opencode $* autoupdate=$OPENCODE_DISABLE_AUTOUPDATE" >> "$UMBRATIC_STAND_IN/calls.log"
+printf '%s\n' "$OPENCODE_CONFIG_CONTENT" > "$UMBRATIC_STAND_IN/opencode-config"
+session="ses_$$"
+resumed=0
+model=
+while [ $# -gt 0 ]; do
+  if [ "$1" = -s ]; then
+    session=$2
+    resumed=1
+  fi
+  if [ "$1" = -m ]; then model=$2; fi
+  shift
+done
+prompt=$(cat)
+printf '<<<TURN:opencode:%s:%s:%s>>>\n%s\n<<<END>>>\n' "$resumed" "$session" "$model" "$prompt" >> "$UMBRATIC_STAND_IN/turns.log"
+case "$prompt" in *'Break in colour'*)
+  printf '\033[91m\033[1mError: \033[0mModel not found: ollama/nope\n' >&2
+  exit 1 ;;
+esac
+. "$UMBRATIC_STAND_IN/brain"
+printf '{"type":"step_start","timestamp":1,"sessionID":"%s","part":{"type":"step-start"}}\n' "$session"
+printf '{"type":"tool_use","timestamp":2,"sessionID":"%s","part":{"type":"tool","id":"call_1","tool":"shell","state":{"status":"completed","input":{"command":"git status --short"},"output":""}}}\n' "$session"
+printf '{"type":"text","timestamp":3,"sessionID":"%s","part":{"type":"text","text":"%s"}}\n' "$session" "$reply"
+printf '{"type":"step_finish","timestamp":4,"sessionID":"%s","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":1200,"output":40,"reasoning":0,"cache":{"read":800,"write":0}}}}\n' "$session"
+"#;
+
 #[derive(Debug, Clone)]
 struct RecordedTurn {
     provider: String,
@@ -356,6 +398,56 @@ async fn a_channel_lead_starts_fresh_with_its_brief(engine: &Arc<Engine>, repo: 
     assert_eq!(answered.session, fable.session);
 }
 
+/// A DM with OpenCode, on a model of a provider the person set up in it: the prompt goes in on stdin, Umbratic's
+/// tools reach it in the configuration of its turn, its session goes on, and an effort is the model's variant, said
+/// the way the OpenCode installed takes it.
+async fn a_dm_with_opencode(engine: &Arc<Engine>, repo: &Path, state: &Path) {
+    let snapshot = ask(engine, "snapshot", json!({})).await;
+    let opencode = snapshot["providers"].as_array().unwrap().iter().find(|provider| provider["id"] == "opencode").unwrap().clone();
+    assert_eq!((&opencode["name"], &opencode["version"], &opencode["signedIn"]), (&json!("OpenCode"), &json!("2.9.9"), &json!(true)));
+    assert_eq!((&opencode["canSignIn"], &opencode["canSignOut"], &opencode["tellsLimits"]), (&json!(false), &json!(false), &json!(false)));
+    assert_eq!(opencode["signIn"], "opencode auth login");
+    assert_eq!(
+        opencode["models"][0],
+        json!({"id": "ollama/qwen3-coder", "label": "ollama/qwen3-coder", "efforts": ["low", "high"], "contextWindow": 262144, "fast": false, "default": false})
+    );
+
+    let dm = new_dm(engine, "opencode", "ollama/qwen3-coder", Some(repo)).await;
+    let first = turn(engine, state, &dm, ANALYZE).await;
+    assert_eq!((first.provider.as_str(), first.model.as_str(), first.resumed), ("opencode", "ollama/qwen3-coder", false));
+    assert!(first.prompt.ends_with(ANALYZE), "{}", first.prompt);
+    let opened = ask(engine, "channels.open", json!({"id": dm})).await;
+    assert_eq!(opened["messages"].as_array().unwrap().last().unwrap()["body"], ANALYZED);
+    assert_eq!(last_call(state, "opencode"), "opencode run --standalone --format json -m ollama/qwen3-coder --auto autoupdate=1");
+    let config: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-config")).unwrap()).unwrap();
+    let tools = &config["mcp"]["servers"]["umbratic"];
+    assert_eq!((&tools["command"][1], &tools["codemode"], &tools["environment"]["UMBRATIC_BRIDGE_TOOLS"]), (&json!("--mcp-bridge"), &json!(false), &json!("dm")));
+    assert_eq!(config["permissions"], json!([{"action": "umbratic_*", "resource": "*", "effect": "allow"}]));
+
+    ask(engine, "dms.setEffort", json!({"id": dm, "effort": "high", "fast": false})).await;
+    let again = turn(engine, state, &dm, "Carry on with the analysis").await;
+    assert!(again.resumed);
+    assert_eq!(again.session, first.session);
+    assert_eq!(last_call(state, "opencode"), format!("opencode run --standalone --format json -m ollama/qwen3-coder#high -s {} --auto autoupdate=1", first.session));
+
+    // OpenCode 1 takes the variant as an option of its own, has no `--standalone`, and its servers' shape is older.
+    std::fs::write(state.join("opencode-version"), "1.19.6\n").unwrap();
+    let looked = ask(engine, "providers.refresh", json!({})).await;
+    let older = looked["providers"].as_array().unwrap().iter().find(|provider| provider["id"] == "opencode").unwrap().clone();
+    assert_eq!((&older["version"], &older["models"][1]["id"], &older["models"][1]["efforts"]), (&json!("1.19.6"), &json!("ollama/qwen3-coder"), &json!(["high"])));
+    turn(engine, state, &dm, "Carry on with the analysis").await;
+    assert_eq!(last_call(state, "opencode"), format!("opencode run --format json -m ollama/qwen3-coder --variant high -s {} --auto autoupdate=1", first.session));
+    let config: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-config")).unwrap()).unwrap();
+    assert_eq!((&config["mcp"]["umbratic"]["enabled"], &config["permission"]["umbratic_*"]), (&json!(true), &json!("allow")));
+
+    // What it complained of reaches the chat without a terminal's colours.
+    run_prompt(engine, &dm, "Break in colour").await;
+    let opened = ask(engine, "channels.open", json!({"id": dm})).await;
+    let failed = opened["messages"].as_array().unwrap().last().unwrap()["body"].as_str().unwrap().to_owned();
+    assert!(failed.contains("OpenCode could not finish its turn: Error: Model not found: ollama/nope") && !failed.contains('\u{1b}'), "{failed}");
+    std::fs::remove_file(state.join("opencode-version")).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dms_end_to_end() {
     let scratch = tempfile::tempdir().unwrap();
@@ -372,6 +464,8 @@ async fn dms_end_to_end() {
     std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(bin.join("codex"), CODEX_STAND_IN).unwrap();
     std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(bin.join("opencode"), OPENCODE_STAND_IN).unwrap();
+    std::fs::set_permissions(bin.join("opencode"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(state.join("brain"), BRAIN).unwrap();
 
     let prev_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
@@ -433,4 +527,5 @@ async fn dms_end_to_end() {
     a_failed_resume_starts_over(&engine, &repo, &state).await;
     a_new_session_is_a_new_chat(&engine, &repo, &state).await;
     a_channel_lead_starts_fresh_with_its_brief(&engine, &repo, &state).await;
+    a_dm_with_opencode(&engine, &repo, &state).await;
 }

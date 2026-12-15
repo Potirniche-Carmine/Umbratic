@@ -81,7 +81,7 @@ export class Engine {
   private current: string | null = CHANNELS[0].id;
   private drafts: Record<string, string> = {[DRAFT.channel]: DRAFT.body};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
-    panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true},
+    panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {enabled: false, claude: true, codex: true, antigravity: true, grok: true, opencode: true},
     copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], ...shown};
   /** Umbratic's skills, by name, with when each was last saved. */
   private skills = new Map<string, SkillText & {updatedAt: number}>(SKILLS.map(skill => [skill.name, {...skill}]));

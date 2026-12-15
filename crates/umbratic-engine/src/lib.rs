@@ -1,5 +1,5 @@
 //! The Umbratic engine: it keeps the channels, DMs and chats, runs the agents through the Claude
-//! Code, Codex, Antigravity and Grok Build CLIs, and talks to the interface over one sealed WebSocket on this
+//! Code, Codex, Antigravity, Grok Build and OpenCode CLIs, and talks to the interface over one sealed WebSocket on this
 //! computer.
 
 pub mod auto;

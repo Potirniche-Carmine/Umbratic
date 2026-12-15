@@ -127,6 +127,21 @@ fn ways(id: ProviderId) -> Ways {
             skills: &[".grok/skills", ".agents/skills"],
             commands: &[".grok/commands"],
         },
+        // OpenCode's plugins and connectors are in its own configuration files, with no command that lists them as
+        // JSON: its page lists none, and changes none.
+        ProviderId::OpenCode => Ways {
+            plugins: &[],
+            install: "",
+            remove: "",
+            switches_plugins: false,
+            switches_connectors: false,
+            refresh: None,
+            marketplace: None,
+            manifests: &[],
+            catalogues: &[],
+            skills: &[],
+            commands: &[],
+        },
     }
 }
 
@@ -194,6 +209,20 @@ pub async fn list_plugins_and_skills(id: ProviderId, paths: &Paths, refresh: boo
     let facts = facts(id);
     let ways = ways(id);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed.", facts.name))?;
+    if ways.plugins.is_empty() {
+        let shown = Extensions {
+            provider: id,
+            plugins: Vec::new(),
+            offered: 0,
+            plugins_error: None,
+            connectors: Vec::new(),
+            connectors_error: None,
+            skills: Vec::new(),
+            switches_plugins: false,
+            switches_connectors: false,
+        };
+        return Ok(Listed { shown, plugins: Vec::new() });
+    }
     if let Some(arguments) = ways.refresh.filter(|_| refresh) {
         // Offline, or a marketplace that is gone: what the CLI has is listed all the same.
         let _ = say(paths, &program, arguments, Some(REFRESH)).await;
@@ -260,6 +289,9 @@ pub async fn list_plugins_and_skills(id: ProviderId, paths: &Paths, refresh: boo
 pub async fn list_connectors(id: ProviderId, paths: &Paths) -> Result<(Vec<Connector>, Option<String>), String> {
     let facts = facts(id);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed.", facts.name))?;
+    if id == ProviderId::OpenCode {
+        return Ok((Vec::new(), None));
+    }
     Ok(connectors(id, paths, &program).await)
 }
 
@@ -620,7 +652,7 @@ fn kept(id: ProviderId, plugin: &Plugin) -> Option<PathBuf> {
     match id {
         ProviderId::Antigravity => Some(home().join(".gemini/config/plugins").join(name)),
         ProviderId::Codex => Some(home().join(".codex/plugins/cache").join(part(plugin.from.as_deref())?).join(name).join(part(plugin.version.as_deref())?)),
-        ProviderId::Claude | ProviderId::Grok => None,
+        ProviderId::Claude | ProviderId::Grok | ProviderId::OpenCode => None,
     }
 }
 
@@ -2087,6 +2119,9 @@ fn arguments(id: ProviderId, kind: ExtensionKind, action: ExtensionAction, name:
     let cannot = || format!("{} has no command for that.", facts(id).name);
     let line = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<String>>();
     let name = name.trim();
+    if id == ProviderId::OpenCode {
+        return Err(cannot());
+    }
     match kind {
         ExtensionKind::Plugin => {
             if !plugin_id(name) {
@@ -2128,6 +2163,7 @@ fn arguments(id: ProviderId, kind: ExtensionKind, action: ExtensionAction, name:
                             ProviderId::Codex => line(&["mcp", "add", name, "--url", target]),
                             ProviderId::Antigravity => line(&["mcp", "add", "-t", "http", name, target]),
                             ProviderId::Grok => line(&["mcp", "add", "--transport", "http", name, target]),
+                            ProviderId::OpenCode => return Err(cannot()),
                         });
                     }
                     let command = words(target)?;
@@ -2138,6 +2174,7 @@ fn arguments(id: ProviderId, kind: ExtensionKind, action: ExtensionAction, name:
                         ProviderId::Claude => line(&["mcp", "add", "--scope", "user", name, "--"]),
                         ProviderId::Antigravity => line(&["mcp", "add", "-t", "stdio", name, "--"]),
                         ProviderId::Codex | ProviderId::Grok => line(&["mcp", "add", name, "--"]),
+                        ProviderId::OpenCode => return Err(cannot()),
                     };
                     arguments.extend(command);
                     Ok(arguments)
@@ -2177,7 +2214,7 @@ fn browser_add_arguments(id: ProviderId) -> Vec<String> {
     let mut out: Vec<String> = match id {
         ProviderId::Antigravity => vec!["mcp".into(), "add".into(), "-t".into(), "stdio".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
         ProviderId::Grok => vec!["mcp".into(), "add".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
-        ProviderId::Claude | ProviderId::Codex => return Vec::new(),
+        ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => return Vec::new(),
     };
     out.push(command.to_owned());
     out.extend(args.iter().map(|arg| (*arg).to_owned()));
@@ -2254,7 +2291,7 @@ fn umbratic_add_arguments(id: ProviderId, binary: &str) -> Vec<String> {
             binary.into(),
             "--mcp-bridge".into(),
         ],
-        ProviderId::Claude | ProviderId::Codex => Vec::new(),
+        ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => Vec::new(),
     }
 }
 

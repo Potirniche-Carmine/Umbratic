@@ -164,6 +164,7 @@ export const brandColors = {
   codexStop55: '#232531',
   codexStop100: '#141620',
   grok: '#000000',
+  opencode: '#1c1c1c',
   badgeLight: '#ffffff',
   badgeDark: '#000000',
   onBrand: '#ffffff',

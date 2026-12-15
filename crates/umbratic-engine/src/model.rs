@@ -13,10 +13,11 @@ pub enum ProviderId {
     Codex,
     Antigravity,
     Grok,
+    OpenCode,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 4] = [ProviderId::Claude, ProviderId::Codex, ProviderId::Antigravity, ProviderId::Grok];
+    pub const ALL: [ProviderId; 5] = [ProviderId::Claude, ProviderId::Codex, ProviderId::Antigravity, ProviderId::Grok, ProviderId::OpenCode];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -24,6 +25,7 @@ impl ProviderId {
             ProviderId::Codex => "codex",
             ProviderId::Antigravity => "antigravity",
             ProviderId::Grok => "grok",
+            ProviderId::OpenCode => "opencode",
         }
     }
 }
@@ -485,11 +487,12 @@ pub struct BrowserSettings {
     pub codex: bool,
     pub antigravity: bool,
     pub grok: bool,
+    pub opencode: bool,
 }
 
 impl Default for BrowserSettings {
     fn default() -> Self {
-        Self { enabled: false, claude: true, codex: true, antigravity: true, grok: true }
+        Self { enabled: false, claude: true, codex: true, antigravity: true, grok: true, opencode: true }
     }
 }
 
@@ -500,6 +503,7 @@ impl BrowserSettings {
             ProviderId::Codex => self.codex,
             ProviderId::Antigravity => self.antigravity,
             ProviderId::Grok => self.grok,
+            ProviderId::OpenCode => self.opencode,
         }
     }
 

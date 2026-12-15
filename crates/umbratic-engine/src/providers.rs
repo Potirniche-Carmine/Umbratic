@@ -1,7 +1,7 @@
 //! The CLIs: finding them on this computer, installing and updating them, and running one headless turn of each.
 //!
 //! Each CLI keeps its own harness: its tools, its sandbox, its saved sessions. A turn here is one run of
-//! `claude -p`, `codex exec`, `agy -p` or `grok -p` that continues the agent's session, so the CLI's prompt cache is
+//! `claude -p`, `codex exec`, `agy -p`, `grok -p` or `opencode run` that continues the agent's session, so the CLI's prompt cache is
 //! reused.
 //! Installing is the maker's own installer and updating the CLI's own `update`: Umbratic downloads nothing itself.
 
@@ -9,6 +9,7 @@ use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
@@ -102,6 +103,20 @@ fn facts(id: ProviderId) -> Facts {
             plan: Some("https://grok.com/?_s=billing"),
             newest: "https://x.ai/cli/stable".to_owned(),
         },
+        // OpenCode runs the models of whichever providers the person connected in it. Connecting one asks for a key
+        // or a browser sign-in on a terminal, and signing out names the credential, so both stay in its own terminal.
+        // Windows has no installer script of its maker's: its npm package is the one route there with no download.
+        ProviderId::OpenCode => Facts {
+            name: "OpenCode",
+            agent: "OpenCode",
+            cli: "opencode",
+            install: if windows { "npm install -g @opencode/cli" } else { "curl -fsSL https://opencode.ai/v2/install | bash" },
+            sign_in: "opencode auth login",
+            sign_in_arguments: None,
+            sign_out_arguments: None,
+            plan: None,
+            newest: "https://registry.npmjs.org/@opencode/cli/latest".to_owned(),
+        },
     }
 }
 
@@ -164,7 +179,7 @@ impl Paths {
         }
         let home = home();
         directories
-            .extend([".local/bin", ".claude/local", ".grok/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"].map(|place| home.join(place)));
+            .extend([".local/bin", ".claude/local", ".grok/bin", ".opencode/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"].map(|place| home.join(place)));
         if cfg!(unix) {
             directories.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
         }
@@ -203,6 +218,10 @@ impl Paths {
         let mut command = Command::new(program);
         let places = self.places.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         command.env("PATH", &places.joined).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        // OpenCode updates itself as it starts unless told not to: its version changes only when the person updates it.
+        if program.file_stem().is_some_and(|stem| stem == "opencode") {
+            command.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
+        }
         // Prevent console windows from flashing when the Windows desktop app spawns CLIs or helpers.
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
@@ -376,7 +395,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         paths.output(&program, &["--version"], QUICK),
         models(id, paths, &program),
         async {
-            if matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+            if matches!(id, ProviderId::Antigravity | ProviderId::Grok | ProviderId::OpenCode) {
                 None
             } else {
                 Some(signed_in_program(id, paths, &program).await)
@@ -387,7 +406,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
     provider.version = said.map(|line| version_in(&line).unwrap_or(line));
     // Antigravity and Grok Build have no command that says whether they are signed in. Antigravity lists its models
-    // only when it is, and Grok Build says so above its list.
+    // only when it is, and Grok Build says so above its list. OpenCode's models say which providers it has.
     provider.signed_in = authed.unwrap_or_else(|| listed.is_some());
     provider.models = listed.unwrap_or_default();
     provider
@@ -463,12 +482,12 @@ pub async fn install(id: ProviderId, paths: &Paths) -> Result<(), String> {
     tend(command).await.map_err(|why| format!("{} could not be installed: {why}", facts.name))
 }
 
-/// Brings a CLI up to date with its own `update`, which knows how it was installed.
+/// Brings a CLI up to date with its own `update` (OpenCode's `upgrade`), which knows how it was installed.
 pub async fn update(id: ProviderId, paths: &Paths) -> Result<(), String> {
     let facts = facts(id);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
     let mut command = paths.command(&program);
-    command.arg("update");
+    command.arg(if id == ProviderId::OpenCode { "upgrade" } else { "update" });
     tend(command).await.map_err(|why| format!("{} could not be updated: {why}", facts.name))
 }
 
@@ -491,7 +510,7 @@ async fn signed_in_program(id: ProviderId, paths: &Paths, program: &Path) -> boo
             .await
             .is_some_and(|(succeeded, text)| serde_json::from_str::<Value>(&text).ok().and_then(|status| status["loggedIn"].as_bool()).unwrap_or(succeeded)),
         ProviderId::Codex => paths.output(program, &["login", "status"], QUICK).await.is_some_and(|(succeeded, _)| succeeded),
-        ProviderId::Antigravity | ProviderId::Grok => models(id, paths, program).await.is_some(),
+        ProviderId::Antigravity | ProviderId::Grok | ProviderId::OpenCode => models(id, paths, program).await.is_some(),
     }
 }
 
@@ -540,6 +559,7 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             }
             Some(listed)
         }
+        ProviderId::OpenCode => opencode_models(paths, program).await,
     }
 }
 
@@ -618,6 +638,7 @@ pub fn context_window_for(provider: ProviderId, model: &str, catalog: &[Model]) 
         ProviderId::Codex => 272_000,
         ProviderId::Antigravity => 1_000_000,
         ProviderId::Grok => 500_000,
+        ProviderId::OpenCode => 128_000,
     }
 }
 
@@ -656,6 +677,8 @@ pub fn usage_limit(id: ProviderId, error: &str, now: i64) -> Option<Option<i64>>
         ProviderId::Antigravity => &["resource_exhausted", "quota exceeded", "exceeded your quota", "quota has been exhausted", "usage limit"],
         // Its "too many requests" reaches a turn only once it has tried again `GROK_RATE_LIMIT_ATTEMPTS` times.
         ProviderId::Grok => &["usage limit", "out of credits", "credit limit", "insufficient credits", "too many requests"],
+        // What `opencode_error` writes of a provider's limit: its type on OpenCode 2, its HTTP status on OpenCode 1.
+        ProviderId::OpenCode => &["provider.rate-limit", "provider.quota", "provider.go-limit", "provider.budget-limit", "provider.model-budget-limit", "http 429"],
     };
     if !phrases.iter().any(|phrase| lower.contains(phrase)) {
         return None;
@@ -782,9 +805,10 @@ fn plain(effort: &str) -> bool {
     !effort.is_empty() && effort.chars().all(|letter| letter.is_ascii_alphanumeric())
 }
 
-/// Whether a CLI says how much of the account's usage limits is used.
-pub fn tells_limits(_id: ProviderId) -> bool {
-    true
+/// Whether a CLI says how much of the account's usage limits is used. OpenCode runs on other makers' providers and
+/// tells only of a limit a turn stops at.
+pub fn tells_limits(id: ProviderId) -> bool {
+    id != ProviderId::OpenCode
 }
 
 /// Asks a CLI about the account it is signed in with: who that is and on which plan, and how much of its usage
@@ -833,6 +857,7 @@ pub async fn account(id: ProviderId, paths: &Paths) -> (Option<Account>, Option<
             let said = output.and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok());
             (None, said.as_ref().and_then(antigravity_limits))
         }
+        ProviderId::OpenCode => (None, None),
     }
 }
 
@@ -1576,6 +1601,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             }
             Ok((arguments, None))
         }
+        ProviderId::OpenCode => Ok((opencode_arguments(turn, OPENCODE_V1.load(Ordering::Relaxed)), Some(prompt_text.to_owned()))),
     }
 }
 
@@ -2224,6 +2250,61 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             _ => None,
         },
+        // OpenCode tells each part once it is whole: a piece of text, a tool call that has ended, a model step's
+        // tokens. Its answer is what it wrote after its last tool.
+        ProviderId::OpenCode => {
+            progress.session = text_of(&event["sessionID"]).or(progress.session.take());
+            let part = &event["part"];
+            match event["type"].as_str()? {
+                "step_start" | "reasoning" => Some("Thinking".to_owned()),
+                "text" => {
+                    let text = part["text"].as_str().filter(|text| !text.trim().is_empty())?;
+                    if progress.paused {
+                        (progress.text, progress.paused) = (None, false);
+                    }
+                    progress.wrote(text);
+                    progress.text = Some(match progress.text.take() {
+                        Some(before) => format!("{before}\n\n{text}"),
+                        None => text.to_owned(),
+                    });
+                    Some("Writing".to_owned())
+                }
+                "tool_use" => {
+                    let (name, state) = (part["tool"].as_str().unwrap_or_default(), &part["state"]);
+                    let input = &state["input"];
+                    let doing = opencode_tool(name, input);
+                    // OpenCode 1 names the call `callID`; OpenCode 2 gives it as the part's `id`.
+                    let call = text_of(&part["callID"]).or_else(|| text_of(&part["id"]));
+                    if call.is_none_or(|call| progress.logged.insert(call)) {
+                        let failed = text_of(&state["error"]).unwrap_or_default();
+                        if matches!(name, "shell" | "bash") {
+                            progress.ran(&doing, input["command"].as_str().unwrap_or_default());
+                            progress.printed(state["output"].as_str().filter(|output| !output.trim().is_empty()).unwrap_or(&failed));
+                        } else {
+                            progress.used(&doing, opencode_given(name, input));
+                            progress.printed(&failed);
+                        }
+                    }
+                    progress.paused = true;
+                    Some(doing)
+                }
+                // Its input count leaves out what the provider's cache served, which fills the context all the same.
+                "step_finish" => {
+                    let tokens = &part["tokens"];
+                    let cached = tokens["cache"]["read"].as_u64().unwrap_or(0);
+                    let total = tokens["input"].as_u64().unwrap_or(0) + cached + tokens["cache"]["write"].as_u64().unwrap_or(0);
+                    if total > 0 {
+                        progress.record_usage(total, cached, None);
+                    }
+                    None
+                }
+                "error" => {
+                    progress.error = Some(opencode_error(&event["error"]));
+                    None
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -2488,6 +2569,12 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let (arguments, stdin_payload) = arguments(&turn)?;
     let mut command = turn_command(paths, &program, turn.provider);
     command.args(arguments).current_dir(turn.folder);
+    if turn.provider == ProviderId::OpenCode {
+        let own = std::env::var(OPENCODE_CONFIG_CONTENT).ok();
+        if let Some(config) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref())? {
+            command.env(OPENCODE_CONFIG_CONTENT, config);
+        }
+    }
     if let Some(bridge) = turn.bridge {
         command
             .env(crate::mcp::ENV_PORT, bridge.port.to_string())
@@ -2591,7 +2678,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     }
     let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
     running.ended();
-    let complaints = complaints.await.unwrap_or_default();
+    let complaints = strip_ansi(&complaints.await.unwrap_or_default());
     crate::log_debug!(
         "providers",
         "turn finished: provider={} exit={:?} elapsed_ms={}",
@@ -2602,6 +2689,10 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
 
     if let Some(error) = progress.error {
         return Err(format!("{} could not finish its turn: {}", facts.name, clip_end(&error)));
+    }
+    // OpenCode can write part of an answer and still end in failure: its exit code says which.
+    if turn.provider == ProviderId::OpenCode && !status.success() {
+        return Err(format!("{} could not finish its turn: {}", facts.name, clip_end(&complaints)));
     }
     match progress.text {
         Some(text) if !text.trim().is_empty() => Ok(Reply { text: text.trim().to_owned(), session: progress.session }),
@@ -2741,7 +2832,8 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             result?;
             Ok(CompactReply { session: Some(session.to_owned()), usage: None, handoff: None })
         }
-        ProviderId::Antigravity => {
+        // Neither Antigravity nor OpenCode takes `/compact` in a headless turn.
+        ProviderId::Antigravity | ProviderId::OpenCode => {
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
@@ -2789,6 +2881,299 @@ fn clip_end(text: &str) -> String {
     } else {
         tail
     }
+}
+
+/// Whether the OpenCode installed is OpenCode 1 (`opencode-ai`), which takes some things differently from OpenCode 2
+/// (`@opencode/cli`), the one its installer now puts in place. As it last said its version; OpenCode 2 until then.
+static OPENCODE_V1: AtomicBool = AtomicBool::new(false);
+
+/// The variable OpenCode reads a configuration from, laid over the person's own files for one run.
+const OPENCODE_CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
+
+/// Whether `opencode --version` says OpenCode 1: OpenCode 2 prints "opencode v2.5.1", OpenCode 1 the bare "1.19.6".
+fn opencode_v1_said(text: &str) -> bool {
+    let clean = strip_ansi(text);
+    let line = clean.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    version_in(line).and_then(|version| version.split('.').next()?.parse::<u64>().ok()).is_some_and(|major| major < 2)
+}
+
+/// Asks OpenCode which one it is, and keeps the answer for its turns.
+async fn opencode_version(paths: &Paths, program: &Path) -> bool {
+    if let Some((_, text)) = paths.output(program, &["--version"], QUICK).await {
+        OPENCODE_V1.store(opencode_v1_said(&text), Ordering::Relaxed);
+    }
+    OPENCODE_V1.load(Ordering::Relaxed)
+}
+
+/// The models OpenCode lists, when the person has connected a provider in it. Without `--standalone`, OpenCode 2
+/// starts a background service for a command and leaves it running; OpenCode 1 has no such service and no such flag.
+/// `opencode models` gives the ids alone: OpenCode 2 tells the efforts each takes (its variants) and its context to a
+/// program asking its server, OpenCode 1 under each id with `--verbose`.
+async fn opencode_models(paths: &Paths, program: &Path) -> Option<Vec<Model>> {
+    if opencode_version(paths, program).await {
+        let (succeeded, text) = paths.output(program, &["models", "--verbose"], QUICK).await?;
+        let models: Vec<Model> = opencode_listed(&text).iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();
+        return (succeeded && opencode_signed_in(&models, &[])).then_some(models);
+    }
+    let (listed, connected, told) = tokio::join!(
+        paths.output(program, &["models", "--standalone"], QUICK),
+        paths.output(program, &["auth", "list", "--format", "json", "--standalone"], QUICK),
+        paths.output(program, &["api", "GET", "/api/model", "--standalone"], QUICK),
+    );
+    let (succeeded, text) = listed?;
+    let told = told.and_then(|(_, text)| serde_json::from_str::<Value>(text.trim()).ok());
+    let told: &[Value] = told.as_ref().and_then(|said| said.as_array().or(said["data"].as_array()).or(said["items"].as_array())).map_or(&[], Vec::as_slice);
+    let said = |id: &str| told.iter().find(|model| model["providerID"].as_str().zip(model["id"].as_str()).is_some_and(|(provider, model)| id.strip_prefix(provider).and_then(|rest| rest.strip_prefix('/')) == Some(model)));
+    let models: Vec<Model> = opencode_listed(&text).iter().map(|(id, _)| opencode_model(id, said(id))).collect();
+    let connected = connected.map(|(_, text)| opencode_connections(&text)).unwrap_or_default();
+    (succeeded && opencode_signed_in(&models, &connected)).then_some(models)
+}
+
+/// The `provider/model` lines of `opencode models`, each with the JSON OpenCode 1's `--verbose` prints under it.
+fn opencode_listed(text: &str) -> Vec<(String, Option<Value>)> {
+    let clean = strip_ansi(text);
+    let mut listed: Vec<(String, Option<Value>)> = Vec::new();
+    let mut said: Option<String> = None;
+    for line in clean.lines() {
+        if let Some(block) = &mut said {
+            block.push_str(line);
+            block.push('\n');
+            if line.trim_end() == "}" {
+                let value = serde_json::from_str::<Value>(block).ok();
+                if let Some(last) = listed.last_mut() {
+                    last.1 = value;
+                }
+                said = None;
+            }
+            continue;
+        }
+        let word = line.trim();
+        if word.starts_with('{') {
+            said = Some(format!("{line}\n"));
+            if word.ends_with('}') {
+                if let Some(last) = listed.last_mut() {
+                    last.1 = serde_json::from_str::<Value>(word).ok();
+                }
+                said = None;
+            }
+        } else if word.contains('/') && !word.starts_with('/') && !word.contains(char::is_whitespace) {
+            listed.push((word.to_owned(), None));
+        }
+    }
+    listed
+}
+
+/// A model as OpenCode lists it: named by its `provider/model` line, which is what `--model` takes. OpenCode 2 tells
+/// its variants as a list, OpenCode 1 as an object by name.
+fn opencode_model(id: &str, said: Option<&Value>) -> Model {
+    const ORDER: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let said = said.unwrap_or(&Value::Null);
+    let mut efforts: Vec<String> = match &said["variants"] {
+        Value::Array(variants) => variants.iter().filter_map(|variant| variant["id"].as_str().or(variant.as_str())).map(str::to_owned).collect(),
+        Value::Object(variants) => variants.keys().cloned().collect(),
+        _ => Vec::new(),
+    };
+    efforts.retain(|effort| plain(effort));
+    efforts.sort_by_key(|effort| ORDER.iter().position(|known| known == effort).unwrap_or(ORDER.len()));
+    efforts.dedup();
+    Model {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        efforts,
+        context_window: said["limit"]["context"].as_u64().filter(|&window| window > 0),
+        fast: false,
+        default: false,
+    }
+}
+
+/// The providers `opencode auth list --format json` says are connected and need nothing more of the person.
+fn opencode_connections(text: &str) -> Vec<String> {
+    let clean = strip_ansi(text);
+    let json = clean.find('[').map_or("", |at| &clean[at..]);
+    let Ok(Value::Array(listed)) = serde_json::from_str::<Value>(json.trim()) else { return Vec::new() };
+    let works = |said: &Value| said["status"]["status"] != "needs_auth" && said["status"] != "needs_auth";
+    listed
+        .iter()
+        .filter(|entry| works(entry) && entry["connections"].as_array().is_some_and(|connections| connections.iter().any(works)))
+        .filter_map(|entry| text_of(&entry["id"]))
+        .collect()
+}
+
+/// The models OpenCode offers for free whether or not anything is connected: no sign the person set it up.
+fn opencode_free(id: &str) -> bool {
+    id.starts_with("opencode/") || id.starts_with("opencode-go/")
+}
+
+/// Whether the person has set OpenCode up: a model of a provider other than its free ones, or one of a provider
+/// `auth list` says is connected. A connection that runs no model listed, such as a connector's sign-in, is not one.
+fn opencode_signed_in(models: &[Model], connected: &[String]) -> bool {
+    let of = |model: &Model, provider: &str| model.id.strip_prefix(provider).is_some_and(|rest| rest.starts_with('/'));
+    models.iter().any(|model| !opencode_free(&model.id) || connected.iter().any(|provider| of(model, provider)))
+}
+
+/// The command line of an OpenCode turn. Its prompt goes in on stdin, which is then closed: OpenCode 1 reads stdin to
+/// its end whatever else it is given, and quotes a prompt given as an argument.
+fn opencode_arguments(turn: &Turn, v1: bool) -> Vec<String> {
+    let mut arguments: Vec<String> = vec!["run".into()];
+    // OpenCode 2 would otherwise run the turn on a background service it shares, which sees none of what this
+    // process is told; OpenCode 1 runs its server inside `run`, and refuses a flag it does not know.
+    if !v1 {
+        arguments.push("--standalone".into());
+    }
+    arguments.extend(["--format".into(), "json".into()]);
+    let model = (turn.model != DEFAULT && !turn.model.is_empty()).then_some(turn.model);
+    let effort = (turn.effort != DEFAULT && plain(turn.effort)).then_some(turn.effort);
+    match (model, effort) {
+        (Some(model), Some(effort)) if !v1 => arguments.extend(["-m".into(), format!("{model}#{effort}")]),
+        (Some(model), _) => arguments.extend(["-m".into(), model.to_owned()]),
+        _ => {}
+    }
+    if let (Some(effort), true) = (effort, v1) {
+        arguments.extend(["--variant".into(), effort.to_owned()]);
+    }
+    if let Some(session) = turn.session {
+        arguments.extend(["-s".into(), session.to_owned()]);
+    }
+    // OpenCode has no sandbox: Auto and Full both let it edit and run what it likes, approving what it would
+    // otherwise ask about. Read is what its configuration denies (`opencode_config`); headless, the rest it would
+    // ask about it is refused.
+    if turn.access != Access::Read {
+        arguments.push("--auto".into());
+    }
+    for image in turn.images {
+        arguments.extend(["-f".into(), image.path.clone()]);
+    }
+    arguments
+}
+
+/// What an OpenCode turn is told in its configuration, laid over `own`, the person's own `OPENCODE_CONFIG_CONTENT`: a
+/// read-only turn may not edit or run commands, a lead with teammates starts no sub-agents of OpenCode's own, and
+/// Umbratic's tools and the browser are servers it runs, with Umbratic's allowed by name. OpenCode 2 and OpenCode 1
+/// write each in their own shape. None when there is nothing to tell.
+fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>) -> Result<Option<String>, String> {
+    let mut rules: Vec<(&str, &str)> = Vec::new();
+    if turn.access == Access::Read {
+        rules.extend([("edit", "deny"), (if v1 { "bash" } else { "shell" }, "deny")]);
+    }
+    if turn.teammates {
+        rules.push((if v1 { "task" } else { "subagent" }, "deny"));
+    }
+    let mut servers: Vec<(&str, Vec<String>, serde_json::Map<String, Value>)> = Vec::new();
+    if turn.browser {
+        let (command, args) = playwright_mcp_command();
+        servers.push((BROWSER_MCP_NAME, std::iter::once(command).chain(args.iter().copied()).map(str::to_owned).collect(), serde_json::Map::new()));
+    }
+    let tools = format!("{UMBRATIC_MCP_NAME}_*");
+    if let Some(bridge) = turn.bridge {
+        let mut environment = serde_json::Map::new();
+        environment.insert(crate::mcp::ENV_PORT.to_owned(), json!(bridge.port.to_string()));
+        environment.insert(crate::mcp::ENV_TOKEN.to_owned(), json!(bridge.token));
+        environment.insert(crate::mcp::ENV_TOOLS.to_owned(), json!(if bridge.lead { "lead" } else { "dm" }));
+        servers.push((UMBRATIC_MCP_NAME, vec![bridge_binary()?, "--mcp-bridge".to_owned()], environment));
+        rules.push((&tools, "allow"));
+    }
+    if rules.is_empty() && servers.is_empty() {
+        return Ok(None);
+    }
+    let mut config = own.and_then(|own| serde_json::from_str::<Value>(own).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if v1 {
+        if !config["permission"].is_object() {
+            config["permission"] = match config["permission"].take() {
+                Value::String(every) => json!({"*": every}),
+                _ => json!({}),
+            };
+        }
+        for (action, effect) in rules {
+            config["permission"][action] = json!(effect);
+        }
+    } else {
+        // Its rules are read in order and the last that matches holds, so these come after the person's own.
+        if !config["permissions"].is_array() {
+            config["permissions"] = json!([]);
+        }
+        if let Some(listed) = config["permissions"].as_array_mut() {
+            listed.extend(rules.iter().map(|(action, effect)| json!({"action": action, "resource": "*", "effect": effect})));
+        }
+    }
+    if !config["mcp"].is_object() {
+        config["mcp"] = json!({});
+    }
+    for (name, command, environment) in servers {
+        // OpenCode 2 hides a server's tools behind one tool of its own unless told not to, and then a step would say
+        // only that. OpenCode 1 waits a minute on a tool by default, and `finish_task` waits for the reviewer.
+        let server = if v1 {
+            json!({"type": "local", "command": command, "environment": environment, "enabled": true, "timeout": TOOL_TIMEOUT_SECS * 1000})
+        } else {
+            json!({"type": "local", "command": command, "environment": environment, "codemode": false})
+        };
+        if v1 {
+            config["mcp"][name] = server;
+        } else {
+            if !config["mcp"]["servers"].is_object() {
+                config["mcp"]["servers"] = json!({});
+            }
+            config["mcp"]["servers"][name] = server;
+        }
+    }
+    Ok(Some(config.to_string()))
+}
+
+/// What OpenCode said went wrong, in words `usage_limit` reads a limit from. OpenCode 2 gives the error's type and,
+/// for a limit, how long to wait; OpenCode 1 gives the provider's own error, with its HTTP status and headers.
+fn opencode_error(error: &Value) -> String {
+    let data = &error["data"];
+    let mut said = text_of(&error["message"])
+        .or_else(|| text_of(&data["message"]))
+        .or_else(|| text_of(&error["name"]))
+        .or_else(|| text_of(error))
+        .unwrap_or_else(|| "The turn failed.".to_owned());
+    let kind = text_of(&error["type"]).filter(|kind| kind != "unknown");
+    let status = error["status"].as_u64().or_else(|| data["statusCode"].as_u64());
+    match (kind, status) {
+        (Some(kind), _) => said.push_str(&format!(" ({kind})")),
+        (None, Some(status)) => said.push_str(&format!(" (HTTP {status})")),
+        _ => {}
+    }
+    let headers = &data["responseHeaders"];
+    let header = |name: &str| headers[name].as_str().and_then(|value| value.trim().parse::<f64>().ok());
+    let wait = error["retryAfterMs"]
+        .as_f64()
+        .or_else(|| header("retry-after-ms"))
+        .or_else(|| header("retry-after").map(|seconds| seconds * 1000.0))
+        .filter(|wait| *wait > 0.0);
+    if let Some(wait) = wait {
+        said.push_str(&format!(". Try again in {} seconds.", (wait / 1000.0).ceil() as u64));
+    }
+    said
+}
+
+/// A few words on one of OpenCode's tools. OpenCode 2 names some of them differently from OpenCode 1: `shell` was
+/// `bash`, `subagent` was `task`, and a file is a `path` where it was a `filePath`.
+fn opencode_tool(name: &str, input: &Value) -> String {
+    let file = || ["path", "filePath", "file_path"].iter().map(|key| file_name(&input[*key])).find(|name| !name.is_empty()).unwrap_or_else(|| "files".to_owned());
+    match name {
+        "shell" | "bash" => text_of(&input["description"]).unwrap_or_else(|| format!("Running {}", clip(input["command"].as_str().unwrap_or("a command"), 60))),
+        "read" => format!("Reading {}", file()),
+        "edit" | "write" | "patch" | "multiedit" | "apply_patch" => format!("Editing {}", file()),
+        "glob" | "grep" | "list" => "Searching the folder".to_owned(),
+        "webfetch" | "websearch" => "Searching the web".to_owned(),
+        "subagent" | "task" => "Working with a sub-agent".to_owned(),
+        "todo" | "todowrite" | "todoread" => "Planning".to_owned(),
+        _ => format!("Using {name}"),
+    }
+}
+
+/// The whole of what one of OpenCode's tools was given: the path, the search, the task.
+fn opencode_given(name: &str, input: &Value) -> Option<String> {
+    let keys: &[&str] = match name {
+        "read" | "edit" | "write" | "multiedit" => &["path", "filePath", "file_path"],
+        "glob" | "grep" => &["pattern"],
+        "webfetch" => &["url"],
+        "websearch" => &["query"],
+        "subagent" | "task" => &["prompt"],
+        _ => return given(input),
+    };
+    keys.iter().find_map(|key| text_of(&input[*key]))
 }
 
 #[cfg(test)]
@@ -4044,5 +4429,203 @@ mod tests {
         assert_eq!(context_window_for(ProviderId::Codex, DEFAULT, &catalog), 272_000);
         assert_eq!(context_window_for(ProviderId::Claude, DEFAULT, &[]), 1_000_000);
         assert_eq!(context_window_for(ProviderId::Claude, "haiku", &[]), 200_000);
+    }
+
+    /// An OpenCode turn as OpenCode 2 and OpenCode 1 take it: the prompt on stdin, the variant beside the model, and
+    /// a read-only turn's limits, the lead's tools and the browser in one configuration.
+    #[test]
+    fn opencode_command_lines() {
+        let folder = Path::new("/work");
+        let images = [MessageImage { path: "/tmp/shot.png".into(), media_type: "image/png".into() }];
+        let turn = |access, session| Turn {
+            provider: ProviderId::OpenCode,
+            model: "ollama/qwen3-coder",
+            effort: DEFAULT,
+            fast: false,
+            access,
+            folder,
+            session,
+            prompt: "Do it.",
+            images: &[],
+            browser: false,
+            browser_mcp_config: None,
+            bridge: None,
+            live: None,
+            teammates: false,
+        };
+        let line = |turn: &Turn, v1| opencode_arguments(turn, v1).join(" ");
+        assert_eq!(line(&turn(Access::Read, None), false), "run --standalone --format json -m ollama/qwen3-coder");
+        assert_eq!(line(&turn(Access::Auto, Some("ses_4f2a1c")), false), "run --standalone --format json -m ollama/qwen3-coder -s ses_4f2a1c --auto");
+        assert_eq!(line(&turn(Access::Full, None), false), "run --standalone --format json -m ollama/qwen3-coder --auto");
+        assert_eq!(line(&turn(Access::Read, None), true), "run --format json -m ollama/qwen3-coder");
+        assert_eq!(line(&turn(Access::Auto, Some("ses_1")), true), "run --format json -m ollama/qwen3-coder -s ses_1 --auto");
+        let effort = Turn { effort: "high", ..turn(Access::Auto, None) };
+        assert_eq!(line(&effort, false), "run --standalone --format json -m ollama/qwen3-coder#high --auto");
+        assert_eq!(line(&effort, true), "run --format json -m ollama/qwen3-coder --variant high --auto");
+        // A variant without a model is OpenCode 2's error, and a word that is no effort reaches neither.
+        assert_eq!(line(&Turn { model: DEFAULT, ..effort }, false), "run --standalone --format json --auto");
+        assert_eq!(line(&Turn { effort: "high; rm -rf /", ..effort }, false), "run --standalone --format json -m ollama/qwen3-coder --auto");
+        let pictured = Turn { images: &images, prompt: "", ..turn(Access::Auto, None) };
+        assert_eq!(line(&pictured, false), "run --standalone --format json -m ollama/qwen3-coder --auto -f /tmp/shot.png");
+        // The prompt goes in on stdin, through `arguments` as for every CLI.
+        assert_eq!(arguments(&turn(Access::Auto, None)).unwrap().1.as_deref(), Some("Do it."));
+        assert_eq!(arguments(&pictured).unwrap().1.as_deref(), Some("See attached image(s)."));
+
+        // Auto and Full are told nothing more; Read is denied edits and commands.
+        let config = |turn: &Turn, v1, own: Option<&str>| opencode_config(turn, v1, own).unwrap().map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        assert_eq!(config(&turn(Access::Auto, None), false, None), None);
+        assert_eq!(
+            config(&turn(Access::Read, None), false, None),
+            Some(json!({"permissions": [
+                {"action": "edit", "resource": "*", "effect": "deny"},
+                {"action": "shell", "resource": "*", "effect": "deny"}
+            ], "mcp": {}}))
+        );
+        assert_eq!(config(&turn(Access::Read, None), true, None), Some(json!({"permission": {"edit": "deny", "bash": "deny"}, "mcp": {}})));
+
+        // A lead: read-only, no sub-agents of its own, Umbratic's tools as a server of its own whose tools are allowed,
+        // all in one object laid over the person's own.
+        let binary = bridge_binary().unwrap();
+        let lead = Turn { bridge: Some(BridgeEnv { port: 43210, token: "t-1", lead: true }), teammates: true, browser: true, ..turn(Access::Read, None) };
+        let own = r#"{"permissions":[{"action":"webfetch","resource":"*","effect":"deny"}],"mcp":{"servers":{"mine":{"type":"local","command":["mine"]}}}}"#;
+        let v2 = config(&lead, false, Some(own)).unwrap();
+        assert_eq!(
+            v2["permissions"],
+            json!([
+                {"action": "webfetch", "resource": "*", "effect": "deny"},
+                {"action": "edit", "resource": "*", "effect": "deny"},
+                {"action": "shell", "resource": "*", "effect": "deny"},
+                {"action": "subagent", "resource": "*", "effect": "deny"},
+                {"action": format!("{UMBRATIC_MCP_NAME}_*"), "resource": "*", "effect": "allow"}
+            ])
+        );
+        let servers = &v2["mcp"]["servers"];
+        assert_eq!(servers["mine"]["command"], json!(["mine"]));
+        assert_eq!(
+            servers[UMBRATIC_MCP_NAME],
+            json!({"type": "local", "command": [binary, "--mcp-bridge"], "codemode": false, "environment": {
+                crate::mcp::ENV_PORT: "43210", crate::mcp::ENV_TOKEN: "t-1", crate::mcp::ENV_TOOLS: "lead"
+            }})
+        );
+        let (command, args) = playwright_mcp_command();
+        let browser: Vec<&str> = std::iter::once(command).chain(args.iter().copied()).collect();
+        assert_eq!(servers[BROWSER_MCP_NAME], json!({"type": "local", "command": browser, "environment": {}, "codemode": false}));
+        let v1 = config(&lead, true, None).unwrap();
+        assert_eq!(v1["permission"], json!({"edit": "deny", "bash": "deny", "task": "deny", format!("{UMBRATIC_MCP_NAME}_*"): "allow"}));
+        assert_eq!(v1["mcp"][UMBRATIC_MCP_NAME]["enabled"], true);
+        assert_eq!(v1["mcp"][UMBRATIC_MCP_NAME]["timeout"], 3_600_000);
+        assert_eq!(v1["mcp"][UMBRATIC_MCP_NAME]["environment"][crate::mcp::ENV_TOOLS], "lead");
+        assert!(v1["mcp"].get("servers").is_none() && v1["mcp"][BROWSER_MCP_NAME]["command"][0] == command);
+        // A DM's agent writes as it likes, with its subagent tools; the token stays off the command line.
+        let dm = Turn { bridge: Some(BridgeEnv { port: 1, token: "secret", lead: false }), ..turn(Access::Auto, None) };
+        let said = config(&dm, false, Some("not json")).unwrap();
+        assert_eq!(said["permissions"], json!([{"action": format!("{UMBRATIC_MCP_NAME}_*"), "resource": "*", "effect": "allow"}]));
+        assert_eq!(said["mcp"]["servers"][UMBRATIC_MCP_NAME]["environment"][crate::mcp::ENV_TOOLS], "dm");
+        assert!(!line(&dm, false).contains("secret"));
+        // A person's own permission said in one word stays theirs, under Umbratic's.
+        assert_eq!(config(&turn(Access::Read, None), true, Some(r#"{"permission":"ask"}"#)).unwrap()["permission"], json!({"*": "ask", "edit": "deny", "bash": "deny"}));
+    }
+
+    /// The lines are the shapes in OpenCode's source and its research notes; none was captured from a real run.
+    #[test]
+    fn opencode_stream() {
+        let lines = [
+            json!({"type":"step_start","timestamp":1765800000100u64,"sessionID":"ses_4f2a1c","part":{"id":"prt_a1","sessionID":"ses_4f2a1c","messageID":"msg_a1","type":"step-start","snapshot":"3b9c"}}),
+            json!({"type":"text","timestamp":1765800001000u64,"sessionID":"ses_4f2a1c","part":{"id":"prt_a0","type":"text","text":"Let me check the tree."}}),
+            json!({"type":"tool_use","timestamp":1765800002300u64,"sessionID":"ses_4f2a1c","part":{"partID":"prt_a2","sessionID":"ses_4f2a1c","messageID":"msg_a1","type":"tool","id":"call_01","tool":"shell","state":{"status":"completed","input":{"command":"git status --short"},"output":" M src/a.ts\n","title":"shell","metadata":{},"time":{"start":1765800001800u64,"end":1765800002300u64}}}}),
+            json!({"type":"tool_use","timestamp":1765800003000u64,"sessionID":"ses_4f2a1c","part":{"partID":"prt_a3","sessionID":"ses_4f2a1c","messageID":"msg_a1","type":"tool","id":"call_02","tool":"shell","state":{"status":"error","input":{"command":"printf partial && false"},"error":"tool failed","metadata":{},"time":{"start":1765800002800u64,"end":1765800003000u64}}}}),
+            json!({"type":"tool_use","timestamp":1765800003100u64,"sessionID":"ses_4f2a1c","part":{"type":"tool","id":"call_03","tool":"read","state":{"status":"completed","input":{"path":"/work/src/a.ts"},"output":"…"}}}),
+            json!({"type":"step_finish","timestamp":1765800003200u64,"sessionID":"ses_4f2a1c","part":{"type":"step-finish","reason":"tool-calls","cost":0.004,"tokens":{"input":3000,"output":90,"reasoning":0,"cache":{"read":0,"write":0}}}}),
+            json!({"type":"text","timestamp":1765800004000u64,"sessionID":"ses_4f2a1c","part":{"id":"prt_a4","sessionID":"ses_4f2a1c","messageID":"msg_a2","type":"text","text":"I changed one file.","time":{"start":1765800003500u64,"end":1765800004000u64}}}),
+            json!({"type":"step_finish","timestamp":1765800004100u64,"sessionID":"ses_4f2a1c","part":{"id":"prt_a5","sessionID":"ses_4f2a1c","messageID":"msg_a2","type":"step-finish","reason":"stop","snapshot":"7d1e","cost":0.0123,"tokens":{"input":5230,"output":410,"reasoning":0,"cache":{"read":4096,"write":0}}}}),
+        ];
+        let (progress, notes) = feed(ProviderId::OpenCode, &lines);
+        assert_eq!(notes, ["Thinking", "Writing", "Running git status --short", "Running printf partial && false", "Reading a.ts", "Writing"]);
+        assert_eq!((progress.text.as_deref(), progress.session.as_deref(), progress.error.as_deref()), (Some("I changed one file."), Some("ses_4f2a1c"), None));
+        assert_eq!(progress.last_usage, Some(TurnUsage { context_tokens: 9326, cached_tokens: 4096, context_window: None }));
+        assert_eq!(
+            steps(ProviderId::OpenCode, &lines),
+            [
+                (StepKind::Text, "Let me check the tree.".to_owned(), None),
+                (StepKind::Tool, "Running git status --short".to_owned(), None),
+                (StepKind::Output, " M src/a.ts".to_owned(), None),
+                (StepKind::Tool, "Running printf partial && false".to_owned(), None),
+                (StepKind::Output, "tool failed".to_owned(), None),
+                (StepKind::Tool, "Reading a.ts".to_owned(), Some("src/a.ts".to_owned())),
+            ]
+        );
+        // OpenCode 1 names its tools and their calls its own way, and says the same call once.
+        let v1 = json!({"type":"tool_use","sessionID":"ses_1","part":{"id":"prt_1","callID":"call_9","tool":"bash","state":{"status":"completed","input":{"command":"ls","description":"Lists files"},"output":"a\n"}}});
+        let (progress, notes) = feed(ProviderId::OpenCode, &[v1.clone(), v1]);
+        assert_eq!((notes, progress.did.len()), (vec!["Lists files".to_owned(), "Lists files".to_owned()], 2));
+        // Errors: OpenCode 2's type and wait, OpenCode 1's provider error, and a run that died before its session.
+        let (failed, _) = feed(ProviderId::OpenCode, &[json!({"type":"error","timestamp":1,"sessionID":"ses_4f2a1c","error":{"type":"provider.quota","message":"Out of credits","status":429}})]);
+        assert_eq!(failed.error.as_deref(), Some("Out of credits (provider.quota)"));
+        let (waited, _) = feed(ProviderId::OpenCode, &[json!({"type":"error","sessionID":"","error":{"type":"provider.rate-limit","message":"Rate limited","status":429,"retryAfterMs":120500}})]);
+        assert_eq!((waited.error.as_deref(), waited.session), (Some("Rate limited (provider.rate-limit). Try again in 121 seconds."), None));
+        let api = json!({"type":"error","sessionID":"ses_1","error":{"name":"APIError","data":{"message":"Too Many Requests","statusCode":429,"isRetryable":true,"responseHeaders":{"retry-after":"30"}}}});
+        assert_eq!(feed(ProviderId::OpenCode, &[api]).0.error.as_deref(), Some("Too Many Requests (HTTP 429). Try again in 30 seconds."));
+        let unknown = json!({"type":"error","sessionID":"","error":{"type":"unknown","message":"Model not found: nope/nope"}});
+        assert_eq!(feed(ProviderId::OpenCode, &[unknown]).0.error.as_deref(), Some("Model not found: nope/nope"));
+    }
+
+    #[test]
+    fn opencode_limits_told_apart() {
+        let now = 1_765_800_000;
+        let limit = |error: &str| usage_limit(ProviderId::OpenCode, error, now);
+        assert_eq!(limit("OpenCode could not finish its turn: Rate limited (provider.rate-limit). Try again in 121 seconds."), Some(Some(now + 121)));
+        assert_eq!(limit("Out of credits (provider.quota)"), Some(None));
+        assert_eq!(limit("Your 5-hour limit is used (provider.go-limit)"), Some(None));
+        assert_eq!(limit("Budget reached (provider.budget-limit)"), Some(None));
+        assert_eq!(limit("Too Many Requests (HTTP 429). Try again in 30 seconds."), Some(Some(now + 30)));
+        for error in ["Model not found: nope/nope", "Bad key (provider.auth)", "Overloaded (provider.internal)", "Upstream (HTTP 500)"] {
+            assert_eq!(limit(error), None, "{error}");
+        }
+        assert!(!tells_limits(ProviderId::OpenCode) && tells_limits(ProviderId::Grok));
+    }
+
+    #[test]
+    fn opencode_versions_models_and_sign_in() {
+        assert!(!opencode_v1_said("opencode v2.5.1\n"));
+        assert!(!opencode_v1_said("\u{1b}[90mopencode v2.10.0\u{1b}[0m"));
+        assert!(opencode_v1_said("1.19.6\n"));
+        assert!(!opencode_v1_said(""));
+        assert_eq!(version_in("opencode v2.5.1").as_deref(), Some("2.5.1"));
+
+        // `auth list --format json`: providers with a connection that works.
+        let said = r#"[
+            {"id":"anthropic","name":"Anthropic","connections":[{"type":"credential","id":"crd_1","label":"work","method":"key"},{"type":"env","name":"ANTHROPIC_API_KEY"}]},
+            {"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"crd_2","method":"oauth","status":{"status":"needs_auth","message":"Sign in again"}}]},
+            {"id":"opencode","name":"OpenCode Zen","connections":[{"type":"credential","id":"crd_3","method":"key"}]},
+            {"id":"empty","name":"Empty","connections":[]}
+        ]"#;
+        assert_eq!(opencode_connections(said), ["anthropic", "opencode"]);
+        assert_eq!(opencode_connections("[]"), Vec::<String>::new());
+        assert_eq!(opencode_connections("No authenticated integrations"), Vec::<String>::new());
+
+        // `opencode models`: a model a line, its id split at the first `/` only.
+        let listed = opencode_listed("anthropic/claude-sonnet-5-5\nopencode/big-pickle\nopenrouter/anthropic/claude-sonnet-5.5\n");
+        let models: Vec<Model> = listed.iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();
+        assert_eq!(models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["anthropic/claude-sonnet-5-5", "opencode/big-pickle", "openrouter/anthropic/claude-sonnet-5.5"]);
+        assert_eq!(models[2], Model { id: "openrouter/anthropic/claude-sonnet-5.5".into(), label: "openrouter/anthropic/claude-sonnet-5.5".into(), efforts: vec![], context_window: None, fast: false, default: false });
+        // OpenCode 1's `--verbose` says each model's variants and context under it.
+        let verbose = "opencode/big-pickle\n{\n  \"id\": \"big-pickle\",\n  \"limit\": {\n    \"context\": 200000,\n    \"output\": 32000\n  },\n  \"variants\": {}\n}\nanthropic/claude-sonnet-5-5\n{\n  \"id\": \"claude-sonnet-5-5\",\n  \"limit\": {\n    \"context\": 1000000\n  },\n  \"variants\": {\n    \"max\": {},\n    \"high\": {},\n    \"weird value\": {}\n  }\n}\n";
+        let models: Vec<Model> = opencode_listed(verbose).iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();
+        assert_eq!(models.len(), 2);
+        assert_eq!((models[0].context_window, models[0].efforts.len()), (Some(200_000), 0));
+        assert_eq!((models[1].context_window, models[1].efforts.clone()), (Some(1_000_000), vec!["high".to_owned(), "max".to_owned()]));
+        // OpenCode 2's server says them as a list.
+        let told = json!({"id": "qwen3-coder", "providerID": "ollama", "variants": [{"id": "high"}, {"id": "low"}], "limit": {"context": 262144, "output": 8192}});
+        assert_eq!(opencode_model("ollama/qwen3-coder", Some(&told)).efforts, ["low", "high"]);
+
+        // The free models alone are no sign the person set OpenCode up; another provider's model, or a connected
+        // provider's own, is.
+        let model = |id: &str| opencode_model(id, None);
+        let free = [model("opencode/big-pickle"), model("opencode-go/kimi-k3")];
+        assert!(!opencode_signed_in(&free, &[]));
+        assert!(!opencode_signed_in(&free, &["github".to_owned()]));
+        assert!(opencode_signed_in(&free, &["opencode".to_owned()]));
+        assert!(opencode_signed_in(&[free[0].clone(), model("ollama/qwen3-coder")], &[]));
+        assert!(!opencode_signed_in(&[], &["anthropic".to_owned()]));
     }
 }
