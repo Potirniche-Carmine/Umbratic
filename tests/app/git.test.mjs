@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {gitActions, gitActionsReady} from '../../packages/app/src/git.ts';
 
-const idle = {folder: '/Users/you/Projects/app', working: false, pausedUntil: null, waiting: null, landing: null};
+const idle = {folder: '/Users/you/Projects/app', working: false, pausedUntil: null, waiting: null, landing: null, repliedAt: 1};
 const feature = {branch: 'feature/x', base: 'main', dirty: true, ahead: 1, unmerged: 2, remote: true};
 const labels = (actions) => actions.map(action => action.label);
 
@@ -54,4 +54,9 @@ test('the buttons wait while the model works, is paused, asks, or a landing card
   for (const status of ['appliedLocal', 'appliedPushed', 'keptSeparate', 'branchPushed']) {
     assert.equal(gitActions(feature, {...idle, landing: {status}}).length, 3, status);
   }
+});
+
+test('a chat its model has not replied in yet shows no buttons', () => {
+  assert.equal(gitActionsReady({...idle, repliedAt: null}), false);
+  assert.deepEqual(gitActions(feature, {...idle, repliedAt: null}), []);
 });

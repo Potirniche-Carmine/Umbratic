@@ -4,15 +4,16 @@ import type {Channel, GitState, LandingStatus} from './protocol';
 export type GitAction = {label: string; tip: string; message: string};
 
 /** What of a chat decides whether the buttons may show. */
-export type GitChat = Pick<Channel, 'folder' | 'working' | 'pausedUntil' | 'waiting' | 'landing'>;
+export type GitChat = Pick<Channel, 'folder' | 'working' | 'pausedUntil' | 'waiting' | 'landing' | 'repliedAt'>;
 
 /** A landing card that asks already offers applying and pushing. */
 const ASKING: LandingStatus[] = ['ready', 'conflict', 'pushBlocked'];
 
-/** Whether a chat could show the buttons now: it has a folder of the person's, its model is neither working nor
- * paused, nothing waits on the person's answer, and no landing card asks. Its git state is asked for only then. */
+/** Whether a chat could show the buttons now: it has a folder of the person's, its model has replied in it and is
+ * neither working nor paused, nothing waits on the person's answer, and no landing card asks. A chat nothing was done
+ * in yet has nothing of its own to commit, whatever its folder holds. Its git state is asked for only then. */
 export function gitActionsReady(chat: GitChat): boolean {
-  return !!chat.folder && !chat.working && !chat.pausedUntil && chat.waiting !== 'question'
+  return !!chat.folder && chat.repliedAt != null && !chat.working && !chat.pausedUntil && chat.waiting !== 'question'
     && !(chat.landing && ASKING.includes(chat.landing.status));
 }
 
