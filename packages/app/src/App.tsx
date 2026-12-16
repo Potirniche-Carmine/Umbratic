@@ -27,7 +27,7 @@ import {PortalHost} from './Portal';
 import {RunningCard} from './RunningCard';
 import type {Access, Activity, Agent, Automation, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat, Task} from './protocol';
 import {groupRuns, subAgents} from './runs';
-import {SettingsPage, type Recording, type SettingsSection, type SkillActions} from './SettingsPage';
+import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
@@ -164,7 +164,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const {colors} = useTheme(); const styles = useStyles();
   const {
     status, snapshot, home: homeChosen, channel,
-    messagesById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, skills, automations, actions,
+    messagesById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, automations, actions,
   } = api;
   const [connecting, setConnecting] = useState(false);
   /** A channel's menu is open. */
@@ -186,8 +186,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
   /** The CLI whose page is open in Settings › Connections. */
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
-  /** The skill open in Settings › Skills. */
-  const [skillAt, setSkillAt] = useState<string | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
   const [composerHeld, setComposerHeld] = useState(false);
   const [fileRef, setFileRef] = useState<{channelId: string; path: string} | null>(null);
@@ -286,10 +284,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const close = useCallback(() => setDialog(null), []);
   const homePath = snapshot?.home;
   const openSettings = useCallback((section: SettingsSection, provider: ProviderId | null = null) => {
-    setDialog(null); setFileRef(null); setSkillFile(null); setProviderAt(provider); setSkillAt(null); setSettingsAt(section);
+    setDialog(null); setFileRef(null); setSkillFile(null); setProviderAt(provider); setSettingsAt(section);
   }, []);
-  const openSkill = useCallback((name: string) => { openSettings('skills'); setSkillAt(name); }, [openSettings]);
-  const skillActions = useMemo<SkillActions>(() => ({get: actions.skill, save: actions.saveSkill, remove: actions.removeSkill}), [actions]);
   const onCloseSettings = useCallback(() => { setRecording(null); setSettingsAt(null); }, []);
   const openThreads = useCallback((runId: string) => {
     setPanelView({kind: 'threads', runId});
@@ -649,7 +645,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         <View style={styles.chatArea}>
           <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
             landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
-            steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill}
+            steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile}
             automations={automations} onOpenAutomation={setEditingAutomation} onReadImage={actions.readImage}
             queued={channel.queued} sent={channel.sent} read={channel.read} />
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} runId={runs[runs.length - 1]?.id ?? null} activity={activity}
@@ -734,10 +730,6 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onDownloadBrowser={actions.downloadBrowser}
             providers={providerActions}
             onEditProfile={onEditProfile}
-            skills={skills}
-            skill={skillAt}
-            onSkill={setSkillAt}
-            skillActions={skillActions}
             active={settingsOpen}
             onClose={onCloseSettings}
           />

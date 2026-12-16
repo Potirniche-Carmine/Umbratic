@@ -2,11 +2,11 @@
 // (`apps/web/build.mjs --demo` swaps it in): the same calls and events, answered in the page from the sample world in
 // `world.ts`, with each run played from a script. Nothing is stored and nothing goes over the network.
 import type {Activity, Agent, Automation, Browser, BrowserState, Channel, Events, Extensions, FileView, Found, ImageAttachment, LocalModels, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
-  Snapshot, SkillText, Step, Task, Team, TeamSetup, UmbraticSkill} from '../../../../packages/app/src/protocol';
+  Snapshot, Step, Task, Team, TeamSetup} from '../../../../packages/app/src/protocol';
 import {baseName, rank} from '../../../../packages/app/src/lookup';
 import {question} from '../../../../packages/app/src/runs';
 import {beats, followUp, type Beat, type Changes, type Script} from './script';
-import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, LOCAL, place, PROVIDERS, receipt, SKILLS, type Start, weeklyUpdate} from './world';
+import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, LOCAL, place, PROVIDERS, receipt, type Start, weeklyUpdate} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -96,8 +96,6 @@ export class Engine {
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
   private browsers: Browser[] = ['chrome'];
   private chromium: Pick<BrowserState, 'downloaded' | 'download'> = {downloaded: false, download: {progress: null, error: null}};
-  /** Umbratic's skills, by name, with when each was last saved. */
-  private skills = new Map<string, SkillText & {updatedAt: number}>(SKILLS.map(skill => [skill.name, {...skill}]));
   /** The channels' automations. They run only when the visitor says Run now: the demo keeps no time. */
   private automations: Automation[] = AUTOMATIONS.map(automation => ({...automation}));
   private local: LocalModels = structuredClone(LOCAL);
@@ -581,11 +579,6 @@ export class Engine {
     this.changed();
   }
 
-  private skillList(): UmbraticSkill[] {
-    return [...this.skills.values()].sort((a, b) => a.name.localeCompare(b.name))
-      .map(skill => ({name: skill.name, description: skill.description, updatedAt: skill.updatedAt}));
-  }
-
   // ---- the requests
 
   private answer(method: keyof Methods, params: never): unknown {
@@ -658,27 +651,6 @@ export class Engine {
         return {branch: 'main', base: null, dirty: true, ahead: 0, unmerged: 0, remote: true};
       }
       case 'skills.read': return '';
-      case 'skills.list': return this.skillList();
-      case 'skills.get': {
-        const found = this.skills.get((params as Methods['skills.get']['params']).name);
-        if (!found) throw new Error('There is no skill by that name.');
-        return {name: found.name, description: found.description, body: found.body};
-      }
-      case 'skills.save': {
-        const {name, description, body, previous} = params as Methods['skills.save']['params'];
-        if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name) || name.length > 64) throw new Error('A skill’s name is lowercase words joined by dashes, like weekly-update.');
-        if (name !== previous && this.skills.has(name)) throw new Error(`There is a skill named ${name} already.`);
-        if (previous && previous !== name) this.skills.delete(previous);
-        const saved = {name, description: description.replace(/\s+/g, ' ').trim(), body};
-        this.skills.set(name, {...saved, updatedAt: Date.now()});
-        this.emit('skills', this.skillList());
-        return saved;
-      }
-      case 'skills.remove': {
-        this.skills.delete((params as Methods['skills.remove']['params']).name);
-        this.emit('skills', this.skillList());
-        return null;
-      }
       case 'automations.list': return this.automationList();
       case 'automations.set': {
         const {id, ...change} = params as Methods['automations.set']['params'];

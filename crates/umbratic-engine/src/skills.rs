@@ -3,7 +3,6 @@
 //! its own skills. The lead lists them in its brief, and a task names the ones its worker is given under its prompt.
 
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use crate::model::{SkillText, UmbraticSkill};
 
@@ -76,13 +75,7 @@ pub fn list(folder: &Path) -> Vec<UmbraticSkill> {
             check_name(&name).ok()?;
             let text = std::fs::read_to_string(&file).ok()?;
             let (_, description, _) = parse(&text);
-            let updated_at = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |since| since.as_millis() as i64);
-            Some(UmbraticSkill { name, description, updated_at })
+            Some(UmbraticSkill { name, description })
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -106,11 +99,6 @@ pub fn get(folder: &Path, name: &str) -> Result<SkillText, String> {
     let text = std::fs::read_to_string(&file).map_err(|_| format!("There is no skill {name}. {}", names(folder)))?;
     let (_, description, body) = parse(&text);
     Ok(SkillText { name: name.to_owned(), description, body })
-}
-
-/// Whether a skill of that name is kept.
-pub fn exists(folder: &Path, name: &str) -> bool {
-    path_of(folder, name).is_ok_and(|file| file.is_file())
 }
 
 /// Keeps a skill, in place of the one of its name if there is one. The description is one line.
@@ -140,19 +128,12 @@ pub fn save(folder: &Path, name: &str, description: &str, body: &str) -> Result<
     Ok(SkillText { name: name.to_owned(), description, body: body.to_owned() })
 }
 
-/// Deletes a skill.
-pub fn remove(folder: &Path, name: &str) -> Result<(), String> {
-    let name = name.trim();
-    let file = path_of(folder, name)?;
-    std::fs::remove_file(&file).map_err(|_| format!("There is no skill {name}."))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn skills_are_saved_read_listed_and_removed() {
+    fn skills_are_saved_read_and_listed() {
         let scratch = tempfile::tempdir().unwrap();
         let folder = folder(scratch.path());
         assert!(list(&folder).is_empty());
@@ -165,7 +146,6 @@ mod tests {
 
         let listed = list(&folder);
         assert_eq!(listed.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(), ["release-notes", "weekly-update"]);
-        assert!(listed[0].updated_at > 0);
         let read = get(&folder, "weekly-update").unwrap();
         assert_eq!(read.body, "1. Read the merged PRs.\n2. Write it.");
 
@@ -173,10 +153,7 @@ mod tests {
         save(&folder, "weekly-update", "Write the weekly update", "Shorter.").unwrap();
         assert_eq!(get(&folder, "weekly-update").unwrap().body, "Shorter.");
         assert_eq!(list(&folder).len(), 2);
-
-        remove(&folder, "weekly-update").unwrap();
-        assert_eq!(get(&folder, "weekly-update").unwrap_err(), "There is no skill weekly-update. The skills are release-notes.");
-        assert!(remove(&folder, "weekly-update").is_err());
+        assert_eq!(get(&folder, "triage-bug").unwrap_err(), "There is no skill triage-bug. The skills are release-notes, weekly-update.");
     }
 
     #[test]

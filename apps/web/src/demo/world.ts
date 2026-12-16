@@ -1,6 +1,6 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
-import type {Automation, LocalModel, LocalModels, Model, Provider, ProviderId, Seat, SkillText} from '../../../../packages/app/src/protocol';
+import type {Automation, LocalModel, LocalModels, Model, Provider, ProviderId, Seat} from '../../../../packages/app/src/protocol';
 import {output, text, tool, under, type Changes, type Script} from './script';
 
 export const HOME = '/Users/you';
@@ -699,39 +699,6 @@ const releaseNotesSaved = said('@You Saved as the skill **release-notes**. Next 
 
 const darkModeQuestion = said('The colors are written straight into 14 files under `src/styles`, so the first step is to move them into variables either way. Then it depends on how people turn it on.\n\nQUESTION: Should dark mode follow the system setting, or have its own switch?\n- **Follow the system (recommended):** no new control, and it matches the rest of the visitor’s screen\n- **A switch in the header:** visitors choose, and the choice is remembered',
   tool('Searching for "#fff"', 'rg -c "#fff|#000" src/styles'), output('src/styles/base.css:31\nsrc/styles/nav.css:12\nsrc/styles/cards.css:9'));
-
-/** Umbratic's skills as the demo starts with them. */
-export const SKILLS: (SkillText & {updatedAt: number})[] = [
-  {name: 'release-notes', description: 'Write the changelog and the release page for a new version', updatedAt: ago(60 * 3), body: [
-    'Write release notes for the version being released, from the commits since the last tag.',
-    '',
-    '1. Run `git log --oneline $(git describe --tags --abbrev=0)..HEAD` and read each change that a person using the app would notice. Leave out refactors, tests and CI.',
-    '2. Add the version to the top of `CHANGELOG.md` and write `docs/releases/<version>.md`. Both list the same changes, one bullet each, in the same order.',
-    '3. Write for the person using the app, not for us: say what they can now do, and name buttons and keys as they read on screen (**New skill**, ⌘K).',
-    '4. Start with what is new, then what changed, then fixes. No more than one sentence a bullet.',
-    '5. Run `npm run check:architecture`: it fails when the two files list a different number of changes.',
-  ].join('\n')},
-  {name: 'triage-bug', description: 'Find out why a reported bug happens before anyone fixes it', updatedAt: ago(60 * 24 * 4), body: [
-    'A bug report comes in. Before changing any code:',
-    '',
-    '- Reproduce it. Write the shortest steps that show it, and the version and platform it happens on.',
-    '- Find the commit that brought it in, with `git bisect` when it used to work.',
-    '- Write a failing test that shows the bug. Keep it in the fix.',
-    '- Say in one paragraph why it happens, naming the file and the function.',
-    '',
-    'Report back with the steps, the cause and the test. Fix it only when the lead says so.',
-  ].join('\n')},
-  {name: 'weekly-update', description: 'Sum up what the team shipped this week for the Friday update', updatedAt: ago(60 * 24 * 9), body: [
-    'Write the Friday update from this week’s merged work.',
-    '',
-    '- Read `git log --since="last monday" --merges` and the pull requests they came from.',
-    '- Group what shipped under **Shipped**, what is half done under **In progress**, and anything stuck under **Blocked**, with who it waits on.',
-    '- One line an item, in plain words, with the pull request linked.',
-    '- End with the one or two things planned for next week.',
-    '',
-    'Keep it under 200 words. Post it as a reply, not a file.',
-  ].join('\n')},
-];
 
 /** The last time before now, or the next after it, that a day of the week (0 is Sunday) reached this local time. */
 function weekday(day: number, hour: number, minute: number, next: boolean): number {

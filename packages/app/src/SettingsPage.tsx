@@ -1,17 +1,17 @@
 import React, {memo, useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
-import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {dmModels} from './dms';
 import {ConfirmDialog, SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
-import {copyText, desktop, windows, getKeepAwakeLidClosed, getLaunchAtLogin, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed, setLaunchAtLogin} from './host';
+import {copyText, desktop, getKeepAwakeLidClosed, getLaunchAtLogin, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed, setLaunchAtLogin} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
-import type {BrowserSettings, BrowserState, Extensions, FileView, Provider, ProviderId, Seat, Settings, SkillText, Theme, UmbraticSkill} from './protocol';
+import type {BrowserSettings, BrowserState, Extensions, FileView, Provider, ProviderId, Seat, Settings, Theme} from './protocol';
 import {ProviderPage, type ExtensionActions, type LocalActions} from './ProviderPage';
 import {anyBrowser, browserChoices, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
@@ -19,25 +19,14 @@ import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 import {UpdateSettings} from './UpdateSettings';
 
-export type SettingsSection = 'general' | 'dms' | 'skills' | 'connections' | 'keyboard' | 'updates' | 'about';
+export type SettingsSection = 'general' | 'dms' | 'connections' | 'keyboard' | 'updates' | 'about';
 
 const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
-  {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'skills', label: 'Skills'},
-  {id: 'connections', label: 'Connections'},
+  {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'connections', label: 'Connections'},
   {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
 ];
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
-
-/** What the Skills section does with Umbratic's skills. */
-export type SkillActions = {
-  get: (name: string) => Promise<SkillText>;
-  save: (skill: SkillText, previous: string | null) => Promise<SkillText>;
-  remove: (name: string) => Promise<unknown>;
-};
-
-/** A skill being written that has no name yet, as Skills' open skill. */
-export const NEW_SKILL = '';
 
 /** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
 export type Recording = {id: string; refusal: string | null};
@@ -47,7 +36,7 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, skills, skill, onSkill, skillActions, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -68,8 +57,6 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   onAskLimits: (id: ProviderId) => void;
   onOpenSkillFile?: (file: FileView) => void;
   onEditProfile?: () => void;
-  /** Umbratic's skills; the one open in Skills (`NEW_SKILL` for a new one), or null for the list. */
-  skills: UmbraticSkill[]; skill: string | null; onSkill: (name: string | null) => void; skillActions: SkillActions;
   /** False while Settings is animating closed so Escape stops intercepting immediately. */
   active?: boolean;
   onClose: () => void;
@@ -79,9 +66,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   useEscape(onClose, active);
   const opened = section === 'connections' ? providerList.find(item => item.id === provider) ?? null : null;
   useEscape(() => onProvider(null), active && !!opened);
-  const editing = section === 'skills' ? skill : null;
-  useEscape(() => onSkill(null), active && editing !== null);
-  const pageKey = opened ? opened.id : editing !== null ? `skill ${editing}` : section;
+  const pageKey = opened ? opened.id : section;
   useEffect(() => { scrollRef.current?.scrollTo({y: 0, animated: false}); }, [pageKey]);
   /** Why a change on a CLI's page did not take. */
   const [refused, setRefused] = useState<string | null>(null);
@@ -134,7 +119,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     else onSet({browser: next});
   };
   const title = SECTION_LABELS.find(item => item.id === section)!.label;
-  const choose = (next: SettingsSection) => { onRecord(null); onProvider(null); onSkill(null); onSection(next); };
+  const choose = (next: SettingsSection) => { onRecord(null); onProvider(null); onSection(next); };
 
   let body: ReactNode = null;
   if (section === 'general') {
@@ -223,10 +208,6 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     </>;
   } else if (section === 'dms') {
     body = <DirectMessages settings={settings} providers={providerList} onSet={onSet} />;
-  } else if (section === 'skills') {
-    body = editing !== null
-      ? <SkillEditor key={editing} name={editing} actions={skillActions} onDone={onSkill} onError={setRefused} />
-      : <SkillList skills={skills} onOpen={onSkill} />;
   } else if (opened) {
     body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions} local={local}
       localInternet={settings.localInternet} onLocalInternet={localInternet => onSet({localInternet})}
@@ -284,15 +265,15 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     <ScrollView ref={scrollRef} {...noFocusRing} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
       <View style={styles.column}>
         <View style={styles.head}>
-          {opened || editing !== null ? <View style={styles.crumbs}>
-            <Hoverable accessibilityRole="button" accessibilityLabel={`Back to ${title}`} onPress={() => (opened ? onProvider(null) : onSkill(null))}
+          {opened ? <View style={styles.crumbs}>
+            <Hoverable accessibilityRole="button" accessibilityLabel={`Back to ${title}`} onPress={() => onProvider(null)}
               style={({hovered}) => (hovered ? {opacity: 0.6} : null)}>
               <Text selectable={false} style={[styles.title, styles.crumb]}>{title}</Text>
             </Hoverable>
             <Icon name="chevronRight" color={colors.muted} size={18} stroke={2} />
-            <Text accessibilityRole="header" numberOfLines={1} style={[styles.title, styles.here]}>{opened ? opened.name : editing || 'New skill'}</Text>
+            <Text accessibilityRole="header" numberOfLines={1} style={[styles.title, styles.here]}>{opened.name}</Text>
           </View> : <Text accessibilityRole="header" style={styles.title}>{title}</Text>}
-          {!!(error ?? (section === 'general' && generalError) ?? ((opened || editing !== null) && refused)) && (
+          {!!(error ?? (section === 'general' && generalError) ?? (opened && refused)) && (
             <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>
               {error ?? (section === 'general' ? generalError : null) ?? refused}
             </Text>
@@ -333,72 +314,6 @@ function DirectMessages({settings, providers, onSet}: {settings: Settings; provi
         setAnchor(null);
         if (seat && !listed.some(item => same(item, seat))) onSet({dmModels: [...listed, {...seat, effort: 'default', fast: false}]});
       }} /> : null}
-  </>;
-}
-
-/** Umbratic's skills, each opening to be edited, and New skill. */
-function SkillList({skills, onOpen}: {skills: UmbraticSkill[]; onOpen: (name: string) => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  return <>
-    <Group>
-      {skills.map((item, index) => <Hoverable key={item.name} accessibilityRole="button" accessibilityLabel={item.name} onPress={() => onOpen(item.name)}
-        style={({hovered}) => [styles.row, index === skills.length - 1 && styles.rowLast, hovered && {backgroundColor: colors.fill},
-          index === 0 && styles.firstRow, index === skills.length - 1 && styles.lastRow]}>
-        <Text selectable={false} numberOfLines={1} style={styles.label}>{item.name}</Text>
-        <Text selectable={false} numberOfLines={1} style={styles.caption}>{item.description}</Text>
-      </Hoverable>)}
-      {!skills.length ? <View style={[styles.row, styles.rowLast]}><Text style={styles.caption}>No skills yet.</Text></View> : null}
-    </Group>
-    <View style={styles.footer}>
-      <Button label="New skill" icon="plus" onPress={() => onOpen(NEW_SKILL)} />
-    </View>
-  </>;
-}
-
-/** One skill as plain text, its name, what it is for and its instructions, with Save and Delete. */
-function SkillEditor({name, actions, onDone, onError}: {
-  name: string; actions: SkillActions; onDone: (name: string | null) => void; onError: (reason: string | null) => void;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const fresh = name === NEW_SKILL;
-  const [text, setText] = useState<SkillText | null>(fresh ? {name: '', description: '', body: ''} : null);
-  const [saved, setSaved] = useState<SkillText | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [asking, setAsking] = useState(false);
-  useEffect(() => {
-    if (fresh) return;
-    let current = true;
-    actions.get(name).then(skill => { if (current) { setText(skill); setSaved(skill); } }, reason => { if (current) onError(String(reason?.message ?? reason)); });
-    return () => { current = false; };
-  }, [name]);
-  if (!text) return null;
-  const change = (part: Partial<SkillText>) => setText(was => (was ? {...was, ...part} : was));
-  const unchanged = !!saved && saved.name === text.name.trim() && saved.description === text.description.trim() && saved.body === text.body;
-  const save = () => {
-    setBusy(true); onError(null);
-    actions.save({...text, name: text.name.trim(), description: text.description.trim()}, fresh ? null : name)
-      .then(skill => { setBusy(false); onDone(skill.name); }, reason => { setBusy(false); onError(String(reason?.message ?? reason)); });
-  };
-  const field = {placeholderTextColor: colors.faint, selectionColor: windows ? undefined : colors.selection};
-  return <>
-    <Group>
-      <View style={styles.row}>
-        <SingleLineInput value={text.name} onChangeText={value => change({name: value})} placeholder="weekly-update" accessibilityLabel="Name" autoFocus={fresh} />
-      </View>
-      <View style={styles.row}>
-        <SingleLineInput value={text.description} onChangeText={value => change({description: value})} placeholder="When to use it" accessibilityLabel="Description" spellCheck />
-      </View>
-      <View style={[styles.row, styles.rowLast]}>
-        <TextInput multiline {...noFocusRing} {...field} value={text.body} onChangeText={value => change({body: value})} textAlignVertical="top"
-          placeholder="How to do it" accessibilityLabel="Instructions" style={styles.skillBody} />
-      </View>
-    </Group>
-    <View style={styles.footer}>
-      {fresh ? null : <Button label="Delete" danger onPress={() => setAsking(true)} style={styles.delete} />}
-      <Button label="Save" primary disabled={busy || unchanged || !text.name.trim() || !text.description.trim() || !text.body.trim()} onPress={save} />
-    </View>
-    {asking ? <ConfirmDialog title={`Delete ${name}?`} body="The team will no longer have it." confirm="Delete" onClose={() => setAsking(false)}
-      onConfirm={() => { actions.remove(name).then(() => onDone(null), reason => onError(String(reason?.message ?? reason))); }} /> : null}
   </>;
 }
 
@@ -546,10 +461,6 @@ const useStyles = themed(colors => StyleSheet.create({
   theme: {width: 230},
   dmRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
   dmName: {flex: 1, fontSize: 14, color: colors.text},
-  firstRow: {borderTopLeftRadius: 12, borderTopRightRadius: 12},
-  lastRow: {borderBottomLeftRadius: 12, borderBottomRightRadius: 12},
-  skillBody: {minHeight: 320, fontSize: 13.5, lineHeight: 20, color: colors.text, padding: 0},
-  delete: {marginRight: 'auto'},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},
   look: {minWidth: 104},

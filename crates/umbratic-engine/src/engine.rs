@@ -1430,18 +1430,6 @@ impl Engine {
             }
             "steps.watch" => return Ok(Value::Null),
             "board" => return answer(self.board_result()?),
-            "skills.list" => return answer(skills::list(&self.skills_folder())),
-            "skills.get" => return answer(skills::get(&self.skills_folder(), &given::<String>(params, "name")?)?),
-            "skills.save" => {
-                let previous = params["previous"].as_str();
-                let saved = self.save_skill(&given::<String>(params, "name")?, &given::<String>(params, "description")?, &given::<String>(params, "body")?, previous)?;
-                return answer(saved);
-            }
-            "skills.remove" => {
-                skills::remove(&self.skills_folder(), &given::<String>(params, "name")?)?;
-                self.skills_changed();
-                return Ok(Value::Null);
-            }
             "channels.open" => return answer(self.open_channel_result(params)?),
             "channels.setNotes" => {
                 let id: String = given(params, "id")?;
@@ -3379,33 +3367,10 @@ impl Engine {
         skills::folder(&self.data_dir)
     }
 
-    /// Tells every window what skills there are now.
-    fn skills_changed(&self) {
-        self.emit("skills", &skills::list(&self.skills_folder()));
-    }
-
-    /// The person keeps a skill from its editor: a new one, or `previous` as it is now, renamed when its name changed.
-    /// A name another skill has is refused.
-    fn save_skill(&self, name: &str, description: &str, body: &str, previous: Option<&str>) -> Answer<SkillText> {
-        let folder = self.skills_folder();
-        let name = name.trim();
-        let previous = previous.map(str::trim).filter(|previous| !previous.is_empty());
-        if previous != Some(name) && skills::exists(&folder, name) {
-            return Err(format!("There is a skill named {name} already."));
-        }
-        let saved = skills::save(&folder, name, description, body)?;
-        if let Some(previous) = previous.filter(|previous| *previous != name) {
-            let _ = skills::remove(&folder, previous);
-        }
-        self.skills_changed();
-        Ok(saved)
-    }
-
     /// The lead keeps a skill, in place of the one of its name if there is one, and the channel shows a quiet line
     /// saying so.
     fn lead_saves_skill(&self, context: &Context, name: &str, description: &str, body: &str) -> Answer<String> {
         let saved = skills::save(&self.skills_folder(), name, description, body)?;
-        self.skills_changed();
         self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Skill, true, &saved.name, None, false);
         Ok(format!("Saved skill {}.", saved.name))
     }
@@ -6976,40 +6941,10 @@ mod tests {
         assert_eq!(entry["wasConnected"], true);
     }
 
-    /// The person's skills: saved, listed, read, renamed and removed over the interface's requests, each change told
-    /// to every window. A new skill may not take a name another has.
+    /// The CLIs' own skills are read by path, and only those they listed.
     #[tokio::test]
-    async fn skills_are_kept_for_the_person() {
-        let (scratch, _project, engine) = started().await;
-        let mut events = engine.events();
-        let saved = engine
-            .call("skills.save", &json!({"name": "weekly-update", "description": "Write the weekly update", "body": "1. Read the merged PRs."}))
-            .await
-            .unwrap();
-        assert_eq!(saved["name"], "weekly-update");
-        assert!(scratch.path().join("data/skills/weekly-update.md").is_file());
-        let heard: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
-        assert_eq!((heard["event"].as_str(), heard["data"][0]["name"].as_str()), (Some("skills"), Some("weekly-update")));
-
-        let error = engine.call("skills.save", &json!({"name": "weekly-update", "description": "Again", "body": "Twice."})).await.unwrap_err();
-        assert_eq!(error, "There is a skill named weekly-update already.");
-        let error = engine.call("skills.save", &json!({"name": "Weekly Update", "description": "x", "body": "y"})).await.unwrap_err();
-        assert!(error.contains("cannot name a skill"), "{error}");
-
-        // Edited under a new name, it is the one skill still.
-        engine
-            .call("skills.save", &json!({"name": "weekly-report", "description": "Write the weekly report", "body": "Shorter.", "previous": "weekly-update"}))
-            .await
-            .unwrap();
-        let listed = engine.call("skills.list", &json!({})).await.unwrap();
-        assert_eq!(listed.as_array().unwrap().iter().map(|skill| skill["name"].as_str().unwrap()).collect::<Vec<_>>(), ["weekly-report"]);
-        assert!(listed[0]["updatedAt"].as_i64().unwrap() > 0);
-        let read = engine.call("skills.get", &json!({"name": "weekly-report"})).await.unwrap();
-        assert_eq!((read["description"].as_str(), read["body"].as_str()), (Some("Write the weekly report"), Some("Shorter.")));
-
-        engine.call("skills.remove", &json!({"name": "weekly-report"})).await.unwrap();
-        assert_eq!(engine.call("skills.list", &json!({})).await.unwrap(), json!([]));
-        // The CLIs' own skills are read as before, by path, and only those they listed.
+    async fn only_the_skills_a_cli_listed_are_read() {
+        let (_scratch, _project, engine) = started().await;
         assert!(engine.call("skills.read", &json!({"path": "/etc/passwd"})).await.is_err());
     }
 

@@ -682,7 +682,7 @@ const NO_TASKS: Task[] = [];
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenSkill, automations, onOpenAutomation, onReadImage, queued, sent, read}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, automations, onOpenAutomation, onReadImage, queued, sent, read}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -695,8 +695,6 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   steps?: StepsSource;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
-  /** Opens one of Umbratic's skills, from the line saying the lead saved it. */
-  onOpenSkill?: (name: string) => void;
   /** The automations there are, for the line saying the lead made one, which opens it. */
   automations?: Automation[];
   onOpenAutomation?: (automation: Automation) => void;
@@ -893,7 +891,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
           }
           if (block.type === 'skill') {
             return <View key={block.key} style={styles.steps}>
-              <Line text={`Saved skill ${block.name}`} onPress={onOpenSkill ? () => onOpenSkill(block.name) : undefined} />
+              <Line text={`Saved skill ${block.name}`} />
             </View>;
           }
           if (block.type === 'scheduled') {

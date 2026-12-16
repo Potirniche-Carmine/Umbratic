@@ -678,7 +678,7 @@ mod tests {
     fn agents_know_each_other_by_handle_alone() {
         let team = team();
         let open = ["- task 3 'Fix login': worker-1, working".to_owned()];
-        let skills = [UmbraticSkill { name: "weekly-update".to_owned(), description: "Write the weekly update.".to_owned(), updated_at: 1 }];
+        let skills = [UmbraticSkill { name: "weekly-update".to_owned(), description: "Write the weekly update.".to_owned() }];
         let lead = lead_brief(&LeadBrief {
             person: "Carmine",
             channel: "general",
@@ -880,7 +880,7 @@ mod tests {
 
         let team = team();
         let many: Vec<UmbraticSkill> =
-            (0..45).map(|n| UmbraticSkill { name: format!("skill-{n:02}"), description: format!("Does {n}."), updated_at: 0 }).collect();
+            (0..45).map(|n| UmbraticSkill { name: format!("skill-{n:02}"), description: format!("Does {n}.") }).collect();
         let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, notes: "", open_tasks: &[], recent: "", skills: &many, offline: &[] });
         assert!(lead.contains("- skill-39: Does 39.\n- and 5 more, which `read_skill` names"), "{lead}");
         assert!(!lead.contains("skill-40"), "{lead}");

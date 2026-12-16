@@ -5,7 +5,7 @@ import {Engine, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur} from './host';
 import {createNotifier} from './notify';
 import {keepNotes, tellNote} from './notes';
-import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, SkillText, Theme, UmbraticSkill} from './protocol';
+import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -314,8 +314,6 @@ export function useEngine(props: EngineProps | undefined) {
   const [activityById, setActivityById] = useState<Record<string, Record<string, Activity>>>({});
   /** Every channel's tasks the Board shows, and all of those opened, kept current by `task` events. */
   const [tasksById, setTasksById] = useState<Record<string, Task[]>>({});
-  /** Umbratic's own skills, by name, kept current by `skills` events. */
-  const [skills, setSkills] = useState<UmbraticSkill[]>([]);
   /** Every channel's automations, kept current by `automations` events. */
   const [automations, setAutomations] = useState<Automation[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -558,12 +556,10 @@ export function useEngine(props: EngineProps | undefined) {
       }, fail);
       Promise.all([
         engine.call('board', {}),
-        engine.call('skills.list', {}),
         engine.call('automations.list', {}),
-      ]).then(([board, skillList, autoList]) => {
+      ]).then(([board, autoList]) => {
         notices.seedTasks(board.tasks);
         setTasksById(prev => mergeTasks(prev, board.tasks));
-        setSkills(skillList);
         setAutomations(autoList);
       }, fail);
     };
@@ -577,7 +573,6 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('channel', acceptChannel),
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
-      engine.on('skills', setSkills),
       engine.on('automations', setAutomations),
       engine.on('message', message => {
         const id = message.channelId;
@@ -855,11 +850,6 @@ export function useEngine(props: EngineProps | undefined) {
     taskDiff(channelId: string, taskId: string) { return call('tasks.diff', {channelId, taskId}); },
     /** Reads the markdown body of a single skill or command of a CLI's own, on demand. */
     readSkill(path: string) { return call('skills.read', {path}); },
-    /** One of Umbratic's skills with its instructions. */
-    skill(name: string) { return call('skills.get', {name}); },
-    /** Keeps a skill: a new one, or `previous` as edited. Whoever asks says what went wrong. */
-    saveSkill(skill: SkillText, previous: string | null) { return call('skills.save', {...skill, previous}); },
-    removeSkill(name: string) { return call('skills.remove', {name}); },
     /** Runs an automation now; its schedule stays as it is. */
     runAutomation(id: string) { call('automations.run', {id}).catch(fail); },
     /** Pauses, resumes or edits an automation. Whoever asks says what went wrong. */
@@ -919,7 +909,6 @@ export function useEngine(props: EngineProps | undefined) {
     loadingById,
     activityById,
     tasksById,
-    skills,
     automations,
     error,
     teamError,

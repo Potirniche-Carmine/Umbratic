@@ -209,13 +209,6 @@ export type Skill = {
   kind?: 'skill' | 'command';
 };
 
-/** One of Umbratic's own skills: instructions for recurring work that any CLI follows, kept in `<data>/skills/<name>.md`.
- * `name` is kebab-case and unique; `updatedAt` is when its file last changed, in milliseconds since 1970. */
-export type UmbraticSkill = {name: string; description: string; updatedAt: number};
-
-/** One of Umbratic's skills with its instructions, as its editor shows it. */
-export type SkillText = {name: string; description: string; body: string};
-
 /**
  * What a CLI has beyond its own tools, as the CLI itself lists it. Asked for at startup, every five hours, and on
  * manual refresh, and never written down: all of it lives in the CLI's own files.
@@ -730,13 +723,6 @@ export type Methods = {
   'channels.git': {params: {id: string}; result: GitState | null};
   /** Reads the markdown body of a single skill or command file of a CLI's own, on demand. */
   'skills.read': {params: {path: string}; result: string};
-  /** Umbratic's own skills, by name. */
-  'skills.list': {params: {}; result: UmbraticSkill[]};
-  'skills.get': {params: {name: string}; result: SkillText};
-  /** Keeps a skill: a new one, or with `previous` that one as it is now, renamed when `name` differs. A name another
-   * skill has is refused. Names are kebab-case, at most 64 characters; the body at most 20,000. */
-  'skills.save': {params: {name: string; description: string; body: string; previous?: string | null}; result: SkillText};
-  'skills.remove': {params: {name: string}; result: null};
   /** What the Board shows: every channel's tasks that are not over, and those over in the last 7 days. The `task`
    * event keeps it current. */
   'board': {params: {}; result: {tasks: Task[]}};
@@ -835,8 +821,6 @@ export type Events = {
   extensions: Extensions;
   /** A task as it is now: started, changed status, or a new message in its thread. To every window. */
   task: Task;
-  /** Umbratic's skills as they are now, after one was saved or removed. */
-  skills: UmbraticSkill[];
   /** Every automation as it is now, after one was made, changed, ran or removed. */
   automations: Automation[];
   /** The local models, whenever one's state changes, and as a download goes, at most twice a second. */
