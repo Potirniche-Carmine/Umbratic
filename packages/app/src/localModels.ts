@@ -56,6 +56,18 @@ export function needsWords(model: Pick<LocalModel, 'needs'>): string {
   return `Needs about ${Math.ceil(model.needs / GIB)} GB of memory`;
 }
 
+/** The local model in memory now, as a chat on it marks it: which it is, and whether a turn is using it. */
+export type LoadedLocal = Pick<LocalModel, 'id' | 'model' | 'name' | 'inUse'>;
+
+/** The model in memory among those listed, or none: one is at a time. The same object as `before` when nothing of
+ * it changed, so that what shows it is not drawn again as a download goes. */
+export function loadedLocal(local: Pick<LocalModels, 'models'>, before: LoadedLocal | null = null): LoadedLocal | null {
+  const found = local.models.find(model => model.loaded);
+  if (!found) return null;
+  if (before && before.id === found.id && before.model === found.model && before.name === found.name && before.inUse === found.inUse) return before;
+  return {id: found.id, model: found.model, name: found.name, inUse: found.inUse};
+}
+
 /** What a model's row offers at its right. */
 export type LocalAction = 'download' | 'resume' | 'cancel' | 'delete' | null;
 

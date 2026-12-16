@@ -649,12 +649,19 @@ export class Engine {
         this.emit('local', structuredClone(this.local));
         return structuredClone(this.local);
       }
+      case 'local.unload': {
+        const id = (params as Methods['local.unload']['params']).id;
+        const model = this.local.models.find(item => item.id === id);
+        if (model) Object.assign(model, {loaded: false, inUse: false});
+        this.emit('local', structuredClone(this.local));
+        return structuredClone(this.local);
+      }
       case 'local.remove': {
         const id = (params as Methods['local.remove']['params']).id;
         const model = this.local.models.find(item => item.id === id);
         this.stopDownload(id);
         if (model?.imported) this.local.models = this.local.models.filter(item => item !== model);
-        else if (model) Object.assign(model, {state: 'absent', step: null, done: 0, error: null});
+        else if (model) Object.assign(model, {state: 'absent', step: null, done: 0, error: null, loaded: false, inUse: false});
         this.listLocal();
         this.emit('local', structuredClone(this.local));
         return structuredClone(this.local);

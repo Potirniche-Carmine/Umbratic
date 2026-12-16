@@ -19,7 +19,8 @@
 //!
 //! A turn of OpenCode on a local model (`lease`) starts the model's server on 127.0.0.1, on a free port and offline,
 //! when it is not running, and waits until it answers. Turns on the same model share it; a turn on another model waits
-//! until no turn uses the running one, then replaces it. It stops after `IDLE` without a turn, and with the engine.
+//! until no turn uses the running one, then replaces it. It stops after `IDLE` without a turn, when the person unloads
+//! it (`unload`), and with the engine. The list says which model is loaded, and the windows are told as that changes.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -40,7 +41,7 @@ use crate::providers::{self, Process};
 /// The provider OpenCode is told the local models are of: a model is `umbratic/<id>` among OpenCode's.
 pub const PROVIDER: &str = "umbratic";
 /// How long a server is kept running without a turn.
-pub const IDLE: Duration = Duration::from_secs(10 * 60);
+pub const IDLE: Duration = Duration::from_secs(3 * 60);
 /// How long a model may take to load: a model of 36 GB read from a slow disk takes minutes.
 const LOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How long a server is given to stop by itself before it is made to.
@@ -550,14 +551,28 @@ pub struct Lease {
     pub port: u16,
     pub context: u64,
     pub output: u64,
+    /// The reasoning efforts its server takes (`Local::efforts`), which OpenCode is told as the model's variants.
+    pub efforts: Vec<String>,
 }
 
 impl Lease {
     /// What OpenCode is told of the model's server, as its configuration's provider of this name: OpenCode 2 and
-    /// OpenCode 1 each in their own shape. No key: the server takes none.
+    /// OpenCode 1 each in their own shape. No key: the server takes none. Each effort is a variant that sends it
+    /// as the request's `reasoning_effort`: OpenCode 2 lists variants, OpenCode 1 keeps them by name.
     pub fn provider(&self, v1: bool) -> Value {
         let url = format!("http://127.0.0.1:{}/v1", self.port);
-        let models = json!({ self.id.clone(): {"name": self.name, "limit": {"context": self.context, "output": self.output}} });
+        let mut model = json!({"name": self.name, "limit": {"context": self.context, "output": self.output}});
+        if !self.efforts.is_empty() {
+            model["variants"] = if v1 {
+                self.efforts.iter().map(|effort| (effort.clone(), json!({"reasoningEffort": effort}))).collect::<serde_json::Map<String, Value>>().into()
+            } else {
+                self.efforts.iter().map(|effort| json!({"id": effort, "settings": {"reasoningEffort": effort}})).collect::<Vec<Value>>().into()
+            };
+            if v1 {
+                model["reasoning"] = json!(true);
+            }
+        }
+        let models = json!({ self.id.clone(): model });
         if v1 {
             json!({"name": "Umbratic", "npm": "@ai-sdk/openai-compatible", "options": {"baseURL": url}, "models": models})
         } else {
@@ -575,6 +590,8 @@ impl Drop for Lease {
         }
         drop(state);
         self.local.freed.notify_waiters();
+        // The list says whether a turn uses the model.
+        self.local.tell(false);
     }
 }
 
@@ -777,6 +794,21 @@ impl Local {
         }
     }
 
+    /// The reasoning efforts a model takes, least first: those Splash recorded as it installed the model, by what the
+    /// model's own chat template makes of them, with "none" first where the model thinks unasked and none turns
+    /// that off. Empty until the model is installed, where its template tells no efforts apart, and with llama.cpp.
+    pub fn efforts(&self, entry: &Entry) -> Vec<String> {
+        if self.catalog.as_ref().is_none_or(|catalog| catalog.engine != LocalEngine::Splash) {
+            return Vec::new();
+        }
+        let (home, model) = match &entry.source {
+            Source::Splash { model, .. } => (self.model_dir(&entry.id).join("home"), model.clone()),
+            Source::Brought { .. } => (self.brought_home(), format!("{PROVIDER}/{}", entry.id)),
+            Source::Gguf { .. } => return Vec::new(),
+        };
+        splash_efforts(&home, &model)
+    }
+
     /// The models that are ready, as OpenCode lists them.
     pub fn ready_models(&self) -> Vec<Model> {
         let Some(catalog) = &self.catalog else { return Vec::new() };
@@ -792,7 +824,7 @@ impl Local {
             .map(|entry| Model {
                 id: format!("{PROVIDER}/{}", entry.id),
                 label: entry.name.clone(),
-                efforts: Vec::new(),
+                efforts: self.efforts(entry),
                 context_window: Some(chosen(entry, self.settings_of(&entry.id).as_ref()).0),
                 fast: false,
                 default: false,
@@ -821,6 +853,7 @@ impl Local {
         let row = |entry: &Entry, state_now: LocalState, progress: Progress, error: Option<String>, imported: bool| {
             let (context, kv) = chosen(entry, state.settings.get(&entry.id));
             let needed = needs(entry, engine, context, kv);
+            let served = state.serving.as_ref().filter(|serving| serving.id == entry.id);
             LocalModel {
                 id: entry.id.clone(),
                 name: entry.name.clone(),
@@ -844,6 +877,8 @@ impl Local {
                 total: progress.total,
                 step: progress.step,
                 error: if state_now == LocalState::Failed { error } else { None },
+                loaded: served.is_some(),
+                in_use: served.is_some_and(|serving| serving.users > 0),
             }
         };
         let mut models: Vec<LocalModel> = catalog
@@ -989,6 +1024,29 @@ impl Local {
         }
         self.held().failed.remove(id);
         self.tell(true);
+        Ok(())
+    }
+
+    /// Stops the server of a model that is loaded, which gives its memory back. One that is answering is left: its
+    /// turn would fail. A model that is not loaded is as asked already.
+    pub async fn unload(&self, id: &str) -> Result<(), String> {
+        let name = self.entry(id).map_or_else(|| id.to_owned(), |entry| entry.name);
+        let _deciding = self.starting.lock().await;
+        let process = {
+            let mut state = self.held();
+            match &state.serving {
+                Some(serving) if serving.id == id && serving.users > 0 => {
+                    return Err(format!("{name} is answering in a chat. Unload it once it is done, or stop the agent first."));
+                }
+                Some(serving) if serving.id == id => state.serving.take().and_then(|mut serving| serving.process.take()),
+                _ => None,
+            }
+        };
+        if let Some(process) = process {
+            crate::log_info!("local", "unloading the model as asked");
+            self.stopped(process).await;
+            self.tell(false);
+        }
         Ok(())
     }
 
@@ -1678,6 +1736,7 @@ impl Local {
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
+            let efforts = self.efforts(&entry);
             let (waiting, replaced) = {
                 let mut state = self.held();
                 let alive =
@@ -1685,7 +1744,10 @@ impl Local {
                 match state.serving.as_mut() {
                     Some(serving) if serving.id == id && serving.asked == asked && alive => {
                         serving.users += 1;
-                        return Ok(self.leased(&entry, serving));
+                        let lease = self.leased(&entry, serving, efforts);
+                        drop(state);
+                        self.tell(false);
+                        return Ok(lease);
                     }
                     // Another model, or this one with other settings, waits for its turns to end.
                     Some(serving) if serving.users > 0 && (serving.id != id || serving.asked != asked) => (true, None),
@@ -1703,17 +1765,23 @@ impl Local {
             }
             if let Some(process) = replaced {
                 self.stopped(process).await;
+                self.tell(false);
             }
             note("Loading the model");
             let serving = self.start(&entry, asked).await?;
-            let mut state = self.held();
-            let serving = state.serving.insert(serving);
-            return Ok(self.leased(&entry, serving));
+            let lease = {
+                let mut state = self.held();
+                let serving = state.serving.insert(serving);
+                self.leased(&entry, serving, efforts)
+            };
+            // The list says the model is loaded.
+            self.tell(false);
+            return Ok(lease);
         }
     }
 
-    fn leased(self: &Arc<Self>, entry: &Entry, serving: &Serving) -> Lease {
-        Lease { local: self.clone(), id: entry.id.clone(), name: entry.name.clone(), port: serving.port, context: serving.context, output: serving.output }
+    fn leased(self: &Arc<Self>, entry: &Entry, serving: &Serving, efforts: Vec<String>) -> Lease {
+        Lease { local: self.clone(), id: entry.id.clone(), name: entry.name.clone(), port: serving.port, context: serving.context, output: serving.output, efforts }
     }
 
     /// What starts the server of a model with `asked`, its context and its KV cache's bits, on `port`: the program,
@@ -1820,6 +1888,7 @@ impl Local {
             if let Some(process) = idle {
                 crate::log_info!("local", "stopping the idle model server");
                 local.stopped(process).await;
+                local.tell(false);
             }
         }
     }
@@ -2081,6 +2150,34 @@ fn copy_counted(from: &Path, to: &Path, done: &std::sync::atomic::AtomicU64, sto
 /// Where Splash keeps what it prepares, under the HOME it runs with.
 fn splash_models_dir(home: &Path) -> PathBuf {
     home.join("Library/Application Support/Splash/models")
+}
+
+/// The reasoning efforts Splash recorded for `model` as it installed it under `home`: `reasoning` in the record of
+/// its assembly (`models/.resolved/<digest>/model.json`), which is what its server says at /v1/models: whether the
+/// model thinks when a request names no effort, and the efforts its chat template tells apart. "none" comes first
+/// where it thinks unasked: an effort of none is what turns that off. Empty when no record of the model says.
+fn splash_efforts(home: &Path, model: &str) -> Vec<String> {
+    let Ok(assemblies) = std::fs::read_dir(splash_models_dir(home).join(".resolved")) else { return Vec::new() };
+    for assembly in assemblies.flatten() {
+        let record = std::fs::read_to_string(assembly.path().join("model.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let Some(record) = record.filter(|record| record["model"].as_str() == Some(model)) else { continue };
+        let reasoning = &record["reasoning"];
+        let told: Vec<String> = reasoning["efforts"]
+            .as_array()
+            .map(|efforts| efforts.iter().filter_map(Value::as_str).filter(|effort| *effort != "none" && plain_effort(effort)).map(str::to_owned).collect())
+            .unwrap_or_default();
+        if told.is_empty() {
+            return Vec::new();
+        }
+        let off = reasoning["thinks"].as_bool() == Some(true);
+        return off.then(|| "none".to_owned()).into_iter().chain(told).collect();
+    }
+    Vec::new()
+}
+
+/// An effort that is one word of letters and digits, as a turn's command line takes it.
+fn plain_effort(effort: &str) -> bool {
+    !effort.is_empty() && effort.chars().all(|letter| letter.is_ascii_alphanumeric())
 }
 
 /// The draft model Splash's refusal says it wants: "… run 'hf download incoai/Qwen3.6-35B-A3B-DFlash2' …".
@@ -2458,7 +2555,8 @@ mod tests {
     async fn opencode_is_told_the_server() {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::new(dir.path().to_owned(), None);
-        let lease = Lease { local: local.clone(), id: "qwen4-35b-a3b".into(), name: "Qwen4 35B A3B".into(), port: 4321, context: 131_072, output: 16_384 };
+        let mut lease =
+            Lease { local: local.clone(), id: "qwen4-35b-a3b".into(), name: "Qwen4 35B A3B".into(), port: 4321, context: 131_072, output: 16_384, efforts: Vec::new() };
         assert_eq!(
             lease.provider(false),
             json!({"name": "Umbratic", "package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": "http://127.0.0.1:4321/v1"},
@@ -2466,6 +2564,37 @@ mod tests {
         );
         assert_eq!(lease.provider(true)["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(lease.provider(true)["options"]["baseURL"], "http://127.0.0.1:4321/v1");
+        // Each effort the model takes is a variant that sends it: a list for OpenCode 2, by name for OpenCode 1.
+        lease.efforts = vec!["none".into(), "high".into()];
+        assert_eq!(
+            lease.provider(false)["models"]["qwen4-35b-a3b"]["variants"],
+            json!([{"id": "none", "settings": {"reasoningEffort": "none"}}, {"id": "high", "settings": {"reasoningEffort": "high"}}])
+        );
+        let v1 = lease.provider(true);
+        assert_eq!(v1["models"]["qwen4-35b-a3b"]["variants"], json!({"none": {"reasoningEffort": "none"}, "high": {"reasoningEffort": "high"}}));
+        assert_eq!(v1["models"]["qwen4-35b-a3b"]["reasoning"], true);
+    }
+
+    /// A model's efforts are those Splash recorded as it installed it, with none first where it thinks unasked.
+    #[test]
+    fn efforts_are_read_from_what_splash_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = |digest: &str, said: Value| {
+            let at = splash_models_dir(dir.path()).join(".resolved").join(digest);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("model.json"), said.to_string()).unwrap();
+        };
+        assert!(splash_efforts(dir.path(), "a/b:Q4").is_empty());
+        record("1", json!({"model": "a/b:Q4", "reasoning": {"default": "high", "efforts": ["low", "high", "xhigh"], "thinks": true}}));
+        record("2", json!({"model": "a/quiet:Q4", "reasoning": {"default": null, "efforts": ["low", "high"], "thinks": false}}));
+        record("3", json!({"model": "a/plain:Q4", "reasoning": {"default": null, "efforts": [], "thinks": null}}));
+        record("4", json!({"model": "a/odd:Q4", "reasoning": {"efforts": ["low", "--flag", "none"], "thinks": true}}));
+        record("5", json!({"model": "a/old:Q4"}));
+        assert_eq!(splash_efforts(dir.path(), "a/b:Q4"), ["none", "low", "high", "xhigh"]);
+        assert_eq!(splash_efforts(dir.path(), "a/quiet:Q4"), ["low", "high"]);
+        assert!(splash_efforts(dir.path(), "a/plain:Q4").is_empty());
+        assert_eq!(splash_efforts(dir.path(), "a/odd:Q4"), ["none", "low"]);
+        assert!(splash_efforts(dir.path(), "a/old:Q4").is_empty() && splash_efforts(dir.path(), "a/other:Q4").is_empty());
     }
 
     /// An engine archive and a model fetched from a stand-in source: checked, unpacked, kept, listed, gone on with from
@@ -2638,11 +2767,25 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
         let b_pid = started(&log)[1]["pid"].as_u64().unwrap() as u32;
         assert!(alive(b_pid) && port != 0);
 
+        // The list says which model is loaded and whether a turn uses it, and one in use is not unloaded.
+        assert!(state(&local, "b").loaded && state(&local, "b").in_use && !state(&local, "a").loaded);
+        assert!(local.unload("b").await.unwrap_err().contains("is answering"));
+        assert!(alive(b_pid));
+
         // Idle, it stops.
         drop(lease);
+        assert!(state(&local, "b").loaded && !state(&local, "b").in_use);
         until("the idle stop", || local.serving().is_none()).await;
         until("the server to end", || !alive(b_pid)).await;
-        assert!(!root.join(SERVER).exists());
+        assert!(!root.join(SERVER).exists() && !state(&local, "b").loaded);
+
+        // Unloaded as asked, it stops at once; one that is not loaded is left as it is.
+        drop(local.lease("a", |_: &str| {}).await.unwrap());
+        let a_again = started(&log)[2]["pid"].as_u64().unwrap() as u32;
+        local.unload("b").await.unwrap();
+        assert!(state(&local, "a").loaded && alive(a_again));
+        local.unload("a").await.unwrap();
+        assert!(local.serving().is_none() && !state(&local, "a").loaded && !alive(a_again) && !root.join(SERVER).exists());
     }
 
     /// Splash downloads a model by starting as it would serve it, online, into the model's own HOME; it is stopped as it

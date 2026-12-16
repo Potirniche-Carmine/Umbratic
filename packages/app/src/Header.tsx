@@ -1,12 +1,13 @@
 import React, {memo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
-import {Avatar} from './Avatar';
+import {Avatar, CircleDot} from './Avatar';
 import {ContextRing} from './ContextRing';
 import {Checkbox, Hoverable, SteadyText, Tip} from './controls';
 import {folderName} from './dms';
 import {Icon, type IconName} from './Icon';
 import {measure, MenuRow, Popover, type Rect} from './Menu';
 import {ModelPicker, SwapBadge} from './ModelPicker';
+import type {LoadedLocal} from './localModels';
 import type {Channel, ContextUsage, Provider, Seat} from './protocol';
 import {agentModelName, DEFAULT, effortLabel, resolvedModel} from './team';
 import {themed, useTheme} from './theme';
@@ -66,9 +67,29 @@ function PanelToggle({open, label, onPress}: {open: boolean; label: string; onPr
   </Tip>;
 }
 
-/** Above a channel's chat: its name, its folder, its Notes, and the members panel's switch. */
-export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, panelTip, notesOpen, onFolders, onNotes, onTogglePanel}: {
+/** A green dot that says a model of this computer is in memory, with its name where the header does not say it. */
+function LoadedMark({name}: {name?: string}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <Tip text={name ? `${name} is loaded in memory` : 'Loaded in memory'}>
+    <View accessibilityLabel={name ? `${name} is loaded in memory` : 'Loaded in memory'} style={styles.loaded}>
+      <CircleDot size={7} color={colors.pass} />
+      {name ? <Text selectable={false} numberOfLines={1} style={styles.chipText}>{name}</Text> : null}
+    </View>
+  </Tip>;
+}
+
+/** Gives a loaded model's memory back. Not there while a turn uses the model. */
+function Unload({loaded, onUnload}: {loaded: LoadedLocal; onUnload: (id: string) => void}) {
+  if (loaded.inUse) return null;
+  return <Tip text="Unload the model from memory"><Chip label="Unload" accessibilityLabel={`Unload ${loaded.name} from memory`} onPress={() => onUnload(loaded.id)} /></Tip>;
+}
+
+/** Above a channel's chat: its name, its folder, a model of this computer its team has in memory with Unload, its
+ * Notes, and the members panel's switch. */
+export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, panelTip, notesOpen, loaded, onUnload, onFolders, onNotes, onTogglePanel}: {
   channel: Channel; panelOpen: boolean; panelTip: string; notesOpen: boolean; onFolders: () => void; onNotes: () => void; onTogglePanel: () => void;
+  /** The local model in memory, when one of the channel's agents is on it. */
+  loaded?: LoadedLocal | null; onUnload: (id: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const more = channel.extraFolders.length;
@@ -81,6 +102,7 @@ export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, pa
     {channel.folder ? <Chip icon="folder" label={folderName(channel.folder)} count={more ? `+${more}` : undefined}
       accessibilityLabel={`Folder ${channel.folder}${more ? ` and ${more} more` : ''}. Change folders`} onPress={onFolders} />
       : <Chip icon="folder" label="Add folder" onPress={onFolders} />}
+    {loaded ? <><Divider /><LoadedMark name={loaded.name} /><Unload loaded={loaded} onUnload={onUnload} /></> : null}
     <View style={styles.space} />
     <Chip icon="notes" label="Notes" selected={notesOpen} onPress={onNotes} />
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
@@ -111,14 +133,17 @@ const DmContextRing = memo(function DmContextRing({channelId, initial, working, 
 });
 
 /**
- * Above a DM: the model, which ⇄ changes; where it works, its folder and whether in a worktree of its own, chosen
- * before the first message and only shown after; how it runs, its effort and Fast; how full its context is, with
- * Compact and New session; and the past chats' switch.
+ * Above a DM: the model, which ⇄ changes, with a green dot while it is a model of this computer in memory; where it
+ * works, its folder and whether in a worktree of its own, chosen before the first message and only shown after; how it
+ * runs, its effort and Fast, and Unload for a model in memory; how full its context is, with Compact and New session;
+ * and the past chats' switch.
  */
-export const DmHeader = memo(function DmHeader({channel, fresh, providers, working, panelOpen, panelTip,
+export const DmHeader = memo(function DmHeader({channel, fresh, providers, working, panelOpen, panelTip, loaded, onUnload,
   onPickModel, onBrowseFolder, onWorkspace, onEffort, onCompact, onNewSession, onTogglePanel}: {
   channel: Channel & {model: Seat}; fresh: boolean; providers: Provider[]; working: boolean;
   panelOpen: boolean; panelTip: string;
+  /** The local model in memory, when it is this chat's. */
+  loaded?: LoadedLocal | null; onUnload: (id: string) => void;
   onPickModel: (seat: Seat) => void; onBrowseFolder: () => void; onWorkspace: (worktree: boolean) => void;
   onEffort: (change: {effort?: string; fast?: boolean}) => void; onCompact: () => void; onNewSession: () => void; onTogglePanel: () => void;
 }) {
@@ -129,7 +154,7 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
   const model = resolvedModel(seat, providers);
   const name = agentModelName({...seat, name: provider?.agent ?? seat.provider}, providers);
   const folder = channel.folder ? folderName(channel.folder) : null;
-  const tuning = !!model?.efforts.length || !!model?.fast;
+  const tuning = !!model?.efforts.length || !!model?.fast || (!!loaded && !loaded.inUse);
   return <View style={styles.header}>
     <View style={styles.titleWrap}>
       <View>
@@ -137,6 +162,7 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
         <SwapBadge label="Change model" ring={colors.bg} size={14} style={styles.badge} onOpen={setPicker} />
       </View>
       <Text selectable={false} numberOfLines={1} style={styles.title}>{name}</Text>
+      {loaded ? <LoadedMark /> : null}
     </View>
     <Divider />
     {fresh ? <Chip icon="folder" label={folder ?? 'Add folder'} accessibilityLabel={channel.folder ? `Folder ${channel.folder}. Change folder` : 'Add folder'} onPress={onBrowseFolder} />
@@ -148,6 +174,7 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
     {tuning ? <Divider /> : null}
     {model?.efforts.length ? <EffortMenu seat={seat} efforts={model.efforts} onPick={effort => onEffort({effort})} /> : null}
     {model?.fast ? <Chip icon="zap" label="Fast" role="switch" on={seat.fast} onPress={() => onEffort({fast: !seat.fast})} /> : null}
+    {loaded ? <Unload loaded={loaded} onUnload={onUnload} /> : null}
     <View style={styles.space} />
     <DmContextRing channelId={channel.id} initial={channel.context ?? null} working={working} onCompact={onCompact} onNewSession={onNewSession} />
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
@@ -169,6 +196,7 @@ const useStyles = themed(colors => StyleSheet.create({
   chipOn: {backgroundColor: colors.ink, borderColor: colors.ink},
   chipText: {fontSize: 12.5, color: colors.secondary, flexShrink: 1},
   count: {flexShrink: 0},
+  loaded: {height: 26, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 2, flexShrink: 1, minWidth: 0},
   steady: {flexShrink: 1, minWidth: 0},
   space: {flex: 1, minWidth: 8},
   toggle: {width: 30, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},

@@ -17,6 +17,7 @@ import {Board} from './Board';
 import {keyProps, onNotificationClick, setKeepAwake, windowReady} from './host';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
+import {loadedLocal, type LoadedLocal} from './localModels';
 import {Members} from './Members';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
 import {channelFolders, splitFolders} from './folders';
@@ -275,6 +276,17 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     return team?.agents ?? [];
   }, [dm?.model.provider, dm?.model.model, dm?.model.effort, dm?.model.fast, team, providers]);
   const dms = useMemo(() => dmModels(settings.dmModels, providers ?? []), [settings.dmModels, providers]);
+  // The model of this computer in memory now, which the chat of an agent on it marks and offers to unload.
+  const [loaded, setLoaded] = useState<LoadedLocal | null>(null);
+  const connected = !!snapshot;
+  useEffect(() => {
+    if (!connected) return;
+    let heard = false;
+    const off = actions.onLocal(local => { heard = true; setLoaded(before => loadedLocal(local, before)); });
+    actions.localModels().then(local => { if (!heard) setLoaded(before => loadedLocal(local, before)); }, () => undefined);
+    return off;
+  }, [actions, connected]);
+  const loadedHere = loaded && agents.some(agent => agent.provider === 'opencode' && agent.model === loaded.model) ? loaded : null;
 
   // The open channel's steps, for the panel beside it. A new source each time the channel or reconnect generation
   // changes: an open log asks for its steps again.
@@ -480,7 +492,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   );
   const local = useMemo(() => ({
     list: actions.localModels, listen: actions.onLocal, download: actions.downloadLocal, cancel: actions.cancelLocal, remove: actions.removeLocal,
-    import: actions.importLocal,
+    unload: actions.unloadLocal, import: actions.importLocal,
     // A GGUF file is chosen with the folder browser every host has, from the home folder.
     pick: (choose: (path: string) => void) => setDialog({kind: 'browse', files: true, start: homePath, choose}),
   }), [actions, homePath]);
@@ -642,9 +654,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       <View style={styles.chatColumn}>
         {dm ? <DmHeader channel={dm} fresh={!loading && messages.length === 0}
           providers={snapshot.providers} working={dm.working} panelOpen={panelOpen} panelTip={panelTip}
+          loaded={loadedHere} onUnload={actions.unloadLocalNow}
           onPickModel={onPickModel} onBrowseFolder={onBrowseFolder} onWorkspace={onWorkspace} onEffort={onDmEffort}
           onCompact={onCompact} onNewSession={onNewChat} onTogglePanel={onTogglePanel} />
           : <ChannelHeader channel={channel} panelOpen={panelOpen} panelTip={panelTip} notesOpen={panelOpen && panelView.kind === 'notes'}
+            loaded={loadedHere} onUnload={actions.unloadLocalNow}
             onFolders={onFolders} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
         <View style={styles.chatArea}>
           <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}

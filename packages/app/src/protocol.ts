@@ -100,6 +100,10 @@ export type LocalModel = {
   step: LocalStep | null;
   /** Why its last download failed. */
   error: string | null;
+  /** Its server is running: the model is in memory. One model is at a time. */
+  loaded: boolean;
+  /** A turn is using it now: it is not unloaded until that ends. */
+  inUse: boolean;
 };
 
 /** The local models and whether this computer can run them. The `local` event sends it whenever it changes. */
@@ -734,6 +738,8 @@ export type Methods = {
   /** Removes a model from this computer, stopping its download or its server; one brought, with its file. Refused
    * while a turn uses it. */
   'local.remove': {params: {id: string}; result: LocalModels};
+  /** Stops the server of a model that is loaded, which gives its memory back. Refused while a turn uses it. */
+  'local.unload': {params: {id: string}; result: LocalModels};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
    * and every five hours. With `refresh` (a manual refresh), or if the CLI has listed nothing yet, the CLI is asked

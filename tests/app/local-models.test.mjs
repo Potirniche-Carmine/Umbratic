@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, kvLabel, localRow, needsWords, percent, sizeLabel, verdict} from '../../packages/app/src/localModels.ts';
+import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, kvLabel, loadedLocal, localRow, needsWords, percent, sizeLabel, verdict} from '../../packages/app/src/localModels.ts';
 
 const GIB = 2 ** 30;
 const model = (change = {}) => ({id: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', model: 'umbratic/qwen4-35b-a3b', size: 35_974_913_368, imported: false,
   detail: null, needs: 25.3 * GIB, fit: 'good', context: 65_536, maxContext: 1_048_576, contexts: [16_384, 65_536, 1_048_576], kv: 8, kvs: [4, 8, 16],
-  output: 16_384, state: 'absent', done: 0, total: 35_974_913_368, step: null, error: null, ...change});
+  output: 16_384, state: 'absent', done: 0, total: 35_974_913_368, step: null, error: null, loaded: false, inUse: false, ...change});
 const support = {engine: 'splash', supported: true, reason: null, memory: 48 * GIB, room: 36 * GIB, graphics: 0};
 const windows = {...support, engine: 'llamacpp', memory: 64 * GIB, room: 48 * GIB, graphics: 12 * GIB};
 
@@ -45,6 +45,19 @@ test('a model is marked recommended where it runs fast, and says what to expect 
 test('a model\'s settings say the memory it needs, rounded up', () => {
   assert.equal(needsWords(model()), 'Needs about 26 GB of memory');
   assert.equal(needsWords(model({needs: 9.5 * GIB})), 'Needs about 10 GB of memory');
+});
+
+test('the model in memory is the one a chat marks, and the same one while nothing of it changes', () => {
+  const other = model({id: 'qwen3.6-27b', name: 'Qwen3.6 27B', model: 'umbratic/qwen3.6-27b'});
+  assert.equal(loadedLocal({models: [model(), other]}), null);
+  const first = loadedLocal({models: [model({state: 'ready', loaded: true, inUse: true}), other]});
+  assert.deepEqual(first, {id: 'qwen4-35b-a3b', model: 'umbratic/qwen4-35b-a3b', name: 'Qwen4 35B A3B', inUse: true});
+  // A download going on beside it changes nothing of it.
+  assert.equal(loadedLocal({models: [model({state: 'ready', loaded: true, inUse: true}), {...other, state: 'downloading', done: 5}]}, first), first);
+  const idle = loadedLocal({models: [model({state: 'ready', loaded: true}), other]}, first);
+  assert.notEqual(idle, first);
+  assert.equal(idle.inUse, false);
+  assert.equal(loadedLocal({models: [model({state: 'ready'}), other]}, idle), null);
 });
 
 test('each state of a model reads as its row', () => {

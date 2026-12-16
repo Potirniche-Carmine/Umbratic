@@ -5,6 +5,9 @@
 - In **Settings › Local models**, each model now carries a mark beside its name instead of a line such as "Needs 26 of 36 GB", which read as if your computer had less memory than it has. **Recommended**, in green, means the model runs well on this computer. **Not recommended** means it may run slowly or not at all, and **Too large** means it needs more memory than this computer has and cannot be downloaded. A model's settings still say how much memory it needs as you change them.
 - **Direct Messages** in the sidebar has a gear at its right. Click it to open **Settings › Direct Messages**, where you add and remove the models listed.
 - The sidebar and the panel at the right now follow the pointer while you drag their edge, so you see the width you will get. The chat takes its new width when you let go. On a Mac with a long chat open, the edge used to lag behind the pointer.
+- On a Mac, a local model now has efforts, as the other models do: choose one beside the model in a direct message or for a seat in a team. Qwen4 35B A3B offers **None**, which turns its thinking off, **Low**, **High** and **Extra high**; **Default** leaves it to the model. The efforts are those the model itself tells apart, and they appear once it is downloaded.
+- A local model that is in memory has a green dot: beside its name in a direct message with it, in the header of a channel whose team uses it, and as **Loaded** in **Settings › Local models**. **Unload** beside it frees the memory at once; it is not offered while the model is answering. The model loads again by itself at the next message.
+- A local model now leaves memory after 3 minutes without a message, instead of 10.
 
 ## [0.2.4](docs/releases/0.2.4.md)
 

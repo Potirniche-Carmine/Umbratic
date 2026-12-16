@@ -164,6 +164,10 @@ pub struct LocalModel {
     pub step: Option<LocalStep>,
     /// Why its last download failed.
     pub error: Option<String>,
+    /// Its server is running: the model is in memory. One model is at a time.
+    pub loaded: bool,
+    /// A turn is using it now: it is not unloaded until that ends.
+    pub in_use: bool,
 }
 
 /// The local models and whether this computer can run them. Sent with `local.*` and as the `local` event.

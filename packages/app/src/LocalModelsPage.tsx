@@ -1,5 +1,6 @@
 import React, {memo, useCallback, useEffect, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
+import {CircleDot} from './Avatar';
 import {RefreshButton} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {ConfirmDialog, Dialog} from './Dialog';
@@ -16,6 +17,8 @@ export type LocalActions = {
   download: (id: string) => Promise<LocalModels>;
   cancel: (id: string) => Promise<LocalModels>;
   remove: (id: string) => Promise<LocalModels>;
+  /** Stops the server of a model that is loaded, which gives its memory back. */
+  unload: (id: string) => Promise<LocalModels>;
   /** Brings a GGUF file into the models folder. */
   import: (path: string) => Promise<LocalModels>;
   /** Has the person choose a file, then calls `choose` with its path. */
@@ -24,7 +27,7 @@ export type LocalActions = {
 
 /**
  * Settings › Local models: each model with its size and whether it is recommended for this computer, Download (or Resume), how far
- * a download is with Cancel, or Delete once it is here; pressing a model opens its settings. Under the list Import…
+ * a download is with Cancel, or Delete once it is here, and Unload while it is in memory; pressing a model opens its settings. Under the list Import…
  * and Refresh, then the models folder with Open folder, and on a Mac the Internet access switch. The list is asked for
  * as the section opens, which looks at the folder again, and follows the engine while it is open.
  */
@@ -75,7 +78,8 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
   return <>
     <View style={styles.list}>
       {local.models.map(model => <LocalRow key={model.id} model={model} support={local.support} busy={busy === model.id}
-        onOpen={item => setOpen(item.id)} onDownload={download} onCancel={item => run(item.id, actions.cancel)} onDelete={remove} />)}
+        onOpen={item => setOpen(item.id)} onDownload={download} onCancel={item => run(item.id, actions.cancel)} onDelete={remove}
+        onUnload={item => run(item.id, actions.unload)} />)}
     </View>
     <View style={styles.footer}>
       <Button label="Import…" icon="plus" onPress={bringIn} accessibilityLabel="Import a GGUF model file" />
@@ -109,11 +113,13 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
 
 const said = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
-/** One local model: its name and size, the line under them, and what can be done with it. Pressed, its settings. */
-const LocalRow = memo(function LocalRow({model, support, busy, onOpen, onDownload, onCancel, onDelete}: {
+/** One local model: its name and size, the line under them, and what can be done with it. Pressed, its settings.
+ * One that is in memory says Loaded beside a green dot, with Unload, which waits while a turn uses the model. */
+const LocalRow = memo(function LocalRow({model, support, busy, onOpen, onDownload, onCancel, onDelete, onUnload}: {
   model: LocalModel; support: LocalSupport; busy: boolean;
   onOpen: (model: LocalModel) => void;
   onDownload: (model: LocalModel) => void; onCancel: (model: LocalModel) => void; onDelete: (model: LocalModel) => void;
+  onUnload: (model: LocalModel) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const {status, reason, danger, action} = localRow(model, support);
@@ -130,6 +136,11 @@ const LocalRow = memo(function LocalRow({model, support, busy, onOpen, onDownloa
       {reason ? <Text selectable={danger} accessibilityRole={danger ? 'alert' : undefined} style={[styles.about, danger && {color: colors.danger}]}>{reason}</Text> : null}
     </View>
     {status ? <Text accessibilityLiveRegion="polite" numberOfLines={1} style={styles.fetching}>{status}</Text> : null}
+    {model.loaded ? <View accessibilityLiveRegion="polite" style={styles.loaded}>
+      <CircleDot size={7} color={colors.pass} />
+      <Text selectable={false} numberOfLines={1} style={styles.fetching}>Loaded</Text>
+    </View> : null}
+    {model.loaded ? <Button label="Unload" disabled={busy || model.inUse} onPress={() => onUnload(model)} accessibilityLabel={`Unload ${model.name} from memory`} /> : null}
     {action === 'cancel' ? <Button label="Cancel" disabled={busy} onPress={() => onCancel(model)} accessibilityLabel={`Cancel ${model.step === 'importing' ? 'importing' : 'downloading'} ${model.name}`} />
       : action === 'delete' ? <IconButton icon="trash" label={`Delete ${model.name}`} size={15} disabled={busy} onPress={() => onDelete(model)} />
       : action ? <Button label={action === 'resume' ? 'Resume' : 'Download'} disabled={busy} style={styles.install} onPress={() => onDownload(model)}
@@ -194,6 +205,7 @@ const useStyles = themed(colors => StyleSheet.create({
   mark: {flexShrink: 0, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1.5},
   markText: {fontSize: 11, lineHeight: 14, fontWeight: '600'},
   fetching: {flexShrink: 0, fontSize: 13, color: colors.secondary, fontVariant: ['tabular-nums']},
+  loaded: {flexShrink: 0, flexDirection: 'row', alignItems: 'center', gap: 6},
   note: {flex: 1, fontSize: 13.5, lineHeight: 19, color: colors.muted},
   // Download and Resume take each other's place.
   install: {minWidth: 92},

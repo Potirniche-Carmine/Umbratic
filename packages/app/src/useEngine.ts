@@ -823,6 +823,10 @@ export function useEngine(props: EngineProps | undefined) {
     cancelLocal(id: string): Promise<LocalModels> { return call('local.cancel', {id}); },
     /** Removes a local model from this computer. Refused while a turn uses it. */
     removeLocal(id: string): Promise<LocalModels> { return call('local.remove', {id}); },
+    /** Unloads a local model from memory. Refused while a turn uses it. */
+    unloadLocal(id: string): Promise<LocalModels> { return call('local.unload', {id}); },
+    /** The same from a chat's header, which says in the window when it could not. */
+    unloadLocalNow(id: string) { call('local.unload', {id}).catch(fail); },
     /** Brings a GGUF file into the models folder. */
     importLocal(path: string): Promise<LocalModels> { return call('local.import', {path}); },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */

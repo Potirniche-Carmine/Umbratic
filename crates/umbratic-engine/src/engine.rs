@@ -1573,6 +1573,10 @@ impl Engine {
                 self.local.remove(&given::<String>(params, "id")?).await?;
                 answer(self.local.list())
             }
+            "local.unload" => {
+                self.local.unload(&given::<String>(params, "id")?).await?;
+                answer(self.local.list())
+            }
             "automations.list" => answer(self.store.automations()?),
             "automations.set" => answer(self.set_automation(params)?),
             "automations.remove" => {

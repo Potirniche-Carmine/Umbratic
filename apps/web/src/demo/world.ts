@@ -53,7 +53,7 @@ const ROOM = MEMORY / 3 * 2;
 const local = (id: string, name: string, size: number, needs: number, done: number, change: Partial<LocalModel> = {}): LocalModel => ({id, name,
   model: `umbratic/${id}`, size, imported: false, detail: null, needs: needs * GIB, fit: needs * GIB <= ROOM ? 'good' : 'none', context: 65_536,
   maxContext: 262_144, contexts: [16_384, 32_768, 65_536, 131_072, 262_144], kv: 8, kvs: [8, 16], output: 16_384,
-  state: done >= size ? 'ready' : 'absent', done, total: size, step: null, error: null, ...change});
+  state: done >= size ? 'ready' : 'absent', done, total: size, step: null, error: null, loaded: false, inUse: false, ...change});
 
 /** The models that run on the made-up Mac: Splash is there, one model is downloaded, one has too little memory for it,
  * one was stopped part of the way down, and one GGUF was brought into the models folder. */
@@ -63,7 +63,7 @@ export const LOCAL: LocalModels = {
   engineReady: true,
   engineSize: 142_486_895,
   models: [
-    local('qwen4-35b-a3b', 'Qwen4 35B A3B', 35_974_913_368, 21, 35_974_913_368, {maxContext: 1_048_576, kvs: [4, 8, 16],
+    local('qwen4-35b-a3b', 'Qwen4 35B A3B', 35_974_913_368, 21, 35_974_913_368, {loaded: true, maxContext: 1_048_576, kvs: [4, 8, 16],
       contexts: [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]}),
     local('qwen3.6-27b', 'Qwen3.6 27B', 20_666_062_280, 24, 0),
     local('qwen4-35b-a3b-uncensored', 'Qwen4 35B A3B Uncensored', 39_367_040_536, 22, 15_746_816_214, {fit: 'slow', maxContext: 1_048_576, kvs: [4, 8, 16],
