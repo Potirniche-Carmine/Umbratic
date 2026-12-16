@@ -1280,6 +1280,9 @@ pub struct Turn<'a> {
     pub fast: bool,
     pub access: Access,
     pub folder: &'a Path,
+    /// Folders besides `folder` it may read and change: a channel's extra folders, handed to the CLI as they are.
+    /// OpenCode has no way to be given them.
+    pub extra_folders: &'a [String],
     /// The CLI session to continue, or none to start one.
     pub session: Option<&'a str>,
     pub prompt: &'a str,
@@ -1488,6 +1491,9 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if turn.fast {
                 add(&["--settings", r#"{"fastMode":true}"#]);
             }
+            for dir in turn.extra_folders {
+                add(&["--add-dir", dir]);
+            }
             // Its tools that start a sub-agent, as it has named them from one version to the next, and a lead's that edit.
             let mut denied = Vec::new();
             if turn.teammates {
@@ -1547,6 +1553,12 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if turn.fast {
                 add(&["-c", "service_tier=\"fast\""]);
             }
+            // Its read-only sandbox reads everywhere already, and a folder added would be writable.
+            if turn.access != Access::Read {
+                for dir in turn.extra_folders {
+                    add(&["--add-dir", dir]);
+                }
+            }
             if turn.browser {
                 let (command, args) = playwright_mcp_command();
                 let args_toml = args.iter().map(|arg| format!("\"{arg}\"")).collect::<Vec<_>>().join(",");
@@ -1598,13 +1610,13 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 Access::Auto => add(&["--mode", "auto", "--sandbox", "--settings", &antigravity_settings(turn.folder, bridge)]),
                 Access::Full => add(&["--mode", "auto", "--dangerously-skip-permissions"]),
             }
+            // The channel's extra folders, and the folders of the pictures it is shown, each once.
             let mut dirs = Vec::new();
-            for image in turn.images {
-                if let Some(dir) = Path::new(&image.path).parent().and_then(|parent| parent.to_str()) {
-                    if !dirs.contains(&dir) {
-                        dirs.push(dir);
-                        add(&["--add-dir", dir]);
-                    }
+            let images = turn.images.iter().filter_map(|image| Path::new(&image.path).parent().and_then(|parent| parent.to_str()));
+            for dir in turn.extra_folders.iter().map(String::as_str).chain(images) {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                    add(&["--add-dir", dir]);
                 }
             }
             if let Some(model) = model {
@@ -1667,6 +1679,9 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             }
             if let Some(effort) = effort {
                 add(&["--effort", effort]);
+            }
+            for dir in turn.extra_folders {
+                add(&["--add-dir", dir]);
             }
             if let Some(system) = turn.system {
                 add(&["--rules", system]);
@@ -3138,7 +3153,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, fast: false, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
+            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -3261,7 +3276,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
+            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -4507,6 +4522,7 @@ mod tests {
             fast: false,
             access,
             folder,
+            extra_folders: &[],
             session,
             prompt: "Do it.",
             images: &[],
@@ -4590,6 +4606,55 @@ mod tests {
         );
     }
 
+    /// A channel's extra folders go to each CLI that takes folders besides the one it works in; OpenCode takes none.
+    #[test]
+    fn extra_folders_go_to_each_cli() {
+        let extra = ["/docs".to_owned(), "/api".to_owned()];
+        let turn = |provider, access, session| Turn {
+            provider,
+            model: "m",
+            effort: DEFAULT,
+            fast: false,
+            access,
+            folder: Path::new("/work"),
+            extra_folders: &extra,
+            session,
+            prompt: "Do it.",
+            images: &[],
+            browser: false,
+            browser_mcp_config: None,
+            bridge: None,
+            live: None,
+            teammates: false,
+            system: None,
+            apart: false,
+        };
+        let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
+        assert_eq!(
+            line(turn(ProviderId::Claude, Access::Auto, Some("s-1"))),
+            "-p --output-format stream-json --verbose --permission-prompts none --permission-mode auto --model m --add-dir /docs --add-dir /api --resume s-1"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Codex, Access::Auto, Some("t-1"))),
+            "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write -c sandbox_mode=\"workspace-write\" --model m --add-dir /docs --add-dir /api resume t-1 -"
+        );
+        // Codex's read-only sandbox reads them already.
+        assert!(!line(turn(ProviderId::Codex, Access::Read, None)).contains("--add-dir"));
+        assert_eq!(
+            line(turn(ProviderId::Antigravity, Access::Full, Some("c-1"))),
+            "-p Do it. --output-format stream-json --mode auto --dangerously-skip-permissions --add-dir /docs --add-dir /api --model m --conversation c-1"
+        );
+        assert_eq!(
+            line(turn(ProviderId::Grok, Access::Read, None)),
+            "--single=Do it. --output-format streaming-json --permission-mode plan --sandbox read-only --model m --add-dir /docs --add-dir /api"
+        );
+        assert!(!opencode_arguments(&turn(ProviderId::OpenCode, Access::Auto, None), false).iter().any(|word| word.contains("/docs")));
+        // A picture in one of them is not added twice.
+        let images = [MessageImage { path: "/docs/shot.png".to_owned(), media_type: "image/png".to_owned() }];
+        let pictured = line(Turn { images: &images, ..turn(ProviderId::Antigravity, Access::Full, None) });
+        assert_eq!(pictured.matches("--add-dir /docs").count(), 1, "{pictured}");
+    }
+
     /// A turn the person can write to as it runs: Claude Code is given its messages a line each and says each one
     /// it read. What it never read is for the next turn.
     #[test]
@@ -4604,6 +4669,7 @@ mod tests {
             fast: false,
             access: Access::Auto,
             folder: Path::new("/work"),
+            extra_folders: &[],
             session: Some("s-1"),
             prompt: "Do it.",
             images: &[],
@@ -4708,6 +4774,7 @@ mod tests {
             fast: false,
             access: Access::Auto,
             folder,
+            extra_folders: &[],
             session: Some("s-1"),
             prompt: "Browse.",
             images: &[],
@@ -4730,6 +4797,7 @@ mod tests {
             fast: false,
             access: Access::Auto,
             folder,
+            extra_folders: &[],
             session: Some("t-1"),
             prompt: "Browse.",
             images: &[],
@@ -4781,6 +4849,7 @@ mod tests {
             fast: false,
             access: Access::Auto,
             folder,
+            extra_folders: &[],
             session: Some("s-1"),
             prompt: "Coordinate.",
             images: &[],
@@ -4805,6 +4874,7 @@ mod tests {
             fast: false,
             access: Access::Auto,
             folder,
+            extra_folders: &[],
             session: Some("t-1"),
             prompt: "Coordinate.",
             images: &[],
@@ -4844,6 +4914,7 @@ mod tests {
                 fast: false,
                 access: Access::Read,
                 folder,
+                extra_folders: &[],
                 session: None,
                 prompt: "Coordinate.",
                 images: &[],
@@ -4894,6 +4965,7 @@ mod tests {
                 fast,
                 access: Access::Auto,
                 folder,
+                extra_folders: &[],
                 session: None,
                 prompt: "Do it.",
                 images: &[],
@@ -4974,6 +5046,7 @@ mod tests {
             fast: false,
             access,
             folder,
+            extra_folders: &[],
             session,
             prompt,
             images: &images,
@@ -5125,6 +5198,7 @@ mod tests {
             fast: false,
             access,
             folder,
+            extra_folders: &[],
             session,
             prompt: "Do it.",
             images: &[],

@@ -19,7 +19,8 @@ import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {Members} from './Members';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
-import {NewChannelDialog} from './NewChannel';
+import {channelFolders, splitFolders} from './folders';
+import {FoldersDialog, NewChannelDialog} from './NewChannel';
 import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
@@ -43,6 +44,7 @@ import type {StepsSource} from './Work';
 type DialogState =
   | {kind: 'newChannel'}
   | {kind: 'renameChannel' | 'removeChannel'; channel: Channel}
+  | {kind: 'folders'; channel: Channel}
   | {kind: 'profile'}
   | {kind: 'jump'}
   | {kind: 'browse'; files?: boolean; start?: string; choose: (path: string) => void};
@@ -504,6 +506,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     if (!channelId) return;
     setDialog({kind: 'browse', start: folderPath ?? homePath, choose: path => actions.setFolder(channelId, path)});
   }, [channelId, folderPath, homePath, actions]);
+  // A channel with a folder lists its folders, to add to and take from; one without picks its first.
+  const onFolders = useCallback(() => {
+    if (channel?.folder) setDialog({kind: 'folders', channel});
+    else onBrowseFolder();
+  }, [channel, onBrowseFolder]);
   const onResizeEnd = useCallback((nextWidth: number) => actions.setSettings({panelWidth: nextWidth}), [actions]);
   const onEditProfile = useCallback(() => setDialog({kind: 'profile'}), []);
   const onClosePanel = useCallback(() => setPanelOpen(false), []);
@@ -633,7 +640,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           onPickModel={onPickModel} onBrowseFolder={onBrowseFolder} onWorkspace={onWorkspace} onEffort={onDmEffort}
           onCompact={onCompact} onNewSession={onNewChat} onTogglePanel={onTogglePanel} />
           : <ChannelHeader channel={channel} panelOpen={panelOpen} panelTip={panelTip} notesOpen={panelOpen && panelView.kind === 'notes'}
-            onBrowseFolder={onBrowseFolder} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
+            onFolders={onFolders} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
         <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
           landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
           steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill}
@@ -726,8 +733,10 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       ) : null}
     </View>
 
-    {dialog?.kind === 'newChannel' && <NewChannelDialog start={homePath} browse={actions.browse} onClose={close}
-      onSubmit={(name, folder) => { void actions.createChannel(name, folder); }} />}
+    {dialog?.kind === 'newChannel' && <NewChannelDialog home={homePath} browse={actions.browse} onClose={close}
+      onSubmit={(name, folders) => { void actions.createChannel(name, splitFolders(folders)); }} />}
+    {dialog?.kind === 'folders' && <FoldersDialog initial={channelFolders(dialog.channel)} home={homePath} browse={actions.browse} onClose={close}
+      onSave={folders => { const {folder, extraFolders} = splitFolders(folders); actions.setFolder(dialog.channel.id, folder, extraFolders); }} />}
     {dialog?.kind === 'renameChannel' && <PromptDialog title="Rename channel" initial={dialog.channel.name} confirm="Rename" onClose={close}
       onSubmit={name => actions.renameChannel(dialog.channel.id, name)} />}
     {dialog?.kind === 'removeChannel' && <ConfirmDialog title={`Remove ${dialog.channel.name}?`} confirm="Remove" onClose={close}

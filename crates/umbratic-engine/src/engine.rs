@@ -407,6 +407,8 @@ struct Context {
     channel_id: String,
     run_id: String,
     folder: PathBuf,
+    /// The channel's folders besides `folder`, handed to every agent's CLI as they are.
+    extra_folders: Vec<String>,
     team_cwd: PathBuf,
     worktree: Option<ActiveWorktree>,
     team: Vec<Agent>,
@@ -504,16 +506,43 @@ fn named(params: &Value, what: &str) -> Answer<String> {
 fn folder_param(params: &Value) -> Answer<Option<String>> {
     match &params["folder"] {
         Value::Null => Ok(None),
-        Value::String(path) => {
-            let place = Path::new(path);
-            if place.is_absolute() && place.is_dir() {
-                Ok(Some(path.clone()))
-            } else {
-                Err(format!("{path} is not a folder on this computer."))
-            }
-        }
+        Value::String(path) => folder_at(path).map(Some),
         _ => Err("That `folder` value is not the right shape.".to_owned()),
     }
+}
+
+/// `path`, when it is an absolute folder on this computer.
+fn folder_at(path: &str) -> Answer<String> {
+    let place = Path::new(path);
+    if place.is_absolute() && place.is_dir() {
+        Ok(path.to_owned())
+    } else {
+        Err(format!("{path} is not a folder on this computer."))
+    }
+}
+
+/// The `extraFolders` in `params`, None when there are none given: each an absolute folder on this computer.
+fn extra_folders_param(params: &Value) -> Answer<Option<Vec<String>>> {
+    match &params["extraFolders"] {
+        Value::Null => Ok(None),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().ok_or_else(|| "That `extraFolders` value is not the right shape.".to_owned()).and_then(folder_at))
+            .collect::<Answer<Vec<String>>>()
+            .map(Some),
+        _ => Err("That `extraFolders` value is not the right shape.".to_owned()),
+    }
+}
+
+/// A channel's extra folders as it keeps them: each once, in the order given, and none the folder it works in.
+fn distinct_extra_folders(folder: Option<&str>, extra: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::with_capacity(extra.len());
+    for path in extra {
+        if Some(path.as_str()) != folder && !kept.contains(&path) {
+            kept.push(path);
+        }
+    }
+    kept
 }
 
 /// What a DM is called once its first message is sent: that message's first line, at most 60 characters.
@@ -891,6 +920,7 @@ impl Engine {
             kind: stored.kind,
             name: stored.name.clone(),
             folder: stored.folder.clone(),
+            extra_folders: stored.extra_folders.clone(),
             model: stored.model.clone(),
             worktree: stored.worktree,
             working,
@@ -1423,7 +1453,11 @@ impl Engine {
             "team.set" => answer(self.set_team(&serde_json::from_value(params.clone()).map_err(|_| "That team cannot be kept.".to_owned())?)?),
             "channels.create" => {
                 let folder = folder_param(params)?;
+                let extra = distinct_extra_folders(folder.as_deref(), extra_folders_param(params)?.unwrap_or_default());
                 let stored = self.store.add_channel(ChannelKind::Channel, &named(params, "channel")?, folder.as_deref(), None, false)?;
+                if !extra.is_empty() {
+                    self.store.set_extra_folders(&stored.id, &extra)?;
+                }
                 self.changed();
                 answer(self.single_channel(&stored.id)?)
             }
@@ -1447,17 +1481,27 @@ impl Engine {
             "channels.setFolder" => {
                 let id: String = given(params, "id")?;
                 let folder = folder_param(params)?;
+                let extra = extra_folders_param(params)?;
                 let stored = self.store.channel(&id)?;
                 if self.busy(&id) {
                     return Err(STILL_BUSY.to_owned());
                 }
+                if stored.kind == ChannelKind::Dm && extra.as_ref().is_some_and(|extra| !extra.is_empty()) {
+                    return Err("Only a channel has more than one folder.".to_owned());
+                }
                 if stored.kind == ChannelKind::Dm && self.store.newest(&id)? > 0 {
                     return Err("A chat keeps the folder it started in. Start a new chat for another one.".to_owned());
                 }
+                let extra = distinct_extra_folders(folder.as_deref(), extra.unwrap_or_else(|| stored.extra_folders.clone()));
                 if stored.folder != folder {
                     self.let_go(&stored, paths).await;
                     self.store.clear_sessions(&id)?;
                     self.store.set_channel_folder(&id, folder.as_deref())?;
+                }
+                if stored.extra_folders != extra {
+                    // The lead's next session starts with a brief that names them.
+                    self.store.clear_sessions(&id)?;
+                    self.store.set_extra_folders(&id, &extra)?;
                 }
                 let channel = self.single_channel(&id)?;
                 self.emit("channel", &channel);
@@ -2329,7 +2373,7 @@ impl Engine {
         // A skill removed since the task started is left out.
         let folder = self.skills_folder();
         let given: Vec<SkillText> = kept.skills.iter().filter_map(|name| skills::get(&folder, name).ok()).collect();
-        let brief = team::worker_brief(&kept.task.handle, &cwd.display().to_string(), kept.worktree.is_some(), kept.task.writes, &notes, &kept.task.request, &given);
+        let brief = team::worker_brief(&kept.task.handle, &cwd.display().to_string(), &context.extra_folders, kept.worktree.is_some(), kept.task.writes, &notes, &kept.task.request, &given);
         let thread: Vec<Message> = self
             .store
             .thread_messages(&context.channel_id, &kept.task.id)
@@ -2629,6 +2673,7 @@ impl Engine {
             run_id,
             team_cwd: folder.clone(),
             folder,
+            extra_folders: stored.extra_folders,
             worktree: None,
             team,
             access,
@@ -3030,6 +3075,7 @@ impl Engine {
             person: &context.person,
             channel: &context.channel_name,
             folder: &cwd.display().to_string(),
+            extra_folders: &context.extra_folders,
             team: &context.team,
             notes: &notes,
             open_tasks: &open_tasks,
@@ -3624,7 +3670,7 @@ impl Engine {
 
         let (cwd, _) = self.task_place(context, &kept).await;
         let notes = self.store.channel(&context.channel_id).map(|stored| stored.notes).unwrap_or_default();
-        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), seat.is_some(), writes, &notes, prompt, &task_skills);
+        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), &context.extra_folders, seat.is_some(), writes, &notes, prompt, &task_skills);
         self.tell_worker(context.clone(), &kept, brief, Vec::new());
         Ok(format!("Started {} on {}.", named(&kept), agent.handle))
     }
@@ -3788,6 +3834,7 @@ impl Engine {
             fast,
             access,
             folder: cwd,
+            extra_folders: &context.extra_folders,
             session,
             prompt,
             images,
@@ -3879,7 +3926,7 @@ impl Engine {
             let cwd = merged.as_ref().map_or_else(|| context.folder.clone(), ActiveWorktree::team_cwd);
             let prompt = format!(
                 "{}\n\n{}",
-                team::reviewer_brief(&cwd.display().to_string()),
+                team::reviewer_brief(&cwd.display().to_string(), &context.extra_folders),
                 team::completion_review_prompt(&kept.task.request, &diff.stat, &diff.diff, round as usize)
             );
             // At a usage limit a reviewer on Auto is seated again and checks afresh.
@@ -4428,6 +4475,7 @@ impl Engine {
                 fast,
                 access,
                 folder: cwd,
+                extra_folders: &context.extra_folders,
                 session: session.as_deref(),
                 prompt,
                 images,
@@ -5084,6 +5132,7 @@ impl Engine {
             fast: false,
             access,
             folder: cwd,
+            extra_folders: &context.extra_folders,
             session: None,
             prompt: &full_prompt,
             images: &[],
@@ -5917,6 +5966,49 @@ mod tests {
         assert!(!own.exists());
         let snap = engine.call("snapshot", &json!({})).await.unwrap();
         assert_eq!(snap["channels"].as_array().unwrap().len(), 1);
+    }
+
+    /// A channel made with folders besides its own reports them, each once and none its own; its team's context and
+    /// its lead's brief carry them, and `channels.setFolder` adds and removes them.
+    #[tokio::test]
+    async fn a_channel_has_extra_folders() {
+        let (scratch, project, engine) = started().await;
+        let (docs, api) = (scratch.path().join("docs"), scratch.path().join("api"));
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&api).unwrap();
+        let (docs, api) = (docs.display().to_string(), api.display().to_string());
+
+        let missing = scratch.path().join("nowhere");
+        assert!(engine.call("channels.create", &json!({"name": "general", "folder": project, "extraFolders": [missing]})).await.is_err());
+        let created = engine
+            .call("channels.create", &json!({"name": "general", "folder": project, "extraFolders": [docs, project, api, docs]}))
+            .await
+            .unwrap();
+        assert_eq!(created["folder"], project.display().to_string());
+        assert_eq!(created["extraFolders"], json!([docs, api]));
+        let id = created["id"].as_str().unwrap().to_owned();
+        let loose = engine.call("channels.create", &json!({"name": "ideas", "folder": project})).await.unwrap();
+        assert_eq!(loose["extraFolders"], json!([]));
+
+        let settings = engine.settings().unwrap();
+        let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &settings, "r1".into());
+        assert_eq!(context.extra_folders, [docs.clone(), api.clone()]);
+        let brief = engine.lead_brief(&context, &project);
+        assert!(brief.contains(&format!("The folders {docs}, {api} are part of the job too.")), "{brief}");
+
+        // Moving the channel keeps them; one that is now its folder is dropped.
+        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-1"), "m", "").unwrap();
+        let moved = engine.call("channels.setFolder", &json!({"id": id, "folder": docs})).await.unwrap();
+        assert_eq!((moved["folder"].as_str(), moved["extraFolders"].clone()), (Some(docs.as_str()), json!([api])));
+        // Given, they replace what it had, and its lead starts a session that names them.
+        engine.call("channels.setFolder", &json!({"id": id, "folder": docs})).await.unwrap();
+        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-2"), "m", "").unwrap();
+        let changed = engine.call("channels.setFolder", &json!({"id": id, "folder": docs, "extraFolders": [project]})).await.unwrap();
+        assert_eq!(changed["extraFolders"], json!([project.display().to_string()]));
+        assert!(!engine.store.has_session(&id, crate::model::LEAD, ProviderId::Claude).unwrap());
+        let cleared = engine.call("channels.setFolder", &json!({"id": id, "folder": docs, "extraFolders": []})).await.unwrap();
+        assert_eq!(cleared["extraFolders"], json!([]));
+        assert_eq!(engine.store.channel(&id).unwrap().extra_folders, Vec::<String>::new());
     }
 
     #[tokio::test]

@@ -278,6 +278,9 @@ export type Channel = {
   name: string;
   /** The folder it works in. Null works in a scratch folder of its own in Umbratic's data folder. */
   folder: string | null;
+  /** Folders its team may read and change besides `folder`, which stays the one it works and commits in. Each CLI is
+   * handed them as they are, with no worktree of their own. Always empty on a DM. */
+  extraFolders: string[];
   /** The model a DM chats with. Null on a channel. */
   model: Seat | null;
   /** A DM works in a git worktree of its own instead of in the folder itself. A channel's team always does. */
@@ -637,14 +640,16 @@ export type Methods = {
   'automations.remove': {params: {id: string}; result: null};
   /** Runs it now; its schedule stays as it is. */
   'automations.run': {params: {id: string}; result: null};
-  /** A channel in a folder on this computer, or with none in a scratch folder of its own. */
-  'channels.create': {params: {name: string; folder?: string | null}; result: Channel};
+  /** A channel in a folder on this computer, or with none in a scratch folder of its own. `extraFolders` are folders
+   * its team may read and change besides it: each is kept once, and none that is `folder`. */
+  'channels.create': {params: {name: string; folder?: string | null; extraFolders?: string[]}; result: Channel};
   'channels.rename': {params: {id: string; name: string}; result: null};
   /** Takes it off the list with its chat, its worktrees and its scratch folder. Nothing in the person's folder is touched. */
   'channels.remove': {params: {id: string}; result: null};
   /** Moves a channel to an absolute folder on this computer, or to a scratch folder with null; its agents start
-   * over there. A DM keeps its folder once it has a message. */
-  'channels.setFolder': {params: {id: string; folder: string | null}; result: Channel};
+   * over there. A DM keeps its folder once it has a message. `extraFolders`, on a channel only, replace the ones it
+   * had; left out, it keeps them. */
+  'channels.setFolder': {params: {id: string; folder: string | null; extraFolders?: string[]}; result: Channel};
   /** Applies, pushes, or keeps separate a channel's branch changes in plain English. */
   'channels.land': {params: {id: string; action: LandingAction}; result: Channel};
   /** Replaces what a channel's lead keeps in mind between sessions, at most 8000 characters. */

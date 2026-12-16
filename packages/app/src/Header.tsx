@@ -16,8 +16,10 @@ export const HEADER_HEIGHT = 52;
 
 /** A pill in the header: an icon and a word. Pressable, it has a hairline outline at rest; only shown, the same size
  * without one, so a control that turns read-only stays where it was. `on` fills it, as a switch that is on. */
-function Chip({icon, label, labels, menu, selected, on, role, accessibilityLabel, onPress}: {
-  icon?: IconName; label: string; menu?: boolean; selected?: boolean; on?: boolean; role?: 'button' | 'switch';
+function Chip({icon, label, labels, count, menu, selected, on, role, accessibilityLabel, onPress}: {
+  icon?: IconName; label: string; menu?: boolean;
+  /** A quiet word after the label, as `+2`. */
+  count?: string; selected?: boolean; on?: boolean; role?: 'button' | 'switch';
   accessibilityLabel?: string; onPress?: () => void;
   /** Every label it can show, for a chip as wide as the widest whichever is shown. */
   labels?: string[];
@@ -40,6 +42,7 @@ function Chip({icon, label, labels, menu, selected, on, role, accessibilityLabel
         {icon ? <Icon name={icon} color={tint} size={15} /> : null}
         {labels ? <SteadyText text={label} labels={labels} start style={[styles.chipText, {color: tint}]} boxStyle={styles.steady} />
           : <Text selectable={false} numberOfLines={1} style={[styles.chipText, {color: tint}]}>{label}</Text>}
+        {count ? <Text selectable={false} style={[styles.chipText, styles.count, {color: on ? tint : colors.muted}]}>{count}</Text> : null}
         {menu ? <Icon name="chevronDown" color={tint} size={13} /> : null}
       </>;
     }}
@@ -64,18 +67,20 @@ function PanelToggle({open, label, onPress}: {open: boolean; label: string; onPr
 }
 
 /** Above a channel's chat: its name, its folder, its Notes, and the members panel's switch. */
-export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, panelTip, notesOpen, onBrowseFolder, onNotes, onTogglePanel}: {
-  channel: Channel; panelOpen: boolean; panelTip: string; notesOpen: boolean; onBrowseFolder: () => void; onNotes: () => void; onTogglePanel: () => void;
+export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, panelTip, notesOpen, onFolders, onNotes, onTogglePanel}: {
+  channel: Channel; panelOpen: boolean; panelTip: string; notesOpen: boolean; onFolders: () => void; onNotes: () => void; onTogglePanel: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const more = channel.extraFolders.length;
   return <View style={styles.header}>
     <View style={styles.titleWrap}>
       <Icon name="hash" color={colors.secondary} size={16} />
       <Text selectable={false} numberOfLines={1} style={styles.title}>{channel.name}</Text>
     </View>
     <Divider />
-    {channel.folder ? <Chip icon="folder" label={folderName(channel.folder)} accessibilityLabel={`Folder ${channel.folder}. Change folder`} onPress={onBrowseFolder} />
-      : <Chip icon="folder" label="Add folder" onPress={onBrowseFolder} />}
+    {channel.folder ? <Chip icon="folder" label={folderName(channel.folder)} count={more ? `+${more}` : undefined}
+      accessibilityLabel={`Folder ${channel.folder}${more ? ` and ${more} more` : ''}. Change folders`} onPress={onFolders} />
+      : <Chip icon="folder" label="Add folder" onPress={onFolders} />}
     <View style={styles.space} />
     <Chip icon="notes" label="Notes" selected={notesOpen} onPress={onNotes} />
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
@@ -163,6 +168,7 @@ const useStyles = themed(colors => StyleSheet.create({
   chipStatic: {borderColor: 'transparent'},
   chipOn: {backgroundColor: colors.ink, borderColor: colors.ink},
   chipText: {fontSize: 12.5, color: colors.secondary, flexShrink: 1},
+  count: {flexShrink: 0},
   steady: {flexShrink: 1, minWidth: 0},
   space: {flex: 1, minWidth: 8},
   toggle: {width: 30, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},

@@ -751,9 +751,9 @@ export function useEngine(props: EngineProps | undefined) {
       const offs = [engine.on('channel', heard), engine.on('snapshot', heard)];
       return () => offs.forEach(off => off());
     },
-    async createChannel(name: string, folder: string | null) {
+    async createChannel(name: string, {folder, extraFolders}: {folder: string | null; extraFolders: string[]}) {
       try {
-        openChannel(await call('channels.create', {name, folder}));
+        openChannel(await call('channels.create', {name, folder, extraFolders}));
       } catch (cause) { fail(cause); }
     },
     renameChannel(id: string, name: string) { call('channels.rename', {id, name}).catch(fail); },
@@ -764,7 +764,8 @@ export function useEngine(props: EngineProps | undefined) {
     },
     /** Archives chats, or with `archived` false brings them back. */
     archiveChats(ids: string[], archived: boolean) { call(archived ? 'dms.archive' : 'dms.unarchive', {ids}).catch(fail); },
-    setFolder(id: string, folder: string | null) { call('channels.setFolder', {id, folder}).then(acceptChannel, fail); },
+    /** Moves a channel to a folder; with `extraFolders`, they replace the ones it had. */
+    setFolder(id: string, folder: string | null, extraFolders?: string[]) { call('channels.setFolder', {id, folder, extraFolders}).then(acceptChannel, fail); },
     /** Keeps the team every channel has, shown at once and taken back if the engine refuses it. */
     setTeam(setup: TeamSetup) {
       const ticket = ++teamTicket.current;

@@ -34,6 +34,8 @@ pub struct LeadBrief<'a> {
     pub person: &'a str,
     pub channel: &'a str,
     pub folder: &'a str,
+    /// The channel's folders besides `folder`.
+    pub extra_folders: &'a [String],
     pub team: &'a [Agent],
     pub notes: &'a str,
     /// One line for each task that is not over: its number, worker, title and status.
@@ -42,6 +44,15 @@ pub struct LeadBrief<'a> {
     pub recent: &'a str,
     /// Umbratic's skills, by name.
     pub skills: &'a [UmbraticSkill],
+}
+
+/// The line that names a channel's folders besides the one an agent works in, after a space; empty when it has none.
+fn also_folders(extra: &[String]) -> String {
+    match extra {
+        [] => String::new(),
+        [one] => format!(" The folder {one} is part of the job too."),
+        more => format!(" The folders {} are part of the job too.", more.join(", ")),
+    }
 }
 
 /// The most skills a lead's brief lists. Past them it says how many more there are.
@@ -66,10 +77,10 @@ fn seats(team: &[Agent]) -> String {
 /// What a channel's lead is told at the start of a session: its role, the channel, its Notes, the tasks still open
 /// and the conversation so far.
 pub fn lead_brief(brief: &LeadBrief) -> String {
-    let LeadBrief { person, channel, folder, team, notes, open_tasks, recent, skills } = brief;
+    let LeadBrief { person, channel, folder, extra_folders, team, notes, open_tasks, recent, skills } = brief;
     let mut out = format!(
         "You are {LEAD}, the front desk of a team of coding agents in Umbratic. You work for {person} in the channel #{channel}, \
-         on the folder {folder}. {person} talks only to you, and only what you write to them reaches them.\n\n\
+         on the folder {folder}.{also} {person} talks only to you, and only what you write to them reaches them.\n\n\
          Answer questions yourself: you can read the folder, and you never edit it. For work that changes files, or that takes a while, \
          start a task with `start_task`: a worker does it in the background while you go on talking with {person}, and its report comes back to you. \
          A worker knows nothing of this conversation, so each task's prompt stands on its own: the goal, the files, what done looks like. \
@@ -83,6 +94,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          You can schedule recurring work with `schedule` (`list_schedules`, `unschedule`); when the job has steps, save a skill for it and name it in `schedule`'s `skills`.\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
         seats = seats(team),
+        also = also_folders(extra_folders),
     );
     let notes = notes.trim();
     out.push_str(&format!("\n\nNotes:\n{}", if notes.is_empty() { "(none yet)" } else { notes }));
@@ -113,7 +125,8 @@ pub fn roster(agent: &Agent, team: &[Agent]) -> String {
 
 /// What a worker is told at the start of its task: the task, what the channel's lead keeps in mind, where it works,
 /// and the skills the lead gave it, under the task.
-pub fn worker_brief(handle: &str, folder: &str, worktree: bool, writes: bool, notes: &str, prompt: &str, skills: &[SkillText]) -> String {
+#[allow(clippy::too_many_arguments)]
+pub fn worker_brief(handle: &str, folder: &str, extra_folders: &[String], worktree: bool, writes: bool, notes: &str, prompt: &str, skills: &[SkillText]) -> String {
     let place = if !writes {
         format!("You work in {folder}. Read and research without editing anything.")
     } else if worktree {
@@ -121,6 +134,7 @@ pub fn worker_brief(handle: &str, folder: &str, worktree: bool, writes: bool, no
     } else {
         format!("You work in {folder}. Others may be working in this folder at the same time, so keep to the files of your task.")
     };
+    let place = format!("{place}{}", also_folders(extra_folders));
     let notes = notes.trim();
     let notes = if notes.is_empty() { String::new() } else { format!("What the team keeps in mind:\n{notes}\n\n") };
     format!(
@@ -134,15 +148,16 @@ pub fn worker_brief(handle: &str, folder: &str, worktree: bool, writes: bool, no
 }
 
 /// What the reviewer is told at the start of each check: it starts fresh every time.
-pub fn reviewer_brief(folder: &str) -> String {
+pub fn reviewer_brief(folder: &str, extra_folders: &[String]) -> String {
     format!(
         "You are {REVIEWER}, the reviewer on a team of coding agents in Umbratic. You check one finished task at a time in the folder {folder}: \
-         read the task's request and the unified diff, and verify the result in this folder without editing files yourself.\n\n\
+         read the task's request and the unified diff, and verify the result in this folder without editing files yourself.{also}\n\n\
          Pass by default when the diff does what the request asks cleanly, without regressions or broken checks. \
          Use `VERDICT: FAIL` only for real defects: broken behavior, failing tests or builds, missing requirements, regressions. \
          Do not fail for style preferences, minor wording tweaks, unrequested refactors, or extra abstractions: note small caveats briefly and pass.\n\n\
          End every review with a single line, `VERDICT: PASS` or `VERDICT: FAIL`. With FAIL, list only the blocking issues concisely.\n\n\
-         Everyone on the team goes by their handle alone: do not write which model or product you are."
+         Everyone on the team goes by their handle alone: do not write which model or product you are.",
+        also = also_folders(extra_folders),
     )
 }
 
@@ -551,6 +566,7 @@ mod tests {
             person: "Carmine",
             channel: "general",
             folder: "/work/project",
+            extra_folders: &[],
             team: &team,
             notes: "Ships Fridays.",
             open_tasks: &open,
@@ -559,9 +575,9 @@ mod tests {
         });
         let read = [
             lead.clone(),
-            worker_brief("worker-1", "/work/project", true, true, "Ships Fridays.", "Build the parser.", &[]),
-            worker_brief("worker-2", "/work/project", false, false, "", "Read the docs.", &[]),
-            reviewer_brief("/work/project"),
+            worker_brief("worker-1", "/work/project", &[], true, true, "Ships Fridays.", "Build the parser.", &[]),
+            worker_brief("worker-2", "/work/project", &[], false, false, "", "Read the docs.", &[]),
+            reviewer_brief("/work/project", &[]),
             completion_review_prompt("Add export.", " 1 file changed", "+pub fn export() {}", 2),
             completion_rework_prompt("Missing test.\nVERDICT: FAIL", "worker-1", &named_task("3", "Export")),
             worker_report("worker-1", &named_task("3", "Export"), "Done.", false),
@@ -637,9 +653,9 @@ mod tests {
     #[test]
     fn briefs_are_unhobbled() {
         let team = team();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", team: &team, notes: "", open_tasks: &[], recent: "", skills: &[] });
-        let worker = worker_brief("worker-1", "/work/wt", true, true, "", "Build it.", &[]);
-        let reviewer = reviewer_brief("/work");
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, notes: "", open_tasks: &[], recent: "", skills: &[] });
+        let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Build it.", &[]);
+        let reviewer = reviewer_brief("/work", &[]);
         for text in [&lead, &worker, &reviewer] {
             for banned in ["temporary git worktrees", "temporary per-worker branches", "IMPORTANT", "MUST", "double-check", "(recommended)"] {
                 assert!(!text.contains(banned), "unexpected `{banned}` in:\n{text}");
@@ -656,17 +672,32 @@ mod tests {
         assert!(wake_prompt("x", "Carmine").ends_with("reply with only NOTHING."));
     }
 
+    /// Every agent of a channel with folders besides its own is told of them in one line; one without hears nothing of them.
+    #[test]
+    fn briefs_name_the_extra_folders() {
+        let team = team();
+        let extra = ["/work/docs".to_owned(), "/work/api".to_owned()];
+        let line = "The folders /work/docs, /work/api are part of the job too.";
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &extra, team: &team, notes: "", open_tasks: &[], recent: "", skills: &[] });
+        assert!(lead.contains(&format!("on the folder /work. {line} Carmine talks only to you")), "{lead}");
+        let worker = worker_brief("worker-1", "/work/wt", &extra, true, true, "", "Build it.", &[]);
+        assert!(worker.contains(&format!("Commit nothing: lead brings your work in when the task is done. {line}")), "{worker}");
+        assert!(reviewer_brief("/work", &extra).contains(line));
+        assert!(reviewer_brief("/work", &extra[..1]).contains("The folder /work/docs is part of the job too."));
+        assert!(!reviewer_brief("/work", &[]).contains("part of the job"));
+    }
+
     /// A worker given skills reads each one's instructions under its task; a lead's brief lists at most 40 skills.
     #[test]
     fn skills_go_under_the_task_and_into_the_leads_brief() {
         let given = [SkillText { name: "triage-bug".to_owned(), description: "Triage a bug.".to_owned(), body: "Reproduce it first.\n".to_owned() }];
-        let worker = worker_brief("worker-1", "/work/wt", true, true, "", "Fix the crash.", &given);
+        let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Fix the crash.", &given);
         assert!(worker.ends_with("Task:\nFix the crash.\n\nFollow the skill triage-bug:\nReproduce it first."), "{worker}");
 
         let team = team();
         let many: Vec<UmbraticSkill> =
             (0..45).map(|n| UmbraticSkill { name: format!("skill-{n:02}"), description: format!("Does {n}."), updated_at: 0 }).collect();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", team: &team, notes: "", open_tasks: &[], recent: "", skills: &many });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, notes: "", open_tasks: &[], recent: "", skills: &many });
         assert!(lead.contains("- skill-39: Does 39.\n- and 5 more, which `read_skill` names"), "{lead}");
         assert!(!lead.contains("skill-40"), "{lead}");
     }

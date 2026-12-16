@@ -55,6 +55,11 @@ function teamOf(setup: TeamSetup): Team {
 }
 
 /** A channel as the demo keeps it: what the interface sees, its chat and log, its tasks, and the run it is playing. */
+/** A channel's extra folders as the engine keeps them: each once, and none the folder it works in. */
+function distinctExtraFolders(folder: string | null, extra: string[]): string[] {
+  return [...new Set(extra)].filter(path => path !== folder);
+}
+
 type Kept = Omit<Channel, 'context'> & {
   messages: Message[]; steps: Step[]; activity: Map<string, Activity>; seq: number; tasks: Task[];
   /** What is still to come in each task, by its id: what stopping it calls off. */
@@ -150,7 +155,7 @@ export class Engine {
     const context = item.kind === 'dm'
       ? {used: item.messages.length ? 18_400 + item.messages.length * 2_100 : 0, window: 200_000, cached: 0, compacting: false, hasSession: item.messages.length > 0}
       : null;
-    return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, model: item.model, worktree: item.worktree,
+    return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, extraFolders: item.extraFolders, model: item.model, worktree: item.worktree,
       working: item.working, queued: item.queue.flatMap(waiting => (waiting.id ? [waiting.id] : [])), sent: [], read: [],
       sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
       notes: item.notes, pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, archived: item.archived, createdAt: item.createdAt};
@@ -172,7 +177,7 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], archived: false, createdAt,
+    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], archived: false, createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
@@ -640,8 +645,9 @@ export class Engine {
         return this.diffs.get(`${channelId}/${taskId}`) ?? '';
       }
       case 'channels.create': {
-        const {name, folder} = params as Methods['channels.create']['params'];
+        const {name, folder, extraFolders} = params as Methods['channels.create']['params'];
         const kept = this.add({id: this.id('channel'), kind: 'channel', name, folder: folder ?? null, model: null, worktree: true});
+        kept.extraFolders = distinctExtraFolders(kept.folder, extraFolders ?? []);
         this.changed();
         return this.view(kept);
       }
@@ -664,10 +670,12 @@ export class Engine {
         return null;
       }
       case 'channels.setFolder': {
-        const {id, folder} = params as Methods['channels.setFolder']['params'];
+        const {id, folder, extraFolders} = params as Methods['channels.setFolder']['params'];
         const kept = this.find(id);
+        if (kept.kind === 'dm' && extraFolders?.length) throw new Error('Only a channel has more than one folder.');
         if (kept.kind === 'dm' && kept.messages.length) throw new Error('A chat keeps its folder once it has a message.');
         kept.folder = folder;
+        kept.extraFolders = distinctExtraFolders(folder, extraFolders ?? kept.extraFolders);
         this.emit('channel', this.view(kept));
         return this.view(kept);
       }

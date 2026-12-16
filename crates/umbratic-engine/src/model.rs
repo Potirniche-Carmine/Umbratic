@@ -449,6 +449,9 @@ pub struct Channel {
     pub name: String,
     /// The folder it works in. None works in a scratch folder of its own in Umbratic's data folder.
     pub folder: Option<String>,
+    /// Folders its team may read and change besides `folder`, which stays the one it works and commits in. Each CLI
+    /// is handed them as they are, with no worktree of their own. Always empty on a DM.
+    pub extra_folders: Vec<String>,
     /// The model a DM chats with. None on a channel.
     pub model: Option<Seat>,
     /// A DM works in a git worktree of its own instead of in the folder itself. A channel's team always does.
