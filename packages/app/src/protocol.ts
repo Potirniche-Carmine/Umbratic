@@ -535,6 +535,23 @@ export type Browse = {path: string; parent: string | null; entries: BrowseEntry[
 /** A file or folder in a channel's folder that `files.find` found, its path relative to the folder. */
 export type Found = {path: string; folder: boolean};
 
+/** What `channels.git` finds of the branch a chat's model works on, read with local git commands only. */
+export type GitState = {
+  /** The branch checked out where the model works: the chat's folder, or the chat's own worktree. */
+  branch: string;
+  /** The branch its work goes into: for a chat in a worktree of its own, the branch the person's folder is on (as its
+   * landing card has it); otherwise the repository's default branch. Null when unknown or when it is `branch`. */
+  base: string | null;
+  /** There are changes not yet committed, untracked files included. */
+  dirty: boolean;
+  /** Commits on `branch` that no remote-tracking branch has: not yet pushed. 0 without a remote. */
+  ahead: number;
+  /** Commits on `branch` that `base` lacks. 0 without a base. */
+  unmerged: number;
+  /** The repository has a remote to push to. */
+  remote: boolean;
+};
+
 export type FileView = {
   path: string;
   relativePath: string;
@@ -592,6 +609,9 @@ export type Methods = {
   /** The files and folders of a channel's folder that `query` names best, at most `most`, best first. None for a
    * channel or DM without a folder of the person's. */
   'files.find': {params: {channelId: string; query: string; most: number}; result: Found[]};
+  /** The git branch a chat's model works on. Null without a folder of the person's, outside a repository, before a
+   * chat in a worktree of its own has one, or on any error. */
+  'channels.git': {params: {id: string}; result: GitState | null};
   /** Reads the markdown body of a single skill or command file of a CLI's own, on demand. */
   'skills.read': {params: {path: string}; result: string};
   /** Umbratic's own skills, by name. */

@@ -4,6 +4,7 @@ import Svg, {Circle} from 'react-native-svg';
 import {nextWaiting, sidebarOrder} from './attention';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
+import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {dmModels, latestDm} from './dms';
@@ -485,6 +486,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const send = useCallback((body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => {
     if (channelId) actions.send(body, images, channelId, undefined, options?.queue);
   }, [actions, channelId]);
+  // Kept while the chat is the same, so the composer is not drawn again for it.
+  const gitRow = useMemo(() => (channel ? <GitActions channel={channel} load={actions.gitState} onSend={send} /> : null), [channel, actions, send]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);
@@ -638,6 +641,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           access={snapshot.team.access} onAccess={onAccess}
           onSend={send} onStop={stop} onHeld={setComposerHeld}
           queued={channel.queued.length} onSendNow={channel.sendNow ? sendNow : undefined}
+          above={gitRow}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}

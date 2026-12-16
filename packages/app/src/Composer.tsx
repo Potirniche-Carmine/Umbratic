@@ -46,6 +46,8 @@ export type ComposerProps = {
   queued?: number;
   /** Hands what is queued to the lead now: offered in that line where the lead can take it. */
   onSendNow?: () => void;
+  /** Shown over the box at the left, as the queued line is at the right: the git buttons. */
+  above?: React.ReactNode;
   /** What agents may do unattended, shown and changed at the foot of the box. */
   access: Access;
   onAccess: (access: Access) => void;
@@ -376,7 +378,7 @@ function AccessMenu({anchor, access, onPick, onClose}: {anchor: Rect; access: Ac
  * stay the field's own: a new line is always the field's, so its caret goes where the field put it.
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
-  channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop, queued = 0, onSendNow, access, onAccess, connectors,
+  channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop, queued = 0, onSendNow, above, access, onAccess, connectors,
   goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -1026,6 +1028,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onPreview={setPreviewImageUri} onRemove={() => removeImage(item.id)} />)}
         </View>
       )}
+      {above}
       {/* Over the box rather than in the chat's flow: it comes and goes without moving either. */}
       {queued > 0 ? <View pointerEvents="box-none" accessibilityLiveRegion="polite" style={styles.queued}>
         <Icon name="clock" color={colors.secondary} size={13} stroke={1.8} />

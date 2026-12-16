@@ -554,6 +554,16 @@ export class Engine {
         const {channelId, query, most} = params as Methods['files.find']['params'];
         return this.found(this.find(channelId), query, most);
       }
+      case 'channels.git': {
+        const kept = this.find((params as Methods['channels.git']['params']).id);
+        if (!kept.folder) return null;
+        // A sample: a chat in a worktree of its own has work to land; one in the folder itself, changes to commit.
+        if (kept.kind === 'channel' || kept.worktree) {
+          const slug = kept.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'chat';
+          return {branch: `umbratic/${slug}`, base: 'main', dirty: false, ahead: 2, unmerged: 2, remote: true};
+        }
+        return {branch: 'main', base: null, dirty: true, ahead: 0, unmerged: 0, remote: true};
+      }
       case 'skills.read': return '';
       case 'skills.list': return this.skillList();
       case 'skills.get': {

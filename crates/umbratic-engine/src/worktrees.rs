@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::model::{Access, Landing, LandingStatus};
+use crate::model::{Access, GitState, Landing, LandingStatus};
 use crate::providers::{GitOutput, Paths};
 use crate::store::{SeatState, Store};
 
@@ -392,6 +392,61 @@ pub async fn inspect_repo(paths: &Paths, folder: &Path) -> Result<Option<RepoInf
         detached,
         remote_label,
     }))
+}
+
+/// What a chat's working folder `dir` says of its branch, for the buttons over the message box: a few quick local git
+/// commands, never the network. `landing_base` is the branch a chat in a worktree of its own lands on; without it the
+/// base is the repository's default branch. None outside a repository, on no branch, before a first commit, or on any
+/// error.
+pub async fn git_state(paths: &Paths, dir: &Path, landing_base: Option<String>) -> Option<GitState> {
+    const QUICK: Duration = Duration::from_secs(5);
+    async fn quick(paths: &Paths, dir: &Path, args: &[&str]) -> Option<String> {
+        let out = paths.git_with_timeout(dir, args, QUICK).await.ok()?;
+        out.success.then(|| out.stdout.trim().to_owned())
+    }
+    async fn count(paths: &Paths, dir: &Path, args: &[&str]) -> u32 {
+        quick(paths, dir, args).await.and_then(|text| text.parse().ok()).unwrap_or(0)
+    }
+    if !dir.is_dir() {
+        return None;
+    }
+    let branch = quick(paths, dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await.filter(|branch| !branch.is_empty())?;
+    quick(paths, dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    let dirty = !quick(paths, dir, &["status", "--porcelain"]).await?.is_empty();
+    let remote_name = detect_remote_name(paths, dir, Some(&branch)).await.ok()?;
+    let ahead = if remote_name.is_some() { count(paths, dir, &["rev-list", "--count", "HEAD", "--not", "--remotes"]).await } else { 0 };
+    let base = match landing_base {
+        Some(base) => Some(base),
+        None => default_branch(paths, dir, remote_name.as_deref()).await,
+    }
+    .filter(|base| *base != branch);
+    let unmerged = match &base {
+        Some(base) => count(paths, dir, &["rev-list", "--count", &format!("refs/heads/{base}..HEAD")]).await,
+        None => 0,
+    };
+    Some(GitState { branch, base, dirty, ahead, unmerged, remote: remote_name.is_some() })
+}
+
+/// The repository's default branch, from what is kept locally: the branch the remote's HEAD names, as the last clone
+/// or fetch recorded it, else `main`, else `master`, when the repository has that branch.
+async fn default_branch(paths: &Paths, dir: &Path, remote: Option<&str>) -> Option<String> {
+    let mut named = Vec::with_capacity(3);
+    if let Some(remote) = remote {
+        let head = format!("refs/remotes/{remote}/HEAD");
+        if let Ok(out) = paths.git_with_timeout(dir, &["symbolic-ref", "--quiet", "--short", &head], Duration::from_secs(5)).await {
+            let prefix = format!("{remote}/");
+            if let Some(branch) = out.stdout.trim().strip_prefix(&prefix).filter(|branch| out.success && !branch.is_empty()) {
+                named.push(branch.to_owned());
+            }
+        }
+    }
+    named.extend(["main".to_owned(), "master".to_owned()]);
+    for branch in named {
+        if ref_exists(paths, dir, &format!("refs/heads/{branch}")).await.unwrap_or(false) {
+            return Some(branch);
+        }
+    }
+    None
 }
 
 /// The branch the person's folder is on, or none when it is on no branch.

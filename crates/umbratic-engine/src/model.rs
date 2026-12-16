@@ -914,6 +914,25 @@ pub struct Found {
     pub folder: bool,
 }
 
+/// What `channels.git` finds of the branch a chat's model works on, read with local git commands only.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitState {
+    /// The branch checked out where the model works: the chat's folder, or the chat's own worktree.
+    pub branch: String,
+    /// The branch its work goes into: for a chat in a worktree of its own, the branch the person's folder is on (as
+    /// its landing card has it); otherwise the repository's default branch. None when unknown or when it is `branch`.
+    pub base: Option<String>,
+    /// There are changes not yet committed, untracked files included.
+    pub dirty: bool,
+    /// Commits on `branch` that no remote-tracking branch has: not yet pushed. 0 without a remote.
+    pub ahead: u32,
+    /// Commits on `branch` that `base` lacks. 0 without a base.
+    pub unmerged: u32,
+    /// The repository has a remote to push to.
+    pub remote: bool,
+}
+
 /// The person, as a message's `from` or `to`.
 pub const USER: &str = "user";
 /// An automation, as the `from` of the message it posts when it runs.

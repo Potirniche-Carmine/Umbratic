@@ -29,6 +29,7 @@ use crate::finder;
 use crate::handoff;
 use crate::model::{
     agents, Access, Activity, Agent, Author, Automation, Browse, BrowseEntry, BrowserSettings, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView, Found,
+    GitState,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
     Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, AUTOMATION, DEFAULT, LEAD,
     REVIEWER, USER,
@@ -1509,6 +1510,7 @@ impl Engine {
                 self.changed_channel(&id);
                 Ok(Value::Null)
             }
+            "channels.git" => answer(self.git_state(&given::<String>(params, "id")?, paths).await?),
             "channels.compact" => answer(self.compact_channel(&given::<String>(params, "id")?, paths).await?),
             "channels.newSession" => answer(self.new_session(&given::<String>(params, "id")?)?),
             "send" => {
@@ -1811,6 +1813,20 @@ impl Engine {
     /// The folder a channel works in: its own, or its scratch folder.
     fn folder_of(&self, stored: &StoredChannel) -> PathBuf {
         stored.folder.as_ref().map_or_else(|| self.store.scratch(&stored.id), PathBuf::from)
+    }
+
+    /// The git branch a chat's model works on, for the buttons over the message box. None without a folder of the
+    /// person's, outside a repository, or before a chat in a worktree of its own has one; it then lands on the branch
+    /// the person's folder is on, as its landing card does.
+    async fn git_state(&self, id: &str, paths: &Paths) -> Answer<Option<GitState>> {
+        let stored = self.store.channel(id)?;
+        let Some(folder) = stored.folder.as_deref().map(PathBuf::from) else { return Ok(None) };
+        if !Self::isolated(&stored) {
+            return Ok(worktrees::git_state(paths, &folder, None).await);
+        }
+        let Some(cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, &folder, id).await else { return Ok(None) };
+        let base = worktrees::folder_branch(paths, &folder).await.or(stored.base_branch);
+        Ok(worktrees::git_state(paths, &cwd, base).await)
     }
 
     /// The team a channel works with now.
@@ -6167,6 +6183,53 @@ mod tests {
         assert_eq!(git(&["symbolic-ref", "--short", "HEAD"]).await, "feature/next");
         assert_eq!(git(&["rev-parse", "main"]).await, main);
         assert_eq!(engine.store.channel(&id).unwrap().base_branch.as_deref(), Some("feature/next"));
+    }
+
+    /// `channels.git` reads the branch a DM's folder is on with local git alone: its uncommitted changes, the commits
+    /// no remote has, and those the default branch lacks. A chat without a folder, or a folder that is no repository,
+    /// has none.
+    #[tokio::test]
+    async fn the_git_state_of_a_chat_folder() {
+        use crate::model::{ChannelKind, Seat};
+
+        let (scratch, project, engine) = started().await;
+        let paths = engine.paths();
+        let git = |dir: std::path::PathBuf, args: &'static [&'static str]| async move {
+            let out = paths.git(&dir, args).await.unwrap();
+            assert!(out.success, "git {args:?}: {}", out.stderr);
+        };
+        let seat = Seat { provider: ProviderId::Claude, model: "opus".to_owned(), effort: "default".to_owned(), fast: false };
+        let dm = engine.store.add_channel(ChannelKind::Dm, super::NEW_CHAT, Some(&project.to_string_lossy()), Some(&seat), false).unwrap().id;
+        assert_eq!(engine.call("channels.git", &json!({"id": dm})).await.unwrap(), Value::Null);
+        let loose = engine.store.add_channel(ChannelKind::Dm, super::NEW_CHAT, None, Some(&seat), false).unwrap().id;
+        assert_eq!(engine.call("channels.git", &json!({"id": loose})).await.unwrap(), Value::Null);
+
+        let remote = scratch.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(remote.clone(), &["init", "--bare", "-b", "main"]).await;
+        git(project.clone(), &["init", "-b", "main"]).await;
+        git(project.clone(), &["config", "user.name", "Tester"]).await;
+        git(project.clone(), &["config", "user.email", "tester@example.com"]).await;
+        std::fs::write(project.join("notes.txt"), "Notes\n").unwrap();
+        git(project.clone(), &["add", "."]).await;
+        git(project.clone(), &["commit", "--no-verify", "-m", "initial"]).await;
+        let state = engine.call("channels.git", &json!({"id": dm})).await.unwrap();
+        assert_eq!(state, json!({"branch": "main", "base": null, "dirty": false, "ahead": 0, "unmerged": 0, "remote": false}));
+
+        paths.git(&project, &["remote", "add", "origin", &remote.to_string_lossy()]).await.unwrap();
+        git(project.clone(), &["push", "-u", "origin", "main"]).await;
+        git(project.clone(), &["checkout", "-b", "feature/x"]).await;
+        std::fs::write(project.join("notes.txt"), "Notes\nhello\n").unwrap();
+        git(project.clone(), &["commit", "--no-verify", "-am", "work"]).await;
+        std::fs::write(project.join("draft.txt"), "draft\n").unwrap();
+        let state = engine.call("channels.git", &json!({"id": dm})).await.unwrap();
+        assert_eq!(state, json!({"branch": "feature/x", "base": "main", "dirty": true, "ahead": 1, "unmerged": 1, "remote": true}));
+
+        // Pushed, it has nothing more to push; the default branch still lacks its commit.
+        std::fs::remove_file(project.join("draft.txt")).unwrap();
+        git(project.clone(), &["push", "-u", "origin", "feature/x"]).await;
+        let state = engine.call("channels.git", &json!({"id": dm})).await.unwrap();
+        assert_eq!(state, json!({"branch": "feature/x", "base": "main", "dirty": false, "ahead": 0, "unmerged": 1, "remote": true}));
     }
 
     /// What the person writes while a channel's lead is at work is what the lead reads next, with who wrote it and
