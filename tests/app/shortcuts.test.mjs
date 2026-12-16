@@ -70,8 +70,8 @@ test('draws chords as keycaps and in a line, for a Mac and for the rest', () => 
   assert.equal(shortcutLabel(null, true), 'Off');
   assert.equal(withShortcut('Members', 'threads.toggle', {}, true), 'Members (⌘⇧T)');
   assert.equal(withShortcut('Members', 'threads.toggle', {'threads.toggle': null}, true), 'Members');
-  assert.deepEqual(referenceRows(true).map(row => row.chord), ['Enter', 'Shift+Enter', '@', 'Escape']);
-  assert.deepEqual(referenceRows(false).map(row => row.chord), ['Mod+Enter', 'Enter', '@', 'Escape']);
+  assert.deepEqual(referenceRows(true).map(row => row.chord), ['Enter', 'Mod+Enter', 'Shift+Enter', '@', 'Escape']);
+  assert.deepEqual(referenceRows(false).map(row => row.chord), ['Mod+Enter', 'Mod+Shift+Enter', 'Enter', '@', 'Escape']);
 });
 
 test('refuses chords without ⌘/Ctrl or ⌥/Alt, chords another shortcut has, and chords the system keeps', () => {

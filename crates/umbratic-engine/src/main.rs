@@ -63,6 +63,10 @@ async fn run() -> Result<(), String> {
     logging::init(log_level, log_file, &data);
     let key = Key::new();
     let engine = Engine::start(&data, owned)?;
+    // An install that starts afresh opens on a channel of its own.
+    if let Err(error) = engine.add_first_channel() {
+        umbratic_engine::log_warn!("main", "could not make the first channel: {error}");
+    }
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| format!("Port {port} on this computer cannot be used: {error}."))?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
     umbratic_engine::log_info!("main", "listening on 127.0.0.1:{port} (owned={owned})");
@@ -70,6 +74,9 @@ async fn run() -> Result<(), String> {
     if web.is_some() {
         eprintln!("Umbratic is at http://127.0.0.1:{port}/#{}", key.hex());
     }
+    // Only now, with the address out, do folders left by removed channels or an earlier version go.
+    // Detached: the sweep goes on by itself, and nothing waits for it.
+    drop(engine.clean_up_in_background());
     // The app that started the engine has its address at once; finding the CLIs takes a moment longer, and asking
     // for their newest versions longer still.
     let background = tokio::spawn(engine.clone().keep_looking_for_updates());

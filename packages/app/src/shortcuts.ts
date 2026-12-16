@@ -19,8 +19,10 @@ export const SECTIONS = [...new Set(shortcuts.map(item => item.section))];
 export function referenceRows(sendWithEnter: boolean): {label: string; chord: string}[] {
   return [
     {label: 'Send', chord: sendWithEnter ? 'Enter' : 'Mod+Enter'},
+    // While the team works: queued where Queue messages is off, steering where it is on.
+    {label: 'Send the other way: queue or steer', chord: sendWithEnter ? 'Mod+Enter' : 'Mod+Shift+Enter'},
     {label: 'New line', chord: sendWithEnter ? 'Shift+Enter' : 'Enter'},
-    {label: 'Mention a teammate', chord: '@'},
+    {label: 'Mention a subagent, skill or connector', chord: '@'},
     {label: 'Close what is open', chord: 'Escape'},
   ];
 }

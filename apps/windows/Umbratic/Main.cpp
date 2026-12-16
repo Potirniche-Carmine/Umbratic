@@ -43,6 +43,9 @@ static constexpr DWORD UMBRATIC_DWMWA_CLOAK = 13;
 static constexpr DWORD UMBRATIC_DWMWA_CAPTION_COLOR = 35;
 // Closing the window hides it to the notification area; only Quit (and an update) ends Umbratic.
 static bool quitting = false;
+// Without an engine there is no team to keep working: closing the window then quits, so opening Umbratic again
+// starts the engine again instead of bringing back a window that can only say it did not start.
+static bool engineStarted = false;
 static HICON trayIcon{};
 static UINT taskbarCreated{};
 static constexpr UINT TRAY_MESSAGE = WM_APP + 1;
@@ -61,7 +64,64 @@ struct EngineConnection {
   std::string url;
   std::string key;
   std::string theme{"system"};
+  // Why there is no engine, when there is none: also written to <data>\logs\engine-start.log.
+  std::wstring error;
 };
+
+// How long the engine has to print its address. A normal start takes well under a second; only one-time work
+// (replacing an earlier version's data and its worktrees) takes longer, and stopping it part way helps nobody.
+static constexpr int ENGINE_TIMEOUT_SECONDS = 30;
+
+// What the engine wrote to its standard error, up to 8 KiB, read for as long as the engine runs.
+struct EngineErrors {
+  std::mutex mutex;
+  std::string text;
+  std::promise<void> closed;
+};
+
+static std::wstring SystemMessage(DWORD code) {
+  wchar_t* raw{};
+  DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+    nullptr, code, 0, reinterpret_cast<wchar_t*>(&raw), 0, nullptr);
+  std::wstring text = length && raw ? std::wstring(raw, length) : std::wstring{};
+  if (raw) LocalFree(raw);
+  while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' ' || text.back() == L'.')) text.pop_back();
+  wchar_t number[32]{};
+  swprintf_s(number, L"error %lu", code);
+  return text.empty() ? std::wstring(number) : text + L" (" + number + L")";
+}
+
+static std::wstring ExitMeaning(DWORD code) {
+  switch (code) {
+    case 0xC0000135: return L": a DLL it needs is missing (STATUS_DLL_NOT_FOUND, for example VCRUNTIME140.dll)";
+    case 0xC000007B: return L": it or a DLL it loads is for another kind of processor (STATUS_INVALID_IMAGE_FORMAT)";
+    case 0xC0000142: return L": a DLL it needs could not initialize (STATUS_DLL_INIT_FAILED)";
+    case 0xC0000005: return L": it crashed (access violation)";
+    case 0xC0000409: return L": it stopped itself after a fatal error (fail-fast)";
+    case 101: return L": it panicked";
+    default: return L"";
+  }
+}
+
+// Keeps the reason the engine did not start where the person (or whoever helps them) can find it, and removes it
+// again once the engine starts, so a working Umbratic leaves no such file behind.
+static void RecordEngineStart(std::filesystem::path const& logs, std::wstring const& error) {
+  if (logs.empty()) return;
+  std::error_code ignored;
+  auto file = logs / L"engine-start.log";
+  if (error.empty()) {
+    std::filesystem::remove(file, ignored);
+    return;
+  }
+  std::filesystem::create_directories(logs, ignored);
+  std::ofstream out(file, std::ios::binary | std::ios::trunc);
+  if (!out) return;
+  SYSTEMTIME now{};
+  GetLocalTime(&now);
+  char stamp[64]{};
+  sprintf_s(stamp, "%04u-%02u-%02u %02u:%02u:%02u ", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+  out << stamp << "Umbratic " << UMBRATIC_VERSION << ": the engine did not start.\r\n" << to_string(error) << "\r\n";
+}
 
 static std::filesystem::path EngineBinaryPath() {
   DWORD size = GetEnvironmentVariableW(L"UMBRATIC_ENGINE", nullptr, 0);
@@ -71,32 +131,51 @@ static std::filesystem::path EngineBinaryPath() {
     std::filesystem::path path(override);
     if (std::filesystem::is_regular_file(path)) return path;
   }
-  wchar_t executable[MAX_PATH]{};
-  GetModuleFileNameW(nullptr, executable, MAX_PATH);
-  auto bundled = std::filesystem::path(executable).parent_path() / L"umbratic-engine.exe";
-  if (std::filesystem::is_regular_file(bundled)) return bundled;
-  return {};
+  std::wstring executable(32768, L'\0');
+  executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
+  // Where the engine should be, whether or not it is there: StartEngine says which file is missing.
+  return std::filesystem::path(executable).parent_path() / L"umbratic-engine.exe";
 }
 
 static EngineConnection StartEngine() {
-  auto path = EngineBinaryPath();
-  if (path.empty()) return {};
-
   // Keep the engine on the same data directory Setup or install.ps1 wrote to umbratic-root.txt.
-  if (GetEnvironmentVariableW(L"UMBRATIC_HOME", nullptr, 0) == 0) {
-    try {
-      auto dataDir = umbratic::windows::DataDirectory();
-      if (!dataDir.empty()) SetEnvironmentVariableW(L"UMBRATIC_HOME", to_hstring(dataDir).c_str());
-    } catch (...) {}
-  }
+  std::filesystem::path logs;
+  try {
+    auto dataDir = umbratic::windows::DataDirectory();
+    if (!dataDir.empty()) {
+      if (GetEnvironmentVariableW(L"UMBRATIC_HOME", nullptr, 0) == 0) SetEnvironmentVariableW(L"UMBRATIC_HOME", to_hstring(dataDir).c_str());
+      logs = std::filesystem::path(to_hstring(dataDir).c_str()) / L"logs";
+    }
+  } catch (...) {}
+  auto failed = [&logs](std::wstring error) {
+    RecordEngineStart(logs, error);
+    EngineConnection none;
+    none.error = std::move(error);
+    return none;
+  };
+
+  auto path = EngineBinaryPath();
+  std::error_code missing;
+  if (!std::filesystem::is_regular_file(path, missing)) return failed(L"There is no engine at " + path.wstring() + L". Reinstall Umbratic.");
 
   SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-  HANDLE inRead{}, inWrite{}, outRead{}, outWrite{};
-  if (!CreatePipe(&inRead, &inWrite, &inheritable, 0)) return {};
-  if (!CreatePipe(&outRead, &outWrite, &inheritable, 0)) { CloseHandle(inRead); CloseHandle(inWrite); return {}; }
+  HANDLE inRead{}, inWrite{}, outRead{}, outWrite{}, errRead{}, errWrite{};
+  if (!CreatePipe(&inRead, &inWrite, &inheritable, 0)) return failed(L"Could not make the engine's input: " + SystemMessage(GetLastError()));
+  if (!CreatePipe(&outRead, &outWrite, &inheritable, 0)) {
+    auto error = GetLastError();
+    CloseHandle(inRead); CloseHandle(inWrite);
+    return failed(L"Could not make the engine's output: " + SystemMessage(error));
+  }
   SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
   SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
-  HANDLE errNull = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0, nullptr);
+  // The engine says why it stopped on its standard error; that is read, and kept for when it does not start.
+  if (CreatePipe(&errRead, &errWrite, &inheritable, 0)) {
+    SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
+  } else {
+    errRead = nullptr;
+    errWrite = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0, nullptr);
+    if (errWrite == INVALID_HANDLE_VALUE) errWrite = nullptr;
+  }
 
   std::wstring command = L"\"" + path.wstring() + L"\" --owned --port 0";
   STARTUPINFOW startup{};
@@ -104,18 +183,42 @@ static EngineConnection StartEngine() {
   startup.dwFlags = STARTF_USESTDHANDLES;
   startup.hStdInput = inRead;
   startup.hStdOutput = outWrite;
-  startup.hStdError = errNull != INVALID_HANDLE_VALUE ? errNull : outWrite;
+  startup.hStdError = errWrite ? errWrite : outWrite;
   PROCESS_INFORMATION info{};
   BOOL ok = CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &info);
+  DWORD startError = ok ? 0 : GetLastError();
   CloseHandle(inRead);
   CloseHandle(outWrite);
-  if (errNull != INVALID_HANDLE_VALUE) CloseHandle(errNull);
-  if (!ok) { CloseHandle(inWrite); CloseHandle(outRead); return {}; }
+  if (errWrite) CloseHandle(errWrite);
+  if (!ok) {
+    CloseHandle(inWrite);
+    CloseHandle(outRead);
+    if (errRead) CloseHandle(errRead);
+    return failed(L"Windows could not start " + path.wstring() + L": " + SystemMessage(startError) + L".");
+  }
   CloseHandle(info.hThread);
 
-  // Read the engine's opening JSON line with a 10-second timeout.
+  // Drain the engine's standard error for as long as it runs, so it can never stall on a full pipe.
+  auto errors = std::make_shared<EngineErrors>();
+  auto errorsClosed = errors->closed.get_future();
+  if (errRead) {
+    std::thread([errRead, errors]() {
+      char chunk[1024];
+      DWORD count{};
+      while (ReadFile(errRead, chunk, sizeof(chunk), &count, nullptr) && count > 0) {
+        std::lock_guard lock(errors->mutex);
+        if (errors->text.size() < 8192) errors->text.append(chunk, (std::min)(static_cast<size_t>(count), 8192 - errors->text.size()));
+      }
+      CloseHandle(errRead);
+      errors->closed.set_value();
+    }).detach();
+  } else {
+    errors->closed.set_value();
+  }
+
+  // Read the engine's opening JSON line, waiting while it runs, up to ENGINE_TIMEOUT_SECONDS.
   std::string line;
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(ENGINE_TIMEOUT_SECONDS);
   bool foundNewline = false;
   while (std::chrono::steady_clock::now() < deadline && line.size() < 65536) {
     DWORD available{};
@@ -171,12 +274,38 @@ static EngineConnection StartEngine() {
   }
 
   if (connection.url.empty()) {
+    // Its output can close a moment before the process is seen to end; wait that moment unless time ran out.
+    bool timedOut = std::chrono::steady_clock::now() >= deadline;
+    DWORD exitCode = STILL_ACTIVE;
+    bool exited = WaitForSingleObject(info.hProcess, timedOut ? 0 : 1000) == WAIT_OBJECT_0 && GetExitCodeProcess(info.hProcess, &exitCode);
     CloseHandle(inWrite);
     CloseHandle(outRead);
     TerminateProcess(info.hProcess, 1);
+    WaitForSingleObject(info.hProcess, 2000);
     CloseHandle(info.hProcess);
-    return {};
+    // The engine is gone, so its standard error ends; give the reader a moment to take the last of it.
+    (void)errorsClosed.wait_for(std::chrono::seconds(2));
+    std::string said;
+    {
+      std::lock_guard lock(errors->mutex);
+      said = errors->text;
+    }
+    while (!said.empty() && (said.back() == '\r' || said.back() == '\n' || said.back() == ' ')) said.pop_back();
+    std::wstring error;
+    if (exited) {
+      wchar_t code[32]{};
+      swprintf_s(code, exitCode > 0xFFFF ? L"0x%08lX" : L"%lu", exitCode);
+      error = L"The engine stopped with exit code " + std::wstring(code) + ExitMeaning(exitCode) + L".";
+    } else if (foundNewline) {
+      error = L"The engine's first line was not its address.";
+    } else {
+      error = L"The engine gave no address within " + std::to_wstring(ENGINE_TIMEOUT_SECONDS) + L" seconds.";
+    }
+    if (!said.empty()) error += L"\r\nThe engine said: " + std::wstring(to_hstring(said));
+    error += L"\r\nEngine: " + path.wstring();
+    return failed(std::move(error));
   }
+  RecordEngineStart(logs, {});
 
   {
     std::lock_guard lock(engineMutex);
@@ -550,7 +679,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam
     case WM_CLOSE:
       if (IsWindowVisible(window)) SavePlacement(window);
       // The team keeps working with the window closed.
-      if (!quitting) {
+      if (!quitting && engineStarted) {
         ShowWindow(window, SW_HIDE);
         return 0;
       }
@@ -774,8 +903,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     ReactRootView root;
     root.ComponentName(L"Umbratic");
     auto engine = engineFuture.get();
-    root.InitialProps([url = engine.url, key = engine.key, theme = engine.theme](IJSValueWriter const& writer) {
+    engineStarted = !engine.url.empty() && !engine.key.empty();
+    root.InitialProps([url = engine.url, key = engine.key, theme = engine.theme, error = engine.error](IJSValueWriter const& writer) {
       writer.WriteObjectBegin();
+      // Why there is no `engine`, for the interface to show under "The Umbratic engine did not start."
+      if (!error.empty()) {
+        writer.WritePropertyName(L"engineError");
+        writer.WriteString(error);
+      }
       if (!url.empty() && !key.empty()) {
         writer.WritePropertyName(L"engine");
         writer.WriteObjectBegin();

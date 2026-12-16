@@ -1,7 +1,7 @@
 // The engine of the website's demo. The interface's `useEngine` takes this in place of `packages/app/src/engine.ts`
 // (`apps/web/build.mjs --demo` swaps it in): the same calls and events, answered in the page from the sample world in
 // `world.ts`, with each run played from a script. Nothing is stored and nothing goes over the network.
-import type {Activity, Agent, Automation, Channel, Events, Extensions, FileView, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
+import type {Activity, Agent, Automation, Channel, Events, Extensions, FileView, ImageAttachment, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
   Snapshot, SkillText, Step, Task, Team, TeamSetup, UmbraticSkill} from '../../../../packages/app/src/protocol';
 import {question} from '../../../../packages/app/src/runs';
 import {beats, followUp, type Beat, type Changes, type Script} from './script';
@@ -80,6 +80,8 @@ export class Engine {
   private team: Team = teamOf({lead: null, workers: [null, null], reviewer: null, review: true, access: 'auto'});
   private current: string | null = CHANNELS[0].id;
   private drafts: Record<string, string> = {[DRAFT.channel]: DRAFT.body};
+  /** The pictures of unsent drafts, by channel, as the page has them. */
+  private draftImages: Record<string, ImageAttachment[]> = {};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
     panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
     copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], ...shown};
@@ -152,7 +154,7 @@ export class Engine {
 
   private snapshot(): Snapshot {
     return {providers: PROVIDERS, channels: this.channels.map(item => this.view(item)), team: this.team, current: this.current,
-      settings: {...this.settings}, drafts: {...this.drafts}, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
+      settings: {...this.settings}, drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
   }
 
   private find(id: string): Kept {
@@ -623,6 +625,7 @@ export class Engine {
         const {id} = params as Methods['channels.remove']['params'];
         this.find(id).timers.forEach(clearTimeout);
         delete this.drafts[id];
+        delete this.draftImages[id];
         this.channels = this.channels.filter(item => item.id !== id);
         this.automations = this.automations.filter(automation => automation.channelId !== id);
         if (this.current === id) this.current = null;
@@ -657,6 +660,16 @@ export class Engine {
         if (body.trim()) this.drafts[id] = body;
         else delete this.drafts[id];
         return null;
+      }
+      case 'channels.setDraftImages': {
+        const {id, images} = params as Methods['channels.setDraftImages']['params'];
+        if (images.length) this.draftImages[id] = images;
+        else delete this.draftImages[id];
+        return null;
+      }
+      case 'channels.draftImages': {
+        const {id} = params as Methods['channels.draftImages']['params'];
+        return this.draftImages[id] ?? [];
       }
       case 'channels.compact': return {used: 9_200, window: 200_000, cached: 0, compacting: false, hasSession: true};
       case 'channels.newSession': case 'dms.newSession': {
@@ -738,6 +751,7 @@ export class Engine {
           return this.reply(kept, threadId, body, pictures);
         }
         delete this.drafts[channelId];
+        delete this.draftImages[channelId];
         const runId = this.id('run');
         if (kept.waiting) { kept.waiting = null; kept.question = null; }
         if (kept.pausedUntil) this.unpause(kept, 'working');

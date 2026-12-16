@@ -131,14 +131,16 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
   }, [uri]);
 
   const fileName = suggestedName || suggestedImageName(uri);
-  let imgW = Math.round(viewport.width * 0.6);
-  let imgH = Math.round(viewport.height * 0.6);
+  // As large as fits in 90% of the window beside the buttons' column and its spacer, never past the image's own size
+  // in points.
+  const maxW = Math.max(1, viewport.width * 0.9 - 2 * (BUTTON_SIZE + GAP));
+  const maxH = Math.max(1, viewport.height * 0.9);
+  let imgW = Math.round(maxW * 0.7);
+  let imgH = Math.round(maxH * 0.7);
   if (natural && natural !== 'failed') {
-    const divisor = natural.width > viewport.width ? 2 : (PixelRatio.get() || 1);
-    const baseW = natural.width / divisor;
-    const baseH = natural.height / divisor;
-    const maxW = viewport.width * 0.8;
-    const maxH = viewport.height * 0.8;
+    const ratio = PixelRatio.get() || 1;
+    const baseW = natural.width / ratio;
+    const baseH = natural.height / ratio;
     const fit = Math.min(1, maxW / baseW, maxH / baseH);
     imgW = Math.max(1, Math.round(baseW * fit));
     imgH = Math.max(1, Math.round(baseH * fit));
@@ -175,7 +177,7 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
   }, [uri, fileName, onCopy, onSave]);
 
   return <>
-    <Backdrop label="Close image preview" onPress={onClose} style={{backgroundColor: colors.backdrop}} />
+    <Backdrop label="Close image preview" onPress={onClose} style={styles.backdrop} />
     <View pointerEvents="box-none" style={[styles.wrap, !natural && styles.hidden]}>
       <View pointerEvents="box-none" style={styles.stage}>
         <View pointerEvents="none" style={styles.sideSpacer} />
@@ -195,16 +197,16 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
         </View>
         <View pointerEvents="box-none" style={styles.actions}>
           <Hoverable accessibilityRole="button" accessibilityLabel="Close image preview" onPress={onClose} hitSlop={4}
-            style={({hovered, pressed}) => [styles.iconBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-            <Icon name="close" color={colors.text} size={15} />
+            style={({hovered, pressed}) => [styles.iconBtn, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
+            <Icon name="close" color={colors.text} size={16} />
           </Hoverable>
           <Hoverable accessibilityRole="button" accessibilityLabel="Copy image" onPress={onCopy} hitSlop={4}
-            style={({hovered, pressed}) => [styles.iconBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-            <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.secondary} size={14} />
+            style={({hovered, pressed}) => [styles.iconBtn, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
+            {({hovered}) => <Icon name={copied ? 'check' : 'copy'} color={copied || hovered ? colors.text : colors.secondary} size={16} />}
           </Hoverable>
           <Hoverable accessibilityRole="button" accessibilityLabel="Save image" onPress={onSave} hitSlop={4}
-            style={({hovered, pressed}) => [styles.iconBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-            <Icon name={saved ? 'check' : 'download'} color={saved ? colors.text : colors.secondary} size={14} />
+            style={({hovered, pressed}) => [styles.iconBtn, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
+            {({hovered}) => <Icon name={saved ? 'check' : 'download'} color={saved || hovered ? colors.text : colors.secondary} size={16} />}
           </Hoverable>
         </View>
       </View>
@@ -219,11 +221,13 @@ export function ImageLightbox({uri, suggestedName, onClose}: {uri: string; sugge
 }
 
 const BUTTON_SIZE = 32;
+const GAP = 10;
 
 const useStyles = themed(colors => StyleSheet.create({
+  backdrop: {backgroundColor: colors.scrim},
   wrap: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
   hidden: {opacity: 0},
-  stage: {flexDirection: 'row', alignItems: 'flex-start', gap: 10},
+  stage: {flexDirection: 'row', alignItems: 'flex-start', gap: GAP},
   sideSpacer: {width: BUTTON_SIZE},
   imageFrame: {borderRadius: 10, backgroundColor: colors.menu, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
     overflow: 'hidden', shadowColor: colors.shadow, shadowOpacity: 0.25, shadowRadius: 24, shadowOffset: {width: 0, height: 10}},
@@ -231,4 +235,6 @@ const useStyles = themed(colors => StyleSheet.create({
   iconBtn: {width: BUTTON_SIZE, height: BUTTON_SIZE, borderRadius: BUTTON_SIZE / 2, alignItems: 'center', justifyContent: 'center',
     backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
     shadowColor: colors.shadow, shadowOpacity: 0.16, shadowRadius: 8, shadowOffset: {width: 0, height: 2}},
+  // Solid, unlike `fill`, so the button does not turn see-through over the dark backdrop.
+  iconBtnHover: {backgroundColor: colors.menu, borderColor: colors.inputBorder},
 }));

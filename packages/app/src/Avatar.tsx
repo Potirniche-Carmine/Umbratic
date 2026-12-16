@@ -82,13 +82,14 @@ function snapMarkSize(frame: number, scale: number): number {
   return rounded < target ? rounded + 1 : Math.max(2, rounded - 1);
 }
 
-/** Each provider's circle using its official brand badge colors and mark. */
+/** Each provider's circle using its official brand badge colors and mark (`ProviderMark`'s `badge` colours where no
+ * `mark` is given). */
 const faces: Record<ProviderId, {background: string; mark?: string; border: boolean; scale: number}> = {
   claude: {background: brandColors.claude, mark: brandColors.onBrand, border: false, scale: 0.64},
-  codex: {background: brandColors.badgeLight, border: true, scale: 0.72},
+  codex: {background: brandColors.badgeLight, border: true, scale: 0.68},
   antigravity: {background: brandColors.badgeLight, border: true, scale: 0.62},
   grok: {background: brandColors.badgeDark, mark: brandColors.onBrand, border: true, scale: 0.66},
-  opencode: {background: brandColors.badgeDark, mark: brandColors.onBrand, border: true, scale: 0.6},
+  opencode: {background: brandColors.opencode, border: true, scale: 0.54},
 };
 
 /** Who wrote something: the person (`provider` absent, showing initials when named) or an agent of a provider. */
@@ -114,7 +115,7 @@ export const Avatar = memo(function Avatar({provider, userName, size = 26}: {pro
   const face = faces[provider];
   const markSize = snapMarkSize(size, face.scale);
   return <CircleFill size={size} fill={face.background} stroke={face.border ? colors.faceBorder : undefined} strokeWidth={1}>
-    <ProviderMark provider={provider} size={markSize} color={face.mark} />
+    <ProviderMark provider={provider} size={markSize} color={face.mark} badge />
   </CircleFill>;
 });
 

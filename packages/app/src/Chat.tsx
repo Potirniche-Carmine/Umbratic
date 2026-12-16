@@ -1,5 +1,5 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
-import {Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
@@ -13,13 +13,13 @@ import {useViewport} from './Portal';
 import {isControlClick, measure, type Rect} from './Menu';
 import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
-import type {Activity, Agent, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
-import {chosen, groupRuns, modelStarts, names, question, recommended, took, type Choice, type Run} from './runs';
+import type {Activity, Agent, Author, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
+import {chosen, dmLive, dmTurn, groupRuns, modelStarts, question, recommended, stepAfter, stepsBetween, took, type Choice, type Mark, type Run} from './runs';
 import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
-import {agentModelName, authorModelName, roleLabel} from './team';
-import {useNote} from './Work';
+import {SUBAGENT, agentModelName, authorModelName, roleLabel} from './team';
+import {Steps, useNote, useSteps, type StepsSource} from './Work';
 import {TITLE_HEIGHT} from './TitleBar';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
@@ -489,33 +489,10 @@ const ModelLine = memo(function ModelLine({name, last}: {name: string; last?: bo
   </View>;
 });
 
-/** Who is at work now, abstracted to a quiet status line as the last line of the newest run. */
-const LiveLine = memo(function LiveLine({channelId, runId, activity, agents, providers, direct, paused, onOpenAgent, onOpenThreads}: {
-  channelId: string | null; runId: string; activity: Record<string, Activity>; agents: Agent[]; providers?: Provider[]; direct?: boolean; paused?: boolean;
-  onOpenAgent: (handle: string, runId?: string) => void; onOpenThreads: (runId: string) => void;
-}) {
-  const {busyFirst, many, who} = useMemo(() => {
-    const known = new Set(agents.map(agent => agent.handle));
-    const extraBusy = Object.values(activity)
-      .filter(item => item.working && !known.has(item.handle))
-      .map(item => item.handle)
-      .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
-    const busy = [...agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle), ...extraBusy];
-    const showSubagents = Boolean(direct && extraBusy.length > 0);
-    const first = showSubagents ? extraBusy[0] : (busy[0] ?? 'lead');
-    const isMany = showSubagents ? extraBusy.length > 1 : busy.length > 1;
-    const label = showSubagents ? names(extraBusy)
-      : isMany ? names(busy)
-        : direct && agents[0] ? agentModelName(agents[0], providers ?? [])
-          : roleLabel(first);
-    return {busyFirst: first, many: isMany, who: label, showSubagents};
-  }, [activity, agents, providers, direct]);
-  // One agent at work says what it is doing in its own words; several are only named.
-  const note = useNote(channelId, many ? '' : busyFirst);
-  const text = note ? `${who} · ${note}`
-    : `${who} ${many ? 'are' : 'is'} ${!direct && busyFirst === 'reviewer' ? 'reviewing' : 'working'}…`;
-  const onPress = useCallback(() => (many ? onOpenThreads(runId) : onOpenAgent(busyFirst, runId)), [many, busyFirst, runId, onOpenThreads, onOpenAgent]);
-  return <Line live paused={paused} text={text} onPress={onPress} />;
+/** The last line of a DM's work while its agent is at it: what it is doing, in its own words once it has said. */
+const DmLive = memo(function DmLive({channelId, name, paused}: {channelId: string | null; name: string; paused?: boolean}) {
+  const note = useNote(channelId, 'lead');
+  return <Line live paused={paused} text={note ? `${name} · ${note}` : `${name} is working…`} />;
 });
 
 /** At the foot of a channel while its team works: who is at work, in a few quiet words. It opens what that one does. */
@@ -534,21 +511,119 @@ const ChannelLive = memo(function ChannelLive({channelId, runId, activity, pause
   return <Line live paused={paused} text={`${who.text} · ${note || 'Working'}`} onPress={handle ? onPress : undefined} />;
 });
 
+/** The line over a DM's finished work, which shows its steps under it or folds them away. */
+const FoldLine = memo(function FoldLine({text, open, onPress}: {text: string; open: boolean; onPress: () => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`${text}. ${open ? 'Hide' : 'Show'} the steps`} accessibilityState={{expanded: open}}
+    onPress={onPress} style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
+    {({hovered}) => <>
+      <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>
+      <Text selectable={false} numberOfLines={1} style={[styles.stepText, hovered && {color: colors.text}]}>{text}</Text>
+      <Icon name={open ? 'chevronDown' : 'chevronRight'} color={hovered ? colors.text : colors.secondary} size={14} />
+    </>}
+  </Hoverable>;
+});
+
+/** A subagent of a DM's agent, as the chat names it: who it is, and who wrote as it. */
+type Subagent = {handle: string; author: Author | null};
+const NO_SUBAGENTS: Subagent[] = [];
+const NOBODY: Record<string, Activity> = {};
+
+/** One subagent the agent started, under the work it started it in: its face, which one it is and on what model, and
+ * a pulse while it works. It opens what the subagent does in the side panel. */
+const SubagentChip = memo(function SubagentChip({handle, runId, author, providers, working, paused, onOpen}: {
+  handle: string; runId: string; author: Author | null; providers: Provider[]; working: boolean; paused?: boolean;
+  onOpen: (handle: string, runId?: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const model = author ? authorModelName(author, handle, [], providers) : null;
+  const label = roleLabel(handle);
+  const open = useCallback(() => onOpen(handle, runId), [onOpen, handle, runId]);
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`${label}${model ? `, ${model}` : ''}${working ? ', working' : ''}. Open what it did`}
+    onPress={open} style={({hovered, pressed}) => [styles.chip, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+    {({hovered}) => <>
+      <Avatar provider={author?.provider ?? null} size={16} />
+      <Text selectable={false} numberOfLines={1} style={[styles.chipName, (working || hovered) && {color: colors.text}]}>{label}</Text>
+      {model ? <Text selectable={false} numberOfLines={1} style={styles.chipModel}>{model}</Text> : null}
+      {working ? <Pulse size={6} paused={paused} /> : null}
+    </>}
+  </Hoverable>;
+});
+
+/** The steps of one part of a DM's work, read when it is shown and live while it is on screen. The page of the run's
+ * steps the log keeps can start inside the part: then what came before is read until the part is whole. */
+const DmSteps = memo(function DmSteps({source, runId, from, to, onOpenFile}: {
+  source: StepsSource; runId: string; from: Mark | null; to: Mark | null; onOpenFile?: (path: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const {steps, loading, hasMore, loadingEarlier, loadEarlier} = useSteps(source, runId, 'lead');
+  const part = useMemo(() => stepsBetween(steps, from, to), [steps, from, to]);
+  const cut = hasMore && !(from && steps.length > 0 && !stepAfter(steps[0], from));
+  // With none of the part read yet, read further back by itself, once for each page.
+  const asked = useRef<number | null>(null);
+  const oldest = steps[0]?.id ?? null;
+  useEffect(() => {
+    if (!cut || part.length || loading || loadingEarlier || oldest === null || asked.current === oldest) return;
+    asked.current = oldest;
+    loadEarlier();
+  }, [cut, part.length, loading, loadingEarlier, oldest, loadEarlier]);
+  if (!part.length) return null;
+  return <View style={styles.dmSteps}>
+    {cut ? <Hoverable accessibilityRole="button" accessibilityLabel="Show earlier steps" disabled={loadingEarlier} onPress={loadEarlier}
+      style={({hovered, pressed}) => [styles.earlierSteps, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+      <Text selectable={false} style={styles.earlierStepsText}>{loadingEarlier ? 'Loading earlier steps…' : 'Show earlier steps'}</Text>
+    </Hoverable> : null}
+    <Steps steps={part} inline onOpenFile={onOpenFile} />
+  </View>;
+});
+
 /**
- * In a DM, the agent's work between two messages, as one line: that it is working while it goes on, and how
- * long it worked once what it wrote is in. The line opens what it did in the Team panel.
+ * In a DM, what the agent did between two messages, in the chat as its CLI tells it: what it wrote on the way, a line
+ * for each tool it used, and while it works, what it is doing now. Finished work folds to how long it took, and
+ * unfolds in place; the newest run's is unfolded until the person folds it. The subagents it started are under it.
  */
-const Work = memo(function Work({channelId, runId, ms, live, activity, agents, providers, paused, onOpenThreads, onOpenAgent}: {
-  channelId: string | null; runId: string; ms: number; live: boolean; activity: Record<string, Activity>; agents: Agent[]; providers: Provider[]; paused?: boolean;
-  onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
+const DmWork = memo(function DmWork({channelId, runId, from, to, ms, live, newest, agents, activity, source, name, providers, paused, onOpenAgent, onOpenFile, onUnfold}: {
+  channelId: string | null; runId: string; from: Mark | null; to: Mark | null; ms: number; live: boolean; newest: boolean;
+  agents: Subagent[]; activity: Record<string, Activity>; source?: StepsSource; name: string; providers: Provider[]; paused?: boolean;
+  onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void; onUnfold: () => void;
 }) {
   const styles = useStyles();
-  const open = useCallback(() => onOpenAgent('lead', runId), [onOpenAgent, runId]);
+  const [picked, setPicked] = useState<boolean | null>(null);
+  const open = live || (picked ?? newest);
+  const toggle = useCallback(() => {
+    if (!open) onUnfold();
+    setPicked(!open);
+  }, [open, onUnfold]);
+  // While it works, a subagent the engine says is at work shows before any message names it.
+  const shown = useMemo(() => {
+    if (!live) return agents;
+    let out = agents;
+    for (const item of Object.values(activity)) {
+      if (!item.working || !SUBAGENT.test(item.handle) || out.some(agent => agent.handle === item.handle)) continue;
+      out = [...out, {handle: item.handle, author: item.author ?? null}];
+    }
+    return out.length > 1 && out !== agents
+      ? [...out].sort((a, b) => a.handle.localeCompare(b.handle, undefined, {numeric: true}))
+      : out;
+  }, [live, agents, activity]);
+  // How many tools it used, when the steps already read hold all of this part.
+  const used = useMemo(() => {
+    if (open || !source?.cached) return null;
+    const hit = source.cached(runId, 'lead');
+    if (!hit || (hit.hasMore && !(from && hit.steps.length > 0 && !stepAfter(hit.steps[0], from)))) return null;
+    return stepsBetween(hit.steps, from, to).filter(step => step.kind === 'tool' && !step.within).length;
+  }, [open, source, runId, from, to]);
+  const words = [`Worked for ${took(ms)}`];
+  if (used) words.push(used === 1 ? '1 step' : `${used} steps`);
+  if (shown.length) words.push(shown.length === 1 ? '1 subagent' : `${shown.length} subagents`);
   return <View style={styles.steps}>
-    {live
-      ? <LiveLine channelId={channelId} runId={runId} activity={activity} agents={agents} providers={providers} direct paused={paused}
-        onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} />
-      : <Line text={`Worked for ${took(ms)}`} onPress={open} />}
+    {live ? null : source ? <FoldLine text={words.join(' · ')} open={open} onPress={toggle} /> : <Line text={words.join(' · ')} />}
+    {open && source ? <DmSteps source={source} runId={runId} from={from} to={to} onOpenFile={onOpenFile} /> : null}
+    {(open || !source) && shown.length ? <View style={styles.chips}>
+      {shown.map(agent => <SubagentChip key={agent.handle} handle={agent.handle} runId={runId} author={agent.author ?? activity[agent.handle]?.author ?? null}
+        providers={providers} working={!!activity[agent.handle]?.working} paused={paused} onOpen={onOpenAgent} />)}
+    </View> : null}
+    {live ? <DmLive channelId={channelId} name={name} paused={paused} /> : null}
   </View>;
 });
 
@@ -564,11 +639,12 @@ const EmptyChat = memo(function EmptyChat({direct}: {direct?: boolean}) {
 
 /**
  * What the chat draws, top to bottom: a message, or the work between two of them. In a DM that work is the agent's,
- * and `ms` how long it took; in a channel it is only ever the line at the foot while the team works.
+ * between the messages `from` and `to`, with `ms` how long it took and the subagents it started; in a channel it is
+ * only ever the line at the foot while the team works.
  */
 type Block =
   | {type: 'message'; key: string; message: Message; head: boolean; runId: string; asked: AskedQuestion; answer: string | null}
-  | {type: 'steps'; key: string; runId: string; live: boolean; ms: number}
+  | {type: 'steps'; key: string; runId: string; live: boolean; ms: number; from: Mark | null; to: Mark | null; agents: Subagent[]}
   | {type: 'skill'; key: string; runId: string; name: string}
   | {type: 'scheduled'; key: string; runId: string; id: string; title: string};
 
@@ -583,7 +659,7 @@ const NO_TASKS: Task[] = [];
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, onSend, onLand, onOpenThreads, onOpenAgent, onOpenTask, onOpenFile, onOpenSkill, automations, onOpenAutomation, onReadImage}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenSkill, automations, onOpenAutomation, onReadImage}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -592,6 +668,8 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   /** What the line under a channel's finished task does. */
   changes?: ChangesActions;
   providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
+  /** Where a DM's agent's steps come from, for its work in the chat. */
+  steps?: StepsSource;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
   /** Opens one of Umbratic's skills, from the line saying the lead saved it. */
@@ -629,7 +707,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
 
   const lead = agents[0];
   // Build historical threads without depending on `working`, so starting/stopping a run never reparses the chat.
-  const {baseThreads, nextModel, lastRunId} = useMemo(() => {
+  const {baseThreads, nextModel, lastRunId, liveWork} = useMemo(() => {
     const runs = main ? groupRuns(main) : (precomputedRuns ?? groupRuns(messages));
     // In a DM the model that starts with a run is named over it, in a thread of its own.
     const starts = direct ? modelStarts(runs, lead, providers) : null;
@@ -644,51 +722,45 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
       let thread = asked && opens && !model ? out[out.length - 1] : null;
       if (!thread) { thread = {key: run.id, blocks: [], model}; out.push(thread); }
       const blocks = thread.blocks;
-      // The run's work that is still open: the one the next message comes after.
-      const open = () => {
-        const last = blocks[blocks.length - 1];
-        return last?.type === 'steps' && last.runId === run.id ? last : null;
-      };
-      const work = () => ({type: 'steps' as const, key: `work-${run.id}-${blocks.length}`, runId: run.id, live: false, ms: 0});
-      // When the run's last message was written: where the agent's work now began.
-      let since = run.messages[0]?.at ?? 0;
-      for (const message of run.messages) {
-        if (!message.main) {
-          // In a DM what its subagents say is part of the agent's work.
-          if (direct && !open()) blocks.push(work());
-          continue;
-        }
+      const place = (message: Message) => {
         // A skill the lead saved is a quiet line, not a reply: what comes after it answers what came before.
         if (message.kind === 'skill') {
           blocks.push({type: 'skill', key: message.id, runId: run.id, name: message.body});
-          continue;
+          return;
         }
         // So is an automation the lead made.
         const made = scheduledBy(message);
         if (made) {
           blocks.push({type: 'scheduled', key: message.id, runId: run.id, ...made});
-          continue;
+          return;
         }
-        if (before && message.from === 'user' && (blocks[blocks.length - 1] === before || (asked && !blocks.length))) before.answer = message.body;
-        // In a DM the agent's work up to what it wrote folds under a line over it, steps or none.
-        if (direct && message.from !== 'user') {
-          const done = open() ?? work();
-          if (done !== blocks[blocks.length - 1]) blocks.push(done);
-          done.ms = message.at - since;
-        }
-        // In a DM what the person writes while the agent works goes above that work, which stays one piece
-        // and is timed from where it began.
-        const at = direct && message.from === 'user' && open() ? blocks.length - 1 : blocks.length;
-        const last = blocks[at - 1];
+        // What the person writes next answers a question, with the agent's work since or none between.
+        let end = blocks.length - 1;
+        if (blocks[end]?.type === 'steps' && blocks[end].runId === run.id) end--;
+        if (before && message.from === 'user' && (blocks[end] === before || (asked && !blocks.length))) before.answer = message.body;
+        const last = blocks[blocks.length - 1];
         const parsedQuestion = message.author && message.kind === 'message' ? cachedQuestion(message.body) : null;
         before = {type: 'message', key: message.id, message, runId: run.id, asked: parsedQuestion, answer: null,
           head: !(last?.type === 'message' && last.message.from === message.from)};
-        blocks.splice(at, 0, before);
+        blocks.push(before);
         asked = !!parsedQuestion;
-        if (at === blocks.length - 1) since = message.at;
+      };
+      if (!direct) {
+        for (const message of run.messages) if (message.main) place(message);
+        continue;
+      }
+      // In a DM the agent's work is between the messages it was done between: what the person writes while the
+      // agent works stands where they wrote it, with the work before it over it and what came of it under it.
+      for (const part of dmTurn(run)) {
+        if (part.type === 'message') { place(part.message); continue; }
+        const subagents = part.agents.length ? part.agents.map(handle => ({
+          handle, author: run.messages.find(message => message.from === handle && message.author)?.author ?? null,
+        })) : NO_SUBAGENTS;
+        blocks.push({type: 'steps', key: part.key, runId: run.id, live: false, ms: part.ms, from: part.from, to: part.to, agents: subagents});
       }
     }
-    return {baseThreads: out, nextModel: starts?.next ?? null, lastRunId: runs.length ? runs[runs.length - 1].id : null};
+    const lastRun = runs.length ? runs[runs.length - 1] : null;
+    return {baseThreads: out, nextModel: starts?.next ?? null, lastRunId: lastRun?.id ?? null, liveWork: direct && lastRun ? dmLive(lastRun) : null};
   }, [main, precomputedRuns, messages, direct, lead?.provider, lead?.model, providers]);
 
   const threads = useMemo(() => {
@@ -697,9 +769,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     const lastBlock = tail.blocks[tail.blocks.length - 1];
     const nextBlocks = lastBlock?.type === 'steps' && lastBlock.runId === lastRunId
       ? [...tail.blocks.slice(0, -1), {...lastBlock, live: true}]
-      : [...tail.blocks, {type: 'steps' as const, key: direct ? `work-${lastRunId}-${tail.blocks.length}` : `live-${lastRunId}`, runId: lastRunId, live: true, ms: 0}];
+      : [...tail.blocks, {type: 'steps' as const, key: liveWork?.key ?? `live-${lastRunId}`, runId: lastRunId, live: true, ms: 0,
+        from: liveWork?.from ?? null, to: null, agents: NO_SUBAGENTS}];
     return [...baseThreads.slice(0, -1), {...tail, blocks: nextBlocks}];
-  }, [baseThreads, working, lastRunId, direct]);
+  }, [baseThreads, working, lastRunId, liveWork]);
+  const leadName = useMemo(() => (lead ? agentModelName(lead, providers) : 'Agent'), [lead, providers]);
 
   // What was here when the channel opened is drawn in place with zero animation wrapper overhead; what comes
   // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
@@ -734,6 +808,17 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   const onContentSizeChange = useCallback(() => {
     if (atBottom.current) scroll.current?.scrollToEnd({animated: false});
   }, []);
+  // The chat's own height changes as the message box under it grows with what the person writes, and shrinks once
+  // it is sent: at the end, the chat stays at the end rather than leaving its last lines behind the box.
+  const height = useRef(0);
+  const onLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = event.nativeEvent.layout.height;
+    if (next === height.current) return;
+    height.current = next;
+    if (atBottom.current) scroll.current?.scrollToEnd({animated: false});
+  }, []);
+  // Work the person unfolds opens downwards from where they pressed, rather than pushing what they read up.
+  const letGo = useCallback(() => { atBottom.current = false; }, []);
 
   if (!threads.length) {
     if (loading) return <View style={styles.scroll} />;
@@ -751,7 +836,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
       })();
   return <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
     onScroll={onScroll} scrollEventThrottle={32}
-    onContentSizeChange={onContentSizeChange}>
+    onContentSizeChange={onContentSizeChange} onLayout={onLayout}>
     <View style={styles.column}>
       {hiddenCount > 0 ? (
         <View style={styles.earlier}>
@@ -782,8 +867,10 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
             </View>;
           }
           if (direct) {
-            return <Work key={block.key} channelId={channelId} runId={block.runId} ms={block.ms} live={block.live} activity={activity} agents={agents}
-              providers={providers} paused={paused} onOpenThreads={onOpenThreads} onOpenAgent={onOpenAgent} />;
+            const newest = block.runId === lastRunId;
+            return <DmWork key={block.key} channelId={channelId} runId={block.runId} from={block.from} to={block.to} ms={block.ms} live={block.live}
+              newest={newest} agents={block.agents} activity={newest ? activity : NOBODY} source={steps} name={leadName} providers={providers}
+              paused={paused} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onUnfold={letGo} />;
           }
           return block.live ? <View key={block.key} style={styles.steps}>
             <ChannelLive channelId={channelId} runId={block.runId} activity={activity} paused={paused} onOpenAgent={onOpenAgent} />
@@ -854,6 +941,15 @@ const useStyles = themed(colors => StyleSheet.create({
   otherField: {fontWeight: '500'},
   // A line down from the face of the message that set the team to work, with a node on it for each step.
   steps: {marginLeft: FACE / 2 - 0.5, paddingTop: 8, paddingLeft: GUTTER - FACE / 2 - 0.5, borderLeftWidth: 1, borderColor: colors.hairline},
+  // A DM's work in the chat: its steps under the line over them, and the subagents it started.
+  dmSteps: {gap: 8, paddingTop: 4, paddingBottom: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
+  earlierSteps: {alignSelf: 'flex-start', paddingHorizontal: 8, paddingVertical: 3, marginLeft: -8, borderRadius: 6},
+  earlierStepsText: {fontSize: 12.5, lineHeight: 18, fontWeight: '500', color: colors.secondary},
+  chips: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingTop: 4, paddingBottom: 4},
+  chip: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 26, paddingHorizontal: 8, borderRadius: 13, maxWidth: 320,
+    backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  chipName: {fontSize: 12.5, lineHeight: 17, fontWeight: '600', color: colors.secondary, flexShrink: 0},
+  chipModel: {fontSize: 12.5, lineHeight: 17, color: colors.muted, flexShrink: 1},
   step: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, alignSelf: 'flex-start', maxWidth: '100%'},
   node: {position: 'absolute', left: -(GUTTER - FACE / 2) - 4, top: 9, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
   nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},

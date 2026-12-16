@@ -177,10 +177,11 @@ export function useSteps(source: StepsSource, runId: string, handle: string): {
   return {steps, loading, hasMore, loadingEarlier, loadEarlier};
 }
 
-/** An agent's steps, in the order it took them. */
-export const Steps = memo(function Steps({steps, onOpenFile}: {steps: Step[]; onOpenFile?: (path: string) => void}) {
+/** An agent's steps, in the order it took them. `inline` draws them in the chat of a DM, on the line down from the
+ * request's face, rather than in the side panel's log. */
+export const Steps = memo(function Steps({steps, inline, onOpenFile}: {steps: Step[]; inline?: boolean; onOpenFile?: (path: string) => void}) {
   const rows = useMemo(() => stepRows(steps), [steps]);
-  return <>{rows.map(row => <Did key={row.step.id} step={row.step} output={row.output} inner={row.inner} onOpenFile={onOpenFile} />)}</>;
+  return <>{rows.map(row => <Did key={row.step.id} step={row.step} output={row.output} inner={row.inner} inline={inline} onOpenFile={onOpenFile} />)}</>;
 });
 
 /** How many steps are under a step, all the way down. */
@@ -196,10 +197,15 @@ function count(rows: StepRow[]): number {
  * itself and the end of what it printed, and pressed again, with all of both. A step that started a sub-agent of the
  * CLI's own is one line with how many steps that sub-agent took, which shows them on a line of their own.
  */
-const Did = memo(function Did({step, output, inner, onOpenFile}: {step: Step; output?: Step; inner?: StepRow[]; onOpenFile?: (path: string) => void}) {
+const Did = memo(function Did({step, output, inner, inline, nested, onOpenFile}: {
+  step: Step; output?: Step; inner?: StepRow[]; inline?: boolean; nested?: boolean; onOpenFile?: (path: string) => void;
+}) {
   const {colors} = useTheme(); const styles = useStyles();
+  // A sub-agent's steps hang on their own line, as the log has it, in the chat too.
+  const node = inline && !nested ? styles.nodeInline : styles.node;
+  const dot = inline ? styles.nodeDotInline : styles.nodeDot;
   const [shown, setShown] = useState<Shown>('none');
-  if (step.kind === 'text') return <Markdown body={step.body} style={styles.said} onFilePress={onOpenFile} />;
+  if (step.kind === 'text') return <Markdown body={step.body} style={inline ? styles.saidInline : styles.said} onFilePress={onOpenFile} />;
   if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
   const detailLines = step.detail ? step.detail.split('\n').map(line => line.trim()).filter(Boolean) : [];
   const detailFiles = onOpenFile && detailLines.length > 0 && detailLines.length <= 20 && detailLines.every(namesFile) ? detailLines : null;
@@ -209,13 +215,17 @@ const Did = memo(function Did({step, output, inner, onOpenFile}: {step: Step; ou
       || (!!output && outputEnd(output.body, OUTPUT_LINES).cut);
     const steps = inner ? count(inner) : 0;
     return <View style={styles.tool}>
-      <View style={styles.node}><View style={styles.nodeDot} /></View>
+      <View style={node}><View style={dot} /></View>
       <Hoverable accessibilityRole="button" accessibilityState={{expanded: shown !== 'none'}}
         onPress={() => setShown(now => (now === 'none' ? 'some' : now === 'some' && long ? 'all' : 'none'))}
         style={({hovered, pressed}) => [styles.fold, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-        <Text selectable={false} numberOfLines={shown === 'none' ? 2 : undefined} style={styles.toolText}>{step.body}</Text>
-        {steps ? <Text selectable={false} style={styles.count}>{steps === 1 ? '1 step' : `${steps} steps`}</Text> : null}
-        <Icon name={shown === 'none' ? 'chevronRight' : 'chevronDown'} color={colors.faint} size={11} />
+        {({hovered}) => <>
+          <Text selectable={false} numberOfLines={shown === 'none' ? 2 : undefined} style={[styles.toolText, inline && styles.toolTextInline]}>{step.body}</Text>
+          {steps ? <Text selectable={false} style={styles.count}>{steps === 1 ? '1 step' : `${steps} steps`}</Text> : null}
+          {inline
+            ? <Icon name={shown === 'none' ? 'chevronRight' : 'chevronDown'} color={hovered ? colors.text : colors.secondary} size={14} />
+            : <Icon name={shown === 'none' ? 'chevronRight' : 'chevronDown'} color={colors.faint} size={11} />}
+        </>}
       </Hoverable>
       {shown !== 'none' && command
         ? <Text selectable {...noFocusRing} numberOfLines={shown === 'some' ? GIVEN_LINES : undefined} style={styles.mono}>{command}</Text>
@@ -225,7 +235,7 @@ const Did = memo(function Did({step, output, inner, onOpenFile}: {step: Step; ou
         : null}
       {shown !== 'none' && inner
         ? <View style={styles.inner}>
-          {inner.map(row => <Did key={row.step.id} step={row.step} output={row.output} inner={row.inner} onOpenFile={onOpenFile} />)}
+          {inner.map(row => <Did key={row.step.id} step={row.step} output={row.output} inner={row.inner} inline={inline} nested onOpenFile={onOpenFile} />)}
         </View>
         : null}
     </View>;
@@ -233,13 +243,13 @@ const Did = memo(function Did({step, output, inner, onOpenFile}: {step: Step; ou
   const bodyMatch = !detailFiles && onOpenFile ? /^(Reading|Editing|Writing)\s+(.+)$/.exec(step.body.trim()) : null;
   const bodyFile = bodyMatch && namesFile(bodyMatch[2]) ? {verb: bodyMatch[1], path: bodyMatch[2]} : null;
   return <View style={styles.tool}>
-    <View style={styles.node}><View style={styles.nodeDot} /></View>
+    <View style={node}><View style={dot} /></View>
     {bodyFile && onOpenFile
-      ? <Text selectable {...noFocusRing} style={styles.toolText}>
+      ? <Text selectable {...noFocusRing} style={[styles.toolText, inline && styles.toolTextInline]}>
         {`${bodyFile.verb} `}
         <FileLink code={bodyFile.path} onPress={onOpenFile} style={styles.toolFile} />
       </Text>
-      : <Text selectable {...noFocusRing} style={styles.toolText}>{step.body}</Text>}
+      : <Text selectable {...noFocusRing} style={[styles.toolText, inline && styles.toolTextInline]}>{step.body}</Text>}
     {detailFiles && onOpenFile ? <View style={styles.detailFiles}>
       {detailFiles.map((file, index) => (
         <Hoverable key={index} accessibilityRole="link" accessibilityLabel={`Open ${file}`}
@@ -305,6 +315,12 @@ const useStyles = themed(colors => StyleSheet.create({
   // What a sub-agent of the CLI's own did: on a line of its own under the step that started it, as the log is.
   inner: {marginTop: 6, marginBottom: 2, paddingLeft: 16, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
   said: {fontSize: 13, lineHeight: 19, color: colors.secondary},
+  // In a DM's chat: the steps hang on the chat's line down from the request's face (its centre 24px left of the
+  // words), and what the agent writes on the way reads a size under its answer.
+  nodeInline: {position: 'absolute', left: -28, top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
+  nodeDotInline: {width: 7, height: 7, borderRadius: 3.5, borderWidth: 1.5, borderColor: colors.muted, backgroundColor: colors.bg},
+  toolTextInline: {fontSize: 13.5, lineHeight: 19},
+  saidInline: {fontSize: 14, lineHeight: 21, color: colors.secondary},
   monoWrap: {minWidth: 0, maxWidth: '100%'},
   mono: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.muted, flexShrink: 1},
   box: {width: '100%', minWidth: 0, backgroundColor: colors.code, borderRadius: 9, paddingHorizontal: 11, paddingVertical: 8, gap: 4, overflow: 'hidden'},

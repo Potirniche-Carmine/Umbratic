@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -559,29 +559,41 @@ impl Engine {
             automations_changed: Arc::new(Notify::new()),
             firing: Mutex::new(()),
         });
-        // What was paused at a usage limit when Umbratic closed goes on at its time, and orphan folder cleanup runs
-        // off the critical startup path so frame 1 is never delayed by filesystem scans.
+        // What was paused at a usage limit when Umbratic closed goes on at its time.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let cleanup_engine = engine.clone();
-            runtime.spawn_blocking(move || {
-                let cleaned = cleanup_engine.store.cleanup_orphans();
-                if cleaned > 0 {
-                    crate::log_debug!("engine", "removed {cleaned} orphaned attachment/worktree folder(s) on startup");
-                }
-            });
             let paused = engine.clone();
             runtime.spawn(async move {
                 paused.ready().await;
                 paused.wake_paused();
             });
             runtime.spawn(Self::keep_time(Arc::downgrade(&engine)));
-        } else {
-            let cleaned = engine.store.cleanup_orphans();
-            if cleaned > 0 {
-                crate::log_debug!("engine", "removed {cleaned} orphaned attachment/worktree folder(s) on startup");
-            }
         }
         Ok(engine)
+    }
+
+    /// Removes orphaned image, worktree and scratch folders (among them the worktrees of a replaced database of an
+    /// earlier version) on a blocking thread, so deleting many folders never delays the address line the app waits
+    /// for. `main.rs` calls it once the engine listens and has printed that line. The sweep only takes folders last
+    /// changed before the store was opened, so a channel or run made meanwhile keeps its folders.
+    pub fn clean_up_in_background(self: &Arc<Self>) -> tokio::task::JoinHandle<usize> {
+        let engine = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let cleaned = engine.store.cleanup_orphans();
+            if cleaned > 0 {
+                crate::log_info!("engine", "removed {cleaned} orphaned attachment/worktree/scratch folder(s) after startup");
+            }
+            cleaned
+        })
+    }
+
+    /// Gives an install that starts afresh its first channel, `general`, with no folder. Only the app's start
+    /// (`main.rs`) asks, so engines started by tests begin empty; the store makes it at most once, and only for a fresh
+    /// database, so an install whose data was kept, or whose person removed the channel, gets none.
+    pub fn add_first_channel(&self) -> Answer<()> {
+        if let Some(added) = self.store.add_first_channel("general")? {
+            crate::log_info!("engine", "made the first channel {}", added.id);
+        }
+        Ok(())
     }
 
     /// Gracefully flushes SQLite WAL and runs `PRAGMA optimize` before process exit or update restart.
@@ -978,6 +990,7 @@ impl Engine {
             .iter()
             .filter_map(|ws| ws.draft.as_ref().filter(|text| !text.trim().is_empty()).map(|text| (ws.id.clone(), text.clone())))
             .collect();
+        let draft_images: Vec<String> = data.channels.iter().filter(|ws| ws.draft_images).map(|ws| ws.id.clone()).collect();
         Ok(Snapshot {
             providers,
             channels,
@@ -985,6 +998,7 @@ impl Engine {
             current,
             settings: (*data.settings).clone(),
             drafts,
+            draft_images,
             home: self.home.clone(),
             data: self.data_display.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1265,6 +1279,13 @@ impl Engine {
                 self.store.set_draft(&id, &body)?;
                 return Ok(Value::Null);
             }
+            "channels.setDraftImages" => {
+                let id: String = given(params, "id")?;
+                let images: Vec<ImageAttachment> = given(params, "images")?;
+                self.store.set_draft_images(&id, &images)?;
+                return Ok(Value::Null);
+            }
+            "channels.draftImages" => return answer(self.store.draft_images(&given::<String>(params, "id")?)?),
             _ => {}
         }
         let paths = self.ready().await;
@@ -1447,7 +1468,12 @@ impl Engine {
                     _ => Vec::new(),
                 };
                 let thread = params["threadId"].as_str();
-                answer(self.send(&given::<String>(params, "channelId")?, &given::<String>(params, "body")?, &images, thread)?)
+                let queue = match &params["queue"] {
+                    Value::Null => None,
+                    Value::Bool(queue) => Some(*queue),
+                    _ => return Err("That `queue` value is not the right shape.".to_owned()),
+                };
+                answer(self.send(&given::<String>(params, "channelId")?, &given::<String>(params, "body")?, &images, thread, queue)?)
             }
             "images.read" => answer(self.store.read_image(&given::<String>(params, "path")?)?),
             "tasks.apply" => answer(self.apply_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
@@ -2332,8 +2358,10 @@ impl Engine {
 
     // ---- A run
 
-    /// The person writes in a channel, or with `thread` in the thread of one of its tasks.
-    fn send(self: &Arc<Self>, channel_id: &str, body: &str, attachments: &[ImageAttachment], thread: Option<&str>) -> Answer<Message> {
+    /// The person writes in a channel, or with `thread` in the thread of one of its tasks. While the lead is at work,
+    /// `queue` says whether the message waits for the lead's answer (`true`) or steers the lead as it works (`false`);
+    /// without it the `queueMessages` setting says.
+    fn send(self: &Arc<Self>, channel_id: &str, body: &str, attachments: &[ImageAttachment], thread: Option<&str>, queue: Option<bool>) -> Answer<Message> {
         let body = body.trim();
         if body.is_empty() && attachments.is_empty() {
             return Err("There is nothing to send.".to_owned());
@@ -2374,7 +2402,7 @@ impl Engine {
                     Some(inbox) => inbox.push((body.to_owned(), images)),
                     None => {
                         let said = if direct { team::followup_prompt(&[body.to_owned()]) } else { text.clone() };
-                        let read = !settings.queue_messages && run.live.as_ref().is_some_and(|live| live.write(&said, &text, &images));
+                        let read = !queue.unwrap_or(settings.queue_messages) && run.live.as_ref().is_some_and(|live| live.write(&said, &text, &images));
                         if !read {
                             run.waiting.push(Item { text, images, person: true });
                         }
@@ -2726,7 +2754,7 @@ impl Engine {
                  Resolve every conflict cleanly in your workspace, verify tests or checks pass, and do not switch branches.",
                 files.join(", ")
             );
-            let _ = self.send(id, &prompt, &[], None)?;
+            let _ = self.send(id, &prompt, &[], None, None)?;
             return self.single_channel(id);
         }
 
@@ -3633,6 +3661,7 @@ impl Engine {
             bridge: None,
             live: None,
             teammates: false,
+            apart: false,
         };
         let never = Notify::new();
         let reply = self.agent_turn(&context.channel_id, &task_run(task_id), agent, turn, &never).await;
@@ -4199,7 +4228,9 @@ impl Engine {
         let told = &told;
         // What the agent does in this turn goes in its log after the message that is the newest now, all of it
         // together, whatever else arrives while it works.
-        let after = self.store.newest(&context.channel_id)?;
+        // An answer told while the turn goes on (`Heard::Said`) is a message of its own: what is done next comes after it.
+        let after = AtomicI64::new(self.store.newest(&context.channel_id)?);
+        let after = &after;
         let browser = context.browser.active_for(agent.provider);
         let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str(), lead: !context.direct });
         let browser_mcp_config = if agent.provider == ProviderId::Claude {
@@ -4253,12 +4284,14 @@ impl Engine {
                 bridge: bridge_env,
                 live: steering,
                 teammates: !context.direct,
+                // A DM reads as its CLI does in its own app: each answer where it was given.
+                apart: context.direct,
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
                 Heard::Did(batch) => {
                     // A channel removed while its team worked has nowhere to keep this.
-                    if let Ok(steps) = self.store.add_steps_batch(&context.channel_id, &context.run_id, &agent.handle, after, batch) {
+                    if let Ok(steps) = self.store.add_steps_batch(&context.channel_id, &context.run_id, &agent.handle, after.load(Ordering::Relaxed), batch) {
                         for step in &steps {
                             self.emit_step(step);
                         }
@@ -4269,6 +4302,11 @@ impl Engine {
                     self.limits(agent.provider, limits, false);
                 }
                 Heard::Usage(usage) => self.record_lead_usage(&context.channel_id, agent, usage),
+                Heard::Said(answer) => {
+                    if let Some(message) = self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &answer, None, true) {
+                        after.store(message.seq, Ordering::Relaxed);
+                    }
+                }
             };
             providers::run(self.paths(), turn, heard).await
         };
@@ -4764,7 +4802,7 @@ impl Engine {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
                 }
-                Heard::Usage(_) => {}
+                Heard::Usage(_) | Heard::Said(_) => {}
             }) => outcome,
         };
         // A CLI that did not say its limits as the turn went is asked for them.
@@ -4879,6 +4917,7 @@ impl Engine {
             bridge: None,
             live: None,
             teammates: false,
+            apart: false,
         };
         if !held(&self.runs).contains_key(&context.channel_id) {
             let error = "Stopped before finishing.".to_owned();
@@ -5893,12 +5932,12 @@ mod tests {
         at_work.asked = [("subagent-1".to_owned(), Vec::new())].into();
         held(&engine.runs).insert(id.clone(), at_work);
 
-        let to_it = engine.send(&id, "@Subagent-1, use blue instead", &[], None).unwrap();
+        let to_it = engine.send(&id, "@Subagent-1, use blue instead", &[], None, None).unwrap();
         assert_eq!(to_it.to, ["subagent-1"]);
         assert!(to_it.main);
         // One that is not at work, and one that is only spoken of, leave the message with the agent.
-        assert_eq!(engine.send(&id, "@subagent-2 use red", &[], None).unwrap().to, ["lead"]);
-        assert_eq!(engine.send(&id, "What is @subagent-1 doing?", &[], None).unwrap().to, ["lead"]);
+        assert_eq!(engine.send(&id, "@subagent-2 use red", &[], None, None).unwrap().to, ["lead"]);
+        assert_eq!(engine.send(&id, "What is @subagent-1 doing?", &[], None, None).unwrap().to, ["lead"]);
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 2);
 
         // Another run's subagent of the same name reads nothing of it.
@@ -5907,7 +5946,7 @@ mod tests {
         assert_eq!(read.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["@Subagent-1, use blue instead"]);
         // With nothing more to read it stops listening: the next one is the agent's.
         assert!(engine.asked(&id, "r1", "subagent-1").is_empty());
-        assert_eq!(engine.send(&id, "@subagent-1 and add a test", &[], None).unwrap().to, ["lead"]);
+        assert_eq!(engine.send(&id, "@subagent-1 and add a test", &[], None, None).unwrap().to, ["lead"]);
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 3);
     }
 
@@ -5984,14 +6023,125 @@ mod tests {
         let id = channel_in(&engine, &project).await;
         held(&engine.runs).insert(id.clone(), run());
 
-        engine.send(&id, "use blue", &[], None).unwrap();
+        engine.send(&id, "use blue", &[], None, None).unwrap();
         let left = engine.finish(&id);
         assert_eq!(left.iter().map(|item| (item.text.as_str(), item.person)).collect::<Vec<_>>(), [("You (in #general): use blue", true)]);
         // Read, the run ends with nothing left.
         assert!(engine.finish(&id).is_empty());
         assert!(!held(&engine.runs).contains_key(&id));
         // No thread takes a message for a task that is not there.
-        assert_eq!(engine.send(&id, "use red", &[], Some("7")).unwrap_err(), "There is no task 7 in this channel.");
+        assert_eq!(engine.send(&id, "use red", &[], Some("7"), None).unwrap_err(), "There is no task 7 in this channel.");
+    }
+
+    /// While the lead works, a message steers it or waits for its answer as the `queueMessages` setting says, unless
+    /// the message itself says which with `queue`.
+    #[tokio::test]
+    async fn a_message_can_say_whether_it_waits_for_the_answer_or_steers() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let steering = std::sync::Arc::new(crate::providers::Steering::default());
+        let mut reading = steering.open();
+        let mut at_work = run();
+        at_work.live = Some(steering.clone());
+        held(&engine.runs).insert(id.clone(), at_work);
+        let waiting = |engine: &Engine| held(&engine.runs)[&id].waiting.iter().map(|item| item.text.clone()).collect::<Vec<_>>();
+
+        // Steering is the setting at first: without `queue` the running lead reads it as it works.
+        engine.call("send", &json!({"channelId": id, "body": "use blue"})).await.unwrap();
+        assert!(reading.try_recv().is_ok());
+        assert!(waiting(&engine).is_empty());
+        // With `queue: true` it waits for the run's answer.
+        engine.call("send", &json!({"channelId": id, "body": "then red", "queue": true})).await.unwrap();
+        assert!(reading.try_recv().is_err());
+        assert_eq!(waiting(&engine), ["You (in #general): then red"]);
+
+        // With messages queued by the setting, `queue: false` still steers, and no `queue` waits.
+        engine.call("settings.set", &json!({"queueMessages": true})).await.unwrap();
+        engine.call("send", &json!({"channelId": id, "body": "and green", "queue": false})).await.unwrap();
+        assert!(reading.try_recv().is_ok());
+        assert_eq!(waiting(&engine).len(), 1);
+        engine.call("send", &json!({"channelId": id, "body": "last, grey", "queue": null})).await.unwrap();
+        assert!(reading.try_recv().is_err());
+        assert_eq!(waiting(&engine), ["You (in #general): then red", "You (in #general): last, grey"]);
+
+        let refused = engine.call("send", &json!({"channelId": id, "body": "x", "queue": "yes"})).await.unwrap_err();
+        assert_eq!(refused, "That `queue` value is not the right shape.");
+    }
+
+    /// A brand-new install opens on `general`, a channel with no folder, made once: not again on the next launch,
+    /// nor after the person removed it. An engine whose start does not ask (as every test's) begins empty.
+    #[tokio::test]
+    async fn a_brand_new_install_starts_with_general_once() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let engine = Engine::start(&data, false).unwrap();
+        assert!(engine.call("snapshot", &json!({})).await.unwrap()["channels"].as_array().unwrap().is_empty());
+        engine.add_first_channel().unwrap();
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let channels = snap["channels"].as_array().unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!((&channels[0]["name"], &channels[0]["kind"], &channels[0]["folder"]), (&json!("general"), &json!("channel"), &Value::Null));
+        let id = channels[0]["id"].as_str().unwrap().to_owned();
+        engine.add_first_channel().unwrap();
+        assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["channels"].as_array().unwrap().len(), 1);
+        engine.shutdown();
+        drop(engine);
+
+        let again = Engine::start(&data, false).unwrap();
+        again.add_first_channel().unwrap();
+        assert_eq!(again.call("snapshot", &json!({})).await.unwrap()["channels"].as_array().unwrap().len(), 1);
+        again.call("channels.remove", &json!({"id": id})).await.unwrap();
+        again.shutdown();
+        drop(again);
+
+        let after = Engine::start(&data, false).unwrap();
+        after.add_first_channel().unwrap();
+        assert!(after.call("snapshot", &json!({})).await.unwrap()["channels"].as_array().unwrap().is_empty());
+    }
+
+    /// The orphan sweep that runs after the engine listens never takes the folders of a channel made since it started.
+    #[tokio::test]
+    async fn the_background_sweep_keeps_a_channel_made_after_start() {
+        let (scratch, _project, engine) = started().await;
+        let made = engine.call("channels.create", &json!({"name": "notes"})).await.unwrap();
+        let id = made["id"].as_str().unwrap();
+        let folder = scratch.path().join("data").join("scratch").join(id);
+        assert!(folder.is_dir());
+        assert_eq!(engine.clean_up_in_background().await.unwrap(), 0);
+        assert!(folder.is_dir());
+    }
+
+    /// Images pasted into a draft are kept with the channel without a snapshot going out; the snapshot names the
+    /// channels that have some, and the images are read on their own.
+    #[tokio::test]
+    async fn draft_images_are_kept_and_read_without_a_snapshot() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["draftImages"], json!([]));
+        let mut events = engine.events();
+        let png = format!("data:image/png;base64,{}", crate::store::encode_base64(b"\x89PNG\r\n\x1a\nhi"));
+
+        let kept = engine.call("channels.setDraftImages", &json!({"id": id, "images": [{"uri": png}]})).await.unwrap();
+        assert_eq!(kept, Value::Null);
+        assert!(events.try_recv().is_err(), "keeping draft images should not broadcast anything");
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        assert_eq!(snap["draftImages"], json!([id]));
+        assert!(!snap.to_string().contains("base64"), "the snapshot carries no image data");
+        let read = engine.call("channels.draftImages", &json!({"id": id})).await.unwrap();
+        assert_eq!(read, json!([{"uri": png, "mediaType": "image/png"}]));
+
+        // The person's message takes them with the draft (written while a run is at work, so no CLI starts).
+        held(&engine.runs).insert(id.clone(), run());
+        engine.call("send", &json!({"channelId": id, "body": "look"})).await.unwrap();
+        assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["draftImages"], json!([]));
+        assert_eq!(engine.call("channels.draftImages", &json!({"id": id})).await.unwrap(), json!([]));
+
+        engine.call("channels.setDraftImages", &json!({"id": id, "images": [{"uri": png, "mediaType": "image/png"}]})).await.unwrap();
+        engine.call("channels.setDraftImages", &json!({"id": id, "images": []})).await.unwrap();
+        assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["draftImages"], json!([]));
+        assert_eq!(engine.call("channels.draftImages", &json!({"id": id})).await.unwrap(), json!([]));
+        let refused = engine.call("channels.setDraftImages", &json!({"id": id})).await.unwrap_err();
+        assert_eq!(refused, "The request is missing `images`.");
     }
 
     /// A channel's lead starts a fresh session once its session fills more than half its context window, or its seat

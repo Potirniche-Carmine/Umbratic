@@ -129,7 +129,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   let body: ReactNode = null;
   if (section === 'general') {
     const displayName = settings.userName.trim();
-    const browserOn = anyBrowser(settings.browser);
+    const installedList = providerList.filter(item => item.installed);
+    const installed = installedList.map(item => item.id);
+    const browserOn = anyBrowser(settings.browser, installed);
     body = <>
       <Group>
         <Row label="Your name" caption="Shown on your messages and at the foot of the sidebar.">
@@ -182,8 +184,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         </Row> : null}
         <Row label="Browser access" caption="Let coding agents browse web pages with Playwright."
           below={browserOn ? <View style={styles.browserList}>
-            {providerList.map((item, index) => (
-              <View key={item.id} style={[styles.browserRow, index === providerList.length - 1 && styles.rowLast]}>
+            {installedList.map((item, index) => (
+              <View key={item.id} style={[styles.browserRow, index === installedList.length - 1 && styles.rowLast]}>
                 <Avatar provider={item.id} size={18} />
                 <Text selectable={false} numberOfLines={1} style={styles.browserName}>{item.name}</Text>
                 <Switch label={`Browser access for ${item.name}`} value={settings.browser[item.id]}
@@ -191,7 +193,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
               </View>
             ))}
           </View> : undefined}>
-          <Switch label="Browser access" value={browserOn} onChange={on => onSet({browser: everyBrowser(on)})} />
+          <Switch label="Browser access" value={browserOn} disabled={!installed.length} onChange={on => onSet({browser: everyBrowser(on, installed)})} />
         </Row>
         <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it.">
           <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
@@ -270,7 +272,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
               style={({hovered}) => (hovered ? {opacity: 0.6} : null)}>
               <Text selectable={false} style={[styles.title, styles.crumb]}>{title}</Text>
             </Hoverable>
-            <Icon name="chevronRight" color={colors.faint} size={18} stroke={2} />
+            <Icon name="chevronRight" color={colors.muted} size={18} stroke={2} />
             <Text accessibilityRole="header" numberOfLines={1} style={[styles.title, styles.here]}>{opened ? opened.name : editing || 'New skill'}</Text>
           </View> : <Text accessibilityRole="header" style={styles.title}>{title}</Text>}
           {!!(error ?? (section === 'general' && generalError) ?? ((opened || editing !== null) && refused)) && (

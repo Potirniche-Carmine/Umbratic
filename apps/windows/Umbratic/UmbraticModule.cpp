@@ -215,22 +215,29 @@ void UmbraticWindowModule::WindowReady() noexcept {
   });
 }
 
+// Win+H opens voice typing, and closes it again while it is open.
+static void PressVoiceTypingKeys() {
+  if (!mainWindow || GetForegroundWindow() != mainWindow) return;
+  INPUT inputs[4]{};
+  inputs[0].type = INPUT_KEYBOARD;
+  inputs[0].ki.wVk = VK_LWIN;
+  inputs[1].type = INPUT_KEYBOARD;
+  inputs[1].ki.wVk = 'H';
+  inputs[2].type = INPUT_KEYBOARD;
+  inputs[2].ki.wVk = 'H';
+  inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+  inputs[3].type = INPUT_KEYBOARD;
+  inputs[3].ki.wVk = VK_LWIN;
+  inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+  SendInput(static_cast<UINT>(sizeof(inputs) / sizeof(inputs[0])), inputs, sizeof(INPUT));
+}
+
 void UmbraticWindowModule::StartDictation() noexcept {
-  context.UIDispatcher().Post([]() {
-    if (!mainWindow || GetForegroundWindow() != mainWindow) return;
-    INPUT inputs[4]{};
-    inputs[0].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = VK_LWIN;
-    inputs[1].type = INPUT_KEYBOARD;
-    inputs[1].ki.wVk = 'H';
-    inputs[2].type = INPUT_KEYBOARD;
-    inputs[2].ki.wVk = 'H';
-    inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    inputs[3].type = INPUT_KEYBOARD;
-    inputs[3].ki.wVk = VK_LWIN;
-    inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(static_cast<UINT>(sizeof(inputs) / sizeof(inputs[0])), inputs, sizeof(INPUT));
-  });
+  context.UIDispatcher().Post([]() { PressVoiceTypingKeys(); });
+}
+
+void UmbraticWindowModule::StopDictation() noexcept {
+  context.UIDispatcher().Post([]() { PressVoiceTypingKeys(); });
 }
 
 void UmbraticWindowModule::SetKeepAwake(bool awake) noexcept {

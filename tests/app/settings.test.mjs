@@ -19,3 +19,13 @@ test('the Browser access switch in General turns every CLI on or off, and is on 
   assert.equal(anyBrowser(everyBrowser(false)), false);
   assert.equal(anyBrowser({...everyBrowser(false), grok: true}), true);
 });
+
+test('the Browser access switch turns it on only for installed CLIs, reflects only them, and turns every CLI off', () => {
+  const installed = ['claude', 'codex'];
+  assert.deepEqual(everyBrowser(true, installed), {claude: true, codex: true, antigravity: false, grok: false, opencode: false});
+  assert.deepEqual(everyBrowser(false, installed), everyBrowser(false));
+  assert.deepEqual(everyBrowser(true, []), everyBrowser(false));
+  assert.equal(anyBrowser({...everyBrowser(false), grok: true}, installed), false);
+  assert.equal(anyBrowser({...everyBrowser(false), codex: true}, installed), true);
+  assert.equal(anyBrowser(everyBrowser(true), []), false);
+});

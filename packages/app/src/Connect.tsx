@@ -158,7 +158,7 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
   }
   const opens = onOpen && provider.installed ? onOpen : undefined;
   const renderRow = (hovered: boolean) => <>
-    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} color={provider.id === 'codex' || provider.id === 'grok' || provider.id === 'opencode' ? colors.text : undefined} /></View>
+    <View style={styles.mark}><ProviderMark provider={provider.id} size={18} /></View>
     <View style={styles.copy}>
       <Text selectable={false} numberOfLines={1} style={styles.name}>{provider.name}</Text>
       <View style={styles.lineRow}>
@@ -168,7 +168,7 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
       </View>
     </View>
     <View style={styles.actions}>{actions}</View>
-    {opens ? <AnimatedChevron hovered={hovered} color={colors.faint} activeColor={colors.text} size={14} /> : null}
+    {opens ? <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={14} /> : null}
   </>;
   return <View style={[styles.providerWrap, last && {borderBottomWidth: 0}]}>
     {opens ? <Hoverable accessibilityRole="button" accessibilityLabel={`${provider.name}: its plugins, connectors and skills`} onPress={() => opens(provider.id)}

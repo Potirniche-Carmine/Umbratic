@@ -950,6 +950,7 @@ fn bench_cli_stream() {
                 bridge: None,
                 live: None,
                 teammates: false,
+                apart: false,
             };
             let reply = providers::run(&paths, turn, |heard| {
                 if let Heard::Did(batch) = heard {

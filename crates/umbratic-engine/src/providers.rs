@@ -1133,6 +1133,8 @@ pub enum Heard {
     Limits(Vec<Limit>),
     /// Live context window and cache-hit token usage reported during or after a model call.
     Usage(TurnUsage),
+    /// An answer of a turn that goes on after it (`Turn::apart`): told as it was given, and no part of the reply.
+    Said(String),
 }
 
 /// One thing an agent did in a turn: something it wrote on the way, a tool it used, what a command printed.
@@ -1267,6 +1269,10 @@ pub struct Turn<'a> {
     /// Whether the agent leads teammates it hands work to. A CLI with sub-agents of its own runs without them then:
     /// work it hands on goes to the team, where the person sees who does it.
     pub teammates: bool,
+    /// Whether each answer of a turn that answers more than once is told by itself (`Heard::Said`) as it is given:
+    /// a CLI that answers and works on, for a command it left in the background or for what the person wrote
+    /// meanwhile, then reads as it does in its own app. Without it the answers are one reply, in their order.
+    pub apart: bool,
 }
 
 /// What the person writes to a turn while it runs. Claude Code reads it at the next step of its turn, or as a turn
@@ -1316,7 +1322,7 @@ impl Steering {
     }
 
     /// A CLI starts reading. What one before it never read is not this one's to read.
-    fn open(&self) -> mpsc::UnboundedReceiver<String> {
+    pub(crate) fn open(&self) -> mpsc::UnboundedReceiver<String> {
         let (to, from) = mpsc::unbounded_channel();
         let mut state = self.state();
         let unread: Vec<_> = state.unread.drain(..).collect();
@@ -1352,6 +1358,11 @@ impl Steering {
             state.to = None;
         }
         false
+    }
+
+    /// Whether the running CLI still reads: it has not answered yet, or waits for a command it left in the background.
+    fn reads_on(&self) -> bool {
+        self.state().to.is_some()
     }
 
     /// The CLI is written to no more: it answers what it was already written, and ends.
@@ -1687,6 +1698,8 @@ fn encode_image(image: &MessageImage) -> Result<String, String> {
 struct Progress {
     session: Option<String>,
     text: Option<String>,
+    /// Each answer of the turn that is not told yet, in order: more than one for a CLI that answers and works on.
+    answers: Vec<String>,
     error: Option<String>,
     /// The agent used a tool since it last wrote, so what it writes next starts its answer over.
     paused: bool,
@@ -1805,6 +1818,13 @@ impl Progress {
             }
             self.did.extend(steps);
         }
+    }
+
+    /// The answers to tell by themselves now (`Turn::apart`). The newest is kept for the reply, unless the CLI
+    /// `reads_on` after it: then it is told too, and the reply is whatever it answers next, or nothing.
+    fn apart(&mut self, reads_on: bool) -> Vec<String> {
+        let upto = self.answers.len().saturating_sub(usize::from(!reads_on));
+        self.answers.drain(..upto).collect()
     }
 
     /// The steps to tell now. What the agent wrote last is kept back: it may be its answer, which is told as the reply.
@@ -2028,6 +2048,9 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     // A turn written to after its answer answers again: the answers are one reply, in their order.
                     let said = event["result"].as_str().unwrap_or_default();
                     progress.did.retain(|did| !did.said_in(said));
+                    if !said.trim().is_empty() {
+                        progress.answers.push(said.trim().to_owned());
+                    }
                     progress.text = Some(match progress.text.take().filter(|before| !before.trim().is_empty()) {
                         Some(before) => format!("{before}
 
@@ -2700,6 +2723,8 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut pending_did: Vec<Did> = Vec::new();
     let mut last_doing: Option<String> = None;
+    // Whether an answer of this turn was told by itself already (`Turn::apart`).
+    let mut said_apart = false;
 
     loop {
         line_buf.clear();
@@ -2728,6 +2753,21 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         let ready = progress.ready();
         if !ready.is_empty() {
             pending_did.extend(ready);
+        }
+        // An answer the turn goes on after is told now, after the steps that led to it. The newest one is kept for
+        // the reply unless the CLI reads on, for a command it left in the background: then nothing may follow it
+        // for a long while, and the person reads it meanwhile.
+        if turn.apart {
+            let said = progress.apart(live.is_some_and(Steering::reads_on));
+            if !said.is_empty() {
+                if !pending_did.is_empty() {
+                    heard(Heard::Did(std::mem::take(&mut pending_did)));
+                }
+                for answer in said {
+                    heard(Heard::Said(answer));
+                }
+                said_apart = true;
+            }
         }
         // Flush immediately when no additional bytes are already buffered (0ms live latency) or when batch hits cap.
         if !pending_did.is_empty() && (reader.buffer().is_empty() || pending_did.len() >= MAX_STEP_BATCH) {
@@ -2771,6 +2811,10 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     if turn.provider == ProviderId::OpenCode && !status.success() {
         return Err(format!("{} could not finish its turn: {}", facts.name, clip_end(&complaints)));
     }
+    // With its answers told apart, the reply is the one not told yet; with all of them told, it is nothing more.
+    if turn.apart && (said_apart || !progress.answers.is_empty()) {
+        return Ok(Reply { text: progress.answers.join("\n\n"), session: progress.session });
+    }
     match progress.text {
         Some(text) if !text.trim().is_empty() => Ok(Reply { text: text.trim().to_owned(), session: progress.session }),
         _ if status.success() => Err(format!("{} ended its turn without an answer.", facts.name)),
@@ -2791,7 +2835,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, fast: false, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false };
+            let turn = Turn { provider, model, effort, fast: false, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, apart: false };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -2914,7 +2958,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false };
+            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, apart: false };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -3627,6 +3671,21 @@ mod tests {
         ];
         assert_eq!(feed(ProviderId::Claude, &again).0.text.as_deref(), Some("Built it.\n\nRenamed it too."));
         assert_eq!(steps(ProviderId::Claude, &again), [(StepKind::Tool, "Reading a.md".to_owned(), None)]);
+
+        // Told apart, the first answer is told once the second is given, and the second is the reply.
+        let mut progress = Progress::default();
+        let mut said = Vec::new();
+        for line in &again {
+            read(ProviderId::Claude, line, &mut progress);
+            said.push(progress.apart(false));
+        }
+        assert_eq!(said, [vec![], vec![], vec![], vec![], vec!["Built it.".to_owned()]]);
+        assert_eq!(progress.answers, ["Renamed it too."]);
+        // One that reads on after an answer, for a command it left in the background, has that answer told at once.
+        let mut progress = Progress::default();
+        read(ProviderId::Claude, &again[1], &mut progress);
+        assert_eq!(progress.apart(true), ["Built it."]);
+        assert!(progress.answers.is_empty() && progress.apart(false).is_empty());
     }
 
     #[test]
@@ -3986,6 +4045,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            apart: false,
         };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
         assert_eq!(
@@ -4069,6 +4129,7 @@ mod tests {
             bridge: None,
             live: Some(&steering),
             teammates: false,
+            apart: false,
         };
         let (arguments, stdin) = arguments(&turn).unwrap();
         assert_eq!(
@@ -4171,6 +4232,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            apart: false,
         })
         .unwrap()
         .0;
@@ -4191,6 +4253,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            apart: false,
         })
         .unwrap()
         .0;
@@ -4240,6 +4303,7 @@ mod tests {
             bridge,
             live: None,
             teammates: false,
+            apart: false,
         })
         .unwrap()
         .0;
@@ -4262,6 +4326,7 @@ mod tests {
             bridge,
             live: None,
             teammates: false,
+            apart: false,
         })
         .unwrap()
         .0;
@@ -4299,6 +4364,7 @@ mod tests {
                 bridge,
                 live: None,
                 teammates: true,
+                apart: false,
             })
             .unwrap()
             .0
@@ -4347,6 +4413,7 @@ mod tests {
                 bridge: None,
                 live: None,
                 teammates: false,
+                apart: false,
             })
             .unwrap()
             .0
@@ -4425,6 +4492,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            apart: false,
         };
 
         let (claude_args, claude_stdin) = arguments(&turn(ProviderId::Claude, Access::Auto, None, "Check this")).unwrap();
@@ -4574,6 +4642,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            apart: false,
         };
         let line = |turn: &Turn, v1| opencode_arguments(turn, v1).join(" ");
         assert_eq!(line(&turn(Access::Read, None), false), "run --standalone --format json -m ollama/qwen3-coder");

@@ -41,6 +41,8 @@ struct UmbraticWindowModule {
   void WindowReady() noexcept;
   REACT_METHOD(StartDictation, L"startDictation")
   void StartDictation() noexcept;
+  REACT_METHOD(StopDictation, L"stopDictation")
+  void StopDictation() noexcept;
   REACT_METHOD(SetKeepAwake, L"setKeepAwake")
   void SetKeepAwake(bool awake) noexcept;
   REACT_METHOD(ShowContextMenu, L"showContextMenu")

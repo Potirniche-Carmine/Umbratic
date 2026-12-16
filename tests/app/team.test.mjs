@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, atLimit, agentStatus, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, pickModel, roleLabel, sameSeat, seatSummary, subagentsAtWork, teamPreview, teamSetup} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, atLimit, agentStatus, autoMatches, memberIdleLine, modelsMatching, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, pickModel, roleLabel, sameSeat, seatSummary, subagentsAtWork, teamPreview, teamSetup} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true,
   models: models.map(model => ({fast: false, ...model})),
@@ -212,4 +212,33 @@ test('a CLI is at its limit until the time it stopped at passes', () => {
   assert.equal(atLimit({limitedUntil: 1000}, 2000), false);
   assert.equal(atLimit({limitedUntil: null}, 1000), false);
   assert.equal(atLimit(undefined, 1000), false);
+});
+
+test('a member at rest says which worker it is, Auto and At limit, and nothing more for a pinned lead or reviewer', () => {
+  assert.equal(memberIdleLine({handle: 'worker-1', role: 'worker', auto: true}, false), 'Worker 1 · Auto');
+  assert.equal(memberIdleLine({handle: 'worker-2', role: 'worker', auto: false}, true), 'Worker 2 · At limit');
+  assert.equal(memberIdleLine({handle: 'lead', role: 'lead', auto: true}, false), 'Auto');
+  assert.equal(memberIdleLine({handle: 'reviewer', role: 'reviewer', auto: false}, true), 'At limit');
+  assert.equal(memberIdleLine({handle: 'lead', role: 'lead', auto: false}, false), '');
+});
+
+test('a model search finds models by name, id or CLI, every word, and leaves out CLIs with none', () => {
+  const named = providers.map(item => ({...item, name: {claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', grok: 'Grok Build'}[item.id]}));
+  const ids = query => modelsMatching(named, query).map(found => `${found.provider.id}:${found.models.map(model => model.id).join(',')}`);
+  assert.equal(ids('').length, 4);
+  assert.deepEqual(ids('OPUS'), ['claude:opus']);
+  assert.deepEqual(ids('claude h'), ['claude:haiku']);
+  assert.deepEqual(ids('gemini-4-n'), ['antigravity:gemini-4-neon']);
+  assert.deepEqual(ids('codex'), ['codex:gpt-6.2-sol']);
+  assert.deepEqual(ids('grok 4.7'), ['grok:grok-4.7']);
+  assert.deepEqual(ids('nothing like it'), []);
+  assert.deepEqual(modelsMatching(named.map(item => (item.id === 'claude' ? {...item, signedIn: false} : item)), 'opus'), []);
+});
+
+test('Auto stays in a searched picker only while the search spells it', () => {
+  assert.equal(autoMatches(''), true);
+  assert.equal(autoMatches(' Au '), true);
+  assert.equal(autoMatches('auto'), true);
+  assert.equal(autoMatches('opus'), false);
+  assert.equal(autoMatches('auto opus'), false);
 });

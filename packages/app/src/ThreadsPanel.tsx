@@ -277,11 +277,11 @@ export function roleColor(role: Agent['role'], colors: Colors): string {
 }
 
 /** The person's own row at the top of the Team panel: face and name, no activity line or click action. */
-export function RosterPerson({userName}: {userName?: string}) {
+export function RosterPerson({userName, size = 32}: {userName?: string; size?: number}) {
   const {colors} = useTheme(); const styles = useStyles();
   const trimmed = userName?.trim() || undefined;
-  return <View style={styles.member}>
-    <Face userName={trimmed} size={32} />
+  return <View style={[styles.member, size > 32 && {height: size + 16}]}>
+    <Face userName={trimmed} size={size} />
     <View style={styles.memberBody}>
       <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: colors.roleUser}]}>{trimmed ?? 'You'}</Text>
     </View>

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, firstLines, groupRuns, leadLog, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepRows, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, dmLive, dmTurn, firstLines, groupRuns, leadLog, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepAfter, stepRows, stepsBetween, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -332,4 +332,62 @@ test('what a CLI\'s own sub-agent did goes under the step that started it', () =
   ]);
   // On a page of a long log without the step that started it, a sub-agent's step stands with the agent's own.
   assert.deepEqual(told(stepRows(steps.slice(2, 5))), ['Running ls tests > app.test.ts', 'Reading README.md']);
+});
+
+test('a DM\'s run reads in order: what the person writes while the agent works stands between the work around it', () => {
+  const request = message('s', 'user', ['lead'], 'message', true, {at: 1000});
+  const task = message('s', 'lead', ['subagent-1'], 'task', false, {at: 1500});
+  const steer = message('s', 'user', ['lead'], 'message', true, {at: 3000});
+  const skill = message('s', 'lead', ['user'], 'skill', true, {at: 3500});
+  const answer = message('s', 'lead', ['user'], 'message', true, {at: 9000});
+  const [run] = groupRuns([request, task, steer, skill, answer]);
+  const parts = dmTurn(run);
+  assert.deepEqual(parts.map(part => (part.type === 'message' ? part.message.id : part.key)), [
+    request.id, `work-s-${request.id}`, steer.id, skill.id, `work-s-${steer.id}`, answer.id,
+  ]);
+  const [first, second] = parts.filter(part => part.type === 'work');
+  assert.deepEqual(first, {type: 'work', key: `work-s-${request.id}`, from: {seq: request.seq, at: 1000}, to: {seq: steer.seq, at: 3000}, ms: 2000, agents: ['subagent-1']});
+  // An agent's message splits by the turn after it, never by the clock: what its turn told last is still before it.
+  assert.deepEqual(second, {type: 'work', key: `work-s-${steer.id}`, from: {seq: steer.seq, at: 3000}, to: {seq: answer.seq}, ms: 6000, agents: []});
+
+  // Steps go where they were taken: before the person wrote, after it, or in the turn that read it.
+  let id = 0;
+  const did = (after, at) => ({id: ++id, channelId: 'w1', runId: 's', handle: 'lead', after, kind: 'tool', body: `step ${id}`, detail: null, at, call: null, within: null});
+  const steps = [did(request.seq, 1200), did(request.seq, 2900), did(request.seq, 3100), did(steer.seq, 4000), did(answer.seq, 9500)];
+  const bodies = list => list.map(step => step.body);
+  assert.deepEqual(bodies(stepsBetween(steps, first.from, first.to)), ['step 1', 'step 2']);
+  assert.deepEqual(bodies(stepsBetween(steps, second.from, second.to)), ['step 3', 'step 4']);
+  assert.deepEqual(bodies(stepsBetween(steps, {seq: answer.seq}, null)), ['step 5']);
+  assert.equal(stepAfter(steps[2], {seq: steer.seq, at: 3000}), true);
+  assert.equal(stepAfter(steps[2], {seq: answer.seq}), false);
+
+  // While the agent works on, its work goes on after the newest message, under the key it keeps when it ends.
+  assert.deepEqual(dmLive(run), {key: `work-s-${answer.id}`, from: {seq: answer.seq}});
+  const [open] = groupRuns([request]);
+  assert.deepEqual(dmLive(open), {key: `work-s-${request.id}`, from: {seq: request.seq, at: 1000}});
+  assert.deepEqual(dmTurn(open).map(part => part.type), ['message']);
+  // What subagents said after the last message is work of its own; with nothing said there is none.
+  const report = message('s', 'subagent-1', ['lead'], 'report', false, {at: 9800});
+  const after = dmTurn(groupRuns([request, steer, answer, report])[0]);
+  assert.deepEqual(after[after.length - 1], {type: 'work', key: `work-s-${answer.id}`, from: {seq: answer.seq}, to: null, ms: 800, agents: ['subagent-1']});
+});
+
+test('a DM agent that answers more than once in a run has each answer where it gave it, with the work after it under it', () => {
+  // The engine posts an answer the turn goes on after as a message of its own, and what is done next comes after it.
+  const request = message('m', 'user', ['lead'], 'message', true, {at: 1000});
+  const first = message('m', 'lead', ['user'], 'message', true, {at: 5000});
+  const second = message('m', 'lead', ['user'], 'message', true, {at: 9000});
+  const [run] = groupRuns([request, first, second]);
+  const parts = dmTurn(run);
+  assert.deepEqual(parts.map(part => (part.type === 'message' ? part.message.id : part.key)), [
+    request.id, `work-m-${request.id}`, first.id, `work-m-${first.id}`, second.id,
+  ]);
+  let id = 0;
+  const did = (after, at) => ({id: ++id, channelId: 'w1', runId: 'm', handle: 'lead', after, kind: 'tool', body: `step ${id}`, detail: null, at, call: null, within: null});
+  const steps = [did(request.seq, 2000), did(request.seq, 4900), did(first.seq, 6000), did(first.seq, 8900)];
+  const [before, between] = parts.filter(part => part.type === 'work');
+  const bodies = list => list.map(step => step.body);
+  assert.deepEqual(bodies(stepsBetween(steps, before.from, before.to)), ['step 1', 'step 2']);
+  assert.deepEqual(bodies(stepsBetween(steps, between.from, between.to)), ['step 3', 'step 4']);
+  assert.equal(between.ms, 4000);
 });

@@ -1,6 +1,6 @@
 import type {Access, Activity, Agent, Author, Message, Model, Provider, ProviderId, Role, Seat, Team, TeamSetup} from './protocol';
 
-/** What the team may do on this computer, as the foot of the Members panel names it. */
+/** What the team may do on this computer, as the Access control names it. */
 export const ACCESS: {id: Access; label: string}[] = [{id: 'read', label: 'Read'}, {id: 'auto', label: 'Auto'}, {id: 'full', label: 'Full'}];
 
 /** The most workers a team can have: `TeamSetup::MOST_WORKERS` in the engine. */
@@ -174,6 +174,40 @@ export function seatSummary(seat: Seat, providers: Provider[], name?: string): s
   const model = agentModelName({provider: seat.provider, model: seat.model, name: name ?? providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers);
   const fast = seat.fast && resolvedModel(seat, providers)?.fast ? 'Fast' : null;
   return [model, agentEffortLabel(seat, providers), fast].filter(Boolean).join(' · ');
+}
+
+/**
+ * A member's quiet second line while it is not at work: which worker it is, Auto when the engine seats it, and At limit
+ * when its CLI is stopped at a usage limit ("Worker 1 · Auto", "Auto", "At limit"). Empty for a pinned lead or reviewer.
+ */
+export function memberIdleLine(agent: Pick<Agent, 'handle' | 'role' | 'auto'>, limited: boolean): string {
+  return [agent.role === 'worker' ? roleLabel(agent.handle) : null, agent.auto ? 'Auto' : null, limited ? 'At limit' : null]
+    .filter(Boolean).join(' · ');
+}
+
+/** The words of a model search, lowercased: every one must match. */
+export function searchWords(query: string): string[] {
+  return query.toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+/** Whether a model is found by every word of a search, in its name, its id or its CLI's name. */
+export function modelMatches(words: string[], provider: Pick<Provider, 'name'>, model: Model): boolean {
+  if (!words.length) return true;
+  const text = `${modelLabel(model)} ${model.label} ${model.id} ${provider.name}`.toLowerCase();
+  return words.every(word => text.includes(word));
+}
+
+/** The signed-in CLIs with the models a search finds, leaving out those where it finds none. */
+export function modelsMatching<P extends Pick<Provider, 'name' | 'signedIn' | 'models'>>(providers: P[], query: string): {provider: P; models: Model[]}[] {
+  const words = searchWords(query);
+  return providers.filter(provider => provider.signedIn && provider.models.length)
+    .map(provider => ({provider, models: provider.models.filter(model => modelMatches(words, provider, model))}))
+    .filter(found => found.models.length);
+}
+
+/** Whether Auto stays in a searched picker: with no search, or one that spells it. */
+export function autoMatches(query: string): boolean {
+  return searchWords(query).every(word => 'auto'.includes(word));
 }
 
 /** While a channel is running and the lead is waiting on sub-agents rather than taking its own turn, names who it waits on. */

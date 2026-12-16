@@ -57,6 +57,8 @@ export const lightColors = {
   failTint: '#b26b121c',
   shadow: '#000000',
   backdrop: '#00000033',
+  /** Behind an image opened to its full size: darker than a dialog's backdrop, so the image is what is seen. */
+  scrim: '#000000c7',
   /** A switch that is off. */
   track: '#d9d9d5',
   knob: '#ffffff',
@@ -130,6 +132,7 @@ export const darkColors: Colors = {
   failTint: '#e3a54e24',
   shadow: '#000000',
   backdrop: '#00000080',
+  scrim: '#000000c7',
   track: '#ffffff29',
   knob: '#ffffff',
   faceBorder: '#ffffff24',
@@ -160,11 +163,16 @@ export const brandColors = {
   antigravityGreen: '#26C260',
   antigravityYellow: '#FFDC2A',
   antigravityRed: '#F54336',
+  /** Codex's mark is monochrome: near-black on its white badge. */
+  codex: '#0d0d0d',
+  /** No longer drawn (Codex is a solid fill now); kept for anything still importing them. */
   codexStop0: '#4A4E62',
   codexStop55: '#232531',
   codexStop100: '#141620',
   grok: '#000000',
-  opencode: '#1c1c1c',
+  /** OpenCode's own favicon: a white frame on this ground, its inner block in `opencodeInner`. */
+  opencode: '#131010',
+  opencodeInner: '#5A5858',
   badgeLight: '#ffffff',
   badgeDark: '#000000',
   onBrand: '#ffffff',

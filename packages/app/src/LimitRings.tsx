@@ -15,8 +15,9 @@ const NEARLY = 90;
 const SIZE = 32;
 const STROKE = 2.6;
 /** The rings beside the person at the foot of the sidebar. */
-const SMALL = 22;
-const SMALL_STROKE = 2;
+const SMALL = 28;
+const SMALL_STROKE = 2.5;
+const SMALL_MARK = 14;
 
 /** The colour a CLI's mark and ring are drawn in: its maker's, or the window's ink for a mark that is black. */
 function ink(provider: ProviderId, text: string): string {
@@ -45,15 +46,11 @@ const Ring = memo(function Ring({provider, now, small, onHover, onOpen}: {
   return <View ref={ringRef} collapsable={false}>
     <Hoverable accessibilityRole="button" accessibilityLabel={label} onPress={onOpen}
       onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={({hovered}) => [styles.ring, {width: size, height: size, borderRadius: size / 2}, hovered && {backgroundColor: colors.fill}]}>
-      <ProgressRing size={size} stroke={small ? SMALL_STROKE : STROKE} fraction={disconnected ? 0 : used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.hairline} style={StyleSheet.absoluteFill} />
+      <ProgressRing size={size} stroke={small ? SMALL_STROKE : STROKE} fraction={disconnected ? 0 : used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.menuSelected} style={StyleSheet.absoluteFill} />
       <View style={disconnected ? styles.markDisconnected : undefined}>
-        <ProviderMark provider={provider.id} size={small ? 10 : 14} color={disconnected ? colors.muted : colour} />
+        <ProviderMark provider={provider.id} size={small ? SMALL_MARK : 14} color={disconnected ? colors.muted : colour} />
       </View>
-      {disconnected ? (
-        <View pointerEvents="none" style={[styles.disconnectedBadge, {backgroundColor: colors.panel}]}>
-          <CircleDot size={7} color={colors.danger} />
-        </View>
-      ) : null}
+      {disconnected ? <CircleDot size={11} color={colors.danger} ring={colors.panel} style={styles.disconnectedBadge} /> : null}
     </Hoverable>
   </View>;
 });
@@ -98,6 +95,11 @@ function Details({provider, now}: {provider: Provider; now: number}) {
   </View>;
 }
 
+/** Whether a CLI has a ring: connected now or before, and telling its limits (OpenCode, which tells none, has no ring). */
+export function hasRing(provider: Provider): boolean {
+  return provider.tellsLimits && (provider.signedIn || !!provider.wasConnected);
+}
+
 /**
  * At the foot of the sidebar: a ring for each connected CLI (plus any previously connected CLI that is now
  * disconnected, marked with a red dot so it is easy to reconnect). Resting the pointer on a ring shows every window
@@ -110,8 +112,7 @@ export const LimitRings = memo(function LimitRings({providers, small, onAsk, onO
   const over = useRef<ProviderId | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
-  // A CLI that tells no limits, such as OpenCode, has no ring.
-  const active = providers.filter(provider => provider.tellsLimits && (provider.signedIn || provider.wasConnected));
+  const active = providers.filter(hasRing);
   const hasTimedLimits = active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
   useEffect(() => {
     if (!hasTimedLimits) return;
@@ -141,10 +142,10 @@ export const LimitRings = memo(function LimitRings({providers, small, onAsk, onO
 
 const useStyles = themed(colors => StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8},
-  rowSmall: {gap: 4},
+  rowSmall: {justifyContent: 'flex-start', gap: 6},
   ring: {width: SIZE, height: SIZE, borderRadius: SIZE / 2, alignItems: 'center', justifyContent: 'center'},
-  markDisconnected: {opacity: 0.55},
-  disconnectedBadge: {position: 'absolute', top: -1, right: -1, width: 11, height: 11, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
+  markDisconnected: {opacity: 0.8},
+  disconnectedBadge: {position: 'absolute', top: -2, right: -2},
   details: {paddingHorizontal: 14, paddingTop: 4, paddingBottom: 2, gap: 10},
   nameRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
   windows: {gap: 10},

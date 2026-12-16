@@ -1,19 +1,25 @@
-import React, {memo, useCallback, useMemo, useState} from 'react';
+import React, {memo, useCallback, useMemo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Pulse} from './Chat';
-import {Hoverable, Segmented, Tip} from './controls';
+import {Hoverable, Tip} from './controls';
 import {FadingScroll} from './FadingScroll';
 import {Icon} from './Icon';
-import type {Rect} from './Menu';
-import {ModelPicker, SwapBadge, type PickerAction} from './ModelPicker';
+import {measure, type Rect} from './Menu';
+import {ModelPicker, SwapBadge, SwapGlyph, type PickerAction} from './ModelPicker';
 import type {Activity, Agent, Message, Provider, Seat, Team, TeamSetup} from './protocol';
 import {subAgents, type Run} from './runs';
-import {ACCESS, MOST_WORKERS, SUBAGENT, agentModelName, atLimit, agentStatus, leadWaitNote, roleLabel, sameSeat, seatOf, seatSummary, teamSetup} from './team';
+import {MOST_WORKERS, SUBAGENT, agentModelName, atLimit, agentStatus, leadWaitNote, memberIdleLine, roleLabel, sameSeat, seatOf, seatSummary, teamSetup} from './team';
 import {themed, useTheme} from './theme';
 import {Face, PanelHeaderButton, roleColor, RosterPerson, whoIs} from './ThreadsPanel';
 import {useNote} from './Work';
 
 const EMPTY_MESSAGES: Message[] = [];
+
+/** A member's face, the row around it, and the ⇄ at the face's bottom-right corner, a little past its edge. */
+const FACE = 40;
+const ROW = FACE + 16;
+const BADGE = 16;
+const BADGE_AT = FACE - (BADGE + 4) + 5;
 
 /** The reviewer's seat while review is off, so turning it back on brings back the model it had. */
 let lastReviewer: Seat | null = null;
@@ -21,62 +27,63 @@ let lastReviewer: Seat | null = null;
 /** Which picker is open: one seat's, the workers' together, or the reviewer's. */
 type Picking = {anchor: Rect; seat: 'lead' | 'workers' | 'reviewer' | number};
 
-/** What an agent's second line says when it is not at work: its model, and Auto when the engine chose it. */
-function modelLine(agent: Agent, providers: Provider[]): string {
-  const summary = seatSummary(agent, providers, agent.name);
-  return agent.auto ? `Auto · ${agentModelName(agent, providers)}` : summary;
+/** A member's face as a button: pressing it opens the model picker there. ⇄ on its corner says so. */
+function FaceButton({provider, label, dim, onOpen}: {provider: Provider['id'] | null; label: string; dim?: boolean; onOpen: (anchor: Rect) => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const ref = useRef<View>(null);
+  return <Hoverable ref={ref} collapsable={false} accessibilityRole="button" accessibilityLabel={label}
+    onPress={() => { measure(ref).then(onOpen); }} style={({pressed}) => [styles.face, pressed && {opacity: 0.7}]}>
+    {({hovered}) => <>
+      <View pointerEvents="none" style={[styles.halo, hovered && {backgroundColor: colors.fill}]} />
+      <View style={dim && styles.off}><Face provider={provider} size={FACE} /></View>
+      <View pointerEvents="none" style={styles.badge}><SwapGlyph ring={colors.panel} size={BADGE} hovered={hovered} /></View>
+    </>}
+  </Hoverable>;
 }
 
-/** One agent of the team: its face with ⇄ to change its model, its seat, and its model or what it is doing. */
+/**
+ * One agent of the team: its face, which changes its model, and beside it its model and effort over what it is doing
+ * (or which worker it is, Auto, At limit), which opens what it is doing.
+ */
 const Member = memo(function Member({channelId, agent, providers, active, status, paused, onSelect, onSwap}: {
   channelId: string; agent: Agent; providers: Provider[]; active: boolean; status: string; paused?: boolean;
   onSelect: (handle: string) => void; onSwap: (handle: string, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const note = useNote(channelId, agent.handle);
-  const [hovered, setHovered] = useState(false);
-  const line = active ? (note || status) : modelLine(agent, providers);
-  return <View>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${roleLabel(agent.handle)}, ${agentModelName(agent, providers)}`}
-      onPress={() => onSelect(agent.handle)} onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-      style={({pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-      <Face provider={agent.provider} size={32} />
-      <View style={styles.memberBody}>
-        <View style={styles.nameRow}>
-          <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: roleColor(agent.role, colors)}]}>{roleLabel(agent.handle)}</Text>
-          {active ? <Pulse size={6} paused={paused} /> : null}
-        </View>
-        <Text selectable={false} numberOfLines={1} style={active ? styles.lineActive : styles.line}>
-          {line}{!active && atLimit(providers.find(provider => provider.id === agent.provider))
-            ? <Text style={{color: colors.faint}}> · At limit</Text> : null}
-        </Text>
+  const role = roleLabel(agent.handle);
+  const line = active ? (note || status) : memberIdleLine(agent, atLimit(providers.find(provider => provider.id === agent.provider)));
+  return <View style={styles.member}>
+    <FaceButton provider={agent.provider} label={`Change the model of ${role}`} onOpen={anchor => onSwap(agent.handle, anchor)} />
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${role}, ${agentModelName(agent, providers)}: show what it is doing`}
+      onPress={() => onSelect(agent.handle)}
+      style={({hovered, pressed}) => [styles.memberBody, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+      <View style={styles.nameRow}>
+        <Text selectable={false} numberOfLines={1} style={styles.memberName}>{seatSummary(agent, providers, agent.name)}</Text>
+        {active ? <Pulse size={6} paused={paused} /> : null}
       </View>
+      <Text selectable={false} numberOfLines={1} style={active ? styles.lineActive : styles.line}>{line}</Text>
     </Hoverable>
-    <SwapBadge label={`Change the model of ${roleLabel(agent.handle)}`} ring={hovered ? colors.fill : colors.panel} size={14}
-      style={styles.badge} onOpen={anchor => onSwap(agent.handle, anchor)} />
   </View>;
 });
 
-/** The reviewer while review is off: dimmed, reading Off; ⇄ turns it back on. */
-function ReviewerOff({onSwap}: {onSwap: (anchor: Rect) => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  return <View>
-    <View style={[styles.member, styles.off]}>
-      <Face provider={lastReviewer?.provider ?? null} size={32} />
-      <View style={styles.memberBody}>
-        <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: colors.roleReviewer}]}>Reviewer</Text>
-        <Text selectable={false} numberOfLines={1} style={styles.line}>Off</Text>
-      </View>
+/** The reviewer while review is off: dimmed, reading Off; its face turns it back on. */
+function ReviewerOff({providers, onSwap}: {providers: Provider[]; onSwap: (anchor: Rect) => void}) {
+  const styles = useStyles();
+  return <View style={styles.member}>
+    <FaceButton provider={lastReviewer?.provider ?? null} label="Turn the reviewer on" dim onOpen={onSwap} />
+    <View style={[styles.memberBody, styles.off]}>
+      <Text selectable={false} numberOfLines={1} style={styles.memberName}>Off</Text>
+      <Text selectable={false} numberOfLines={1} style={styles.line}>{lastReviewer ? seatSummary(lastReviewer, providers) : 'Auto'}</Text>
     </View>
-    <SwapBadge label="Turn the reviewer on" ring={colors.panel} size={14} style={styles.badge} onOpen={onSwap} />
   </View>;
 }
 
-function Section({title, children, right}: {title: string; children: React.ReactNode; right?: React.ReactNode}) {
+function Section({title, color, children, right}: {title: string; color?: string; children: React.ReactNode; right?: React.ReactNode}) {
   const styles = useStyles();
   return <View>
     <View style={styles.sectionHeader}>
-      <Text selectable={false} numberOfLines={1} style={styles.sectionTitle}>{title}</Text>
+      <Text selectable={false} numberOfLines={1} style={[styles.sectionTitle, color ? {color} : null]}>{title}</Text>
       {right}
     </View>
     {children}
@@ -84,8 +91,8 @@ function Section({title, children, right}: {title: string; children: React.React
 }
 
 /**
- * A channel's members: the person, then the team every channel has. ⇄ on a face picks that seat's model, on Workers
- * every worker's; + adds a worker like the last one. Access sits at the foot.
+ * A channel's members: the person, then the team every channel has, by role. A face picks that seat's model, ⇄ on
+ * Workers every worker's; + adds a worker like the last one. The words beside a face open what that agent is doing.
  */
 export const Members = memo(function Members({channelId, team, userName, providers, latestRun, activity, working, paused, onSelectAgent, onSetTeam, onClose}: {
   channelId: string; team: Team; userName?: string; providers: Provider[]; latestRun: Run | null; activity: Record<string, Activity>;
@@ -118,15 +125,18 @@ export const Members = memo(function Members({channelId, team, userName, provide
   const renderSubagent = (handle: string) => {
     const who = whoIs(handle, latestRun, team.agents, providers, activity);
     const status = agentStatus({handle, role: 'worker'}, messages, live, working, null);
-    return <Hoverable key={handle} accessibilityRole="button" accessibilityLabel={`${roleLabel(handle)}, ${who.name}`} onPress={() => onSelectAgent(handle)}
-      style={({hovered, pressed}) => [styles.member, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-      <Face provider={who.provider} size={32} />
-      <View style={styles.memberBody}>
+    return <Hoverable key={handle} accessibilityRole="button" accessibilityLabel={`${roleLabel(handle)}, ${who.name}: show what it is doing`}
+      onPress={() => onSelectAgent(handle)}
+      style={({hovered, pressed}) => [styles.member, styles.subagent, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+      <Face provider={who.provider} size={FACE} />
+      <View style={styles.subagentBody}>
         <View style={styles.nameRow}>
-          <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: colors.roleWorker}]}>{roleLabel(handle)}</Text>
+          <Text selectable={false} numberOfLines={1} style={styles.memberName}>{who.name}</Text>
           {status.active ? <Pulse size={6} paused={paused} /> : null}
         </View>
-        <Text selectable={false} numberOfLines={1} style={styles.line}>{who.name}</Text>
+        <Text selectable={false} numberOfLines={1} style={status.active ? styles.lineActive : styles.line}>
+          {status.active ? status.text : roleLabel(handle)}
+        </Text>
       </View>
     </Hoverable>;
   };
@@ -159,7 +169,7 @@ export const Members = memo(function Members({channelId, team, userName, provide
     {workers.length < MOST_WORKERS ? <Tip text="Add a worker">
       <Hoverable accessibilityRole="button" accessibilityLabel="Add a worker" hitSlop={4} onPress={addWorker}
         style={({hovered, pressed}) => [styles.add, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-        {({hovered}) => <Icon name="plus" color={hovered ? colors.text : colors.muted} size={14} />}
+        {({hovered}) => <Icon name="plus" color={hovered ? colors.text : colors.secondary} size={14} />}
       </Hoverable>
     </Tip> : null}
   </View>;
@@ -170,16 +180,14 @@ export const Members = memo(function Members({channelId, team, userName, provide
       <PanelHeaderButton icon="close" label="Hide members" onPress={onClose} />
     </View>
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.content}>
-      <RosterPerson userName={userName} />
-      {lead ? renderAgent(lead) : null}
-      <Section title={`Workers — ${workers.length}`} right={workersRight}>{workers.map(renderAgent)}</Section>
-      <View style={styles.after}>{reviewer ? renderAgent(reviewer) : <ReviewerOff onSwap={anchor => setPicking({anchor, seat: 'reviewer'})} />}</View>
+      <RosterPerson userName={userName} size={FACE} />
+      {lead ? <Section title="Lead" color={roleColor('lead', colors)}>{renderAgent(lead)}</Section> : null}
+      <Section title={`Workers — ${workers.length}`} color={roleColor('worker', colors)} right={workersRight}>{workers.map(renderAgent)}</Section>
+      <Section title="Reviewer" color={roleColor('reviewer', colors)}>
+        {reviewer ? renderAgent(reviewer) : <ReviewerOff providers={providers} onSwap={anchor => setPicking({anchor, seat: 'reviewer'})} />}
+      </Section>
       {subagents.length ? <Section title={`Subagents — ${subagents.length}`}>{subagents.map(renderSubagent)}</Section> : null}
     </FadingScroll>
-    <View style={styles.foot}>
-      <Text selectable={false} style={styles.footLabel}>Access</Text>
-      <Segmented label="Access" value={team.access} options={ACCESS} onChange={access => set({access})} style={styles.access} />
-    </View>
     {picking && picker ? <ModelPicker anchor={picking.anchor} label={picker.label} providers={providers} value={picker.value} auto unset={picker.unset}
       actions={picker.actions} onPick={picker.pick} onClose={() => setPicking(null)} /> : null}
   </>;
@@ -191,20 +199,21 @@ const useStyles = themed(colors => StyleSheet.create({
   title: {fontSize: 14, fontWeight: '600', color: colors.text, flexShrink: 1},
   content: {paddingLeft: 10, paddingRight: 16, paddingTop: 12, paddingBottom: 24, gap: 2},
   sectionHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 30, paddingLeft: 8, paddingTop: 10, paddingBottom: 2},
-  after: {paddingTop: 10},
   sectionTitle: {fontSize: 11, lineHeight: 14, fontWeight: '600', letterSpacing: 0.5, color: colors.muted, textTransform: 'uppercase', flexShrink: 1},
   sectionActions: {flexDirection: 'row', alignItems: 'center', gap: 4},
   add: {width: 22, height: 22, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
-  member: {flexDirection: 'row', alignItems: 'center', gap: 10, height: 48, paddingHorizontal: 8, borderRadius: 8},
+  // Two presses side by side: the face (the model) and the words beside it (what the agent is doing).
+  member: {flexDirection: 'row', alignItems: 'center', height: ROW, paddingLeft: 8, borderRadius: 8},
+  face: {width: FACE, height: FACE},
+  halo: {position: 'absolute', left: -3, top: -3, width: FACE + 6, height: FACE + 6, borderRadius: (FACE + 6) / 2},
+  badge: {position: 'absolute', left: BADGE_AT, top: BADGE_AT},
+  memberBody: {flex: 1, minWidth: 0, alignSelf: 'stretch', justifyContent: 'center', gap: 1, marginLeft: 4, paddingHorizontal: 8, borderRadius: 8},
+  subagent: {gap: 12, paddingRight: 8},
+  subagentBody: {flex: 1, minWidth: 0, justifyContent: 'center', gap: 1},
   off: {opacity: 0.5},
-  memberBody: {flex: 1, minWidth: 0, justifyContent: 'center', gap: 1},
   nameRow: {flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0},
-  memberName: {fontSize: 14, lineHeight: 19, fontWeight: '600', flexShrink: 1},
-  line: {fontSize: 12, lineHeight: 16, color: colors.muted},
-  lineActive: {fontSize: 12, lineHeight: 16, color: colors.secondary},
-  badge: {position: 'absolute', left: 8 + 32 - 13, top: 8 + 32 - 13},
-  foot: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 18, paddingVertical: 12,
-    borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
-  footLabel: {fontSize: 12, color: colors.muted},
-  access: {flex: 1},
+  memberName: {fontSize: 14, lineHeight: 19, fontWeight: '600', color: colors.text, flexShrink: 1},
+  // A line keeps its height when it says nothing, so the name does not move when the agent starts work.
+  line: {fontSize: 12, lineHeight: 16, minHeight: 16, color: colors.muted},
+  lineActive: {fontSize: 12, lineHeight: 16, minHeight: 16, color: colors.secondary},
 }));

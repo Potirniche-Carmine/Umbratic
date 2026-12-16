@@ -143,8 +143,27 @@ export function IconButton({icon, label, onPress, size = 16, color, active, disa
     ...(disabled ? {disabled: true} : {}),
   };
   return <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel={label} accessibilityState={state} disabled={disabled} onPress={onPress} hitSlop={6}
-    style={({hovered, pressed}) => [styles.iconButton, !disabled && (hovered || active) && {backgroundColor: colors.fill}, pressed && !disabled && {opacity: 0.72}, disabled && styles.disabled, style]}>
-    {({hovered}) => <Icon name={icon} color={color ?? (!disabled && (active || hovered) ? colors.text : colors.muted)} size={size} />}
+    style={({hovered, pressed}) => [styles.iconButton, !disabled && (hovered || active) && {backgroundColor: colors.fill}, pressed && !disabled && {opacity: 0.72}, style]}>
+    {({hovered}) => <Icon name={icon} color={disabled ? colors.faint : color ?? (active || hovered ? colors.text : colors.secondary)} size={size} />}
+  </Hoverable>;
+}
+
+/** A box that is ticked or not, with its label at the right. */
+export function Checkbox({label, value, onChange, disabled, accessibilityLabel, style}: {
+  label: string; value: boolean; onChange: (value: boolean) => void; disabled?: boolean; accessibilityLabel?: string; style?: StyleProp<ViewStyle>;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <Hoverable accessibilityRole="checkbox" accessibilityLabel={accessibilityLabel ?? label} accessibilityState={{checked: value, disabled: !!disabled}}
+    disabled={disabled} onPress={() => { if (!disabled) onChange(!value); }}
+    style={({hovered, pressed}) => [styles.checkRow, hovered && !disabled && {backgroundColor: colors.fill}, pressed && !disabled && {opacity: 0.72}, disabled && styles.disabled, style]}>
+    {({hovered}) => <>
+      <View style={[styles.checkBox, value
+        ? {backgroundColor: colors.ink, borderColor: colors.ink}
+        : {borderColor: hovered && !disabled ? colors.text : colors.secondary}]}>
+        {value ? <Icon name="check" color={colors.onInk} size={11} stroke={2.6} /> : null}
+      </View>
+      <Text selectable={false} numberOfLines={1} style={[styles.checkLabel, (value || (hovered && !disabled)) && {color: colors.text}]}>{label}</Text>
+    </>}
   </Hoverable>;
 }
 
@@ -210,6 +229,9 @@ const useStyles = themed(colors => StyleSheet.create({
   disabled: {opacity: 0.4},
   label: {fontSize: 13, fontWeight: '500'},
   iconButton: {width: 28, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
+  checkRow: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 26, paddingHorizontal: 6, borderRadius: 7},
+  checkBox: {width: 15, height: 15, borderRadius: 4, borderWidth: 1.25, alignItems: 'center', justifyContent: 'center'},
+  checkLabel: {fontSize: 12.5, color: colors.secondary},
   toggleRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
   toggleLabel: {flex: 1, fontSize: 13, color: colors.text},
   track: {width: 36, height: 21, borderRadius: 11, backgroundColor: colors.track, padding: 2, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',

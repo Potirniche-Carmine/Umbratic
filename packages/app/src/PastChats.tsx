@@ -46,7 +46,7 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.content}>
       {groups.map(group => <View key={group.folder ?? ''}>
         <View style={styles.group}>
-          <Icon name="folder" color={colors.muted} size={12} />
+          <Icon name="folder" color={colors.secondary} size={13} />
           <Text selectable={false} numberOfLines={1} style={styles.groupTitle}>{group.name}</Text>
         </View>
         {group.chats.map(item => {

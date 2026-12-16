@@ -9,6 +9,7 @@
 
 #import "UMUpdateSupport.h"
 
+#include <dlfcn.h>
 #include <unistd.h>
 
 @interface RCTView (UmbraticMouseIsolation)
@@ -178,6 +179,12 @@ NSColor *UmbraticWindowBackground(void)
   NSSet<NSString *> *_shortcuts;
   NSSet<NSString *> *_typingShortcuts;
   BOOL _recordShortcut;
+  id _dictationStartObserver;
+  id _dictationEndObserver;
+  id _textEditObserver;
+  id _textChangeObserver;
+  BOOL _dictating;
+  __weak NSTextView *_unreportedTextView;
 }
 
 RCT_EXPORT_MODULE(UmbraticWindow)
@@ -187,13 +194,14 @@ RCT_EXPORT_MODULE(UmbraticWindow)
 // Every method touches AppKit.
 - (dispatch_queue_t)methodQueue { return dispatch_get_main_queue(); }
 
-- (NSArray<NSString *> *)supportedEvents { return @[@"UmbraticShortcut", @"UmbraticWindowState", @"UmbraticWillTerminate", @"UmbraticNotificationClick"]; }
+- (NSArray<NSString *> *)supportedEvents { return @[@"UmbraticShortcut", @"UmbraticWindowState", @"UmbraticWillTerminate", @"UmbraticNotificationClick", @"UmbraticDictation"]; }
 
 - (instancetype)init
 {
   if ((self = [super init])) {
     UmbraticActiveWindowModule = self;
     UmbraticNotificationClickHeard = NO;
+    [self startWatchingDictation];
   }
   return self;
 }
@@ -370,6 +378,9 @@ RCT_EXPORT_METHOD(setAppearance:(NSString *)theme)
   NSAppearance *appearance = [theme isEqual:@"system"] ? nil : [NSAppearance appearanceNamed:[theme isEqual:@"dark"] ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
   NSApp.appearance = appearance;
   for (NSWindow *window in NSApp.windows) {
+    // Only the app's own titled windows: the menu bar item lives in a borderless window of the system's, which
+    // keeps the bar's appearance and stays clear behind the icon.
+    if (!(window.styleMask & NSWindowStyleMaskTitled)) continue;
     window.appearance = appearance;
     window.backgroundColor = UmbraticWindowBackground();
   }
@@ -454,6 +465,88 @@ RCT_EXPORT_METHOD(startDictation)
       [NSApp sendAction:@selector(startDictation:) to:nil from:nil];
     }
   });
+}
+
+// The Edit menu's Stop Dictation: AppKit has the action (-[NSApplication stopDictation:]) but does not declare it.
+RCT_EXPORT_METHOD(stopDictation)
+{
+  SEL stop = NSSelectorFromString(@"stopDictation:");
+  if ([NSApp respondsToSelector:stop]) [NSApp sendAction:stop to:NSApp from:nil];
+}
+
+// AppKit's names for its dictation notifications. They are exported but not declared, so they are looked up, and an
+// AppKit without them simply never reports.
+static NSString *UmbraticAppKitName(const char *symbol)
+{
+  NSString *__unsafe_unretained *name = (NSString *__unsafe_unretained *)dlsym(RTLD_DEFAULT, symbol);
+  return name ? *name : nil;
+}
+
+// Two things the message box needs to know of the system's dictation:
+// - When it starts and ends (the person pressed Escape or Done, or it timed out), sent as UmbraticDictation
+//   {active}, so the mic button shows what the system is really doing.
+// - What it types. Dictation holds the words it is still hearing as marked text, and NSTextView reports marked text
+//   to its delegate (React Native) only once it is committed: until then the field's text, height and the draft
+//   all stay behind what is on screen. An edit to the focused React Native field that came with no
+//   NSTextDidChangeNotification is reported on the next turn, as AppKit reports a commit.
+- (void)startWatchingDictation
+{
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  __weak UmbraticWindow *weakSelf = self;
+  NSString *started = UmbraticAppKitName("_NSTextInputContextDictationDidStartNotification");
+  NSString *ended = UmbraticAppKitName("_NSTextInputContextDictationDidEndNotification");
+  if (started && ended) {
+    _dictationStartObserver = [center addObserverForName:started object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+      UmbraticWindow *strongSelf = weakSelf;
+      if (!strongSelf) return;
+      strongSelf->_dictating = YES;
+      if (strongSelf->_observing) [strongSelf sendEventWithName:@"UmbraticDictation" body:@{@"active": @YES}];
+    }];
+    _dictationEndObserver = [center addObserverForName:ended object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+      UmbraticWindow *strongSelf = weakSelf;
+      if (!strongSelf) return;
+      strongSelf->_dictating = NO;
+      if (strongSelf->_observing) [strongSelf sendEventWithName:@"UmbraticDictation" body:@{@"active": @NO}];
+    }];
+  }
+  _textEditObserver = [center addObserverForName:NSTextStorageDidProcessEditingNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+    UmbraticWindow *strongSelf = weakSelf;
+    NSTextStorage *storage = note.object;
+    if (!strongSelf || !NSThread.isMainThread || !(storage.editedMask & NSTextStorageEditedCharacters)) return;
+    NSResponder *responder = NSApp.keyWindow.firstResponder;
+    if (![responder isKindOfClass:NSTextView.class]) return;
+    NSTextView *textView = (NSTextView *)responder;
+    if (textView.textStorage != storage || ![NSStringFromClass(textView.class) hasPrefix:@"RCT"]) return;
+    BOOL scheduled = strongSelf->_unreportedTextView != nil;
+    strongSelf->_unreportedTextView = textView;
+    if (scheduled) return;
+    // Not while AppKit is still processing the edit: on the next turn, by when a typed or committed change has
+    // been reported and cleared this.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      UmbraticWindow *later = weakSelf;
+      if (!later) return;
+      NSTextView *unreported = later->_unreportedTextView;
+      later->_unreportedTextView = nil;
+      // Text set by the interface itself is not reported back to it; only what is being dictated or composed is.
+      if (!unreported || !(unreported.hasMarkedText || later->_dictating)) return;
+      [NSNotificationCenter.defaultCenter postNotificationName:NSTextDidChangeNotification object:unreported];
+    });
+  }];
+  _textChangeObserver = [center addObserverForName:NSTextDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+    UmbraticWindow *strongSelf = weakSelf;
+    if (strongSelf && NSThread.isMainThread && note.object == strongSelf->_unreportedTextView) strongSelf->_unreportedTextView = nil;
+  }];
+}
+
+- (void)stopWatchingDictation
+{
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  for (id observer in @[_dictationStartObserver ?: NSNull.null, _dictationEndObserver ?: NSNull.null,
+                        _textEditObserver ?: NSNull.null, _textChangeObserver ?: NSNull.null]) {
+    if (observer != NSNull.null) [center removeObserver:observer];
+  }
+  _dictationStartObserver = _dictationEndObserver = _textEditObserver = _textChangeObserver = nil;
+  _unreportedTextView = nil;
 }
 
 #pragma mark - Text Editing
@@ -899,11 +992,13 @@ RCT_EXPORT_METHOD(setLaunchAtLogin:(BOOL)on resolver:(RCTPromiseResolveBlock)res
     [self removeDragMonitor];
     [self stopObserving];
     [self clearCursorLock];
+    [self stopWatchingDictation];
   } else {
     dispatch_async(dispatch_get_main_queue(), ^{
       [self removeDragMonitor];
       [self stopObserving];
       [self clearCursorLock];
+      [self stopWatchingDictation];
     });
   }
   [super invalidate];

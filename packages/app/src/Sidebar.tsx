@@ -3,12 +3,12 @@ import {Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View} f
 import {Avatar, CircleDot} from './Avatar';
 import {dot, outstanding, readable, summary, type Dot} from './attention';
 import {Pulse} from './Chat';
-import {Hoverable, IconButton, Tip} from './controls';
+import {Hoverable, Tip} from './controls';
 import {chatsWith, modelDots} from './dms';
 import {draftsVersion, hasDraft, subscribeDrafts} from './drafts';
 import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, secondaryProps, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
-import {LimitRings} from './LimitRings';
+import {hasRing, LimitRings} from './LimitRings';
 import {measure, MenuRow, MenuRule, Popover, type Rect} from './Menu';
 import type {Channel, Provider, ProviderId, Seat} from './protocol';
 import {agentModelName} from './team';
@@ -64,12 +64,12 @@ const Row = memo(function Row({label, icon, provider, state, bold, draft, select
       accessibilityState={{selected}} onPress={handlePress} {...secondaryProps(menu)}
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
       <View style={styles.icon}>
-        {provider ? <Avatar provider={provider} size={18} />
-          : <Icon name={icon ?? 'hash'} color={selected || bold ? colors.text : hovered ? colors.secondary : colors.muted} size={15} />}
+        {provider ? <Avatar provider={provider} size={20} />
+          : <Icon name={icon ?? 'hash'} color={selected || bold || hovered ? colors.text : colors.secondary} size={16} stroke={1.8} />}
       </View>
       <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{label}</Text>
       <View style={[styles.status, menuShown && styles.hidden]}>
-        {draft ? <Icon name="pencil" color={colors.muted} size={13} /> : null}
+        {draft ? <Icon name="pencil" color={colors.secondary} size={14} /> : null}
         {state ? <StatusDot state={state} paused={paused} /> : null}
       </View>
     </Pressable>
@@ -77,11 +77,23 @@ const Row = memo(function Row({label, icon, provider, state, bold, draft, select
       <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${label}`} accessibilityState={{expanded: !!open}}
         onPress={menu} onHoverIn={() => setOverMore(true)} onHoverOut={() => setOverMore(false)}
         style={({pressed}) => [styles.moreButton, (overMore || open) && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-        <Icon name="more" color={colors.secondary} size={15} />
+        <Icon name="more" color={overMore || open ? colors.text : colors.secondary} size={16} />
       </Pressable>
     </View> : null}
   </View>;
 });
+
+/** A bare icon button of the sidebar: its icon in the secondary grey at rest, in the text's colour pointed at or on. */
+function SideButton({icon, label, size, box, active, onPress}: {
+  icon: IconName; label: string; size: number; box: number; active?: boolean; onPress: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <Hoverable press={0.92} accessibilityRole="button" accessibilityLabel={label} accessibilityState={active === undefined ? undefined : {selected: active}}
+    hitSlop={4} onPress={onPress}
+    style={({hovered, pressed}) => [styles.sideButton, {width: box, height: box}, (hovered || active) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+    {({hovered}) => <Icon name={icon} size={size} stroke={1.8} color={hovered || active ? colors.text : colors.secondary} />}
+  </Hoverable>;
+}
 
 function SectionHeader({title, children}: {title: string; children?: React.ReactNode}) {
   const styles = useStyles();
@@ -220,6 +232,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   const shown = menu && listed.find(item => item.id === menu.channelId);
   const run = (action: () => void) => () => { setMenu(null); action(); };
   const person = userName.trim() || 'You';
+  const ringed = useMemo(() => providers.some(hasRing), [providers]);
 
   return <Animated.View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: widthAnim}]}>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
@@ -227,7 +240,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} paused={settingsOpen} onPress={onHome} />
       </Tip>
       <SectionHeader title="Channels">
-        <Tip text={newTip}><IconButton icon="plus" label="New channel" size={15} onPress={onCreate} style={styles.sectionButton} /></Tip>
+        <Tip text={newTip}><SideButton icon="plus" label="New channel" size={16} box={26} onPress={onCreate} /></Tip>
       </SectionHeader>
       {listed.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="hash" state={dot(item)} bold={outstanding(item)}
         draft={item.id !== currentId && hasDraft(item.id)} selected={!homeOpen && item.id === currentId} open={menu?.channelId === item.id}
@@ -241,13 +254,15 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       })}
     </ScrollView>
     <View style={styles.foot}>
-      <Hoverable accessibilityRole="button" accessibilityLabel={userName.trim() ? `Your name: ${person}` : 'Set your name'} onPress={onProfile}
-        style={({hovered, pressed}) => [styles.person, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
-        <Avatar userName={userName} size={26} />
-        <Text selectable={false} numberOfLines={1} style={styles.personName}>{person}</Text>
-      </Hoverable>
-      <View style={styles.rings}><LimitRings providers={providers} small onAsk={onAskLimits} onOpen={onOpenProvider} /></View>
-      {onSettings ? <Tip text={settingsTip}><IconButton icon="settings" label="Settings" size={16} active={settingsOpen} onPress={onSettings} /></Tip> : null}
+      {ringed ? <View style={styles.rings}><LimitRings providers={providers} small onAsk={onAskLimits} onOpen={onOpenProvider} /></View> : null}
+      <View style={styles.personRow}>
+        <Hoverable accessibilityRole="button" accessibilityLabel={userName.trim() ? `Your name: ${person}` : 'Set your name'} onPress={onProfile}
+          style={({hovered, pressed}) => [styles.person, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
+          <Avatar userName={userName} size={32} />
+          <Text selectable={false} numberOfLines={1} style={styles.personName}>{person}</Text>
+        </Hoverable>
+        {onSettings ? <Tip text={settingsTip}><SideButton icon="settings" label="Settings" size={18} box={32} active={settingsOpen} onPress={onSettings} /></Tip> : null}
+      </View>
     </View>
     <View {...grip.panHandlers} {...hoverProps(setGripHovered)} accessibilityLabel="Resize sidebar" style={[styles.grip, cursorStyle('col-resize')]}>
       <View style={[styles.gripLine, (gripHovered || resizing) && {backgroundColor: colors.faint}]} />
@@ -266,22 +281,24 @@ const useStyles = themed(colors => StyleSheet.create({
   sidebar: {zIndex: 1, backgroundColor: colors.panel, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   scroll: {flex: 1},
   list: {paddingHorizontal: 8, paddingTop: 10, paddingBottom: 12, gap: 1},
-  section: {height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 10, paddingRight: 2, marginTop: 14},
-  sectionTitle: {fontSize: 12, fontWeight: '600', color: colors.muted, flexShrink: 1},
-  sectionButton: {width: 24, height: 24},
-  row: {height: 32, flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 10, borderRadius: 8},
-  icon: {width: 18, height: 18, alignItems: 'center', justifyContent: 'center'},
-  name: {flex: 1, minWidth: 0, fontSize: 13.5, color: colors.secondary},
+  section: {height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 10, paddingRight: 3, marginTop: 14},
+  sectionTitle: {fontSize: 12.5, fontWeight: '600', color: colors.secondary, flexShrink: 1},
+  sideButton: {borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
+  row: {height: 32, flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 9, borderRadius: 8},
+  icon: {width: 20, height: 20, alignItems: 'center', justifyContent: 'center'},
+  name: {flex: 1, minWidth: 0, fontSize: 14, color: colors.secondary},
   bold: {fontWeight: '600'},
   status: {flexDirection: 'row', alignItems: 'center', gap: 7},
   hidden: {opacity: 0},
   more: {position: 'absolute', top: 5, right: 5},
   moreButton: {width: 24, height: 22, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
-  foot: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, paddingVertical: 8,
-    borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
-  person: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8, height: 36, paddingHorizontal: 6, borderRadius: 8},
-  personName: {flexShrink: 1, fontSize: 13, fontWeight: '500', color: colors.text},
-  rings: {flexShrink: 0},
+  // Under the list: the rings on a row of their own, then the person and Settings. Four rings take 4 × 28 + 3 × 6 =
+  // 130 points, and at the narrowest sidebar (200) the person's name keeps 94 points beside the 32-point gear.
+  foot: {gap: 4, paddingHorizontal: 8, paddingTop: 8, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  rings: {height: 34, flexDirection: 'row', alignItems: 'center', paddingLeft: 8},
+  personRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  person: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10, height: 44, paddingHorizontal: 6, borderRadius: 9},
+  personName: {flexShrink: 1, fontSize: 14, fontWeight: '500', color: colors.text},
   grip: {position: 'absolute', top: 0, bottom: 0, right: -4, width: 8, zIndex: 6},
   gripLine: {position: 'absolute', top: 0, bottom: 0, left: 3, width: 2},
   menu: {paddingVertical: 6},

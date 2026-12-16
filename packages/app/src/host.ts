@@ -12,6 +12,7 @@ type UmbraticWindow = {
   setCursor?(kind: string): void;
   windowReady?(): void;
   startDictation?(): void;
+  stopDictation?(): void;
   scrollCaretIntoView?(): void;
   copyImage?(uriOrPath: string): Promise<boolean>;
   saveImage?(uriOrPath: string, suggestedName: string): Promise<boolean>;
@@ -434,11 +435,44 @@ export function canDictate(): boolean {
   return macos || windows || !!webSpeechConstructor();
 }
 
-/** Triggers the desktop host's native dictation UI on a focused field, returning false when unavailable. */
-export function startNativeDictation(): boolean {
-  if (!desktop || typeof window_?.startDictation !== 'function') return false;
+/** What dictation tells the message box: the words a browser heard (the system's own dictation types into the field
+ * itself), and that it ended by itself. */
+export type DictationHandlers = {
+  onTranscript?: (text: string) => void;
+  onInterim?: (text: string) => void;
+  onEnd: () => void;
+  onError?: (error: string) => void;
+};
+
+/**
+ * Starts voice dictation: the system's own into the focused field on macOS and Windows, speech recognition in a
+ * browser. `onEnd` is called once if it ends by itself (macOS and a browser say so; Windows cannot). Returns what
+ * ends it, or null when it could not start. Ending it with `ask` false only forgets it, for when the system has
+ * already stopped (the field or the window lost the focus).
+ */
+export function startDictation(handlers: DictationHandlers): ((ask?: boolean) => void) | null {
+  if (!desktop) return startWebDictation(handlers);
+  if (!window_ || typeof window_.startDictation !== 'function') return null;
+  let done = false;
+  let started = false;
+  // macOS says when dictation starts and ends. An end counts only after this one's start, so one left over from
+  // before cannot end it.
+  const listening = macos
+    ? windowEmitter().addListener('UmbraticDictation', (event: {active?: boolean}) => {
+      if (event?.active) { started = true; return; }
+      if (event?.active !== false || !started || done) return;
+      done = true;
+      listening?.remove();
+      handlers.onEnd();
+    })
+    : null;
   window_.startDictation();
-  return true;
+  return (ask = true) => {
+    if (done) return;
+    done = true;
+    listening?.remove();
+    if (ask) window_?.stopDictation?.();
+  };
 }
 
 /** Prevents or restores idle system sleep while Umbratic is open (macOS IOPMAssertion + NSProcessInfo, Windows SetThreadExecutionState). */
@@ -489,13 +523,8 @@ export function setLaunchAtLogin(on: boolean): Promise<boolean> {
   return window_.setLaunchAtLogin(on).then(Boolean);
 }
 
-/** Starts continuous browser speech recognition when on web; returns a stop callback or null if unsupported. */
-export function startWebDictation(handlers: {
-  onTranscript: (text: string) => void;
-  onInterim?: (text: string) => void;
-  onEnd?: () => void;
-  onError?: (error: string) => void;
-}): (() => void) | null {
+/** Starts continuous browser speech recognition; returns a stop callback or null if unsupported. */
+function startWebDictation(handlers: DictationHandlers): (() => void) | null {
   const SpeechRecognition = webSpeechConstructor();
   if (!SpeechRecognition) return null;
   const recognition = new SpeechRecognition();
@@ -519,7 +548,7 @@ export function startWebDictation(handlers: {
       if (result?.isFinal) finalText += transcript;
       else interimText += transcript;
     }
-    if (finalText) handlers.onTranscript(finalText);
+    if (finalText) handlers.onTranscript?.(finalText);
     handlers.onInterim?.(interimText);
   };
   recognition.onerror = event => {

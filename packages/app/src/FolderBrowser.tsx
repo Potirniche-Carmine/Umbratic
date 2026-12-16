@@ -27,7 +27,7 @@ const EntryRow = memo(function EntryRow({entry, onChoose}: {entry: BrowseEntry; 
     style={({hovered, pressed}) => [styles.entry, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
     <Icon name={entry.folder ? 'folder' : 'file'} color={entry.folder ? colors.secondary : colors.muted} size={15} />
     <Text selectable={false} numberOfLines={1} style={[styles.entryText, !entry.folder && {color: colors.secondary}]}>{entry.name}</Text>
-    {entry.folder && <Icon name="chevronRight" color={colors.faint} size={14} />}
+    {entry.folder && <Icon name="chevronRight" color={colors.muted} size={14} />}
   </Hoverable>;
 });
 

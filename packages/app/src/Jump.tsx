@@ -70,7 +70,7 @@ function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
     <View style={styles.place} pointerEvents="box-none">
       <Appear origin="top" from={0.97} response={SPRING.modal} accessibilityLabel="Jump to a channel" accessibilityViewIsModal style={styles.sheet}>
         <View {...field} style={styles.search}>
-          <Icon name="search" color={colors.muted} size={16} />
+          <Icon name="search" color={colors.secondary} size={16} />
           <TextInput autoFocus {...noFocusRing} spellCheck={false} value={query} onChangeText={text => { setQuery(text); setIndex(0); }}
             placeholder="Jump to a channel or DM…" placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
             accessibilityLabel="Jump to a channel" style={styles.input}

@@ -3,7 +3,7 @@ import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 
 import {mono, sans} from './colors';
 import {copyText, cursorStyle, hoverProps, noFocusRing, openLink, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
-import {columnWeights, parseBlocks, type Block} from './markdownBlocks';
+import {columnWeights, parseBlocks, type Block, type ListItem} from './markdownBlocks';
 import {detectLanguage, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
 
@@ -24,8 +24,8 @@ const ENTITIES: Record<string, string> = {amp: '&', lt: '<', gt: '>', quot: '"',
 const OPENS_IN_BROWSER = /^(?:https?|mailto):/i;
 const CODE_EDGE = <Text style={{fontFamily: sans}}> </Text>;
 const BULLETS = ['•', '◦', '▪'];
-// Padding cannot reach a line inside a nested Text, so a sub-item is pushed in by spaces that do not break.
-const LEVEL_INDENT = ' '.repeat(4);
+/** How far a sub-item of a list sits in from the item it is under. */
+const LEVEL_INDENT = 18;
 const RULE = '─'.repeat(8);
 
 type InlineStyles = {
@@ -309,9 +309,10 @@ const CodeBlock = memo(function CodeBlock({text, lang, marginTop}: {text: string
 });
 
 type TableBlock = Extract<Block, {type: 'table'}>;
-type ProseBlock = Exclude<Block, {type: 'code'} | TableBlock>;
+type ProseBlock = Exclude<Block, {type: 'code'} | {type: 'list'} | TableBlock>;
 type Section =
   | {type: 'prose'; blocks: ProseBlock[]}
+  | {type: 'list'; items: ListItem[]}
   | {type: 'code'; text: string; lang?: string}
   | {type: 'table'; table: TableBlock; weight: number[]; word: number[]};
 /** The size, height and colour of the text a caller asks for, which a table's cells take as prose does. */
@@ -341,7 +342,42 @@ const Table = memo(function Table({section, marginTop, metrics, press, sectionIn
   </View>;
 });
 
-/** Groups contiguous prose blocks (paragraphs, headings, lists, quotes) so native text selection spans across them in one drag. */
+/**
+ * A list, in a View because its lines need one: each item's mark stands in a column of its own, so an item that wraps
+ * goes on under its own first word and not under its mark, and the items stand a little apart. A Text alone can do
+ * neither, and a reply with lists in it then reads as one block.
+ */
+const List = memo(function List({items, marginTop, style, metrics, press, sectionIndex}: {
+  items: ListItem[]; marginTop: number; style: StyleProp<TextStyle>; metrics: Metrics; press: Press; sectionIndex: number;
+}) {
+  const styles = useStyles();
+  // Of the caller's style a list takes how its words look, not where the whole text sits: its margins are the first
+  // section's, and would otherwise come round again on every item.
+  const text = useMemo(() => {
+    const {fontSize, lineHeight, color, fontWeight, fontStyle, fontFamily} = (StyleSheet.flatten(style) ?? {}) as TextStyle;
+    const look = Object.fromEntries(Object.entries({fontSize, lineHeight, color, fontWeight, fontStyle, fontFamily}).filter(([, value]) => value !== undefined));
+    return [styles.listText, look as TextStyle];
+  }, [style, styles]);
+  const size = metrics.fontSize ?? 14.5;
+  const marks = items.map(item => {
+    const bullet = item.marker === '•' ? BULLETS[item.depth % BULLETS.length] : item.marker;
+    const box = item.task === undefined ? '' : item.task ? '☑' : '☐';
+    return !box ? bullet : item.marker === '•' ? box : `${bullet} ${box}`;
+  });
+  // The marks of one level are as wide as its widest, so the items of a numbered list past 9 still start together.
+  const widest = new Map<number, number>();
+  items.forEach((item, row) => widest.set(item.depth, Math.max(widest.get(item.depth) ?? 0, marks[row].length)));
+  return <View style={[styles.list, {marginTop}]}>
+    {items.map((item, row) => <View key={row} style={[styles.listItem, item.depth ? {paddingLeft: item.depth * LEVEL_INDENT} : null]}>
+      <Text selectable={false} style={[text, styles.listMark, {minWidth: Math.ceil((widest.get(item.depth) ?? 1) * size * 0.62)}]}>{marks[row]}</Text>
+      <Text selectable {...noFocusRing} style={[text, styles.listBody]}>
+        {inline(item.text, styles, `${sectionIndex}.${row}.`, press.onMentionPress, press.person, press.onFilePress)}
+      </Text>
+    </View>)}
+  </View>;
+});
+
+/** Groups contiguous prose blocks (paragraphs, headings, quotes) so native text selection spans across them in one drag. */
 function groupSections(blocks: Block[]): Section[] {
   const sections: Section[] = [];
   for (let i = 0; i < blocks.length; i++) {
@@ -352,6 +388,10 @@ function groupSections(blocks: Block[]): Section[] {
     }
     if (block.type === 'table') {
       sections.push({type: 'table', table: block, ...columnWeights(block)});
+      continue;
+    }
+    if (block.type === 'list') {
+      sections.push({type: 'list', items: block.items});
       continue;
     }
     const last = sections[sections.length - 1];
@@ -390,7 +430,6 @@ function renderProseBlocks(
 ): ReactNode[] {
   const {person, onMentionPress, onFilePress} = press;
   const children: ReactNode[] = [];
-  const listStyle = style ? [styles.listText, style] : styles.listText;
   // A top heading is a step larger than the body, but no taller than the line it sits on, which a nested Text cannot change.
   const size = metrics.fontSize ?? 15;
   const headingSize = Math.max(size, Math.min(Math.round(size * 1.2), Math.floor((metrics.lineHeight ?? 22) / 1.25)));
@@ -398,7 +437,7 @@ function renderProseBlocks(
     const block = blocks[index];
     if (index > 0) {
       const prev = blocks[index - 1];
-      children.push(block.type === 'list' || prev.type === 'heading' ? '\n' : '\n\n');
+      children.push(prev.type === 'heading' ? '\n' : '\n\n');
     }
     const prefix = `${sectionIndex}.${index}.`;
     if (block.type === 'paragraph') {
@@ -417,21 +456,8 @@ function renderProseBlocks(
           {inline(line, styles, `${prefix}${row}.`, onMentionPress, person, onFilePress)}
         </React.Fragment>)}
       </Text>);
-    } else if (block.type === 'rule') {
-      children.push(<Text key={`r${index}`} style={styles.rule}>{RULE}</Text>);
     } else {
-      const items = block.items;
-      for (let row = 0; row < items.length; row++) {
-        if (row > 0) children.push('\n');
-        const item = items[row];
-        const bullet = item.marker === '•' ? BULLETS[item.depth % BULLETS.length] : item.marker;
-        const box = item.task === undefined ? '' : item.task ? '☑' : '☐';
-        const mark = !box ? bullet : item.marker === '•' ? box : `${bullet} ${box}`;
-        children.push(<Text key={`l${index}.${row}`} style={listStyle}>
-          {`${item.depth ? LEVEL_INDENT.repeat(item.depth) : ''}${mark} `}
-          {inline(item.text, styles, `${prefix}${row}.`, onMentionPress, person, onFilePress)}
-        </Text>);
-      }
+      children.push(<Text key={`r${index}`} style={styles.rule}>{RULE}</Text>);
     }
   }
   return children;
@@ -458,16 +484,21 @@ export const Markdown = memo(function Markdown({body, style, userName, onMention
   }
   return <View style={styles.root}>
     {sections.map((section, sectionIndex) => {
-      const gap = sectionIndex === 0 ? 0 : 10;
+      // A list sits close under the line that leads into it, and what follows a heading close under the heading.
+      const before = sectionIndex > 0 ? sections[sectionIndex - 1] : null;
+      const underHeading = before?.type === 'prose' && before.blocks[before.blocks.length - 1].type === 'heading';
+      const gap = !before ? 0 : section.type === 'list' || underHeading ? 6 : 10;
+      if (section.type === 'list') {
+        return <List key={sectionIndex} items={section.items} marginTop={gap} style={style} metrics={metrics} press={press} sectionIndex={sectionIndex} />;
+      }
       if (section.type === 'code') {
         return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap} />;
       }
       if (section.type === 'table') {
         return <Table key={sectionIndex} section={section} marginTop={gap} metrics={metrics} press={press} sectionIndex={sectionIndex} />;
       }
-      const baseStyle = gap === 0 ? styles.proseText : styles.proseTextGap;
       const children = renderProseBlocks(section.blocks, sectionIndex, styles, style, metrics, press);
-      return <Text key={sectionIndex} selectable {...noFocusRing} style={style ? [baseStyle, style] : baseStyle}>{children}</Text>;
+      return <Text key={sectionIndex} selectable {...noFocusRing} style={[styles.proseText, style, gap ? {marginTop: gap} : null]}>{children}</Text>;
     })}
   </View>;
 });
@@ -475,7 +506,6 @@ export const Markdown = memo(function Markdown({body, style, userName, onMention
 const useStyles = themed(colors => StyleSheet.create({
   root: {minWidth: 0, flexShrink: 1},
   proseText: {fontSize: 15, lineHeight: 22, color: colors.text, flexShrink: 1, minWidth: 0, maxWidth: 860},
-  proseTextGap: {fontSize: 15, lineHeight: 22, color: colors.text, flexShrink: 1, minWidth: 0, maxWidth: 860, marginTop: 10},
   bold: {fontWeight: '600'},
   italic: {fontStyle: 'italic'},
   boldItalic: {fontWeight: '600', fontStyle: 'italic'},
@@ -504,7 +534,11 @@ const useStyles = themed(colors => StyleSheet.create({
   codeInner: {paddingHorizontal: 12, paddingTop: 2, paddingBottom: 10},
   codeText: {fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.text},
   // A list sits a step smaller than the paragraph that leads into it, as in the design.
-  listText: {fontSize: 14.5, lineHeight: 21},
+  listText: {fontSize: 14.5, lineHeight: 21, color: colors.text},
+  list: {gap: 4, minWidth: 0, maxWidth: 860},
+  listItem: {flexDirection: 'row', alignItems: 'flex-start', minWidth: 0},
+  listMark: {marginRight: 7, color: colors.secondary, fontVariant: ['tabular-nums']},
+  listBody: {flex: 1, minWidth: 0},
   table: {borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden', maxWidth: 860, minWidth: 0},
   tableHead: {flexDirection: 'row', backgroundColor: colors.code},
   tableRow: {flexDirection: 'row', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},

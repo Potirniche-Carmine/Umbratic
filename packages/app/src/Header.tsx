@@ -2,9 +2,8 @@ import React, {memo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {ContextRing} from './ContextRing';
-import {Hoverable, Segmented, SteadyText, Tip} from './controls';
+import {Checkbox, Hoverable, SteadyText, Tip} from './controls';
 import {folderName} from './dms';
-import {hoverProps} from './host';
 import {Icon, type IconName} from './Icon';
 import {measure, MenuRow, Popover, type Rect} from './Menu';
 import {ModelPicker, SwapBadge} from './ModelPicker';
@@ -15,32 +14,42 @@ import {useLiveContext} from './useEngine';
 
 export const HEADER_HEIGHT = 52;
 
-const WORKSPACES = [{id: 'local' as const, label: 'Local'}, {id: 'worktree' as const, label: 'Worktree'}];
-
-/** A quiet pill in the header: an icon and a word, pressable or only shown. */
-function Chip({icon, label, labels, menu, selected, accessibilityLabel, onPress}: {
-  icon?: IconName; label: string; menu?: boolean; selected?: boolean; accessibilityLabel?: string; onPress?: () => void;
+/** A pill in the header: an icon and a word. Pressable, it has a hairline outline at rest; only shown, the same size
+ * without one, so a control that turns read-only stays where it was. `on` fills it, as a switch that is on. */
+function Chip({icon, label, labels, menu, selected, on, role, accessibilityLabel, onPress}: {
+  icon?: IconName; label: string; menu?: boolean; selected?: boolean; on?: boolean; role?: 'button' | 'switch';
+  accessibilityLabel?: string; onPress?: () => void;
   /** Every label it can show, for a chip as wide as the widest whichever is shown. */
   labels?: string[];
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const ref = useRef<View>(null);
   if (!onPress) {
-    return <View accessibilityLabel={accessibilityLabel} style={styles.chip}>
-      {icon ? <Icon name={icon} color={colors.muted} size={13} /> : null}
+    return <View accessibilityLabel={accessibilityLabel ?? label} style={[styles.chip, styles.chipStatic]}>
+      {icon ? <Icon name={icon} color={colors.secondary} size={15} /> : null}
       <Text selectable={false} numberOfLines={1} style={styles.chipText}>{label}</Text>
     </View>;
   }
-  return <Hoverable ref={ref} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} accessibilityState={selected === undefined ? undefined : {selected}}
+  const state = role === 'switch' ? {checked: !!on} : selected === undefined ? undefined : {selected};
+  return <Hoverable accessibilityRole={role ?? 'button'} accessibilityLabel={accessibilityLabel ?? label} accessibilityState={state}
     onPress={onPress}
-    style={({hovered, pressed}) => [styles.chip, selected ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-    {({hovered}) => <>
-      {icon ? <Icon name={icon} color={hovered || selected ? colors.text : colors.muted} size={13} /> : null}
-      {labels ? <SteadyText text={label} labels={labels} start style={[styles.chipText, (hovered || selected) && {color: colors.text}]} boxStyle={styles.steady} />
-        : <Text selectable={false} numberOfLines={1} style={[styles.chipText, (hovered || selected) && {color: colors.text}]}>{label}</Text>}
-      {menu ? <Icon name="chevronDown" color={hovered ? colors.text : colors.muted} size={12} /> : null}
-    </>}
+    style={({hovered, pressed}) => [styles.chip, on ? styles.chipOn : selected ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill},
+      pressed && {opacity: 0.72}]}>
+    {({hovered}) => {
+      const tint = on ? colors.onInk : hovered || selected ? colors.text : colors.secondary;
+      return <>
+        {icon ? <Icon name={icon} color={tint} size={15} /> : null}
+        {labels ? <SteadyText text={label} labels={labels} start style={[styles.chipText, {color: tint}]} boxStyle={styles.steady} />
+          : <Text selectable={false} numberOfLines={1} style={[styles.chipText, {color: tint}]}>{label}</Text>}
+        {menu ? <Icon name="chevronDown" color={tint} size={13} /> : null}
+      </>;
+    }}
   </Hoverable>;
+}
+
+/** A thin upright line between the header's groups of controls. */
+function Divider() {
+  const styles = useStyles();
+  return <View style={styles.divider} />;
 }
 
 /** The members panel's or the past chats' switch, at the right of the header. */
@@ -59,14 +68,14 @@ export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, pa
   channel: Channel; panelOpen: boolean; panelTip: string; notesOpen: boolean; onBrowseFolder: () => void; onNotes: () => void; onTogglePanel: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [hovered, setHovered] = useState(false);
-  return <View style={styles.header} {...hoverProps(setHovered)}>
+  return <View style={styles.header}>
     <View style={styles.titleWrap}>
-      <Icon name="hash" color={colors.muted} size={16} />
+      <Icon name="hash" color={colors.secondary} size={16} />
       <Text selectable={false} numberOfLines={1} style={styles.title}>{channel.name}</Text>
     </View>
+    <Divider />
     {channel.folder ? <Chip icon="folder" label={folderName(channel.folder)} accessibilityLabel={`Folder ${channel.folder}. Change folder`} onPress={onBrowseFolder} />
-      : hovered ? <Chip icon="folder" label="Add folder" onPress={onBrowseFolder} /> : null}
+      : <Chip icon="folder" label="Add folder" onPress={onBrowseFolder} />}
     <View style={styles.space} />
     <Chip icon="notes" label="Notes" selected={notesOpen} onPress={onNotes} />
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
@@ -97,8 +106,9 @@ const DmContextRing = memo(function DmContextRing({channelId, initial, leadName,
 });
 
 /**
- * Above a DM: the model, which ⇄ changes; its folder and workspace, chosen before the first message; its effort and
- * Fast; how full its context is, with Compact and New session; and the past chats' switch.
+ * Above a DM: the model, which ⇄ changes; where it works, its folder and whether in a worktree of its own, chosen
+ * before the first message and only shown after; how it runs, its effort and Fast; how full its context is, with
+ * Compact and New session; and the past chats' switch.
  */
 export const DmHeader = memo(function DmHeader({channel, fresh, providers, working, panelOpen, panelTip,
   onPickModel, onBrowseFolder, onWorkspace, onEffort, onCompact, onNewSession, onTogglePanel}: {
@@ -114,24 +124,25 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
   const model = resolvedModel(seat, providers);
   const name = agentModelName({...seat, name: provider?.agent ?? seat.provider}, providers);
   const folder = channel.folder ? folderName(channel.folder) : null;
+  const tuning = !!model?.efforts.length || !!model?.fast;
   return <View style={styles.header}>
     <View style={styles.titleWrap}>
       <View>
-        <Avatar provider={seat.provider} size={24} />
-        <SwapBadge label="Change model" ring={colors.bg} size={11} style={styles.badge} onOpen={setPicker} />
+        <Avatar provider={seat.provider} size={28} />
+        <SwapBadge label="Change model" ring={colors.bg} size={14} style={styles.badge} onOpen={setPicker} />
       </View>
       <Text selectable={false} numberOfLines={1} style={styles.title}>{name}</Text>
     </View>
+    <Divider />
     {fresh ? <Chip icon="folder" label={folder ?? 'Add folder'} accessibilityLabel={channel.folder ? `Folder ${channel.folder}. Change folder` : 'Add folder'} onPress={onBrowseFolder} />
-      : folder ? <Chip icon="folder" label={folder} /> : null}
-    {fresh ? <Segmented label="Workspace" value={channel.worktree ? 'worktree' : 'local'} options={WORKSPACES}
-      onChange={value => onWorkspace(value === 'worktree')} style={styles.workspace} />
-      : <Chip label={channel.worktree ? 'Worktree' : 'Local'} accessibilityLabel={`Workspace: ${channel.worktree ? 'Worktree' : 'Local'}`} />}
+      : <Chip icon="folder" label={folder ?? 'No folder'} accessibilityLabel={channel.folder ? `Folder ${channel.folder}` : 'No folder'} />}
+    {fresh ? <Tip text="Work in a git worktree of its own">
+      <Checkbox label="Worktree" value={!!channel.worktree} onChange={onWorkspace} />
+    </Tip>
+      : channel.worktree ? <Chip icon="branch" label="Worktree" /> : null}
+    {tuning ? <Divider /> : null}
     {model?.efforts.length ? <EffortMenu seat={seat} efforts={model.efforts} onPick={effort => onEffort({effort})} /> : null}
-    {model?.fast ? <Hoverable accessibilityRole="switch" accessibilityLabel="Fast" accessibilityState={{checked: seat.fast}} onPress={() => onEffort({fast: !seat.fast})}
-      style={({hovered, pressed}) => [styles.chip, seat.fast ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-      <Text selectable={false} style={[styles.chipText, seat.fast && {color: colors.text}]}>Fast</Text>
-    </Hoverable> : null}
+    {model?.fast ? <Chip icon="zap" label="Fast" role="switch" on={seat.fast} onPress={() => onEffort({fast: !seat.fast})} /> : null}
     <View style={styles.space} />
     <DmContextRing channelId={channel.id} initial={channel.context ?? null} leadName={name} working={working} onCompact={onCompact} onNewSession={onNewSession} />
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
@@ -143,13 +154,16 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
 const useStyles = themed(colors => StyleSheet.create({
   header: {height: HEADER_HEIGHT, flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 18, paddingRight: 12,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, backgroundColor: colors.bg},
-  titleWrap: {flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0, flexShrink: 1, marginRight: 6},
+  titleWrap: {flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 0, flexShrink: 1},
   title: {fontSize: 15, fontWeight: '600', color: colors.text, flexShrink: 1},
-  badge: {position: 'absolute', right: -6, bottom: -5},
-  chip: {height: 26, flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 8, borderRadius: 7, flexShrink: 1, minWidth: 0},
+  badge: {position: 'absolute', right: -7, bottom: -6},
+  divider: {width: StyleSheet.hairlineWidth, height: 18, marginHorizontal: 6, backgroundColor: colors.inputBorder},
+  chip: {height: 26, flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 8, borderRadius: 7, flexShrink: 1, minWidth: 0,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  chipStatic: {borderColor: 'transparent'},
+  chipOn: {backgroundColor: colors.ink, borderColor: colors.ink},
   chipText: {fontSize: 12.5, color: colors.secondary, flexShrink: 1},
   steady: {flexShrink: 1, minWidth: 0},
-  workspace: {width: 150, height: 26},
   space: {flex: 1, minWidth: 8},
   toggle: {width: 30, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
 }));

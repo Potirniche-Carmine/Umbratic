@@ -423,6 +423,93 @@ export function agentLog(run: Run, handle: string, steps: Step[]): LogItem[] {
   return items;
 }
 
+/**
+ * A message of a DM's turn that the agent's steps are split around: its `seq`, and for what the person wrote, when
+ * they wrote it. A step comes after it when its turn began after it, or, for the person's, when it was taken after
+ * they wrote it: what they write while the agent works lands between the steps it was written between.
+ */
+export type Mark = {seq: number; at?: number};
+
+function markOf(message: Message): Mark {
+  return message.from === 'user' ? {seq: message.seq, at: message.at} : {seq: message.seq};
+}
+
+/** Whether a step came after a message of its turn. */
+export function stepAfter(step: Step, mark: Mark): boolean {
+  return step.after >= mark.seq || (mark.at !== undefined && step.at >= mark.at);
+}
+
+/** What the agent did after `from` and before `to`, in order; a missing end is open. */
+export function stepsBetween(steps: Step[], from: Mark | null, to: Mark | null): Step[] {
+  const out: Step[] = [];
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (from && !stepAfter(step, from)) continue;
+    if (to && stepAfter(step, to)) continue;
+    out.push(step);
+  }
+  return out;
+}
+
+/** A part of a DM's run as its chat draws it: a message in the main chat, or what the agent did between two of them,
+ * how long that took and the subagents it handed work to there. `key` stays the same while the part goes on. */
+export type TurnPart =
+  | {type: 'message'; message: Message}
+  | {type: 'work'; key: string; from: Mark | null; to: Mark | null; ms: number; agents: string[]};
+
+/**
+ * A DM's run in order: its main messages with the agent's work between each two of them, so what the person writes
+ * while the agent works stands where they wrote it. A skill or automation line the agent made is a line of its own,
+ * not a place the work splits. What subagents said goes with the work it was said in; work after the last message
+ * shows only when subagents said something there, and the chat adds it while the agent still works.
+ */
+export function dmTurn(run: Run): TurnPart[] {
+  const out: TurnPart[] = [];
+  let prev: Message | null = null;
+  let agents: string[] = [];
+  /** When the newest of the subagents' messages since `prev` was written: 0 for none. */
+  let aside = 0;
+  const part = (to: Message | null, end: number) => {
+    out.push({
+      type: 'work', key: `work-${run.id}-${prev ? prev.id : 'start'}`, from: prev ? markOf(prev) : null, to: to ? markOf(to) : null,
+      ms: prev ? Math.max(0, end - prev.at) : 0, agents,
+    });
+    agents = [];
+    aside = 0;
+  };
+  const messages = run.messages;
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    if (!message.main) {
+      if (led(message.from) && !agents.includes(message.from)) agents.push(message.from);
+      for (const handle of message.to) if (led(handle) && !agents.includes(handle)) agents.push(handle);
+      aside = message.at;
+      continue;
+    }
+    if (message.kind === 'skill' || message.kind === 'scheduled') {
+      out.push({type: 'message', message});
+      continue;
+    }
+    if (prev || aside) part(message, message.at);
+    out.push({type: 'message', message});
+    prev = message;
+  }
+  if (aside) part(null, aside);
+  return out;
+}
+
+/** The work a DM's run goes on with while its agent is at work: after its newest message, with the key that work
+ * keeps once the next message ends it. */
+export function dmLive(run: Run): {key: string; from: Mark | null} {
+  const messages = run.messages;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (!message.main || message.kind === 'skill' || message.kind === 'scheduled') continue;
+    return {key: `work-${run.id}-${message.id}`, from: markOf(message)};
+  }
+  return {key: `work-${run.id}-start`, from: null};
+}
+
 /** How long work took, as the line in the chat says it: "42s", "2m 14s", "1h 3m". */
 export function took(ms: number): string {
   const seconds = Math.max(1, Math.round(ms / 1000));

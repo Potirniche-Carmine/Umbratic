@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {mergeTasks} from './boardColumns';
-import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
+import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur} from './host';
 import {createNotifier} from './notify';
@@ -453,6 +453,8 @@ export function useEngine(props: EngineProps | undefined) {
     const next = stabilizeSnapshot(snapshotRef.current, incoming);
     const liveIds = new Set(next.channels.map(item => item.id));
     hydrateDrafts(next.drafts, liveIds);
+    // An older engine sends no `draftImages`.
+    hydrateDraftImages(next.draftImages ?? [], liveIds);
     snapshotRef.current = next;
     setSnapshot(next);
     clearLiveContexts();
@@ -523,6 +525,10 @@ export function useEngine(props: EngineProps | undefined) {
   useEffect(() => {
     if (!engine) return;
     configureDraftSaver((id, body) => engine.call('channels.setDraft', {id, body}));
+    configureDraftImageStore({
+      save: (id, images) => engine.call('channels.setDraftImages', {id, images}),
+      load: id => engine.call('channels.draftImages', {id}),
+    });
     const offQuit = onWillTerminate(() => flushDrafts());
     // Nothing is told about the channel the person is looking at.
     let focused = true;
@@ -632,6 +638,7 @@ export function useEngine(props: EngineProps | undefined) {
       offQuit();
       void flushDrafts();
       configureDraftSaver(null);
+      configureDraftImageStore(null);
       offs.forEach(off => off());
       engine.close();
     };
@@ -661,10 +668,11 @@ export function useEngine(props: EngineProps | undefined) {
     /** Marks a channel's replies read without opening it. */
     markRead(id: string) { call('channels.read', {id}).catch(fail); },
     /** Writes to the lead, or with `threadId` in a task's thread, to its worker. */
-    send(body: string, images?: ImageAttachment[], channelId?: string, threadId?: string) {
+    send(body: string, images?: ImageAttachment[], channelId?: string, threadId?: string, queue?: boolean) {
       const id = channelId ?? openRef.current;
       if (!id) return;
-      call('send', {channelId: id, body, ...(images?.length ? {images} : null), ...(threadId ? {threadId} : null)}).then(message => {
+      call('send', {channelId: id, body, ...(images?.length ? {images} : null), ...(threadId ? {threadId} : null),
+        ...(queue !== undefined ? {queue} : null)}).then(message => {
         if (id !== openRef.current) return;
         const bucket = inFlightByIdRef.current.get(id);
         if (bucket) bucket.push(message);

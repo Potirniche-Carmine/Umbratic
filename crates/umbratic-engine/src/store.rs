@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 
@@ -16,14 +16,14 @@ use crate::model::{
 use crate::providers::Did;
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 const MAX_READERS: usize = 4;
 
 /// The tables of a fresh database. A database of an earlier schema is backed up and replaced by these.
 const SCHEMA: &str = "
 create table channels (id text primary key, kind text not null, name text not null, folder text, model text,
-  worktree integer not null default 0, draft text, read_seq integer not null default 0, last_seq integer not null default 0,
+  worktree integer not null default 0, draft text, draft_images text, read_seq integer not null default 0, last_seq integer not null default 0,
   unread_count integer not null default 0, replied_at integer, waiting text, question text, branch text, base_branch text, base_commit text,
   landing text, session_boundary_seq integer not null default 0, notes text not null default '', paused_until integer,
   paused_by text, paused_items text, created_at integer not null);
@@ -80,6 +80,20 @@ create index if not exists steps_by_channel_id on steps (channel_id, id);
 create index if not exists steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';
 create index if not exists automations_by_channel on automations (channel_id);
 ";
+
+/// Brings a v21 database to v22 in place: a channel keeps the images pasted into its unsent draft, as a JSON list of
+/// `data:` URLs.
+const MIGRATE_21_TO_22: &str = "
+alter table channels add column draft_images text;
+";
+
+/// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
+const FIRST_CHANNEL: &str = "first_channel";
+
+/// At most this many images are kept with a channel's unsent draft.
+pub const MAX_DRAFT_IMAGES: usize = 16;
+/// At most this many bytes of `data:` URLs are kept with a channel's unsent draft.
+pub const MAX_DRAFT_IMAGE_BYTES: usize = 48 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatState {
@@ -261,7 +275,13 @@ pub struct Store {
     snapshot_epoch: AtomicU64,
     data_dir: PathBuf,
     images_dir: PathBuf,
+    /// When `open` began. The orphan sweep only takes folders last changed before then, so a channel, run or image
+    /// made while it runs in the background is never taken for an orphan.
+    opened_at: SystemTime,
 }
+
+/// How long before `opened_at` a folder must have last changed to be swept, for file systems with coarse times.
+const SWEEP_MARGIN: Duration = Duration::from_secs(2);
 
 /// A channel or DM as stored. The engine adds what it knows live (who is working) before it reaches the interface.
 #[derive(Clone)]
@@ -284,6 +304,9 @@ pub struct StoredChannel {
     pub replied_at: Option<i64>,
     /// Saved unsent composer text for this channel, if any.
     pub draft: Option<String>,
+    /// Whether images pasted into the unsent draft are kept with it. The images themselves are only read on demand
+    /// (`Store::draft_images`), so the cached snapshot never holds their bytes.
+    pub draft_images: bool,
     /// Persistent git branch of the channel (`umbratic/<slug>`), set lazily on first isolated run.
     pub branch: Option<String>,
     /// Starting branch (or detached short SHA) in the user's folder when branched.
@@ -365,7 +388,7 @@ macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, notes, created_at,
-           paused_until, paused_by, paused_items, question
+           paused_until, paused_by, paused_items, question, draft_images is not null
          from channels"
     };
 }
@@ -586,6 +609,25 @@ fn channel_kind_from_str(text: &str) -> ChannelKind {
     }
 }
 
+/// Deletes a backed-up old database file with its WAL and shared-memory files, so a fresh one can be made in its
+/// place. One that cannot be deleted (on Windows, another process has it open) is a plain error rather than a fresh
+/// schema run against the old file.
+fn remove_old_database(file: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = file.as_os_str().to_owned();
+        name.push(suffix);
+        let path = PathBuf::from(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("Umbratic could not replace its old database at {}: {error}. Quit any other Umbratic and try again.", path.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Copies an existing database to `<data_dir>/backups/umbratic-v<version>-<ms>.sqlite` before it gives way to a
 /// fresh one, retaining only the `MAX_SCHEMA_BACKUPS` newest snapshots so backups never accumulate unboundedly.
 /// False when it could not be copied, and the database must stay as it is.
@@ -693,10 +735,13 @@ impl Store {
         Ok(db)
     }
 
-    /// Opens the database in `file`. One of v19 or v20 is brought to v21 in place. One of an earlier schema is backed
-    /// up to `backups/` and replaced by a fresh one, with the worktrees its channels had: nothing of it carries over.
-    /// A database of a newer schema is refused.
+    /// Opens the database in `file`. One of v19, v20 or v21 is brought to v22 in place. One of an earlier schema is
+    /// backed up to `backups/` and replaced by a fresh one: nothing of it carries over, and the worktrees its channels
+    /// had are left to the background `cleanup_orphans`. A fresh database, brand-new or in place of an earlier one, is
+    /// marked as due its first channel, which the app's engine makes with `add_first_channel`. A database of a newer
+    /// schema is refused.
     pub fn open(file: &Path) -> Result<Store> {
+        let opened_at = SystemTime::now();
         let mut db = Self::connect(file)?;
         let version: i64 = db.query_row("pragma user_version", [], |row| row.get(0)).map_err(failed)?;
         if version > SCHEMA_VERSION {
@@ -707,13 +752,16 @@ impl Store {
         let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         if version < SCHEMA_VERSION {
             let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0)).map_err(failed)?;
-            if (version == 19 || version == 20) && tables > 0 {
+            if (19..=21).contains(&version) && tables > 0 {
                 let tx = db.unchecked_transaction().map_err(failed)?;
                 if version == 19 {
                     tx.execute_batch(MIGRATE_19_TO_20).map_err(failed)?;
                 }
-                tx.execute_batch(MIGRATE_20_TO_21).map_err(failed)?;
-                backfill_channel_questions(&tx)?;
+                if version <= 20 {
+                    tx.execute_batch(MIGRATE_20_TO_21).map_err(failed)?;
+                    backfill_channel_questions(&tx)?;
+                }
+                tx.execute_batch(MIGRATE_21_TO_22).map_err(failed)?;
                 tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
                 tx.commit().map_err(failed)?;
                 crate::log_info!("store", "brought the schema v{version} database to v{SCHEMA_VERSION}");
@@ -725,17 +773,16 @@ impl Store {
                         ));
                     }
                     drop(db);
-                    for suffix in ["", "-wal", "-shm"] {
-                        let mut name = file.as_os_str().to_owned();
-                        name.push(suffix);
-                        let _ = std::fs::remove_file(PathBuf::from(name));
-                    }
-                    remove_own_folder(&data_dir, &data_dir.join("worktrees"));
+                    remove_old_database(file)?;
+                    // The worktrees its channels had are orphans now: the background sweep after the engine
+                    // listens (`cleanup_orphans`) removes them, so a large folder never delays the start.
                     crate::log_info!("store", "replaced the schema v{version} database with a fresh v{SCHEMA_VERSION} one");
                     db = Self::connect(file)?;
                 }
                 let tx = db.unchecked_transaction().map_err(failed)?;
                 tx.execute_batch(SCHEMA).map_err(failed)?;
+                // A fresh database starts with nothing in it, so it is due a first channel.
+                tx.execute("insert into settings (key, value) values (?1, 'due')", [FIRST_CHANNEL]).map_err(failed)?;
                 tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
                 tx.commit().map_err(failed)?;
             }
@@ -758,6 +805,7 @@ impl Store {
             readers: ReaderPool::new(file.to_path_buf(), first_reader),
             data_dir,
             images_dir,
+            opened_at,
         })
     }
 
@@ -815,8 +863,15 @@ impl Store {
     }
 
     /// Removes orphaned image, worktree and scratch folders inside Umbratic's own data folder whose channel no longer
-    /// exists in SQLite (for example after an interrupted deletion or crash).
+    /// exists in SQLite (for example after an interrupted deletion or crash, or the worktrees of a database of an
+    /// earlier schema that was replaced). Safe to run in the background while channels and runs are made: only folders
+    /// last changed before this store was opened are taken, and a folder made since is never one of those.
     pub fn cleanup_orphans(&self) -> usize {
+        self.cleanup_orphans_before(self.opened_at.checked_sub(SWEEP_MARGIN).unwrap_or(UNIX_EPOCH))
+    }
+
+    /// `cleanup_orphans` for the folders last changed before `before`.
+    fn cleanup_orphans_before(&self, before: SystemTime) -> usize {
         let live: HashSet<String> = {
             let db = self.read_lock();
             let Ok(mut stmt) = db.prepare_cached("select id from channels") else { return 0 };
@@ -833,7 +888,9 @@ impl Store {
                     continue;
                 }
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-                if !live.contains(&name) {
+                // A folder changed since (or of unknown age) may belong to a channel made after `live` was read.
+                let old = entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|changed| changed < before);
+                if old && !live.contains(&name) {
                     remove_own_folder(&root, &path);
                     removed += 1;
                 }
@@ -872,6 +929,7 @@ impl Store {
             question: row.get(20)?,
             replied_at: row.get(8)?,
             draft: row.get(9)?,
+            draft_images: row.get(21)?,
             branch: row.get(10)?,
             base_branch: row.get(11)?,
             base_commit: row.get(12)?,
@@ -1086,13 +1144,47 @@ impl Store {
         if folder.is_none() {
             std::fs::create_dir_all(self.scratch(&id)).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
         }
-        let created_at = now();
         let db = self.lock();
+        let inserted = Self::insert_channel(&db, id, kind, name, folder, model, raw_model.as_deref(), worktree)?;
+        self.cache_new_channel(&inserted);
+        Ok(inserted)
+    }
+
+    /// Gives a fresh database its first channel, a channel `name` with no folder of its own. Only once: the mark
+    /// `Store::open` made with the database is taken in the same transaction that adds the channel, so a later launch,
+    /// or one after the person removed the channel, adds nothing. A database that was kept as it was has no mark.
+    pub fn add_first_channel(&self, name: &str) -> Result<Option<StoredChannel>> {
+        let db = self.lock();
+        let tx = db.unchecked_transaction().map_err(failed)?;
+        if tx.prepare_cached("delete from settings where key = ?1").map_err(failed)?.execute([FIRST_CHANNEL]).map_err(failed)? == 0 {
+            return Ok(None);
+        }
+        let id = random_id(8);
+        std::fs::create_dir_all(self.scratch(&id)).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
+        let inserted = Self::insert_channel(&tx, id, ChannelKind::Channel, name, None, None, None, false)?;
+        tx.commit().map_err(failed)?;
+        self.cache_new_channel(&inserted);
+        Ok(Some(inserted))
+    }
+
+    /// Inserts a new channel's row. The caller holds the writer and patches the cached snapshot once it is kept.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_channel(
+        db: &Connection,
+        id: String,
+        kind: ChannelKind,
+        name: &str,
+        folder: Option<&str>,
+        model: Option<&Seat>,
+        raw_model: Option<&str>,
+        worktree: bool,
+    ) -> Result<StoredChannel> {
+        let created_at = now();
         db.prepare_cached("insert into channels (id, kind, name, folder, model, worktree, created_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
             .map_err(failed)?
             .execute(params![id, channel_kind_str(kind), name, folder, raw_model, worktree, created_at])
             .map_err(failed)?;
-        let inserted = StoredChannel {
+        Ok(StoredChannel {
             id,
             kind,
             name: name.to_owned(),
@@ -1104,6 +1196,7 @@ impl Store {
             question: None,
             replied_at: None,
             draft: None,
+            draft_images: false,
             branch: None,
             base_branch: None,
             base_commit: None,
@@ -1114,14 +1207,17 @@ impl Store {
             paused_by: Vec::new(),
             paused_items: Vec::new(),
             created_at,
-        };
+        })
+    }
+
+    /// Adds a just-kept channel to the cached snapshot. Called while holding `self.inner`.
+    fn cache_new_channel(&self, inserted: &StoredChannel) {
         let cached = Arc::new(inserted.clone());
         self.mutate_snapshot(|slot| {
             if let Some(snap) = slot.as_mut() {
                 Arc::make_mut(snap).channels.push(cached);
             }
         });
-        Ok(inserted)
     }
 
     /// Patches one cached channel, or drops the cache when it does not hold it. Called while holding `self.inner`.
@@ -1228,6 +1324,58 @@ impl Store {
             .map_err(failed)?;
         self.patch_channel(id, |ws| ws.draft = value.map(str::to_owned));
         Ok(())
+    }
+
+    /// Keeps the images pasted into a channel's unsent draft, or clears them with none. Each is kept as a `data:` URL,
+    /// so a pasted file that goes away later is still there. The cached snapshot only learns whether there are any.
+    pub fn set_draft_images(&self, id: &str, attachments: &[ImageAttachment]) -> Result<()> {
+        if attachments.len() > MAX_DRAFT_IMAGES {
+            return Err(format!("A draft can keep at most {MAX_DRAFT_IMAGES} images."));
+        }
+        if attachments.is_empty() {
+            if let Some(cached) = self.snapshot_read().as_ref() {
+                if cached.channels.iter().any(|ws| ws.id == id && !ws.draft_images) {
+                    return Ok(());
+                }
+            }
+        }
+        let mut kept: Vec<ImageAttachment> = Vec::with_capacity(attachments.len());
+        let mut total = 0usize;
+        for attachment in attachments {
+            let (bytes, media_type) = decode_attachment(attachment)?;
+            if bytes.is_empty() {
+                return Err("An image in the draft was empty.".to_owned());
+            }
+            if !media_type.starts_with("image/") {
+                return Err("Only images can be kept with a draft.".to_owned());
+            }
+            let uri = format!("data:{media_type};base64,{}", encode_base64(&bytes));
+            total += uri.len();
+            if total > MAX_DRAFT_IMAGE_BYTES {
+                return Err("The images in this draft are too large to keep. Remove one and try again.".to_owned());
+            }
+            kept.push(ImageAttachment { uri, media_type: Some(media_type) });
+        }
+        let raw = if kept.is_empty() { None } else { Some(serde_json::to_string(&kept).map_err(|error| error.to_string())?) };
+        let has = raw.is_some();
+        let db = self.lock();
+        db.prepare_cached("update channels set draft_images = ?2 where id = ?1").map_err(failed)?.execute(params![id, raw]).map_err(failed)?;
+        self.patch_channel(id, |ws| ws.draft_images = has);
+        Ok(())
+    }
+
+    /// The images kept with a channel's unsent draft, as `data:` URLs with their media types; none for a channel that
+    /// has none or is gone.
+    pub fn draft_images(&self, id: &str) -> Result<Vec<ImageAttachment>> {
+        let raw: Option<String> = self
+            .read_lock()
+            .prepare_cached("select draft_images from channels where id = ?1")
+            .map_err(failed)?
+            .query_row([id], |row| row.get(0))
+            .optional()
+            .map_err(failed)?
+            .flatten();
+        Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default())
     }
 
     /// Persists the channel's git branch metadata (`branch`, `base_branch`, `base_commit`) once branched.
@@ -1620,7 +1768,7 @@ impl Store {
         let (seq, updated_unread): (i64, u32) = if draft.main && draft.from == "user" {
             tx.prepare_cached(
                 "update channels
-                 set last_seq = last_seq + 1, draft = null, waiting = null, question = null
+                 set last_seq = last_seq + 1, draft = null, draft_images = null, waiting = null, question = null
                  where id = ?1
                  returning last_seq, unread_count",
             )
@@ -1652,6 +1800,7 @@ impl Store {
                 "update channels
                  set last_seq = last_seq + 1,
                      draft = case when ?2 = 'user' then null else draft end,
+                     draft_images = case when ?2 = 'user' then null else draft_images end,
                      waiting = case when ?2 = 'user' then null else waiting end,
                      question = case when ?2 = 'user' then null else question end
                  where id = ?1
@@ -1718,6 +1867,7 @@ impl Store {
             self.patch_channel(&message.channel_id, |ws| {
                 if message.from == "user" {
                     ws.draft = None;
+                    ws.draft_images = false;
                     ws.waiting = None;
                     ws.question = None;
                 } else if reply {
@@ -2627,7 +2777,10 @@ mod tests {
             names
         };
         assert!(!tables.iter().any(|name| name == "folders" || name == "workstreams"), "{tables:?}");
-        assert!(!data.path().join("worktrees").exists());
+        // Its worktrees are left to the sweep after the engine listens, which takes them as orphans.
+        assert!(data.path().join("worktrees").join("w1").join("team").is_dir());
+        assert_eq!(store.cleanup_orphans_before(SystemTime::now() + Duration::from_secs(60)), 1);
+        assert!(!data.path().join("worktrees").join("w1").exists());
         assert!(data.path().join("logs").is_dir());
         let backups: Vec<_> = std::fs::read_dir(data.path().join("backups")).unwrap().flatten().collect();
         assert_eq!(backups.len(), 1);
@@ -2646,7 +2799,32 @@ mod tests {
         assert_eq!(std::fs::read_dir(data.path().join("backups")).unwrap().flatten().filter(sqlite).count(), 1);
     }
 
-    /// A v19 database is kept and brought to v21 in place: what it had stays, and a step can say which call started a
+    /// An old database that cannot be deleted is a plain error naming it, not a fresh schema run against the old file;
+    /// the backup is made first.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_database_that_cannot_be_deleted_is_a_plain_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let locked = data.path().join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let file = locked.join("umbratic.sqlite");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = remove_old_database(&file);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if std::fs::read(&file).is_err() {
+            return; // Run with rights that ignore the folder's mode (root): nothing to check.
+        }
+        let error = refused.unwrap_err();
+        assert!(error.starts_with(&format!("Umbratic could not replace its old database at {}: ", file.display())), "{error}");
+        assert!(error.ends_with(". Quit any other Umbratic and try again."), "{error}");
+        // Missing WAL and shared-memory files are no error.
+        remove_old_database(&file).unwrap();
+        assert!(!file.exists());
+    }
+
+    /// A v19 database is kept and brought to v22 in place: what it had stays, and a step can say which call started a
     /// CLI's own sub-agent and which call it belongs to.
     #[test]
     fn a_v19_database_is_kept_and_steps_say_their_sub_agent_call() {
@@ -2655,6 +2833,7 @@ mod tests {
         {
             let db = Connection::open(&db_path).unwrap();
             let v19 = SCHEMA
+                .replace(" draft_images text,", "")
                 .replace(", call_id text, within_call text", "")
                 .replace(", question text", "")
                 .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
@@ -2709,7 +2888,7 @@ mod tests {
         );
     }
 
-    /// A v20 database is brought to v21 in place: `channels.question` is backfilled from existing messages and all v21
+    /// A v20 database is brought to v22 in place: `channels.question` is backfilled from existing messages and all v21
     /// indexes are created without touching existing data.
     #[test]
     fn a_v20_database_is_migrated_in_place_to_v21_with_question_backfill() {
@@ -2718,6 +2897,7 @@ mod tests {
         {
             let db = Connection::open(&db_path).unwrap();
             let v20 = SCHEMA
+                .replace(" draft_images text,", "")
                 .replace(", question text", "")
                 .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
                 .replace("create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');\n", "")
@@ -3053,6 +3233,159 @@ mod tests {
         assert_eq!(store.channel(&ws).unwrap().draft, None);
     }
 
+    /// Images pasted into a draft are kept with the channel as `data:` URLs, even when pasted as a file that goes
+    /// away; the cached snapshot only says whether there are any; the person's message takes them with the draft.
+    #[test]
+    fn draft_images_are_kept_as_data_urls_and_go_with_the_persons_message() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        let png_url = format!("data:image/png;base64,{}", encode_base64(b"\x89PNG\r\n\x1a\nhello"));
+        let pasted = data.path().join("pasted shot.jpg");
+        std::fs::write(&pasted, b"\xff\xd8\xffjpeg").unwrap();
+        let file_url = format!("file://{}", pasted.display().to_string().replace(' ', "%20"));
+        let ws = {
+            let store = Store::open(&db_path).unwrap();
+            let ws = store.add_channel(ChannelKind::Channel, "Draft", Some("/tmp/repo"), None, false).unwrap().id;
+            assert!(store.draft_images(&ws).unwrap().is_empty());
+            let warm = store.snapshot_data("settings", "current").unwrap();
+            assert!(!warm.channels[0].draft_images);
+            // Clearing what is already clear keeps the exact cached snapshot.
+            store.set_draft_images(&ws, &[]).unwrap();
+            assert!(Arc::ptr_eq(&warm, &store.snapshot_data("settings", "current").unwrap()));
+
+            let given = [ImageAttachment { uri: png_url.clone(), media_type: None }, ImageAttachment { uri: file_url, media_type: None }];
+            store.set_draft_images(&ws, &given).unwrap();
+            // Patched in place: the cache is still warm and says there are some.
+            let patched = store.snapshot_read().clone().expect("the cached snapshot is patched, not dropped");
+            assert!(patched.channels[0].draft_images);
+            ws
+        };
+        std::fs::remove_file(&pasted).unwrap();
+
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.snapshot_data("settings", "current").unwrap().channels[0].draft_images);
+        let jpeg_url = format!("data:image/jpeg;base64,{}", encode_base64(b"\xff\xd8\xffjpeg"));
+        assert_eq!(
+            store.draft_images(&ws).unwrap(),
+            [
+                ImageAttachment { uri: png_url.clone(), media_type: Some("image/png".to_owned()) },
+                ImageAttachment { uri: jpeg_url, media_type: Some("image/jpeg".to_owned()) },
+            ]
+        );
+
+        // An agent's message leaves them; the person's takes them with the text in the same statement.
+        store.set_draft(&ws, "Look at these").unwrap();
+        store.post(Draft { from: "lead", ..user_message(&ws, "Working on it", vec![]) }).unwrap();
+        assert_eq!(store.draft_images(&ws).unwrap().len(), 2);
+        store.post(user_message(&ws, "Look at these", vec![])).unwrap();
+        assert!(store.draft_images(&ws).unwrap().is_empty());
+        let after = store.snapshot_data("settings", "current").unwrap();
+        assert_eq!((after.channels[0].draft.as_deref(), after.channels[0].draft_images), (None, false));
+        assert!(!store.channel(&ws).unwrap().draft_images);
+
+        // An empty list clears them.
+        let one = ImageAttachment { uri: png_url.clone(), media_type: None };
+        store.set_draft_images(&ws, std::slice::from_ref(&one)).unwrap();
+        assert!(store.channel(&ws).unwrap().draft_images);
+        store.set_draft_images(&ws, &[]).unwrap();
+        assert!(store.draft_images(&ws).unwrap().is_empty());
+        assert!(!store.channel(&ws).unwrap().draft_images);
+
+        // Too many, too much, empty or not an image is refused and keeps what was there.
+        store.set_draft_images(&ws, std::slice::from_ref(&one)).unwrap();
+        let many = vec![one.clone(); MAX_DRAFT_IMAGES + 1];
+        assert_eq!(store.set_draft_images(&ws, &many).unwrap_err(), "A draft can keep at most 16 images.");
+        let big = ImageAttachment { uri: format!("data:image/png;base64,{}", encode_base64(&vec![7u8; 13 << 20])), media_type: None };
+        let refused = store.set_draft_images(&ws, &[big.clone(), big.clone(), big.clone(), big]).unwrap_err();
+        assert_eq!(refused, "The images in this draft are too large to keep. Remove one and try again.");
+        assert!(store.set_draft_images(&ws, &[ImageAttachment { uri: "data:image/png;base64,".to_owned(), media_type: None }]).is_err());
+        let html = ImageAttachment { uri: format!("data:text/html;base64,{}", encode_base64(b"<b>hi</b>")), media_type: None };
+        assert_eq!(store.set_draft_images(&ws, &[html]).unwrap_err(), "Only images can be kept with a draft.");
+        assert_eq!(store.draft_images(&ws).unwrap(), [ImageAttachment { uri: png_url, media_type: Some("image/png".to_owned()) }]);
+
+        // A removed channel keeps nothing.
+        store.remove_channel(&ws).unwrap();
+        assert!(store.draft_images(&ws).unwrap().is_empty());
+    }
+
+    /// A fresh database is due one first channel, `general` with no folder; once made, or once removed, it is not
+    /// made again. So is one that replaced an earlier version's data. A database that was kept is not due one.
+    #[test]
+    fn only_a_fresh_database_gets_a_first_channel_once() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let store = Store::open(&db_path).unwrap();
+            // Opening alone makes no channel: the app's engine asks for it.
+            assert!(store.channels().unwrap().is_empty());
+        }
+        let store = Store::open(&db_path).unwrap();
+        let warm = store.snapshot_data("settings", "current").unwrap();
+        assert!(warm.channels.is_empty());
+        let first = store.add_first_channel("general").unwrap().expect("a brand-new database gets its first channel");
+        assert_eq!((first.name.as_str(), first.kind, first.folder.as_deref()), ("general", ChannelKind::Channel, None));
+        assert!(store.scratch(&first.id).is_dir());
+        let cached: Vec<String> = store.snapshot_data("settings", "current").unwrap().channels.iter().map(|kept| kept.id.clone()).collect();
+        assert_eq!(cached, std::slice::from_ref(&first.id));
+        assert!(store.add_first_channel("general").unwrap().is_none());
+        store.remove_channel(&first.id).unwrap();
+        drop(store);
+
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.add_first_channel("general").unwrap().is_none());
+        assert!(store.channels().unwrap().is_empty());
+        // No scratch folder is left behind by the refused attempt.
+        assert_eq!(std::fs::read_dir(data.path().join("scratch")).unwrap().count(), 0);
+
+        // A database of an earlier version that is kept is not due one; one that is replaced starts afresh, and is.
+        for (version, schema, due) in [
+            (21, SCHEMA.replace(" draft_images text,", ""), false),
+            (13, "create table folders (id text primary key);".to_owned(), true),
+        ] {
+            let older = tempfile::tempdir().unwrap();
+            let older_path = older.path().join("umbratic.sqlite");
+            {
+                let db = Connection::open(&older_path).unwrap();
+                db.execute_batch(&schema).unwrap();
+                db.execute_batch(&format!("pragma user_version = {version};")).unwrap();
+            }
+            let store = Store::open(&older_path).unwrap();
+            assert_eq!(store.add_first_channel("general").unwrap().is_some(), due, "schema v{version}");
+            assert_eq!(store.channels().unwrap().len(), usize::from(due), "schema v{version}");
+        }
+    }
+
+    /// A v21 database is kept and brought to v22 in place: its channels have no draft images yet and can keep some.
+    #[test]
+    fn a_v21_database_is_kept_and_channels_can_keep_draft_images() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            let v21 = SCHEMA.replace(" draft_images text,", "");
+            assert_ne!(v21, SCHEMA);
+            db.execute_batch(&v21).unwrap();
+            db.execute_batch(
+                "insert into channels (id, kind, name, draft, created_at) values ('c1', 'channel', 'general', 'half a thought', 1);
+                 pragma user_version = 21;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(!data.path().join("backups").exists());
+        let kept = store.channel("c1").unwrap();
+        assert_eq!((kept.draft.as_deref(), kept.draft_images), (Some("half a thought"), false));
+        let png = ImageAttachment { uri: format!("data:image/png;base64,{}", encode_base64(b"\x89PNG\r\n\x1a\nx")), media_type: None };
+        store.set_draft_images("c1", &[png]).unwrap();
+        assert_eq!(store.draft_images("c1").unwrap().len(), 1);
+        drop(store);
+        // Opened again it stays v22 with what it kept.
+        let store = Store::open(&db_path).unwrap();
+        assert_eq!(store.draft_images("c1").unwrap().len(), 1);
+    }
+
     #[test]
     fn only_a_folder_inside_its_own_is_removed() {
         let scratch = tempfile::tempdir().unwrap();
@@ -3110,7 +3443,10 @@ mod tests {
         std::fs::create_dir_all(data.path().join("images").join("dead-ws")).unwrap();
         std::fs::create_dir_all(data.path().join("worktrees").join("dead-ws-2")).unwrap();
         std::fs::create_dir_all(data.path().join("scratch").join("dead-ws-3")).unwrap();
-        assert_eq!(store.cleanup_orphans(), 3);
+        // Folders made since the store opened may be a new channel's whose row is not in yet: never swept.
+        assert_eq!(store.cleanup_orphans(), 0);
+        assert!(data.path().join("images").join("dead-ws").is_dir());
+        assert_eq!(store.cleanup_orphans_before(SystemTime::now() + Duration::from_secs(60)), 3);
         assert!(data.path().join("images").join(&ws).is_dir());
         assert!(store.scratch(&dm).is_dir());
         assert!(!data.path().join("images").join("dead-ws").exists());

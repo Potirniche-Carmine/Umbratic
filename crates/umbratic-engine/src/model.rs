@@ -621,6 +621,9 @@ pub struct Snapshot {
     pub current: Option<String>,
     pub settings: Settings,
     pub drafts: BTreeMap<String, String>,
+    /// The ids of the channels with images kept in their unsent draft. The images are read with `channels.draftImages`.
+    #[serde(rename = "draftImages")]
+    pub draft_images: Vec<String>,
     pub home: String,
     pub data: String,
     pub version: String,

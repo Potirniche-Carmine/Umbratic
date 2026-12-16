@@ -72,7 +72,7 @@ function BarButton({icon, label, tip, active, disabled, size = 16, onPress}: {
       !disabled && hovered && {backgroundColor: colors.fill},
       !disabled && pressed && {opacity: 0.72},
     ]}>
-    {({hovered}) => <Icon name={icon} size={size} stroke={1.6}
+    {({hovered}) => <Icon name={icon} size={size} stroke={1.8}
       color={disabled ? colors.faint : (hovered || active) ? colors.text : colors.secondary} />}
   </Hoverable>;
   return tip && !disabled ? <Tip text={tip}>{btn}</Tip> : btn;

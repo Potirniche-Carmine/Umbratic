@@ -22,7 +22,7 @@ import {NewChannelDialog} from './NewChannel';
 import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
-import type {Activity, Agent, Automation, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat, Task} from './protocol';
+import type {Access, Activity, Agent, Automation, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat, Task} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection, type SkillActions} from './SettingsPage';
 import {TaskThread} from './TaskThread';
@@ -33,7 +33,7 @@ import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksW
 import {Sidebar, SIDEBAR_WIDTH} from './Sidebar';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
-import {agentModelName, DEFAULT, effortKey, subagentsAtWork} from './team';
+import {agentModelName, DEFAULT, effortKey, subagentsAtWork, teamSetup} from './team';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, type Actions, type EngineProps} from './useEngine';
@@ -61,9 +61,12 @@ const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_TASKS: Task[] = [];
 
-function Centered({children}: {children: string}) {
+function Centered({children, detail}: {children: string; detail?: string}) {
   const styles = useStyles();
-  return <View style={styles.centered}><Text style={styles.quiet}>{children}</Text></View>;
+  return <View style={styles.centered}>
+    <Text style={styles.quiet}>{children}</Text>
+    {detail ? <Text selectable style={styles.detail}>{detail}</Text> : null}
+  </View>;
 }
 
 /** Shown while the window waits for the local engine's first snapshot: a clean arc spinner with no text clutter. */
@@ -90,9 +93,10 @@ function LoadingSpinner({label}: {label: string}) {
 
 /**
  * The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the
- * engine. `settings` is false only in the website's demo, which has no Settings to open.
+ * engine. `engineError` is the host's reason there is no engine, where it has one. `settings` is false only in the
+ * website's demo, which has no Settings to open.
  */
-export default function App(props: {engine?: EngineProps; settings?: boolean}) {
+export default function App(props: {engine?: EngineProps; engineError?: string; settings?: boolean}) {
   // Uncloak the Windows host window once the initial themed React frame has committed to XAML.
   useEffect(() => {
     let second = 0;
@@ -107,7 +111,7 @@ export default function App(props: {engine?: EngineProps; settings?: boolean}) {
   if (!props.engine) {
     return <ThemeProvider theme={DEFAULT_SETTINGS.theme}><Frame>
       <TitleBar crumbs={[]} />
-      <Centered>The Umbratic engine did not start.</Centered>
+      <Centered detail={props.engineError}>The Umbratic engine did not start.</Centered>
     </Frame></ThemeProvider>;
   }
   return <Main engine={props.engine} hasSettings={props.settings !== false} />;
@@ -473,7 +477,14 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     [actions],
   );
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
-  const send = useCallback((body: string, images?: ImageAttachment[]) => { if (channelId) actions.send(body, images, channelId); }, [actions, channelId]);
+  // Access at the foot of the composer: the one the whole team and every DM work with.
+  const accessTeam = snapshot?.team;
+  const onAccess = useCallback((access: Access) => {
+    if (accessTeam) actions.setTeam({...teamSetup(accessTeam), access});
+  }, [actions, accessTeam]);
+  const send = useCallback((body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => {
+    if (channelId) actions.send(body, images, channelId, undefined, options?.queue);
+  }, [actions, channelId]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
@@ -495,6 +506,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onRecord = useCallback((id: string | null) => setRecording(id ? {id, refusal: null} : null), []);
   const composerTips = useMemo(() => ({
     send: `Send (${settings.sendWithEnter ? (mac ? '↩' : 'Enter') : (mac ? '⌘↩' : 'Ctrl+Enter')})`,
+    // Sends the other way than Queue messages while the team works.
+    alternate: settings.sendWithEnter ? (mac ? '⌘↩' : 'Ctrl+Enter') : (mac ? '⇧⌘↩' : 'Ctrl+Shift+Enter'),
     stop: withShortcut(dmName ? `Stop ${dmName}` : 'Stop the team', 'run.stop', overrides, mac),
   }), [settings.sendWithEnter, overrides, mac, dmName]);
   const leadProvider = agents[0]?.provider;
@@ -602,16 +615,18 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onBrowseFolder={onBrowseFolder} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
         <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
           landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
-          onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill}
+          steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill}
           automations={automations} onOpenAutomation={setEditingAutomation} onReadImage={actions.readImage} />
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
           <Text accessibilityRole="alert" style={styles.error} onPress={error ? actions.dismissError : actions.dismissTeamError}>{shownError}</Text>
         </View></View> : null}
         <Composer ref={composer} channelId={channel.id} working={channel.working || !!channel.pausedUntil} agentName={dmName ?? undefined}
-          sendWithEnter={settings.sendWithEnter} autoFocus={!held && !settingsAt}
+          sendWithEnter={settings.sendWithEnter} queueMessages={settings.queueMessages} autoFocus={!held && !settingsAt}
           savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
           tips={composerTips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={onEnsureLeadActions}
+          connectors={leadProvider ? extensionsByProvider[leadProvider]?.connectors : undefined}
+          access={snapshot.team.access} onAccess={onAccess}
           onSend={send} onStop={stop} onHeld={setComposerHeld}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />
       </View>
@@ -711,7 +726,9 @@ const useStyles = themed(colors => StyleSheet.create({
   settingsOverlay: {...StyleSheet.absoluteFillObject, zIndex: 2},
   workspace: {flex: 1, flexDirection: 'row', minWidth: 0},
   chatColumn: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
-  centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
+  centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 8},
+  // Why the engine did not start, in the host's words: small, and no wider than a paragraph.
+  detail: {maxWidth: 520, fontSize: 12, lineHeight: 17, color: colors.muted, textAlign: 'center'},
   spinner: {width: SPINNER_SIZE, height: SPINNER_SIZE, alignItems: 'center', justifyContent: 'center'},
   quiet: {fontSize: 15, color: colors.muted, textAlign: 'center'},
   errorRow: {height: 0, zIndex: 1},

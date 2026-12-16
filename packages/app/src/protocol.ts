@@ -356,6 +356,8 @@ export type Snapshot = {
   settings: Settings;
   /** Saved unsent composer drafts keyed by channel id (only non-empty drafts). */
   drafts: Record<string, string>;
+  /** Ids of channels with at least one saved unsent composer image; `channels.draftImages` gives the images. */
+  draftImages: string[];
   /** The person's home directory, where the folder browser starts. */
   home: string;
   /** The one folder Umbratic keeps its data in. */
@@ -601,6 +603,10 @@ export type Methods = {
   'channels.setNotes': {params: {id: string; notes: string}; result: null};
   /** Saves or clears a channel's unsent composer draft without broadcasting a snapshot. */
   'channels.setDraft': {params: {id: string; body: string}; result: null};
+  /** Saves a channel's unsent composer images, each kept as a `data:` URL; an empty list clears them. No snapshot. */
+  'channels.setDraftImages': {params: {id: string; images: ImageAttachment[]}; result: null};
+  /** A channel's saved unsent composer images, as `data:` URLs. */
+  'channels.draftImages': {params: {id: string}; result: ImageAttachment[]};
   /** Compacts the lead's CLI session using its CLI's own compaction command. */
   'channels.compact': {params: {id: string}; result: ContextUsage};
   /** A channel's agents start their next turns with an empty context; a DM goes on in a new chat with its model,
@@ -631,8 +637,9 @@ export type Methods = {
   /** Subscribes this window to live `step` events for the agent logs it has open, and to none of them with no targets. */
   'steps.watch': {params: {targets?: {channelId: string; runId: string; handle: string}[]}; result: null};
   /** The person writes in a channel: to its lead, whoever the message names. With `threadId`, in a task's thread: its
-   * worker reads it, and the lead hears of it. */
-  'send': {params: {channelId: string; body: string; images?: ImageAttachment[]; threadId?: string}; result: Message};
+   * worker reads it, and the lead hears of it. `queue` decides for this one message what Queue messages decides
+   * while the team works (true: it waits for the run's answer; false: it steers the run); absent, the setting does. */
+  'send': {params: {channelId: string; body: string; images?: ImageAttachment[]; threadId?: string; queue?: boolean}; result: Message};
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
   'images.read': {params: {path: string}; result: string};
   'tasks.apply': {params: {channelId: string; taskId: string}; result: Task};

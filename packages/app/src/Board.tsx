@@ -3,8 +3,8 @@ import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent} from 'react-
 import {AutomationDialog} from './AutomationDialog';
 import {Avatar, CircleDot} from './Avatar';
 import {since} from './attention';
-import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, type BoardCard} from './boardColumns';
-import {TaskStatusMark} from './Chat';
+import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, type BoardCard, type BoardColumn, type BoardColumnId} from './boardColumns';
+import {Pulse, TaskStatusMark} from './Chat';
 import {Logo} from './Connect';
 import {Button, Hoverable} from './controls';
 import {ConfirmDialog} from './Dialog';
@@ -18,6 +18,9 @@ import {themed, useTheme} from './theme';
 
 /** Below this width the columns stack, one under the other. */
 const STACK_BELOW = 720;
+/** The widest a lane grows on a wide window, and the room between lanes. */
+const LANE_MOST = 380;
+const LANE_GAP = 16;
 
 /** Now, to the half minute: the times on the cards. */
 function useNow(): number {
@@ -42,13 +45,13 @@ const Card = memo(function Card({card, channel, lead, agents, providers, now, pa
   const changes = card.kind === 'task' ? cardChanges(card.task.landing) : null;
   const open = () => (card.kind === 'task' ? onOpenTask(card.task.channelId, card.task.id) : onOpen(card.channel.id));
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${title}, #${channel.name}`} onPress={open}
-    style={({hovered, pressed}) => [styles.card, hovered && {borderColor: colors.inputBorder}, pressed && {opacity: 0.8}]}>
+    style={({hovered, pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
     <Text selectable={false} numberOfLines={2} style={styles.title}>{title}</Text>
     <View style={styles.line}>
-      <Avatar provider={face} size={16} />
+      <Avatar provider={face} size={18} />
       <Text selectable={false} numberOfLines={1} style={styles.who}>{who}</Text>
     </View>
-    <View style={styles.line}>
+    <View style={[styles.line, styles.foot]}>
       <Text selectable={false} numberOfLines={1} style={styles.where}>
         #{channel.name}{changes ? <Text style={styles.changes}>{` · ${changes}`}</Text> : null}
       </Text>
@@ -78,13 +81,13 @@ const AutomationCard = memo(function AutomationCard({automation, channel, now, o
   const menu = () => { measure(ref).then(anchor => onMenu(automation, anchor)); };
   return <View ref={ref} collapsable={false} {...hover}>
     <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(channel.id)} {...secondaryProps(menu)}
-      style={({pressed}) => [styles.card, hovered && {borderColor: colors.inputBorder}, pressed && {opacity: 0.8}]}>
+      style={({pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
       <Text selectable={false} numberOfLines={2} style={[styles.title, styles.automationTitle]}>{automation.title}</Text>
       <View style={styles.line}>
-        <Icon name="clock" color={colors.muted} size={14} />
+        <View style={styles.lineIcon}><Icon name="clock" color={colors.secondary} size={15} /></View>
         <Text selectable={false} numberOfLines={1} style={styles.who}>{scheduleWords(automation.schedule)}</Text>
       </View>
-      <View style={styles.line}>
+      <View style={[styles.line, styles.foot]}>
         <Text selectable={false} numberOfLines={1} style={styles.where}>#{channel.name}</Text>
         <Text selectable={false} style={styles.time}>{cardStatus({kind: 'automation', key: '', automation, at: automation.nextRun}, now)}</Text>
       </View>
@@ -94,6 +97,42 @@ const AutomationCard = memo(function AutomationCard({automation, channel, now, o
         style={({hovered: over}) => [styles.moreButton, cursorStyle('pointer'), over && {backgroundColor: colors.fill}]}>
         <Icon name="more" color={colors.secondary} size={15} />
       </Hoverable>
+    </View>
+  </View>;
+});
+
+/** The dot beside a column's title, in what the column means: yellow for Needs you, the breathing grey of work, an
+ * open ring for what is scheduled, green for Done. */
+function LaneDot({id, busy, paused}: {id: BoardColumnId; busy: boolean; paused?: boolean}) {
+  const {colors} = useTheme();
+  if (id === 'working') return busy ? <Pulse size={8} paused={paused} /> : <CircleDot size={8} color={colors.working} />;
+  if (id === 'scheduled') return <CircleDot size={8} color="transparent" stroke={colors.secondary} strokeWidth={1.5} />;
+  return <CircleDot size={8} color={id === 'needs' ? colors.waiting : colors.pass} />;
+}
+
+/** One column of the Board: a lane with its dot, title and count over its cards, or an empty slot. */
+const Lane = memo(function Lane({column, byId, lead, agents, providers, now, paused, stacked, onOpen, onOpenTask, onMenu}: {
+  column: BoardColumn; byId: Map<string, Channel>; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
+  stacked: boolean; onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
+  onMenu: (automation: Automation, anchor: Rect) => void;
+}) {
+  const styles = useStyles();
+  const count = column.cards.length;
+  return <View style={[styles.lane, stacked && styles.laneStacked]}>
+    <View accessible accessibilityRole="header" accessibilityLabel={columnHeader(column)} style={styles.laneHead}>
+      <LaneDot id={column.id} busy={count > 0} paused={paused} />
+      <Text selectable={false} numberOfLines={1} style={styles.laneTitle}>{column.title}</Text>
+      <View style={styles.count}><Text selectable={false} style={styles.countText}>{count}</Text></View>
+    </View>
+    <View style={styles.laneBody}>
+      {count ? column.cards.map(card => {
+        const channel = byId.get(card.kind === 'task' ? card.task.channelId : card.kind === 'automation' ? card.automation.channelId : card.channel.id);
+        if (!channel) return null;
+        return card.kind === 'automation'
+          ? <AutomationCard key={card.key} automation={card.automation} channel={channel} now={now} onOpen={onOpen} onMenu={onMenu} />
+          : <Card key={card.key} card={card} channel={channel} lead={lead} agents={agents} providers={providers} now={now} paused={paused}
+            onOpen={onOpen} onOpenTask={onOpenTask} />;
+      }) : <View style={styles.nothing}><Text selectable={false} style={styles.nothingText}>Nothing here</Text></View>}
     </View>
   </View>;
 });
@@ -128,24 +167,22 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
 
   if (!channels.some(channel => channel.kind === 'channel')) {
     return <View style={[styles.page, styles.empty]}>
-      <Logo style={styles.logo} />
-      <Button label="New channel" primary onPress={onNewChannel} style={styles.button} />
+      <View style={styles.welcome}>
+        <Logo style={styles.logo} />
+        <Button label="New channel" icon="plus" primary onPress={onNewChannel} style={styles.button} />
+      </View>
     </View>;
   }
+  // The lanes share the page up to a comfortable width each, and the group sits in the middle. A plain View centres
+  // it: a ScrollView's content container is placed by the host, which ignores `alignSelf` on macOS.
+  const most = stacked ? undefined : columns.length * LANE_MOST + (columns.length - 1) * LANE_GAP;
   return <ScrollView {...noFocusRing} style={styles.page} contentContainerStyle={styles.content}
     onLayout={onPageLayout}>
-    <View style={[styles.columns, stacked && styles.stacked]}>
-      {columns.map(column => <View key={column.id} style={[styles.column, stacked && styles.columnStacked]}>
-        <Text selectable={false} accessibilityRole="header" style={styles.header}>{columnHeader(column)}</Text>
-        {column.cards.length ? column.cards.map(card => {
-          const channel = byId.get(card.kind === 'task' ? card.task.channelId : card.kind === 'automation' ? card.automation.channelId : card.channel.id);
-          if (!channel) return null;
-          return card.kind === 'automation'
-            ? <AutomationCard key={card.key} automation={card.automation} channel={channel} now={now} onOpen={onOpen} onMenu={onMenu} />
-            : <Card key={card.key} card={card} channel={channel} lead={lead} agents={agents} providers={providers} now={now} paused={paused}
-              onOpen={onOpen} onOpenTask={onOpenTask} />;
-        }) : <Text selectable={false} style={styles.nothing}>Nothing here</Text>}
-      </View>)}
+    <View style={styles.center}>
+      <View style={[styles.columns, stacked && styles.stacked, most ? {maxWidth: most} : null]}>
+        {columns.map(column => <Lane key={column.id} column={column} byId={byId} lead={lead} agents={agents} providers={providers} now={now}
+          paused={paused} stacked={stacked} onOpen={onOpen} onOpenTask={onOpenTask} onMenu={onMenu} />)}
+      </View>
     </View>
     {menu ? <Popover anchor={{x: menu.anchor.x + menu.anchor.width - 190, y: menu.anchor.y, width: 190, height: 30}} width={190} offset={4}
       label={`Options for ${menu.automation.title}`} onClose={() => setMenu(null)}>
@@ -165,22 +202,35 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  page: {flex: 1, backgroundColor: colors.panel},
-  content: {width: '100%', maxWidth: 1180, alignSelf: 'center', paddingTop: 28, paddingHorizontal: 24, paddingBottom: 64},
-  empty: {alignItems: 'center', justifyContent: 'center', gap: 16, paddingBottom: 40},
-  logo: {width: 26, height: 32, opacity: 0.22},
-  button: {height: 32, paddingHorizontal: 14},
-  columns: {flexDirection: 'row', alignItems: 'flex-start', gap: 16},
-  stacked: {flexDirection: 'column', alignItems: 'stretch', gap: 26},
-  column: {flex: 1, minWidth: 0, gap: 8},
-  columnStacked: {flex: 0},
-  header: {height: 22, paddingLeft: 4, fontSize: 12.5, fontWeight: '600', letterSpacing: 0.3, color: colors.secondary},
-  nothing: {paddingLeft: 4, paddingTop: 2, fontSize: 13, color: colors.faint},
-  card: {backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, borderRadius: 12,
-    paddingHorizontal: 14, paddingTop: 11, paddingBottom: 10, gap: 7,
-    shadowColor: colors.shadow, shadowOpacity: 0.04, shadowRadius: 2, shadowOffset: {width: 0, height: 1}},
+  page: {flex: 1, backgroundColor: colors.bg},
+  content: {flexGrow: 1, paddingTop: 24, paddingHorizontal: 24, paddingBottom: 40},
+  center: {flexGrow: 1, alignSelf: 'stretch', alignItems: 'center'},
+  empty: {alignItems: 'center', justifyContent: 'center', padding: 24, paddingBottom: 64},
+  welcome: {width: 260, alignItems: 'center', gap: 22, paddingTop: 36, paddingBottom: 30, borderRadius: 14, borderWidth: 1,
+    borderColor: colors.hairline, backgroundColor: colors.panel},
+  logo: {width: 34, height: 43, opacity: 0.85},
+  button: {height: 34, paddingHorizontal: 16},
+  columns: {flexGrow: 1, width: '100%', flexDirection: 'row', alignItems: 'stretch', gap: LANE_GAP},
+  stacked: {flexGrow: 0, flexDirection: 'column', gap: 14},
+  lane: {flex: 1, minWidth: 0, minHeight: 280, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.hairline, borderRadius: 14},
+  laneStacked: {flex: 0, minHeight: 0},
+  laneHead: {height: 44, flexDirection: 'row', alignItems: 'center', gap: 9, paddingLeft: 16, paddingRight: 12,
+    borderBottomWidth: 1, borderColor: colors.hairline},
+  laneTitle: {flexShrink: 1, fontSize: 13.5, fontWeight: '600', color: colors.text},
+  count: {minWidth: 22, height: 20, paddingHorizontal: 6, borderRadius: 10, alignItems: 'center', justifyContent: 'center',
+    backgroundColor: colors.tag},
+  countText: {fontSize: 11.5, lineHeight: 14, fontWeight: '600', color: colors.tagText, fontVariant: ['tabular-nums']},
+  laneBody: {padding: 10, gap: 8},
+  nothing: {height: 64, alignItems: 'center', justifyContent: 'center', borderRadius: 10, borderWidth: 1, borderColor: colors.hairline},
+  nothingText: {fontSize: 12.5, color: colors.muted},
+  card: {backgroundColor: colors.raised, borderWidth: 1, borderColor: colors.hairline, borderRadius: 10,
+    paddingHorizontal: 13, paddingTop: 11, paddingBottom: 10, gap: 8,
+    shadowColor: colors.shadow, shadowOpacity: 0.05, shadowRadius: 2, shadowOffset: {width: 0, height: 1}},
+  cardHovered: {borderColor: colors.faceBorder, shadowOpacity: 0.12, shadowRadius: 8, shadowOffset: {width: 0, height: 3}},
   title: {fontSize: 14, lineHeight: 19, fontWeight: '500', color: colors.text},
-  line: {flexDirection: 'row', alignItems: 'center', gap: 7, minHeight: 18},
+  line: {flexDirection: 'row', alignItems: 'center', gap: 7, minHeight: 20},
+  lineIcon: {width: 18, height: 18, alignItems: 'center', justifyContent: 'center'},
+  foot: {paddingTop: 8, borderTopWidth: 1, borderColor: colors.hairline},
   who: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.secondary},
   where: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.muted},
   changes: {fontVariant: ['tabular-nums']},
