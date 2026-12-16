@@ -126,9 +126,10 @@ export function taskNeedsYou(task: Pick<Task, 'status'>): boolean {
   return task.status === 'waiting';
 }
 
-/** Whether a channel waits on the person: its lead asked, its run stopped, or one of its tasks waits. */
-export function needsYou(channel: Pick<Channel, 'waiting'>, tasks: Task[] | undefined): boolean {
-  return !!channel.waiting || !!tasks?.some(taskNeedsYou);
+/** Whether a channel waits on the person: its lead asked, its run stopped, one of its tasks waits, or an agent asks
+ * before it uses a tool. */
+export function needsYou(channel: Pick<Channel, 'waiting' | 'asking'>, tasks: Task[] | undefined): boolean {
+  return !!channel.waiting || !!channel.asking || !!tasks?.some(taskNeedsYou);
 }
 
 /**

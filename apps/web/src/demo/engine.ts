@@ -162,7 +162,7 @@ export class Engine {
       : null;
     return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, extraFolders: item.extraFolders, model: item.model, worktree: item.worktree,
       working: item.working, queued: item.queue.flatMap(waiting => (waiting.id ? [waiting.id] : [])), sent: [], read: [],
-      sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
+      sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, asking: null, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
       notes: item.notes, pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, archived: item.archived, createdAt: item.createdAt};
   }
 
@@ -204,7 +204,7 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], archived: false, createdAt,
+    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, asking: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], archived: false, createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
@@ -963,6 +963,8 @@ export class Engine {
         else this.start(kept, runId, body);
         return message;
       }
+      // No agent of the demo asks before it uses a tool.
+      case 'channels.allow': return null;
       case 'send.now': {
         // The run under way ends where it is, and the next starts on what waits.
         const kept = this.find((params as Methods['send.now']['params']).channelId);

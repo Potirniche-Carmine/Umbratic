@@ -45,6 +45,8 @@ test('a channel needs the person when its lead asked or one of its tasks waits, 
   assert.equal(needsYou(channel('a'), [task('1'), task('2', {status: 'done'})]), false);
   assert.equal(needsYou(channel('a'), [task('1', {status: 'waiting'})]), true);
   assert.equal(needsYou(channel('a', {waiting: 'stopped'}), []), true);
+  // An agent that asks before it uses a tool waits on the person too.
+  assert.equal(needsYou(channel('a', {asking: {id: 'r-1', agent: 'Worker 1', tool: 'Bash', detail: 'make'}}), []), true);
   const list = [channel('a'), channel('b'), channel('c', {waiting: 'stopped'})];
   const shown = withWaitingTasks(list, {b: [task('1', {status: 'waiting'})], c: [task('1', {status: 'waiting'})]});
   assert.deepEqual(shown.map(item => item.waiting), [null, 'question', 'stopped']);

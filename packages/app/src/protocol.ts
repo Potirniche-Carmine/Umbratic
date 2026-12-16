@@ -106,6 +106,18 @@ export type LocalModel = {
   inUse: boolean;
 };
 
+/** What an agent's CLI asks the person before it goes on: whether it may use a tool. Its turn waits for the answer. */
+export type Asking = {
+  /** Names the question to `channels.allow`. */
+  id: string;
+  /** Who asks, by name: "Claude Opus 5.5", "Worker 1". */
+  agent: string;
+  /** The tool, as its CLI names it: "Write", "Bash". */
+  tool: string;
+  /** What it would do with it, in a line: the file, the command. Empty when the CLI does not say. */
+  detail: string;
+};
+
 /** The local models and whether this computer can run them. The `local` event sends it whenever it changes. */
 export type LocalModels = {
   support: LocalSupport;
@@ -408,6 +420,8 @@ export type Channel = {
   waiting: 'question' | 'stopped' | null;
   /** The line of the lead's reply that asks, while `waiting` is a question. */
   question: string | null;
+  /** What an agent's CLI asks before it goes on, the oldest of what is asked: `channels.allow` answers it. */
+  asking: Asking | null;
   /** When the lead last replied to the person, in milliseconds since 1970. */
   repliedAt: number | null;
   /** Live context usage of the lead's CLI session, kept in memory. */
@@ -873,6 +887,8 @@ export type Methods = {
   'send': {params: {channelId: string; body: string; images?: ImageAttachment[]; threadId?: string; queue?: boolean}; result: Message};
   /** The person's messages that wait for the lead's next turn go to it now. */
   'send.now': {params: {channelId: string}; result: null};
+  /** The person's answer to what an agent's CLI asks (`Channel.asking`): it may use the tool, or it goes on without. */
+  'channels.allow': {params: {channelId: string; id: string; allow: boolean}; result: null};
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
   'images.read': {params: {path: string}; result: string};
   'tasks.apply': {params: {channelId: string; taskId: string}; result: Task};

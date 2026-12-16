@@ -86,6 +86,7 @@ async fn turn(paths: &Paths, data: &Path, model: &str, folder: &Path, session: O
         live: None,
         teammates: false,
         apart: false,
+        asks: false,
         sandbox: Some(Bounds { data, internet: false }),
     };
     providers::run(paths, turn, |heard| match heard {

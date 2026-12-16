@@ -1,3 +1,4 @@
+import {askLine} from './asking';
 import type {Channel, Message, Task, TaskStatus} from './protocol';
 import {automationRun} from './schedules';
 
@@ -16,12 +17,13 @@ function clip(text: string): string {
 }
 
 /**
- * Turns what the engine says into system notifications, each one once: a lead's question to the person, a task that
+ * Turns what the engine says into system notifications, each one once: a lead's question to the person, what an agent
+ * asks before it uses a tool, a task that
  * waits, is done or failed, and what an automation posts. An archived chat's question says nothing. What a snapshot or the Board already shows is taken as
  * known and says nothing. `quiet(channelId)` is true while the person is looking at that channel.
  */
 export function createNotifier(send: (notice: Notice) => void, quiet: (channelId: string) => boolean) {
-  const channels = new Map<string, Pick<Channel, 'name' | 'waiting' | 'repliedAt'>>();
+  const channels = new Map<string, Pick<Channel, 'name' | 'waiting' | 'repliedAt' | 'asking'>>();
   const tasks = new Map<string, TaskStatus>();
   const sent = new Set<string>();
   const taskKey = (task: Pick<Task, 'channelId' | 'id'>) => `${task.channelId}/${task.id}`;
@@ -46,6 +48,9 @@ export function createNotifier(send: (notice: Notice) => void, quiet: (channelId
     channel(next: Channel) {
       const before = channels.get(next.id);
       channels.set(next.id, next);
+      if (before && !next.archived && next.asking && before.asking?.id !== next.asking.id) {
+        tell(`asking/${next.id}/${next.asking.id}`, {title: next.name, body: clip(askLine(next.asking)), channelId: next.id});
+      }
       if (!before || next.archived || next.waiting !== 'question' || before.waiting === 'question') return;
       tell(`question/${next.id}/${next.repliedAt ?? ''}`, {title: next.name, body: clip(next.question ?? ''), channelId: next.id});
     },

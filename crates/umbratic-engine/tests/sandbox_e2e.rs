@@ -82,6 +82,7 @@ impl Run<'_> {
             live: None,
             teammates: false,
             apart: false,
+            asks: false,
             sandbox: Some(Bounds { data: self.data, internet: self.internet }),
         };
         let started = Instant::now();

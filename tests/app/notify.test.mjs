@@ -93,3 +93,18 @@ test("an archived chat's question is not told", () => {
   notifier.channel(channel('web', {kind: 'dm', archived: true, waiting: 'question', question: 'Which one?', repliedAt: 5}));
   assert.deepEqual(sent, []);
 });
+
+test('what an agent asks before it uses a tool is told once, and again for the next thing it asks', () => {
+  const {sent, notifier} = setup();
+  const asking = {id: 'r-1', agent: 'Worker 2', tool: 'Bash', detail: 'git push --force'};
+  notifier.channel(channel('web', {working: true, asking}));
+  notifier.channel(channel('web', {working: true, asking, unread: 1}));
+  assert.deepEqual(sent, [{title: 'web', body: 'Worker 2 asks to use Bash: git push --force', channelId: 'web'}]);
+  notifier.channel(channel('web', {working: true}));
+  notifier.channel(channel('web', {working: true, asking: {...asking, id: 'r-2', tool: 'Write', detail: ''}}));
+  assert.equal(sent[1].body, 'Worker 2 asks to use Write');
+  // The channel the person is looking at shows it over the message box, and says nothing more.
+  const looking = setup('web');
+  looking.notifier.channel(channel('web', {working: true, asking}));
+  assert.deepEqual(looking.sent, []);
+});

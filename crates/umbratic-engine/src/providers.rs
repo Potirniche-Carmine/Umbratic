@@ -1169,6 +1169,61 @@ pub enum Heard {
     Usage(TurnUsage),
     /// An answer of a turn that goes on after it (`Turn::apart`): told as it was given, and no part of the reply.
     Said(String),
+    /// The CLI asks the person whether it may use a tool, and waits for the answer (`Turn::asks`).
+    Asks(Asked),
+    /// The CLI asks that no longer: the question of this id is over, unanswered.
+    Unasked(String),
+}
+
+/// A CLI's question to the person whether it may use a tool. Its turn waits until it is answered; one left
+/// unanswered is over when its turn is.
+pub struct Asked {
+    /// What the CLI calls the question.
+    pub id: String,
+    /// The tool as the CLI names it to a person: "Write", "Bash".
+    pub tool: String,
+    /// What it would do with it, in a line: the file, the command.
+    pub detail: String,
+    /// What the tool was given, which an answer of yes hands back as it is.
+    input: Value,
+    to: mpsc::WeakUnboundedSender<String>,
+}
+
+impl Asked {
+    /// Claude Code's question, as it writes it to the host that answers for the person.
+    fn read(event: &Value, to: mpsc::WeakUnboundedSender<String>) -> Option<Asked> {
+        let request = &event["request"];
+        if request["subtype"] != "can_use_tool" {
+            return None;
+        }
+        let name = request["tool_name"].as_str()?;
+        let input = request["input"].clone();
+        let detail = match name {
+            "Bash" | "PowerShell" => text_of(&input["command"]),
+            _ => claude_given(name, &input),
+        };
+        Some(Asked {
+            id: event["request_id"].as_str()?.to_owned(),
+            tool: text_of(&request["display_name"]).unwrap_or_else(|| name.to_owned()),
+            detail: clip(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default(), 300),
+            input,
+            to,
+        })
+    }
+
+    /// Tells the CLI the person's answer. False when its turn is over.
+    pub fn answer(self, allow: bool) -> bool {
+        let said = if allow { json!({"behavior": "allow", "updatedInput": self.input}) } else { json!({"behavior": "deny", "message": "The person did not allow it."}) };
+        let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": self.id, "response": said}});
+        self.to.upgrade().is_some_and(|to| to.send(format!("{line}\n")).is_ok())
+    }
+}
+
+/// Whether a turn's CLI asks the person before it uses a tool that needs a yes, instead of going without it: Claude
+/// Code on Auto, where the engine shows the question (`Turn::asks`). On Read nothing that needs a yes is done, a lead
+/// is allowed its tools by rule, and Full access asks nothing.
+fn asks_person(turn: &Turn) -> bool {
+    turn.asks && turn.provider == ProviderId::Claude && turn.access == Access::Auto && !turn.bridge.is_some_and(|bridge| bridge.lead)
 }
 
 /// One thing an agent did in a turn: something it wrote on the way, a tool it used, what a command printed.
@@ -1546,6 +1601,9 @@ pub struct Turn<'a> {
     /// What an OpenCode turn's sandbox, and the folders OpenCode keeps for local models, are made from (`sandbox.rs`).
     /// None runs it without either.
     pub sandbox: Option<crate::sandbox::Bounds<'a>>,
+    /// Whether what the CLI asks the person is told (`Heard::Asks`) and waited for. Without it, what would need a yes
+    /// is not done. Claude Code on Auto asks.
+    pub asks: bool,
 }
 
 /// What the person writes to a turn while it runs. Claude Code reads it at the next step of its turn, or as a turn
@@ -1709,7 +1767,11 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             // A lead reads and runs only what needs no yes, edits nothing, and uses Umbratic's tools to hand out work:
             // plan mode is not documented to let a tool like those through, and `dontAsk` with an allow rule is.
             let lead = turn.bridge.is_some_and(|bridge| bridge.lead);
-            add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--permission-mode"]);
+            let asks = asks_person(turn);
+            add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts"]);
+            // Asked over its own stream, on which the answer is written back.
+            add(if asks { &["host", "--permission-prompt-tool", "stdio"] } else { &["none"] });
+            add(&["--permission-mode"]);
             add(&[match turn.access {
                 _ if lead => "dontAsk",
                 Access::Read => "plan",
@@ -1717,7 +1779,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 Access::Full => "bypassPermissions",
             }]);
             // A turn that is written to as it runs reads messages one a line, and says each one it has read.
-            let streamed = turn.live.is_some() || !turn.images.is_empty();
+            let streamed = turn.live.is_some() || !turn.images.is_empty() || asks;
             if streamed {
                 add(&["--input-format", "stream-json"]);
             }
@@ -3619,16 +3681,28 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     // A turn that is written to as it runs keeps reading until it is written to no more.
     let live = turn.live.filter(|_| Steering::takes(turn.provider));
     let mut written = live.map(Steering::open);
+    // A CLI that asks the person reads the answers too, until it has answered itself.
+    let asks = asks_person(&turn);
+    let (answers_to, mut answers) = mpsc::unbounded_channel::<String>();
+    let mut answers_to = asks.then_some(answers_to);
     let stdin_task = match (child.stdin.take(), stdin_payload) {
         (Some(mut stdin), Some(payload)) => Some(tokio::spawn(async move {
             let mut reading = stdin.write_all(payload.as_bytes()).await.is_ok();
+            let mut answered = true;
             while reading {
-                let Some(line) = (match written.as_mut() {
-                    Some(written) => written.recv().await,
-                    None => None,
-                }) else {
-                    break;
+                let line = tokio::select! {
+                    line = async { written.as_mut().expect("checked").recv().await }, if written.is_some() => line,
+                    line = answers.recv(), if answered => {
+                        // No more answers: one that is written to still reads what the person writes.
+                        if line.is_none() && written.is_some() {
+                            answered = false;
+                            continue;
+                        }
+                        line
+                    }
+                    else => None,
                 };
+                let Some(line) = line else { break };
                 reading = stdin.write_all(line.as_bytes()).await.is_ok() && stdin.flush().await.is_ok();
             }
             let _ = stdin.shutdown().await;
@@ -3667,6 +3741,31 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         let Ok(event) = serde_json::from_slice::<Value>(trimmed) else { continue };
         if live.is_some_and(|live| live.hears(&event)) {
             continue;
+        }
+        if asks {
+            match event["type"].as_str() {
+                Some("control_request") => {
+                    let Some(to) = &answers_to else { continue };
+                    match Asked::read(&event, to.downgrade()) {
+                        Some(asked) => heard(Heard::Asks(asked)),
+                        // A question of another kind is one Umbratic has no answer to, and says so: the CLI does not wait.
+                        None => {
+                            let refused = json!({"type": "control_response", "response": {"subtype": "error", "request_id": event["request_id"], "error": "Umbratic does not answer this."}});
+                            let _ = to.send(format!("{refused}\n"));
+                        }
+                    }
+                    continue;
+                }
+                Some("control_cancel_request") => {
+                    if let Some(id) = event["request_id"].as_str() {
+                        heard(Heard::Unasked(id.to_owned()));
+                    }
+                    continue;
+                }
+                // One that is not written to as it runs has answered: it reads no more, and ends.
+                Some("result") if live.is_none() => answers_to = None,
+                _ => {}
+            }
         }
         if let Some(doing) = read(turn.provider, &event, &mut progress).map(gist) {
             if last_doing.as_deref() != Some(doing.as_str()) {
@@ -3715,6 +3814,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     if let Some(live) = live {
         live.close();
     }
+    drop(answers_to);
     if let Some(task) = stdin_task {
         let _ = task.await;
     }
@@ -3772,7 +3872,7 @@ pub async fn compact(
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false, sandbox: None };
+            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false, asks: false, sandbox: None };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -3895,7 +3995,7 @@ pub async fn compact(
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false, sandbox };
+            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false, asks: false, sandbox };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -4863,6 +4963,93 @@ pub(crate) mod tests {
     }
 
     /// Each tool step says what kind of thing it did, from what its CLI calls the tool.
+    /// What Claude Code asks its host is read as a question to the person, and answered on the line it reads.
+    #[test]
+    fn a_question_is_read_and_answered() {
+        let (to, mut written) = mpsc::unbounded_channel::<String>();
+        let ask = |id: &str, tool: &str, input: Value| {
+            json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": tool, "input": input, "description": "what it is for", "tool_use_id": "toolu_1"}})
+        };
+        let write = Asked::read(&ask("r-1", "Write", json!({"file_path": "/work/hello.txt", "content": "hi"})), to.downgrade()).unwrap();
+        assert_eq!((write.id.as_str(), write.tool.as_str(), write.detail.as_str()), ("r-1", "Write", "/work/hello.txt"));
+        let bash = Asked::read(&ask("r-2", "Bash", json!({"command": "git push --force", "description": "Push"})), to.downgrade()).unwrap();
+        assert_eq!(bash.detail, "git push --force");
+        let other = Asked::read(&ask("r-3", "mcp__notes__add", json!({})), to.downgrade()).unwrap();
+        assert_eq!((other.tool.as_str(), other.detail.as_str()), ("mcp__notes__add", "what it is for"));
+        assert!(Asked::read(&json!({"type": "control_request", "request_id": "r-4", "request": {"subtype": "hook_callback"}}), to.downgrade()).is_none());
+
+        // A yes hands the tool what it was given; a no says who refused.
+        assert!(write.answer(true));
+        let allowed: Value = serde_json::from_str(&written.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            allowed,
+            json!({"type": "control_response", "response": {"subtype": "success", "request_id": "r-1", "response": {"behavior": "allow", "updatedInput": {"file_path": "/work/hello.txt", "content": "hi"}}}})
+        );
+        assert!(bash.answer(false));
+        let refused = written.try_recv().unwrap();
+        assert!(refused.ends_with('\n') && refused.contains(r#""behavior":"deny""#) && refused.contains(r#""request_id":"r-2""#), "{refused}");
+        // Once its turn reads no more, there is no one to answer.
+        drop(to);
+        assert!(!other.answer(true));
+    }
+
+    /// A turn that is not written to as it runs still reads the answer to what it asks, and reads no more once it
+    /// has answered: its CLI, which ends when it is written to no more, ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_turn_waits_for_the_answer_and_then_ends() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stand_in = r#"#!/bin/sh
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s-1"}'
+printf '%s\n' '{"type":"control_request","request_id":"r-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"make install"}}}'
+IFS= read -r answer
+case "$answer" in *'"behavior":"allow"'*) said=Installed. ;; *) said=Refused. ;; esac
+printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$said"
+printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"s-1"}\n' "$said"
+cat > /dev/null
+"#;
+        std::fs::write(dir.path().join("claude"), stand_in).unwrap();
+        std::fs::set_permissions(dir.path().join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = Paths::within(vec![dir.path().to_owned()]);
+        for (allow, said) in [(true, "Installed."), (false, "Refused.")] {
+            let turn = Turn {
+                provider: ProviderId::Claude,
+                model: "m",
+                effort: DEFAULT,
+                fast: false,
+                access: Access::Auto,
+                folder: dir.path(),
+                extra_folders: &[],
+                session: None,
+                prompt: "Install it.",
+                system: None,
+                images: &[],
+                browser: None,
+                browser_mcp_config: None,
+                bridge: None,
+                live: None,
+                teammates: false,
+                apart: false,
+                asks: true,
+                sandbox: None,
+            };
+            let mut asked = Vec::new();
+            let reply = tokio::time::timeout(Duration::from_secs(20), run(&paths, turn, |heard| {
+                if let Heard::Asks(question) = heard {
+                    asked.push((question.tool.clone(), question.detail.clone()));
+                    assert!(question.answer(allow));
+                }
+            }))
+            .await
+            .expect("the turn ends once it has answered")
+            .unwrap();
+            assert_eq!(reply.text, said);
+            assert_eq!(asked, [("Bash".to_owned(), "make install".to_owned())]);
+        }
+    }
+
     #[test]
     fn tool_steps_say_what_they_did() {
         use StepAct::{Agent, Edit, Other, Read, Run, Search, Web};
@@ -5669,6 +5856,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            asks: false,
             sandbox: None,
         };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
@@ -5719,6 +5907,17 @@ pub(crate) mod tests {
         assert!(goal(ProviderId::Claude).is_some() && goal(ProviderId::Grok).is_some());
         assert!(goal(ProviderId::Codex).is_none() && goal(ProviderId::Antigravity).is_none() && goal(ProviderId::OpenCode).is_none());
         // A lead with teammates runs without Claude Code's own sub-agents, and the other CLIs as they are.
+        // Claude Code asks the person on Auto, where the turn's questions are shown: over its own stream, which it
+        // then reads from. On Read, on Full access and as a lead it asks nothing.
+        let asking = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead }), ..turn(ProviderId::Claude, access, None) };
+        assert_eq!(
+            line(asking(Access::Auto, false)),
+            "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode auto --input-format stream-json --model m"
+        );
+        assert!(line(asking(Access::Read, false)).contains("--permission-prompts none --permission-mode plan --model"));
+        assert!(line(asking(Access::Full, false)).contains("--permission-prompts none --permission-mode bypassPermissions --model"));
+        assert!(line(asking(Access::Auto, true)).contains("--permission-prompts none --permission-mode dontAsk --model"));
+        assert_eq!(line(Turn { asks: true, ..turn(ProviderId::Codex, Access::Auto, None) }), line(turn(ProviderId::Codex, Access::Auto, None)));
         let leading = |provider| Turn { teammates: true, ..turn(provider, Access::Auto, None) };
         assert_eq!(
             line(leading(ProviderId::Claude)),
@@ -5768,6 +5967,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            asks: false,
             sandbox: None,
         };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
@@ -5821,6 +6021,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            asks: false,
             sandbox: None,
         };
         let (arguments, stdin) = arguments(&turn).unwrap();
@@ -6040,6 +6241,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            asks: false,
             sandbox: None,
         })
         .unwrap()
@@ -6064,6 +6266,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            asks: false,
             sandbox: None,
         })
         .unwrap()
@@ -6116,6 +6319,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            asks: false,
             sandbox: None,
         })
         .unwrap()
@@ -6142,6 +6346,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            asks: false,
             sandbox: None,
         })
         .unwrap()
@@ -6183,6 +6388,7 @@ pub(crate) mod tests {
                 teammates: true,
                 system: None,
                 apart: false,
+                asks: false,
                 sandbox: None,
             })
             .unwrap()
@@ -6237,6 +6443,7 @@ pub(crate) mod tests {
                 teammates: false,
                 system: None,
                 apart: false,
+                asks: false,
                 sandbox: None,
             })
             .unwrap()
@@ -6322,6 +6529,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            asks: false,
             sandbox: None,
         };
 
@@ -6475,6 +6683,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            asks: false,
             sandbox: None,
         };
         let line = |turn: &Turn, v1| opencode_arguments(turn, v1).join(" ");

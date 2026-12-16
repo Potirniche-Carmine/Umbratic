@@ -163,6 +163,7 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.unread === b.unread
     && a.waiting === b.waiting
     && a.question === b.question
+    && a.asking?.id === b.asking?.id
     && a.repliedAt === b.repliedAt
     && a.createdAt === b.createdAt
     && a.notes === b.notes
@@ -689,6 +690,8 @@ export function useEngine(props: EngineProps | undefined) {
         });
       }, fail);
     },
+    /** Answers what an agent's CLI asks before it uses a tool. */
+    allow(channelId: string, id: string, allow: boolean) { call('channels.allow', {channelId, id, allow}).catch(fail); },
     /** Hands the messages that wait for the lead's next turn to it now. */
     sendNow(channelId?: string) {
       const id = channelId ?? openRef.current;

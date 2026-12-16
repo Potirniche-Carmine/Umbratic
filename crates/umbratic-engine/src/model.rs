@@ -589,6 +589,20 @@ pub enum ChannelKind {
     Dm,
 }
 
+/// What an agent's CLI asks the person before it goes on: whether it may use a tool. Its turn waits for the answer.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asking {
+    /// Names the question to `channels.allow`.
+    pub id: String,
+    /// Who asks, by name: "Claude Opus 5.5", "Worker 1".
+    pub agent: String,
+    /// The tool, as its CLI names it: "Write", "Bash".
+    pub tool: String,
+    /// What it would do with it, in a line: the file, the command. Empty when the CLI does not say.
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
@@ -620,6 +634,8 @@ pub struct Channel {
     pub waiting: Option<Waiting>,
     /// The line of the lead's reply that asks, while `waiting` is a question.
     pub question: Option<String>,
+    /// What an agent's CLI asks before it goes on, the oldest of what is asked: `channels.allow` answers it.
+    pub asking: Option<Asking>,
     /// When the lead last replied to the person, in milliseconds since 1970.
     pub replied_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

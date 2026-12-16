@@ -28,7 +28,7 @@ use crate::automations::{self, Schedule};
 use crate::finder;
 use crate::handoff;
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView, Found,
+    agents, Access, Activity, Agent, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView, Found,
     GitState,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
     Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, AUTOMATION, DEFAULT, LEAD,
@@ -222,6 +222,9 @@ pub struct Engine {
     runs: Mutex<HashMap<String, Run>>,
     /// The worker of each task at work.
     workers: Mutex<HashMap<TaskKey, Worker>>,
+    /// What the agents' CLIs ask the person before they go on, by channel, oldest first: who asks, by handle and by
+    /// name, and the question.
+    asks: Mutex<HashMap<String, Vec<(String, String, providers::Asked)>>>,
     /// What a channel's lead reads in its next turn, of what happened while it was not at work.
     later: Mutex<HashMap<String, Vec<String>>>,
     /// What a writing task's folder held when it started, for its review, when the folder is not a git repository.
@@ -376,6 +379,8 @@ struct Pending {
     sent: Vec<String>,
     read: Vec<String>,
     send_now: bool,
+    /// What an agent's CLI asks the person, the oldest of what is asked.
+    asking: Option<Asking>,
 }
 
 struct Run {
@@ -628,6 +633,7 @@ impl Engine {
             step_watchers: Arc::new(Mutex::default()),
             runs: Mutex::default(),
             workers: Mutex::default(),
+            asks: Mutex::default(),
             later: Mutex::default(),
             baselines: Mutex::default(),
             activity: Mutex::default(),
@@ -990,6 +996,7 @@ impl Engine {
             // A lead paused at a usage limit goes on by itself: it waits on no one.
             waiting: stored.waiting.filter(|_| stored.paused_until.is_none()),
             question: stored.question.clone().filter(|_| stored.waiting == Some(Waiting::Question) && stored.paused_until.is_none()),
+            asking: pending.asking,
             replied_at: stored.replied_at,
             context,
             landing: stored.landing.clone(),
@@ -1011,15 +1018,62 @@ impl Engine {
 
     /// What became of the person's messages written while each channel's lead worked, in the run under way.
     fn pending(&self) -> HashMap<String, Pending> {
-        held(&self.runs)
+        let mut pending: HashMap<String, Pending> = held(&self.runs)
             .iter()
             .map(|(id, run)| {
                 let queued: Vec<String> = run.waiting.iter().filter_map(|item| item.message.clone()).collect();
                 let (sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
                 let send_now = !queued.is_empty() && (run.live.is_some() || run.resumes);
-                (id.clone(), Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now })
+                (id.clone(), Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None })
             })
-            .collect()
+            .collect();
+        for (id, asks) in held(&self.asks).iter() {
+            pending.entry(id.clone()).or_default().asking =
+                asks.first().map(|(_, agent, asked)| Asking { id: asked.id.clone(), agent: agent.clone(), tool: asked.tool.clone(), detail: asked.detail.clone() });
+        }
+        pending
+    }
+
+    /// A CLI asks the person whether it may use a tool: shown over the message box until it is answered.
+    fn asks_person(&self, channel_id: &str, agent: &Agent, asked: providers::Asked) {
+        held(&self.asks).entry(channel_id.to_owned()).or_default().push((agent.handle.clone(), agent.name.clone(), asked));
+        self.changed_channel(channel_id);
+    }
+
+    /// What an agent's CLI asked is over, unanswered: the question of this id, or with none all of the agent's,
+    /// whose turn ended.
+    fn unasked(&self, channel_id: &str, handle: &str, id: Option<&str>) {
+        let gone = {
+            let mut asks = held(&self.asks);
+            let Some(of_channel) = asks.get_mut(channel_id) else { return };
+            let before = of_channel.len();
+            of_channel.retain(|(asker, _, asked)| asker != handle || id.is_some_and(|id| asked.id != id));
+            let gone = of_channel.len() < before;
+            if of_channel.is_empty() {
+                asks.remove(channel_id);
+            }
+            gone
+        };
+        if gone {
+            self.changed_channel(channel_id);
+        }
+    }
+
+    /// The person's answer to what a CLI asked. One that is asked no longer is answered already, or its turn is over.
+    fn allow(&self, channel_id: &str, id: &str, allow: bool) {
+        let asked = {
+            let mut asks = held(&self.asks);
+            let Some(of_channel) = asks.get_mut(channel_id) else { return };
+            let asked = of_channel.iter().position(|(_, _, asked)| asked.id == id).map(|at| of_channel.remove(at).2);
+            if of_channel.is_empty() {
+                asks.remove(channel_id);
+            }
+            asked
+        };
+        if let Some(asked) = asked {
+            asked.answer(allow);
+            self.changed_channel(channel_id);
+        }
     }
 
     fn single_channel(&self, id: &str) -> Answer<Channel> {
@@ -1731,6 +1785,10 @@ impl Engine {
             }
             "send.now" => {
                 self.send_now(&given::<String>(params, "channelId")?)?;
+                Ok(Value::Null)
+            }
+            "channels.allow" => {
+                self.allow(&given::<String>(params, "channelId")?, &given::<String>(params, "id")?, given::<bool>(params, "allow")?);
                 Ok(Value::Null)
             }
             "images.read" => answer(self.store.read_image(&given::<String>(params, "path")?)?),
@@ -3993,6 +4051,7 @@ impl Engine {
             teammates: false,
             system: None,
             apart: false,
+            asks: true,
             sandbox: Some(self.bounds(context)),
         };
         let never = Notify::new();
@@ -4553,6 +4612,7 @@ impl Engine {
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
         let _working = Working::start(self, &context.channel_id, &agent.handle);
+        let _asking = Asks { engine: self, channel_id: &context.channel_id, handle: &agent.handle };
         // The lead's CLI may read what the person writes while this turn runs.
         let live = Steering::takes(agent.provider).then(|| Live::start(self, context));
         let steering = live.as_ref().map(|live| live.steering.as_ref());
@@ -4653,6 +4713,7 @@ impl Engine {
                 system,
                 // A DM reads as its CLI does in its own app: each answer where it was given.
                 apart: context.direct,
+                asks: true,
                 sandbox: Some(self.bounds(context)),
             };
             let heard = |heard| match heard {
@@ -4675,6 +4736,8 @@ impl Engine {
                         after.store(message.seq, Ordering::Relaxed);
                     }
                 }
+                Heard::Asks(asked) => self.asks_person(&context.channel_id, agent, asked),
+                Heard::Unasked(id) => self.unasked(&context.channel_id, &agent.handle, Some(&id)),
             };
             providers::run(self.paths(), turn, heard).await
         };
@@ -5220,6 +5283,7 @@ impl Engine {
     async fn agent_turn(self: &Arc<Self>, channel_id: &str, run_id: &str, agent: &Agent, turn: Turn<'_>, cancel: &Notify) -> Answer<providers::Reply> {
         let after = self.store.newest(channel_id).unwrap_or(0);
         let told = AtomicBool::new(false);
+        let _asking = Asks { engine: self, channel_id, handle: &agent.handle };
         let reply = tokio::select! {
             biased;
             _ = cancel.notified() => Err("Stopped before finishing.".to_owned()),
@@ -5237,6 +5301,8 @@ impl Engine {
                     self.limits(agent.provider, limits, false);
                 }
                 Heard::Usage(_) | Heard::Said(_) => {}
+                Heard::Asks(asked) => self.asks_person(channel_id, agent, asked),
+                Heard::Unasked(id) => self.unasked(channel_id, &agent.handle, Some(&id)),
             }) => outcome,
         };
         // A CLI that did not say its limits as the turn went is asked for them.
@@ -5352,6 +5418,7 @@ impl Engine {
             teammates: false,
             system: None,
             apart: false,
+            asks: true,
             sandbox: Some(self.bounds(&context)),
         };
         if !held(&self.runs).contains_key(&context.channel_id) {
@@ -5561,6 +5628,19 @@ struct Working<'a> {
     engine: &'a Engine,
     channel_id: &'a str,
     handle: &'a str,
+}
+
+/// What an agent's CLI asks the person in a turn, asked no longer once the turn is over, however it ends.
+struct Asks<'a> {
+    engine: &'a Engine,
+    channel_id: &'a str,
+    handle: &'a str,
+}
+
+impl Drop for Asks<'_> {
+    fn drop(&mut self) {
+        self.engine.unasked(self.channel_id, self.handle, None);
+    }
 }
 
 impl<'a> Working<'a> {

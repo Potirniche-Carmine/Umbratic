@@ -4,6 +4,7 @@ import Svg, {Circle} from 'react-native-svg';
 import {nextWaiting, sidebarOrder} from './attention';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle} from './Composer';
+import {AskRow} from './AskRow';
 import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
@@ -508,6 +509,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }, [actions, channelId]);
   // Kept while the chat is the same, so the composer is not drawn again for it.
   const gitRow = useMemo(() => (channel ? <GitActions channel={channel} load={actions.gitState} onSend={send} /> : null), [channel, actions, send]);
+  // What an agent asks before it uses a tool takes the git buttons' place: those show only while nothing runs.
+  const asking = channel?.asking ?? null;
+  const askRow = useMemo(() => (asking && channelId ? <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} /> : null), [asking, channelId, actions]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);
@@ -682,7 +686,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           access={snapshot.team.access} onAccess={onAccess}
           onSend={send} onStop={stop} onHeld={setComposerHeld}
           queued={channel.queued.length} onSendNow={channel.sendNow ? sendNow : undefined}
-          above={gitRow}
+          above={askRow ?? gitRow}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
