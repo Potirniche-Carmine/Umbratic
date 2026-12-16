@@ -1994,6 +1994,16 @@ impl Store {
             .unwrap_or(0))
     }
 
+    /// The words of the first message `sender` wrote in a channel, None before one.
+    pub fn first_body(&self, channel_id: &str, sender: &str) -> Result<Option<String>> {
+        self.read_lock()
+            .prepare_cached("select body from messages where channel_id = ?1 and main = 1 and sender = ?2 order by seq limit 1")
+            .map_err(failed)?
+            .query_row(params![channel_id, sender], |row| row.get(0))
+            .optional()
+            .map_err(failed)
+    }
+
     /// Commits a drained batch of queued `PendingStep`s in a single SQLite transaction and delivers each caller's
     /// persisted `Step` (with exact rowid) via its condvar slot.
     fn commit_pending_steps(&self, batch: Vec<PendingStep>) {

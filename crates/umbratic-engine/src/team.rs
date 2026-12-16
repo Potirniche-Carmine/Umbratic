@@ -278,6 +278,12 @@ pub fn reviewer_brief(folder: &str, extra_folders: &[String]) -> String {
     )
 }
 
+/// How a DM's agent is told to name its chat.
+pub const NAME_CHAT: &str = "As soon as you have understood the first request, call `umbratic_name_chat` once with a title for this chat: \
+     two to six words saying what it is about, as a person would label it, in the language of the request, \
+     without quotes or a full stop, and not a copy of its first sentence. The person sees it in their list of chats: \
+     say nothing about it in your reply.";
+
 /// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
 pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str]) -> String {
     let providers_note = if connected_providers.is_empty() {
@@ -294,7 +300,8 @@ pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str]) ->
          Do not write `@worker-1` style delegations in plain text.\n\n\
          When asked to delegate, run parallel subtasks, or use another CLI or model, call the built-in MCP tool \
          `umbratic_spawn_agents` (`provider`, optional `model`, `prompt`, optional `read_only`, optional `label`). \
-         {providers_note} Spawned subagents work at the same time in this same folder, so give them parts that do not touch the same files."
+         {providers_note} Spawned subagents work at the same time in this same folder, so give them parts that do not touch the same files.\n\n\
+         {NAME_CHAT}"
     )
 }
 
@@ -920,6 +927,10 @@ mod tests {
         assert!(direct.contains("umbratic_list_providers"));
         assert!(direct.contains("claude, grok"));
         assert!(direct.contains("in this same folder"));
+        // A DM's agent names its chat; a channel's lead, whose channel the person named, is not told to.
+        assert!(direct.ends_with(NAME_CHAT) && NAME_CHAT.contains("umbratic_name_chat"));
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], notes: "", open_tasks: &[], recent: "", skills: &[], offline: &[] });
+        assert!(!lead.contains("umbratic_name_chat"));
 
         let ro = subagent_brief("subagent-1", "/work/project", true);
         assert!(ro.contains("without making edits"));

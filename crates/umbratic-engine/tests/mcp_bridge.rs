@@ -69,12 +69,14 @@ case "$prompt" in
     printf 'UMBRATIC_BRIDGE_PORT=%s\nUMBRATIC_BRIDGE_TOKEN=%s\n' \
       "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" \
       > "$UMBRATIC_STAND_IN/bridge.env"
-    printf '%s\n%s\n%s\n%s\n%s\n' \
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
       '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"claude-standin","version":"1.0"}}}' \
       '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
       '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
       '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"umbratic_list_providers","arguments":{}}}' \
       '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"umbratic_spawn_agents","arguments":{"agents":[{"provider":"grok","label":"Grok worker","prompt":"Create grok_note.txt"},{"provider":"codex","label":"Codex worker","prompt":"Create codex_note.txt"},{"provider":"claude","read_only":true,"label":"Reader","prompt":"Inspect the workspace read-only"}]}}}' \
+      '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"umbratic_name_chat","arguments":{"title":"  \"Cross-CLI   subagents.\"\nThree of them."}}}' \
+      '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"umbratic_name_chat","arguments":{"title":"Something else"}}}' \
       | "$UMBRATIC_BRIDGE_BIN" --mcp-bridge > "$UMBRATIC_STAND_IN/mcp_replies.jsonl"
     if [ -f grok_note.txt ] && [ -f codex_note.txt ]; then
       printf 'files_visible=yes\n' > "$UMBRATIC_STAND_IN/direct_check.log"
@@ -316,10 +318,15 @@ async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(mcp_replies.len(), 4);
+    assert_eq!(mcp_replies.len(), 6);
     let listed_tools = mcp_replies[1]["result"]["tools"].as_array().unwrap();
     let tool_names: Vec<_> = listed_tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(tool_names, vec!["umbratic_list_providers", "umbratic_spawn_agents"]);
+    assert_eq!(tool_names, vec!["umbratic_list_providers", "umbratic_spawn_agents", "umbratic_name_chat"]);
+    // It named its chat, as it was told in its brief, once: the second title changed nothing.
+    assert_eq!(mcp_replies[4]["result"]["isError"], false, "{}", mcp_replies[4]);
+    assert_eq!(finished["name"], "Cross-CLI subagents");
+    assert_eq!(mcp_replies[5]["result"]["isError"], false);
+    assert!(mcp_replies[5]["result"]["content"][0]["text"].as_str().unwrap().contains("already named Cross-CLI subagents"), "{}", mcp_replies[5]);
     assert_eq!(mcp_replies[2]["result"]["isError"], false);
     assert!(mcp_replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("grok"));
     assert_eq!(mcp_replies[3]["result"]["isError"], false);

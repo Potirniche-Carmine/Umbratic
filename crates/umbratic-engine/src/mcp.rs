@@ -60,6 +60,10 @@ pub enum BridgeRequest {
         token: String,
         agents: Vec<SpawnAgentSpec>,
     },
+    NameChat {
+        token: String,
+        title: String,
+    },
     StartTask {
         token: String,
         title: String,
@@ -121,6 +125,7 @@ impl BridgeRequest {
         match self {
             BridgeRequest::ListProviders { token } | BridgeRequest::ListSchedules { token } => token,
             BridgeRequest::SpawnAgents { token, .. }
+            | BridgeRequest::NameChat { token, .. }
             | BridgeRequest::StartTask { token, .. }
             | BridgeRequest::MessageTask { token, .. }
             | BridgeRequest::FinishTask { token, .. }
@@ -481,6 +486,18 @@ fn dm_tools() -> Value {
                 "required": ["agents"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "umbratic_name_chat",
+            "description": "Give this chat its title, as it is listed in Umbratic: a few words saying what the chat is about. A chat is named once.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Two to six words, as Login timeout retries." }
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -676,6 +693,10 @@ async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Opt
     }
     let request = match params.name.as_str() {
         "umbratic_list_providers" => BridgeRequest::ListProviders { token: token.clone() },
+        "umbratic_name_chat" => match text_arg(&params.arguments, "title") {
+            Some(title) if !title.is_empty() => BridgeRequest::NameChat { token: token.clone(), title },
+            _ => return tool_result("`umbratic_name_chat` needs `title`.".to_owned(), true),
+        },
         "umbratic_spawn_agents" => {
             let parsed: SpawnAgentsArgs = match serde_json::from_value(params.arguments) {
                 Ok(parsed) => parsed,
@@ -999,6 +1020,24 @@ mod tests {
         assert_eq!(replies[1]["result"]["content"][0]["text"], "call-2");
         assert_eq!(replies[2]["result"]["content"][0]["text"], "call-3");
         assert_eq!(server.await.expect("server join"), 3);
+    }
+
+    /// A DM's agent may name its chat, with a title; a channel's lead has no such tool. Neither wrong call leaves the bridge.
+    #[tokio::test]
+    async fn only_a_dms_agent_names_its_chat() {
+        let call = |id: u32, arguments: Value| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "umbratic_name_chat", "arguments": arguments}}).to_string()
+        };
+        let input = [json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(), call(2, json!({})), call(3, json!({"title": "  "}))].join("\n") + "\n";
+        let replies = roundtrip_ndjson(&input, BridgeConfig::Ready { port: 1, token: "t".into(), tools: Tools::Dm }).await;
+        let tool = replies[0]["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "umbratic_name_chat").cloned().expect("the tool");
+        assert_eq!(tool["inputSchema"]["required"], json!(["title"]));
+        for reply in &replies[1..] {
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("needs `title`"));
+        }
+        let replies = roundtrip_ndjson(&format!("{}\n", call(1, json!({"title": "Fix login"}))), BridgeConfig::Ready { port: 1, token: "t".into(), tools: Tools::Lead }).await;
+        assert!(replies[0]["result"]["content"][0]["text"].as_str().unwrap().contains("Unknown Umbratic tool `umbratic_name_chat`"));
     }
 
     /// A channel's lead gets its tools, each call forwarded with its token; a wrong call never leaves the bridge.

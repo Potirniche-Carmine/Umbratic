@@ -570,6 +570,31 @@ fn chat_name(body: &str) -> Option<String> {
     Some(line.chars().take(60).collect::<String>().trim_end().to_owned())
 }
 
+/// The title a DM's agent gives its chat, as it is kept: the first line with its spaces made single, without the
+/// quotes around it or the full stop after it, cut at a word within 50 characters. None when no words are left.
+fn chat_title(title: &str) -> Option<String> {
+    const MOST: usize = 50;
+    let line = title.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut title = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let pairs = [('"', '"'), ('\'', '\''), ('`', '`'), ('“', '”'), ('‘', '’'), ('«', '»'), ('*', '*')];
+    // Quotes and a full stop, either inside the other, and not the dots of an ellipsis.
+    while let Some(inner) = pairs
+        .iter()
+        .find_map(|(open, close)| title.strip_prefix(*open).and_then(|rest| rest.strip_suffix(*close)))
+        .or_else(|| title.strip_suffix(['.', '。']).filter(|rest| !rest.ends_with('.')))
+    {
+        title = inner.trim().to_owned();
+    }
+    if title.chars().count() > MOST {
+        let cut: String = title.chars().take(MOST + 1).collect();
+        title = match cut.rfind(' ') {
+            Some(space) if space > 0 => cut[..space].trim_end_matches([',', ';', ':', '-', '–', '—', ' ']).to_owned(),
+            _ => title.chars().take(MOST).collect(),
+        };
+    }
+    Some(title).filter(|title| !title.is_empty())
+}
+
 fn answer<T: Serialize>(value: T) -> Answer {
     serde_json::to_value(value).map_err(|error| error.to_string())
 }
@@ -4934,17 +4959,18 @@ impl Engine {
         }
     }
 
-    /// What one of Umbratic's tools does: a DM's agent has the subagent ones, a channel's lead the task ones.
+    /// What one of Umbratic's tools does: a DM's agent has the subagent ones and names its chat, a channel's lead has the task ones.
     async fn bridge_call(self: &Arc<Self>, grant: BridgeGrant, request: crate::mcp::BridgeRequest) -> crate::mcp::BridgeResponse {
         use crate::mcp::BridgeRequest as Asked;
         let context = grant.context.clone();
-        let lead_tool = !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. });
+        let lead_tool = !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. } | Asked::NameChat { .. });
         if lead_tool == context.direct {
             return crate::mcp::BridgeResponse { ok: false, text: "That tool is not available here.".to_owned() };
         }
         let done = match request {
             Asked::ListProviders { .. } => return self.bridge_list_providers(&context),
             Asked::SpawnAgents { agents, .. } => return self.bridge_spawn_agents(grant, agents).await,
+            Asked::NameChat { title, .. } => self.agent_names_chat(&context.channel_id, &title),
             Asked::StartTask { title, prompt, writes, worker, skills, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await,
             Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body),
             Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
@@ -4962,6 +4988,20 @@ impl Engine {
             Ok(text) => crate::mcp::BridgeResponse { ok: true, text },
             Err(text) => crate::mcp::BridgeResponse { ok: false, text },
         }
+    }
+
+    /// A DM's agent names its chat, once: only while the chat is still called what its first message made it, so a
+    /// name the person gave, or one it gave before, stays.
+    fn agent_names_chat(&self, channel_id: &str, title: &str) -> Answer<String> {
+        let title = chat_title(title).ok_or_else(|| "A title needs a few words.".to_owned())?;
+        let stored = self.store.channel(channel_id)?;
+        let first = self.store.first_body(channel_id, USER)?;
+        if stored.name != first.as_deref().and_then(chat_name).as_deref().unwrap_or(NEW_CHAT) {
+            return Ok(format!("This chat is already named {}, and keeps that name.", stored.name));
+        }
+        self.store.rename_channel(channel_id, &title)?;
+        self.changed_channel(channel_id);
+        Ok("Done.".to_owned())
     }
 
     async fn write_bridge_reply<W: tokio::io::AsyncWrite + Unpin>(
@@ -6357,6 +6397,95 @@ mod tests {
         assert_eq!(super::chat_name("\n  Fix the login page\nIt breaks on Safari.").as_deref(), Some("Fix the login page"));
         assert_eq!(super::chat_name("\n\n  "), None);
         assert_eq!(super::chat_name(&"x".repeat(80)).unwrap().chars().count(), 60);
+    }
+
+    #[test]
+    fn a_title_is_kept_clean() {
+        let title = |given: &str| super::chat_title(given);
+        assert_eq!(title("  Compressed   pasted\timage ").as_deref(), Some("Compressed pasted image"));
+        assert_eq!(title("\"Compressed pasted image.\"").as_deref(), Some("Compressed pasted image"));
+        assert_eq!(title("“Login timeout retries”.").as_deref(), Some("Login timeout retries"));
+        assert_eq!(title("'`Fix the parser`'").as_deref(), Some("Fix the parser"));
+        assert_eq!(title("**Dark mode toggle**").as_deref(), Some("Dark mode toggle"));
+        assert_eq!(title("Loading…").as_deref(), Some("Loading…"));
+        assert_eq!(title("Waiting...").as_deref(), Some("Waiting..."));
+        assert_eq!(title("\n\nSKU regex\nIt matches three capitals and four digits.").as_deref(), Some("SKU regex"));
+        assert_eq!(title("Immagine incollata compressa").as_deref(), Some("Immagine incollata compressa"));
+        // Too long, it is cut at a word, without what would hang at the end.
+        let long = title("Why the image we pasted into the chat looks so compressed, and what to do").unwrap();
+        assert_eq!(long, "Why the image we pasted into the chat looks so");
+        assert!(long.chars().count() <= 50);
+        assert_eq!(title(&"x".repeat(80)).unwrap().chars().count(), 50);
+        assert_eq!(title(&format!("{}, and then", "a".repeat(49))).as_deref(), Some("a".repeat(49).as_str()));
+        for empty in ["", "  \n ", "\"\"", ".", "“ ”"] {
+            assert_eq!(title(empty), None, "{empty:?}");
+        }
+    }
+
+    /// A DM's agent names its chat once, over its bridge, and everyone is told; a name the person gave stays, before
+    /// and after; a channel's lead may not name its channel.
+    #[tokio::test]
+    async fn a_dms_agent_names_its_chat_once_and_a_persons_name_stays() {
+        use crate::mcp::{BridgeRequest, BridgeResponse};
+        let (_scratch, project, engine) = started().await;
+        let grant = |id: &str| {
+            let stored = engine.store.channel(id).unwrap();
+            let settings = engine.settings().unwrap();
+            let context = engine.context(stored, project.clone(), &settings, "r1".to_owned());
+            super::BridgeGrant { context, cancel: Default::default(), subagent_seq: Default::default() }
+        };
+        let name = |title: &str| BridgeRequest::NameChat { token: "t".to_owned(), title: title.to_owned() };
+        let named = |id: &str| engine.store.channel(id).unwrap().name;
+        // A chat written in, as `send` does it, its turn yet to run.
+        let written = |id: String, body: &'static str| {
+            let engine = engine.clone();
+            async move {
+                held(&engine.runs).insert(id.clone(), run());
+                engine.call("send", &json!({"channelId": id, "body": body, "queue": true})).await.unwrap();
+                held(&engine.runs).remove(&id);
+            }
+        };
+        let first = "1. it looks super compressed here the image we pasted\n2. and the send button sits too low";
+
+        let dm = engine.call("dms.open", &json!({"provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        written(dm.clone(), first).await;
+        assert_eq!(named(&dm), "1. it looks super compressed here the image we pasted");
+        let mut events = engine.events();
+        let BridgeResponse { ok, text } = engine.bridge_call(grant(&dm), name("\"Compressed pasted image.\"")).await;
+        assert!(ok, "{text}");
+        assert_eq!(named(&dm), "Compressed pasted image");
+        let heard: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!((heard["event"].as_str(), heard["data"]["id"].as_str(), heard["data"]["name"].as_str()), (Some("channel"), Some(dm.as_str()), Some("Compressed pasted image")));
+        // Once: a second title changes nothing, and says so calmly.
+        let again = engine.bridge_call(grant(&dm), name("Send button placement")).await;
+        assert!(again.ok && again.text.contains("already named Compressed pasted image"), "{}", again.text);
+        assert_eq!(named(&dm), "Compressed pasted image");
+        // A title with no words is refused.
+        assert!(!engine.bridge_call(grant(&dm), name(" \"\" ")).await.ok);
+
+        // Renamed by the person before the agent names it, the chat keeps the person's name.
+        let renamed = engine.call("dms.newSession", &json!({"id": dm})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        written(renamed.clone(), "Why does the build take so long on CI?").await;
+        engine.call("channels.rename", &json!({"id": renamed, "name": "CI speed"})).await.unwrap();
+        assert!(engine.bridge_call(grant(&renamed), name("Slow CI builds")).await.ok);
+        assert_eq!(named(&renamed), "CI speed");
+        // And after: the person's rename of what the agent named holds too.
+        engine.call("channels.rename", &json!({"id": dm, "name": "Image quality"})).await.unwrap();
+        engine.bridge_call(grant(&dm), name("Compressed pasted image")).await;
+        assert_eq!(named(&dm), "Image quality");
+
+        // A chat whose first message was only a picture is still "New chat" until its agent names it.
+        let pictured = engine.call("dms.newSession", &json!({"id": dm})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        engine.store.post(super::written(&pictured, "r1", "", Vec::new())).unwrap();
+        assert_eq!(named(&pictured), super::NEW_CHAT);
+        engine.bridge_call(grant(&pictured), name("Screenshot of the login page")).await;
+        assert_eq!(named(&pictured), "Screenshot of the login page");
+
+        // A channel's lead has no such tool: its channel keeps the name the person gave it.
+        let channel = channel_in(&engine, &project).await;
+        let refused = engine.bridge_call(grant(&channel), name("Something else")).await;
+        assert!(!refused.ok);
+        assert_eq!(named(&channel), "general");
     }
 
     #[tokio::test]
