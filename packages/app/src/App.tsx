@@ -24,6 +24,7 @@ import {FoldersDialog, NewChannelDialog} from './NewChannel';
 import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
+import {RunningCard} from './RunningCard';
 import type {Access, Activity, Agent, Automation, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat, Task} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection, type SkillActions} from './SettingsPage';
@@ -641,11 +642,15 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           onCompact={onCompact} onNewSession={onNewChat} onTogglePanel={onTogglePanel} />
           : <ChannelHeader channel={channel} panelOpen={panelOpen} panelTip={panelTip} notesOpen={panelOpen && panelView.kind === 'notes'}
             onFolders={onFolders} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
-        <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
-          landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
-          steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill}
-          automations={automations} onOpenAutomation={setEditingAutomation} onReadImage={actions.readImage}
-          queued={channel.queued} sent={channel.sent} read={channel.read} />
+        <View style={styles.chatArea}>
+          <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
+            landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
+            steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill}
+            automations={automations} onOpenAutomation={setEditingAutomation} onReadImage={actions.readImage}
+            queued={channel.queued} sent={channel.sent} read={channel.read} />
+          <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} runId={runs[runs.length - 1]?.id ?? null} activity={activity}
+            tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} onOpenAgent={openAgent} onOpenTask={openTask} />
+        </View>
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
           <Text accessibilityRole="alert" style={styles.error} onPress={error ? actions.dismissError : actions.dismissTeamError}>{shownError}</Text>
@@ -759,6 +764,7 @@ const useStyles = themed(colors => StyleSheet.create({
   settingsOverlay: {...StyleSheet.absoluteFillObject, zIndex: 2},
   workspace: {flex: 1, flexDirection: 'row', minWidth: 0},
   chatColumn: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
+  chatArea: {flex: 1, minWidth: 0},
   centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 8},
   // Why the engine did not start, in the host's words: small, and no wider than a paragraph.
   detail: {maxWidth: 520, fontSize: 12, lineHeight: 17, color: colors.muted, textAlign: 'center'},

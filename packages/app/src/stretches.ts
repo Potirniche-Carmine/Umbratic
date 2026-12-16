@@ -42,6 +42,9 @@ export function actOf(row: StepRow): StepAct {
   if (body.startsWith('Searching the web')) return 'web';
   if (body.startsWith('Searching')) return 'search';
   if (body === 'Working with a sub-agent') return 'agent';
+  if (body.startsWith('Added task ')) return 'taskAdded';
+  if (body.startsWith('Started task ')) return 'taskStarted';
+  if (body.startsWith('Completed task ')) return 'taskCompleted';
   return 'other';
 }
 

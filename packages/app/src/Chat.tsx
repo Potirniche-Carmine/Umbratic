@@ -369,7 +369,7 @@ function subscribeHalfMinute(listener: () => void): () => void {
 function getSharedNow(): number { return sharedNow; }
 
 /** Now, to the half minute: the times on the task rows. */
-function useNow(): number {
+export function useNow(): number {
   return useSyncExternalStore(subscribeHalfMinute, getSharedNow, getSharedNow);
 }
 
@@ -423,8 +423,7 @@ const TaskRows = memo(function TaskRows({tasks, agents, providers, paused, chang
 /** What became of a message the person wrote while the lead worked, in the run under way. */
 type Receipt = 'Queued' | 'Sent' | 'Read';
 
-/** `mark` sits where Copy does, at the right of the message's first line, and gives way to it on hover: it comes and
- * goes without moving anything. */
+/** `mark` sits under the message, at its right edge. */
 const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, mark, tasks, agents, providers, paused, changes, onChoose, onOpenAgent, onOpenTask, onOpenFile, onReadImage, onPreviewImage}: {
   message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
   mark?: Receipt; tasks?: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions;
@@ -443,7 +442,6 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const body = run ? run.prompt : message.body;
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!body && (hovered || keepCopy);
-  const shownMark = mark ? <Text selectable={false} accessibilityLiveRegion="polite" style={styles.mark}>{mark}</Text> : null;
   return <View {...hover} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
     {head && !first ? <View style={[styles.rail, {top: 0, height: above - 3}]} /> : null}
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}
@@ -456,8 +454,8 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         <Text selectable={false} numberOfLines={1} style={styles.header}>
           <Text style={styles.name}>{sender}</Text>
         </Text>
-        {showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} /> : shownMark}
-      </View> : (showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} floating /> : shownMark && <View style={styles.floatingCopy}>{shownMark}</View>)}
+        {showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} /> : null}
+      </View> : (showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} floating /> : null)}
       {message.images?.length ? (
         <View style={[styles.thumbs, !!message.body && styles.thumbsBefore]}>
           {message.images.map((image, index) => <MessageThumb key={`${image.path}-${index}`} image={image} onReadImage={onReadImage} onPreview={onPreviewImage} />)}
@@ -473,6 +471,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
           {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         </>)}
       {tasks?.length && onOpenTask ? <TaskRows tasks={tasks} agents={agents} providers={providers} paused={paused} changes={changes} onOpen={onOpenTask} /> : null}
+      {mark ? <Text selectable={false} accessibilityLiveRegion="polite" style={styles.mark}>{mark}</Text> : null}
     </View>
   </View>;
 });
@@ -944,8 +943,8 @@ const useStyles = themed(colors => StyleSheet.create({
   copyBtn: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 22, borderRadius: 6, flexShrink: 0},
   copyBtnText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
   floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
-  // As Copy's words, where Copy shows on hover.
-  mark: {fontSize: 11.5, lineHeight: 22, fontWeight: '500', color: colors.muted, paddingHorizontal: 7, flexShrink: 0},
+  // Under the message, at its right edge: small and close to it.
+  mark: {alignSelf: 'flex-end', fontSize: 11.5, lineHeight: 15, fontWeight: '500', color: colors.muted, marginTop: 2},
   // A command the person opened a message with: a mention's colours, on a line of its own over their words.
   // The model that starts here: its name between two hairlines, across the column.
   model: {flexDirection: 'row', alignItems: 'center', gap: 12, maxWidth: TEXT_WIDTH, marginBottom: 20},

@@ -5,6 +5,7 @@ import ArchiveIcon from 'lucide-react-native/icons/archive';
 import UnarchiveIcon from 'lucide-react-native/icons/archive-restore';
 import SwapIcon from 'lucide-react-native/icons/arrow-left-right';
 import BookOpenIcon from 'lucide-react-native/icons/book-open';
+import BotIcon from 'lucide-react-native/icons/bot';
 import CheckIcon from 'lucide-react-native/icons/check';
 import ChevronDownIcon from 'lucide-react-native/icons/chevron-down';
 import ChevronLeftIcon from 'lucide-react-native/icons/chevron-left';
@@ -25,6 +26,7 @@ import BranchIcon from 'lucide-react-native/icons/git-branch';
 import ZapIcon from 'lucide-react-native/icons/zap';
 import HashIcon from 'lucide-react-native/icons/hash';
 import BoardIcon from 'lucide-react-native/icons/square-kanban';
+import ListTodoIcon from 'lucide-react-native/icons/list-todo';
 import PaperclipIcon from 'lucide-react-native/icons/paperclip';
 import PauseIcon from 'lucide-react-native/icons/pause';
 import PencilIcon from 'lucide-react-native/icons/pencil';
@@ -115,11 +117,11 @@ function ChatDotsGlyph({size = 16, color = 'currentColor', strokeWidth, accessib
 
 // One import per icon keeps the rest of Lucide out of the bundle.
 const icons = {
-  archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon,
+  archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, bot: BotIcon, check: CheckIcon,
   chatDots: ChatDotsGlyph, chevronDown: ChevronDownIcon,
   chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, goal: GoalIcon,
-  hash: HashIcon, board: BoardIcon, swap: SwapIcon,
+  hash: HashIcon, board: BoardIcon, swap: SwapIcon, listTodo: ListTodoIcon,
   mic: MicIcon, micOff: MicOffIcon,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,

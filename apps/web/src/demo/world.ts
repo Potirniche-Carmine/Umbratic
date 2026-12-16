@@ -484,6 +484,8 @@ const searchTasks: Script = {
   },
 };
 
+/** Claude Code's own sub-agent that Worker 2 starts in Pin, while it works on a to-do of its own. */
+const PIN_EXPLORE = 'toolu_demo_pins';
 const pinChannels: Script = {
   lead: {
     does: [tool('Reading packages/app/src/Sidebar.tsx'), tool('Searching for "sidebarOrder"', 'rg -n "sidebarOrder" packages crates'),
@@ -502,7 +504,13 @@ const pinChannels: Script = {
       says: 'Channels have **Pin** and **Unpin** in their menu. Pinned ones go first in the order they were pinned (`packages/app/src/attention.ts`), and two new tests cover it. All 118 pass.',
     }],
     'worker-2': [{
-      does: [tool('Reading crates/umbratic-engine/src/model.rs'), tool('Editing crates/umbratic-engine/src/model.rs'), tool('Editing crates/umbratic-engine/src/store.rs'),
+      does: [tool('Started task Keep the pin in the store'),
+        {...tool('Working with a sub-agent', 'Find where store.rs reads and writes a channel row.'), call: PIN_EXPLORE},
+        under(PIN_EXPLORE, tool('Searching the folder', 'fn (save|load)_channel')),
+        under(PIN_EXPLORE, tool('Reading crates/umbratic-engine/src/store.rs')),
+        under(PIN_EXPLORE, text('Channels are read in `channel_of` and written in `save_channel`.')),
+        tool('Reading crates/umbratic-engine/src/model.rs'), tool('Editing crates/umbratic-engine/src/model.rs'), tool('Editing crates/umbratic-engine/src/store.rs'),
+        tool('Completed task Keep the pin in the store'),
         tool('Editing crates/umbratic-engine/src/engine.rs'), tool('Editing packages/app/src/protocol.ts'), tool('Writing crates/umbratic-engine/tests/pins.rs'),
         tool('Running cargo test -p umbratic-engine pins', 'cargo test -p umbratic-engine pins'), output('running 4 tests\ntest result: ok. 4 passed; 0 failed'),
         tool('Running npm run check:architecture', 'npm run check:architecture'), output('Architecture invariants OK')],

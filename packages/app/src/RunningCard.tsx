@@ -1,0 +1,147 @@
+import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
+import {StyleSheet, Text, View, type LayoutChangeEvent} from 'react-native';
+import {since} from './attention';
+import {useNow} from './Chat';
+import {Hoverable} from './controls';
+import {Icon} from './Icon';
+import type {Activity, Agent, Provider, Step, Task} from './protocol';
+import {noteSeen, running, shownRunning, type Running} from './running';
+import {taskRun} from './tasks';
+import {themed, useTheme} from './theme';
+import type {StepsSource} from './Work';
+
+const CARD_WIDTH = 240;
+/** Narrower than this, the chat has no room for the card beside readable text, and it is not shown. */
+const ROOM = 720;
+/** Steps read of each turn under way when the card opens on it: enough to find a to-do started long before. */
+const LOG_PAGE = 500;
+const NO_LOGS: Step[][] = [];
+
+/** When each agent was first seen at work, by chat: kept while the person looks at another chat. */
+const seenByChat = new Map<string, Map<string, number>>();
+
+type Target = {runId: string; handle: string};
+
+/** The steps of the turns under way, read when they open and live while they go on. */
+function useLogs(source: StepsSource, channelId: string, targets: Target[]): Step[][] {
+  const wanted = JSON.stringify(targets);
+  const [logs, setLogs] = useState<Record<string, Step[]>>({});
+  useEffect(() => {
+    const list = JSON.parse(wanted) as Target[];
+    setLogs({});
+    if (!list.length) return;
+    let live = true;
+    const kept: Record<string, Map<number, Step>> = {};
+    const keyOf = (target: Target) => `${target.runId}\n${target.handle}`;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const flush = () => {
+      timer = null;
+      if (!live) return;
+      const next: Record<string, Step[]> = {};
+      for (const [key, steps] of Object.entries(kept)) next[key] = [...steps.values()].sort((a, b) => a.id - b.id);
+      setLogs(next);
+    };
+    const add = (key: string, steps: Step[]) => {
+      const into = kept[key] ??= new Map();
+      for (const step of steps) into.set(step.id, step);
+      if (timer === null) timer = setTimeout(flush, 150);
+    };
+    const keys = new Set(list.map(keyOf));
+    const off = source.listen(step => {
+      const key = keyOf(step);
+      if (step.channelId === channelId && keys.has(key)) add(key, [step]);
+    });
+    const unwatch = list.map(target => source.watch?.(target));
+    for (const target of list) source.load(target.runId, target.handle, {limit: LOG_PAGE}).then(steps => add(keyOf(target), steps), () => undefined);
+    return () => {
+      live = false;
+      off();
+      for (const stop of unwatch) stop?.();
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [source, channelId, wanted]);
+  return useMemo(() => {
+    const list = JSON.parse(wanted) as Target[];
+    return list.length ? list.map(target => logs[`${target.runId}\n${target.handle}`] ?? []) : NO_LOGS;
+  }, [logs, wanted]);
+}
+
+/**
+ * A small card over the top right of the chat's messages with what is running in it now: the subagents at work and
+ * the tasks being worked on, one row each with how long it has been going. It is not there while nothing runs. Its
+ * wrapper fills the chat and lets everything outside the card through to the messages.
+ */
+export const RunningCard = memo(function RunningCard({channelId, direct, working, runId, activity, tasks, agents, providers, steps, onOpenAgent, onOpenTask}: {
+  channelId: string; direct: boolean; working: boolean;
+  /** The chat's newest run: the one under way while it works. */
+  runId: string | null;
+  activity: Record<string, Activity>; tasks: Task[]; agents: Agent[]; providers: Provider[]; steps: StepsSource;
+  onOpenAgent: (handle: string, runId?: string) => void; onOpenTask: (taskId: string) => void;
+}) {
+  const styles = useStyles();
+  const now = useNow();
+  const [width, setWidth] = useState(0);
+  const onLayout = useCallback((event: LayoutChangeEvent) => setWidth(event.nativeEvent.layout.width), []);
+  const seen = useMemo(() => {
+    let map = seenByChat.get(channelId);
+    if (!map) seenByChat.set(channelId, map = new Map());
+    return noteSeen(map, activity, Date.now());
+  }, [channelId, activity]);
+  // The lead's turn under way, and each worker's on a task being worked on: where the CLIs' own sub-agents and to-dos are.
+  const targets = useMemo(() => {
+    const out: Target[] = [];
+    if (!working) return out;
+    if (runId && (direct || activity.lead?.working)) out.push({runId, handle: 'lead'});
+    for (const task of tasks) {
+      if (task.status === 'working' && activity[task.handle]?.working) out.push({runId: taskRun(task.id), handle: task.handle});
+    }
+    return out;
+  }, [working, runId, direct, activity, tasks]);
+  const logs = useLogs(steps, channelId, targets);
+  const items = useMemo(() => (working ? running({activity, tasks, logs, seen, agents, providers, now: Date.now()}) : []),
+    [working, activity, tasks, logs, seen, agents, providers]);
+  const {rows, more} = shownRunning(items);
+  const open = useCallback((item: Running) => {
+    if (!item.open) return;
+    if ('task' in item.open) onOpenTask(item.open.task);
+    else onOpenAgent(item.open.handle, runId ?? undefined);
+  }, [onOpenAgent, onOpenTask, runId]);
+  return <View pointerEvents="box-none" style={StyleSheet.absoluteFill} onLayout={onLayout}>
+    {rows.length && width >= ROOM ? <View style={styles.card}>
+      {rows.map(item => <RunningRow key={item.key} item={item} now={now} onOpen={item.open ? open : undefined} />)}
+      {more ? <Text selectable={false} style={styles.more}>{`+${more} more`}</Text> : null}
+    </View> : null}
+  </View>;
+});
+
+/** One thing running: its kind's icon, its name, and how long it has been going. It opens its log or thread, if it has one. */
+const RunningRow = memo(function RunningRow({item, now, onOpen}: {item: Running; now: number; onOpen?: (item: Running) => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const time = since(item.at, now);
+  const label = `${item.name}${item.model ? `, ${item.model}` : ''}, ${item.kind === 'subagent' ? 'subagent' : 'task'}, ${time}`;
+  const row = (hovered: boolean) => <>
+    <Icon name={item.kind === 'subagent' ? 'bot' : 'listTodo'} color={hovered ? colors.text : colors.muted} size={13} />
+    <Text selectable={false} numberOfLines={1} style={[styles.name, hovered && {color: colors.text}]}>
+      {item.name}
+      {item.model ? <Text style={styles.model}>{`  ${item.model}`}</Text> : null}
+    </Text>
+    <Text selectable={false} numberOfLines={1} style={styles.time}>{time}</Text>
+  </>;
+  if (!onOpen) return <View accessibilityRole="text" accessibilityLabel={label} style={styles.row}>{row(false)}</View>;
+  return <Hoverable accessibilityRole="button" accessibilityLabel={label} onPress={() => onOpen(item)}
+    style={({hovered, pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+    {({hovered}) => row(hovered)}
+  </Hoverable>;
+});
+
+const useStyles = themed(colors => StyleSheet.create({
+  card: {position: 'absolute', top: 10, right: 12, width: CARD_WIDTH, padding: 4, borderRadius: 10, backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder,
+    shadowColor: colors.shadow, shadowOpacity: 0.08, shadowRadius: 10, shadowOffset: {width: 0, height: 3}},
+  row: {flexDirection: 'row', alignItems: 'center', gap: 7, height: 26, paddingHorizontal: 7, borderRadius: 6},
+  name: {flex: 1, minWidth: 0, fontSize: 12.5, lineHeight: 17, fontWeight: '500', color: colors.secondary},
+  model: {fontWeight: '400', color: colors.muted},
+  // As the task rows' times: room for the widest of now, 59m, 23h, so a row's words keep their place.
+  time: {fontSize: 12, lineHeight: 17, color: colors.faint, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 26, textAlign: 'right'},
+  more: {fontSize: 12, lineHeight: 17, color: colors.faint, paddingHorizontal: 7, paddingTop: 3, paddingBottom: 4},
+}));
