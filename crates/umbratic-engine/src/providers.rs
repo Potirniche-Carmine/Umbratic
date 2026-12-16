@@ -2351,6 +2351,23 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         progress.record_usage(tokens, 0, None);
                     }
                 }
+                // A sub-agent of its own has ended: what it handed back, unless it was told as its last words already,
+                // and that it is over, under the call that started it.
+                if event["subtype"].as_str() == Some("task_notification") {
+                    if let Some(call) = text_of(&event["tool_use_id"]) {
+                        let from = progress.did.len();
+                        if event["summary_is_report"].as_bool() != Some(true) {
+                            progress.wrote(event["summary"].as_str().unwrap_or_default());
+                        }
+                        let ended = match event["status"].as_str() {
+                            Some("completed") => "Sub-agent finished",
+                            Some("failed") => "Sub-agent failed",
+                            _ => "Sub-agent stopped",
+                        };
+                        progress.tool(ended, "", StepAct::AgentDone);
+                        progress.within(from, Some(call));
+                    }
+                }
                 None
             }
             "assistant" => {
@@ -2858,7 +2875,7 @@ fn claude_tool(name: &str, input: &Value) -> String {
         "NotebookEdit" => format!("Editing {}", file_name(&input["notebook_path"])),
         "Grep" | "Glob" => "Searching the folder".to_owned(),
         "WebSearch" | "WebFetch" => "Searching the web".to_owned(),
-        "Task" | "Agent" => "Working with a sub-agent".to_owned(),
+        "Task" | "Agent" => text_of(&input["description"]).unwrap_or_else(|| "Working with a sub-agent".to_owned()),
         _ => format!("Using {name}"),
     }
 }
@@ -3905,7 +3922,7 @@ fn opencode_tool(name: &str, input: &Value) -> String {
         "edit" | "write" | "patch" | "multiedit" | "apply_patch" => format!("Editing {}", file()),
         "glob" | "grep" | "list" => "Searching the folder".to_owned(),
         "webfetch" | "websearch" => "Searching the web".to_owned(),
-        "subagent" | "task" => "Working with a sub-agent".to_owned(),
+        "subagent" | "task" => text_of(&input["description"]).unwrap_or_else(|| "Working with a sub-agent".to_owned()),
         "todo" | "todowrite" | "todoread" => "Planning".to_owned(),
         _ => format!("Using {name}"),
     }
@@ -4016,7 +4033,7 @@ pub(crate) mod tests {
         assert_eq!(
             got,
             [
-                (StepKind::Tool, "Working with a sub-agent", Some("toolu_task"), None),
+                (StepKind::Tool, "Find the tests", Some("toolu_task"), None),
                 (StepKind::Tool, "Searching the folder", None, Some("toolu_task")),
                 (StepKind::Tool, "Running ls tests", None, Some("toolu_task")),
                 (StepKind::Output, "app.test.ts", None, Some("toolu_task")),
@@ -4027,6 +4044,83 @@ pub(crate) mod tests {
         assert_eq!(told[1].detail.as_deref(), Some("describe\\("));
         // The sub-agent's context is not the agent's.
         assert_eq!(progress.last_usage.map(|usage| usage.context_tokens), Some(100));
+    }
+
+    /// Claude Code 2.1.339 as it wrote two short turns, trimmed: a sub-agent started in the background, whose report
+    /// it writes itself, and one the agent waits for, whose report comes only with the notice that it has ended. The
+    /// call is named by its description, and each sub-agent ends with a step that says so.
+    #[test]
+    fn claude_sub_agent_is_named_and_ends() {
+        let background = [
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                {"type": "tool_use", "id": "toolu_019B", "name": "Agent", "input": {"subagent_type": "general-purpose", "description": "Count lines in notes",
+                    "model": "sonnet", "effort": "medium", "prompt": "Use the Bash tool to run `wc -l notes.txt`. Report back only the number of lines."}}]}}),
+            json!({"type": "system", "subtype": "task_started", "task_id": "a14f", "tool_use_id": "toolu_019B", "description": "Count lines in notes",
+                "subagent_type": "general-purpose", "is_backgrounded": true, "prompt": "Use the Bash tool to run `wc -l notes.txt`."}),
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
+                {"tool_use_id": "toolu_019B", "type": "tool_result", "content": [{"type": "text", "text": "Async agent launched successfully."}]}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "I've started the sub-agent."}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_019B", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_01Tf", "name": "Bash", "input": {"command": "wc -l notes.txt", "description": "Count lines in notes.txt"}}]}}),
+            json!({"type": "system", "subtype": "task_progress", "task_id": "a14f", "tool_use_id": "toolu_019B", "description": "Running Count lines in notes.txt"}),
+            json!({"type": "user", "parent_tool_use_id": "toolu_019B", "message": {"content": [
+                {"tool_use_id": "toolu_01Tf", "type": "tool_result", "content": "       2 notes.txt"}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_019B", "message": {"content": [{"type": "text", "text": "2"}]}}),
+            json!({"type": "system", "subtype": "task_updated", "task_id": "a14f", "patch": {"status": "completed"}}),
+            json!({"type": "system", "subtype": "task_notification", "task_id": "a14f", "tool_use_id": "toolu_019B", "status": "completed",
+                "summary": "2", "summary_is_report": true}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "I've started the sub-agent.", "session_id": "s-1"}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "2"}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "2", "session_id": "s-1"}),
+        ];
+        let waited = [
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                {"type": "tool_use", "id": "toolu_0176", "name": "Agent", "input": {"description": "Read the notes file", "prompt": "Read notes.txt and report its first word.",
+                    "subagent_type": "general-purpose", "run_in_background": false}}]}}),
+            json!({"type": "system", "subtype": "task_started", "task_id": "aaca", "tool_use_id": "toolu_0176", "is_backgrounded": false}),
+            json!({"type": "user", "parent_tool_use_id": "toolu_0176", "message": {"content": [{"type": "text", "text": "Read notes.txt and report its first word."}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_0176", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_riBa", "name": "Read", "input": {"file_path": "/work/notes.txt"}}]}}),
+            json!({"type": "user", "parent_tool_use_id": "toolu_0176", "message": {"content": [
+                {"tool_use_id": "toolu_riBa", "type": "tool_result", "content": "1\talpha\n2\tbeta\n"}]}}),
+            json!({"type": "system", "subtype": "task_notification", "task_id": "aaca", "tool_use_id": "toolu_0176", "status": "completed", "summary": "alpha"}),
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
+                {"tool_use_id": "toolu_0176", "type": "tool_result", "content": [{"type": "text", "text": "[Subagent hand-back] alpha"}]}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "alpha"}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "alpha", "session_id": "s-2"}),
+        ];
+        let told = |lines: &[Value]| {
+            let mut progress = Progress { folder: PathBuf::from("/work"), ..Progress::default() };
+            let mut told = Vec::new();
+            for line in lines {
+                read(ProviderId::Claude, line, &mut progress);
+                told.extend(progress.ready());
+            }
+            told.extend(progress.rest());
+            told.into_iter().map(|did| (did.kind, did.body, did.act, did.call, did.within)).collect::<Vec<_>>()
+        };
+        let (call, on) = (|id: &str| Some(id.to_owned()), |id: &str| Some(id.to_owned()));
+        assert_eq!(
+            told(&background),
+            [
+                (StepKind::Tool, "Count lines in notes".to_owned(), Some(StepAct::Agent), call("toolu_019B"), None),
+                (StepKind::Text, "I've started the sub-agent.".to_owned(), None, None, None),
+                (StepKind::Tool, "Count lines in notes.txt".to_owned(), Some(StepAct::Run), None, on("toolu_019B")),
+                (StepKind::Output, "       2 notes.txt".to_owned(), None, None, on("toolu_019B")),
+                (StepKind::Text, "2".to_owned(), None, None, on("toolu_019B")),
+                (StepKind::Tool, "Sub-agent finished".to_owned(), Some(StepAct::AgentDone), None, on("toolu_019B")),
+            ]
+        );
+        assert_eq!(
+            told(&waited),
+            [
+                (StepKind::Tool, "Read the notes file".to_owned(), Some(StepAct::Agent), call("toolu_0176"), None),
+                (StepKind::Tool, "Reading notes.txt".to_owned(), Some(StepAct::Read), None, on("toolu_0176")),
+                // What it handed back is told only with the notice: it is kept as its last words.
+                (StepKind::Text, "alpha".to_owned(), None, None, on("toolu_0176")),
+                (StepKind::Tool, "Sub-agent finished".to_owned(), Some(StepAct::AgentDone), None, on("toolu_0176")),
+            ]
+        );
     }
 
     /// Claude Code's lines are the ones version 2.1.337 writes; the others are the shapes in their makers' documentation
@@ -4235,7 +4329,7 @@ pub(crate) mod tests {
                 // A path in the turn's folder is told from the folder, and not at all when the few words end with it.
                 step(Tool, "Reading note.txt", Some("docs/note.txt")),
                 step(Tool, "Editing note.txt", None),
-                step(Tool, "Working with a sub-agent", Some("Find the tests.")),
+                step(Tool, "Look around", Some("Find the tests.")),
                 step(Tool, "Running find . -name '*.test.*'", None),
                 // The few words say the whole command, so nothing is added to them.
                 step(Tool, "Running npm test", None),

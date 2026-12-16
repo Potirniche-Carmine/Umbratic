@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {cliRunning, noteSeen, running, shownRunning} from '../../packages/app/src/running.ts';
+import {cliRunning, noteSeen, running, shownRunning, subAgentName, subAgentSteps} from '../../packages/app/src/running.ts';
 import {actOf} from '../../packages/app/src/stretches.ts';
 
 let id = 0;
@@ -18,27 +18,61 @@ const task = (taskId, status, extra = {}) => ({id: taskId, channelId: 'c', handl
   author: {name: 'Codex', role: 'worker', provider: 'codex', model: ''}, replies: 0, rootSeq: 1, landing: null, resumesAt: null,
   createdAt: Number(taskId) * 10, updatedAt: 0, ...extra});
 
-test('a sub-agent of the CLI is running until the agent that started it takes a step of its own again', () => {
+const ended = call => tool('agentDone', 'Sub-agent finished', {within: call});
+
+test('a sub-agent of the CLI is running until a step under its call says it ended, whatever the agent does meanwhile', () => {
   const call = agentCall('t1', 'Find every place that sends an email.\nThen say what sets each off.');
   const inside = [tool('search', 'Searching the folder', {within: 't1'}), said('Found two.', {within: 't1'})];
   const going = cliRunning([tool('read', 'Reading a.ts'), call, ...inside]);
   assert.deepEqual(names(going), ['subagent Find every place that sends an email.']);
   assert.equal(going[0].at, call.at);
-  assert.equal(going[0].open, undefined);
-  assert.deepEqual(cliRunning([call, ...inside, said('Both are fine.')]), []);
-  // Several started at once run side by side, and each one's steps leave the others going.
+  // It opens what it did, in the log of the agent that started it.
+  assert.deepEqual(going[0].open, {handle: 'lead', runId: 'r', call: 't1'});
+  // One started in the background goes on while the agent that started it writes and works.
+  assert.equal(cliRunning([call, said('I started a sub-agent.'), tool('read', 'Reading b.ts'), ...inside]).length, 1);
+  assert.deepEqual(cliRunning([call, ...inside, ended('t1'), said('Both are fine.')]), []);
+  // Several started at once run side by side, and each ends by itself.
   const second = agentCall('t2', 'Check the tests.');
   assert.equal(cliRunning([call, second, tool('read', 'Reading b.ts', {within: 't2'})]).length, 2);
+  assert.deepEqual(names(cliRunning([call, second, ended('t1')])), ['subagent Check the tests.']);
   // One with no prompt is still named.
   assert.deepEqual(names(cliRunning([agentCall('t3', null)])), ['subagent Sub-agent']);
+});
+
+test('a sub-agent is named by its description when its CLI gave one, else by the start of what it was asked', () => {
+  assert.equal(subAgentName(tool('agent', 'Short titles for DM chats', {call: 'a', detail: 'You are working in the Umbratic repo. Read AGENTS.md.'})),
+    'Short titles for DM chats');
+  assert.equal(subAgentName(agentCall('b', 'You are working in the Umbratic repo.\nRead AGENTS.md.')), 'You are working in the Umbratic repo.');
+  assert.equal(subAgentName(agentCall('c', `${'word '.repeat(30)}`)).length, 80);
+  assert.equal(subAgentName(agentCall('d', null)), 'Sub-agent');
 });
 
 test('a sub-agent started inside another ends with it', () => {
   const outer = agentCall('o', 'Outer');
   const inner = agentCall('i', 'Inner', {within: 'o'});
   assert.deepEqual(names(cliRunning([outer, inner])), ['subagent Outer', 'subagent Inner']);
-  assert.deepEqual(names(cliRunning([outer, inner, tool('read', 'Reading c.ts', {within: 'o'})])), ['subagent Outer']);
-  assert.deepEqual(cliRunning([outer, inner, said('Done.')]), []);
+  assert.deepEqual(names(cliRunning([outer, inner, ended('i'), tool('read', 'Reading c.ts', {within: 'o'})])), ['subagent Outer']);
+  assert.deepEqual(cliRunning([outer, inner, ended('o')]), []);
+});
+
+test('a sub-agent’s own log: what it was asked, then its steps and those of one it started, live until it ends', () => {
+  const call = agentCall('s', 'Look around');
+  const inner = agentCall('n', 'Look deeper', {within: 's'});
+  const steps = [tool('read', 'Reading a.ts'), call, said('Started it.'), tool('search', 'Searching the folder', {within: 's'}),
+    inner, tool('read', 'Reading deep.ts', {within: 'n'}), tool('read', 'Reading other.ts', {within: 'x'})];
+  const mine = subAgentSteps(steps, 's');
+  assert.deepEqual(mine.steps.map(item => item.body), ['Working with a sub-agent', 'Searching the folder', 'Working with a sub-agent', 'Reading deep.ts']);
+  // The step that started it stands as its first line, not with its steps folded under it.
+  assert.equal(mine.steps[0].call, null);
+  assert.equal(mine.started, call);
+  assert.equal(mine.going, true);
+  const over = subAgentSteps([...steps, said('Nothing else.', {within: 's'}), ended('s')], 's');
+  assert.equal(over.going, false);
+  assert.equal(over.steps.at(-2).body, 'Nothing else.');
+  // On a page of a long log that does not reach back to its start, its steps there are all there is.
+  const page = subAgentSteps(steps.slice(3), 's');
+  assert.equal(page.started, null);
+  assert.deepEqual(page.steps.map(item => item.body), ['Searching the folder', 'Working with a sub-agent', 'Reading deep.ts']);
 });
 
 test('a to-do is going from its start until it is completed, and a sub-agent’s to-dos end with the sub-agent', () => {
@@ -51,7 +85,7 @@ test('a to-do is going from its start until it is completed, and a sub-agent’s
   const call = agentCall('s', 'Look around');
   const inside = tool('taskStarted', 'Started task Look in src', {within: 's'});
   assert.deepEqual(names(cliRunning([call, inside])), ['subagent Look around', 'task Look in src']);
-  assert.deepEqual(cliRunning([call, inside, said('Back.')]), []);
+  assert.deepEqual(cliRunning([call, inside, ended('s')]), []);
   // A step kept before steps said what they did is read by its words.
   assert.deepEqual(names(cliRunning([step('tool', 'Started task Old one')])), ['task Old one']);
   assert.equal(actOf({step: step('tool', 'Completed task Old one')}), 'taskCompleted');
@@ -82,7 +116,7 @@ test('what runs in a chat: agents at work but the lead, tasks being worked on, a
   assert.deepEqual(items[0].open, {handle: 'subagent-2'});
   assert.equal(items[2].at, now);
   assert.deepEqual(items[4].open, {task: '1'});
-  assert.equal(items[1].open, undefined);
+  assert.deepEqual(items[1].open, {handle: 'lead', runId: 'r', call: 't'});
   assert.deepEqual(running({activity: {}, tasks: [], logs: [], seen: new Map(), agents: [], providers, now}), []);
 });
 
@@ -99,4 +133,8 @@ test('the card shows five rows at most, the last saying how many more', () => {
   assert.deepEqual(shownRunning(list(5)), {rows: list(5), more: 0});
   assert.deepEqual(shownRunning(list(8)), {rows: list(4), more: 4});
   assert.deepEqual(shownRunning([]), {rows: [], more: 0});
+  // A short chat has room for fewer lines, and none for no line.
+  assert.deepEqual(shownRunning(list(8), 3), {rows: list(2), more: 6});
+  assert.deepEqual(shownRunning(list(8), 0), {rows: [], more: 0});
+  assert.deepEqual(shownRunning(list(8), -2), {rows: [], more: 0});
 });

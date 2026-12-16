@@ -1,12 +1,12 @@
 // What a team says and does in the demo: one request's run, written out. The demo engine (`engine.ts`) plays it
 // beat by beat, the way the engine's turns arrive from the CLIs, so the interface draws it as it draws a real one.
 
-import type {Author, ProviderId} from '../../../../packages/app/src/protocol';
+import type {Author, ProviderId, StepAct} from '../../../../packages/app/src/protocol';
 
 /** One thing an agent does in a turn, as a CLI says it: a tool it used, what a command printed, or words on the way.
  * `call` names a tool call that started a sub-agent of the CLI's own; `within`, the call a step of that sub-agent is
- * under. */
-export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: string; call?: string; within?: string};
+ * under; `act`, what kind of thing a tool did, where its words do not say. */
+export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: string; call?: string; within?: string; act?: StepAct};
 
 /** A subagent a DM's agent hands work to while it works, through Umbratic: who it is, what it is asked, what it does
  * and what it reports. */
@@ -53,6 +53,10 @@ export const output = (body: string): Did => ({kind: 'output', body});
 export const text = (body: string): Did => ({kind: 'text', body});
 /** What a sub-agent of the CLI's own did, under the call that started it. */
 export const under = (call: string, did: Did): Did => ({...did, within: call});
+/** The call that starts a sub-agent of the CLI's own, named by its description, with what it is asked. */
+export const subAgent = (call: string, description: string, prompt: string): Did => ({kind: 'tool', body: description, detail: prompt, call, act: 'agent'});
+/** The last step under a sub-agent's call: it has ended. */
+export const ended = (call: string): Did => ({kind: 'tool', body: 'Sub-agent finished', within: call, act: 'agentDone'});
 
 /** One step the demo engine takes, `at` milliseconds into the run. `task` is the key of the task it is in, if any. */
 export type Beat =

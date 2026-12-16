@@ -644,8 +644,9 @@ export type Step = {
   act: StepAct | null;
 };
 
-/** What kind of thing a tool step did, for the line that sums up a stretch of them: "Read 9 files, ran 3 commands". */
-export type StepAct = 'read' | 'edit' | 'run' | 'search' | 'web' | 'agent' | 'taskAdded' | 'taskStarted' | 'taskCompleted' | 'other';
+/** What kind of thing a tool step did, for the line that sums up a stretch of them: "Read 9 files, ran 3 commands".
+ * `agentDone` is the last step under the call that started a sub-agent of a CLI's own: that sub-agent has ended. */
+export type StepAct = 'read' | 'edit' | 'run' | 'search' | 'web' | 'agent' | 'agentDone' | 'taskAdded' | 'taskStarted' | 'taskCompleted' | 'other';
 
 /** What an agent is doing right now. Not kept: it is sent as it changes and with "channels.open". */
 export type Activity = {

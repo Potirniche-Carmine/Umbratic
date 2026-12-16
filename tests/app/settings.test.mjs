@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {anyBrowser, browserChoices, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from '../../packages/app/src/settings.ts';
+import {anyBrowser, browserChoices, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from '../../packages/app/src/settings.ts';
 
 test('parseCopyIgnored and formatCopyIgnored trim, split commas or lines, and deduplicate cleanly', () => {
   assert.deepEqual(parseCopyIgnored('.env, .env.local , , .env.development\n.env, config/local.json'), [
@@ -40,6 +40,23 @@ test('the Browser picker offers Chromium, and Google Chrome and Microsoft Edge w
   assert.deepEqual(browserChoices(state('chromium', [])), [{id: 'chromium', label: 'Chromium'}]);
   assert.deepEqual(browserChoices(state('chrome', ['chrome', 'edge'])).map(item => item.label), ['Chromium', 'Google Chrome', 'Microsoft Edge']);
   assert.deepEqual(browserChoices(state('edge', ['edge'])).map(item => item.id), ['chromium', 'edge']);
+});
+
+test('the Browser row names the only browser there is, and offers a choice only between two or three', () => {
+  const withError = {...state('chromium', []), download: {progress: null, error: 'The download failed.'}};
+  // Neither Google Chrome nor Microsoft Edge: Chromium by name, beside its download or how far it has come.
+  assert.deepEqual(browserRow(state('chromium', [])), {download: 'offer', choices: [{id: 'chromium', label: 'Chromium'}], only: 'Chromium'});
+  assert.equal(browserRow(state('chromium', [], false, 40)).download, 40);
+  assert.equal(browserRow(state('chromium', [], false, 0)).download, 0);
+  assert.equal(browserRow(withError).download, 'offer');
+  assert.deepEqual(browserRow(state('chromium', [], true)), {download: null, choices: [{id: 'chromium', label: 'Chromium'}], only: 'Chromium'});
+  // Google Chrome there: a choice of two, nothing to download while it is the one in effect.
+  assert.deepEqual(browserRow(state('chrome', ['chrome'])).only, null);
+  assert.equal(browserRow(state('chrome', ['chrome'])).download, null);
+  assert.equal(browserRow(state('chrome', ['chrome', 'edge'])).choices.length, 3);
+  // Chromium picked over Google Chrome and not downloaded yet: both the download and the choice.
+  assert.deepEqual(browserRow(state('chromium', ['chrome'])).download, 'offer');
+  assert.equal(browserRow(state('chromium', ['chrome'])).only, null);
 });
 
 test('Browser access asks to download Chromium only when it turns on or picks Chromium, and Chromium is not there yet', () => {

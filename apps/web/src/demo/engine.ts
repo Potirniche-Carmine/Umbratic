@@ -389,7 +389,7 @@ export class Engine {
       case 'idle': this.doing(kept, beat.handle, false, ''); break;
       case 'step': {
         const step: Step = {id: ++this.stepId, channelId: kept.id, runId: taskId ? `task-${taskId}` : runId, handle: beat.handle, after: kept.seq,
-          kind: beat.did.kind, body: beat.did.body, detail: beat.did.detail ?? null, at, call: beat.did.call ?? null, within: beat.did.within ?? null, act: null};
+          kind: beat.did.kind, body: beat.did.body, detail: beat.did.detail ?? null, at, call: beat.did.call ?? null, within: beat.did.within ?? null, act: beat.did.act ?? null};
         kept.steps.push(step);
         this.emit('step', step);
         break;

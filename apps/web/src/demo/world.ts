@@ -1,7 +1,7 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
 import type {Automation, LocalModel, LocalModels, Model, Provider, ProviderId, Seat} from '../../../../packages/app/src/protocol';
-import {output, text, tool, under, type Changes, type Script} from './script';
+import {ended, output, subAgent, text, tool, under, type Changes, type Script} from './script';
 
 export const HOME = '/Users/you';
 
@@ -537,10 +537,11 @@ const pinChannels: Script = {
     }],
     'worker-2': [{
       does: [tool('Started task Keep the pin in the store'),
-        {...tool('Working with a sub-agent', 'Find where store.rs reads and writes a channel row.'), call: PIN_EXPLORE},
+        subAgent(PIN_EXPLORE, 'Find the channel row', 'Find where store.rs reads and writes a channel row.'),
         under(PIN_EXPLORE, tool('Searching the folder', 'fn (save|load)_channel')),
         under(PIN_EXPLORE, tool('Reading crates/umbratic-engine/src/store.rs')),
         under(PIN_EXPLORE, text('Channels are read in `channel_of` and written in `save_channel`.')),
+        ended(PIN_EXPLORE),
         tool('Reading crates/umbratic-engine/src/model.rs'), tool('Editing crates/umbratic-engine/src/model.rs'), tool('Editing crates/umbratic-engine/src/store.rs'),
         tool('Completed task Keep the pin in the store'),
         tool('Editing crates/umbratic-engine/src/engine.rs'), tool('Editing packages/app/src/protocol.ts'), tool('Writing crates/umbratic-engine/tests/pins.rs'),
@@ -679,12 +680,13 @@ const receiptsAnswer: Script = {
   lead: {
     does: [
       tool('Reading src/server/payments/webhook.ts'),
-      {...tool('Working with a sub-agent', 'Find every place that emails a customer, and say what sets each one off.'), call: EXPLORE},
+      subAgent(EXPLORE, 'Find customer emails', 'Find every place that emails a customer, and say what sets each one off.'),
       under(EXPLORE, tool('Searching the folder', 'sendEmail\\(')),
       under(EXPLORE, tool('Reading src/server/email.ts')),
       under(EXPLORE, tool('Running rg -n "sendEmail(" src')),
       under(EXPLORE, output('src/server/auth/reset.ts:41:  await sendEmail(user.email, resetLink(token));')),
       under(EXPLORE, text('Only the password reset sends an email. Nothing emails the customer when an order is paid.')),
+      ended(EXPLORE),
       tool('Searching for "sendEmail"', 'rg -n "sendEmail" src'),
     ],
     says: 'When the payment provider calls `src/server/payments/webhook.ts`, the order is marked paid. No email goes out yet: there is a `sendEmail` helper in `src/server/email.ts`, but nothing calls it for receipts. The provider can send the same payment twice, and `markPaid` already ignores the second, so a receipt sent from there would go out once.',

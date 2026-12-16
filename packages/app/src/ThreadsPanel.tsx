@@ -11,6 +11,7 @@ import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
+import {subAgentName, subAgentSteps} from './running';
 import {agentLog, caption, firstLines, leadLog, subAgents, thread, threadBody, type Run} from './runs';
 import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
 import {themed, useTheme} from './theme';
@@ -25,8 +26,9 @@ const EMPTY_MESSAGES: Message[] = [];
 export type PanelView =
   | {kind: 'roster'}
   | {kind: 'threads'; runId: string}
-  /** `back` is what Back returns to: the sub-agent threads or the log the agent was opened from. */
-  | {kind: 'agent'; handle: string; runId?: string; back?: PanelView}
+  /** `back` is what Back returns to: the sub-agent threads or the log the agent was opened from. With `call`, what a
+   * sub-agent of the agent's CLI's own did: the one that call in the agent's log of `runId` started. */
+  | {kind: 'agent'; handle: string; runId?: string; call?: string; back?: PanelView}
   | {kind: 'task'; taskId: string}
   | {kind: 'diff'; taskId: string}
   | {kind: 'notes'};
@@ -234,6 +236,9 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
           seen={threadsRun === latestRun ? activity : NOBODY}
           paused={paused} onBack={goRoster} onSelectAgent={selectAgentFromThreads}
           onOpenFile={onOpenFile} onDismiss={goRoster} />
+      ) : view.kind === 'agent' && view.call && view.runId ? (
+        <SubAgentView runId={view.runId} handle={view.handle} call={view.call} working={working} steps={steps} paused={paused}
+          onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : view.kind === 'agent' ? (
         <AgentView channelId={channelId} handle={view.handle} run={agentRun} agents={agents} providers={providers}
           seen={!agentRun || agentRun === latestRun ? activity : NOBODY} direct={direct}
@@ -380,6 +385,48 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
           ? <Now channelId={channelId} handle={handle} label={doingLabel} paused={paused} />
           : <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this channel.</Text>}
       </View>}
+  </>;
+});
+
+/**
+ * What a sub-agent of a CLI's own did, out of the log of the agent that started it, as an agent's log shows it: what it
+ * was asked, then its steps, live while it goes on.
+ */
+const SubAgentView = memo(function SubAgentView({runId, handle, call, working, steps: source, paused, onBack, onOpenFile, onDismiss}: {
+  runId: string; handle: string; call: string; working: boolean; steps: StepsSource; paused?: boolean;
+  onBack: () => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const {steps, loading, hasMore, loadingEarlier, loadEarlier} = useSteps(source, runId, handle);
+  const mine = useMemo(() => subAgentSteps(steps, call), [steps, call]);
+  const going = working && mine.going;
+  return <>
+    <View style={styles.top}>
+      <View style={styles.backTitle}>
+        <PanelHeaderButton icon="chevronLeft" label="Back" size={19} onPress={onBack} />
+        <View style={styles.subAgentIcon}><Icon name="bot" color={colors.secondary} size={17} /></View>
+        <Text selectable={false} numberOfLines={1} style={styles.title}>{mine.started ? subAgentName(mine.started) : 'Sub-agent'}</Text>
+      </View>
+      <View style={styles.topActions}>
+        <PanelHeaderButton icon="close" label="Back" onPress={onDismiss} />
+      </View>
+    </View>
+    {!mine.steps.length && !going && !loading && !hasMore
+      ? <View style={styles.emptyAgent}><Text selectable={false} style={styles.emptyAgentText}>No activity yet in this run.</Text></View>
+      : <FadingScroll key={`${runId}:${handle}:${call}`} surface={colors.panel} onward="end" label="Scroll to the end" startAtEnd follow={going}
+        contentContainerStyle={[styles.content, styles.log]}>
+        {hasMore && !mine.started ? (
+          <Hoverable accessibilityRole="button" accessibilityLabel="Show earlier steps" disabled={loadingEarlier} onPress={loadEarlier}
+            style={({hovered, pressed}) => [styles.logToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+            <Text selectable={false} style={styles.logToggleText}>{loadingEarlier ? 'Loading earlier steps…' : 'Show earlier steps'}</Text>
+          </Hoverable>
+        ) : null}
+        {mine.steps.length ? <View style={styles.work}><Steps steps={mine.steps} onOpenFile={onOpenFile} /></View> : null}
+        {going ? <View style={styles.now}>
+          <Pulse paused={paused} />
+          <Text selectable={false} numberOfLines={1} style={styles.nowText}>Working</Text>
+        </View> : null}
+      </FadingScroll>}
   </>;
 });
 
@@ -563,6 +610,7 @@ const useStyles = themed(colors => StyleSheet.create({
   memberActivity: {fontSize: 12, lineHeight: 16, color: colors.muted, flexShrink: 1},
   chevronSlot: {width: 14, height: 14, alignItems: 'center', justifyContent: 'center'},
   statusCorner: {position: 'absolute', right: -2, bottom: -2, alignItems: 'center', justifyContent: 'center'},
+  subAgentIcon: {width: 26, height: 26, alignItems: 'center', justifyContent: 'center'},
   emptyAgent: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 10},
   emptyAgentText: {fontSize: 13.5, color: colors.muted, textAlign: 'center'},
   logFooter: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingTop: 2},

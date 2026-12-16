@@ -14,7 +14,7 @@ import {ModelPicker} from './ModelPicker';
 import type {BrowserSettings, BrowserState, Extensions, FileView, Provider, ProviderId, Seat, Settings, Theme} from './protocol';
 import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
-import {anyBrowser, browserChoices, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
+import {anyBrowser, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
@@ -28,6 +28,8 @@ const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
 ];
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
+/** Each browser's part of the Browser choice: room for the longest name, Microsoft Edge. */
+const BROWSER_SEGMENT = 108;
 
 /** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
 export type Recording = {id: string; refusal: string | null};
@@ -128,6 +130,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     const installedList = providerList.filter(item => item.installed);
     const installed = installedList.map(item => item.id);
     const browserOn = anyBrowser(settings.browser, installed);
+    const pick = browserRow(browser);
     body = <>
       <Group>
         <Row label="Your name" caption="Shown on your messages and at the foot of the sidebar.">
@@ -191,11 +194,17 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           </View> : undefined}>
           <Switch label="Browser access" value={browserOn} disabled={!installed.length} onChange={on => setBrowser({...settings.browser, ...everyBrowser(on, installed)})} />
         </Row>
-        {browserOn ? <Row label="Browser" caption={browser.download.error ?? undefined} danger>
-          {browser.current === 'chromium' && !browser.downloaded ? browser.download.progress !== null
-            ? <Text accessibilityLiveRegion="polite" style={styles.fetching}>{`Downloading… ${browser.download.progress}%`}</Text>
-            : <Button label={`Download, ${browser.megabytes} MB`} onPress={onDownloadBrowser} accessibilityLabel={`Download Chromium, ${browser.megabytes} MB`} /> : null}
-          <Segmented label="Browser" value={browser.current} options={browserChoices(browser)} onChange={chosen => setBrowser({...settings.browser, chosen})} />
+        {browserOn ? <Row label="Browser" below={browser.download.error
+          ? <Text accessibilityRole="alert" style={[styles.caption, styles.captionDanger, styles.browserError]}>{browser.download.error}</Text> : undefined}>
+          {/* At most four fifths of the row, so its label keeps its place; what does not fit on one line goes on a second. */}
+          <View style={styles.browserPick}>
+            {pick.download === 'offer'
+              ? <Button label={`Download, ${browser.megabytes} MB`} onPress={onDownloadBrowser} accessibilityLabel={`Download Chromium, ${browser.megabytes} MB`} />
+              : pick.download !== null ? <Text accessibilityLiveRegion="polite" style={styles.fetching}>{`Downloading… ${pick.download}%`}</Text> : null}
+            {pick.only !== null ? <Text selectable={false} numberOfLines={1} style={styles.browserOnly}>{pick.only}</Text>
+              : <Segmented label="Browser" value={browser.current} options={pick.choices} onChange={chosen => setBrowser({...settings.browser, chosen})}
+                style={[styles.browsers, {width: pick.choices.length * BROWSER_SEGMENT + 4}]} />}
+          </View>
         </Row> : null}
         <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it.">
           <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
@@ -461,6 +470,11 @@ const useStyles = themed(colors => StyleSheet.create({
   caption: {fontSize: 12.5, lineHeight: 17, color: colors.muted},
   captionDanger: {color: colors.danger},
   fetching: {fontSize: 13, color: colors.secondary, fontVariant: ['tabular-nums']},
+  browserPick: {flexShrink: 1, maxWidth: '80%', flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', alignItems: 'center', gap: 8},
+  browserOnly: {fontSize: 13, color: colors.secondary, flexShrink: 1},
+  browserError: {marginTop: 4},
+  // Its own width, as one with no width set stretches over all the room it is given; less only where the row has not that.
+  browsers: {maxWidth: '100%', flexShrink: 1},
   theme: {width: 230},
   dmRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
   dmName: {flex: 1, fontSize: 14, color: colors.text},

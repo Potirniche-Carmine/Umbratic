@@ -76,6 +76,7 @@ const SAID: Record<Exclude<StepAct, 'read' | 'edit'>, [string, (count: number) =
   search: ['searched the folder', count => `searched the folder ${count} times`],
   web: ['searched the web', count => `searched the web ${count} times`],
   agent: ['ran a subagent', count => `ran ${count} subagents`],
+  agentDone: ['a subagent ended', count => `${count} subagents ended`],
   taskAdded: ['added task', count => `added task ${count} times`],
   taskStarted: ['started task', count => `started task ${count} times`],
   taskCompleted: ['completed task', count => `completed task ${count} times`],

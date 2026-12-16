@@ -1031,6 +1031,8 @@ pub enum StepAct {
     Web,
     /// It started a sub-agent of its CLI's own.
     Agent,
+    /// A sub-agent of its CLI's own ended: the last step under the call that started it.
+    AgentDone,
     /// It added a task to its to-do list.
     TaskAdded,
     /// It started a task of its to-do list.

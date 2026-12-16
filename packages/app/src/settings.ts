@@ -44,6 +44,15 @@ export function browserChoices(state: BrowserState): {id: Browser; label: string
     .map(id => ({id, label: BROWSER_NAMES[id]}));
 }
 
+/** What the Browser row in Settings shows at its right: Chromium's download when Chromium is in effect and not
+ * downloaded (`offer`, or how far it has come), and the choice of browser, or with only one, that browser's name,
+ * as a choice of one offers nothing. */
+export function browserRow(state: BrowserState): {download: 'offer' | number | null; choices: {id: Browser; label: string}[]; only: string | null} {
+  const choices = browserChoices(state);
+  const download = state.current === 'chromium' && !state.downloaded ? state.download.progress ?? 'offer' : null;
+  return {download, choices, only: choices.length === 1 ? choices[0].label : null};
+}
+
 /** Whether `next` Browser access, from `before`, has to download Chromium first: it turns access on for a CLI or
  * chooses Chromium, and Chromium is then the browser in effect, not downloaded, and not downloading. */
 export function needsDownload(before: BrowserSettings, next: BrowserSettings, state: BrowserState): boolean {

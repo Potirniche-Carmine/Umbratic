@@ -299,12 +299,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     act: (taskId, action) => actions.changeTask(channelId, taskId, action),
     view: taskId => { setPanelView({kind: 'diff', taskId}); setPanelOpen(true); },
   } : undefined), [channelId, actions]);
-  // A worker on a task opens that task's thread; anyone else what they did.
+  // A worker on a task opens that task's thread; anyone else what they did; a sub-agent of a CLI's own, started by the
+  // `call` in that agent's log of `runId`, what it did.
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
-  const openAgent = useCallback((handle: string, runId?: string) => {
-    const task = openTaskOf(tasksRef.current, handle);
-    setPanelView(task ? {kind: 'task', taskId: task.id} : {kind: 'agent', handle, runId});
+  const openAgent = useCallback((handle: string, runId?: string, call?: string) => {
+    const task = call ? null : openTaskOf(tasksRef.current, handle);
+    setPanelView(task ? {kind: 'task', taskId: task.id} : {kind: 'agent', handle, runId, call});
     setPanelOpen(true);
   }, []);
   const onToggleNotes = useCallback(() => {
