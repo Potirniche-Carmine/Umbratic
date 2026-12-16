@@ -39,6 +39,7 @@ create table tasks (channel_id text not null references channels(id) on delete c
   author text not null, replies integer not null default 0, root_seq integer not null default 0, session text,
   worktree text, base text, reviews integer not null default 0, land_from text, land_to text, landing text,
   resumes_at integer, seat text, skills text, created_at integer not null, updated_at integer not null, primary key (channel_id, id));
+create index tasks_by_channel_created on tasks (channel_id, created_at);
 create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');
 create index tasks_board_done on tasks (updated_at desc) where status in ('done', 'failed', 'stopped');
 create index tasks_by_status on tasks (status) where status in ('working', 'paused');
@@ -400,6 +401,7 @@ pub struct StoredTask {
 /// Everything `channels.open` needs from SQLite, loaded under one connection lock.
 pub struct OpenedChannel {
     pub messages: Vec<Message>,
+    pub has_more: bool,
     pub last: Vec<Step>,
     pub tasks: Vec<Task>,
     /// Whether opening changed `current` or cleared unread messages in SQLite.
@@ -785,13 +787,16 @@ fn backfill_channel_questions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
 
 impl Store {
     fn connect(file: &Path) -> Result<Connection> {
+        let existed = std::fs::metadata(file).is_ok_and(|meta| meta.len() > 0);
         let db = Connection::open(file).map_err(failed)?;
         // Per-connection pragmas: WAL + synchronous=NORMAL + 32 MiB cache & 256 MiB mmap keeps hot reads, indexes,
-        // and cascade deletes in memory without disk thrashing.
+        // and cascade deletes in memory without disk thrashing. Skip persistent header pragmas on existing WAL files
+        // to avoid an unnecessary write-lock acquisition on every cold open.
+        if !existed {
+            db.execute_batch("pragma auto_vacuum = incremental; pragma journal_mode = wal;").map_err(failed)?;
+        }
         db.execute_batch(
-            "pragma auto_vacuum = incremental;
-             pragma journal_mode = wal;
-             pragma synchronous = normal;
+            "pragma synchronous = normal;
              pragma busy_timeout = 5000;
              pragma foreign_keys = on;
              pragma temp_store = memory;
@@ -801,6 +806,12 @@ impl Store {
              pragma journal_size_limit = 16777216;",
         )
         .map_err(failed)?;
+        if existed {
+            let mode: String = db.query_row("pragma journal_mode", [], |row| row.get(0)).unwrap_or_default();
+            if !mode.eq_ignore_ascii_case("wal") {
+                db.execute_batch("pragma auto_vacuum = incremental; pragma journal_mode = wal;").map_err(failed)?;
+            }
+        }
         Ok(db)
     }
 
@@ -867,6 +878,13 @@ impl Store {
                 tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
                 tx.commit().map_err(failed)?;
             }
+        }
+        // Ensure index for ordered channel task listing exists on pre-existing v26 DBs without write lock when present.
+        let has_task_idx: bool = db
+            .query_row("select exists(select 1 from sqlite_master where type = 'index' and name = 'tasks_by_channel_created')", [], |row| row.get(0))
+            .unwrap_or(true);
+        if !has_task_idx {
+            let _ = db.execute("create index if not exists tasks_by_channel_created on tasks (channel_id, created_at)", []);
         }
         // No worker survives a restart: only acquire a write transaction if any task was left `working`.
         let has_working: bool = db
@@ -1124,11 +1142,12 @@ impl Store {
     /// worker writes never stall UI opens; acquires the writer lock in one transaction only if `current` or `read_seq`
     /// actually changes. When `set_current` is false (e.g. opening a secondary split pane), `current` is left untouched.
     pub fn open_channel(&self, id: &str, current_key: &str, include_last: bool, set_current: bool) -> Result<OpenedChannel> {
-        self.open_channel_since(id, current_key, include_last, set_current, None)
+        self.open_channel_since(id, current_key, include_last, set_current, None, None)
     }
 
-    /// Incremental variant of `open_channel`: when `after_seq` is `Some(seq)`, only messages with `seq > after_seq` are
-    /// loaded (zero message rows when the client's cached tail is already up to date).
+    /// Incremental and paginated variant of `open_channel`: when `after_seq` is `Some(seq)`, only messages with
+    /// `seq > after_seq` are loaded; otherwise when `limit` is `Some(n)`, only the newest `n` messages are loaded
+    /// (with `has_more = true` when older rows remain in SQLite).
     pub fn open_channel_since(
         &self,
         id: &str,
@@ -1136,13 +1155,14 @@ impl Store {
         include_last: bool,
         set_current: bool,
         after_seq: Option<i64>,
+        limit: Option<usize>,
     ) -> Result<OpenedChannel> {
         let cached_current: Option<Option<String>> = if set_current {
             self.snapshot_read().as_ref().map(|snap| snap.current.clone())
         } else {
             None
         };
-        let (read_seq, unread_count, last_seq, messages, prev_current, last, tasks) = {
+        let (read_seq, unread_count, last_seq, messages, has_more, prev_current, last, tasks) = {
             let db = self.read_lock();
             let (read_seq, unread_count, last_seq): (i64, u32, i64) = db
                 .prepare_cached("select read_seq, unread_count, last_seq from channels where id = ?1")
@@ -1151,10 +1171,11 @@ impl Store {
                 .optional()
                 .map_err(failed)?
                 .ok_or_else(|| "That channel no longer exists.".to_owned())?;
-            let messages = match after_seq {
-                Some(since) if last_seq <= since => Vec::new(),
-                Some(since) => Self::messages_after_in(&db, id, since)?,
-                None => Self::messages_in(&db, id)?,
+            let (messages, has_more) = match (after_seq, limit) {
+                (Some(since), _) if last_seq <= since => (Vec::new(), false),
+                (Some(since), _) => (Self::messages_after_in(&db, id, since)?, false),
+                (None, Some(n)) => Self::messages_tail_in(&db, id, n)?,
+                (None, None) => (Self::messages_in(&db, id)?, false),
             };
             let prev_current: Option<String> = if set_current {
                 match cached_current {
@@ -1171,7 +1192,7 @@ impl Store {
             };
             let last = if include_last { Self::last_steps_in(&db, id)? } else { Vec::new() };
             let tasks = Self::tasks_in(&db, id)?.into_iter().map(|stored| stored.task).collect();
-            (read_seq, unread_count, last_seq, messages, prev_current, last, tasks)
+            (read_seq, unread_count, last_seq, messages, has_more, prev_current, last, tasks)
         };
         let max_seq = messages.last().map_or(last_seq, |message| message.seq.max(last_seq));
         let has_unread = unread_count > 0
@@ -1220,7 +1241,7 @@ impl Store {
                 });
             }
         }
-        Ok(OpenedChannel { messages, last, tasks, changed, unread_cleared: has_unread && need_read_seq })
+        Ok(OpenedChannel { messages, has_more, last, tasks, changed, unread_cleared: has_unread && need_read_seq })
     }
 
     /// Keeps a new channel or DM. One with no folder gets its scratch folder.
@@ -1240,6 +1261,16 @@ impl Store {
     /// `Store::open` made with the database is taken in the same transaction that adds the channel, so a later launch,
     /// or one after the person removed the channel, adds nothing. A database that was kept as it was has no mark.
     pub fn add_first_channel(&self, name: &str) -> Result<Option<StoredChannel>> {
+        // Fast read-only check so normal launches skip acquiring a write transaction.
+        let due: bool = self
+            .read_lock()
+            .prepare_cached("select exists(select 1 from settings where key = ?1)")
+            .map_err(failed)?
+            .query_row([FIRST_CHANNEL], |row| row.get(0))
+            .map_err(failed)?;
+        if !due {
+            return Ok(None);
+        }
         let db = self.lock();
         let tx = db.unchecked_transaction().map_err(failed)?;
         if tx.prepare_cached("delete from settings where key = ?1").map_err(failed)?.execute([FIRST_CHANNEL]).map_err(failed)? == 0 {
@@ -1404,24 +1435,28 @@ impl Store {
             }
         }
         tx.commit().map_err(failed)?;
-        for id in &changed {
-            self.patch_channel(id, |channel| channel.archived = archived);
+        if !changed.is_empty() {
+            self.mutate_snapshot(|slot| {
+                if let Some(cached) = slot.as_mut() {
+                    let channels = &mut Arc::make_mut(cached).channels;
+                    for id in &changed {
+                        if let Some(channel) = channels.iter_mut().find(|channel| channel.id == *id) {
+                            Arc::make_mut(channel).archived = archived;
+                        }
+                    }
+                }
+            });
         }
         Ok(changed)
     }
 
-    /// Removes a channel with everything kept for it: its messages, steps and sessions, its images and its scratch
-    /// folder.
-    pub fn remove_channel(&self, id: &str) -> Result<()> {
-        {
+    /// Removes a channel's database rows and own folders immediately and updates the cached snapshot without stalling
+    /// on SQLite vacuum/checkpoint. Call `reclaim_removed_channel` on a background blocking thread afterwards.
+    pub fn remove_channel_fast(&self, id: &str) -> Result<bool> {
+        let deleted = {
             let db = self.lock();
             let deleted = db.prepare_cached("delete from channels where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
             if deleted > 0 {
-                Self::reclaim_freelist(&db, None);
-                {
-                    let _readers = self.readers.lock_all();
-                    let _ = db.execute_batch("pragma wal_checkpoint(truncate);");
-                }
                 self.mutate_snapshot(|slot| {
                     if let Some(cached) = slot.as_mut() {
                         let snap = Arc::make_mut(cached);
@@ -1435,10 +1470,32 @@ impl Store {
                     }
                 });
             }
-        }
+            deleted
+        };
         remove_own_folder(&self.images_dir, &self.images_dir.join(id));
         let scratch = self.data_dir.join("scratch");
         remove_own_folder(&scratch, &scratch.join(id));
+        Ok(deleted > 0)
+    }
+
+    /// Background SQLite cleanup after `remove_channel_fast`: incrementally reclaims freed pages without locking out readers.
+    pub fn reclaim_removed_channel(&self) {
+        let db = self.lock();
+        Self::reclaim_freelist(&db, Some(256));
+        let _ = db.execute_batch("pragma wal_checkpoint(passive);");
+    }
+
+    /// Removes a channel with everything kept for it: its messages, steps and sessions, its images and its scratch
+    /// folder, and synchronously reclaims freed disk pages.
+    pub fn remove_channel(&self, id: &str) -> Result<()> {
+        if self.remove_channel_fast(id)? {
+            let db = self.lock();
+            Self::reclaim_freelist(&db, None);
+            {
+                let _readers = self.readers.lock_all();
+                let _ = db.execute_batch("pragma wal_checkpoint(truncate);");
+            }
+        }
         Ok(())
     }
 
@@ -2406,6 +2463,55 @@ impl Store {
             out.push(Self::map_message_row(channel_id, row, &mut author_cache).map_err(failed)?);
         }
         Ok(out)
+    }
+
+    /// Loads the newest `limit` messages of a channel (oldest first) via `(channel_id, seq)` descending scan,
+    /// returning `(messages, has_more)` without an extra `COUNT(*)` query.
+    fn messages_tail_in(db: &Connection, channel_id: &str, limit: usize) -> Result<(Vec<Message>, bool)> {
+        let fetch = (limit.saturating_add(1)) as i64;
+        let mut query = db
+            .prepare_cached(
+                "select id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images, thread
+                 from messages where channel_id = ?1 order by seq desc limit ?2",
+            )
+            .map_err(failed)?;
+        let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
+        let mut rows = query.query(params![channel_id, fetch]).map_err(failed)?;
+        let mut out = Vec::with_capacity(limit.min(512));
+        while let Some(row) = rows.next().map_err(failed)? {
+            out.push(Self::map_message_row(channel_id, row, &mut author_cache).map_err(failed)?);
+        }
+        let has_more = out.len() > limit;
+        if has_more {
+            out.truncate(limit);
+        }
+        out.reverse();
+        Ok((out, has_more))
+    }
+
+    /// Loads up to `limit` messages strictly before `before_seq` (oldest first), returning `(messages, has_more)`.
+    pub fn messages_before(&self, channel_id: &str, before_seq: i64, limit: usize) -> Result<(Vec<Message>, bool)> {
+        let limit = limit.clamp(1, 2000);
+        let fetch = (limit.saturating_add(1)) as i64;
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached(
+                "select id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images, thread
+                 from messages where channel_id = ?1 and seq < ?2 order by seq desc limit ?3",
+            )
+            .map_err(failed)?;
+        let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
+        let mut rows = query.query(params![channel_id, before_seq, fetch]).map_err(failed)?;
+        let mut out = Vec::with_capacity(limit.min(512));
+        while let Some(row) = rows.next().map_err(failed)? {
+            out.push(Self::map_message_row(channel_id, row, &mut author_cache).map_err(failed)?);
+        }
+        let has_more = out.len() > limit;
+        if has_more {
+            out.truncate(limit);
+        }
+        out.reverse();
+        Ok((out, has_more))
     }
 
     /// Every message in a specific task thread, oldest first, using the partial `messages_by_thread` index.
@@ -3909,5 +4015,48 @@ mod tests {
         let after = std::fs::metadata(&db_path).unwrap().len();
         let wal_after = std::fs::metadata(data.path().join("umbratic.sqlite-wal")).map(|m| m.len()).unwrap_or(0);
         assert!(after < before * 7 / 10, "expected disk space reclamation: before={before} after={after} wal={wal_after}");
+    }
+
+    #[test]
+    fn paginated_open_and_messages_before() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let ch = store.add_channel(ChannelKind::Channel, "long", Some("/tmp/long"), None, false).unwrap().id;
+        for i in 1..=25 {
+            store
+                .post(Draft {
+                    channel_id: &ch,
+                    run_id: "r1",
+                    from: if i % 2 == 1 { "user" } else { LEAD },
+                    to: vec![if i % 2 == 1 { LEAD } else { "user" }.into()],
+                    kind: MessageKind::Message,
+                    main: true,
+                    body: &format!("msg-{i}"),
+                    images: Vec::new(),
+                    verdict: None,
+                    author: None,
+                    thread: None,
+                })
+                .unwrap();
+        }
+        let opened = store.open_channel_since(&ch, "current", false, true, None, Some(10)).unwrap();
+        assert!(opened.has_more);
+        let seqs: Vec<i64> = opened.messages.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, (16..=25).collect::<Vec<_>>());
+
+        let (page2, more2) = store.messages_before(&ch, seqs[0], 10).unwrap();
+        assert!(more2);
+        let seqs2: Vec<i64> = page2.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs2, (6..=15).collect::<Vec<_>>());
+
+        let (page3, more3) = store.messages_before(&ch, seqs2[0], 10).unwrap();
+        assert!(!more3);
+        let seqs3: Vec<i64> = page3.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs3, (1..=5).collect::<Vec<_>>());
+
+        // Unlimited open returns all 25 with has_more == false.
+        let all = store.open_channel_since(&ch, "current", false, false, None, None).unwrap();
+        assert!(!all.has_more);
+        assert_eq!(all.messages.len(), 25);
     }
 }

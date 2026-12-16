@@ -1,5 +1,5 @@
-import React, {memo, useEffect, useMemo, useState} from 'react';
-import {ScrollView, StyleSheet, Text, View, type TextStyle, type ViewStyle} from 'react-native';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent, type TextStyle, type ViewStyle} from 'react-native';
 import {changesSummary, diffLines, type DiffLine} from './changes';
 import {mono} from './colors';
 import {noFocusRing, web} from './host';
@@ -10,6 +10,9 @@ import {themed, useTheme} from './theme';
 import {PanelHeaderButton} from './ThreadsPanel';
 
 const LINE_HEIGHT = 19;
+const FILE_HEIGHT = 35;
+const VIRTUALIZE_DIFF_AT = 150;
+const DIFF_OVERSCAN = 30;
 
 type DiffStyles = ReturnType<typeof useStyles>;
 
@@ -47,6 +50,15 @@ const DiffRow = memo(function DiffRow({line, tokens, styles}: {line: DiffLine; t
   </View>;
 });
 
+function rowAtOffset(offsets: Float64Array, y: number): number {
+  let lo = 0, hi = Math.max(0, offsets.length - 2);
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (offsets[mid] <= y) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
+
 /**
  * What a finished task changed, read-only, in the right panel: each file's lines added and taken out. In a folder that
  * is not a git repository, the files it changed.
@@ -79,6 +91,44 @@ export const DiffView = memo(function DiffView({channelId, task, load, onBack, o
     });
   }, [diff, commit]);
 
+  const virtualize = lines.length > VIRTUALIZE_DIFF_AT;
+  const offsets = useMemo(() => {
+    if (!virtualize) return null;
+    const out = new Float64Array(lines.length + 1);
+    for (let i = 0; i < lines.length; i++) {
+      out[i + 1] = out[i] + (lines[i].line.kind === 'file' ? FILE_HEIGHT : LINE_HEIGHT);
+    }
+    return out;
+  }, [lines, virtualize]);
+
+  const scrollY = useRef(0);
+  const viewH = useRef(600);
+  const [range, setRange] = useState<[number, number]>([0, VIRTUALIZE_DIFF_AT]);
+  const updateRange = useCallback((y: number, h: number) => {
+    if (!offsets) return;
+    const first = Math.max(0, rowAtOffset(offsets, y) - DIFF_OVERSCAN);
+    const last = Math.min(lines.length, rowAtOffset(offsets, y + h) + DIFF_OVERSCAN + 1);
+    setRange(prev => (prev[0] === first && prev[1] === last ? prev : [first, last]));
+  }, [offsets, lines.length]);
+  useEffect(() => {
+    scrollY.current = 0;
+    if (offsets) updateRange(0, viewH.current);
+  }, [offsets, updateRange]);
+  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    scrollY.current = event.nativeEvent.contentOffset.y;
+    updateRange(scrollY.current, viewH.current);
+  }, [updateRange]);
+  const onLayout = useCallback((event: LayoutChangeEvent) => {
+    viewH.current = event.nativeEvent.layout.height;
+    updateRange(scrollY.current, viewH.current);
+  }, [updateRange]);
+
+  const start = virtualize && offsets ? Math.min(range[0], lines.length) : 0;
+  const end = virtualize && offsets ? Math.min(range[1], lines.length) : lines.length;
+  const topPad = virtualize && offsets ? offsets[start] : 0;
+  const bottomPad = virtualize && offsets ? offsets[lines.length] - offsets[end] : 0;
+  const visible = virtualize ? lines.slice(start, end) : lines;
+
   return <>
     <View style={styles.top}>
       <View style={styles.titleRow}>
@@ -90,11 +140,14 @@ export const DiffView = memo(function DiffView({channelId, task, load, onBack, o
       </View>
       <PanelHeaderButton icon="close" label="Close" onPress={onClose} />
     </View>
-    <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.body}>
+    <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.body}
+      onScroll={virtualize ? onScroll : undefined} onLayout={virtualize ? onLayout : undefined} scrollEventThrottle={32}>
       {diff && 'error' in diff ? <Text style={styles.error}>{diff.error}</Text> : null}
       <ScrollView horizontal {...noFocusRing} contentContainerStyle={styles.sheet}>
         <View style={styles.lines}>
-          {lines.map(({line, tokens}, index) => <DiffRow key={index} line={line} tokens={tokens} styles={styles} />)}
+          {topPad > 0 ? <View style={{height: topPad}} /> : null}
+          {visible.map(({line, tokens}, idx) => <DiffRow key={start + idx} line={line} tokens={tokens} styles={styles} />)}
+          {bottomPad > 0 ? <View style={{height: bottomPad}} /> : null}
         </View>
       </ScrollView>
     </ScrollView>

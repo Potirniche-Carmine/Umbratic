@@ -4,7 +4,7 @@ import Svg, {Circle} from 'react-native-svg';
 import {CircleFill} from './Avatar';
 import {mono} from './colors';
 import {themed, useTheme} from './theme';
-import {cursorStyle, desktop, hoverProps, noFocusRing, useHoverCursor, web} from './host';
+import {cursorStyle, desktop, hoverProps, isScrolling, noFocusRing, useHoverCursor, web} from './host';
 import {Icon, type IconName} from './Icon';
 import {measure, type Rect} from './Menu';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, SPRING, spring, useReducedMotion, useSpring} from './motion';
@@ -24,7 +24,7 @@ const PlainHoverable = forwardRef<View, HoverableProps>(function PlainHoverable(
   const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered && !props.disabled);
   return <Pressable ref={ref} {...noFocusRing} {...props}
-    onHoverIn={event => { setBits(b => b | 1); onHoverIn?.(event); }}
+    onHoverIn={event => { if (!isScrolling()) setBits(b => b | 1); onHoverIn?.(event); }}
     onHoverOut={event => { setBits(b => b & ~1); onHoverOut?.(event); }}
     onPressIn={event => { setBits(b => b | 2); onPressIn?.(event); }}
     onPressOut={event => { setBits(b => b & ~2); onPressOut?.(event); }}
@@ -41,7 +41,7 @@ const SpringHoverable = forwardRef<View, HoverableProps & {press: number}>(funct
   const active = pressed && !props.disabled;
   const scale = useSpring(active ? press : 1, active ? SPRING.pressIn : SPRING.pressOut, NATIVE_DRIVER);
   return <AnimatedPressable ref={ref} {...noFocusRing} {...props}
-    onHoverIn={event => { setBits(b => b | 1); onHoverIn?.(event); }}
+    onHoverIn={event => { if (!isScrolling()) setBits(b => b | 1); onHoverIn?.(event); }}
     onHoverOut={event => { setBits(b => b & ~1); onHoverOut?.(event); }}
     onPressIn={event => { setBits(b => b | 2); onPressIn?.(event); }}
     onPressOut={event => { setBits(b => b & ~2); onPressOut?.(event); }}

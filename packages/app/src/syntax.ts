@@ -117,7 +117,7 @@ const DOTFILE = /^\.[A-Za-z][\w.-]*$/;
 const DOT_DIR = /^\.(?:git|github|gitlab|vscode|idea|cargo|venv|next|nuxt|expo|cache|turbo|gradle|mvn)$/i;
 
 const NAMES_FILE_CACHE = new Map<string, boolean>();
-const MAX_NAMES_FILE_CACHE = 512;
+const MAX_NAMES_FILE_CACHE = 1024;
 
 /**
  * Whether a piece of inline code names a file (not a folder), which is drawn in link colour and opens in the file
@@ -127,9 +127,16 @@ const MAX_NAMES_FILE_CACHE = 512;
 export function namesFile(code: string): boolean {
   if (!code) return false;
   const cached = NAMES_FILE_CACHE.get(code);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    NAMES_FILE_CACHE.delete(code);
+    NAMES_FILE_CACHE.set(code, cached);
+    return cached;
+  }
   const result = computeNamesFile(code);
-  if (NAMES_FILE_CACHE.size >= MAX_NAMES_FILE_CACHE) NAMES_FILE_CACHE.clear();
+  if (NAMES_FILE_CACHE.size >= MAX_NAMES_FILE_CACHE) {
+    const oldest = NAMES_FILE_CACHE.keys().next().value;
+    if (oldest !== undefined) NAMES_FILE_CACHE.delete(oldest);
+  }
   NAMES_FILE_CACHE.set(code, result);
   return result;
 }
@@ -916,7 +923,7 @@ function tokenizeCodeLine(line: string, lang: Language, state: LexState): Token[
 
 const MAX_HIGHLIGHT_LINES = 2500;
 const MAX_TOKENIZE_LINE = 2000;
-const MAX_TOKENIZE_CACHE = 48;
+const MAX_TOKENIZE_CACHE = 256;
 const TOKENIZE_CACHE = new Map<string, Token[][]>();
 
 function tokenizeOneLine(line: string, lang: Language, state: LexState): Token[] {

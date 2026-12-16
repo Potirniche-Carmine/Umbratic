@@ -25,7 +25,7 @@ export class Engine {
   private statusListeners = new Set<(status: EngineStatus) => void>();
   private behindListeners = new Set<() => void>();
   private retry: ReturnType<typeof setTimeout> | null = null;
-  private delay = 500;
+  private delay = 100;
   private closed = false;
   status: EngineStatus = 'connecting';
 
@@ -62,12 +62,12 @@ export class Engine {
           this.recvChain = this.recvChain.then(() => seal.ready()).then(() => {
             if (this.socket !== socket) return;
             this.ready = true;
-            this.delay = 500;
+            this.delay = 100;
             this.setStatus('open');
           });
         } else {
           this.ready = true;
-          this.delay = 500;
+          this.delay = 100;
           this.setStatus('open');
         }
         return;

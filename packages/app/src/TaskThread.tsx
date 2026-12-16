@@ -140,10 +140,20 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const runId = taskRun(task.id);
+  const needReviewer = useMemo(
+    () => !!activity.reviewer?.working || messages.some(message => message.from === 'reviewer'),
+    [activity.reviewer?.working, messages],
+  );
   const worker = useSteps(source, runId, task.handle);
-  const reviewer = useSteps(source, runId, 'reviewer');
+  const reviewer = useSteps(source, runId, 'reviewer', needReviewer);
   const workerSteps = useMemo(() => stepsByMessage(messages, task.handle, worker.steps), [messages, task.handle, worker.steps]);
   const reviewerSteps = useMemo(() => stepsByMessage(messages, 'reviewer', reviewer.steps), [messages, reviewer.steps]);
+  const latestError = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].kind === 'error') return messages[i].body;
+    }
+    return undefined;
+  }, [messages]);
   const model = authorModelName(task.author, task.handle, agents, providers);
   const person = userName?.trim() || 'You';
   const working = task.status === 'working';
@@ -188,7 +198,7 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
         <NowLine channelId={channelId} handle={now.handle} steps={now.steps} paused={paused} onOpenFile={onOpenFile} />
       </View> : null}
       {task.landing && changes ? <View style={styles.nowRow}>
-        <ChangesLine task={task} actions={changes} said={[...messages].reverse().find(message => message.kind === 'error')?.body} />
+        <ChangesLine task={task} actions={changes} said={latestError} />
       </View> : null}
     </FadingScroll>
     <Reply key={task.id} task={task} onSend={body => onReply(body, task.id)} />

@@ -296,16 +296,44 @@ case "$1" in
 esac
 echo "agy $*" >> "$UMBRATIC_STAND_IN/calls"
 session=agy-$$
-prompt=$2
-while [ $# -gt 0 ]; do [ "$1" = --conversation ] && session=$2; shift; done
-printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
-. "$UMBRATIC_STAND_IN/brain"
-printf '{"event":"init","conversation_id":"%s"}\n' "$session"
-printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_type":"agent_response"}}\n' "$session"
-printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"%s"}}\n' "$session" "$reply"
+while IFS= read -r line; do
+  req_id=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"additionalDirectories":{}}}}}\n' "$req_id" ;;
+    *'"method":"session/new"'*)
+      # Extract per-session umbratic bridge env vars from mcpServers so `tool()` in BRAIN uses them.
+      eval "$(printf '%s\n' "$line" | python3 -c 'import json,sys,shlex
+msg=json.load(sys.stdin)
+for s in msg.get("params",{}).get("mcpServers",[]):
+  if s.get("name")=="umbratic":
+    for e in s.get("env",[]):
+      print("export " + e["name"] + "=" + shlex.quote(str(e["value"])))')"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"auto"},{"id":"plan"}]}}}\n' "$req_id" "$session" ;;
+    *'"method":"session/resume"'*|*'"method":"session/load"'*)
+      session=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin)["params"]["sessionId"])')
+      echo "agy $* resume $session" >> "$UMBRATIC_STAND_IN/calls"
+      eval "$(printf '%s\n' "$line" | python3 -c 'import json,sys,shlex
+msg=json.load(sys.stdin)
+for s in msg.get("params",{}).get("mcpServers",[]):
+  if s.get("name")=="umbratic":
+    for e in s.get("env",[]):
+      print("export " + e["name"] + "=" + shlex.quote(str(e["value"])))')"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$req_id" "$session" ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$req_id" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$(printf '%s\n' "$line" | python3 -c 'import json,sys; blocks=json.load(sys.stdin)["params"]["prompt"]; print("\n".join(b.get("text","") for b in blocks if b.get("type")=="text"))')
+      printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
+      . "$UMBRATIC_STAND_IN/brain"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$session" "$reply"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+      exit 0 ;;
+  esac
+done
 "#;
 
-/// Grok Build takes its prompt as part of an option and writes its answer in pieces.
+/// Grok Build runs over ACP (`grok agent --no-leader ... stdio`) and answers billing/model probes over the same pipe.
 const GROK: &str = r#"#!/bin/sh
 case "$1" in
   plugin|mcp) cli=grok; . "$UMBRATIC_STAND_IN/extensions" ;;
@@ -316,34 +344,53 @@ case "$1" in
     [ -e "$UMBRATIC_STAND_IN/grok-out" ] && { echo "You are not authenticated."; exit 0; }
     printf 'You are logged in with grok.com.\n\nDefault model: grok-stand-in\n\nAvailable models:\n  * grok-stand-in (default)\n  - grok-small\n'; exit 0 ;;
   agent)
-    while read -r line; do
+    session=grok-$$
+    while IFS= read -r line; do
+      req_id=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
       case "$line" in
-        *'"initialize"'*) echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"_meta":{"agentVersion":"9.9.9","modelState":{"currentModelId":"grok-stand-in","availableModels":[{"modelId":"grok-stand-in","name":"Grok Stand-in","_meta":{"totalContextTokens":256000,"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"xhigh","value":"xhigh","label":"Extra High","default":false},{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}},{"modelId":"grok-small","name":"Grok Small","_meta":{"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}}]}}}}' ;;
-        *_x.ai/billing*) echo '{"jsonrpc":"2.0","id":1,"result":{"config":{"creditUsagePercent":88.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2030-03-17T17:46:40Z"}},"subscription_tier":"SuperGrok"}}' ;;
+        *'"method":"initialize"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"additionalDirectories":{}}},"_meta":{"agentVersion":"9.9.9","modelState":{"currentModelId":"grok-stand-in","availableModels":[{"modelId":"grok-stand-in","name":"Grok Stand-in","_meta":{"totalContextTokens":256000,"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"xhigh","value":"xhigh","label":"Extra High","default":false},{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}},{"modelId":"grok-small","name":"Grok Small","_meta":{"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}}]}}}}\n' "$req_id" ;;
+        *'"_x.ai/billing"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"config":{"creditUsagePercent":88.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2030-03-17T17:46:40Z"}},"subscription_tier":"SuperGrok"}}\n' "$req_id" ;;
+        *'"method":"session/new"'*)
+          echo "grok $*" >> "$UMBRATIC_STAND_IN/calls"
+          eval "$(printf '%s\n' "$line" | python3 -c 'import json,sys,shlex
+msg=json.load(sys.stdin)
+for s in msg.get("params",{}).get("mcpServers",[]):
+  if s.get("name")=="umbratic":
+    for e in s.get("env",[]):
+      print("export " + e["name"] + "=" + shlex.quote(str(e["value"])))')"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"auto"},{"id":"plan"},{"id":"bypassPermissions"}]},"configOptions":[{"id":"thought_level","category":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]}]}}\n' "$req_id" "$session" ;;
+        *'"method":"session/resume"'*|*'"method":"session/load"'*)
+          session=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin)["params"]["sessionId"])')
+          echo "grok $* resume $session" >> "$UMBRATIC_STAND_IN/calls"
+          eval "$(printf '%s\n' "$line" | python3 -c 'import json,sys,shlex
+msg=json.load(sys.stdin)
+for s in msg.get("params",{}).get("mcpServers",[]):
+  if s.get("name")=="umbratic":
+    for e in s.get("env",[]):
+      print("export " + e["name"] + "=" + shlex.quote(str(e["value"])))')"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$req_id" "$session" ;;
+        *'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$req_id" ;;
+        *'"method":"session/prompt"'*)
+          prompt=$(printf '%s\n' "$line" | python3 -c 'import json,sys; blocks=json.load(sys.stdin)["params"]["prompt"]; print("\n".join(b.get("text","") for b in blocks if b.get("type")=="text"))')
+          printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
+          . "$UMBRATIC_STAND_IN/brain"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Looking."}}}}\n' "$session"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Let me look."}}}}\n' "$session"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"Read","kind":"read","status":"in_progress","rawInput":{"path":"src/main.rs"}}}}\n' "$session"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$session" "$reply"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+          exit 0 ;;
       esac
     done
     exit 0 ;;
 esac
-session=grok-$$
-prompt=
-said=grok
-while [ $# -gt 0 ]; do
-  case "$1" in --single=*) prompt=${1#--single=} ;; *) said="$said $1" ;; esac
-  [ "$1" = --resume ] && session=$2
-  shift
-done
-echo "$said" >> "$UMBRATIC_STAND_IN/calls"
-printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
-. "$UMBRATIC_STAND_IN/brain"
-printf '{"type":"thought","data":"Looking."}\n'
-printf '{"type":"text","data":"Let me look."}\n'
-printf '{"type":"tool_call","toolCallId":"call_1","title":"Read","kind":"read","status":"in_progress","toolName":"read_file","rawInput":{"path":"src/main.rs"},"content":[],"locations":[]}\n'
-printf '{"type":"text","data":"%s"}\n' "$reply"
-printf '{"type":"end","stopReason":"end_turn","sessionId":"%s","requestId":"r-1"}\n' "$session"
+exit 1
 "#;
 
-/// OpenCode runs the models of the providers the person set up in it, a local one here; it tells their variants
-/// to a program asking its server, and each part of its answer once it is whole.
+/// OpenCode runs over ACP (`opencode acp`) for turns, and answers model/version probes as before.
 const OPENCODE: &str = r#"#!/bin/sh
 case "$1" in
   --version) echo "opencode v9.9.9"; exit 0 ;;
@@ -353,14 +400,35 @@ case "$1" in
 esac
 echo "opencode $* autoupdate=$OPENCODE_DISABLE_AUTOUPDATE" >> "$UMBRATIC_STAND_IN/calls"
 session=ses_$$
-while [ $# -gt 0 ]; do [ "$1" = -s ] && session=$2; shift; done
-prompt=$(cat)
-printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
-. "$UMBRATIC_STAND_IN/brain"
-printf '{"type":"step_start","timestamp":1,"sessionID":"%s","part":{"type":"step-start"}}\n' "$session"
-printf '{"type":"tool_use","timestamp":2,"sessionID":"%s","part":{"type":"tool","id":"call_1","tool":"read","state":{"status":"completed","input":{"path":"src/main.rs"},"output":"fn main() {}"}}}\n' "$session"
-printf '{"type":"text","timestamp":3,"sessionID":"%s","part":{"type":"text","text":"%s"}}\n' "$session" "$reply"
-printf '{"type":"step_finish","timestamp":4,"sessionID":"%s","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":900,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}}\n' "$session"
+while IFS= read -r line; do
+  req_id=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"additionalDirectories":{}}}}}\n' "$req_id" ;;
+    *'"method":"session/new"'*)
+      eval "$(printf '%s\n' "$line" | python3 -c 'import json,sys,shlex
+msg=json.load(sys.stdin)
+for s in msg.get("params",{}).get("mcpServers",[]):
+  if s.get("name")=="umbratic":
+    for e in s.get("env",[]):
+      print("export " + e["name"] + "=" + shlex.quote(str(e["value"])))')"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[{"id":"model","category":"model","currentValue":"opencode/big-pickle","options":[{"value":"ollama/qwen3-coder"},{"value":"opencode/big-pickle"}]},{"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"default"},{"value":"high"}]}]}}\n' "$req_id" "$session" ;;
+    *'"method":"session/resume"'*|*'"method":"session/load"'*)
+      session=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin)["params"]["sessionId"])')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$req_id" "$session" ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$req_id" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$(printf '%s\n' "$line" | python3 -c 'import json,sys; blocks=json.load(sys.stdin)["params"]["prompt"]; print("\n".join(b.get("text","") for b in blocks if b.get("type")=="text"))')
+      printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
+      . "$UMBRATIC_STAND_IN/brain"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"Read src/main.rs","kind":"read","status":"in_progress","rawInput":{"path":"src/main.rs"}}}}\n' "$session"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$session" "$reply"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"usage_update","used":900,"size":262144}}}\n' "$session"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+      exit 0 ;;
+  esac
+done
 "#;
 
 /// The makers' servers: each CLI's newest version, and Antigravity's installer, which puts `agy` beside the others.
@@ -715,7 +783,7 @@ async fn whole_run() {
     // hook it asks the person through.
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     for expected in [
-        "--conversation agy-",
+        "agy acp --sandbox resume agy-",
         "codex exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" --sandbox workspace-write --model gpt-stand-in -c model_reasoning_effort=\"high\" -c hooks.PermissionRequest=[{matcher=\".*\",hooks=[{type=\"command\",command=\"'",
         " --ask\",timeout=86400}]}] -c hooks.state={\"/<session-flags>/config.toml:permission_request:0:0\"={trusted_hash=\"sha256:",
         "\"}} resume codex-",
@@ -931,7 +999,7 @@ async fn whole_run() {
     assert!(brief.contains("Part six is on staging.") && brief.contains("You (in #general): Hello, team"), "{brief}");
     request(&engine, &channel, "Hello once more").await;
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
-    for expected in ["grok --output-format streaming-json --permission-mode plan --sandbox read-only --allow MCPTool(umbratic__*) --model grok-stand-in --effort high\n", "--effort high --resume grok-"] {
+    for expected in ["grok agent --no-leader --model grok-stand-in stdio\n", "grok agent --no-leader --model grok-stand-in stdio resume grok-"] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
     }
     assert_eq!(limits(&engine, 3).await, json!([{"minutes": 10080, "used": 88.5, "resetsAt": 1900000000}]));
@@ -1194,7 +1262,7 @@ async fn whole_run() {
     assert_eq!(messages.last().unwrap()["body"], "@You Part eight is done.");
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     let call = calls.lines().rfind(|line| line.starts_with("opencode ")).unwrap();
-    assert_eq!(call, "opencode run --standalone --format json -m ollama/qwen3-coder#high autoupdate=1");
+    assert_eq!(call, "opencode acp autoupdate=1");
     let task = task(&engine, &channel, "9").await;
     assert_eq!((&task["title"], &task["status"]), (&json!("Part eight"), &json!("done")));
     let providers = ask(&engine, "snapshot", json!({})).await["providers"].clone();

@@ -166,7 +166,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const {colors} = useTheme(); const styles = useStyles();
   const {
     status, snapshot, home: homeChosen, channel,
-    messagesById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, automations, actions,
+    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, automations, actions,
   } = api;
   const [connecting, setConnecting] = useState(false);
   /** A channel's menu is open. */
@@ -507,8 +507,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const send = useCallback((body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => {
     if (channelId) actions.send(body, images, channelId, undefined, options?.queue);
   }, [actions, channelId]);
-  // Kept while the chat is the same, so the composer is not drawn again for it.
-  const gitRow = useMemo(() => (channel ? <GitActions channel={channel} load={actions.gitState} onSend={send} /> : null), [channel, actions, send]);
+  // Kept while the chat's git-relevant fields are unchanged, so the composer is not drawn again for unread/queued ticks.
+  const gitRow = useMemo(
+    () => (channel ? <GitActions channel={channel} load={actions.gitState} onSend={send} /> : null),
+    [channel?.id, channel?.folder, channel?.worktree, channel?.working, channel?.pausedUntil, channel?.waiting, channel?.landing, channel?.repliedAt, actions.gitState, send],
+  );
   // What an agent asks before it uses a tool takes the git buttons' place: those show only while nothing runs.
   const asking = channel?.asking ?? null;
   const askRow = useMemo(() => (asking && channelId ? <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} /> : null), [asking, channelId, actions]);
@@ -629,6 +632,37 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     [messages, openedTaskId],
   );
   const onBackToOpenedTask = useCallback(() => { if (openedTaskId) openTask(openedTaskId); }, [openedTaskId, openTask]);
+  const onLoadEarlier = useCallback(() => { if (channelId) actions.loadEarlierMessages(channelId); }, [channelId, actions]);
+  const hasMoreEarlier = channelId ? !!hasMoreById[channelId] : false;
+  const loadingEarlier = channelId ? !!loadingEarlierById[channelId] : false;
+  const latestRun = runs.length ? runs[runs.length - 1] : null;
+  const settingsPaused = !!settingsAt;
+
+  const panelHome = useMemo(() => {
+    if (!snapshot || !channel) return null;
+    return dm
+      ? <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel}
+        onRename={actions.renameChannel} onArchive={actions.archiveChats} onDelete={onDeleteChats} onMenu={setChatsMenuOpen} />
+      : <Members channelId={channel.id} team={snapshot.team} userName={settings.userName} providers={snapshot.providers}
+        latestRun={latestRun} activity={activity} working={channel.working} paused={settingsPaused}
+        onSelectAgent={onSelectAgent} onSetTeam={actions.setTeam} onClose={onClosePanel} />;
+  }, [snapshot, channel, dm, actions, onOpenChannel, onNewChat, onClosePanel, onDeleteChats, settings.userName, latestRun, activity, settingsPaused, onSelectAgent]);
+
+  const panelSide = useMemo(() => {
+    if (!snapshot || !channel) return null;
+    if (openedTask && panelView.kind === 'diff') {
+      return <DiffView channelId={channel.id} task={openedTask} load={actions.taskDiff} onBack={onBackToOpenedTask} onClose={onClosePanel} />;
+    }
+    if (openedTask) {
+      return <TaskThread channelId={channel.id} task={openedTask} messages={openedTaskMessages} agents={agents} providers={snapshot.providers}
+        activity={activity} steps={stepsSource} userName={settings.userName} paused={settingsPaused} changes={changes}
+        onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={openFile} />;
+    }
+    if (!dm && panelView.kind === 'notes') {
+      return <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} />;
+    }
+    return null;
+  }, [snapshot, channel, dm, openedTask, panelView.kind, actions, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile]);
 
   let body: React.ReactNode;
   if (!snapshot) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
@@ -636,25 +670,10 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
     body = <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
-      paused={!!settingsAt} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} automationActions={automationActions} />;
+      paused={settingsPaused} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} automationActions={automationActions} />;
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
-    const panelHome = dm
-      ? <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel}
-        onRename={actions.renameChannel} onArchive={actions.archiveChats} onDelete={onDeleteChats} onMenu={setChatsMenuOpen} />
-      : <Members channelId={channel.id} team={snapshot.team} userName={settings.userName} providers={snapshot.providers}
-        latestRun={runs[runs.length - 1] ?? null} activity={activity} working={channel.working} paused={!!settingsAt}
-        onSelectAgent={onSelectAgent} onSetTeam={actions.setTeam} onClose={onClosePanel} />;
     const shownError = error ?? teamError;
-    const panelSide = openedTask && panelView.kind === 'diff'
-      ? <DiffView channelId={channel.id} task={openedTask} load={actions.taskDiff} onBack={onBackToOpenedTask} onClose={onClosePanel} />
-      : openedTask
-      ? <TaskThread channelId={channel.id} task={openedTask} messages={openedTaskMessages} agents={agents} providers={snapshot.providers}
-        activity={activity} steps={stepsSource} userName={settings.userName} paused={!!settingsAt} changes={changes}
-        onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={openFile} />
-      : !dm && panelView.kind === 'notes'
-        ? <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} />
-        : null;
     body = <View style={styles.workspace}>
       <View style={styles.chatColumn}>
         {dm ? <DmHeader channel={dm} fresh={!loading && messages.length === 0}
@@ -667,11 +686,12 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onFolders={onFolders} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
         <View style={styles.chatArea}>
           <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
-            landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
+            landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={settingsPaused} loading={loading}
+            hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
             steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile}
             automations={automations} onOpenAutomation={setEditingAutomation}
             queued={channel.queued} sent={channel.sent} read={channel.read} />
-          <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} runId={runs[runs.length - 1]?.id ?? null} activity={activity}
+          <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
             tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} onOpenAgent={openAgent} onOpenTask={openTask} />
         </View>
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}

@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{Access, Account, Browser, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
 
+mod acp;
 pub mod extensions;
 
 struct Facts {
@@ -395,31 +396,35 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     let Some(program) = paths.find(facts.cli) else { return provider };
     provider.installed = true;
     // Run version, model catalog, and auth-status probes concurrently so startup waits for one CLI round-trip, not two.
-    let (version, listed, authed) = tokio::join!(
-        paths.output(&program, &["--version"], QUICK),
-        async {
-            if id == ProviderId::OpenCode {
-                // A listing that fails says nothing of what there is to run, so it is asked for once more.
-                let listed = match opencode_models(paths, &program).await {
-                    None => opencode_models(paths, &program).await,
-                    listed => listed,
-                };
-                listed.map(|(models, own)| (models, !own))
-            } else {
-                models(id, paths, &program).await.map(|models| (models, false))
+    // For OpenCode, read `--version` once first so `opencode_models` doesn't spawn a duplicate `--version` process.
+    let (version, listed, authed) = if id == ProviderId::OpenCode {
+        let version = paths.output(&program, &["--version"], QUICK).await;
+        let v1 = version.as_ref().map(|(_, text)| opencode_v1_said(text)).unwrap_or(false);
+        OPENCODE_V1.store(v1, Ordering::Relaxed);
+        let listed = match opencode_models_v1(paths, &program, v1).await {
+            None => opencode_models_v1(paths, &program, v1).await,
+            listed => listed,
+        };
+        (version, listed.map(|(models, own)| (models, !own)), None)
+    } else {
+        tokio::join!(
+            paths.output(&program, &["--version"], QUICK),
+            async { models(id, paths, &program).await.map(|models| (models, false)) },
+            async {
+                if matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+                    None
+                } else {
+                    Some(signed_in_program(id, paths, &program).await)
+                }
             }
-        },
-        async {
-            if matches!(id, ProviderId::Antigravity | ProviderId::Grok | ProviderId::OpenCode) {
-                None
-            } else {
-                Some(signed_in_program(id, paths, &program).await)
-            }
-        }
-    );
+        )
+    };
     // "2.1.337 (Claude Code)", "codex-cli 0.174.0": the number is the version.
     let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
     provider.version = said.map(|line| version_in(&line).unwrap_or(line));
+    if id == ProviderId::Antigravity {
+        remember_antigravity_version(&program, provider.version.clone());
+    }
     // Antigravity and Grok Build have no command that says whether they are signed in. Antigravity lists its models
     // only when it is, and Grok Build says so above its list. OpenCode needs no sign-in: installed, it is ready, and
     // until it lists a provider of the person's it is offered one.
@@ -1228,6 +1233,11 @@ impl Asked {
         Some(Asked { id: crate::link::fresh_token(), tool: tool.to_owned(), detail: clip(&detail.unwrap_or_default(), 300), to: Answers::Hook(to) })
     }
 
+    /// An ACP CLI's permission question (`session/request_permission`): answered over the ACP stream.
+    pub(super) fn by_acp(id: String, tool: String, detail: String, to: oneshot::Sender<bool>) -> Asked {
+        Asked { id, tool, detail, to: Answers::Hook(to) }
+    }
+
     /// Tells the CLI the person's answer. False when its turn is over.
     pub fn answer(self, allow: bool) -> bool {
         match self.to {
@@ -1245,7 +1255,7 @@ impl Asked {
 /// Code and Codex on Auto, where the engine shows the question (`Turn::asks`). On Read nothing that needs a yes is
 /// done, a lead is allowed its tools by rule, and Full access asks nothing.
 fn asks_person(turn: &Turn) -> bool {
-    turn.asks && matches!(turn.provider, ProviderId::Claude | ProviderId::Codex) && turn.access == Access::Auto && !turn.bridge.is_some_and(|bridge| bridge.lead)
+    turn.asks && turn.access == Access::Auto && !turn.bridge.is_some_and(|bridge| bridge.lead)
 }
 
 /// One thing an agent did in a turn: something it wrote on the way, a tool it used, what a command printed.
@@ -1949,107 +1959,147 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             add(&["-"]);
             Ok((arguments, Some(prompt_text.to_owned())))
         }
+        ProviderId::Antigravity | ProviderId::Grok | ProviderId::OpenCode => unreachable!("runs over ACP"),
+    }
+}
+
+/// Minimum Antigravity CLI version with stable ACP v1 behaviour (1.4 -> 1.5 changed ACP behaviour).
+const ANTIGRAVITY_MIN_ACP_VERSION: &str = "1.5.0";
+
+/// Whether a provider runs turns through the shared ACP client (`providers/acp.rs`).
+fn uses_acp(provider: ProviderId) -> bool {
+    matches!(provider, ProviderId::Antigravity | ProviderId::Grok | ProviderId::OpenCode)
+}
+
+/// Validates an Antigravity CLI version string against `ANTIGRAVITY_MIN_ACP_VERSION`.
+fn check_antigravity_version_str(raw: Option<&str>) -> Result<(), String> {
+    if let Some(version) = raw.and_then(version_in) {
+        if later(ANTIGRAVITY_MIN_ACP_VERSION, &version) {
+            return Err(format!(
+                "Antigravity {version} is too old for Umbratic ({ANTIGRAVITY_MIN_ACP_VERSION} or newer is needed). Update Antigravity in Settings › Connections."
+            ));
+        }
+    }
+    Ok(())
+}
+
+static ANTIGRAVITY_VERSION_CACHE: Mutex<Option<(PathBuf, Option<std::time::SystemTime>, Option<String>)>> = Mutex::new(None);
+
+fn remember_antigravity_version(program: &Path, version: Option<String>) {
+    let mtime = std::fs::metadata(program).ok().and_then(|m| m.modified().ok());
+    *ANTIGRAVITY_VERSION_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some((program.to_owned(), mtime, version));
+}
+
+/// Checks Antigravity's installed version once per `(program, mtime)` before starting `agy acp`.
+async fn check_antigravity_version(paths: &Paths, program: &Path) -> Result<(), String> {
+    let mtime = std::fs::metadata(program).ok().and_then(|m| m.modified().ok());
+    if let Some((cached_path, cached_mtime, cached_ver)) = ANTIGRAVITY_VERSION_CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if cached_path == program && *cached_mtime == mtime {
+            return check_antigravity_version_str(cached_ver.as_deref());
+        }
+    }
+    let said = paths
+        .output(program, &["--version"], QUICK)
+        .await
+        .and_then(|(_, text)| text.lines().next().map(|l| l.trim().to_owned()))
+        .filter(|l| !l.is_empty());
+    let result = check_antigravity_version_str(said.as_deref());
+    *ANTIGRAVITY_VERSION_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some((program.to_owned(), mtime, said));
+    result
+}
+
+/// Builds the thin per-CLI ACP command arguments and session options for a turn.
+fn acp_launch<'a>(turn: &Turn<'a>, allow_empty_reply: bool) -> (Vec<String>, acp::Launch<'a>) {
+    let model = (turn.model != DEFAULT && !turn.model.is_empty()).then(|| turn.model.to_owned());
+    let effort = (turn.effort != DEFAULT && plain(turn.effort)).then(|| turn.effort.to_owned());
+    let facts = facts(turn.provider);
+    let asks = asks_person(turn);
+    let mut args: Vec<String> = Vec::new();
+    let mode_candidates: Vec<&'static str>;
+    let mut session_meta = None;
+
+    match turn.provider {
         ProviderId::Antigravity => {
-            let prompt = if turn.images.is_empty() {
-                turn.prompt.to_owned()
-            } else {
-                let list = turn.images.iter().map(|image| format!("- {}", image.path)).collect::<Vec<_>>().join("\n");
-                if turn.prompt.trim().is_empty() {
-                    format!("Attached image(s):\n{list}")
-                } else {
-                    format!("{}\n\nAttached image(s):\n{list}", turn.prompt)
-                }
-            };
-            add(&["-p", &prompt, "--output-format", "stream-json"]);
-            let bridge = turn.bridge.is_some();
+            args.push("acp".into());
             match turn.access {
-                Access::Read => add(&["--mode", "plan", "--sandbox", "--settings", &antigravity_read_settings(bridge)]),
-                Access::Auto => add(&["--mode", "auto", "--sandbox", "--settings", &antigravity_settings(turn.folder, bridge)]),
-                Access::Full => add(&["--mode", "auto", "--dangerously-skip-permissions"]),
+                Access::Read | Access::Auto => args.push("--sandbox".into()),
+                Access::Full => args.push("--dangerously-skip-permissions".into()),
             }
-            // The channel's extra folders, and the folders of the pictures it is shown, each once.
-            let mut dirs = Vec::new();
-            let images = turn.images.iter().filter_map(|image| Path::new(&image.path).parent().and_then(|parent| parent.to_str()));
-            for dir in turn.extra_folders.iter().map(String::as_str).chain(images) {
+            let mut dirs: Vec<&str> = Vec::new();
+            let image_dirs = turn.images.iter().filter_map(|image| Path::new(&image.path).parent().and_then(|p| p.to_str()));
+            for dir in turn.extra_folders.iter().map(String::as_str).chain(image_dirs) {
                 if !dirs.contains(&dir) {
                     dirs.push(dir);
-                    add(&["--add-dir", dir]);
+                    args.extend(["--add-dir".into(), dir.to_owned()]);
                 }
             }
-            if let Some(model) = model {
-                add(&["--model", model]);
-            }
-            if let Some(effort) = effort {
-                add(&["--effort", effort]);
-            }
-            if let Some(session) = turn.session {
-                add(&["--conversation", session]);
-            }
-            Ok((arguments, None))
+            mode_candidates = match turn.access {
+                Access::Read => vec!["plan"],
+                Access::Auto | Access::Full => vec!["auto", "default"],
+            };
         }
         ProviderId::Grok => {
-            if turn.images.is_empty() {
-                // One word with the prompt in it, so a prompt that starts with a dash is not read as an option.
-                add(&[&format!("--single={}", turn.prompt), "--output-format", "streaming-json"]);
-            } else {
-                // Avoid exceeding OS command-line argument limits (ARG_MAX) when multi-megabyte screenshots are attached.
-                let mut blocks = Vec::with_capacity(turn.images.len() + 1);
-                let mut encoded_bytes = 0usize;
-                let mut too_large = false;
-                for image in turn.images {
-                    let data = encode_image(image)?;
-                    encoded_bytes += data.len();
-                    if encoded_bytes > 180_000 {
-                        too_large = true;
-                        break;
-                    }
-                    blocks.push(json!({"type": "image", "data": data, "mimeType": image.media_type}));
-                }
-                if too_large {
-                    let list = turn.images.iter().map(|image| format!("- {}", image.path)).collect::<Vec<_>>().join("\n");
-                    let prompt = if turn.prompt.trim().is_empty() {
-                        format!("Attached image(s):\n{list}")
-                    } else {
-                        format!("{}\n\nAttached image(s):\n{list}", turn.prompt)
-                    };
-                    add(&[&format!("--single={prompt}"), "--output-format", "streaming-json"]);
-                } else {
-                    if !turn.prompt.trim().is_empty() {
-                        blocks.push(json!({"type": "text", "text": turn.prompt}));
-                    }
-                    add(&["--prompt-json", &Value::Array(blocks).to_string(), "--output-format", "streaming-json"]);
-                }
+            args.extend(["agent".into(), "--no-leader".into()]);
+            if let Some(m) = &model {
+                args.extend(["--model".into(), m.clone()]);
             }
-            // Headless, it refuses whatever would need a yes, so it is told to approve what its sandbox lets through.
-            // Both --permission-mode and --sandbox are named on every turn so a resumed session does not keep prior settings.
+            if turn.access == Access::Full {
+                args.push("--always-approve".into());
+            }
+            args.push("stdio".into());
+            let mut meta = serde_json::Map::new();
             match turn.access {
-                Access::Read => add(&["--permission-mode", "plan", "--sandbox", "read-only"]),
-                Access::Auto => add(&["--permission-mode", "auto", "--always-approve", "--sandbox", "workspace"]),
-                Access::Full => add(&["--permission-mode", "bypassPermissions", "--always-approve", "--sandbox", "off"]),
+                Access::Full => {
+                    meta.insert("yoloMode".into(), json!(true));
+                }
+                Access::Auto => {
+                    meta.insert("autoMode".into(), json!(true));
+                }
+                Access::Read => {}
             }
-            // Plan mode holds back only edits; Umbratic's tools are allowed by name so nothing waits on a yes.
-            if turn.bridge.is_some() {
-                add(&["--allow", &format!("MCPTool({UMBRATIC_MCP_NAME}__*)")]);
+            if let Some(system) = turn.system.filter(|s| !s.trim().is_empty()) {
+                meta.insert("rules".into(), json!(system));
             }
-            if let Some(model) = model {
-                add(&["--model", model]);
+            if !meta.is_empty() {
+                session_meta = Some(meta);
             }
-            if let Some(effort) = effort {
-                add(&["--effort", effort]);
-            }
-            for dir in turn.extra_folders {
-                add(&["--add-dir", dir]);
-            }
-            if let Some(system) = turn.system {
-                add(&["--rules", system]);
-            }
-            if let Some(session) = turn.session {
-                add(&["--resume", session]);
-            }
-            Ok((arguments, None))
+            mode_candidates = match turn.access {
+                Access::Read => vec!["plan"],
+                Access::Auto => vec!["auto", "default"],
+                Access::Full => vec!["bypassPermissions", "auto", "default"],
+            };
         }
-        ProviderId::OpenCode => Ok((opencode_arguments(turn, OPENCODE_V1.load(Ordering::Relaxed)), Some(prompt_text.to_owned()))),
+        ProviderId::OpenCode => {
+            args.push("acp".into());
+            mode_candidates = match turn.access {
+                Access::Read => vec!["plan"],
+                Access::Auto | Access::Full => Vec::new(),
+            };
+        }
+        _ => unreachable!("non-ACP provider passed to acp_launch"),
     }
+
+    (
+        args,
+        acp::Launch {
+            name: facts.name,
+            folder: turn.folder,
+            extra_folders: turn.extra_folders,
+            session: turn.session,
+            prompt: turn.prompt,
+            system: turn.system,
+            images: turn.images,
+            access: turn.access,
+            model,
+            effort,
+            mode_candidates,
+            session_meta,
+            browser: turn.browser,
+            bridge: turn.bridge,
+            asks,
+            allow_empty_reply,
+        },
+    )
 }
 
 /// A message as Claude Code reads one from its streamed input: a line of JSON, its pictures before its words.
@@ -2066,49 +2116,6 @@ fn claude_message(text: &str, images: &[MessageImage]) -> Result<String, String>
         content.push(json!({"type": "text", "text": text}));
     }
     Ok(format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": content}})))
-}
-
-/// What Antigravity is told for a turn that may change the folder. Its Auto mode is not there for every account,
-/// and without it a headless turn is refused each command it would have to ask about: so a command goes ahead
-/// unasked inside its sandbox. The sandbox hides what is outside the folder, where a worktree's repository keeps
-/// its history, so that is allowed by name.
-fn antigravity_settings(folder: &Path, bridge: bool) -> String {
-    let mut settings = json!({"toolPermission": "proceed-in-sandbox"});
-    let mut allow = vec![antigravity_tools_rule()];
-    if let Some(history) = history_outside(folder) {
-        allow.push(format!("write_file({})", history.display().to_string().replace('\\', "/")));
-    }
-    if bridge {
-        allow.push(antigravity_bridge_rule());
-    }
-    settings["permissions"] = json!({"allow": allow});
-    settings.to_string()
-}
-
-/// Antigravity keeps what each tool of an MCP server takes in a file of its own, under its folder in the person's
-/// home, and reads it before it first calls the tool. That folder is outside the one the turn works in, so headless
-/// the reading is refused, and Antigravity ends a turn at the first thing refused: it is allowed by name.
-fn antigravity_tools_rule() -> String {
-    format!("read_file({})", home().join(".gemini/antigravity-cli/mcp").display().to_string().replace('\\', "/"))
-}
-
-/// Headless, Antigravity says no to a tool it would ask about, as it would about Umbratic's: they are allowed by name.
-fn antigravity_bridge_rule() -> String {
-    format!("mcp({UMBRATIC_MCP_NAME}/*)")
-}
-
-fn antigravity_read_settings(bridge: bool) -> String {
-    let mut allow = vec![antigravity_tools_rule()];
-    if bridge {
-        allow.push(antigravity_bridge_rule());
-    }
-    json!({"permissions": {"allow": allow}}).to_string()
-}
-
-/// The folder a repository keeps its history in, when that is not inside `folder`: a worktree's is in the
-/// repository it is of, and a folder inside a repository has it above itself.
-fn history_outside(folder: &Path) -> Option<PathBuf> {
-    crate::sandbox::repository(folder).filter(|history| !history.starts_with(folder))
 }
 
 fn encode_image(image: &MessageImage) -> Result<String, String> {
@@ -2143,11 +2150,7 @@ struct Progress {
     looking: Vec<(String, Did)>,
     /// How many pictures this turn's steps have kept, up to `STEP_PICTURES`.
     pictures: usize,
-    /// The step a CLI is still telling, with its number: it goes in `did` as it was last told, when another starts.
-    telling: Option<(Value, Vec<Did>)>,
-    /// Text a CLI is streaming in pieces for one step (`step_index`), written into `did` once that step ends.
-    writing: Option<(Value, String)>,
-    /// Grok Build pre-tool commentary plus any tool steps after it, held until post-tool text confirms it is not the reply.
+    /// Grok Build / ACP pre-tool commentary plus any tool steps after it, held until post-tool text confirms it is not the reply.
     grok_pending: Option<(String, Vec<Did>)>,
     /// The folder the turn works in. A path inside it is told from there.
     folder: PathBuf,
@@ -2397,10 +2400,14 @@ impl Progress {
     /// The result of the call `id` came: its step goes in `did` with the pictures it holds. False for a call whose
     /// step is not waiting.
     fn looked(&mut self, id: &str, result: &Value) -> bool {
+        self.looked_seen(id, pictures_in(result))
+    }
+
+    fn looked_seen(&mut self, id: &str, pictures: Vec<Seen>) -> bool {
         let Some(at) = self.looking.iter().position(|(call, _)| call == id) else { return false };
         let (_, step) = self.looking.remove(at);
         self.did.push(step);
-        self.saw(self.did.len() - 1, pictures_in(result));
+        self.saw(self.did.len() - 1, pictures);
         true
     }
 
@@ -2410,24 +2417,6 @@ impl Progress {
             for did in &mut self.did[from..] {
                 did.within.clone_from(&within);
             }
-        }
-    }
-
-    /// The step that was being told is over: it goes in the log as it was last told.
-    fn told(&mut self) {
-        self.told_tool();
-        self.told_writing();
-    }
-
-    fn told_tool(&mut self) {
-        if let Some((_, did)) = self.telling.take() {
-            self.did.extend(did);
-        }
-    }
-
-    fn told_writing(&mut self) {
-        if let Some((_, text)) = self.writing.take() {
-            self.wrote(&text);
         }
     }
 
@@ -2456,7 +2445,6 @@ impl Progress {
     /// What is left to tell when the turn has ended: what the agent wrote last, unless its answer says it. A turn
     /// that failed has no answer, so all of it is told.
     fn rest(&mut self) -> Vec<Did> {
-        self.told();
         self.flush_grok_pending(self.error.is_some());
         let looking: Vec<Did> = self.looking.drain(..).map(|(_, step)| step).collect();
         self.did.extend(looking);
@@ -2899,310 +2887,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             }
             _ => None,
         },
-        ProviderId::Antigravity => match event["event"].as_str()? {
-            "init" => {
-                progress.session = text_of(&event["conversation_id"]).or(progress.session.take());
-                None
-            }
-            "step_update" => {
-                let step = &event["step_update"];
-                progress.session = text_of(&step["conversation_id"]).or(progress.session.take());
-                let usage = step.get("usage").filter(|v| v.is_object()).unwrap_or(&event["usage"]);
-                if let Some((total, cached)) = additive_usage(usage) {
-                    progress.record_usage(total, cached, usage["context_window"].as_u64());
-                }
-                match step["step_type"].as_str()? {
-                    "tool" => {
-                        progress.told_writing();
-                        let info = &step["tool_info"];
-                        let command = info["parameters"]["CommandLine"].as_str();
-                        let doing = match command {
-                            Some(command) => format!("Running {}", clip(command, 60)),
-                            None => format!("Using {}", step["tool_name"].as_str().unwrap_or("a tool")),
-                        };
-                        // A step is told again as it goes on: it goes in the log once, as it was last told, when it
-                        // reaches DONE/ERROR or when another step starts.
-                        let index = &step["step_index"];
-                        if index.is_null() || progress.telling.as_ref().is_some_and(|(told, _)| told != index) {
-                            progress.told_tool();
-                        }
-                        let before = progress.did.len();
-                        let error = info["error"]["message"].as_str().unwrap_or_default();
-                        match command {
-                            Some(command) => {
-                                progress.ran(&doing, command);
-                                let output = info["output"].as_str().filter(|out| !out.trim().is_empty()).unwrap_or(error);
-                                progress.printed(output);
-                            }
-                            None => {
-                                let act = act_of(step["tool_name"].as_str().unwrap_or_default());
-                                progress.used(&doing, given(&info["parameters"]), act);
-                                // Its stream holds no picture: one it read is the file, as it is once read.
-                                if act == StepAct::Read && step["state"].as_str() == Some("DONE") {
-                                    let read = info["parameters"].as_object().into_iter().flat_map(|given| given.values()).filter_map(Value::as_str);
-                                    let pictures = read.filter(|path| picture_path(path)).map(|path| Seen::File(progress.folder.join(path))).collect();
-                                    progress.saw(progress.did.len() - 1, pictures);
-                                }
-                                progress.printed(error);
-                            }
-                        }
-                        progress.telling = Some((index.clone(), progress.did.split_off(before)));
-                        if matches!(step["state"].as_str(), Some("DONE" | "ERROR")) {
-                            progress.told_tool();
-                        }
-                        Some(doing)
-                    }
-                    "agent_response" => {
-                        progress.told_tool();
-                        let index = &step["step_index"];
-                        if index.is_null() || progress.writing.as_ref().is_some_and(|(written, _)| written != index) {
-                            progress.told_writing();
-                        }
-                        if let Some(delta) = step["text_delta"].as_str() {
-                            match &mut progress.writing {
-                                Some((_, text)) => text.push_str(delta),
-                                None => progress.writing = Some((index.clone(), delta.to_owned())),
-                            }
-                        }
-                        if step["state"].as_str() == Some("DONE") {
-                            progress.told_writing();
-                        }
-                        Some("Writing".to_owned())
-                    }
-                    _ => None,
-                }
-            }
-            "result" => {
-                progress.told();
-                let result = &event["result"];
-                progress.session = text_of(&result["conversation_id"]).or(progress.session.take());
-                let usage = result.get("usage").filter(|v| v.is_object()).unwrap_or(&event["usage"]);
-                let window = usage["context_window"].as_u64().or_else(|| result["context_window"].as_u64());
-                if let Some(window) = window {
-                    progress.record_window(window);
-                }
-                if progress.last_usage.is_none_or(|u| u.context_tokens == 0) {
-                    if let Some((total, cached)) = additive_usage(usage) {
-                        progress.record_usage(total, cached, window);
-                    }
-                }
-                // Headless, a tool it would have to ask about is refused it: with nothing said after, that is why.
-                let refused: Vec<&str> =
-                    result["denied_actions"].as_array().into_iter().flatten().filter_map(|action| action["display_name"].as_str()).collect();
-                let said = result["response"].as_str().unwrap_or_default();
-                if result["status"].as_str() != Some("SUCCESS") {
-                    progress.error = text_of(&result["error"]).or(text_of(&result["status"])).or(Some("The turn failed.".to_owned()));
-                } else if said.trim().is_empty() && !refused.is_empty() {
-                    progress.error = Some(format!("its CLI did not allow it to use {}.", refused.join(", ")));
-                } else {
-                    progress.text = Some(said.to_owned());
-                }
-                None
-            }
-            _ => None,
-        },
-        // Grok Build writes its answer in pieces and never as a whole: the answer is what it wrote after its last tool.
-        ProviderId::Grok => match event["type"].as_str()? {
-            "text" => {
-                let piece = event["data"].as_str()?;
-                if progress.paused {
-                    if piece.trim().is_empty() {
-                        return None;
-                    }
-                    progress.flush_grok_pending(true);
-                    (progress.text, progress.paused) = (None, false);
-                }
-                progress.text.get_or_insert_default().push_str(piece);
-                progress.idle = false;
-                Some("Writing".to_owned())
-            }
-            "thought" => {
-                progress.idle = false;
-                Some("Thinking".to_owned())
-            }
-            "tool_call" => {
-                progress.idle = false;
-                let doing = grok_tool(event);
-                let id = event["toolCallId"].as_str();
-                if id.is_none_or(|id| progress.logged.insert(id.to_owned())) {
-                    // Hold pre-tool text beside the tool calls after it until post-tool text proves it is not the reply.
-                    if let (false, Some(text)) = (progress.paused, progress.text.clone()) {
-                        progress.flush_grok_pending(true);
-                        progress.grok_pending = Some((text, Vec::new()));
-                    }
-                    let before = progress.did.len();
-                    let input = &event["rawInput"];
-                    if event["kind"] == "execute" {
-                        progress.ran(&doing, input["command"].as_str().unwrap_or_default());
-                        progress.commands.extend(id.map(str::to_owned));
-                        // A command it does not wait for at all runs in the background: it ends with an update of its own.
-                        if let (Some(id), Some(0)) = (id, input["block_until_ms"].as_u64()) {
-                            if let Some(started) = progress.did.last_mut() {
-                                started.call = Some(id.to_owned());
-                            }
-                            progress.apart.insert(id.to_owned(), true);
-                            let called = text_of(&input["description"]).or_else(|| text_of(&input["command"])).unwrap_or_default();
-                            progress.background.push((id.to_owned(), "local_bash".to_owned(), called));
-                        }
-                    } else if let Some(list) = todos(input) {
-                        progress.listed("", list);
-                    } else {
-                        let given = ["path", "file_path", "target_file", "query", "pattern", "url"].iter().find_map(|key| text_of(&input[*key]));
-                        let read = event["kind"] == "read";
-                        let shows = may_show(event["toolName"].as_str().unwrap_or_default(), given.as_deref(), read);
-                        progress.used(&doing, given, grok_act(event));
-                        if let Some(id) = id.filter(|_| shows) {
-                            progress.look(id);
-                        }
-                    }
-                    if let Some((_, pending)) = &mut progress.grok_pending {
-                        pending.extend(progress.did.drain(before..));
-                    }
-                }
-                progress.paused = true;
-                Some(doing)
-            }
-            // A command's output comes whole with each update: the one that ends the call is kept.
-            // A tool that may have looked at a picture goes in the log once it has ended, with the pictures it holds.
-            "tool_call_update" => {
-                let output = &event["rawOutput"];
-                // A command in the background has ended: what it printed and how it ended go under its call.
-                if let Some(call) = text_of(&event["toolCallId"]).filter(|call| output["type"] == "Bash" && progress.apart.contains_key(call)) {
-                    let before = progress.did.len();
-                    let status = match output["exit_code"].as_i64() {
-                        _ if output["timed_out"] == true || !output["signal"].is_null() => "stopped",
-                        Some(0) => "completed",
-                        _ => "failed",
-                    };
-                    progress.background.retain(|(id, _, _)| *id != call);
-                    progress.ended(call, status, None, text_of(&output["output_for_prompt"]));
-                    if let Some((_, pending)) = &mut progress.grok_pending {
-                        pending.extend(progress.did.drain(before..));
-                    }
-                    return progress.idle.then(|| progress.waiting().unwrap_or_else(|| "Working".to_owned()));
-                }
-                let id = event["toolCallId"].as_str().filter(|_| matches!(event["status"].as_str(), Some("completed" | "failed")))?;
-                // One that did not start leaves nothing in the background.
-                if event["status"] == "failed" && progress.apart.remove(id).is_some() {
-                    progress.background.retain(|(call, _, _)| call != id);
-                }
-                let before = progress.did.len();
-                if progress.commands.remove(id) {
-                    progress.printed(event["rawOutput"]["output_for_prompt"].as_str().unwrap_or_default());
-                } else {
-                    progress.looked(id, &event["content"]);
-                }
-                if let Some((_, pending)) = &mut progress.grok_pending {
-                    pending.extend(progress.did.drain(before..));
-                }
-                None
-            }
-            // A model call is over: what it wrote is whole, and if that was all, it waits for what runs in the background.
-            "usage" => {
-                let usage = event.get("usage").filter(|v| v.is_object()).unwrap_or(event);
-                if let Some((total, cached)) = additive_usage(usage) {
-                    progress.record_usage(total, cached, None);
-                }
-                progress.idle = !progress.paused;
-                progress.waiting()
-            }
-            "end" => {
-                progress.session = text_of(&event["sessionId"]).or(progress.session.take());
-                let window = model_usage_window(&event["modelUsage"], &progress.model);
-                if let Some(window) = window {
-                    progress.record_window(window);
-                }
-                if progress.last_usage.is_none_or(|u| u.context_tokens == 0) {
-                    if let Some((total, cached)) = additive_usage(&event["usage"]) {
-                        progress.record_usage(total, cached, window);
-                    }
-                }
-                None
-            }
-            "error" => {
-                progress.error = text_of(&event["message"]).or(Some("The turn failed.".to_owned()));
-                None
-            }
-            _ => None,
-        },
-        // OpenCode tells each part once it is whole: a piece of text, a tool call that has ended, a model step's
-        // tokens. Its answer is what it wrote after its last tool.
-        ProviderId::OpenCode => {
-            progress.session = text_of(&event["sessionID"]).or(progress.session.take());
-            let part = &event["part"];
-            match event["type"].as_str()? {
-                "step_start" | "reasoning" => {
-                    progress.idle = false;
-                    Some("Thinking".to_owned())
-                }
-                // It has answered, and waits for what it left in the background before it goes on.
-                "background_wait" => {
-                    let jobs = event["jobs"].as_array().map(Vec::as_slice).unwrap_or_default();
-                    progress.background = jobs
-                        .iter()
-                        .map(|job| {
-                            let field = |key: &str| job[key].as_str().unwrap_or_default().to_owned();
-                            let kind = if job["kind"] == "shell" { "local_bash".to_owned() } else { field("kind") };
-                            (field("id"), kind, field("title"))
-                        })
-                        .collect();
-                    progress.idle = true;
-                    progress.waiting()
-                }
-                "text" => {
-                    let text = part["text"].as_str().filter(|text| !text.trim().is_empty())?;
-                    if progress.paused {
-                        (progress.text, progress.paused) = (None, false);
-                    }
-                    progress.wrote(text);
-                    progress.text = Some(match progress.text.take() {
-                        Some(before) => format!("{before}\n\n{text}"),
-                        None => text.to_owned(),
-                    });
-                    Some("Writing".to_owned())
-                }
-                "tool_use" => {
-                    let (name, state) = (part["tool"].as_str().unwrap_or_default(), &part["state"]);
-                    let input = &state["input"];
-                    let doing = opencode_tool(name, input);
-                    // OpenCode 1 names the call `callID`; OpenCode 2 gives it as the part's `id`.
-                    let call = text_of(&part["callID"]).or_else(|| text_of(&part["id"]));
-                    if call.is_none_or(|call| progress.logged.insert(call)) {
-                        let failed = text_of(&state["error"]).unwrap_or_default();
-                        if matches!(name, "shell" | "bash") {
-                            progress.ran(&doing, input["command"].as_str().unwrap_or_default());
-                            progress.printed(state["output"].as_str().filter(|output| !output.trim().is_empty()).unwrap_or(&failed));
-                        } else if let Some(list) = todos(input).filter(|_| name.starts_with("todo")) {
-                            progress.listed("", list);
-                        } else {
-                            progress.used(&doing, opencode_given(name, input), named_act(name).unwrap_or(StepAct::Other));
-                            // A picture read is in OpenCode 2's metadata; a tool's attachments carry them too.
-                            let mut pictures = pictures_in(&state["metadata"]["content"]);
-                            pictures.extend(pictures_in(&state["attachments"]));
-                            progress.saw(progress.did.len() - 1, pictures);
-                            progress.printed(&failed);
-                        }
-                    }
-                    progress.paused = true;
-                    Some(doing)
-                }
-                // Its input count leaves out what the provider's cache served, which fills the context all the same.
-                "step_finish" => {
-                    let tokens = &part["tokens"];
-                    let cached = tokens["cache"]["read"].as_u64().unwrap_or(0);
-                    let total = tokens["input"].as_u64().unwrap_or(0) + cached + tokens["cache"]["write"].as_u64().unwrap_or(0);
-                    if total > 0 {
-                        progress.record_usage(total, cached, None);
-                    }
-                    None
-                }
-                "error" => {
-                    progress.error = Some(opencode_error(&event["error"]));
-                    None
-                }
-                _ => None,
-            }
-        }
+        ProviderId::Antigravity | ProviderId::Grok | ProviderId::OpenCode => None,
     }
 }
 
@@ -3241,33 +2926,6 @@ fn act_of(name: &str) -> StepAct {
         StepAct::Search
     } else {
         StepAct::Other
-    }
-}
-
-/// What kind of thing one of Grok Build's tool calls does, by the kind it says it is.
-fn grok_act(call: &Value) -> StepAct {
-    match call["kind"].as_str().unwrap_or_default() {
-        "execute" => StepAct::Run,
-        "read" => StepAct::Read,
-        "edit" | "delete" | "move" => StepAct::Edit,
-        "search" => StepAct::Search,
-        "fetch" => StepAct::Web,
-        _ => StepAct::Other,
-    }
-}
-
-/// Grok Build's tools differ from model to model, so a call is read by its kind and by what it was given.
-fn grok_tool(call: &Value) -> String {
-    let input = &call["rawInput"];
-    let file = || ["path", "file_path", "target_file"].iter().map(|key| file_name(&input[*key])).find(|name| !name.is_empty());
-    match call["kind"].as_str().unwrap_or_default() {
-        "execute" => text_of(&input["description"]).unwrap_or_else(|| format!("Running {}", clip(input["command"].as_str().unwrap_or("a command"), 60))),
-        "read" => format!("Reading {}", file().unwrap_or_else(|| "files".to_owned())),
-        "edit" | "delete" | "move" => format!("Editing {}", file().unwrap_or_else(|| "files".to_owned())),
-        "search" => "Searching the folder".to_owned(),
-        "fetch" => "Searching the web".to_owned(),
-        "think" => "Thinking".to_owned(),
-        _ => format!("Using {}", text_of(&call["toolName"]).or(text_of(&call["title"])).unwrap_or_else(|| "a tool".to_owned())),
     }
 }
 
@@ -3659,60 +3317,93 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     if !turn.folder.is_dir() {
         return Err(format!("The folder {} is not there.", turn.folder.display()));
     }
-    // A model of this computer's is served for the turn, and kept running until it ends (`local.rs`).
-    let lease = match crate::local::named(turn.model).filter(|_| turn.provider == ProviderId::OpenCode) {
-        Some(id) => {
-            let local = crate::local::shared().ok_or("Local models are not set up.")?;
-            Some(local.lease(id, |note: &str| heard(Heard::Doing(note.to_owned()))).await?)
+    if uses_acp(turn.provider) {
+        if turn.provider == ProviderId::Antigravity {
+            check_antigravity_version(paths, &program).await?;
         }
-        None => None,
-    };
+        // A model of this computer's is served for the turn, and kept running until it ends (`local.rs`).
+        let lease = match crate::local::named(turn.model).filter(|_| turn.provider == ProviderId::OpenCode) {
+            Some(id) => {
+                let local = crate::local::shared().ok_or("Local models are not set up.")?;
+                Some(local.lease(id, |note: &str| heard(Heard::Doing(note.to_owned()))).await?)
+            }
+            None => None,
+        };
+        let (acp_args, launch) = acp_launch(&turn, false);
+        // An OpenCode turn on a Mac that is not on Full access runs in a sandbox made for it, which lasts as long as the turn.
+        let sandbox = match turn.sandbox.filter(|_| crate::sandbox::applies(turn.provider, turn.access)) {
+            Some(bounds) => {
+                let confined = crate::sandbox::Turn {
+                    program: &program,
+                    access: turn.access,
+                    folder: turn.folder,
+                    extra_folders: turn.extra_folders,
+                    model_port: lease.as_ref().map(|lease| lease.port),
+                    bridge_port: turn.bridge.map(|bridge| bridge.port),
+                };
+                let sandbox = crate::sandbox::Sandbox::new(bounds, &confined, &home())?;
+                sandbox_starts(Path::new(crate::sandbox::PROGRAM), sandbox.arguments(Path::new("/usr/bin/true"))).await?;
+                Some(sandbox)
+            }
+            None => None,
+        };
+        let mut command = match &sandbox {
+            Some(sandbox) => {
+                let mut command = paths.command(Path::new(crate::sandbox::PROGRAM));
+                command.args(sandbox.arguments(&program)).env("OPENCODE_DISABLE_AUTOUPDATE", "1").env("TMPDIR", sandbox.tmp());
+                command
+            }
+            None => turn_command(paths, &program, turn.provider),
+        };
+        command
+            .args(acp_args)
+            .current_dir(turn.folder)
+            .stdin(Stdio::piped())
+            .env_remove(crate::mcp::ENV_PORT)
+            .env_remove(crate::mcp::ENV_TOKEN)
+            .env_remove(crate::mcp::ENV_TOOLS)
+            .env_remove(crate::ask::ENV);
+        if let Some(bounds) = turn.sandbox.filter(|_| crate::sandbox::private(turn.provider, turn.model)) {
+            command.envs(crate::sandbox::private_folders(bounds.data, &home())?);
+        }
+        // A sandboxed turn on a local model is handed no keys or tokens from the engine's environment: it signs in nowhere.
+        if sandbox.is_some() && lease.is_some() {
+            for name in crate::sandbox::secret_variables() {
+                command.env_remove(name);
+            }
+        }
+        if turn.provider == ProviderId::OpenCode {
+            let own = std::env::var(OPENCODE_CONFIG_CONTENT).ok();
+            if let Some(config) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref(), lease.as_ref())? {
+                command.env(OPENCODE_CONFIG_CONTENT, config);
+            }
+            // On a local model OpenCode asks nothing of anyone: not even the list of models it would otherwise fetch.
+            if lease.is_some() {
+                command.env("OPENCODE_DISABLE_MODELS_FETCH", "1");
+            }
+        }
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command.spawn().map_err(|error| format!("{} could not be started: {error}.", facts.name))?;
+        let mut reply = acp::run_child(child, launch, heard).await;
+        let speed = lease.as_ref().and_then(crate::local::Lease::speed);
+        drop(lease);
+        drop(sandbox);
+        if let Ok(done) = &mut reply {
+            done.speed = speed;
+        }
+        crate::log_debug!(
+            "providers",
+            "acp turn finished: provider={} ok={} elapsed_ms={}",
+            turn.provider.as_str(),
+            reply.is_ok(),
+            started.elapsed().as_millis()
+        );
+        return reply;
+    }
     let (arguments, stdin_payload) = arguments(&turn)?;
-    // An OpenCode turn on a Mac that is not on Full access runs in a sandbox made for it, which lasts as long as the turn.
-    let sandbox = match turn.sandbox.filter(|_| crate::sandbox::applies(turn.provider, turn.access)) {
-        Some(bounds) => {
-            let confined = crate::sandbox::Turn {
-                program: &program,
-                access: turn.access,
-                folder: turn.folder,
-                extra_folders: turn.extra_folders,
-                model_port: lease.as_ref().map(|lease| lease.port),
-                bridge_port: turn.bridge.map(|bridge| bridge.port),
-            };
-            let sandbox = crate::sandbox::Sandbox::new(bounds, &confined, &home())?;
-            sandbox_starts(Path::new(crate::sandbox::PROGRAM), sandbox.arguments(Path::new("/usr/bin/true"))).await?;
-            Some(sandbox)
-        }
-        None => None,
-    };
-    let mut command = match &sandbox {
-        Some(sandbox) => {
-            let mut command = paths.command(Path::new(crate::sandbox::PROGRAM));
-            command.args(sandbox.arguments(&program)).env("OPENCODE_DISABLE_AUTOUPDATE", "1").env("TMPDIR", sandbox.tmp());
-            command
-        }
-        None => turn_command(paths, &program, turn.provider),
-    };
+    let mut command = turn_command(paths, &program, turn.provider);
     command.args(arguments).current_dir(turn.folder);
-    if let Some(bounds) = turn.sandbox.filter(|_| crate::sandbox::private(turn.provider, turn.model)) {
-        command.envs(crate::sandbox::private_folders(bounds.data, &home())?);
-    }
-    // A sandboxed turn on a local model is handed no keys or tokens from the engine's environment: it signs in nowhere.
-    if sandbox.is_some() && lease.is_some() {
-        for name in crate::sandbox::secret_variables() {
-            command.env_remove(name);
-        }
-    }
-    if turn.provider == ProviderId::OpenCode {
-        let own = std::env::var(OPENCODE_CONFIG_CONTENT).ok();
-        if let Some(config) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref(), lease.as_ref())? {
-            command.env(OPENCODE_CONFIG_CONTENT, config);
-        }
-        // On a local model OpenCode asks nothing of anyone: not even the list of models it would otherwise fetch.
-        if lease.is_some() {
-            command.env("OPENCODE_DISABLE_MODELS_FETCH", "1");
-        }
-    }
     if let Some(bridge) = turn.bridge {
         command
             .env(crate::mcp::ENV_PORT, bridge.port.to_string())
@@ -3896,8 +3587,6 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
     running.ended();
     // What the model's server said of its speed is read before the server is let go.
-    let speed = lease.as_ref().and_then(crate::local::Lease::speed);
-    drop(lease);
     let complaints = strip_ansi(&complaints.await.unwrap_or_default());
     crate::log_debug!(
         "providers",
@@ -3910,16 +3599,12 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     if let Some(error) = progress.error {
         return Err(format!("{} could not finish its turn: {}", facts.name, clip_end(&error)));
     }
-    // OpenCode can write part of an answer and still end in failure: its exit code says which.
-    if turn.provider == ProviderId::OpenCode && !status.success() {
-        return Err(format!("{} could not finish its turn: {}", facts.name, clip_end(&complaints)));
-    }
     // With its answers told apart, the reply is the one not told yet; with all of them told, it is nothing more.
     if turn.apart && (said_apart || !progress.answers.is_empty()) {
-        return Ok(Reply { text: progress.answers.join("\n\n"), session: progress.session, speed });
+        return Ok(Reply { text: progress.answers.join("\n\n"), session: progress.session, speed: None });
     }
     match progress.text {
-        Some(text) if !text.trim().is_empty() => Ok(Reply { text: text.trim().to_owned(), session: progress.session, speed }),
+        Some(text) if !text.trim().is_empty() => Ok(Reply { text: text.trim().to_owned(), session: progress.session, speed: None }),
         _ if status.success() => Err(format!("{} ended its turn without an answer.", facts.name)),
         _ => Err(format!("{} could not run: {}", facts.name, clip_end(&complaints))),
     }
@@ -3946,7 +3631,59 @@ pub async fn compact(
         return Err(format!("The folder {} is not there.", folder.display()));
     }
     match provider {
-        ProviderId::Claude | ProviderId::Grok => {
+        ProviderId::Grok => {
+            let turn = Turn {
+                provider,
+                model,
+                effort,
+                fast: false,
+                access,
+                folder,
+                extra_folders: &[],
+                session: Some(session),
+                prompt: "/compact",
+                images: &[],
+                browser: None,
+                browser_mcp_config: None,
+                bridge: None,
+                live: None,
+                teammates: false,
+                system: None,
+                apart: false,
+                asks: false,
+                sandbox: None,
+            };
+            let (args, launch) = acp_launch(&turn, true);
+            let mut command = turn_command(paths, &program, provider);
+            command
+                .args(args)
+                .current_dir(folder)
+                .stdin(Stdio::piped())
+                .env_remove(crate::mcp::ENV_PORT)
+                .env_remove(crate::mcp::ENV_TOKEN)
+                .env_remove(crate::mcp::ENV_TOOLS);
+            #[cfg(unix)]
+            command.process_group(0);
+            let child = command.spawn().map_err(|error| format!("{} could not start compaction: {error}.", facts.name))?;
+            let mut usage = None;
+            let reply = tokio::time::timeout(
+                COMPACT_TIMEOUT,
+                acp::run_child(child, launch, |event| {
+                    if let Heard::Usage(u) = event {
+                        usage = Some(u);
+                    }
+                }),
+            )
+            .await
+            .map_err(|_| format!("{} took too long to compact.", facts.name))?
+            .map_err(|error| format!("{} could not compact: {}", facts.name, clip_end(&error)))?;
+            Ok(CompactReply {
+                session: reply.session.or_else(|| Some(session.to_owned())),
+                usage,
+                handoff: None,
+            })
+        }
+        ProviderId::Claude => {
             let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false, asks: false, sandbox: None };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
@@ -4144,7 +3881,12 @@ async fn opencode_version(paths: &Paths, program: &Path) -> bool {
 /// ids alone: OpenCode 2 tells the efforts each takes (its variants) and its context to a program asking its server,
 /// OpenCode 1 under each id with `--verbose`.
 async fn opencode_models(paths: &Paths, program: &Path) -> Option<(Vec<Model>, bool)> {
-    if opencode_version(paths, program).await {
+    let v1 = opencode_version(paths, program).await;
+    opencode_models_v1(paths, program, v1).await
+}
+
+async fn opencode_models_v1(paths: &Paths, program: &Path, v1: bool) -> Option<(Vec<Model>, bool)> {
+    if v1 {
         let (succeeded, text) = paths.output(program, &["models", "--verbose"], QUICK).await?;
         let models: Vec<Model> = opencode_listed(&text).iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();
         let own = opencode_own(&models, &[]);
@@ -4250,47 +3992,11 @@ fn opencode_own(models: &[Model], connected: &[String]) -> bool {
     models.iter().any(|model| !opencode_free(&model.id) || connected.iter().any(|provider| of(model, provider)))
 }
 
-/// The command line of an OpenCode turn. Its prompt goes in on stdin, which is then closed: OpenCode 1 reads stdin to
-/// its end whatever else it is given, and quotes a prompt given as an argument.
-fn opencode_arguments(turn: &Turn, v1: bool) -> Vec<String> {
-    let mut arguments: Vec<String> = vec!["run".into()];
-    // OpenCode 2 would otherwise run the turn on a background service it shares, which sees none of what this
-    // process is told; OpenCode 1 runs its server inside `run`, and refuses a flag it does not know.
-    if !v1 {
-        arguments.push("--standalone".into());
-    }
-    arguments.extend(["--format".into(), "json".into()]);
-    let model = (turn.model != DEFAULT && !turn.model.is_empty()).then_some(turn.model);
-    let effort = (turn.effort != DEFAULT && plain(turn.effort)).then_some(turn.effort);
-    match (model, effort) {
-        (Some(model), Some(effort)) if !v1 => arguments.extend(["-m".into(), format!("{model}#{effort}")]),
-        (Some(model), _) => arguments.extend(["-m".into(), model.to_owned()]),
-        _ => {}
-    }
-    if let (Some(effort), true) = (effort, v1) {
-        arguments.extend(["--variant".into(), effort.to_owned()]);
-    }
-    if let Some(session) = turn.session {
-        arguments.extend(["-s".into(), session.to_owned()]);
-    }
-    // OpenCode has no sandbox: Auto and Full both let it edit and run what it likes, approving what it would
-    // otherwise ask about. Read is what its configuration denies (`opencode_config`); headless, the rest it would
-    // ask about it is refused.
-    if turn.access != Access::Read {
-        arguments.push("--auto".into());
-    }
-    for image in turn.images {
-        arguments.extend(["-f".into(), image.path.clone()]);
-    }
-    arguments
-}
-
 /// What an OpenCode turn is told in its configuration, laid over `own`, the person's own `OPENCODE_CONFIG_CONTENT`: a
 /// read-only turn may not edit or run commands, a lead with teammates starts no sub-agents of OpenCode's own, and
-/// Umbratic's tools and the browser are servers it runs, with Umbratic's allowed by name. Only on Full access may it
-/// reach outside its folder: OpenCode would otherwise approve that by itself under `--auto`. A turn on a local model
-/// is told the model's server (`local.rs`). OpenCode 2 and OpenCode 1 write each in their own shape. None when there
-/// is nothing to tell.
+/// Umbratic's tools are allowed by name (the MCP servers themselves are passed per session over ACP `mcpServers`). Only
+/// on Full access may it reach outside its folder. A turn on a local model is told the model's server (`local.rs`).
+/// OpenCode 2 and OpenCode 1 write each in their own shape. None when there is nothing to tell.
 fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>, local: Option<&crate::local::Lease>) -> Result<Option<String>, String> {
     let mut rules: Vec<(&str, &str)> = Vec::new();
     if turn.access == Access::Read {
@@ -4302,20 +4008,11 @@ fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>, local: Option<&crat
     if turn.teammates {
         rules.push((if v1 { "task" } else { "subagent" }, "deny"));
     }
-    let mut servers: Vec<(&str, Vec<String>, serde_json::Map<String, Value>)> = Vec::new();
-    if let Some((command, args)) = turn.browser {
-        servers.push((BROWSER_MCP_NAME, std::iter::once(command).chain(args).cloned().collect(), serde_json::Map::new()));
-    }
     let tools = format!("{UMBRATIC_MCP_NAME}_*");
-    if let Some(bridge) = turn.bridge {
-        let mut environment = serde_json::Map::new();
-        environment.insert(crate::mcp::ENV_PORT.to_owned(), json!(bridge.port.to_string()));
-        environment.insert(crate::mcp::ENV_TOKEN.to_owned(), json!(bridge.token));
-        environment.insert(crate::mcp::ENV_TOOLS.to_owned(), json!(if bridge.lead { "lead" } else { "dm" }));
-        servers.push((UMBRATIC_MCP_NAME, vec![bridge_binary()?, "--mcp-bridge".to_owned()], environment));
+    if turn.bridge.is_some() {
         rules.push((&tools, "allow"));
     }
-    if rules.is_empty() && servers.is_empty() && local.is_none() {
+    if rules.is_empty() && local.is_none() {
         return Ok(None);
     }
     let mut config = own.and_then(|own| serde_json::from_str::<Value>(own).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
@@ -4326,104 +4023,28 @@ fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>, local: Option<&crat
         }
         config[providers][crate::local::PROVIDER] = local.provider(v1);
     }
-    if v1 {
-        if !config["permission"].is_object() {
-            config["permission"] = match config["permission"].take() {
-                Value::String(every) => json!({"*": every}),
-                _ => json!({}),
-            };
-        }
-        for (action, effect) in rules {
-            config["permission"][action] = json!(effect);
-        }
-    } else {
-        // Its rules are read in order and the last that matches holds, so these come after the person's own.
-        if !config["permissions"].is_array() {
-            config["permissions"] = json!([]);
-        }
-        if let Some(listed) = config["permissions"].as_array_mut() {
-            listed.extend(rules.iter().map(|(action, effect)| json!({"action": action, "resource": "*", "effect": effect})));
-        }
-    }
-    if !config["mcp"].is_object() {
-        config["mcp"] = json!({});
-    }
-    for (name, command, environment) in servers {
-        // OpenCode 2 hides a server's tools behind one tool of its own unless told not to, and then a step would say
-        // only that. OpenCode 1 waits a minute on a tool by default, and `finish_task` waits for the reviewer.
-        let server = if v1 {
-            json!({"type": "local", "command": command, "environment": environment, "enabled": true, "timeout": TOOL_TIMEOUT_SECS * 1000})
-        } else {
-            json!({"type": "local", "command": command, "environment": environment, "codemode": false})
-        };
+    if !rules.is_empty() {
         if v1 {
-            config["mcp"][name] = server;
-        } else {
-            if !config["mcp"]["servers"].is_object() {
-                config["mcp"]["servers"] = json!({});
+            if !config["permission"].is_object() {
+                config["permission"] = match config["permission"].take() {
+                    Value::String(every) => json!({"*": every}),
+                    _ => json!({}),
+                };
             }
-            config["mcp"]["servers"][name] = server;
+            for (action, effect) in rules {
+                config["permission"][action] = json!(effect);
+            }
+        } else {
+            // Its rules are read in order and the last that matches holds, so these come after the person's own.
+            if !config["permissions"].is_array() {
+                config["permissions"] = json!([]);
+            }
+            if let Some(listed) = config["permissions"].as_array_mut() {
+                listed.extend(rules.iter().map(|(action, effect)| json!({"action": action, "resource": "*", "effect": effect})));
+            }
         }
     }
     Ok(Some(config.to_string()))
-}
-
-/// What OpenCode said went wrong, in words `usage_limit` reads a limit from. OpenCode 2 gives the error's type and,
-/// for a limit, how long to wait; OpenCode 1 gives the provider's own error, with its HTTP status and headers.
-fn opencode_error(error: &Value) -> String {
-    let data = &error["data"];
-    let mut said = text_of(&error["message"])
-        .or_else(|| text_of(&data["message"]))
-        .or_else(|| text_of(&error["name"]))
-        .or_else(|| text_of(error))
-        .unwrap_or_else(|| "The turn failed.".to_owned());
-    let kind = text_of(&error["type"]).filter(|kind| kind != "unknown");
-    let status = error["status"].as_u64().or_else(|| data["statusCode"].as_u64());
-    match (kind, status) {
-        (Some(kind), _) => said.push_str(&format!(" ({kind})")),
-        (None, Some(status)) => said.push_str(&format!(" (HTTP {status})")),
-        _ => {}
-    }
-    let headers = &data["responseHeaders"];
-    let header = |name: &str| headers[name].as_str().and_then(|value| value.trim().parse::<f64>().ok());
-    let wait = error["retryAfterMs"]
-        .as_f64()
-        .or_else(|| header("retry-after-ms"))
-        .or_else(|| header("retry-after").map(|seconds| seconds * 1000.0))
-        .filter(|wait| *wait > 0.0);
-    if let Some(wait) = wait {
-        said.push_str(&format!(". Try again in {} seconds.", (wait / 1000.0).ceil() as u64));
-    }
-    said
-}
-
-/// A few words on one of OpenCode's tools. OpenCode 2 names some of them differently from OpenCode 1: `shell` was
-/// `bash`, `subagent` was `task`, and a file is a `path` where it was a `filePath`.
-fn opencode_tool(name: &str, input: &Value) -> String {
-    let file = || ["path", "filePath", "file_path"].iter().map(|key| file_name(&input[*key])).find(|name| !name.is_empty()).unwrap_or_else(|| "files".to_owned());
-    match name {
-        "shell" | "bash" => text_of(&input["description"]).unwrap_or_else(|| format!("Running {}", clip(input["command"].as_str().unwrap_or("a command"), 60))),
-        "read" => format!("Reading {}", file()),
-        "edit" | "write" | "patch" | "multiedit" | "apply_patch" => format!("Editing {}", file()),
-        "glob" | "grep" | "list" => "Searching the folder".to_owned(),
-        "webfetch" | "websearch" => "Searching the web".to_owned(),
-        "subagent" | "task" => text_of(&input["description"]).unwrap_or_else(|| "Working with a sub-agent".to_owned()),
-        "todo" | "todowrite" | "todoread" => "Planning".to_owned(),
-        _ => format!("Using {name}"),
-    }
-}
-
-/// The whole of what one of OpenCode's tools was given: the path, the search, the task.
-fn opencode_given(name: &str, input: &Value) -> Option<String> {
-    let keys: &[&str] = match name {
-        "read" | "edit" | "write" | "multiedit" => &["path", "filePath", "file_path"],
-        "glob" | "grep" => &["pattern"],
-        "webfetch" => &["url"],
-        "websearch" => &["query"],
-        "subagent" | "task" => &["prompt"],
-        _ => return given(input),
-    };
-    keys.iter().find_map(|key| text_of(&input[*key]))
 }
 
 #[cfg(test)]
@@ -4537,52 +4158,13 @@ pub(crate) mod tests {
         assert_eq!(told, [(StepKind::Tool, "Using browser_take_screenshot".to_owned(), vec![png()])]);
     }
 
-    /// Grok Build 1.0.112 (`--output-format streaming-json`) reading a picture with `read_file`, trimmed.
     #[test]
-    fn grok_reads_of_pictures_keep_them() {
-        let told = looked(
-            ProviderId::Grok,
-            &[
-                json!({"type": "tool_call", "toolCallId": "call-cb08-0", "title": "read_file", "kind": "read", "status": "pending", "toolName": "read_file",
-                    "rawInput": {"target_file": "/work/red-blue.png"}, "content": [], "locations": []}),
-                json!({"type": "tool_call_update", "toolCallId": "call-cb08-0", "status": null, "content": [], "rawOutput": null,
-                    "locations": [{"path": "/work/red-blue.png"}]}),
-                json!({"type": "tool_call_update", "toolCallId": "call-cb08-0", "status": "completed",
-                    "content": [{"type": "content", "content": {"type": "image", "data": PNG, "mimeType": "image/png"}}],
-                    "rawOutput": {"type": "ReadFile", "ImageContent": {"data": PNG, "mime_type": "image/png"}}, "locations": []}),
-                json!({"type": "text", "data": "Red on the left, blue on the right."}),
-                json!({"type": "end", "stopReason": "end_turn", "sessionId": "s1"}),
-            ],
-        );
-        assert_eq!(told, [(StepKind::Tool, "Reading red-blue.png".to_owned(), vec![png()])]);
-    }
-
-    /// OpenCode 2.5.1 (`run --format json`) reading a picture with `read`, trimmed: the picture is in the tool's
-    /// metadata as a `data:` URL.
-    #[test]
-    fn opencode_reads_of_pictures_keep_them() {
-        let told = looked(
-            ProviderId::OpenCode,
-            &[json!({"type": "tool_use", "sessionID": "ses_1", "part": {"type": "tool", "id": "1f46aaad", "tool": "read", "state": {
-                "status": "completed", "input": {"path": "/work/red-blue.png"}, "output": "Image read successfully", "title": "read",
-                "metadata": {"metadata": {"truncated": false}, "content": [
-                    {"type": "text", "text": "Image read successfully"},
-                    {"type": "file", "uri": format!("data:image/png;base64,{PNG}"), "mime": "image/png", "name": "/work/red-blue.png"}]}}}})],
-        );
-        assert_eq!(told, [(StepKind::Tool, "Reading red-blue.png".to_owned(), vec![png()])]);
-    }
-
-    /// Antigravity 1.5.32 (`-p --output-format stream-json`) reading a picture with `read_file`, trimmed: its stream
-    /// names the file and holds no picture, so the step keeps the file it read.
-    #[test]
-    fn antigravity_reads_of_pictures_keep_the_file() {
-        let step = |state: &str| {
-            json!({"event": "step_update", "step_update": {"conversation_id": "d0d3", "step_index": 2, "state": state, "step_type": "tool",
-                "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": "/elsewhere/red-blue.png"}}}})
-        };
-        let told = looked(ProviderId::Antigravity, &[step("ACTIVE"), step("DONE")]);
-        assert_eq!(told.len(), 1);
-        assert_eq!(told[0].2, [Seen::File(PathBuf::from("/elsewhere/red-blue.png"))]);
+    fn antigravity_acp_requires_minimum_version() {
+        assert!(check_antigravity_version_str(Some("agy version 1.4.12")).is_err());
+        assert!(check_antigravity_version_str(Some("agy 1.4.0")).is_err());
+        assert!(check_antigravity_version_str(Some("agy 1.5.0")).is_ok());
+        assert!(check_antigravity_version_str(Some("agy version 1.5.25-4542227695927296")).is_ok());
+        assert!(check_antigravity_version_str(None).is_ok());
     }
 
     /// A turn keeps at most `STEP_PICTURES` pictures, and none too large to keep.
@@ -4922,72 +4504,6 @@ pub(crate) mod tests {
         assert_eq!(told_notes(&mut Progress::default(), &lines), ["Working", "Waiting for a sub-agent", "Working", "Writing"]);
     }
 
-    /// Grok Build 1.0.112 as it wrote a short turn, trimmed: a command it does not wait for at all is started in the
-    /// background; it answers, and goes on when the command has ended, which an update of the call says with what it
-    /// printed.
-    #[test]
-    fn grok_background_command_is_waited_for() {
-        let call = "call-c11b-0";
-        let lines = [
-            json!({"type": "tool_call", "toolCallId": call, "title": "run_terminal_command", "kind": "execute", "status": "pending", "toolName": "run_terminal_command",
-                "rawInput": {"command": "sleep 15; echo done", "description": "Run sleep then echo done in background", "block_until_ms": 0}}),
-            json!({"type": "tool_call_update", "toolCallId": call, "status": null, "rawOutput": null}),
-            json!({"type": "tool_call_update", "toolCallId": call, "status": "completed",
-                "content": [{"type": "content", "content": {"type": "text", "text": "Background task 6713 started"}}],
-                "rawOutput": {"type": "BackgroundTaskStarted", "task_id": "6713", "task_type": "bash", "output_file": "/x/terminal/call-c11b-0.log", "status": "running",
-                    "command": "sleep 15; echo done", "pid": 7290}}),
-            json!({"type": "thought", "data": "Started."}),
-            json!({"type": "text", "data": "I'll"}),
-            json!({"type": "text", "data": " let it run in the background."}),
-            json!({"type": "usage", "usage": {"input_tokens": 798, "output_tokens": 44}}),
-            json!({"type": "tool_call_update", "toolCallId": call, "status": null, "content": [{"type": "content", "content": {"type": "text", "text": "done\n"}}],
-                "rawOutput": {"type": "Bash", "output_for_prompt": "done\n", "exit_code": 0, "command": "sleep 15; echo done", "signal": null, "timed_out": false}}),
-            json!({"type": "thought", "data": "It finished."}),
-            json!({"type": "text", "data": "It printed done."}),
-            json!({"type": "usage", "usage": {"input_tokens": 193, "output_tokens": 151}}),
-            json!({"type": "end", "stopReason": "end_turn", "sessionId": "s-1"}),
-        ];
-        assert_eq!(
-            told_notes_of(ProviderId::Grok, &mut Progress::default(), &lines),
-            ["Working", "Thinking", "Writing", "Waiting for: Run sleep then echo done in background", "Working", "Thinking", "Writing"]
-        );
-        let steps = told_steps_of(ProviderId::Grok, &mut Progress { folder: PathBuf::from("/work"), ..Progress::default() }, &lines);
-        let on = Some(call.to_owned());
-        assert_eq!(
-            steps[..3],
-            [
-                (StepKind::Tool, "Run sleep then echo done in background".to_owned(), Some("sleep 15; echo done".to_owned()), Some(StepAct::Run), on.clone(), None),
-                (StepKind::Output, "done".to_owned(), None, None, None, on.clone()),
-                (StepKind::Tool, "Command finished".to_owned(), None, Some(StepAct::AgentDone), None, on),
-            ]
-        );
-    }
-
-    /// OpenCode 2.5.1, trimmed: once it has answered with a command still in the background, it says it waits for it,
-    /// and goes on, with a step of its own, when the command has ended. It says nothing of that end itself.
-    #[test]
-    fn opencode_waits_for_a_background_command() {
-        let lines = [
-            json!({"type": "step_start", "sessionID": "ses_1", "part": {"type": "step-start"}}),
-            json!({"type": "tool_use", "sessionID": "ses_1", "part": {"id": "prt_1", "tool": "shell", "state": {"status": "completed",
-                "input": {"command": "sleep 15; echo done", "background": true},
-                "output": "Command moved to the background (shell ID: sh_2806).\nPID: 8241",
-                "metadata": {"metadata": {"status": "running", "shellID": "sh_2806", "pid": 8241}}}}}),
-            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"reason": "tool-calls"}}),
-            json!({"type": "step_start", "sessionID": "ses_1", "part": {"type": "step-start"}}),
-            json!({"type": "text", "sessionID": "ses_1", "part": {"text": "Started it in the background."}}),
-            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"reason": "stop"}}),
-            json!({"type": "background_wait", "sessionID": "ses_1", "jobs": [{"id": "sh_2806", "kind": "shell", "title": "sleep 15; echo done"}]}),
-            json!({"type": "step_start", "sessionID": "ses_1", "part": {"type": "step-start"}}),
-            json!({"type": "text", "sessionID": "ses_1", "part": {"text": "It printed done."}}),
-            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"reason": "stop"}}),
-        ];
-        assert_eq!(
-            told_notes_of(ProviderId::OpenCode, &mut Progress::default(), &lines),
-            ["Thinking", "Working", "Thinking", "Writing", "Waiting for: sleep 15; echo done", "Thinking", "Writing"]
-        );
-    }
-
     /// What the agent waits for, by what runs in the background: one command by what it was called, else how many of
     /// each kind.
     #[test]
@@ -5157,13 +4673,8 @@ cat > /dev/null
         );
         assert_eq!(codex.iter().map(|(_, act)| *act).collect::<Vec<_>>(), [Run, Edit, Web, Other]);
 
-        let tool = |name: &str| json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": name, "state": "DONE", "step_index": name, "tool_info": {"parameters": {}}}});
-        let antigravity = acts(ProviderId::Antigravity, &mut Progress::default(), &[tool("view_file"), tool("replace_file_content"), tool("grep_search"), tool("read_url_content"), tool("codebase_lookup")]);
-        assert_eq!(antigravity.iter().map(|(_, act)| *act).collect::<Vec<_>>(), [Read, Edit, Search, Web, Other]);
-
-        let grok = |kind: &str, id: &str| json!({"type": "tool_call", "kind": kind, "toolCallId": id, "toolName": "t", "rawInput": {"path": "/work/a.ts", "command": "ls"}});
-        let grok = acts(ProviderId::Grok, &mut Progress::default(), &[grok("read", "1"), grok("edit", "2"), grok("execute", "3"), grok("search", "4"), grok("fetch", "5"), grok("think", "6")]);
-        assert_eq!(grok.iter().map(|(_, act)| *act).collect::<Vec<_>>(), [Read, Edit, Run, Search, Web, Other]);
+        let agy_acts: Vec<_> = ["view_file", "replace_file_content", "grep_search", "read_url_content", "codebase_lookup"].into_iter().map(act_of).collect();
+        assert_eq!(agy_acts, [Read, Edit, Search, Web, Other]);
     }
 
     /// Claude Code's to-do list reads as the tasks it adds, starts and completes: a list told whole by what changed in
@@ -5258,20 +4769,6 @@ cat > /dev/null
                 step(TaskStarted, "Started task Fix it"),
                 step(TaskCompleted, "Completed task Fix it"),
             ]
-        );
-
-        let todo = |id: &str, todos: Value| json!({"type": "tool_use", "part": {"tool": "todowrite", "callID": id, "state": {"status": "completed", "input": {"todos": todos}}}});
-        let opencode = acts(
-            ProviderId::OpenCode,
-            &mut Progress::default(),
-            &[
-                todo("c1", json!([{"content": "Read the docs", "status": "in_progress", "priority": "high", "id": "1"}])),
-                todo("c2", json!([{"content": "Read the docs", "status": "completed", "priority": "high", "id": "1"}])),
-            ],
-        );
-        assert_eq!(
-            opencode,
-            [step(TaskAdded, "Added task Read the docs"), step(TaskStarted, "Started task Read the docs"), step(TaskCompleted, "Completed task Read the docs")]
         );
     }
 
@@ -5404,112 +4901,6 @@ cat > /dev/null
         );
         assert_eq!(failed, [step(Text, "Let me check.", None)]);
 
-        let antigravity = steps(
-            ProviderId::Antigravity,
-            &[
-                json!({"event": "step_update", "step_update": {"step_index": 4, "state": "RUNNING", "step_type": "tool", "tool_name": "run_command",
-                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "echo hello_headless_demo"}}}}),
-                json!({"event": "step_update", "step_update": {"step_index": 4, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
-                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "echo hello_headless_demo"}, "output": "hello_headless_demo\r\n"}}}),
-                json!({"event": "step_update", "step_update": {"step_index": 5, "state": "DONE", "step_type": "tool", "tool_name": "view_file",
-                    "tool_info": {"name": "view_file", "parameters": {"AbsolutePath": "/work/a.md"}}}}),
-                json!({"event": "step_update", "step_update": {"step_index": 6, "state": "DONE", "step_type": "tool", "tool_name": "grep_search",
-                    "tool_info": {"name": "grep_search", "parameters": {"Query": "json", "SearchPath": "/work"}}}}),
-                // A step that ends badly is a step all the same.
-                json!({"event": "step_update", "step_update": {"step_index": 7, "state": "RUNNING", "step_type": "tool", "tool_name": "run_command",
-                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "npm test"}}}}),
-                json!({"event": "step_update", "step_update": {"step_index": 7, "state": "ERROR", "step_type": "tool", "tool_name": "run_command",
-                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "npm test"}, "output": "1 failing"}}}),
-                // Steps without a number are each their own.
-                json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "view_file", "tool_info": {"parameters": {"AbsolutePath": "/work/b.md"}}}}),
-                json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "view_file", "tool_info": {"parameters": {"AbsolutePath": "/work/c.md"}}}}),
-                json!({"event": "result", "result": {"status": "SUCCESS", "response": "Done."}}),
-            ],
-        );
-        assert_eq!(
-            antigravity,
-            [
-                step(Tool, "Running echo hello_headless_demo", None),
-                step(Output, "hello_headless_demo", None),
-                step(Tool, "Using view_file", Some("a.md")),
-                step(Tool, "Using grep_search", Some(r#"{"Query":"json","SearchPath":"/work"}"#)),
-                step(Tool, "Running npm test", None),
-                step(Output, "1 failing", None),
-                step(Tool, "Using view_file", Some("b.md")),
-                step(Tool, "Using view_file", Some("c.md")),
-            ]
-        );
-        // Real agy 1.5.25 stream: text_delta arrives in pieces across ACTIVE/DONE, tool errors live under tool_info.error.message.
-        let agy_real = steps(
-            ProviderId::Antigravity,
-            &[
-                json!({"event": "step_update", "step_update": {"step_index": 0, "state": "DONE", "step_type": "user_input"}}),
-                json!({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "I'll list "}}),
-                json!({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "the files."}}),
-                json!({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "\n"}}),
-                json!({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command",
-                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls -la"}}}}),
-                json!({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
-                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls -la"}, "output": "README.md\r\n"}}}),
-                json!({"event": "step_update", "step_update": {"step_index": 3, "state": "ERROR", "step_type": "tool", "tool_name": "run_command",
-                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "rm README.md"}, "error": {"type": "TOOL_ERROR", "message": "permission check failed"}}}}),
-                json!({"event": "step_update", "step_update": {"step_index": 4, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Only README.md."}}),
-                json!({"event": "step_update", "step_update": {"step_index": 4, "state": "DONE", "step_type": "agent_response", "text_delta": "\n"}}),
-                json!({"event": "result", "result": {"status": "SUCCESS", "response": "I'll list the files.\nOnly README.md.\n"}}),
-            ],
-        );
-        assert_eq!(
-            agy_real,
-            [
-                step(Text, "I'll list the files.", None),
-                step(Tool, "Running ls -la", None),
-                step(Output, "README.md", None),
-                step(Tool, "Running rm README.md", None),
-                step(Output, "permission check failed", None),
-            ]
-        );
-
-        let grok = steps(
-            ProviderId::Grok,
-            &[
-                json!({"type": "text", "data": "Let me run "}),
-                json!({"type": "text", "data": "the tests."}),
-                json!({"type": "tool_call", "toolCallId": "call_1", "title": "Run", "kind": "execute", "status": "in_progress", "toolName": "run_terminal_cmd",
-                    "rawInput": {"command": "cargo test --workspace --all-targets --quiet --no-fail-fast -- --test-threads 1 --nocapture"}}),
-                json!({"type": "tool_call_update", "toolCallId": "call_1", "status": "in_progress", "rawOutput": {"type": "Bash", "output_for_prompt": "running"}}),
-                json!({"type": "tool_call_update", "toolCallId": "call_1", "status": "completed", "rawOutput": {"type": "Bash", "output_for_prompt": "running\nok"}}),
-                json!({"type": "tool_call", "toolCallId": "call_2", "title": "Read", "kind": "read", "toolName": "read_file", "rawInput": {"path": "src/main.rs"}}),
-                json!({"type": "text", "data": "They pass."}),
-                json!({"type": "end", "sessionId": "abc123"}),
-            ],
-        );
-        assert_eq!(
-            grok,
-            [
-                step(Text, "Let me run the tests.", None),
-                step(
-                    Tool,
-                    "Running cargo test --workspace --all-targets --quiet --no-fail-fast …",
-                    Some("cargo test --workspace --all-targets --quiet --no-fail-fast -- --test-threads 1 --nocapture")
-                ),
-                step(Output, "running\nok", None),
-                step(Tool, "Reading main.rs", Some("src/main.rs")),
-            ]
-        );
-        // Real grok 1.0.104 ending on a tool call: its last words are the reply, not duplicated in the log.
-        let grok_ending_on_tool = steps(
-            ProviderId::Grok,
-            &[
-                json!({"type": "text", "data": "All done."}),
-                json!({"type": "tool_call", "toolCallId": "call-1", "title": "run_terminal_command", "kind": "execute", "status": "pending",
-                    "toolName": "run_terminal_command", "rawInput": {"command": "cat hello.txt", "description": "Print hello.txt"}}),
-                json!({"type": "tool_call_update", "toolCallId": "call-1", "status": "completed",
-                    "rawOutput": {"type": "Bash", "output_for_prompt": "exit: 0\nhello\n", "exit_code": 0}}),
-                json!({"type": "end", "stopReason": "end_turn", "sessionId": "01a2488b-d3d1-78f0-84a3-4d2f0bfd1014"}),
-            ],
-        );
-        assert_eq!(grok_ending_on_tool, [step(Tool, "Print hello.txt", Some("cat hello.txt")), step(Output, "exit: 0\nhello", None)]);
-
         // A long output keeps its end, and says that its start is gone.
         let mut progress = Progress::default();
         progress.printed(&format!("{}the end", "x".repeat(OUTPUT)));
@@ -5584,75 +4975,6 @@ cat > /dev/null
         assert_eq!(progress.session.as_deref(), Some("0199a213-81c0-7800-8aa1-bbab2a035a53"));
         let (failed, _) = feed(ProviderId::Codex, &[json!({"type": "turn.failed", "error": {"message": "usage limit reached"}})]);
         assert_eq!(failed.error.as_deref(), Some("usage limit reached"));
-    }
-
-    /// The lines are the ones in Antigravity's documentation of `agy -p --output-format stream-json`.
-    #[test]
-    fn antigravity_stream() {
-        let id = "c3b66b04-872b-4fbe-a3a4-058a026ef20a";
-        let (progress, notes) = feed(
-            ProviderId::Antigravity,
-            &[
-                json!({"event": "init", "conversation_id": id, "init": {"cwd": "/home/user/project", "tools": ["run_command"], "permission_mode": "request-review"}}),
-                json!({"event": "step_update", "step_update": {"conversation_id": id, "step_index": 0, "state": "DONE", "step_type": "user_input"}}),
-                json!({"event": "step_update", "step_update": {"conversation_id": id, "step_index": 4, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
-                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "echo hello_headless_demo"}, "output": "hello_headless_demo\r\n"}}}),
-                json!({"event": "step_update", "step_update": {"conversation_id": id, "step_index": 5, "state": "DONE", "step_type": "agent_response", "text_delta": "Git rebase rewrites history.\n"}}),
-                json!({"event": "result", "result": {"conversation_id": id, "status": "SUCCESS", "response": "Git rebase rewrites history.\n", "num_turns": 1}}),
-            ],
-        );
-        assert_eq!(notes, ["Running echo hello_headless_demo", "Writing"]);
-        assert_eq!((progress.text.as_deref(), progress.session.as_deref()), (Some("Git rebase rewrites history.\n"), Some(id)));
-        let (failed, _) = feed(
-            ProviderId::Antigravity,
-            &[json!({"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "", "error": "authentication required"}})],
-        );
-        assert_eq!(failed.error.as_deref(), Some("authentication required"));
-        // Real agy 1.5.27 on an account without its Auto mode: a refused command leaves no answer, and the result says
-        // what was refused.
-        let (refused, _) = feed(
-            ProviderId::Antigravity,
-            &[json!({"event": "result", "result": {"conversation_id": id, "status": "SUCCESS", "response": "", "num_turns": 1,
-                "denied_actions": [{"action": "command", "display_name": "Bash"}]}})],
-        );
-        assert_eq!((refused.error.as_deref(), refused.text), (Some("its CLI did not allow it to use Bash."), None));
-    }
-
-    /// The lines are the ones in Grok Build's guide to `grok -p --output-format streaming-json`, with a tool between
-    /// two things it wrote.
-    #[test]
-    fn grok_stream() {
-        let (progress, notes) = feed(
-            ProviderId::Grok,
-            &[
-                json!({"type": "thought", "data": "Analyzing the directory structure..."}),
-                json!({"type": "text", "data": "Let me read the file."}),
-                json!({"type": "tool_call", "toolCallId": "call_1", "title": "Read", "kind": "read", "status": "in_progress", "toolName": "read_file",
-                    "rawInput": {"path": "src/main.rs"}, "content": [], "locations": []}),
-                json!({"type": "tool_call_update", "toolCallId": "call_1", "status": "completed", "content": [], "rawOutput": null, "locations": []}),
-                json!({"type": "tool_call", "toolCallId": "call_2", "title": "Run", "kind": "execute", "status": "in_progress", "toolName": "run_terminal_cmd",
-                    "rawInput": {"command": "cargo test"}, "content": [], "locations": []}),
-                json!({"type": "text", "data": "\n"}),
-                json!({"type": "text", "data": "Here's a "}),
-                json!({"type": "text", "data": "summary"}),
-                json!({"type": "usage", "stopReason": "end_turn"}),
-                json!({"type": "end", "stopReason": "end_turn", "sessionId": "abc123", "requestId": "xyz789", "num_turns": 7}),
-            ],
-        );
-        assert_eq!(notes, ["Thinking", "Writing", "Reading main.rs", "Running cargo test", "Writing", "Writing"]);
-        assert_eq!((progress.text.as_deref(), progress.session.as_deref(), progress.error), (Some("Here's a summary"), Some("abc123"), None));
-        // An answer written before the last tool is still the answer.
-        let (early, _) = feed(
-            ProviderId::Grok,
-            &[
-                json!({"type": "text", "data": "All done."}),
-                json!({"type": "tool_call", "kind": "other", "toolName": "todo_write", "rawInput": {}}),
-                json!({"type": "text", "data": "\n"}),
-            ],
-        );
-        assert_eq!(early.text.as_deref(), Some("All done."));
-        let (failed, _) = feed(ProviderId::Grok, &[json!({"type": "error", "message": "Couldn't start session: ..."})]);
-        assert_eq!(failed.error.as_deref(), Some("Couldn't start session: ..."));
     }
 
     /// The event is the shape Claude Code 2.1.337 gives it; the replies are the shapes in Codex's and Grok Build's
@@ -5951,22 +5273,23 @@ cat > /dev/null
             line(turn(ProviderId::Codex, Access::Read, None)),
             "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox read-only --model m -"
         );
-        assert_eq!(
-            line(turn(ProviderId::Antigravity, Access::Full, Some("c-1"))),
-            "-p Do it. --output-format stream-json --mode auto --dangerously-skip-permissions --model m --conversation c-1"
-        );
-        assert_eq!(
-            line(turn(ProviderId::Grok, Access::Auto, Some("g-1"))),
-            "--single=Do it. --output-format streaming-json --permission-mode auto --always-approve --sandbox workspace --model m --resume g-1"
-        );
-        assert_eq!(
-            line(turn(ProviderId::Grok, Access::Read, None)),
-            "--single=Do it. --output-format streaming-json --permission-mode plan --sandbox read-only --model m"
-        );
-        assert_eq!(
-            line(turn(ProviderId::Grok, Access::Full, None)),
-            "--single=Do it. --output-format streaming-json --permission-mode bypassPermissions --always-approve --sandbox off --model m"
-        );
+        let (agy_full, agy_full_launch) = acp_launch(&turn(ProviderId::Antigravity, Access::Full, Some("c-1")), false);
+        assert_eq!(agy_full.join(" "), "acp --dangerously-skip-permissions");
+        assert_eq!(agy_full_launch.session, Some("c-1"));
+        assert_eq!(agy_full_launch.model.as_deref(), Some("m"));
+        assert_eq!(agy_full_launch.mode_candidates, ["auto", "default"]);
+        let (grok_auto, grok_auto_launch) = acp_launch(&turn(ProviderId::Grok, Access::Auto, Some("g-1")), false);
+        assert_eq!(grok_auto.join(" "), "agent --no-leader --model m stdio");
+        assert_eq!(grok_auto_launch.session, Some("g-1"));
+        assert_eq!(grok_auto_launch.mode_candidates, ["auto", "default"]);
+        assert_eq!(grok_auto_launch.session_meta.as_ref().and_then(|m| m.get("autoMode")), Some(&json!(true)));
+        let (grok_read, grok_read_launch) = acp_launch(&turn(ProviderId::Grok, Access::Read, None), false);
+        assert_eq!(grok_read.join(" "), "agent --no-leader --model m stdio");
+        assert_eq!(grok_read_launch.mode_candidates, ["plan"]);
+        let (grok_full, grok_full_launch) = acp_launch(&turn(ProviderId::Grok, Access::Full, None), false);
+        assert_eq!(grok_full.join(" "), "agent --no-leader --model m --always-approve stdio");
+        assert_eq!(grok_full_launch.mode_candidates, ["bypassPermissions", "auto", "default"]);
+        assert_eq!(grok_full_launch.session_meta.as_ref().and_then(|m| m.get("yoloMode")), Some(&json!(true)));
         let default = Turn { model: DEFAULT, ..turn(ProviderId::Claude, Access::Read, None) };
         assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode plan");
         // A command first in a new session: the brief goes to the system prompt.
@@ -5975,10 +5298,8 @@ cat > /dev/null
             line(commanded(ProviderId::Claude)),
             "-p --output-format stream-json --verbose --permission-prompts none --permission-mode plan --model m --append-system-prompt You are lead."
         );
-        assert_eq!(
-            line(commanded(ProviderId::Grok)),
-            "--single=/goal tests pass --output-format streaming-json --permission-mode plan --sandbox read-only --model m --rules You are lead."
-        );
+        let (_, grok_cmd_launch) = acp_launch(&commanded(ProviderId::Grok), false);
+        assert_eq!(grok_cmd_launch.session_meta.as_ref().and_then(|m| m.get("rules")), Some(&json!("You are lead.")));
         assert!(goal(ProviderId::Claude).is_some() && goal(ProviderId::Grok).is_some());
         assert!(goal(ProviderId::Codex).is_none() && goal(ProviderId::Antigravity).is_none() && goal(ProviderId::OpenCode).is_none());
         // A lead with teammates runs without Claude Code's own sub-agents, and the other CLIs as they are.
@@ -5992,8 +5313,7 @@ cat > /dev/null
         assert!(line(asking(Access::Read, false)).contains("--permission-prompts none --permission-mode plan --model"));
         assert!(line(asking(Access::Full, false)).contains("--permission-prompts none --permission-mode bypassPermissions --model"));
         assert!(line(asking(Access::Auto, true)).contains("--permission-prompts none --permission-mode dontAsk --model"));
-        // Codex asks through a hook it is told with the run, and to trust: on Auto only, and not as a lead. The
-        // others ask nothing yet.
+        // Codex asks through a hook it is told with the run, and to trust: on Auto only, and not as a lead.
         let codex = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead }), ..turn(ProviderId::Codex, access, None) };
         let asked = line(codex(Access::Auto, false));
         assert!(asked.starts_with("exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" --sandbox workspace-write --model m "));
@@ -6003,7 +5323,8 @@ cat > /dev/null
             let told = line(quiet);
             assert!(told.contains("approval_policy=\"never\"") && !told.contains("hooks."), "{told}");
         }
-        assert_eq!(line(Turn { asks: true, ..turn(ProviderId::Grok, Access::Auto, None) }), line(turn(ProviderId::Grok, Access::Auto, None)));
+        assert!(acp_launch(&Turn { asks: true, ..turn(ProviderId::Grok, Access::Auto, None) }, false).1.asks);
+        assert!(!acp_launch(&Turn { asks: true, ..turn(ProviderId::Grok, Access::Full, None) }, false).1.asks);
         // The hook is this program, as the shell that runs it reads it, and trusted by the hash Codex 0.178.0 gives
         // it (its `hooks/list`).
         let (hook, trusted) = codex_hook("/Applications/Umbratic.app/Contents/MacOS/umbratic-engine", false);
@@ -6030,17 +5351,12 @@ cat > /dev/null
             line(turn(ProviderId::Codex, Access::Full, Some("t-2"))),
             "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --dangerously-bypass-approvals-and-sandbox -c sandbox_mode=\"danger-full-access\" --model m resume t-2 -"
         );
-        // Antigravity may read what its MCP tools take, in its own folder outside the one it works in.
-        let tools = antigravity_tools_rule();
-        assert!(tools.starts_with("read_file(") && tools.ends_with("/.gemini/antigravity-cli/mcp)"));
-        assert_eq!(
-            line(turn(ProviderId::Antigravity, Access::Read, None)),
-            format!("-p Do it. --output-format stream-json --mode plan --sandbox --settings {{\"permissions\":{{\"allow\":[\"{tools}\"]}}}} --model m")
-        );
-        assert_eq!(
-            line(turn(ProviderId::Antigravity, Access::Auto, None)),
-            format!("-p Do it. --output-format stream-json --mode auto --sandbox --settings {{\"permissions\":{{\"allow\":[\"{tools}\"]}},\"toolPermission\":\"proceed-in-sandbox\"}} --model m")
-        );
+        let (agy_read, agy_read_launch) = acp_launch(&turn(ProviderId::Antigravity, Access::Read, None), false);
+        assert_eq!(agy_read.join(" "), "acp --sandbox");
+        assert_eq!(agy_read_launch.mode_candidates, ["plan"]);
+        let (agy_auto, agy_auto_launch) = acp_launch(&turn(ProviderId::Antigravity, Access::Auto, None), false);
+        assert_eq!(agy_auto.join(" "), "acp --sandbox");
+        assert_eq!(agy_auto_launch.mode_candidates, ["auto", "default"]);
     }
 
     /// A channel's extra folders go to each CLI that takes folders besides the one it works in; OpenCode takes none.
@@ -6080,17 +5396,17 @@ cat > /dev/null
         // Codex's read-only sandbox reads them already.
         assert!(!line(turn(ProviderId::Codex, Access::Read, None)).contains("--add-dir"));
         assert_eq!(
-            line(turn(ProviderId::Antigravity, Access::Full, Some("c-1"))),
-            "-p Do it. --output-format stream-json --mode auto --dangerously-skip-permissions --add-dir /docs --add-dir /api --model m --conversation c-1"
+            acp_launch(&turn(ProviderId::Antigravity, Access::Full, Some("c-1")), false).0.join(" "),
+            "acp --dangerously-skip-permissions --add-dir /docs --add-dir /api"
         );
         assert_eq!(
-            line(turn(ProviderId::Grok, Access::Read, None)),
-            "--single=Do it. --output-format streaming-json --permission-mode plan --sandbox read-only --model m --add-dir /docs --add-dir /api"
+            acp_launch(&turn(ProviderId::Grok, Access::Read, None), false).1.extra_folders,
+            &extra[..]
         );
-        assert!(!opencode_arguments(&turn(ProviderId::OpenCode, Access::Auto, None), false).iter().any(|word| word.contains("/docs")));
+        assert_eq!(acp_launch(&turn(ProviderId::OpenCode, Access::Auto, None), false).1.extra_folders, &extra[..]);
         // A picture in one of them is not added twice.
         let images = [MessageImage { path: "/docs/shot.png".to_owned(), media_type: "image/png".to_owned() }];
-        let pictured = line(Turn { images: &images, ..turn(ProviderId::Antigravity, Access::Full, None) });
+        let pictured = acp_launch(&Turn { images: &images, ..turn(ProviderId::Antigravity, Access::Full, None) }, false).0.join(" ");
         assert_eq!(pictured.matches("--add-dir /docs").count(), 1, "{pictured}");
     }
 
@@ -6174,30 +5490,6 @@ cat > /dev/null
         steering.hears(&json!({"type": "result", "result": "It runs."}));
         steering.hears(&background(json!([])));
         assert!(!steering.write("nine", "said nine", "nine", &[]));
-    }
-
-    /// Antigravity's sandbox is told where a worktree's repository keeps its history, outside the folder.
-    #[test]
-    fn antigravity_reaches_a_worktrees_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, worktree) = (dir.path().join("repo"), dir.path().join("trees").join("team"));
-        let own = repo.join(".git").join("worktrees").join("team");
-        std::fs::create_dir_all(&own).unwrap();
-        std::fs::create_dir_all(worktree.join("src")).unwrap();
-        std::fs::create_dir_all(repo.join("docs")).unwrap();
-        std::fs::write(own.join("commondir"), "../..\n").unwrap();
-        std::fs::write(worktree.join(".git"), format!("gitdir: {}\n", own.display().to_string().replace('\\', "/"))).unwrap();
-
-        assert_eq!(history_outside(&repo), None);
-        assert_eq!(history_outside(&repo.join("docs")), Some(repo.join(".git")));
-        assert_eq!(history_outside(&worktree), Some(repo.join(".git")));
-        assert_eq!(history_outside(&worktree.join("src")), Some(repo.join(".git")));
-        let tools = antigravity_tools_rule();
-        let settings: Value = serde_json::from_str(&antigravity_settings(&repo, false)).unwrap();
-        assert_eq!(settings, json!({"toolPermission": "proceed-in-sandbox", "permissions": {"allow": [tools]}}));
-        let settings: Value = serde_json::from_str(&antigravity_settings(&worktree, false)).unwrap();
-        let history = repo.join(".git").display().to_string().replace('\\', "/");
-        assert_eq!(settings, json!({"toolPermission": "proceed-in-sandbox", "permissions": {"allow": [tools, format!("write_file({history})")]}}));
     }
 
     #[test]
@@ -6505,17 +5797,33 @@ cat > /dev/null
         assert!(codex.contains("--sandbox read-only") && codex.contains(&approve));
         assert!(!line(ProviderId::Codex, None).contains(&approve));
 
-        let antigravity = line(ProviderId::Antigravity, lead);
-        assert!(antigravity.contains("--mode plan --sandbox --settings"));
-        assert!(antigravity.contains(&format!("mcp({UMBRATIC_MCP_NAME}/*)")));
-        // Without Umbratic's tools it is allowed only the reading of what its other tools take.
-        assert!(!line(ProviderId::Antigravity, None).contains("mcp("));
-        assert!(line(ProviderId::Antigravity, None).contains(&antigravity_tools_rule()));
-
-        let grok = line(ProviderId::Grok, lead);
-        assert!(grok.contains("--permission-mode plan --sandbox read-only"));
-        assert!(grok.contains(&format!("--allow MCPTool({UMBRATIC_MCP_NAME}__*)")));
-        assert!(!line(ProviderId::Grok, None).contains("--allow"));
+        let (grok_args, grok_launch) = acp_launch(
+            &Turn {
+                provider: ProviderId::Grok,
+                model: "m",
+                effort: DEFAULT,
+                fast: false,
+                access: Access::Read,
+                folder,
+                extra_folders: &[],
+                session: None,
+                prompt: "Do it.",
+                images: &[],
+                browser: None,
+                browser_mcp_config: None,
+                bridge: lead,
+                live: None,
+                teammates: false,
+                system: None,
+                apart: false,
+                asks: false,
+                sandbox: None,
+            },
+            false,
+        );
+        assert_eq!(grok_args.join(" "), "agent --no-leader --model m stdio");
+        assert_eq!(grok_launch.mode_candidates, ["plan"]);
+        assert!(grok_launch.bridge.is_some());
     }
 
     /// All four CLIs take an effort beside the model, and a word that is not an effort's name never reaches a command line.
@@ -6556,17 +5864,33 @@ cat > /dev/null
             line(ProviderId::Codex, "high"),
             "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --sandbox workspace-write --model m -c model_reasoning_effort=\"high\" -"
         );
-        assert_eq!(
-            line(ProviderId::Antigravity, "high"),
-            format!(
-                "-p Do it. --output-format stream-json --mode auto --sandbox --settings {{\"permissions\":{{\"allow\":[\"{}\"]}},\"toolPermission\":\"proceed-in-sandbox\"}} --model m --effort high",
-                antigravity_tools_rule()
-            )
-        );
-        assert_eq!(
-            line(ProviderId::Grok, "high"),
-            "--single=Do it. --output-format streaming-json --permission-mode auto --always-approve --sandbox workspace --model m --effort high"
-        );
+        for provider in [ProviderId::Antigravity, ProviderId::Grok] {
+            let (_, launch) = acp_launch(
+                &Turn {
+                    provider,
+                    model: "m",
+                    effort: "high",
+                    fast: false,
+                    access: Access::Auto,
+                    folder,
+                    extra_folders: &[],
+                    session: None,
+                    prompt: "Do it.",
+                    images: &[],
+                    browser: None,
+                    browser_mcp_config: None,
+                    bridge: None,
+                    live: None,
+                    teammates: false,
+                    system: None,
+                    apart: false,
+                    asks: false,
+                    sandbox: None,
+                },
+                false,
+            );
+            assert_eq!(launch.effort.as_deref(), Some("high"));
+        }
         assert!(!line(ProviderId::Codex, "high\" --oops").contains("oops"));
 
         // Fast mode: Claude Code takes it as one settings value, Codex as its fast service tier; the others have none.
@@ -6574,8 +5898,6 @@ cat > /dev/null
         assert!(claude.windows(2).any(|pair| pair == ["--settings", r#"{"fastMode":true}"#]));
         let codex = words(ProviderId::Codex, "high", true);
         assert!(codex.windows(2).any(|pair| pair == ["-c", "service_tier=\"fast\""]));
-        assert_eq!(words(ProviderId::Grok, "high", true), words(ProviderId::Grok, "high", false));
-        assert_eq!(words(ProviderId::Antigravity, "high", true), words(ProviderId::Antigravity, "high", false));
     }
 
     #[test]
@@ -6645,21 +5967,13 @@ cat > /dev/null
         assert_eq!(codex_args.last().map(String::as_str), Some("-"));
         assert_eq!(codex_stdin.as_deref(), Some("See attached image(s)."));
 
-        let (agy_args, agy_stdin) = arguments(&turn(ProviderId::Antigravity, Access::Read, None, "Look")).unwrap();
-        assert!(agy_stdin.is_none());
+        let (agy_args, agy_launch) = acp_launch(&turn(ProviderId::Antigravity, Access::Read, None, "Look"), false);
         assert!(agy_args.windows(2).any(|w| w == ["--add-dir", dir.path().to_str().unwrap()]));
-        let prompt_arg = &agy_args[agy_args.iter().position(|a| a == "-p").unwrap() + 1];
-        assert!(prompt_arg.contains(img_path.to_str().unwrap()));
+        assert_eq!(agy_launch.images.len(), 1);
 
-        let (grok_args, grok_stdin) = arguments(&turn(ProviderId::Grok, Access::Auto, None, "Look")).unwrap();
-        assert!(grok_stdin.is_none());
-        let json_idx = grok_args.iter().position(|a| a == "--prompt-json").unwrap();
-        let blocks: Value = serde_json::from_str(&grok_args[json_idx + 1]).unwrap();
-        assert_eq!(blocks[0]["type"], "image");
-        assert_eq!(blocks[0]["mimeType"], "image/png");
-        assert_eq!(blocks[0]["data"], crate::store::encode_base64(bytes));
-        assert_eq!(blocks[1]["type"], "text");
-        assert_eq!(blocks[1]["text"], "Look");
+        let (grok_args, grok_launch) = acp_launch(&turn(ProviderId::Grok, Access::Auto, None, "Look"), false);
+        assert_eq!(grok_args.join(" "), "agent --no-leader --model m stdio");
+        assert_eq!(grok_launch.images.len(), 1);
     }
 
     #[test]
@@ -6726,26 +6040,6 @@ cat > /dev/null
         );
         assert_eq!(codex.last_usage, Some(TurnUsage { context_tokens: 64_000, cached_tokens: 52_000, context_window: Some(272_000) }));
 
-        // Antigravity: step_update live usage (additive input + cache_read).
-        let (agy, _) = feed(
-            ProviderId::Antigravity,
-            &[json!({"event": "step_update", "step_update": {
-                "step_type": "agent_response", "step_index": 0, "text_delta": "Hi",
-                "usage": {"input_tokens": 3_000, "cache_read_tokens": 27_000, "context_window": 1_000_000}
-            }})],
-        );
-        assert_eq!(agy.last_usage, Some(TurnUsage { context_tokens: 30_000, cached_tokens: 27_000, context_window: Some(1_000_000) }));
-
-        // Grok: live usage event + end.modelUsage.contextWindow.
-        let (grok, _) = feed(
-            ProviderId::Grok,
-            &[
-                json!({"type": "usage", "input_tokens": 2_000, "cache_read_input_tokens": 18_000, "cache_creation_input_tokens": 500}),
-                json!({"type": "end", "sessionId": "g-1", "modelUsage": {"grok-code": {"contextWindow": 500_000}}}),
-            ],
-        );
-        assert_eq!(grok.last_usage, Some(TurnUsage { context_tokens: 20_500, cached_tokens: 18_000, context_window: Some(500_000) }));
-
         // Catalog lookup prefers model-specific window, then default model's window, then provider fallback.
         let catalog = vec![
             Model { id: "gpt-default".into(), label: "GPT".into(), efforts: vec![], context_window: Some(272_000), fast: false, default: false, local: false },
@@ -6784,30 +6078,27 @@ cat > /dev/null
             asks: false,
             sandbox: None,
         };
-        let line = |turn: &Turn, v1| opencode_arguments(turn, v1).join(" ");
-        assert_eq!(line(&turn(Access::Read, None), false), "run --standalone --format json -m ollama/qwen3-coder");
-        assert_eq!(line(&turn(Access::Auto, Some("ses_4f2a1c")), false), "run --standalone --format json -m ollama/qwen3-coder -s ses_4f2a1c --auto");
-        assert_eq!(line(&turn(Access::Full, None), false), "run --standalone --format json -m ollama/qwen3-coder --auto");
-        assert_eq!(line(&turn(Access::Read, None), true), "run --format json -m ollama/qwen3-coder");
-        assert_eq!(line(&turn(Access::Auto, Some("ses_1")), true), "run --format json -m ollama/qwen3-coder -s ses_1 --auto");
+        let (args, launch) = acp_launch(&turn(Access::Read, None), false);
+        assert_eq!(args, ["acp"]);
+        assert_eq!(launch.mode_candidates, ["plan"]);
+        assert_eq!(launch.model.as_deref(), Some("ollama/qwen3-coder"));
+        let (args, launch) = acp_launch(&turn(Access::Auto, Some("ses_4f2a1c")), false);
+        assert_eq!(args, ["acp"]);
+        assert_eq!(launch.session, Some("ses_4f2a1c"));
+        assert!(launch.mode_candidates.is_empty());
         let effort = Turn { effort: "high", ..turn(Access::Auto, None) };
-        assert_eq!(line(&effort, false), "run --standalone --format json -m ollama/qwen3-coder#high --auto");
-        assert_eq!(line(&effort, true), "run --format json -m ollama/qwen3-coder --variant high --auto");
-        // A variant without a model is OpenCode 2's error, and a word that is no effort reaches neither.
-        assert_eq!(line(&Turn { model: DEFAULT, ..effort }, false), "run --standalone --format json --auto");
-        assert_eq!(line(&Turn { effort: "high; rm -rf /", ..effort }, false), "run --standalone --format json -m ollama/qwen3-coder --auto");
+        assert_eq!(acp_launch(&effort, false).1.effort.as_deref(), Some("high"));
+        assert_eq!(acp_launch(&Turn { effort: "high; rm -rf /", ..effort }, false).1.effort, None);
         let pictured = Turn { images: &images, prompt: "", ..turn(Access::Auto, None) };
-        assert_eq!(line(&pictured, false), "run --standalone --format json -m ollama/qwen3-coder --auto -f /tmp/shot.png");
-        // The prompt goes in on stdin, through `arguments` as for every CLI.
-        assert_eq!(arguments(&turn(Access::Auto, None)).unwrap().1.as_deref(), Some("Do it."));
-        assert_eq!(arguments(&pictured).unwrap().1.as_deref(), Some("See attached image(s)."));
+        assert_eq!(acp_launch(&pictured, false).1.images.len(), 1);
 
         // Full is told nothing more; Auto may not reach outside its folder; Read is denied edits and commands too.
+        // MCP servers are passed per session over ACP `mcpServers`, not inside OPENCODE_CONFIG_CONTENT.
         let config = |turn: &Turn, v1, own: Option<&str>| opencode_config(turn, v1, own, None).unwrap().map(|text| serde_json::from_str::<Value>(&text).unwrap());
         assert_eq!(config(&turn(Access::Full, None), false, None), None);
         assert_eq!(
             config(&turn(Access::Auto, None), false, None),
-            Some(json!({"permissions": [{"action": "external_directory", "resource": "*", "effect": "deny"}], "mcp": {}}))
+            Some(json!({"permissions": [{"action": "external_directory", "resource": "*", "effect": "deny"}]}))
         );
         assert_eq!(
             config(&turn(Access::Read, None), false, None),
@@ -6815,16 +6106,14 @@ cat > /dev/null
                 {"action": "edit", "resource": "*", "effect": "deny"},
                 {"action": "shell", "resource": "*", "effect": "deny"},
                 {"action": "external_directory", "resource": "*", "effect": "deny"}
-            ], "mcp": {}}))
+            ]}))
         );
         assert_eq!(
             config(&turn(Access::Read, None), true, None),
-            Some(json!({"permission": {"edit": "deny", "bash": "deny", "external_directory": "deny"}, "mcp": {}}))
+            Some(json!({"permission": {"edit": "deny", "bash": "deny", "external_directory": "deny"}}))
         );
 
-        // A lead: read-only, no sub-agents of its own, Umbratic's tools as a server of its own whose tools are allowed,
-        // all in one object laid over the person's own.
-        let binary = bridge_binary().unwrap();
+        // A lead: read-only, no sub-agents of its own, Umbratic's tools allowed by rule, laid over the person's own.
         let browser_line = browser_command(Browser::Edge, Path::new(""), false);
         let lead = Turn { bridge: Some(BridgeEnv { port: 43210, token: "t-1", lead: true }), teammates: true, browser: Some(&browser_line), ..turn(Access::Read, None) };
         let own = r#"{"permissions":[{"action":"webfetch","resource":"*","effect":"deny"}],"mcp":{"servers":{"mine":{"type":"local","command":["mine"]}}}}"#;
@@ -6840,24 +6129,12 @@ cat > /dev/null
                 {"action": format!("{UMBRATIC_MCP_NAME}_*"), "resource": "*", "effect": "allow"}
             ])
         );
-        let servers = &v2["mcp"]["servers"];
-        assert_eq!(servers["mine"]["command"], json!(["mine"]));
-        assert_eq!(
-            servers[UMBRATIC_MCP_NAME],
-            json!({"type": "local", "command": [binary, "--mcp-bridge"], "codemode": false, "environment": {
-                crate::mcp::ENV_PORT: "43210", crate::mcp::ENV_TOKEN: "t-1", crate::mcp::ENV_TOOLS: "lead"
-            }})
-        );
-        let (command, args) = browser_line.clone();
-        let browser: Vec<String> = std::iter::once(command.clone()).chain(args).collect();
-        assert_eq!(servers[BROWSER_MCP_NAME], json!({"type": "local", "command": browser, "environment": {}, "codemode": false}));
+        assert_eq!(v2["mcp"]["servers"]["mine"]["command"], json!(["mine"]));
+        assert!(v2["mcp"]["servers"].get(UMBRATIC_MCP_NAME).is_none());
         let v1 = config(&lead, true, None).unwrap();
         assert_eq!(v1["permission"], json!({"edit": "deny", "bash": "deny", "external_directory": "deny", "task": "deny", format!("{UMBRATIC_MCP_NAME}_*"): "allow"}));
-        assert_eq!(v1["mcp"][UMBRATIC_MCP_NAME]["enabled"], true);
-        assert_eq!(v1["mcp"][UMBRATIC_MCP_NAME]["timeout"], 3_600_000);
-        assert_eq!(v1["mcp"][UMBRATIC_MCP_NAME]["environment"][crate::mcp::ENV_TOOLS], "lead");
-        assert!(v1["mcp"].get("servers").is_none() && v1["mcp"][BROWSER_MCP_NAME]["command"][0] == command);
-        // A DM's agent writes as it likes, with its subagent tools; the token stays off the command line.
+        assert!(v1.get("mcp").is_none());
+        // A DM's agent writes as it likes, with its subagent tools allowed; the token stays off the command line.
         let dm = Turn { bridge: Some(BridgeEnv { port: 1, token: "secret", lead: false }), ..turn(Access::Auto, None) };
         let said = config(&dm, false, Some("not json")).unwrap();
         assert_eq!(
@@ -6867,53 +6144,9 @@ cat > /dev/null
                 {"action": format!("{UMBRATIC_MCP_NAME}_*"), "resource": "*", "effect": "allow"}
             ])
         );
-        assert_eq!(said["mcp"]["servers"][UMBRATIC_MCP_NAME]["environment"][crate::mcp::ENV_TOOLS], "dm");
-        assert!(!line(&dm, false).contains("secret"));
+        assert!(!acp_launch(&dm, false).0.join(" ").contains("secret"));
         // A person's own permission said in one word stays theirs, under Umbratic's.
         assert_eq!(config(&turn(Access::Read, None), true, Some(r#"{"permission":"ask"}"#)).unwrap()["permission"], json!({"*": "ask", "edit": "deny", "bash": "deny", "external_directory": "deny"}));
-    }
-
-    /// The lines are the shapes in OpenCode's source and its research notes; none was captured from a real run.
-    #[test]
-    fn opencode_stream() {
-        let lines = [
-            json!({"type":"step_start","timestamp":1765800000100u64,"sessionID":"ses_4f2a1c","part":{"id":"prt_a1","sessionID":"ses_4f2a1c","messageID":"msg_a1","type":"step-start","snapshot":"3b9c"}}),
-            json!({"type":"text","timestamp":1765800001000u64,"sessionID":"ses_4f2a1c","part":{"id":"prt_a0","type":"text","text":"Let me check the tree."}}),
-            json!({"type":"tool_use","timestamp":1765800002300u64,"sessionID":"ses_4f2a1c","part":{"partID":"prt_a2","sessionID":"ses_4f2a1c","messageID":"msg_a1","type":"tool","id":"call_01","tool":"shell","state":{"status":"completed","input":{"command":"git status --short"},"output":" M src/a.ts\n","title":"shell","metadata":{},"time":{"start":1765800001800u64,"end":1765800002300u64}}}}),
-            json!({"type":"tool_use","timestamp":1765800003000u64,"sessionID":"ses_4f2a1c","part":{"partID":"prt_a3","sessionID":"ses_4f2a1c","messageID":"msg_a1","type":"tool","id":"call_02","tool":"shell","state":{"status":"error","input":{"command":"printf partial && false"},"error":"tool failed","metadata":{},"time":{"start":1765800002800u64,"end":1765800003000u64}}}}),
-            json!({"type":"tool_use","timestamp":1765800003100u64,"sessionID":"ses_4f2a1c","part":{"type":"tool","id":"call_03","tool":"read","state":{"status":"completed","input":{"path":"/work/src/a.ts"},"output":"…"}}}),
-            json!({"type":"step_finish","timestamp":1765800003200u64,"sessionID":"ses_4f2a1c","part":{"type":"step-finish","reason":"tool-calls","cost":0.004,"tokens":{"input":3000,"output":90,"reasoning":0,"cache":{"read":0,"write":0}}}}),
-            json!({"type":"text","timestamp":1765800004000u64,"sessionID":"ses_4f2a1c","part":{"id":"prt_a4","sessionID":"ses_4f2a1c","messageID":"msg_a2","type":"text","text":"I changed one file.","time":{"start":1765800003500u64,"end":1765800004000u64}}}),
-            json!({"type":"step_finish","timestamp":1765800004100u64,"sessionID":"ses_4f2a1c","part":{"id":"prt_a5","sessionID":"ses_4f2a1c","messageID":"msg_a2","type":"step-finish","reason":"stop","snapshot":"7d1e","cost":0.0123,"tokens":{"input":5230,"output":410,"reasoning":0,"cache":{"read":4096,"write":0}}}}),
-        ];
-        let (progress, notes) = feed(ProviderId::OpenCode, &lines);
-        assert_eq!(notes, ["Thinking", "Writing", "Running git status --short", "Running printf partial && false", "Reading a.ts", "Writing"]);
-        assert_eq!((progress.text.as_deref(), progress.session.as_deref(), progress.error.as_deref()), (Some("I changed one file."), Some("ses_4f2a1c"), None));
-        assert_eq!(progress.last_usage, Some(TurnUsage { context_tokens: 9326, cached_tokens: 4096, context_window: None }));
-        assert_eq!(
-            steps(ProviderId::OpenCode, &lines),
-            [
-                (StepKind::Text, "Let me check the tree.".to_owned(), None),
-                (StepKind::Tool, "Running git status --short".to_owned(), None),
-                (StepKind::Output, " M src/a.ts".to_owned(), None),
-                (StepKind::Tool, "Running printf partial && false".to_owned(), None),
-                (StepKind::Output, "tool failed".to_owned(), None),
-                (StepKind::Tool, "Reading a.ts".to_owned(), Some("src/a.ts".to_owned())),
-            ]
-        );
-        // OpenCode 1 names its tools and their calls its own way, and says the same call once.
-        let v1 = json!({"type":"tool_use","sessionID":"ses_1","part":{"id":"prt_1","callID":"call_9","tool":"bash","state":{"status":"completed","input":{"command":"ls","description":"Lists files"},"output":"a\n"}}});
-        let (progress, notes) = feed(ProviderId::OpenCode, &[v1.clone(), v1]);
-        assert_eq!((notes, progress.did.len()), (vec!["Lists files".to_owned(), "Lists files".to_owned()], 2));
-        // Errors: OpenCode 2's type and wait, OpenCode 1's provider error, and a run that died before its session.
-        let (failed, _) = feed(ProviderId::OpenCode, &[json!({"type":"error","timestamp":1,"sessionID":"ses_4f2a1c","error":{"type":"provider.quota","message":"Out of credits","status":429}})]);
-        assert_eq!(failed.error.as_deref(), Some("Out of credits (provider.quota)"));
-        let (waited, _) = feed(ProviderId::OpenCode, &[json!({"type":"error","sessionID":"","error":{"type":"provider.rate-limit","message":"Rate limited","status":429,"retryAfterMs":120500}})]);
-        assert_eq!((waited.error.as_deref(), waited.session), (Some("Rate limited (provider.rate-limit). Try again in 121 seconds."), None));
-        let api = json!({"type":"error","sessionID":"ses_1","error":{"name":"APIError","data":{"message":"Too Many Requests","statusCode":429,"isRetryable":true,"responseHeaders":{"retry-after":"30"}}}});
-        assert_eq!(feed(ProviderId::OpenCode, &[api]).0.error.as_deref(), Some("Too Many Requests (HTTP 429). Try again in 30 seconds."));
-        let unknown = json!({"type":"error","sessionID":"","error":{"type":"unknown","message":"Model not found: nope/nope"}});
-        assert_eq!(feed(ProviderId::OpenCode, &[unknown]).0.error.as_deref(), Some("Model not found: nope/nope"));
     }
 
     #[test]

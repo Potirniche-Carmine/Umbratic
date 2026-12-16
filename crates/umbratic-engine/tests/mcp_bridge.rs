@@ -130,20 +130,31 @@ case "$1" in
   --version) echo "grok 9.9.9 (0123abcd4567) [stable]"; exit 0 ;;
   models) printf 'You are logged in with grok.com.\n\nDefault model: grok-stand-in\n\nAvailable models:\n  * grok-stand-in (default)\n'; exit 0 ;;
   agent)
-    while read -r line; do
+    session=grok-$$
+    while IFS= read -r line; do
+      req_id=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
       case "$line" in
-        *'"initialize"'*) echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"_meta":{"agentVersion":"9.9.9","modelState":{"currentModelId":"grok-stand-in","availableModels":[{"modelId":"grok-stand-in","name":"Grok Stand-in","_meta":{"totalContextTokens":256000,"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"xhigh","value":"xhigh","label":"Extra High","default":false},{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}},{"modelId":"grok-small","name":"Grok Small","_meta":{"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}}]}}}}' ;;
-        *_x.ai/billing*) echo '{"jsonrpc":"2.0","id":1,"result":{"config":{"creditUsagePercent":12.0},"subscription_tier":"SuperGrok"}}' ;;
+        *'"method":"initialize"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}},"_meta":{"agentVersion":"9.9.9","modelState":{"currentModelId":"grok-stand-in","availableModels":[{"modelId":"grok-stand-in","name":"Grok Stand-in","_meta":{"totalContextTokens":256000,"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"xhigh","value":"xhigh","label":"Extra High","default":false},{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}},{"modelId":"grok-small","name":"Grok Small","_meta":{"supportsReasoningEffort":true,"reasoningEffort":"high","reasoningEfforts":[{"id":"high","value":"high","label":"High","default":true},{"id":"medium","value":"medium","label":"Medium","default":false},{"id":"low","value":"low","label":"Low","default":false}]}}]}}}}\n' "$req_id" ;;
+        *'"_x.ai/billing"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"config":{"creditUsagePercent":12.0},"subscription_tier":"SuperGrok"}}\n' "$req_id" ;;
+        *'"method":"session/new"'*)
+          echo "grok $*" >> "$UMBRATIC_STAND_IN/calls.log"
+          printf 'port=%s\ntoken=%s\n' "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" > "$UMBRATIC_STAND_IN/subagent_grok.env"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$req_id" "$session" ;;
+        *'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$req_id" ;;
+        *'"method":"session/prompt"'*)
+          printf 'grok subagent wrote this\n' > grok_note.txt
+          reply='Grok created grok_note.txt.'
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$session" "$reply"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+          exit 0 ;;
       esac
     done
     exit 0 ;;
 esac
-echo "grok $*" >> "$UMBRATIC_STAND_IN/calls.log"
-printf 'port=%s\ntoken=%s\n' "${UMBRATIC_BRIDGE_PORT:-}" "${UMBRATIC_BRIDGE_TOKEN:-}" > "$UMBRATIC_STAND_IN/subagent_grok.env"
-printf 'grok subagent wrote this\n' > grok_note.txt
-reply='Grok created grok_note.txt.'
-printf '{"type":"text","data":"%s"}\n' "$reply"
-printf '{"type":"end","stopReason":"end_turn","sessionId":"grok-%s","requestId":"r-1"}\n' "$$"
+exit 1
 "#;
 
 fn git(dir: &Path, args: &[&str]) -> String {

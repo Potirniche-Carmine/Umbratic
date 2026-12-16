@@ -82,13 +82,13 @@ function mergeSteps(existing: Step[], incoming: Step[]): Step[] {
  * Loads an agent's tool steps by default from the tail (`STEP_PAGE` at a time), hydrating instantly from the client
  * LRU cache, subscribing to the scoped live stream on the engine socket, and loading earlier pages on demand.
  */
-export function useSteps(source: StepsSource, runId: string, handle: string): {
+export function useSteps(source: StepsSource, runId: string, handle: string, enabled = true): {
   steps: Step[]; loading: boolean; hasMore: boolean; loadingEarlier: boolean; loadEarlier: () => void;
 } {
-  const initial = source.cached?.(runId, handle) ?? null;
+  const initial = enabled ? (source.cached?.(runId, handle) ?? null) : null;
   const [steps, setSteps] = useState<Step[]>(() => initial?.steps ?? EMPTY_STEPS);
   const [hasMore, setHasMore] = useState<boolean>(() => initial?.hasMore ?? false);
-  const [loading, setLoading] = useState<boolean>(() => !initial);
+  const [loading, setLoading] = useState<boolean>(() => enabled && !initial);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const stepsRef = useRef(steps);
   stepsRef.current = steps;
@@ -96,6 +96,15 @@ export function useSteps(source: StepsSource, runId: string, handle: string): {
   hasMoreRef.current = hasMore;
 
   useEffect(() => {
+    if (!enabled) {
+      stepsRef.current = EMPTY_STEPS;
+      hasMoreRef.current = false;
+      setSteps(EMPTY_STEPS);
+      setHasMore(false);
+      setLoading(false);
+      setLoadingEarlier(false);
+      return;
+    }
     let wanted = true;
     const hit = source.cached?.(runId, handle) ?? null;
     if (hit) {
@@ -160,7 +169,7 @@ export function useSteps(source: StepsSource, runId: string, handle: string): {
       unwatch?.();
       if (flushTimer !== null) clearTimeout(flushTimer);
     };
-  }, [source, runId, handle]);
+  }, [source, runId, handle, enabled]);
 
   const loadEarlier = useCallback(() => {
     const oldest = stepsRef.current[0]?.id;
@@ -265,20 +274,32 @@ const Did = memo(function Did({step, output, inner, inline, nested, onOpenFile}:
   const node = inline && !nested ? styles.nodeInline : styles.node;
   const dot = inline ? styles.nodeDotInline : styles.nodeDot;
   const [shown, setShown] = useState<Shown>('none');
+  const detailFiles = useMemo(() => {
+    if (step.kind !== 'tool' || !onOpenFile || !step.detail) return null;
+    const lines = step.detail.split('\n').map(line => line.trim()).filter(Boolean);
+    return lines.length > 0 && lines.length <= 20 && lines.every(namesFile) ? lines : null;
+  }, [step.kind, onOpenFile, step.detail]);
+  const command = detailFiles ? null : step.detail;
+  const toggleCommand = useCallback(() => {
+    setShown(now => {
+      if (now === 'none') return 'some';
+      if (now === 'some') {
+        const long = (!!command && (command.length > GIVEN_LETTERS || outputStart(command, GIVEN_LINES).cut))
+          || (!!output && outputEnd(output.body, OUTPUT_LINES).cut);
+        if (long) return 'all';
+      }
+      return 'none';
+    });
+  }, [command, output]);
   if (step.kind === 'text') return <Markdown body={step.body} style={inline ? styles.saidInline : styles.said} surface={inline ? colors.bg : colors.panel} onFilePress={onOpenFile} />;
   if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
   const pictures = stepPictures(step);
-  const detailLines = step.detail ? step.detail.split('\n').map(line => line.trim()).filter(Boolean) : [];
-  const detailFiles = onOpenFile && detailLines.length > 0 && detailLines.length <= 20 && detailLines.every(namesFile) ? detailLines : null;
-  const command = detailFiles ? null : step.detail;
   if (command || output || inner) {
-    const long = (!!command && (command.length > GIVEN_LETTERS || outputStart(command, GIVEN_LINES).cut))
-      || (!!output && outputEnd(output.body, OUTPUT_LINES).cut);
     const steps = inner ? count(inner) : 0;
     return <View style={styles.tool}>
       <View style={node}><View style={dot} /></View>
       <Hoverable accessibilityRole="button" accessibilityState={{expanded: shown !== 'none'}}
-        onPress={() => setShown(now => (now === 'none' ? 'some' : now === 'some' && long ? 'all' : 'none'))}
+        onPress={toggleCommand}
         style={({hovered, pressed}) => [styles.fold, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
         {({hovered}) => <>
           <Text selectable={false} numberOfLines={shown === 'none' ? 2 : undefined} style={[styles.toolText, inline && styles.toolTextInline]}>{step.body}</Text>

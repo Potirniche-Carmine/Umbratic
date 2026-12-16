@@ -408,6 +408,19 @@ export function secondaryProps(handler: ((at: {x: number; y: number} | null) => 
   return {};
 }
 
+let scrollingUntil = 0;
+
+/** Marks the window as actively scrolling for `ms` milliseconds so hover states do not churn under a stationary cursor. */
+export function noteScrolling(ms = 140): void {
+  const until = Date.now() + ms;
+  if (until > scrollingUntil) scrollingUntil = until;
+}
+
+/** True while a scroll container is actively moving. */
+export function isScrolling(): boolean {
+  return Date.now() < scrollingUntil;
+}
+
 /** Props that tell whether the pointer is over a view, its children included. Pressable's own hover leaves the view
  * when the pointer moves onto a button inside it in a browser; these do not. The event goes along, for `pointerAt`. */
 export function hoverProps(set: (hovered: boolean, event?: unknown) => void): object {

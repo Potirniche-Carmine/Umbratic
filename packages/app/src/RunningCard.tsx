@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {StyleSheet, Text, View, type LayoutChangeEvent} from 'react-native';
 import {since} from './attention';
 import {Pulse, useNow} from './Chat';
@@ -27,47 +27,124 @@ const seenByChat = new Map<string, Map<string, number>>();
 
 type Target = {runId: string; handle: string};
 
-/** The steps of the turns under way, read when they open and live while they go on. */
+function keyOfTarget(target: {runId: string; handle: string}): string {
+  return `${target.runId}\n${target.handle}`;
+}
+
+function mergeSortedSteps(existing: Step[], ids: Set<number>, incoming: Step[]): Step[] {
+  if (!incoming.length) return existing;
+  let appended = 0;
+  let needSort = false;
+  let lastId = existing.length ? existing[existing.length - 1].id : -Infinity;
+  const toAdd: Step[] = [];
+  for (let i = 0; i < incoming.length; i++) {
+    const step = incoming[i];
+    if (ids.has(step.id)) continue;
+    ids.add(step.id);
+    if (step.id < lastId) needSort = true;
+    else lastId = step.id;
+    toAdd.push(step);
+    appended++;
+  }
+  if (!appended) return existing;
+  const next = existing.length ? existing.concat(toAdd) : toAdd;
+  if (needSort) next.sort((a, b) => a.id - b.id);
+  return next;
+}
+
+/** The steps of the turns under way, incrementally diffing active targets so adding one worker never refetches others. */
 function useLogs(source: StepsSource, channelId: string, targets: Target[]): Step[][] {
-  const wanted = JSON.stringify(targets);
+  const wanted = useMemo(() => targets.map(keyOfTarget).join('\0'), [targets]);
+  const targetsRef = useRef(targets);
+  targetsRef.current = targets;
   const [logs, setLogs] = useState<Record<string, Step[]>>({});
-  useEffect(() => {
-    const list = JSON.parse(wanted) as Target[];
-    setLogs({});
-    if (!list.length) return;
-    let live = true;
-    const kept: Record<string, Map<number, Step>> = {};
-    const keyOf = (target: Target) => `${target.runId}\n${target.handle}`;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const flush = () => {
-      timer = null;
-      if (!live) return;
+
+  type Entry = {steps: Step[]; ids: Set<number>; unwatch?: () => void; alive: boolean};
+  const entriesRef = useRef<Map<string, Entry>>(new Map());
+  const dirtyRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleFlush = useCallback(() => {
+    dirtyRef.current = true;
+    if (timerRef.current !== null) return;
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      if (!dirtyRef.current) return;
+      dirtyRef.current = false;
       const next: Record<string, Step[]> = {};
-      for (const [key, steps] of Object.entries(kept)) next[key] = [...steps.values()].sort((a, b) => a.id - b.id);
+      for (const [key, entry] of entriesRef.current) next[key] = entry.steps;
       setLogs(next);
-    };
-    const add = (key: string, steps: Step[]) => {
-      const into = kept[key] ??= new Map();
-      for (const step of steps) into.set(step.id, step);
-      if (timer === null) timer = setTimeout(flush, 150);
-    };
-    const keys = new Set(list.map(keyOf));
+    }, 150);
+  }, []);
+
+  // Reset all watchers and step buffers when switching channels or reconnecting.
+  useEffect(() => {
+    const entries = entriesRef.current;
     const off = source.listen(step => {
-      const key = keyOf(step);
-      if (step.channelId === channelId && keys.has(key)) add(key, [step]);
+      if (step.channelId !== channelId) return;
+      const entry = entries.get(keyOfTarget(step));
+      if (!entry) return;
+      const next = mergeSortedSteps(entry.steps, entry.ids, [step]);
+      if (next !== entry.steps) {
+        entry.steps = next;
+        scheduleFlush();
+      }
     });
-    const unwatch = list.map(target => source.watch?.(target));
-    for (const target of list) source.load(target.runId, target.handle, {limit: LOG_PAGE}).then(steps => add(keyOf(target), steps), () => undefined);
     return () => {
-      live = false;
       off();
-      for (const stop of unwatch) stop?.();
-      if (timer !== null) clearTimeout(timer);
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      dirtyRef.current = false;
+      for (const entry of entries.values()) {
+        entry.alive = false;
+        entry.unwatch?.();
+      }
+      entries.clear();
+      setLogs({});
     };
-  }, [source, channelId, wanted]);
+  }, [source, channelId, scheduleFlush]);
+
+  // Incrementally add/remove target subscriptions when active workers change.
+  useEffect(() => {
+    const entries = entriesRef.current;
+    const list = targetsRef.current;
+    const nextKeys = new Set<string>(list.map(keyOfTarget));
+    let changed = false;
+    for (const [key, entry] of Array.from(entries.entries())) {
+      if (!nextKeys.has(key)) {
+        entry.alive = false;
+        entry.unwatch?.();
+        entries.delete(key);
+        changed = true;
+      }
+    }
+    for (let i = 0; i < list.length; i++) {
+      const target = list[i];
+      const key = keyOfTarget(target);
+      if (entries.has(key)) continue;
+      const entry: Entry = {steps: [], ids: new Set(), unwatch: source.watch?.(target), alive: true};
+      entries.set(key, entry);
+      changed = true;
+      source.load(target.runId, target.handle, {limit: LOG_PAGE}).then(steps => {
+        if (!entry.alive) return;
+        const merged = mergeSortedSteps(entry.steps, entry.ids, steps);
+        if (merged !== entry.steps) {
+          entry.steps = merged;
+          scheduleFlush();
+        }
+      }, () => undefined);
+    }
+    if (changed) {
+      if (!entries.size) setLogs({});
+      else scheduleFlush();
+    }
+  }, [source, channelId, wanted, scheduleFlush]);
+
   return useMemo(() => {
-    const list = JSON.parse(wanted) as Target[];
-    return list.length ? list.map(target => logs[`${target.runId}\n${target.handle}`] ?? []) : NO_LOGS;
+    const list = targetsRef.current;
+    return list.length ? list.map(target => logs[keyOfTarget(target)] ?? []) : NO_LOGS;
   }, [logs, wanted]);
 }
 
@@ -78,15 +155,15 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
  * wrapper fills the chat, above the message box, and lets everything outside the card through to the messages; the
  * card stays inside it, as a view outside its parent gets no hover or click on the Mac.
  */
-export const RunningCard = memo(function RunningCard({channelId, direct, working, runId, activity, tasks, agents, providers, steps, onOpenAgent, onOpenTask}: {
-  channelId: string; direct: boolean; working: boolean;
+export const RunningCard = memo(function RunningCard({channelId, direct, working, paused, runId, activity, tasks, agents, providers, steps, onOpenAgent, onOpenTask}: {
+  channelId: string; direct: boolean; working: boolean; paused?: boolean;
   /** The chat's newest run: the one under way while it works. */
   runId: string | null;
   activity: Record<string, Activity>; tasks: Task[]; agents: Agent[]; providers: Provider[]; steps: StepsSource;
   onOpenAgent: (handle: string, runId?: string, call?: string) => void; onOpenTask: (taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const now = useNow();
+  const now = useNow(working);
   const [size, setSize] = useState({width: 0, height: 0});
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     const {width, height} = event.nativeEvent.layout;
@@ -120,7 +197,7 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
   return <View pointerEvents="box-none" style={styles.place} onLayout={onLayout}>
     {(rows.length || more) && size.width >= ROOM ? <View style={styles.card}>
       <View style={styles.head}>
-        <Pulse size={7} color={colors.pass} />
+        <Pulse size={7} color={colors.pass} paused={paused} />
         <Text selectable={false} numberOfLines={1} style={styles.heading}>Running</Text>
         <Text selectable={false} style={styles.count}>{items.length}</Text>
       </View>

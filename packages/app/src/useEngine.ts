@@ -20,7 +20,9 @@ export const DEFAULT_SETTINGS: Settings = {
 };
 
 const MAX_MESSAGE_CACHE = 24;
+const MAX_OPEN_MESSAGE_STATE = 12;
 const MAX_STEP_CACHE = 48;
+const CHANNEL_MESSAGE_PAGE = 120;
 
 export type CachedSteps = {steps: Step[]; hasMore: boolean};
 export type StepWatchTarget = {runId: string; handle: string};
@@ -80,6 +82,15 @@ function mergeMessages(base: Message[], extras: Message[]): Message[] {
     prevSeq = extras[i].seq;
   }
   if (allNewer) return base.concat(extras);
+  // Fast path: every extra message is strictly older than the head of base (channels.earlier pagination path).
+  const firstSeq = base[0].seq;
+  if (extras[extras.length - 1].seq < firstSeq) {
+    let sorted = true;
+    for (let i = 1; i < extras.length; i++) {
+      if (extras[i].seq <= extras[i - 1].seq) { sorted = false; break; }
+    }
+    if (sorted) return extras.concat(base);
+  }
   const byId = new Map<string, Message>();
   for (let i = 0; i < base.length; i++) byId.set(base[i].id, base[i]);
   let added = false;
@@ -115,6 +126,26 @@ function stepCacheKey(channelId: string, runId: string, handle: string): string 
 function fallback(snapshot: Snapshot): string | null {
   if (snapshot.current && snapshot.channels.some(item => item.id === snapshot.current)) return snapshot.current;
   return (snapshot.channels.find(item => item.kind === 'channel') ?? snapshot.channels[0])?.id ?? null;
+}
+
+function sameStrings(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameRecordStrings(a: Record<string, string>, b: Record<string, string>): boolean {
+  if (a === b) return true;
+  const ak = Object.keys(a), bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const key = ak[i];
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
 }
 
 function sameAgents(a: Agent[], b: Agent[]): boolean {
@@ -157,9 +188,14 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.kind === b.kind
     && a.name === b.name
     && a.folder === b.folder
+    && sameStrings(a.extraFolders, b.extraFolders)
     && sameSeat(a.model, b.model)
     && a.worktree === b.worktree
     && a.working === b.working
+    && sameStrings(a.queued, b.queued)
+    && sameStrings(a.sent, b.sent)
+    && sameStrings(a.read, b.read)
+    && a.sendNow === b.sendNow
     && a.unread === b.unread
     && a.waiting === b.waiting
     && a.question === b.question
@@ -169,8 +205,7 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.notes === b.notes
     && a.pausedUntil === b.pausedUntil
     && a.archived === b.archived
-    && a.pausedBy.length === b.pausedBy.length
-    && a.pausedBy.every((p, i) => p === b.pausedBy[i])
+    && sameStrings(a.pausedBy, b.pausedBy)
     && sameContext(a.context, b.context)
     && sameLanding(a.landing, b.landing);
 }
@@ -278,6 +313,17 @@ function sameActivityMap(a: Record<string, Activity>, b: Record<string, Activity
   return true;
 }
 
+function sameBrowserState(a: Snapshot['browser'], b: Snapshot['browser']): boolean {
+  return a === b || (
+    a.current === b.current
+    && a.downloaded === b.downloaded
+    && a.megabytes === b.megabytes
+    && a.download.progress === b.download.progress
+    && a.download.error === b.download.error
+    && sameStrings(a.installed, b.installed)
+  );
+}
+
 function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
   if (!prev) return next;
   let sameList = prev.channels.length === next.channels.length;
@@ -295,7 +341,25 @@ function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
   const settings = sameSettings(prev.settings, next.settings) ? prev.settings : next.settings;
   const team = sameTeam(prev.team, next.team) ? prev.team : next.team;
   const providers = sameProviders(prev.providers, next.providers) ? prev.providers : next.providers;
-  return {...next, channels: sameList ? prev.channels : channels, settings, team, providers};
+  const browser = sameBrowserState(prev.browser, next.browser) ? prev.browser : next.browser;
+  const drafts = sameRecordStrings(prev.drafts, next.drafts) ? prev.drafts : next.drafts;
+  const draftImages = sameStrings(prev.draftImages, next.draftImages) ? prev.draftImages : next.draftImages;
+  if (
+    sameList
+    && settings === prev.settings
+    && team === prev.team
+    && providers === prev.providers
+    && browser === prev.browser
+    && drafts === prev.drafts
+    && draftImages === prev.draftImages
+    && prev.current === next.current
+    && prev.home === next.home
+    && prev.data === next.data
+    && prev.version === next.version
+  ) {
+    return prev;
+  }
+  return {...next, channels: sameList ? prev.channels : channels, settings, team, providers, browser, drafts, draftImages};
 }
 
 const EMPTY_MESSAGES: Message[] = [];
@@ -315,6 +379,8 @@ export function useEngine(props: EngineProps | undefined) {
   /** The Board is on screen: no channel is open, so nothing is read by being looked at. */
   const [home, setHome] = useState(false);
   const [messagesById, setMessagesById] = useState<Record<string, Message[]>>({});
+  const [hasMoreById, setHasMoreById] = useState<Record<string, boolean>>({});
+  const [loadingEarlierById, setLoadingEarlierById] = useState<Record<string, boolean>>({});
   const [loadingById, setLoadingById] = useState<Record<string, boolean>>({});
   const [activityById, setActivityById] = useState<Record<string, Record<string, Activity>>>({});
   /** Every channel's tasks the Board shows, and all of those opened, kept current by `task` events. */
@@ -341,6 +407,8 @@ export function useEngine(props: EngineProps | undefined) {
   const hasLoadedOnceRef = useRef(false);
   /** Recently opened channels kept in memory for instant switching while `channels.open` delta-syncs in the background. */
   const messagesCacheRef = useRef<Map<string, Message[]>>(new Map());
+  const hasMoreCacheRef = useRef<Map<string, boolean>>(new Map());
+  const loadingEarlierRef = useRef<Set<string>>(new Set());
   /** Messages received over WebSocket while `channels.open` is in flight so the open response never drops live arrivals. */
   const inFlightByIdRef = useRef<Map<string, Message[]>>(new Map());
   /** Bounded LRU cache of fetched agent step pages, keyed by `channelId:runId:handle`. */
@@ -354,8 +422,26 @@ export function useEngine(props: EngineProps | undefined) {
     cache.set(id, list);
     if (cache.size > MAX_MESSAGE_CACHE) {
       const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
+      if (oldest !== undefined) {
+        cache.delete(oldest);
+        hasMoreCacheRef.current.delete(oldest);
+      }
     }
+  }, []);
+
+  const pruneOpenMessages = useCallback((next: Record<string, Message[]>, keepId: string): Record<string, Message[]> => {
+    const keys = Object.keys(next);
+    if (keys.length <= MAX_OPEN_MESSAGE_STATE) return next;
+    const recent = Array.from(messagesCacheRef.current.keys()).slice(-MAX_OPEN_MESSAGE_STATE);
+    const keep = new Set<string>(recent);
+    keep.add(keepId);
+    if (openRef.current) keep.add(openRef.current);
+    const out: Record<string, Message[]> = {};
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (keep.has(key)) out[key] = next[key];
+    }
+    return out;
   }, []);
 
   const cacheSteps = useCallback((runId: string, handle: string, steps: Step[], hasMore: boolean, channelId?: string) => {
@@ -406,23 +492,32 @@ export function useEngine(props: EngineProps | undefined) {
     inFlightByIdRef.current.set(id, []);
     const cached = messagesCacheRef.current.get(id);
     if (cached) {
-      setMessagesById(prev => (prev[id] === cached ? prev : {...prev, [id]: cached}));
+      setMessagesById(prev => (prev[id] === cached ? prev : pruneOpenMessages({...prev, [id]: cached}, id)));
+      const cachedHasMore = hasMoreCacheRef.current.get(id) ?? false;
+      setHasMoreById(prev => (prev[id] === cachedHasMore ? prev : {...prev, [id]: cachedHasMore}));
     } else {
-      setMessagesById(prev => (prev[id] ? prev : {...prev, [id]: EMPTY_MESSAGES}));
+      setMessagesById(prev => (prev[id] ? prev : pruneOpenMessages({...prev, [id]: EMPTY_MESSAGES}, id)));
     }
     setLoadingById(prev => (prev[id] === !cached ? prev : {...prev, [id]: !cached}));
     const afterSeq = cached && cached.length > 0 ? cached[cached.length - 1].seq : undefined;
-    call('channels.open', afterSeq !== undefined ? {id, includeLast: false, afterSeq} : {id, includeLast: false}).then(result => {
+    call('channels.open', afterSeq !== undefined
+      ? {id, includeLast: false, afterSeq}
+      : {id, includeLast: false, limit: CHANNEL_MESSAGE_PAGE}).then(result => {
       if (openTicketByIdRef.current.get(id) !== ticket || id !== openRef.current) return;
       const inFlight = inFlightByIdRef.current.get(id) ?? [];
       inFlightByIdRef.current.set(id, []);
       const base = afterSeq !== undefined && cached ? mergeMessages(cached, result.messages) : result.messages;
       const merged = mergeMessages(base, inFlight);
+      if (afterSeq === undefined) {
+        const more = !!result.hasMore;
+        hasMoreCacheRef.current.set(id, more);
+        setHasMoreById(prev => (prev[id] === more ? prev : {...prev, [id]: more}));
+      }
       setMessagesById(prev => {
         const currentList = prev[id] ?? EMPTY_MESSAGES;
         if (sameMessageList(currentList, merged)) return prev;
         rememberMessages(id, merged);
-        return {...prev, [id]: merged};
+        return pruneOpenMessages({...prev, [id]: merged}, id);
       });
       setTasksById(prev => (sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks}));
       keepNotes(id, result.activity);
@@ -437,6 +532,35 @@ export function useEngine(props: EngineProps | undefined) {
       if (openTicketByIdRef.current.get(id) === ticket) {
         setLoadingById(prev => (!prev[id] ? prev : {...prev, [id]: false}));
       }
+      fail(cause);
+    });
+  }, [call, fail, rememberMessages, pruneOpenMessages]);
+
+  const loadEarlierMessages = useCallback((channelId?: string) => {
+    const id = channelId ?? openRef.current;
+    if (!id || loadingEarlierRef.current.has(id) || !hasMoreCacheRef.current.get(id)) return;
+    const current = messagesCacheRef.current.get(id);
+    const beforeSeq = current?.[0]?.seq;
+    if (beforeSeq === undefined) return;
+    loadingEarlierRef.current.add(id);
+    setLoadingEarlierById(prev => (prev[id] ? prev : {...prev, [id]: true}));
+    call('channels.earlier', {id, beforeSeq, limit: CHANNEL_MESSAGE_PAGE}).then(result => {
+      loadingEarlierRef.current.delete(id);
+      setLoadingEarlierById(prev => (!prev[id] ? prev : {...prev, [id]: false}));
+      const more = !!result.hasMore;
+      hasMoreCacheRef.current.set(id, more);
+      setHasMoreById(prev => (prev[id] === more ? prev : {...prev, [id]: more}));
+      if (!result.messages.length) return;
+      setMessagesById(prev => {
+        const existing = prev[id] ?? messagesCacheRef.current.get(id) ?? EMPTY_MESSAGES;
+        const merged = mergeMessages(existing, result.messages);
+        if (merged === existing) return prev;
+        rememberMessages(id, merged);
+        return {...prev, [id]: merged};
+      });
+    }, cause => {
+      loadingEarlierRef.current.delete(id);
+      setLoadingEarlierById(prev => (!prev[id] ? prev : {...prev, [id]: false}));
       fail(cause);
     });
   }, [call, fail, rememberMessages]);
@@ -455,7 +579,17 @@ export function useEngine(props: EngineProps | undefined) {
   }, [open]);
 
   const accept = useCallback((incoming: Snapshot) => {
-    const next = stabilizeSnapshot(snapshotRef.current, incoming);
+    const prev = snapshotRef.current;
+    const next = stabilizeSnapshot(prev, incoming);
+    if (next === prev) {
+      if (homeRef.current) return;
+      const current = openRef.current;
+      if (current && next.channels.some(item => item.id === current)) return;
+      const target = fallback(next);
+      if (!target) { goHome(); return; }
+      if (target !== current) open(target);
+      return;
+    }
     const liveIds = new Set(next.channels.map(item => item.id));
     hydrateDrafts(next.drafts, liveIds);
     // An older engine sends no `draftImages`.
@@ -464,9 +598,16 @@ export function useEngine(props: EngineProps | undefined) {
     setSnapshot(next);
     clearLiveContexts();
     for (const cachedId of Array.from(messagesCacheRef.current.keys())) {
-      if (!liveIds.has(cachedId)) messagesCacheRef.current.delete(cachedId);
+      if (!liveIds.has(cachedId)) {
+        messagesCacheRef.current.delete(cachedId);
+        hasMoreCacheRef.current.delete(cachedId);
+      }
     }
     setMessagesById(prev => {
+      if (Object.keys(prev).every(id => liveIds.has(id))) return prev;
+      return Object.fromEntries(Object.entries(prev).filter(([id]) => liveIds.has(id)));
+    });
+    setHasMoreById(prev => {
       if (Object.keys(prev).every(id => liveIds.has(id))) return prev;
       return Object.fromEntries(Object.entries(prev).filter(([id]) => liveIds.has(id)));
     });
@@ -551,11 +692,12 @@ export function useEngine(props: EngineProps | undefined) {
       stepsCacheRef.current.clear();
       // Drop message cache on reconnect/behind resync so the next open fetches a full consistent view.
       messagesCacheRef.current.clear();
+      hasMoreCacheRef.current.clear();
       if (hasLoadedOnceRef.current) setReloads(count => count + 1);
       hasLoadedOnceRef.current = true;
       // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
       engine.call('steps.watch', {targets: Array.from(watchedStepsRef.current.values(), entry => entry.target)}).catch(() => undefined);
-      engine.call('snapshot', {}).then(result => {
+      engine.call('snapshot', {fast: true}).then(result => {
         notices.seedChannels(result.channels);
         accept(result);
         if (shown && shown === openRef.current) loadChannel(shown);
@@ -746,15 +888,16 @@ export function useEngine(props: EngineProps | undefined) {
         tell();
       };
     },
+    loadEarlierMessages,
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
     onExtensions(heard: (listed: Extensions) => void): () => void { return engine ? engine.on('extensions', heard) : () => undefined; },
     /** Calls `heard` with the local models whenever they change, and as a download goes. Returns what stops it. */
     onLocal(heard: (local: LocalModels) => void): () => void { return engine ? engine.on('local', heard) : () => undefined; },
-    /** Calls `heard` with each channel the engine changes, and with each snapshot. Returns what stops it. */
-    onChannels(heard: () => void): () => void {
+    /** Calls `heard` with each channel the engine changes, and with undefined on full snapshots. Returns what stops it. */
+    onChannels(heard: (channel?: Channel) => void): () => void {
       if (!engine) return () => undefined;
-      const offs = [engine.on('channel', heard), engine.on('snapshot', heard)];
+      const offs = [engine.on('channel', channel => heard(channel)), engine.on('snapshot', () => heard(undefined))];
       return () => offs.forEach(off => off());
     },
     async createChannel(name: string, {folder, extraFolders}: {folder: string | null; extraFolders: string[]}) {
@@ -910,7 +1053,7 @@ export function useEngine(props: EngineProps | undefined) {
         setSettingsError(cause instanceof Error ? cause.message : String(cause));
       });
     },
-  }), [engine, open, goHome, openChannel, call, fail, accept, acceptChannel, acceptSettings, acceptTeam, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps]);
+  }), [engine, open, goHome, openChannel, call, fail, accept, acceptChannel, acceptSettings, acceptTeam, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps, loadEarlierMessages]);
 
   const settings = useMemo<Settings>(() => ({
     ...DEFAULT_SETTINGS,
@@ -926,6 +1069,8 @@ export function useEngine(props: EngineProps | undefined) {
     home,
     channel,
     messagesById,
+    hasMoreById,
+    loadingEarlierById,
     loadingById,
     activityById,
     tasksById,

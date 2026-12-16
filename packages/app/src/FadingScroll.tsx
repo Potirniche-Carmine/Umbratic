@@ -1,8 +1,8 @@
-import React, {useEffect, useId, useRef, useState, type ReactNode} from 'react';
-import {Animated, Pressable, ScrollView, StyleSheet, View, type StyleProp, type ViewStyle} from 'react-native';
+import React, {useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode} from 'react';
+import {Animated, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {CircleFill} from './Avatar';
-import {noFocusRing} from './host';
+import {noFocusRing, noteScrolling} from './host';
 import {Icon} from './Icon';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {themed, useTheme} from './theme';
@@ -51,11 +51,11 @@ export function FadingScroll({surface, onward, label, follow, startAtEnd, conten
   if (more.below) seenBelow.current = true;
   const above = useRef(new Animated.Value(0)).current;
   const below = useRef(new Animated.Value(0)).current;
-  const look = () => {
+  const look = useCallback(() => {
     const {y, height, content} = at.current;
     const next = {above: y > 2, below: content - height - y > 2};
     setMore(now => (now.above === next.above && now.below === next.below ? now : next));
-  };
+  }, []);
   useEffect(() => {
     if (!seenAbove.current) return;
     const anim = Animated.timing(above, {toValue: more.above ? 1 : 0, duration: 150, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
@@ -68,46 +68,52 @@ export function FadingScroll({surface, onward, label, follow, startAtEnd, conten
     anim.start();
     return () => anim.stop();
   }, [below, more.below]);
-  const on = () => {
+  const on = useCallback(() => {
     if (onward === 'end') {
       pinned.current = true;
       scroll.current?.scrollToEnd({animated: !reduced});
     } else {
       scroll.current?.scrollTo({y: at.current.y + Math.max(120, at.current.height - BELOW - 24), animated: !reduced});
     }
-  };
-  return <View style={styles.frame} onLayout={event => {
+  }, [onward, reduced]);
+  const onFrameLayout = useCallback((event: LayoutChangeEvent) => {
     const w = event.nativeEvent.layout.width;
     if (w <= 0) return;
     const bucket = Math.max(560, Math.ceil(w / 256) * 256);
     setFadeWidth(prev => (prev === bucket ? prev : bucket));
-  }}>
+  }, []);
+  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const y = event.nativeEvent.contentOffset.y;
+    if (Math.abs(y - lastY.current) > 1) noteScrolling();
+    const {height, content} = at.current;
+    if (content - height - y <= 28) pinned.current = true;
+    else if (y < lastY.current - 2) pinned.current = false;
+    lastY.current = y;
+    at.current.y = y;
+    look();
+  }, [look]);
+  const onScrollLayout = useCallback((event: LayoutChangeEvent) => {
+    at.current.height = event.nativeEvent.layout.height;
+    if (startAtEnd && pinned.current && at.current.content > at.current.height) {
+      scroll.current?.scrollToEnd({animated: false});
+    }
+    look();
+  }, [startAtEnd, look]);
+  const onContentSizeChange = useCallback((_: number, content: number) => {
+    const {y, height, content: before} = at.current;
+    at.current.content = content;
+    if ((startAtEnd && pinned.current && content > height) || (follow && content > before && before - height - y <= 24)) {
+      scroll.current?.scrollToEnd({animated: false});
+    }
+    look();
+  }, [startAtEnd, follow, look]);
+  const innerStyle = useMemo(() => (contentContainerStyle ? [styles.inner, contentContainerStyle] : styles.inner), [styles.inner, contentContainerStyle]);
+  return <View style={styles.frame} onLayout={onFrameLayout}>
     <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll}
-      contentContainerStyle={[styles.inner, contentContainerStyle]} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
-      onScroll={event => {
-        const y = event.nativeEvent.contentOffset.y;
-        const {height, content} = at.current;
-        if (content - height - y <= 28) pinned.current = true;
-        else if (y < lastY.current - 2) pinned.current = false;
-        lastY.current = y;
-        at.current.y = y;
-        look();
-      }}
-      onLayout={event => {
-        at.current.height = event.nativeEvent.layout.height;
-        if (startAtEnd && pinned.current && at.current.content > at.current.height) {
-          scroll.current?.scrollToEnd({animated: false});
-        }
-        look();
-      }}
-      onContentSizeChange={(_, content) => {
-        const {y, height, content: before} = at.current;
-        at.current.content = content;
-        if ((startAtEnd && pinned.current && content > height) || (follow && content > before && before - height - y <= 24)) {
-          scroll.current?.scrollToEnd({animated: false});
-        }
-        look();
-      }}>
+      contentContainerStyle={innerStyle} keyboardShouldPersistTaps="handled" scrollEventThrottle={32}
+      onScroll={onScroll}
+      onLayout={onScrollLayout}
+      onContentSizeChange={onContentSizeChange}>
       {children}
     </ScrollView>
     {seenAbove.current ? <Animated.View pointerEvents="none" style={[styles.above, {opacity: above}]}><Fade colour={surface} width={fadeWidth} height={ABOVE} up /></Animated.View> : null}

@@ -216,7 +216,7 @@ pub fn listed<'a>(models: &'a [Model], id: &str) -> Option<&'a Model> {
 }
 
 /// What the engine is doing with a CLI now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Busy {
     Installing,
@@ -226,7 +226,7 @@ pub enum Busy {
 }
 
 /// The account a CLI is signed in with, in the CLI's own words.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     /// The e-mail it is signed in with, or what the CLI says in place of one: "grok.com", "API key".
@@ -236,7 +236,7 @@ pub struct Account {
 }
 
 /// One window of a CLI's usage limit, as the CLI itself reports it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limit {
     /// How long the window is, in minutes: 300 for a five-hour limit, 10080 for a weekly one.
@@ -250,7 +250,7 @@ pub struct Limit {
     pub label: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
     pub id: ProviderId,

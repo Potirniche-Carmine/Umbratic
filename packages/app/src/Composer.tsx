@@ -1049,9 +1049,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           accessibilityLabel={isDirect ? `Message ${leadName}` : 'Message to the lead'}
           selection={selection}
           onSelectionChange={event => {
-            selectionRef.current = event.nativeEvent.selection;
-            caretRef.current = event.nativeEvent.selection.end;
-            setCaretSeen(event.nativeEvent.selection.start === event.nativeEvent.selection.end ? event.nativeEvent.selection.end : -1);
+            const nextSel = event.nativeEvent.selection;
+            selectionRef.current = nextSel;
+            caretRef.current = nextSel.end;
+            if (token !== null || draft.includes('@')) {
+              setCaretSeen(nextSel.start === nextSel.end ? nextSel.end : -1);
+            }
             if (selection) setSelection(undefined);
           }}
           onFocus={() => { setFocused(true); onFocus?.(); }}

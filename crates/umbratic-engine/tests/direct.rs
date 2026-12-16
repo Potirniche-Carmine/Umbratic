@@ -149,9 +149,8 @@ printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","t
 printf '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}\n'
 "#;
 
-/// OpenCode 2 by default, OpenCode 1 once `opencode-version` says so. It lists its models one a line, tells the
-/// efforts each takes its own way, writes each part of its answer once it is whole, and keeps the configuration it
-/// was given for the turn in `opencode-config`.
+/// OpenCode 2 by default, OpenCode 1 once `opencode-version` says so. Speaks ACP v1 (`opencode acp`), records
+/// model/effort/mcpServers/config choices so `a_dm_with_opencode` can verify per-session ACP setup.
 const OPENCODE_STAND_IN: &str = r#"#!/bin/sh
 version=$(cat "$UMBRATIC_STAND_IN/opencode-version" 2>/dev/null || echo "opencode v2.9.9")
 case "$1" in
@@ -169,26 +168,44 @@ echo "opencode $* autoupdate=$OPENCODE_DISABLE_AUTOUPDATE" >> "$UMBRATIC_STAND_I
 printf '%s\n' "$OPENCODE_CONFIG_CONTENT" > "$UMBRATIC_STAND_IN/opencode-config"
 session="ses_$$"
 resumed=0
-model=
-while [ $# -gt 0 ]; do
-  if [ "$1" = -s ]; then
-    session=$2
-    resumed=1
-  fi
-  if [ "$1" = -m ]; then model=$2; fi
-  shift
+model="opencode/big-pickle"
+effort="default"
+while IFS= read -r line; do
+  req_id=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"additionalDirectories":{}}}}}\n' "$req_id" ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "$line" | python3 -c 'import json,sys; json.dump(json.load(sys.stdin)["params"].get("mcpServers",[]), open(sys.argv[1],"w"))' "$UMBRATIC_STAND_IN/opencode-mcp.json"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[{"id":"model","category":"model","currentValue":"opencode/big-pickle","options":[{"value":"ollama/qwen3-coder"},{"value":"opencode/big-pickle"}]},{"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"default"},{"value":"low"},{"value":"high"}]}]}}\n' "$req_id" "$session" ;;
+    *'"method":"session/resume"'*|*'"method":"session/load"'*)
+      session=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin)["params"]["sessionId"])')
+      resumed=1
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[{"id":"model","category":"model","currentValue":"ollama/qwen3-coder","options":[{"value":"ollama/qwen3-coder"},{"value":"opencode/big-pickle"}]},{"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"default"},{"value":"low"},{"value":"high"}]}]}}\n' "$req_id" "$session" ;;
+    *'"method":"session/set_config_option"'*)
+      cfg_id=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin)["params"]["configId"])')
+      cfg_val=$(printf '%s\n' "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin)["params"]["value"])')
+      [ "$cfg_id" = model ] && model="$cfg_val"
+      [ "$cfg_id" = effort ] && effort="$cfg_val"
+      printf '%s=%s\n' "$cfg_id" "$cfg_val" >> "$UMBRATIC_STAND_IN/opencode-opts.log"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$req_id" ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$req_id" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$(printf '%s\n' "$line" | python3 -c 'import json,sys; blocks=json.load(sys.stdin)["params"]["prompt"]; print("\n".join(b.get("text","") for b in blocks if b.get("type")=="text"))')
+      printf '<<<TURN:opencode:%s:%s:%s>>>\n%s\n<<<END>>>\n' "$resumed" "$session" "$model" "$prompt" >> "$UMBRATIC_STAND_IN/turns.log"
+      case "$prompt" in *'Break in colour'*)
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"\\u001b[91m\\u001b[1mError: \\u001b[0mModel not found: ollama/nope"}}\n' "$req_id"
+        exit 0 ;;
+      esac
+      . "$UMBRATIC_STAND_IN/brain"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"Run git status --short","kind":"execute","status":"in_progress","rawInput":{"command":"git status --short"}}}}\n' "$session"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$session" "$reply"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"usage_update","used":2000,"size":262144}}}\n' "$session"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+      exit 0 ;;
+  esac
 done
-prompt=$(cat)
-printf '<<<TURN:opencode:%s:%s:%s>>>\n%s\n<<<END>>>\n' "$resumed" "$session" "$model" "$prompt" >> "$UMBRATIC_STAND_IN/turns.log"
-case "$prompt" in *'Break in colour'*)
-  printf '\033[91m\033[1mError: \033[0mModel not found: ollama/nope\n' >&2
-  exit 1 ;;
-esac
-. "$UMBRATIC_STAND_IN/brain"
-printf '{"type":"step_start","timestamp":1,"sessionID":"%s","part":{"type":"step-start"}}\n' "$session"
-printf '{"type":"tool_use","timestamp":2,"sessionID":"%s","part":{"type":"tool","id":"call_1","tool":"shell","state":{"status":"completed","input":{"command":"git status --short"},"output":""}}}\n' "$session"
-printf '{"type":"text","timestamp":3,"sessionID":"%s","part":{"type":"text","text":"%s"}}\n' "$session" "$reply"
-printf '{"type":"step_finish","timestamp":4,"sessionID":"%s","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":1200,"output":40,"reasoning":0,"cache":{"read":800,"write":0}}}}\n' "$session"
 "#;
 
 #[derive(Debug, Clone)]
@@ -517,30 +534,33 @@ async fn a_dm_with_opencode(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     assert!(first.prompt.ends_with(ANALYZE), "{}", first.prompt);
     let opened = ask(engine, "channels.open", json!({"id": dm})).await;
     assert_eq!(opened["messages"].as_array().unwrap().last().unwrap()["body"], ANALYZED);
-    assert_eq!(last_call(state, "opencode"), "opencode run --standalone --format json -m ollama/qwen3-coder --auto autoupdate=1");
+    assert_eq!(last_call(state, "opencode"), "opencode acp autoupdate=1");
     let config: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-config")).unwrap()).unwrap();
-    let tools = &config["mcp"]["servers"]["umbratic"];
-    assert_eq!((&tools["command"][1], &tools["codemode"], &tools["environment"]["UMBRATIC_BRIDGE_TOOLS"]), (&json!("--mcp-bridge"), &json!(false), &json!("dm")));
     assert_eq!(
         config["permissions"],
         json!([{"action": "external_directory", "resource": "*", "effect": "deny"}, {"action": "umbratic_*", "resource": "*", "effect": "allow"}])
     );
+    let mcp: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-mcp.json")).unwrap()).unwrap();
+    let bridge = mcp.as_array().unwrap().iter().find(|s| s["name"] == "umbratic").unwrap();
+    assert_eq!(bridge["args"], json!(["--mcp-bridge"]));
+    assert!(bridge["env"].as_array().unwrap().iter().any(|e| e["name"] == "UMBRATIC_BRIDGE_TOOLS" && e["value"] == "dm"));
 
     ask(engine, "dms.setEffort", json!({"id": dm, "effort": "high", "fast": false})).await;
     let again = turn(engine, state, &dm, "Carry on with the analysis").await;
     assert!(again.resumed);
     assert_eq!(again.session, first.session);
-    assert_eq!(last_call(state, "opencode"), format!("opencode run --standalone --format json -m ollama/qwen3-coder#high -s {} --auto autoupdate=1", first.session));
+    let opts = std::fs::read_to_string(state.join("opencode-opts.log")).unwrap();
+    assert!(opts.contains("effort=high"), "{opts}");
 
-    // OpenCode 1 takes the variant as an option of its own, has no `--standalone`, and its servers' shape is older.
+    // OpenCode 1 uses its older permission config shape while still running over ACP.
     std::fs::write(state.join("opencode-version"), "1.19.6\n").unwrap();
     let looked = ask(engine, "providers.refresh", json!({})).await;
     let older = looked["providers"].as_array().unwrap().iter().find(|provider| provider["id"] == "opencode").unwrap().clone();
     assert_eq!((&older["version"], &older["models"][1]["id"], &older["models"][1]["efforts"]), (&json!("1.19.6"), &json!("ollama/qwen3-coder"), &json!(["high"])));
     turn(engine, state, &dm, "Carry on with the analysis").await;
-    assert_eq!(last_call(state, "opencode"), format!("opencode run --format json -m ollama/qwen3-coder --variant high -s {} --auto autoupdate=1", first.session));
+    assert_eq!(last_call(state, "opencode"), "opencode acp autoupdate=1");
     let config: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-config")).unwrap()).unwrap();
-    assert_eq!((&config["mcp"]["umbratic"]["enabled"], &config["permission"]["umbratic_*"], &config["permission"]["external_directory"]), (&json!(true), &json!("allow"), &json!("deny")));
+    assert_eq!((&config["permission"]["umbratic_*"], &config["permission"]["external_directory"]), (&json!("allow"), &json!("deny")));
 
     // What it complained of reaches the chat without a terminal's colours.
     run_prompt(engine, &dm, "Break in colour").await;

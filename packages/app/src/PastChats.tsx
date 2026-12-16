@@ -32,7 +32,7 @@ type Asking = {kind: 'rename'; chat: Channel} | {kind: 'delete'; chats: Channel[
 export const PastChats = memo(function PastChats({chat, load, listen, onOpen, onNewChat, onClose, onRename, onArchive, onDelete, onMenu}: {
   chat: Channel;
   load: (seat: Pick<Seat, 'provider' | 'model'>) => Promise<Channel[]>;
-  listen: (heard: () => void) => () => void;
+  listen: (heard: (channel?: Channel) => void) => () => void;
   onOpen: (id: string) => void; onNewChat: () => void; onClose: () => void;
   onRename: (id: string, name: string) => void;
   onArchive: (ids: string[], archived: boolean) => void;
@@ -64,8 +64,12 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
       }, () => undefined);
     };
     ask();
-    // Several changes in a row ask once.
-    const off = listen(() => { clearTimeout(timer); timer = setTimeout(ask, 150); });
+    // Several changes in a row ask once; skip channel updates belonging to other models or channels.
+    const off = listen(changed => {
+      if (changed && (changed.kind !== 'dm' || changed.model?.provider !== provider || changed.model?.model !== model)) return;
+      clearTimeout(timer);
+      timer = setTimeout(ask, 150);
+    });
     return () => { live = false; clearTimeout(timer); off(); };
   }, [provider, model, load, listen]);
   const chats = (loaded?.key === key ? loaded.chats : lastLoaded.get(key)) ?? NONE;

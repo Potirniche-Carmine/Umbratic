@@ -2208,145 +2208,10 @@ pub async fn change(id: ProviderId, paths: &Paths, kind: ExtensionKind, action: 
     outcome(&said).map_err(|why| format!("{} could not do that: {why}", facts.name))
 }
 
-/// Command-line arguments that register Umbratic's managed Playwright MCP connector, started by `browser`, on CLIs
-/// without per-turn MCP flags.
-fn browser_add_arguments(id: ProviderId, (command, args): &super::McpCommand) -> Vec<String> {
-    let mut out: Vec<String> = match id {
-        ProviderId::Antigravity => vec!["mcp".into(), "add".into(), "-t".into(), "stdio".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
-        ProviderId::Grok => vec!["mcp".into(), "add".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
-        ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => return Vec::new(),
-    };
-    out.push(command.clone());
-    out.extend(args.iter().cloned());
-    out
-}
-
-/// The command a registered browser connector shows in the CLI's list when it is the one `add` registers.
-fn browser_target(add: &[String]) -> String {
-    let at = add.iter().position(|arg| arg == "--").map_or(add.len(), |at| at + 1);
-    target(&add[at..].join(" "))
-}
-
-/// Synchronizes Umbratic's managed Playwright MCP connector (`umbratic_browser`) for CLIs that lack per-turn MCP flags
-/// (Antigravity and Grok Build). Claude Code and Codex receive Playwright per-turn on their command lines and are
-/// untouched here. `browser` starts the server; None takes it off. Returns `Ok(true)` when the CLI's connector list
-/// changed.
-pub async fn sync_browser(id: ProviderId, paths: &Paths, browser: Option<&super::McpCommand>) -> Result<bool, String> {
-    if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
-        return Ok(false);
-    }
-    let facts = facts(id);
-    let Some(program) = paths.find(facts.cli) else { return Ok(false) };
-    let (list, _) = connectors(id, paths, &program).await;
-    let existing = list.iter().find(|connector| connector.name == super::BROWSER_MCP_NAME);
-    if let Some(browser) = browser {
-        let add = browser_add_arguments(id, browser);
-        if let Some(connector) = existing {
-            // One registered with another command, another browser or server version, is registered again.
-            if connector.target != browser_target(&add) {
-                let said = say(paths, &program, &["mcp", "remove", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
-                    .await
-                    .map_err(|why| format!("{} could not update browser access: {why}", facts.name))?;
-                outcome(&said).map_err(|why| format!("{} could not update browser access: {why}", facts.name))?;
-            } else if connector.enabled {
-                return Ok(false);
-            } else if say(paths, &program, &["mcp", "enable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
-                .await
-                .is_ok_and(|said| outcome(&said).is_ok())
-            {
-                return Ok(true);
-            }
-        }
-        let args: Vec<&str> = add.iter().map(String::as_str).collect();
-        let said = say(paths, &program, &args, Some(CONNECTORS_TIMEOUT))
-            .await
-            .map_err(|why| format!("{} could not enable browser access: {why}", facts.name))?;
-        outcome(&said).map_err(|why| format!("{} could not enable browser access: {why}", facts.name))?;
-        Ok(true)
-    } else {
-        let Some(connector) = existing else { return Ok(false) };
-        if !connector.enabled {
-            return Ok(false);
-        }
-        if say(paths, &program, &["mcp", "disable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
-            .await
-            .is_ok_and(|said| outcome(&said).is_ok())
-        {
-            return Ok(true);
-        }
-        let said = say(paths, &program, &["mcp", "remove", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
-            .await
-            .map_err(|why| format!("{} could not disable browser access: {why}", facts.name))?;
-        outcome(&said).map_err(|why| format!("{} could not disable browser access: {why}", facts.name))?;
-        Ok(true)
-    }
-}
-
-/// Command-line arguments registering Umbratic's built-in `--mcp-bridge` connector for Antigravity and Grok Build.
-fn umbratic_add_arguments(id: ProviderId, binary: &str) -> Vec<String> {
-    match id {
-        ProviderId::Antigravity => vec![
-            "mcp".into(),
-            "add".into(),
-            "-t".into(),
-            "stdio".into(),
-            super::UMBRATIC_MCP_NAME.into(),
-            "--".into(),
-            binary.into(),
-            "--mcp-bridge".into(),
-        ],
-        ProviderId::Grok => vec![
-            "mcp".into(),
-            "add".into(),
-            super::UMBRATIC_MCP_NAME.into(),
-            "--".into(),
-            binary.into(),
-            "--mcp-bridge".into(),
-        ],
-        ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => Vec::new(),
-    }
-}
-
-/// Ensures Umbratic's built-in Direct-mode subagent MCP connector (`umbratic`) is registered on CLIs that lack
-/// per-turn MCP flags (Antigravity and Grok Build). Claude Code and Codex receive `--mcp-bridge` per turn.
-pub async fn sync_umbratic_mcp(id: ProviderId, paths: &Paths) -> Result<bool, String> {
-    if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
-        return Ok(false);
-    }
-    let binary = super::bridge_binary()?;
-    let facts = facts(id);
-    let Some(program) = paths.find(facts.cli) else { return Ok(false) };
-    let (list, _) = connectors(id, paths, &program).await;
-    if let Some(connector) = list.iter().find(|connector| connector.name == super::UMBRATIC_MCP_NAME) {
-        let same_target = connector.target.is_empty()
-            || (connector.target.contains(&binary) && connector.target.contains("--mcp-bridge"));
-        if same_target {
-            if connector.enabled {
-                return Ok(false);
-            }
-            if say(paths, &program, &["mcp", "enable", super::UMBRATIC_MCP_NAME], Some(CONNECTORS_TIMEOUT))
-                .await
-                .is_ok_and(|said| outcome(&said).is_ok())
-            {
-                return Ok(true);
-            }
-        }
-        let _ = say(paths, &program, &["mcp", "remove", super::UMBRATIC_MCP_NAME], Some(CONNECTORS_TIMEOUT)).await;
-    }
-    let add = umbratic_add_arguments(id, &binary);
-    let args: Vec<&str> = add.iter().map(String::as_str).collect();
-    let said = say(paths, &program, &args, Some(CONNECTORS_TIMEOUT))
-        .await
-        .map_err(|why| format!("{} could not enable Umbratic subagents: {why}", facts.name))?;
-    outcome(&said).map_err(|why| format!("{} could not enable Umbratic subagents: {why}", facts.name))?;
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use crate::model::Browser;
 
     /// The plugins in a list, as the list alone has them.
     fn read(listed: &Value) -> Vec<Plugin> {
@@ -2853,31 +2718,6 @@ mod tests {
     }
 
     #[test]
-    fn browser_add_arguments_for_antigravity_and_grok() {
-        let browser = super::super::browser_command(Browser::Chromium, std::path::Path::new("/cache/chrome-headless-shell"), false);
-        let wanted: Vec<String> = std::iter::once(browser.0.clone()).chain(browser.1.clone()).collect();
-        let agy = browser_add_arguments(ProviderId::Antigravity, &browser);
-        assert_eq!(&agy[..6], ["mcp", "add", "-t", "stdio", super::super::BROWSER_MCP_NAME, "--"]);
-        assert_eq!(agy[6..], wanted);
-
-        let grok = browser_add_arguments(ProviderId::Grok, &browser);
-        assert_eq!(&grok[..4], ["mcp", "add", super::super::BROWSER_MCP_NAME, "--"]);
-        assert_eq!(grok[4..], wanted);
-
-        // What the CLIs list for a registration is its command and arguments joined; another browser's differs from it.
-        let listed = |command: &str, args: Value| connectors_in(&json!({"mcpServers": {super::super::BROWSER_MCP_NAME: {"command": command, "args": args}}}))[0].target.clone();
-        assert_eq!(listed(&wanted[0], json!(wanted[1..])), browser_target(&grok));
-        assert_eq!(listed(&wanted[0], json!(wanted[1..])), browser_target(&agy));
-        let (chrome, chrome_args) = super::super::browser_command(Browser::Chrome, std::path::Path::new(""), false);
-        assert_ne!(listed(&chrome, json!(chrome_args)), browser_target(&grok));
-        // One registered with the server Umbratic ran before it was pinned to a version differs too.
-        assert_ne!(listed("npx", json!(["-y", "@playwright/mcp@latest", "--headless", "--isolated"])), browser_target(&grok));
-
-        assert!(browser_add_arguments(ProviderId::Claude, &browser).is_empty());
-        assert!(browser_add_arguments(ProviderId::Codex, &browser).is_empty());
-    }
-
-    #[test]
     fn codex_app_server_plugin_list_parses_marketplaces_and_plugins() {
         // A path counts as absolute on Windows only with a drive before it.
         let root = if cfg!(windows) { "C:/codex-bundled" } else { "/tmp/codex-bundled" };
@@ -2948,17 +2788,4 @@ mod tests {
         assert_eq!(found[1].plugin.from.as_deref(), Some("openai-curated-remote"));
     }
 
-    #[test]
-    fn umbratic_mcp_add_arguments_cover_antigravity_and_grok() {
-        assert_eq!(
-            umbratic_add_arguments(ProviderId::Antigravity, "/opt/umbratic-engine"),
-            vec!["mcp", "add", "-t", "stdio", "umbratic", "--", "/opt/umbratic-engine", "--mcp-bridge"]
-        );
-        assert_eq!(
-            umbratic_add_arguments(ProviderId::Grok, "/opt/umbratic-engine"),
-            vec!["mcp", "add", "umbratic", "--", "/opt/umbratic-engine", "--mcp-bridge"]
-        );
-        assert!(umbratic_add_arguments(ProviderId::Claude, "/opt/umbratic-engine").is_empty());
-        assert!(umbratic_add_arguments(ProviderId::Codex, "/opt/umbratic-engine").is_empty());
-    }
 }

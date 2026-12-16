@@ -4,7 +4,7 @@ import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
 import {SingleLineInput} from './Dialog';
-import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
+import {copyText, cursorStyle, hoverProps, isScrolling, noFocusRing, noteScrolling, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {ImageLightbox} from './ImageLightbox';
 import {Markdown} from './Markdown';
@@ -290,9 +290,11 @@ function subscribeHalfMinute(listener: () => void): () => void {
 
 function getSharedNow(): number { return sharedNow; }
 
-/** Now, to the half minute: the times on the task rows. */
-export function useNow(): number {
-  return useSyncExternalStore(subscribeHalfMinute, getSharedNow, getSharedNow);
+const noopSubscribe = () => () => {};
+
+/** Now, to the half minute: the times on the task rows. Pass `enabled = false` to skip 30s wakeups while idle. */
+export function useNow(enabled = true): number {
+  return useSyncExternalStore(enabled ? subscribeHalfMinute : noopSubscribe, getSharedNow, getSharedNow);
 }
 
 /** Where a task stands: a pulse while it works, the yellow dot while it waits on the person, else a word or two. */
@@ -355,7 +357,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const [keepCopy, setKeepCopy] = useState(false);
-  const hover = useMemo(() => hoverProps(setHovered), []);
+  const hover = useMemo(() => hoverProps(next => { if (!next || !isScrolling()) setHovered(next); }), []);
   const openAgent = useCallback((handle: string) => onOpenAgent(handle, message.runId), [onOpenAgent, message.runId]);
   const {colors} = useTheme();
   const author = message.author;
@@ -599,13 +601,67 @@ type Block =
 type Thread = {key: string; blocks: Block[]; model?: string};
 
 const NO_TASKS: Task[] = [];
+const VIRTUALIZE_THREADS_AT = 14;
+const VIRTUAL_OVERSCAN_PX = 900;
+const INITIAL_WINDOW_TAIL = 12;
+
+/** Memoized row for a scheduled automation created by the lead so `memo(Line)` holds across chat updates. */
+const ScheduledLine = memo(function ScheduledLine({title, automation, onOpen}: {
+  title: string; automation?: Automation; onOpen?: (automation: Automation) => void;
+}) {
+  const styles = useStyles();
+  const handlePress = useCallback(() => {
+    if (automation && onOpen) onOpen(automation);
+  }, [automation, onOpen]);
+  return <View style={styles.steps}>
+    <Line text={scheduledLine(title, automation)} onPress={automation && onOpen ? handlePress : undefined} />
+  </View>;
+});
+
+/** Rough pixel estimate for an unmeasured thread so virtual spacers start close to actual content height. */
+function estimateThreadHeight(thread: Thread, hasTopGap: boolean): number {
+  let est = hasTopGap ? THREAD : 0;
+  if (thread.model) est += 42;
+  for (let i = 0; i < thread.blocks.length; i++) {
+    const block = thread.blocks[i];
+    if (block.type === 'message') {
+      est += 48 + Math.min(640, Math.ceil(block.message.body.length / 4.2));
+      if (block.asked) est += 120;
+    } else if (block.type === 'steps') {
+      est += 40;
+    } else {
+      est += 34;
+    }
+  }
+  return est;
+}
+
+function threadIndexAt(offsets: Float64Array, y: number): number {
+  let lo = 0, hi = Math.max(0, offsets.length - 2);
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (offsets[mid] <= y) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
+
+const ThreadSlot = memo(function ThreadSlot({id, gap, onMeasure, children}: {
+  id: string; gap: boolean; onMeasure?: (id: string, height: number) => void; children: React.ReactNode;
+}) {
+  const onLayout = useCallback((event: LayoutChangeEvent) => {
+    onMeasure?.(id, event.nativeEvent.layout.height);
+  }, [id, onMeasure]);
+  return <View style={gap ? {paddingTop: THREAD} : undefined} onLayout={onMeasure ? onLayout : undefined}>
+    {children}
+  </View>;
+});
 
 /**
  * The main chat of the open channel, newest at the bottom, a thread for each request: what the person asked and what
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, automations, onOpenAutomation, queued, sent, read}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, automations, onOpenAutomation, queued, sent, read}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -614,6 +670,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   /** What the line under a channel's finished task does. */
   changes?: ChangesActions;
   providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
+  /** True when SQLite still holds older messages before the loaded window. */
+  hasMoreEarlier?: boolean;
+  /** True while fetching an earlier page of messages from SQLite. */
+  loadingEarlier?: boolean;
+  onLoadEarlier?: () => void;
   /** Where a DM's agent's steps come from, for its work in the chat. */
   steps?: StepsSource;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
@@ -643,11 +704,6 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   useEffect(() => {
     setShownThreads(INITIAL_THREADS);
   }, [channelId]);
-
-  const showEarlier = useCallback(() => {
-    atBottom.current = false;
-    setShownThreads(count => count + OLDER_THREADS_STEP);
-  }, []);
 
   // A channel's main chat is its main messages: what is said in a task's thread stays in the thread.
   const main = useMemo(() => (direct ? null : messages.filter(message => message.main)), [direct, messages]);
@@ -729,6 +785,97 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   }, [baseThreads, working, lastRunId, liveWork]);
   const leadName = useMemo(() => (lead ? agentModelName(lead, providers) : 'Agent'), [lead, providers]);
 
+  const hiddenCount = Math.max(0, threads.length - shownThreads);
+  const visibleThreads = useMemo(
+    () => (hiddenCount > 0 ? threads.slice(hiddenCount) : threads),
+    [threads, hiddenCount],
+  );
+  const virtualize = visibleThreads.length > VIRTUALIZE_THREADS_AT;
+
+  // Measured per-thread heights for ScrollView viewport windowing (preserves native cross-message text selection).
+  const measuredHeights = useRef<Map<string, number>>(new Map());
+  const [measureVersion, setMeasureVersion] = useState(0);
+  const measureRaf = useRef<number>(0);
+  useEffect(() => {
+    measuredHeights.current.clear();
+  }, [channelId]);
+  useEffect(() => () => { if (measureRaf.current) cancelAnimationFrame(measureRaf.current); }, []);
+
+  const offsets = useMemo(() => {
+    if (!virtualize) return null;
+    const out = new Float64Array(visibleThreads.length + 1);
+    const map = measuredHeights.current;
+    for (let i = 0; i < visibleThreads.length; i++) {
+      const thread = visibleThreads[i];
+      const known = map.get(thread.key);
+      out[i + 1] = out[i] + (known !== undefined ? known : estimateThreadHeight(thread, i > 0));
+    }
+    return out;
+  }, [visibleThreads, virtualize, measureVersion]);
+
+  const onThreadMeasure = useCallback((id: string, nextH: number) => {
+    if (!(nextH > 0)) return;
+    const prevH = measuredHeights.current.get(id);
+    if (prevH !== undefined && Math.abs(prevH - nextH) < 2) return;
+    measuredHeights.current.set(id, nextH);
+    if (!measureRaf.current) {
+      measureRaf.current = requestAnimationFrame(() => {
+        measureRaf.current = 0;
+        setMeasureVersion(v => v + 1);
+      });
+    }
+  }, []);
+
+  const lastY = useRef(0);
+  const height = useRef(0);
+  const contentHeightRef = useRef(0);
+  const anchorAdjustRef = useRef<{prevCount: number; prevHeight: number; prevY: number} | null>(null);
+  const [windowRange, setWindowRange] = useState<[number, number]>([0, INITIAL_WINDOW_TAIL]);
+  const offsetsRef = useRef(offsets);
+  offsetsRef.current = offsets;
+  const visibleLenRef = useRef(visibleThreads.length);
+  visibleLenRef.current = visibleThreads.length;
+
+  const updateWindow = useCallback((y: number, viewH: number) => {
+    const offs = offsetsRef.current;
+    const total = visibleLenRef.current;
+    if (!offs || total <= VIRTUALIZE_THREADS_AT) return;
+    const h = viewH > 0 ? viewH : 800;
+    const topBound = Math.max(0, y - VIRTUAL_OVERSCAN_PX);
+    const bottomBound = y + h + VIRTUAL_OVERSCAN_PX;
+    const nextStart = Math.max(0, threadIndexAt(offs, topBound));
+    const nextEnd = Math.min(total, threadIndexAt(offs, bottomBound) + 1);
+    setWindowRange(prev => (prev[0] === nextStart && prev[1] === nextEnd ? prev : [nextStart, nextEnd]));
+  }, []);
+
+  useEffect(() => {
+    atBottom.current = true;
+    lastY.current = 0;
+    anchorAdjustRef.current = null;
+    const len = visibleLenRef.current;
+    setWindowRange([Math.max(0, len - INITIAL_WINDOW_TAIL), len]);
+  }, [channelId]);
+
+  useEffect(() => {
+    if (!virtualize) return;
+    if (atBottom.current) {
+      const len = visibleThreads.length;
+      const start = Math.max(0, len - INITIAL_WINDOW_TAIL);
+      setWindowRange(prev => (prev[0] === start && prev[1] === len ? prev : [start, len]));
+    } else {
+      updateWindow(lastY.current, height.current);
+    }
+  }, [virtualize, visibleThreads.length, updateWindow]);
+
+  const showEarlier = useCallback(() => {
+    atBottom.current = false;
+    anchorAdjustRef.current = {prevCount: visibleLenRef.current, prevHeight: contentHeightRef.current, prevY: lastY.current};
+    setShownThreads(count => count + OLDER_THREADS_STEP);
+    if (hasMoreEarlier && hiddenCount <= OLDER_THREADS_STEP) {
+      onLoadEarlier?.();
+    }
+  }, [hasMoreEarlier, hiddenCount, onLoadEarlier]);
+
   // What was here when the channel opened is drawn in place with zero animation wrapper overhead; what comes
   // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
   const seen = useRef<{id: string | null; keys: Set<string> | null; arrived: Set<string>}>({id: null, keys: null, arrived: new Set()});
@@ -748,8 +895,6 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     if (landing) keys.add(`landing-${landing.runId}`);
   }, [threads, landing]);
 
-  const lastY = useRef(0);
-  useEffect(() => { atBottom.current = true; lastY.current = 0; }, [channelId]);
   // Only scrolling up lets go of the end, and the first step up does, so new work coming in never pulls the person
   // back down while they start to read up. Moving up while held at the very end is the chat shrinking under it, not
   // the person. The scroll that follows a message arrives after the scroll to the end and can find the next message
@@ -757,23 +902,38 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const {contentOffset, layoutMeasurement, contentSize} = event.nativeEvent;
     const y = contentOffset.y;
+    if (Math.abs(y - lastY.current) > 1) noteScrolling();
     const end = contentSize.height - layoutMeasurement.height;
     if (y < lastY.current && y < end - 2) atBottom.current = false;
     else if (y >= end - 40) atBottom.current = true;
     lastY.current = y;
-  }, []);
-  const onContentSizeChange = useCallback(() => {
-    if (atBottom.current) scroll.current?.scrollToEnd({animated: false});
-  }, []);
+    height.current = layoutMeasurement.height;
+    updateWindow(y, layoutMeasurement.height);
+  }, [updateWindow]);
+  const onContentSizeChange = useCallback((_: number, nextHeight: number) => {
+    contentHeightRef.current = nextHeight;
+    if (atBottom.current) {
+      scroll.current?.scrollToEnd({animated: false});
+      return;
+    }
+    const anchor = anchorAdjustRef.current;
+    if (anchor && nextHeight > anchor.prevHeight && visibleLenRef.current > anchor.prevCount) {
+      const targetY = anchor.prevY + (nextHeight - anchor.prevHeight);
+      anchorAdjustRef.current = null;
+      lastY.current = targetY;
+      scroll.current?.scrollTo({y: targetY, animated: false});
+      updateWindow(targetY, height.current);
+    }
+  }, [updateWindow]);
   // The chat's own height changes as the message box under it grows with what the person writes, and shrinks once
   // it is sent: at the end, the chat stays at the end rather than leaving its last lines behind the box.
-  const height = useRef(0);
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     const next = event.nativeEvent.layout.height;
     if (next === height.current) return;
     height.current = next;
     if (atBottom.current) scroll.current?.scrollToEnd({animated: false});
-  }, []);
+    else updateWindow(lastY.current, next);
+  }, [updateWindow]);
   // Work the person unfolds opens downwards from where they pressed, rather than pushing what they read up.
   const letGo = useCallback(() => { atBottom.current = false; }, []);
 
@@ -781,8 +941,6 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     if (loading) return <View style={styles.scroll} />;
     return <EmptyChat direct={direct} />;
   }
-  const hiddenCount = Math.max(0, threads.length - shownThreads);
-  const visibleThreads = hiddenCount > 0 ? threads.slice(hiddenCount) : threads;
   const ending = threads[threads.length - 1].blocks;
   const newest = ending[ending.length - 1];
   const anchoredIndex = !landing || working || !visibleThreads.length
@@ -791,54 +949,64 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
         const found = visibleThreads.findIndex(thread => thread.blocks.some(block => block.runId === landing.runId));
         return found >= 0 ? found : visibleThreads.length - 1;
       })();
+
+  const winStart = virtualize && offsets ? Math.min(windowRange[0], visibleThreads.length) : 0;
+  const winEnd = virtualize && offsets ? Math.min(windowRange[1], visibleThreads.length) : visibleThreads.length;
+  const topSpacer = virtualize && offsets ? offsets[winStart] : 0;
+  const bottomSpacer = virtualize && offsets ? Math.max(0, offsets[visibleThreads.length] - offsets[winEnd]) : 0;
+  const renderedThreads = virtualize ? visibleThreads.slice(winStart, winEnd) : visibleThreads;
+  const showEarlierButton = hiddenCount > 0 || !!hasMoreEarlier;
+
   return <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
     onScroll={onScroll} scrollEventThrottle={32}
     onContentSizeChange={onContentSizeChange} onLayout={onLayout}>
     <View style={styles.column}>
-      {hiddenCount > 0 ? (
+      {showEarlierButton ? (
         <View style={styles.earlier}>
-          <Button label="Show earlier messages" quiet onPress={showEarlier} />
+          <Button label={loadingEarlier && hiddenCount === 0 ? 'Loading earlier messages…' : 'Show earlier messages'} quiet disabled={loadingEarlier && hiddenCount === 0} onPress={showEarlier} />
         </View>
       ) : null}
-      {visibleThreads.map((thread, at) => <View key={thread.key} style={at > 0 && styles.thread}>
-        {thread.model ? <ModelLine name={thread.model} /> : null}
-        {thread.blocks.map((block, index) => {
-          if (block.type === 'message') {
-            const sender = automationRun(block.message)?.title
-              ?? (block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person);
-            const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} sender={sender} asked={block.asked} answer={block.answer} mark={marks.get(block.message.id)} onChoose={block === newest && !working ? onSend : undefined}
-              tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused} changes={changes}
-              onOpenAgent={onOpenAgent} onOpenTask={onOpenTask} onOpenFile={onOpenFile} onPreviewImage={setPreview} />;
-            return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
-          }
-          if (block.type === 'skill') {
-            return <View key={block.key} style={styles.steps}>
-              <Line text={`Saved skill ${block.name}`} />
-            </View>;
-          }
-          if (block.type === 'scheduled') {
-            const automation = automationsById?.get(block.id);
-            return <View key={block.key} style={styles.steps}>
-              <Line text={scheduledLine(block.title, automation)} onPress={automation && onOpenAutomation ? () => onOpenAutomation(automation) : undefined} />
-            </View>;
-          }
-          if (direct) {
-            const newest = block.runId === lastRunId;
-            return <DmWork key={block.key} channelId={channelId} runId={block.runId} from={block.from} to={block.to} ms={block.ms} live={block.live}
-              newest={newest} agents={block.agents} activity={newest ? activity : NOBODY} source={steps} name={leadName} providers={providers}
-              paused={paused} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onUnfold={letGo} />;
-          }
-          return block.live ? <View key={block.key} style={styles.steps}>
-            <ChannelLive channelId={channelId} runId={block.runId} activity={activity} paused={paused} onOpenAgent={onOpenAgent} />
-          </View> : null;
-        })}
-        {landing && at === anchoredIndex ? (() => {
-          const cardKey = `landing-${landing.runId}`;
-          const cardEl = <LandingCard key={cardKey} landing={landing} onLand={onLand} onSend={onSend} />;
-          return shouldArrive(cardKey) ? <Arrive key={cardKey} fresh>{cardEl}</Arrive> : cardEl;
-        })() : null}
-      </View>)}
+      {topSpacer > 0 ? <View style={{height: topSpacer}} /> : null}
+      {renderedThreads.map((thread, localIdx) => {
+        const at = winStart + localIdx;
+        return <ThreadSlot key={thread.key} id={thread.key} gap={at > 0} onMeasure={virtualize ? onThreadMeasure : undefined}>
+          {thread.model ? <ModelLine name={thread.model} /> : null}
+          {thread.blocks.map((block, index) => {
+            if (block.type === 'message') {
+              const sender = automationRun(block.message)?.title
+                ?? (block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person);
+              const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
+                userName={userName} sender={sender} asked={block.asked} answer={block.answer} mark={marks.get(block.message.id)} onChoose={block === newest && !working ? onSend : undefined}
+                tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused} changes={changes}
+                onOpenAgent={onOpenAgent} onOpenTask={onOpenTask} onOpenFile={onOpenFile} onPreviewImage={setPreview} />;
+              return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
+            }
+            if (block.type === 'skill') {
+              return <View key={block.key} style={styles.steps}>
+                <Line text={`Saved skill ${block.name}`} />
+              </View>;
+            }
+            if (block.type === 'scheduled') {
+              return <ScheduledLine key={block.key} title={block.title} automation={automationsById?.get(block.id)} onOpen={onOpenAutomation} />;
+            }
+            if (direct) {
+              const newestWork = block.runId === lastRunId;
+              return <DmWork key={block.key} channelId={channelId} runId={block.runId} from={block.from} to={block.to} ms={block.ms} live={block.live}
+                newest={newestWork} agents={block.agents} activity={newestWork ? activity : NOBODY} source={steps} name={leadName} providers={providers}
+                paused={paused} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onUnfold={letGo} />;
+            }
+            return block.live ? <View key={block.key} style={styles.steps}>
+              <ChannelLive channelId={channelId} runId={block.runId} activity={activity} paused={paused} onOpenAgent={onOpenAgent} />
+            </View> : null;
+          })}
+          {landing && at === anchoredIndex ? (() => {
+            const cardKey = `landing-${landing.runId}`;
+            const cardEl = <LandingCard key={cardKey} landing={landing} onLand={onLand} onSend={onSend} />;
+            return shouldArrive(cardKey) ? <Arrive key={cardKey} fresh>{cardEl}</Arrive> : cardEl;
+          })() : null}
+        </ThreadSlot>;
+      })}
+      {bottomSpacer > 0 ? <View style={{height: bottomSpacer}} /> : null}
       {nextModel ? <ModelLine name={nextModel} last /> : null}
       {limitLine && !working ? <View style={styles.steps}><Line text={limitLine} /></View> : null}
     </View>

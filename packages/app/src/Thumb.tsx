@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PixelRatio, StyleSheet, View, type ImageLoadEventData, type NativeSyntheticEvent} from 'react-native';
 import {Hoverable} from './controls';
 import {fileUri, secondaryProps, web} from './host';
@@ -52,21 +52,25 @@ export const Picture = memo(function Picture({uri, bounds, onError}: {uri: strin
   const styles = useStyles();
   const [natural, setNatural] = useState<Size | null>(() => known(bounds).get(uri) ?? null);
   useEffect(() => { setNatural(known(bounds).get(uri) ?? null); }, [bounds, uri]);
-  const onLoad = (event: NativeSyntheticEvent<ImageLoadEventData>) => {
+  const imageSource = useMemo(() => ({uri}), [uri]);
+  const onLoad = useCallback((event: NativeSyntheticEvent<ImageLoadEventData>) => {
     const take = (width: number, height: number) => {
       if (!(width > 0) || !(height > 0)) return;
       const size = {width, height};
       const sizes = known(bounds);
-      if (sizes.size >= MAX_KNOWN) sizes.clear();
+      if (sizes.size >= MAX_KNOWN) {
+        const oldest = sizes.keys().next().value;
+        if (oldest !== undefined) sizes.delete(oldest);
+      }
       sizes.set(uri, size);
       setNatural(prev => (prev && prev.width === width && prev.height === height ? prev : size));
     };
     const source = event.nativeEvent?.source;
     if (source && source.width > 0 && source.height > 0) take(source.width, source.height);
     else Image.getSize(uri, take, () => undefined);
-  };
+  }, [bounds, uri]);
   const box = fitPicture(natural, bounds);
-  return <Image source={{uri}} onLoad={onLoad} onError={onError} resizeMode="contain" style={[styles.picture, box]} />;
+  return <Image source={imageSource} onLoad={onLoad} onError={onError} resizeMode="contain" style={[styles.picture, box]} />;
 });
 
 /** The box a picture's place takes while its file is still being read. */
@@ -156,6 +160,8 @@ export const KeptThumb = memo(function KeptThumb({image, bounds, label, onPrevie
       onFallback: () => { measure(thumbRef).then(setMenuAnchor); },
     });
   }, [uri, suggestedName, openPreview]);
+  const onFail = useCallback(() => setFailed(true), []);
+  const closeMenu = useCallback(() => setMenuAnchor(null), []);
   if (failed) return null;
   if (!uri) return <PicturePlaceholder bounds={bounds} />;
   return <View ref={thumbRef} collapsable={false}>
@@ -163,10 +169,10 @@ export const KeptThumb = memo(function KeptThumb({image, bounds, label, onPrevie
       onPress={event => (isControlClick(event) ? openMenu() : openPreview())}
       {...secondaryProps(openMenu)}
       style={({pressed}) => [styles.thumbPress, pressed && {opacity: 0.8}]}>
-      <Picture uri={uri} bounds={bounds} onError={() => setFailed(true)} />
+      <Picture uri={uri} bounds={bounds} onError={onFail} />
     </Hoverable>
     {menuAnchor ? (
-      <ImageContextMenu anchor={menuAnchor} uri={uri} suggestedName={suggestedName} onOpen={openPreview} onClose={() => setMenuAnchor(null)} />
+      <ImageContextMenu anchor={menuAnchor} uri={uri} suggestedName={suggestedName} onOpen={openPreview} onClose={closeMenu} />
     ) : null}
   </View>;
 });

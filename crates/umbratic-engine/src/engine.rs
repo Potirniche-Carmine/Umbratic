@@ -45,6 +45,7 @@ const SETTINGS: &str = "settings";
 /// The settings key the global team is kept under.
 const TEAM: &str = "team";
 const CONNECTED_PROVIDERS: &str = "connected_providers";
+const PROVIDERS_CACHE: &str = "providers_cache";
 const STILL_BUSY: &str = "Umbratic is still busy with that one.";
 /// The longest the engine sleeps between looks at its automations. A computer's sleep stops the clock a wait is timed
 /// on, so a run due meanwhile is found within this of waking.
@@ -81,11 +82,20 @@ const BOARD_KEEPS: i64 = 7 * 24 * 60 * 60 * 1000;
 const BOARD_MOST: usize = 200;
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct OpenChannelResult {
     messages: Vec<Message>,
+    has_more: bool,
     activity: Vec<Activity>,
     last: Vec<crate::model::Step>,
     tasks: Vec<Task>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EarlierMessagesResult {
+    messages: Vec<Message>,
+    has_more: bool,
 }
 
 #[derive(Serialize)]
@@ -246,23 +256,16 @@ pub struct Engine {
     observed_windows: Mutex<HashMap<(ProviderId, String), u64>>,
     /// One-shot compaction summary to prepend to the lead's next fresh session (used when a CLI compacts by handoff).
     handoffs: Mutex<HashMap<String, String>>,
-    /// The Playwright MCP server last registered with a CLI without per-turn MCP flags (Antigravity, Grok), or None
-    /// when it was taken off.
-    browser_synced: Mutex<HashMap<ProviderId, Option<McpCommand>>>,
     /// Where Playwright keeps the browsers it downloads: Chromium among them.
     playwright_browsers: PathBuf,
+    /// Cached installed-browser and downloaded-Chromium probe results so `snapshot()` skips disk `stat`s.
+    browser_cache: Mutex<Option<(Vec<crate::model::Browser>, bool)>>,
     /// Chromium's download.
     chromium: Mutex<crate::model::Download>,
-    /// Serializes Playwright MCP sync commands per CLI so rapid setting toggles apply in order.
-    browser_sync_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Loopback MCP bridge port (`127.0.0.1`), started lazily on the first Direct-mode run.
     bridge_port: tokio::sync::OnceCell<u16>,
     /// Ephemeral bearer tokens active while a Direct-mode run executes, mapped to the run grant.
     bridge_grants: Mutex<HashMap<String, BridgeGrant>>,
-    /// CLIs without per-turn MCP flags (Antigravity / Grok) that already synced `--mcp-bridge`.
-    bridge_synced: Mutex<HashSet<ProviderId>>,
-    /// Serializes `--mcp-bridge` connector registration per CLI without per-turn MCP flags.
-    bridge_sync_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes extension listings/refreshes per CLI so manual refreshes never collide with background preloads.
     extension_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes worker->`team/` snapshots and merges per channel (`merge_lock` -> `turns[(ws, lead)]`).
@@ -619,6 +622,17 @@ impl Engine {
             .setting(CONNECTED_PROVIDERS)?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let mut cached_providers: Vec<Provider> = store
+            .setting(PROVIDERS_CACHE)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        for provider in &mut cached_providers {
+            provider.busy = None;
+            provider.link = None;
+            provider.needs_code = false;
+            provider.sign_in_code = None;
+            provider.error = None;
+        }
         let engine = Arc::new(Engine {
             data_dir: data.to_path_buf(),
             data_display: data.display().to_string(),
@@ -626,7 +640,7 @@ impl Engine {
             store,
             ask_shell,
             paths: tokio::sync::OnceCell::new(),
-            providers: Mutex::new(Vec::new()),
+            providers: Mutex::new(cached_providers),
             connected_providers: Mutex::new(connected_providers),
             newest: Mutex::default(),
             events: broadcast::channel(1024).0,
@@ -644,15 +658,12 @@ impl Engine {
             contexts: Mutex::default(),
             observed_windows: Mutex::default(),
             handoffs: Mutex::default(),
-            browser_synced: Mutex::default(),
             // Tests keep their browsers in their own data folder, so nothing they do reaches the person's cache.
             playwright_browsers: if cfg!(test) { data.join("ms-playwright") } else { providers::playwright_browsers() },
+            browser_cache: Mutex::default(),
             chromium: Mutex::default(),
-            browser_sync_locks: Mutex::default(),
             bridge_port: tokio::sync::OnceCell::new(),
             bridge_grants: Mutex::default(),
-            bridge_synced: Mutex::default(),
-            bridge_sync_locks: Mutex::default(),
             extension_locks: Mutex::default(),
             merge_locks: Mutex::default(),
             repo_locks: Mutex::default(),
@@ -671,11 +682,13 @@ impl Engine {
             engine.local.configure(&settings.local_models);
         }
         crate::local::share(engine.local.clone());
-        // What was paused at a usage limit when Umbratic closed goes on at its time.
+        // Warm CLI detection in the background immediately and push a fresh snapshot once live detection finishes;
+        // also resume anything that was paused at a usage limit when Umbratic closed.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let paused = engine.clone();
             runtime.spawn(async move {
                 paused.ready().await;
+                paused.changed();
                 paused.wake_paused();
             });
             runtime.spawn(Self::keep_time(Arc::downgrade(&engine)));
@@ -1076,12 +1089,30 @@ impl Engine {
         }
     }
 
+    fn pending_for(&self, id: &str) -> Pending {
+        let mut pending = match held(&self.runs).get(id) {
+            Some(run) => {
+                let queued: Vec<String> = run.waiting.iter().filter_map(|item| item.message.clone()).collect();
+                let (sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
+                let send_now = !queued.is_empty() && (run.live.is_some() || run.resumes);
+                Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None }
+            }
+            None => Pending::default(),
+        };
+        if let Some(asks) = held(&self.asks).get(id) {
+            pending.asking = asks
+                .first()
+                .map(|(_, agent, asked)| Asking { id: asked.id.clone(), agent: agent.clone(), tool: asked.tool.clone(), detail: asked.detail.clone() });
+        }
+        pending
+    }
+
     fn single_channel(&self, id: &str) -> Answer<Channel> {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
         let working = self.busy(id);
-        let pending = self.pending().remove(id).unwrap_or_default();
-        let providers = held(&self.providers).clone();
+        let pending = self.pending_for(id);
+        let providers = held(&self.providers);
         let handoffs = held(&self.handoffs);
         let contexts = held(&self.contexts);
         let observed_windows = held(&self.observed_windows);
@@ -1109,7 +1140,7 @@ impl Engine {
         let mut active: HashSet<String> = held(&self.runs).keys().cloned().collect();
         active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
         let mut pending = self.pending();
-        let providers = held(&self.providers).clone();
+        let providers = held(&self.providers);
         let handoffs = held(&self.handoffs);
         let contexts = held(&self.contexts);
         let observed_windows = held(&self.observed_windows);
@@ -1200,13 +1231,28 @@ impl Engine {
         self.settings().map(|settings| settings.theme).unwrap_or_default()
     }
 
+    /// Cached disk probe for installed browsers and downloaded Chromium so `snapshot()` skips repeated filesystem scans.
+    fn cached_browsers(&self) -> (Vec<crate::model::Browser>, bool) {
+        let mut slot = held(&self.browser_cache);
+        if let Some((installed, downloaded)) = slot.as_mut() {
+            if !*downloaded && self.playwright_browsers.is_dir() {
+                *downloaded = providers::chromium_in(&self.playwright_browsers).is_some();
+            }
+            return (installed.clone(), *downloaded);
+        }
+        let installed = providers::installed_browsers();
+        let downloaded = providers::chromium_in(&self.playwright_browsers).is_some();
+        *slot = Some((installed.clone(), downloaded));
+        (installed, downloaded)
+    }
+
     /// The browser agents use, and whether Chromium is downloaded.
     fn browser_state(&self, settings: &BrowserSettings) -> BrowserState {
-        let installed = providers::installed_browsers();
+        let (installed, downloaded) = self.cached_browsers();
         BrowserState {
             current: providers::browser_in_effect(settings.chosen, &installed),
             installed,
-            downloaded: providers::chromium_in(&self.playwright_browsers).is_some(),
+            downloaded,
             download: held(&self.chromium).clone(),
             megabytes: providers::CHROMIUM_MEGABYTES,
         }
@@ -1214,7 +1260,8 @@ impl Engine {
 
     /// The command that starts the browser agents use, or None while it is not ready: Chromium not downloaded.
     fn browser_command(&self, settings: &BrowserSettings) -> Option<McpCommand> {
-        providers::playwright_mcp_command(providers::browser_in_effect(settings.chosen, &providers::installed_browsers()), &self.playwright_browsers)
+        let (installed, _) = self.cached_browsers();
+        providers::playwright_mcp_command(providers::browser_in_effect(settings.chosen, &installed), &self.playwright_browsers)
     }
 
     /// Downloads Chromium, its progress and how it ended told in snapshots. One already under way goes on.
@@ -1229,7 +1276,6 @@ impl Engine {
         self.changed();
         let engine = self.clone();
         tokio::spawn(async move {
-            let before = engine.settings().ok().map(|settings| engine.browser_command(&settings.browser));
             let paths = engine.ready().await;
             let ended = providers::download_chromium(paths, &engine.playwright_browsers, |percent| {
                 held(&engine.chromium).progress = Some(percent);
@@ -1239,88 +1285,15 @@ impl Engine {
             if let Err(why) = &ended {
                 crate::log_warn!("browser", "{why}");
             }
+            *held(&engine.browser_cache) = None;
             *held(&engine.chromium) = crate::model::Download { progress: None, error: ended.err() };
             engine.changed();
-            if let (Some(before), Ok(settings)) = (before, engine.settings()) {
-                engine.sync_browsers((&settings.browser, before), &settings.browser);
-            }
         });
-    }
-
-    /// Registers the browser again with Antigravity and Grok Build where what they should have differs from what they
-    /// had `before`, by its settings and the command then in effect: a switch, the browser chosen, or Chromium downloaded.
-    fn sync_browsers(self: &Arc<Self>, before: (&BrowserSettings, Option<McpCommand>), settings: &BrowserSettings) {
-        let now = self.browser_command(settings);
-        for id in [ProviderId::Antigravity, ProviderId::Grok] {
-            let want = now.clone().filter(|_| settings.active_for(id));
-            if want != before.1.clone().filter(|_| before.0.active_for(id)) {
-                let engine = self.clone();
-                tokio::spawn(async move { engine.sync_browser_provider(id, want).await });
-            }
-        }
-    }
-
-    /// Synchronizes Playwright MCP for a CLI without per-turn MCP flags (Antigravity / Grok) in serialized order.
-    async fn sync_browser_provider(self: &Arc<Self>, id: ProviderId, want: Option<McpCommand>) {
-        if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
-            return;
-        }
-        let lock = held(&self.browser_sync_locks).entry(id).or_default().clone();
-        let _guard = lock.lock().await;
-        if held(&self.browser_synced).get(&id) == Some(&want) {
-            return;
-        }
-        let paths = self.ready().await;
-        match extensions::sync_browser(id, paths, want.as_ref()).await {
-            Ok(changed) => {
-                held(&self.browser_synced).insert(id, want);
-                if changed {
-                    let mut map = held(&self.extensions);
-                    let kept = map.entry(id).or_default();
-                    kept.changes += 1;
-                    kept.listed = None;
-                }
-            }
-            Err(_) => {
-                // Leave `browser_synced` unrecorded so the next turn retries once the CLI is ready.
-            }
-        }
-    }
-
-    /// Before a turn of Antigravity or Grok Build: registers the browser it is to have, when it had another or none.
-    async fn sync_browser_for_turn(self: &Arc<Self>, id: ProviderId, browser: Option<&McpCommand>) {
-        let synced = held(&self.browser_synced).get(&id).cloned().flatten();
-        if matches!(id, ProviderId::Antigravity | ProviderId::Grok) && synced.as_ref() != browser {
-            self.sync_browser_provider(id, browser.cloned()).await;
-        }
-    }
-
-    /// Ensures `--mcp-bridge` is registered as a connector for a CLI without per-turn MCP flags (Antigravity / Grok).
-    async fn sync_bridge_provider(self: &Arc<Self>, id: ProviderId) {
-        if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
-            return;
-        }
-        let lock = held(&self.bridge_sync_locks).entry(id).or_default().clone();
-        let _guard = lock.lock().await;
-        if held(&self.bridge_synced).contains(&id) {
-            return;
-        }
-        let paths = self.ready().await;
-        if let Ok(changed) = extensions::sync_umbratic_mcp(id, paths).await {
-            held(&self.bridge_synced).insert(id);
-            if changed {
-                let mut map = held(&self.extensions);
-                let kept = map.entry(id).or_default();
-                kept.changes += 1;
-                kept.listed = None;
-            }
-        }
     }
 
     /// Changes the settings the interface names and leaves the others as they are.
     fn set_settings(self: &Arc<Self>, changes: &Value) -> Answer<Settings> {
         let prev = self.settings()?;
-        let before = self.browser_command(&prev.browser);
         let mut merged = serde_json::to_value(&prev).map_err(|error| error.to_string())?;
         let (Some(kept), Some(changes)) = (merged.as_object_mut(), changes.as_object()) else {
             return Err("The request is missing the settings to change.".to_owned());
@@ -1346,7 +1319,6 @@ impl Engine {
             // The browser in effect is in the snapshot.
             self.changed();
         }
-        self.sync_browsers((&prev.browser, before), &settings.browser);
         if self.local.configure(&settings.local_models) {
             // What each model needs follows its settings at once; its server takes them as it next starts.
             self.local_changed(true);
@@ -1382,17 +1354,27 @@ impl Engine {
         let include_last = params["includeLast"].as_bool() != Some(false);
         let set_current = params["setCurrent"].as_bool() != Some(false);
         let after_seq = params["afterSeq"].as_i64();
-        let opened = self.store.open_channel_since(&id, CURRENT, include_last, set_current, after_seq)?;
+        let limit = params["limit"].as_u64().map(|n| (n as usize).clamp(1, 2000));
+        let opened = self.store.open_channel_since(&id, CURRENT, include_last, set_current, after_seq, limit)?;
         if opened.unread_cleared && self.paths.initialized() {
             self.changed_channel(&id);
         }
         let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.channel_id == id).cloned().collect();
         Ok(OpenChannelResult {
             messages: opened.messages,
+            has_more: opened.has_more,
             activity,
             last: opened.last,
             tasks: opened.tasks,
         })
+    }
+
+    fn earlier_messages_result(&self, params: &Value) -> Answer<EarlierMessagesResult> {
+        let id: String = given(params, "id")?;
+        let before_seq: i64 = given(params, "beforeSeq")?;
+        let limit = params["limit"].as_u64().unwrap_or(100).clamp(1, 2000) as usize;
+        let (messages, has_more) = self.store.messages_before(&id, before_seq, limit)?;
+        Ok(EarlierMessagesResult { messages, has_more })
     }
 
     fn board_result(&self) -> Answer<BoardResult> {
@@ -1401,7 +1383,7 @@ impl Engine {
     }
 
     /// Direct single-pass JSON wire encoder for WebSocket RPC responses (`server.rs`), bypassing intermediate
-    /// `serde_json::Value` DOM construction on hot read endpoints (`snapshot`, `channels.open`, `board`, `steps`, `dms.past`).
+    /// `serde_json::Value` DOM construction on hot read endpoints (`snapshot`, `channels.open`, `channels.earlier`, `board`, `steps`, `dms.past`).
     pub async fn call_wire(self: &Arc<Self>, id: &Value, method: &str, params: &Value) -> String {
         #[derive(Serialize)]
         struct WireOk<'a, T: Serialize> {
@@ -1425,6 +1407,7 @@ impl Engine {
         }
         match method {
             "channels.open" => return encode(id, self.open_channel_result(params)),
+            "channels.earlier" => return encode(id, self.earlier_messages_result(params)),
             "board" => return encode(id, self.board_result()),
             "steps" => {
                 let res = (|| -> Answer<Vec<crate::model::Step>> {
@@ -1441,7 +1424,9 @@ impl Engine {
                 return encode(id, res);
             }
             "snapshot" => {
-                let _ = self.ready().await;
+                if params["fast"].as_bool() != Some(true) {
+                    let _ = self.ready().await;
+                }
                 return encode(id, self.snapshot());
             }
             "dms.past" => {
@@ -1453,10 +1438,7 @@ impl Engine {
                 })();
                 return encode(id, res);
             }
-            "automations.list" => {
-                let _ = self.ready().await;
-                return encode(id, self.store.automations());
-            }
+            "automations.list" => return encode(id, self.store.automations()),
             "browse" => return encode(id, browse(params["path"].as_str(), params["files"].as_bool() == Some(true))),
             _ => {}
         }
@@ -1467,6 +1449,8 @@ impl Engine {
     pub async fn call(self: &Arc<Self>, method: &str, params: &Value) -> Answer {
         // Pure local reads do not touch CLI paths or provider status, so answer them without waiting on CLI detection.
         match method {
+            "snapshot" if params["fast"].as_bool() == Some(true) => return answer(self.snapshot()?),
+            "automations.list" => return answer(self.store.automations()?),
             "browse" => return answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
             "files.read" => {
                 let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
@@ -1517,6 +1501,7 @@ impl Engine {
             "steps.watch" => return Ok(Value::Null),
             "board" => return answer(self.board_result()?),
             "channels.open" => return answer(self.open_channel_result(params)?),
+            "channels.earlier" => return answer(self.earlier_messages_result(params)?),
             "channels.setNotes" => {
                 let id: String = given(params, "id")?;
                 self.set_notes(&id, &given::<String>(params, "notes")?)?;
@@ -1546,6 +1531,7 @@ impl Engine {
                 if held(&self.providers).iter().any(|provider| !provider.installed) {
                     paths.look_again().await;
                 }
+                *held(&self.browser_cache) = None;
                 self.look_for_providers(paths).await;
                 if params["updates"].as_bool() == Some(true) {
                     self.look_for_updates(paths).await;
@@ -1682,10 +1668,14 @@ impl Engine {
                 if let Ok(stored) = self.store.channel(&id) {
                     self.let_go(&stored, paths).await;
                 }
-                self.store.remove_channel(&id)?;
+                let deleted = self.store.remove_channel_fast(&id)?;
                 self.changed();
                 // Its automations went with it.
                 self.automations_changed();
+                if deleted {
+                    let engine = self.clone();
+                    tokio::task::spawn_blocking(move || engine.store.reclaim_removed_channel());
+                }
                 Ok(Value::Null)
             }
             "channels.setFolder" => {
@@ -2120,8 +2110,11 @@ impl Engine {
     /// Archives the chats `ids` names, or brings them back, and tells each window of each one that changed.
     fn archive(&self, params: &Value, archived: bool) -> Answer<Value> {
         let ids: Vec<String> = given(params, "ids")?;
-        for id in self.store.set_archived(&ids, archived)? {
-            self.changed_channel(&id);
+        let changed = self.store.set_archived(&ids, archived)?;
+        if changed.len() > 1 {
+            self.changed();
+        } else if let Some(id) = changed.first() {
+            self.changed_channel(id);
         }
         Ok(Value::Null)
     }
@@ -2232,7 +2225,27 @@ impl Engine {
             })
             .collect();
         self.sync_connected_history(&mut next);
+        let cacheable: Vec<Provider> = next
+            .iter()
+            .map(|p| {
+                let mut clean = p.clone();
+                clean.busy = None;
+                clean.link = None;
+                clean.needs_code = false;
+                clean.sign_in_code = None;
+                clean.error = None;
+                clean.limits.clear();
+                clean.limited_until = None;
+                clean
+            })
+            .collect();
         *known = next;
+        drop(known);
+        drop(newest);
+        drop(jobs);
+        if let Ok(raw) = serde_json::to_string(&cacheable) {
+            let _ = self.store.set_setting(PROVIDERS_CACHE, &raw);
+        }
     }
 
     /// Asks each installed CLI's maker for its newest version, and shows which CLIs are behind.
@@ -2994,7 +3007,7 @@ impl Engine {
     }
 
     /// Ends a run, unless something reached the lead meanwhile: then that is what it reads next.
-    fn finish(&self, channel_id: &str) -> Vec<Item> {
+    fn finish(self: &Arc<Self>, channel_id: &str) -> Vec<Item> {
         let (waiting, finished) = {
             let mut runs = held(&self.runs);
             let waiting = match runs.get_mut(channel_id) {
@@ -3010,8 +3023,16 @@ impl Engine {
         };
         if waiting.is_empty() {
             held(&self.bridge_grants).retain(|_, grant| grant.context.channel_id != channel_id);
-            let keep_run = finished.as_ref().map(|run| run.id.as_str());
-            let _ = self.store.prune_steps(channel_id, keep_run, 4_000);
+            let engine = self.clone();
+            let ch = channel_id.to_owned();
+            let keep_run = finished.map(|run| run.id);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = engine.store.prune_steps(&ch, keep_run.as_deref(), 4_000);
+                });
+            } else {
+                let _ = engine.store.prune_steps(&ch, keep_run.as_deref(), 4_000);
+            }
         }
         waiting
     }
@@ -4026,7 +4047,6 @@ impl Engine {
         let (effort, fast) = self.takes(agent);
         let browser = context.browser_for(agent.provider, access);
         let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude { providers::ensure_claude_mcp_config(&self.data_dir, browser, false)? } else { None };
-        self.sync_browser_for_turn(agent.provider, browser).await;
         // A fresh session opens with a worker's or the reviewer's brief: it hears of the browser tools after it.
         let writes = writable(cwd, &context.extra_folders, access);
         let briefed = session
@@ -4657,10 +4677,6 @@ impl Engine {
         } else {
             None
         };
-        self.sync_browser_for_turn(agent.provider, browser).await;
-        if matches!(agent.provider, ProviderId::Antigravity | ProviderId::Grok) && bridge_env.is_some() {
-            self.sync_bridge_provider(agent.provider).await;
-        }
         // A DM's agent hears which CLIs it can spawn subagents on; a channel's lead what its channel holds.
         let brief = if context.direct {
             let providers = held(&self.providers);
@@ -5397,7 +5413,6 @@ impl Engine {
         } else {
             None
         };
-        self.sync_browser_for_turn(agent.provider, browser).await;
 
         // Its first turn. Those after it differ only in the session they continue and what they are told.
         let first = Turn {
@@ -6877,7 +6892,7 @@ mod tests {
 
     /// The ids of the person's messages in a channel, oldest first.
     fn message_ids(engine: &Engine, id: &str) -> Vec<String> {
-        let opened = engine.store.open_channel_since(id, super::CURRENT, true, false, None).unwrap();
+        let opened = engine.store.open_channel_since(id, super::CURRENT, true, false, None, None).unwrap();
         opened.messages.iter().filter(|message| message.from == super::USER).map(|message| message.id.clone()).collect()
     }
 
@@ -7420,6 +7435,51 @@ mod tests {
         engine.store.post(draft).unwrap();
         let channel = engine.call("snapshot", &json!({})).await.unwrap()["channels"][0].clone();
         assert_eq!((channel["waiting"].as_str(), channel["question"].as_str()), (Some("question"), Some("Keep the old flag?")));
+    }
+
+    /// Paginated `channels.open`, `channels.earlier`, and non-blocking `snapshot {fast: true}` with cached providers.
+    #[tokio::test]
+    async fn channels_open_limit_earlier_and_fast_snapshot() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        for i in 1..=15 {
+            engine
+                .store
+                .post(crate::store::Draft {
+                    channel_id: &id,
+                    run_id: "r1",
+                    from: "user",
+                    to: vec![LEAD.into()],
+                    kind: MessageKind::Message,
+                    main: true,
+                    body: &format!("hello {i}"),
+                    images: Vec::new(),
+                    verdict: None,
+                    author: None,
+                    thread: None,
+                })
+                .unwrap();
+        }
+        let opened = engine.call("channels.open", &json!({"id": id, "limit": 6, "includeLast": false})).await.unwrap();
+        assert_eq!(opened["hasMore"].as_bool(), Some(true));
+        let msgs = opened["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 6);
+        let first_seq = msgs[0]["seq"].as_i64().unwrap();
+        assert_eq!(first_seq, 10);
+
+        let earlier = engine.call("channels.earlier", &json!({"id": id, "beforeSeq": first_seq, "limit": 6})).await.unwrap();
+        assert_eq!(earlier["hasMore"].as_bool(), Some(true));
+        assert_eq!(earlier["messages"].as_array().unwrap().len(), 6);
+        let second_seq = earlier["messages"][0]["seq"].as_i64().unwrap();
+        assert_eq!(second_seq, 4);
+
+        let oldest = engine.call("channels.earlier", &json!({"id": id, "beforeSeq": second_seq, "limit": 6})).await.unwrap();
+        assert_eq!(oldest["hasMore"].as_bool(), Some(false));
+        assert_eq!(oldest["messages"].as_array().unwrap().len(), 3);
+
+        // Fast snapshot works without waiting on ready() and returns the channel list.
+        let fast = engine.call("snapshot", &json!({"fast": true})).await.unwrap();
+        assert!(fast["channels"].as_array().unwrap().iter().any(|c| c["id"].as_str() == Some(id.as_str())));
     }
 
 }

@@ -1,7 +1,7 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono, sans, type Colors} from './colors';
-import {copyText, cursorStyle, hoverProps, macos, noFocusRing, openLink, useHoverCursor, web} from './host';
+import {copyText, cursorStyle, hoverProps, isScrolling, macos, noFocusRing, openLink, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
 import {codeRuns, columnWeights, opaqueOver, parseBlocks, type Block, type ListItem} from './markdownBlocks';
 import {detectLanguage, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
@@ -321,7 +321,7 @@ const CodeBlock = memo(function CodeBlock({text, lang, marginTop}: {text: string
   const [copyHovered, setCopyHovered] = useState(false);
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const hover = useMemo(() => hoverProps(setHovered), []);
+  const hover = useMemo(() => hoverProps(next => { if (!next || !isScrolling()) setHovered(next); }), []);
   useHoverCursor('pointer', copyHovered);
   useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
   const detected = useMemo(() => detectLanguage(lang), [lang]);
@@ -504,6 +504,19 @@ function renderProseBlocks(
   return children;
 }
 
+const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, style, marginTop, metrics, press}: {
+  blocks: ProseBlock[]; sectionIndex: number; styles: Styles; style?: StyleProp<TextStyle>; marginTop?: number; metrics: Metrics; press: Press;
+}) {
+  const children = useMemo(
+    () => renderProseBlocks(blocks, sectionIndex, styles, style, metrics, press),
+    [blocks, sectionIndex, styles, style, metrics, press],
+  );
+  const textStyle = marginTop
+    ? [styles.proseText, style, {marginTop}]
+    : (style ? [styles.proseText, style] : styles.proseText);
+  return <Text selectable {...noFocusRing} style={textStyle}>{children}</Text>;
+});
+
 /** `surface` is the colour the text sits on, laid on the window: the window's own unless it says otherwise. */
 export const Markdown = memo(function Markdown({body, style, surface, userName, onMentionPress, onFilePress}: {
   body: string; style?: StyleProp<TextStyle>; surface?: string; userName?: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
@@ -524,8 +537,7 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
     return picked;
   }, [style]);
   if (sections.length === 1 && sections[0].type === 'prose') {
-    const children = renderProseBlocks(sections[0].blocks, 0, styles, style, metrics, press);
-    return <Text selectable {...noFocusRing} style={style ? [styles.proseText, style] : styles.proseText}>{children}</Text>;
+    return <ProseSection blocks={sections[0].blocks} sectionIndex={0} styles={styles} style={style} metrics={metrics} press={press} />;
   }
   return <View style={styles.root}>
     {sections.map((section, sectionIndex) => {
@@ -544,8 +556,7 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
         return <Table key={sectionIndex} section={section} marginTop={gap} metrics={metrics} press={press} sectionIndex={sectionIndex}
           styles={styles} headStyles={onSurface(base, colors, opaqueOver(colors.code, ground))} />;
       }
-      const children = renderProseBlocks(section.blocks, sectionIndex, styles, style, metrics, press);
-      return <Text key={sectionIndex} selectable {...noFocusRing} style={[styles.proseText, style, gap ? {marginTop: gap} : null]}>{children}</Text>;
+      return <ProseSection key={sectionIndex} blocks={section.blocks} sectionIndex={sectionIndex} styles={styles} style={style} marginTop={gap} metrics={metrics} press={press} />;
     })}
   </View>;
 });

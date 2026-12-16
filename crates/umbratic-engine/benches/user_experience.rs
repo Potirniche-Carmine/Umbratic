@@ -680,9 +680,10 @@ fn bench_engine_rpc() {
             fmt_us(percentile(&snap_wire_times, 0.95))
         );
 
-        // channels.open RPC + wire serialization (400 msgs full + warm afterSeq delta sync)
+        // channels.open RPC + wire serialization (400 msgs full + paginated limit=120 + warm afterSeq delta sync)
         let mut open_times = Vec::with_capacity(50);
         let mut open_wire_times = Vec::with_capacity(50);
+        let mut open_paged_times = Vec::with_capacity(50);
         let mut open_delta_times = Vec::with_capacity(50);
         for ws in &ws_ids {
             let params = json!({"id": ws});
@@ -697,6 +698,12 @@ fn bench_engine_rpc() {
             open_wire_times.push(t1.elapsed());
             assert!(direct_wire.len() > 50_000);
 
+            let paged_params = json!({"id": ws, "includeLast": false, "limit": 120});
+            let tp = Instant::now();
+            let paged_wire = engine.call_wire(&json!(2), "channels.open", &paged_params).await;
+            open_paged_times.push(tp.elapsed());
+            assert!(paged_wire.contains("\"hasMore\":true"));
+
             let delta_params = json!({"id": ws, "afterSeq": 400});
             let t2 = Instant::now();
             let delta_wire = engine.call_wire(&json!(2), "channels.open", &delta_params).await;
@@ -705,6 +712,7 @@ fn bench_engine_rpc() {
         }
         open_times.sort();
         open_wire_times.sort();
+        open_paged_times.sort();
         open_delta_times.sort();
         println!(
             "  RPC channels.open + wire (p50/p95):  {:>10} / {:>10}",
@@ -715,6 +723,11 @@ fn bench_engine_rpc() {
             "  RPC channels.open call_wire (p50/p95):{:>9} / {:>10}",
             fmt_us(percentile(&open_wire_times, 0.5)),
             fmt_us(percentile(&open_wire_times, 0.95))
+        );
+        println!(
+            "  RPC channels.open limit=120 (p50/p95):{:>9} / {:>10}",
+            fmt_us(percentile(&open_paged_times, 0.5)),
+            fmt_us(percentile(&open_paged_times, 0.95))
         );
         println!(
             "  RPC channels.open afterSeq (p50/p95): {:>9} / {:>10}",

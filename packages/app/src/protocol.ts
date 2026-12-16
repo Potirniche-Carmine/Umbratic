@@ -741,7 +741,8 @@ export type FileView = {
 
 /** Every request: its params and its result. A change to what the snapshot holds is also sent as a `snapshot` event. */
 export type Methods = {
-  'snapshot': {params: {}; result: Snapshot};
+  /** With `fast`, returns immediately using cached CLI status while startup CLI detection finishes in the background. */
+  'snapshot': {params: {fast?: boolean}; result: Snapshot};
   /** Looks for the CLIs again. With `updates`, also asks their makers for the newest versions. */
   'providers.refresh': {params: {updates?: boolean}; result: Snapshot};
   /** Runs the maker's installer. Progress arrives in snapshots (`busy`, then `installed` or `error`). */
@@ -852,12 +853,18 @@ export type Methods = {
   /** A channel's agents start their next turns with an empty context; a DM goes on in a new chat with its model,
    * folder and workspace, which is the result. */
   'channels.newSession': {params: {id: string}; result: Channel};
-  /** Its whole chat, oldest first, with its tasks' threads, what its agents are doing, its tasks, and optionally the `last`
-   * tool each of them used. Marks it read, and makes it `current` unless `setCurrent` is false (e.g. a secondary split
-   * pane). */
+  /** Its chat, oldest first, with its tasks' threads, what its agents are doing, its tasks, and optionally the `last`
+   * tool each of them used. With `limit`, returns at most that many newest messages and sets `hasMore` when earlier
+   * ones remain (`channels.earlier` pages them). Marks it read, and makes it `current` unless `setCurrent` is false
+   * (e.g. a secondary split pane). */
   'channels.open': {
-    params: {id: string; includeLast?: boolean; setCurrent?: boolean; afterSeq?: number};
-    result: {messages: Message[]; activity: Activity[]; last: Step[]; tasks: Task[]};
+    params: {id: string; includeLast?: boolean; setCurrent?: boolean; afterSeq?: number; limit?: number};
+    result: {messages: Message[]; hasMore: boolean; activity: Activity[]; last: Step[]; tasks: Task[]};
+  };
+  /** Earlier messages of a channel before `beforeSeq`, oldest first, and whether older ones still remain. */
+  'channels.earlier': {
+    params: {id: string; beforeSeq: number; limit?: number};
+    result: {messages: Message[]; hasMore: boolean};
   };
   /** Marks it read, for replies that arrive while it is on screen. */
   'channels.read': {params: {id: string}; result: null};
