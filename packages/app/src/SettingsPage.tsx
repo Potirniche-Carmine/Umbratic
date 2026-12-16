@@ -11,9 +11,9 @@ import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
-import type {Extensions, FileView, Provider, ProviderId, Seat, Settings, SkillText, Theme, UmbraticSkill} from './protocol';
+import type {BrowserSettings, BrowserState, Extensions, FileView, Provider, ProviderId, Seat, Settings, SkillText, Theme, UmbraticSkill} from './protocol';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
-import {anyBrowser, everyBrowser, formatCopyIgnored, parseCopyIgnored} from './settings';
+import {anyBrowser, browserChoices, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
@@ -47,7 +47,7 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, providers, extensions, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, skills, skill, onSkill, skillActions, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, skills, skill, onSkill, skillActions, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -57,6 +57,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   working: boolean;
   recording: Recording | null; onRecord: (id: string | null) => void;
   onSet: (change: Partial<Settings>) => void;
+  /** The browser agents use with Browser access, and Chromium's download, which `onDownloadBrowser` starts. */
+  browser: BrowserState; onDownloadBrowser: () => void;
   /** What Connections does with the CLIs. Its refresh ends when the engine has looked. */
   providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
   extensions: ExtensionActions;
@@ -123,6 +125,12 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   useEffect(() => {
     if (!settings.keepAwake) setLidAwake(false);
   }, [settings.keepAwake]);
+  /** Browser access asked for while Chromium has yet to be downloaded: it is kept once the person agrees. */
+  const [downloading, setDownloading] = useState<BrowserSettings | null>(null);
+  const setBrowser = (next: BrowserSettings) => {
+    if (needsDownload(settings.browser, next, browser)) setDownloading(next);
+    else onSet({browser: next});
+  };
   const title = SECTION_LABELS.find(item => item.id === section)!.label;
   const choose = (next: SettingsSection) => { onRecord(null); onProvider(null); onSkill(null); onSection(next); };
 
@@ -189,12 +197,18 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
                 <Avatar provider={item.id} size={18} />
                 <Text selectable={false} numberOfLines={1} style={styles.browserName}>{item.name}</Text>
                 <Switch label={`Browser access for ${item.name}`} value={settings.browser[item.id]}
-                  onChange={on => onSet({browser: {...settings.browser, [item.id]: on}})} />
+                  onChange={on => setBrowser({...settings.browser, [item.id]: on})} />
               </View>
             ))}
           </View> : undefined}>
-          <Switch label="Browser access" value={browserOn} disabled={!installed.length} onChange={on => onSet({browser: everyBrowser(on, installed)})} />
+          <Switch label="Browser access" value={browserOn} disabled={!installed.length} onChange={on => setBrowser({...settings.browser, ...everyBrowser(on, installed)})} />
         </Row>
+        {browserOn ? <Row label="Browser" caption={browser.download.error ?? undefined} danger>
+          {browser.current === 'chromium' && !browser.downloaded ? browser.download.progress !== null
+            ? <Text accessibilityLiveRegion="polite" style={styles.fetching}>{`Downloading… ${browser.download.progress}%`}</Text>
+            : <Button label={`Download, ${browser.megabytes} MB`} onPress={onDownloadBrowser} accessibilityLabel={`Download Chromium, ${browser.megabytes} MB`} /> : null}
+          <Segmented label="Browser" value={browser.current} options={browserChoices(browser)} onChange={chosen => setBrowser({...settings.browser, chosen})} />
+        </Row> : null}
         <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it.">
           <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
         </Row>
@@ -213,7 +227,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       : <SkillList skills={skills} onOpen={onSkill} />;
   } else if (opened) {
     body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
-      browserEnabled={settings.browser[opened.id]} onToggleBrowser={on => onSet({browser: {...settings.browser, [opened.id]: on}})}
+      browserEnabled={settings.browser[opened.id]} onToggleBrowser={on => setBrowser({...settings.browser, [opened.id]: on})}
       onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />;
   } else if (section === 'connections') {
     body = <>
@@ -284,6 +298,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         {body}
       </View>
     </ScrollView>
+    {downloading ? <ConfirmDialog title="Download Chromium?" body={`Agents browse web pages in Chromium, a ${browser.megabytes} MB download.`} confirm="Download"
+      onClose={() => setDownloading(null)} onConfirm={() => { onSet({browser: downloading}); onDownloadBrowser(); }} /> : null}
   </View>;
 });
 
@@ -389,9 +405,9 @@ function Group({children}: {children: ReactNode}) {
   return <View style={styles.group}>{children}</View>;
 }
 
-/** A setting: its name, a line on what it does, and its control at the right. */
-function Row({label, caption, lines, children, last, below}: {
-  label: string; caption?: string;
+/** A setting: its name, a line on what it does, and its control at the right. A `danger` caption says what went wrong. */
+function Row({label, caption, lines, children, last, below, danger}: {
+  label: string; caption?: string; danger?: boolean;
   /** How many lines the caption's longest wording takes: its room is kept, so a shorter one moves nothing. */
   lines?: number;
   children?: ReactNode; last?: boolean; below?: ReactNode;
@@ -401,7 +417,7 @@ function Row({label, caption, lines, children, last, below}: {
     <View style={styles.rowTop}>
       <View style={styles.rowCopy}>
         <Text style={styles.label}>{label}</Text>
-        {caption ? <Text style={[styles.caption, lines ? {minHeight: 17 * lines} : null]}>{caption}</Text> : null}
+        {caption ? <Text accessibilityRole={danger ? 'alert' : undefined} style={[styles.caption, lines ? {minHeight: 17 * lines} : null, danger && styles.captionDanger]}>{caption}</Text> : null}
       </View>
       {children}
     </View>
@@ -522,6 +538,8 @@ const useStyles = themed(colors => StyleSheet.create({
   rowCopy: {flex: 1, gap: 2},
   label: {fontSize: 14, color: colors.text},
   caption: {fontSize: 12.5, lineHeight: 17, color: colors.muted},
+  captionDanger: {color: colors.danger},
+  fetching: {fontSize: 13, color: colors.secondary, fontVariant: ['tabular-nums']},
   theme: {width: 230},
   dmRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
   dmName: {flex: 1, fontSize: 14, color: colors.text},

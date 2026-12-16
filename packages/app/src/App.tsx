@@ -725,6 +725,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             recording={recording}
             onRecord={onRecord}
             onSet={actions.setSettings}
+            browser={snapshot.browser}
+            onDownloadBrowser={actions.downloadBrowser}
             providers={providerActions}
             onEditProfile={onEditProfile}
             skills={skills}

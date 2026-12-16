@@ -2208,16 +2208,16 @@ pub async fn change(id: ProviderId, paths: &Paths, kind: ExtensionKind, action: 
     outcome(&said).map_err(|why| format!("{} could not do that: {why}", facts.name))
 }
 
-/// Command-line arguments that register Umbratic's managed Playwright MCP connector on CLIs without per-turn MCP flags.
-fn browser_add_arguments(id: ProviderId) -> Vec<String> {
-    let (command, args) = super::playwright_mcp_command();
+/// Command-line arguments that register Umbratic's managed Playwright MCP connector, started by `browser`, on CLIs
+/// without per-turn MCP flags.
+fn browser_add_arguments(id: ProviderId, (command, args): &super::McpCommand) -> Vec<String> {
     let mut out: Vec<String> = match id {
         ProviderId::Antigravity => vec!["mcp".into(), "add".into(), "-t".into(), "stdio".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
         ProviderId::Grok => vec!["mcp".into(), "add".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
         ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => return Vec::new(),
     };
-    out.push(command);
-    out.extend(args);
+    out.push(command.clone());
+    out.extend(args.iter().cloned());
     out
 }
 
@@ -2229,8 +2229,9 @@ fn browser_target(add: &[String]) -> String {
 
 /// Synchronizes Umbratic's managed Playwright MCP connector (`umbratic_browser`) for CLIs that lack per-turn MCP flags
 /// (Antigravity and Grok Build). Claude Code and Codex receive Playwright per-turn on their command lines and are
-/// untouched here. Returns `Ok(true)` when the CLI's connector list changed.
-pub async fn sync_browser(id: ProviderId, paths: &Paths, enabled: bool) -> Result<bool, String> {
+/// untouched here. `browser` starts the server; None takes it off. Returns `Ok(true)` when the CLI's connector list
+/// changed.
+pub async fn sync_browser(id: ProviderId, paths: &Paths, browser: Option<&super::McpCommand>) -> Result<bool, String> {
     if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
         return Ok(false);
     }
@@ -2238,10 +2239,10 @@ pub async fn sync_browser(id: ProviderId, paths: &Paths, enabled: bool) -> Resul
     let Some(program) = paths.find(facts.cli) else { return Ok(false) };
     let (list, _) = connectors(id, paths, &program).await;
     let existing = list.iter().find(|connector| connector.name == super::BROWSER_MCP_NAME);
-    if enabled {
-        let add = browser_add_arguments(id);
+    if let Some(browser) = browser {
+        let add = browser_add_arguments(id, browser);
         if let Some(connector) = existing {
-            // One registered with another command, as before Umbratic chose the browser, is registered again.
+            // One registered with another command, another browser or server version, is registered again.
             if connector.target != browser_target(&add) {
                 let said = say(paths, &program, &["mcp", "remove", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
                     .await
@@ -2345,6 +2346,7 @@ pub async fn sync_umbratic_mcp(id: ProviderId, paths: &Paths) -> Result<bool, St
 mod tests {
     use super::*;
     use serde_json::json;
+    use crate::model::Browser;
 
     /// The plugins in a list, as the list alone has them.
     fn read(listed: &Value) -> Vec<Plugin> {
@@ -2852,26 +2854,27 @@ mod tests {
 
     #[test]
     fn browser_add_arguments_for_antigravity_and_grok() {
-        let (command, args) = super::super::playwright_mcp_command();
-        let wanted: Vec<String> = std::iter::once(command).chain(args).collect();
-        let agy = browser_add_arguments(ProviderId::Antigravity);
+        let browser = super::super::browser_command(Browser::Chromium, std::path::Path::new("/cache/chrome-headless-shell"), false);
+        let wanted: Vec<String> = std::iter::once(browser.0.clone()).chain(browser.1.clone()).collect();
+        let agy = browser_add_arguments(ProviderId::Antigravity, &browser);
         assert_eq!(&agy[..6], ["mcp", "add", "-t", "stdio", super::super::BROWSER_MCP_NAME, "--"]);
         assert_eq!(agy[6..], wanted);
 
-        let grok = browser_add_arguments(ProviderId::Grok);
+        let grok = browser_add_arguments(ProviderId::Grok, &browser);
         assert_eq!(&grok[..4], ["mcp", "add", super::super::BROWSER_MCP_NAME, "--"]);
         assert_eq!(grok[4..], wanted);
 
-        // What the CLIs list for a registration is its command and arguments joined; an old one differs from it.
+        // What the CLIs list for a registration is its command and arguments joined; another browser's differs from it.
         let listed = |command: &str, args: Value| connectors_in(&json!({"mcpServers": {super::super::BROWSER_MCP_NAME: {"command": command, "args": args}}}))[0].target.clone();
         assert_eq!(listed(&wanted[0], json!(wanted[1..])), browser_target(&grok));
         assert_eq!(listed(&wanted[0], json!(wanted[1..])), browser_target(&agy));
-        let (chrome, chrome_args) = super::super::browser_command(super::super::Browser::Chrome, cfg!(windows));
-        let old = listed(&chrome, json!(chrome_args));
-        assert_eq!(old == browser_target(&grok), super::super::installed_browser() == super::super::Browser::Chrome);
+        let (chrome, chrome_args) = super::super::browser_command(Browser::Chrome, std::path::Path::new(""), false);
+        assert_ne!(listed(&chrome, json!(chrome_args)), browser_target(&grok));
+        // One registered with the server Umbratic ran before it was pinned to a version differs too.
+        assert_ne!(listed("npx", json!(["-y", "@playwright/mcp@latest", "--headless", "--isolated"])), browser_target(&grok));
 
-        assert!(browser_add_arguments(ProviderId::Claude).is_empty());
-        assert!(browser_add_arguments(ProviderId::Codex).is_empty());
+        assert!(browser_add_arguments(ProviderId::Claude, &browser).is_empty());
+        assert!(browser_add_arguments(ProviderId::Codex, &browser).is_empty());
     }
 
     #[test]

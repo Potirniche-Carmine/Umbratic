@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::model::{Access, Account, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
+use crate::model::{Access, Account, Browser, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
 
 pub mod extensions;
 
@@ -1179,20 +1179,10 @@ pub struct Did {
 /// manually-configured `playwright` connector.
 pub const BROWSER_MCP_NAME: &str = "umbratic_browser";
 
-/// The browser the Playwright MCP server drives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Browser {
-    /// Google Chrome, the server's own choice when it is told none.
-    Chrome,
-    /// Microsoft Edge, which Windows ships.
-    Edge,
-    /// Playwright's own Chromium, downloaded to its shared cache.
-    Playwright,
-}
-
-/// Which browser there is, looked for where Playwright looks (`_createChromiumChannel` in playwright-core's
-/// `coreBundle.js`): `os` is `std::env::consts::OS`, `env` reads a variable and `exists` says whether a file is there.
-fn browser_on(os: &str, env: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -> bool) -> Browser {
+/// Which of Google Chrome and Microsoft Edge there are, looked for where Playwright looks (`_createChromiumChannel` in
+/// playwright-core's `coreBundle.js`): `os` is `std::env::consts::OS`, `env` reads a variable and `exists` says whether
+/// a file is there.
+fn browsers_on(os: &str, env: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -> bool) -> Vec<Browser> {
     let (chrome, edge) = match os {
         "macos" => ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
         "windows" => ("\\Google\\Chrome\\Application\\chrome.exe", "\\Microsoft\\Edge\\Application\\msedge.exe"),
@@ -1209,40 +1199,92 @@ fn browser_on(os: &str, env: impl Fn(&str) -> Option<String>, exists: impl Fn(&s
         vec![String::new()]
     };
     let found = |suffix: &str| prefixes.iter().any(|prefix| exists(&format!("{prefix}{suffix}")));
-    if found(chrome) {
-        Browser::Chrome
-    } else if found(edge) {
-        Browser::Edge
-    } else {
-        Browser::Playwright
+    [(Browser::Chrome, chrome), (Browser::Edge, edge)].into_iter().filter(|(_, suffix)| found(suffix)).map(|(browser, _)| browser).collect()
+}
+
+/// Google Chrome and Microsoft Edge, those this computer has.
+pub fn installed_browsers() -> Vec<Browser> {
+    browsers_on(std::env::consts::OS, |name| std::env::var(name).ok(), |path| Path::new(path).is_file())
+}
+
+/// The browser agents use: the one `chosen` when it is there, else Google Chrome, else Microsoft Edge, else Chromium.
+/// `installed` is what `installed_browsers` says.
+pub fn browser_in_effect(chosen: Option<Browser>, installed: &[Browser]) -> Browser {
+    match chosen {
+        Some(Browser::Chromium) => Browser::Chromium,
+        Some(browser) if installed.contains(&browser) => browser,
+        _ => [Browser::Chrome, Browser::Edge].into_iter().find(|browser| installed.contains(browser)).unwrap_or(Browser::Chromium),
     }
 }
 
-/// The browser this computer has for the Playwright MCP server.
-pub fn installed_browser() -> Browser {
-    browser_on(std::env::consts::OS, |name| std::env::var(name).ok(), |path| Path::new(path).is_file())
+/// The one version of Microsoft's Playwright MCP server Umbratic runs, so the browser it needs stays the same.
+const PLAYWRIGHT_MCP: &str = "@playwright/mcp@0.0.87";
+
+/// Chromium's folder in Playwright's cache for `PLAYWRIGHT_MCP`: what its `install-browser --dry-run
+/// chromium-headless-shell` names. It is Chrome's headless shell: the server always runs headless, and the shell is
+/// half the size of the whole Chrome for Testing.
+const CHROMIUM_FOLDER: &str = "chromium_headless_shell-1259";
+
+/// About how many megabytes downloading Chromium takes on this computer.
+pub const CHROMIUM_MEGABYTES: u32 = if cfg!(windows) {
+    135
+} else if cfg!(target_os = "macos") {
+    if cfg!(target_arch = "aarch64") { 110 } else { 120 }
+} else {
+    140
+};
+
+/// Where Playwright keeps the browsers it downloads, as it decides (`registryDirectory` in playwright-core): the
+/// `PLAYWRIGHT_BROWSERS_PATH` folder, else its cache under the person's caches folder.
+fn playwright_browsers_on(os: &str, env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    let set = |name: &str| env(name).filter(|value| !value.is_empty());
+    if let Some(path) = set("PLAYWRIGHT_BROWSERS_PATH").filter(|path| path != "0") {
+        return PathBuf::from(path);
+    }
+    let home = || PathBuf::from(set(if os == "windows" { "USERPROFILE" } else { "HOME" }).unwrap_or_default());
+    let caches = match os {
+        "macos" => home().join("Library").join("Caches"),
+        "windows" => set("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home().join("AppData").join("Local")),
+        _ => set("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cache")),
+    };
+    caches.join("ms-playwright")
 }
 
-const PLAYWRIGHT_MCP: &str = "@playwright/mcp@latest";
+/// Where Playwright keeps the browsers it downloads on this computer.
+pub fn playwright_browsers() -> PathBuf {
+    playwright_browsers_on(std::env::consts::OS, |name| std::env::var(name).ok())
+}
+
+/// Chromium's program in `browsers`, once its download finished. Playwright marks a finished one with an
+/// `INSTALLATION_COMPLETE` file. A Mac may have either build, by the processor Node.js saw.
+pub fn chromium_in(browsers: &Path) -> Option<PathBuf> {
+    let folder = browsers.join(CHROMIUM_FOLDER);
+    let builds: &[(&str, &str)] = if cfg!(windows) {
+        &[("chrome-headless-shell-win64", "chrome-headless-shell.exe")]
+    } else if cfg!(target_os = "macos") {
+        &[("chrome-headless-shell-mac-arm64", "chrome-headless-shell"), ("chrome-headless-shell-mac-x64", "chrome-headless-shell")]
+    } else {
+        &[("chrome-headless-shell-linux64", "chrome-headless-shell"), ("chrome-headless-shell-linux-arm64", "chrome-headless-shell")]
+    };
+    if !folder.join("INSTALLATION_COMPLETE").is_file() {
+        return None;
+    }
+    builds.iter().map(|(build, program)| folder.join(build).join(program)).find(|program| program.is_file())
+}
+
+/// A command and its arguments.
+pub type McpCommand = (String, Vec<String>);
 
 /// The command and arguments that start Microsoft's Playwright MCP server with `browser`, in headless isolated mode
-/// so parallel workers do not collide on a shared browser profile or steal desktop focus. With Playwright's own
-/// browser it is one shell line that first installs the browser this very version of the server needs, saying
-/// nothing, so only the server speaks on stdout.
-fn browser_command(browser: Browser, windows: bool) -> (String, Vec<String>) {
+/// so parallel workers do not collide on a shared browser profile or steal desktop focus. Chromium is the program
+/// `chromium_in` found.
+fn browser_command(browser: Browser, chromium: &Path, windows: bool) -> McpCommand {
+    let chromium = chromium.display().to_string();
     let mut server = vec!["-y", PLAYWRIGHT_MCP, "--headless", "--isolated"];
     match browser {
         Browser::Chrome => {}
         Browser::Edge => server.extend(["--browser", "msedge"]),
-        Browser::Playwright => {
-            server.extend(["--browser", "chromium"]);
-            let server = server.join(" ");
-            return if windows {
-                ("cmd".to_owned(), vec!["/c".to_owned(), format!("npx -y {PLAYWRIGHT_MCP} install-browser chromium <NUL >NUL 2>&1 & npx {server}")])
-            } else {
-                ("sh".to_owned(), vec!["-c".to_owned(), format!("npx -y {PLAYWRIGHT_MCP} install-browser chromium </dev/null >/dev/null 2>&1; exec npx {server}")])
-            };
-        }
+        Browser::Chromium => server.extend(["--browser", "chromium", "--executable-path", &chromium]),
     }
     let server = server.into_iter().map(str::to_owned);
     if windows {
@@ -1252,27 +1294,70 @@ fn browser_command(browser: Browser, windows: bool) -> (String, Vec<String>) {
     }
 }
 
-/// The command and arguments that start the Playwright MCP server with the browser this computer has.
-pub fn playwright_mcp_command() -> (String, Vec<String>) {
-    browser_command(installed_browser(), cfg!(windows))
+/// The command that starts the Playwright MCP server with `browser`, or None while it cannot start: Chromium not
+/// downloaded into `browsers`. An agent is never handed browser tools that cannot start.
+pub fn playwright_mcp_command(browser: Browser, browsers: &Path) -> Option<McpCommand> {
+    match browser {
+        Browser::Chromium => chromium_in(browsers).map(|chromium| browser_command(browser, &chromium, cfg!(windows))),
+        Browser::Chrome | Browser::Edge => Some(browser_command(browser, Path::new(""), cfg!(windows))),
+    }
 }
 
-/// Downloads Playwright's own browser ahead of a first browser call when there is no Chrome or Edge, so that call
-/// is not left waiting on the download inside a CLI's MCP start-up time. Fails only into the log.
-pub async fn warm_playwright_browser(paths: &Paths) {
-    if cfg!(test) || installed_browser() != Browser::Playwright {
-        return;
-    }
-    let Some(npx) = paths.find("npx") else {
-        crate::log_warn!("browser", "npx was not found, so Playwright's browser was not installed ahead of use");
-        return;
+/// How far a line Playwright's installer prints says its download has got: "|■■■■    |  40% of 102.6 MiB".
+fn download_percent(line: &str) -> Option<u8> {
+    let (before, _) = line.split_once("% of ")?;
+    before.rsplit(|letter: char| !letter.is_ascii_digit()).next()?.parse().ok().filter(|percent| *percent <= 100)
+}
+
+/// Why a line Playwright's installer prints says it failed: "Error: Download failed: … URL: …".
+fn download_failure(line: &str) -> Option<String> {
+    let reason = line.trim().strip_prefix("Error: ")?;
+    Some(reason.split(" URL: ").next().unwrap_or(reason).trim_end_matches('.').to_owned())
+}
+
+/// Downloads Chromium into `browsers` with the installer of the very server version Umbratic runs, telling
+/// `progress` how far it has got, in percent. When it fails, the installer's own reason is why.
+pub async fn download_chromium(paths: &Paths, browsers: &Path, mut progress: impl FnMut(u8)) -> Result<(), String> {
+    let npx = paths.find("npx").ok_or_else(|| "Chromium could not be downloaded: Node.js is not installed on this computer.".to_owned())?;
+    let mut command = paths.command(&npx);
+    command.args(["-y", PLAYWRIGHT_MCP, "install-browser", "chromium-headless-shell"]).env("PLAYWRIGHT_BROWSERS_PATH", browsers);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|error| format!("Chromium could not be downloaded: {error}."))?;
+    let running = Running::of(&child);
+    let mut said = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+    let mut errors = BufReader::new(child.stderr.take().expect("stderr is piped")).lines();
+    let mut most = 0;
+    // How far it got is on stdout; why a try failed on stderr, and that it gave up on stdout.
+    let read = async {
+        let out = async {
+            let mut why = None;
+            while let Ok(Some(line)) = said.next_line().await {
+                // After Chromium comes FFmpeg, a far smaller download whose own count starts again from nothing.
+                if let Some(percent) = download_percent(&line).filter(|percent| *percent > most) {
+                    most = percent;
+                    progress(percent);
+                }
+                why = why.or_else(|| download_failure(&line));
+            }
+            why
+        };
+        let err = async {
+            let mut why = None;
+            while let Ok(Some(line)) = errors.next_line().await {
+                why = why.or_else(|| download_failure(&line));
+            }
+            why
+        };
+        let (out, err) = tokio::join!(out, err);
+        (child.wait().await, err.or(out))
     };
-    let install = paths.command(&npx).args(["-y", PLAYWRIGHT_MCP, "install-browser", "chromium"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    match tokio::time::timeout(Duration::from_secs(900), install).await {
-        Ok(Ok(status)) if status.success() => crate::log_info!("browser", "Playwright's browser is installed"),
-        Ok(Ok(status)) => crate::log_warn!("browser", "installing Playwright's browser ended with {status}"),
-        Ok(Err(error)) => crate::log_warn!("browser", "installing Playwright's browser could not start: {error}"),
-        Err(_) => crate::log_warn!("browser", "installing Playwright's browser took too long"),
+    let (status, why) = tokio::time::timeout(Duration::from_secs(1800), read).await.map_err(|_| "Chromium could not be downloaded: it took too long.".to_owned())?;
+    running.ended();
+    match status {
+        Ok(status) if status.success() && chromium_in(browsers).is_some() => Ok(()),
+        Ok(status) => Err(format!("Chromium could not be downloaded: {}.", why.unwrap_or_else(|| format!("the download ended with {status}")))),
+        Err(error) => Err(format!("Chromium could not be downloaded: {error}.")),
     }
 }
 
@@ -1306,17 +1391,10 @@ fn toml_escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Ensures the Playwright MCP config file exists inside Umbratic's own data folder (for Claude Code's `--mcp-config`)
-/// and returns its path. Nothing is ever written into a user's workspace folder.
-pub fn ensure_playwright_mcp_config(data_dir: &Path) -> Result<PathBuf, String> {
-    ensure_claude_mcp_config(data_dir, true, false)?
-        .ok_or_else(|| "Expected browser MCP configuration path.".to_owned())
-}
-
 /// Ensures a single Claude `--mcp-config` file exists inside Umbratic's data folder for the requested
 /// combination of Umbratic-managed MCP servers (browser and/or Direct-mode subagent bridge).
-pub fn ensure_claude_mcp_config(data_dir: &Path, browser: bool, umbratic: bool) -> Result<Option<PathBuf>, String> {
-    let filename = match (browser, umbratic) {
+pub fn ensure_claude_mcp_config(data_dir: &Path, browser: Option<&McpCommand>, umbratic: bool) -> Result<Option<PathBuf>, String> {
+    let filename = match (browser.is_some(), umbratic) {
         (false, false) => return Ok(None),
         (true, false) => "playwright-mcp.json",
         (false, true) => "umbratic-mcp.json",
@@ -1324,8 +1402,7 @@ pub fn ensure_claude_mcp_config(data_dir: &Path, browser: bool, umbratic: bool) 
     };
     let path = data_dir.join(filename);
     let mut servers = serde_json::Map::new();
-    if browser {
-        let (command, args) = playwright_mcp_command();
+    if let Some((command, args)) = browser {
         servers.insert(
             BROWSER_MCP_NAME.to_owned(),
             json!({
@@ -1375,8 +1452,9 @@ pub struct Turn<'a> {
     /// Build take it.
     pub system: Option<&'a str>,
     pub images: &'a [MessageImage],
-    /// Whether Playwright browser access is enabled for this turn's CLI.
-    pub browser: bool,
+    /// The command that starts the Playwright MCP server, when this turn's CLI has browser access and its browser
+    /// is ready.
+    pub browser: Option<&'a McpCommand>,
     /// Path to Umbratic's generated Claude `--mcp-config` inside `UMBRATIC_HOME` (browser and/or subagent bridge).
     pub browser_mcp_config: Option<&'a Path>,
     /// Ephemeral bridge credentials for a DM's agent or a channel's lead; `None` for everyone else.
@@ -1592,7 +1670,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if lead {
                 add(&["--allowedTools", &format!("mcp__{UMBRATIC_MCP_NAME}")]);
             }
-            if turn.browser || turn.bridge.is_some() {
+            if turn.browser.is_some() || turn.bridge.is_some() {
                 if let Some(config) = turn.browser_mcp_config.and_then(|path| path.to_str()) {
                     add(&["--mcp-config", config]);
                 }
@@ -1643,10 +1721,9 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                     add(&["--add-dir", dir]);
                 }
             }
-            if turn.browser {
-                let (command, args) = playwright_mcp_command();
+            if let Some((command, args)) = turn.browser {
                 let args_toml = args.iter().map(|arg| format!("\"{}\"", toml_escape(arg))).collect::<Vec<_>>().join(",");
-                let cmd_override = format!("mcp_servers.{BROWSER_MCP_NAME}.command=\"{}\"", toml_escape(&command));
+                let cmd_override = format!("mcp_servers.{BROWSER_MCP_NAME}.command=\"{}\"", toml_escape(command));
                 let args_override = format!("mcp_servers.{BROWSER_MCP_NAME}.args=[{args_toml}]");
                 add(&["-c", &cmd_override, "-c", &args_override]);
             }
@@ -3237,7 +3314,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
+            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -3360,7 +3437,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
+            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -3587,9 +3664,8 @@ fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>) -> Result<Option<St
         rules.push((if v1 { "task" } else { "subagent" }, "deny"));
     }
     let mut servers: Vec<(&str, Vec<String>, serde_json::Map<String, Value>)> = Vec::new();
-    if turn.browser {
-        let (command, args) = playwright_mcp_command();
-        servers.push((BROWSER_MCP_NAME, std::iter::once(command).chain(args).collect(), serde_json::Map::new()));
+    if let Some((command, args)) = turn.browser {
+        servers.push((BROWSER_MCP_NAME, std::iter::once(command).chain(args).cloned().collect(), serde_json::Map::new()));
     }
     let tools = format!("{UMBRATIC_MCP_NAME}_*");
     if let Some(bridge) = turn.bridge {
@@ -3705,7 +3781,7 @@ fn opencode_given(name: &str, input: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -4610,7 +4686,7 @@ mod tests {
             session,
             prompt: "Do it.",
             images: &[],
-            browser: false,
+            browser: None,
             browser_mcp_config: None,
             bridge: None,
             live: None,
@@ -4705,7 +4781,7 @@ mod tests {
             session,
             prompt: "Do it.",
             images: &[],
-            browser: false,
+            browser: None,
             browser_mcp_config: None,
             bridge: None,
             live: None,
@@ -4757,7 +4833,7 @@ mod tests {
             session: Some("s-1"),
             prompt: "Do it.",
             images: &[],
-            browser: false,
+            browser: None,
             browser_mcp_config: None,
             bridge: None,
             live: Some(&steering),
@@ -4842,16 +4918,16 @@ mod tests {
     }
 
     #[test]
-    fn browser_is_chosen_by_what_is_installed() {
+    fn installed_browsers_are_found_where_playwright_looks() {
         let mac_chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
         let mac_edge = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
         let none = |_: &str| None;
-        let on_mac = |files: &[&str]| browser_on("macos", none, |path| files.contains(&path));
-        assert_eq!(on_mac(&[mac_chrome, mac_edge]), Browser::Chrome);
-        assert_eq!(on_mac(&[mac_edge]), Browser::Edge);
-        assert_eq!(on_mac(&[]), Browser::Playwright);
-        assert_eq!(browser_on("linux", none, |path| path == "/opt/microsoft/msedge/msedge"), Browser::Edge);
-        assert_eq!(browser_on("linux", none, |path| path == "/opt/google/chrome/chrome"), Browser::Chrome);
+        let on_mac = |files: &[&str]| browsers_on("macos", none, |path| files.contains(&path));
+        assert_eq!(on_mac(&[mac_chrome, mac_edge]), [Browser::Chrome, Browser::Edge]);
+        assert_eq!(on_mac(&[mac_edge]), [Browser::Edge]);
+        assert_eq!(on_mac(&[]), []);
+        assert_eq!(browsers_on("linux", none, |path| path == "/opt/microsoft/msedge/msedge"), [Browser::Edge]);
+        assert_eq!(browsers_on("linux", none, |path| path == "/opt/google/chrome/chrome"), [Browser::Chrome]);
 
         let env = |name: &str| match name {
             "LOCALAPPDATA" => Some("C:\\Users\\a\\AppData\\Local".to_owned()),
@@ -4860,45 +4936,104 @@ mod tests {
             "HOMEDRIVE" => Some("D:".to_owned()),
             _ => None,
         };
-        let on_windows = |files: &[&str]| browser_on("windows", env, |path| files.contains(&path));
-        assert_eq!(on_windows(&["C:\\Users\\a\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe"]), Browser::Chrome);
-        assert_eq!(on_windows(&["D:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe"]), Browser::Chrome);
-        assert_eq!(on_windows(&["C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"]), Browser::Edge);
-        assert_eq!(on_windows(&[mac_chrome]), Browser::Playwright);
+        let on_windows = |files: &[&str]| browsers_on("windows", env, |path| files.contains(&path));
+        assert_eq!(on_windows(&["C:\\Users\\a\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe"]), [Browser::Chrome]);
+        assert_eq!(on_windows(&["D:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe"]), [Browser::Chrome]);
+        assert_eq!(on_windows(&["C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"]), [Browser::Edge]);
+        assert_eq!(on_windows(&[mac_chrome]), []);
+    }
+
+    #[test]
+    fn browser_in_effect_for_each_choice_and_what_is_installed() {
+        use Browser::{Chrome, Chromium, Edge};
+        let all: [&[Browser]; 4] = [&[Chrome, Edge], &[Chrome], &[Edge], &[]];
+        // Never chosen: Google Chrome if installed, else Microsoft Edge, else Chromium.
+        let unchosen = all.map(|installed| browser_in_effect(None, installed));
+        assert_eq!(unchosen, [Chrome, Chrome, Edge, Chromium]);
+        // Chromium is always there to choose: it is downloaded when it is not.
+        assert_eq!(all.map(|installed| browser_in_effect(Some(Chromium), installed)), [Chromium; 4]);
+        // A browser chosen and then removed from the computer gives way as if none was chosen.
+        assert_eq!(all.map(|installed| browser_in_effect(Some(Chrome), installed)), [Chrome, Chrome, Edge, Chromium]);
+        assert_eq!(all.map(|installed| browser_in_effect(Some(Edge), installed)), [Edge, Chrome, Edge, Chromium]);
+    }
+
+    #[test]
+    fn playwright_keeps_its_browsers_in_its_cache() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned());
+        assert_eq!(playwright_browsers_on("macos", env(&[("HOME", "/Users/a")])), Path::new("/Users/a/Library/Caches/ms-playwright"));
+        assert_eq!(playwright_browsers_on("linux", env(&[("HOME", "/home/a")])), Path::new("/home/a/.cache/ms-playwright"));
+        assert_eq!(playwright_browsers_on("linux", env(&[("HOME", "/home/a"), ("XDG_CACHE_HOME", "/c")])), Path::new("/c/ms-playwright"));
+        assert_eq!(playwright_browsers_on("windows", env(&[("LOCALAPPDATA", "C:\\Users\\a\\AppData\\Local")])), Path::new("C:\\Users\\a\\AppData\\Local").join("ms-playwright"));
+        assert_eq!(playwright_browsers_on("macos", env(&[("HOME", "/Users/a"), ("PLAYWRIGHT_BROWSERS_PATH", "/scratch")])), Path::new("/scratch"));
+        // "0" keeps them beside the package, which an `npx` package has none of: its cache is where they go.
+        assert_eq!(playwright_browsers_on("macos", env(&[("HOME", "/Users/a"), ("PLAYWRIGHT_BROWSERS_PATH", "0")])), Path::new("/Users/a/Library/Caches/ms-playwright"));
+    }
+
+    /// Lays out Chromium in `browsers` as Playwright's installer leaves it.
+    pub fn place_chromium(browsers: &Path) -> PathBuf {
+        let folder = browsers.join(CHROMIUM_FOLDER);
+        let build = if cfg!(windows) { "chrome-headless-shell-win64" } else if cfg!(target_os = "macos") { "chrome-headless-shell-mac-x64" } else { "chrome-headless-shell-linux64" };
+        let program = folder.join(build).join(if cfg!(windows) { "chrome-headless-shell.exe" } else { "chrome-headless-shell" });
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "").unwrap();
+        std::fs::write(folder.join("INSTALLATION_COMPLETE"), "").unwrap();
+        program
+    }
+
+    #[test]
+    fn chromium_is_downloaded_once_playwright_marked_it_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(chromium_in(dir.path()), None);
+        assert_eq!(playwright_mcp_command(Browser::Chromium, dir.path()), None);
+        let program = place_chromium(dir.path());
+        assert_eq!(chromium_in(dir.path()), Some(program.clone()));
+        // Half there, as a download that was stopped leaves it.
+        std::fs::remove_file(dir.path().join(CHROMIUM_FOLDER).join("INSTALLATION_COMPLETE")).unwrap();
+        assert_eq!(chromium_in(dir.path()), None);
+        // Google Chrome and Microsoft Edge need nothing downloaded.
+        assert!(playwright_mcp_command(Browser::Chrome, dir.path()).is_some());
+        assert!(playwright_mcp_command(Browser::Edge, dir.path()).is_some());
     }
 
     #[test]
     fn browser_command_for_each_browser() {
         let line = |browser, windows| {
-            let (command, args) = browser_command(browser, windows);
+            let (command, args) = browser_command(browser, Path::new("/cache/chromium_headless_shell-1259/chrome-headless-shell"), windows);
             std::iter::once(command).chain(args).collect::<Vec<_>>()
         };
-        assert_eq!(line(Browser::Chrome, false), ["npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated"]);
-        assert_eq!(line(Browser::Edge, false), ["npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated", "--browser", "msedge"]);
-        assert_eq!(line(Browser::Playwright, false), [
-            "sh",
-            "-c",
-            "npx -y @playwright/mcp@latest install-browser chromium </dev/null >/dev/null 2>&1; exec npx -y @playwright/mcp@latest --headless --isolated --browser chromium"
-        ]);
-        assert_eq!(line(Browser::Chrome, true), ["cmd", "/c", "npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated"]);
-        assert_eq!(line(Browser::Edge, true), ["cmd", "/c", "npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated", "--browser", "msedge"]);
-        assert_eq!(line(Browser::Playwright, true), [
-            "cmd",
-            "/c",
-            "npx -y @playwright/mcp@latest install-browser chromium <NUL >NUL 2>&1 & npx -y @playwright/mcp@latest --headless --isolated --browser chromium"
-        ]);
-        // The shell line is one argument with no quote or backslash, so it goes through JSON, TOML and argv whole.
-        let (_, args) = browser_command(Browser::Playwright, false);
-        assert!(!args[1].contains(['"', '\'', '\\']));
-        assert_eq!(toml_escape(&args[1]), args[1]);
+        let server = ["-y", "@playwright/mcp@0.0.87", "--headless", "--isolated"];
+        let shell = ["--browser", "chromium", "--executable-path", "/cache/chromium_headless_shell-1259/chrome-headless-shell"];
+        assert_eq!(line(Browser::Chrome, false), [&["npx"][..], &server].concat());
+        assert_eq!(line(Browser::Edge, false), [&["npx"][..], &server, &["--browser", "msedge"]].concat());
+        assert_eq!(line(Browser::Chromium, false), [&["npx"][..], &server, &shell].concat());
+        assert_eq!(line(Browser::Chrome, true), [&["cmd", "/c", "npx"][..], &server].concat());
+        assert_eq!(line(Browser::Edge, true), [&["cmd", "/c", "npx"][..], &server, &["--browser", "msedge"]].concat());
+        assert_eq!(line(Browser::Chromium, true), [&["cmd", "/c", "npx"][..], &server, &shell].concat());
+        // The installer that downloads Chromium is the very server version that runs it.
+        assert_eq!(PLAYWRIGHT_MCP, server[1]);
+    }
+
+    #[test]
+    fn download_progress_is_read_from_the_installer() {
+        assert_eq!(download_percent("|■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■                                                |  40% of 102.6 MiB"), Some(40));
+        assert_eq!(download_percent("|                                                                                |   0% of 1.4 MiB"), Some(0));
+        assert_eq!(download_percent("|■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■| 100% of 102.6 MiB"), Some(100));
+        assert_eq!(download_percent("Downloading Chrome Headless Shell 160.0.8195.19 (playwright chromium-headless-shell v1259) from https://cdn.playwright.dev/x.zip"), None);
+        assert_eq!(
+            download_failure("Error: Download failed: server closed connection. URL: https://cdn.playwright.dev/builds/cft/x.zip").as_deref(),
+            Some("Download failed: server closed connection")
+        );
+        assert_eq!(download_failure("    at IncomingMessage.emit (node:events:509:20)"), None);
     }
 
     #[test]
     fn browser_mcp_arguments_and_config() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = ensure_playwright_mcp_config(dir.path()).unwrap();
+        let browser = browser_command(Browser::Chromium, &dir.path().join("chrome-headless-shell"), false);
+        let cfg = ensure_claude_mcp_config(dir.path(), Some(&browser), false).unwrap().unwrap();
+        assert_eq!(cfg.file_name().unwrap(), "playwright-mcp.json");
         let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
-        let (expected_cmd, expected_args) = playwright_mcp_command();
+        let (expected_cmd, expected_args) = browser.clone();
         assert_eq!(parsed["mcpServers"][BROWSER_MCP_NAME]["command"], expected_cmd);
         assert_eq!(parsed["mcpServers"][BROWSER_MCP_NAME]["args"], json!(expected_args));
 
@@ -4914,7 +5049,7 @@ mod tests {
             session: Some("s-1"),
             prompt: "Browse.",
             images: &[],
-            browser: true,
+            browser: Some(&browser),
             browser_mcp_config: Some(&cfg),
             bridge: None,
             live: None,
@@ -4937,7 +5072,7 @@ mod tests {
             session: Some("t-1"),
             prompt: "Browse.",
             images: &[],
-            browser: true,
+            browser: Some(&browser),
             browser_mcp_config: None,
             bridge: None,
             live: None,
@@ -4949,7 +5084,7 @@ mod tests {
         .0;
         let codex_joined = codex.join(" ");
         assert!(codex_joined.contains(&format!("-c mcp_servers.{BROWSER_MCP_NAME}.command=\"{expected_cmd}\"")));
-        let args_toml = expected_args.iter().map(|arg| format!("\"{arg}\"")).collect::<Vec<_>>().join(",");
+        let args_toml = expected_args.iter().map(|arg| format!("\"{}\"", toml_escape(arg))).collect::<Vec<_>>().join(",");
         assert!(codex.contains(&format!("mcp_servers.{BROWSER_MCP_NAME}.args=[{args_toml}]")));
         assert!(codex_joined.find("mcp_servers.").unwrap() < codex_joined.find("resume t-1").unwrap());
     }
@@ -4957,9 +5092,9 @@ mod tests {
     #[test]
     fn direct_bridge_mcp_arguments_and_configs() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(ensure_claude_mcp_config(dir.path(), false, false).unwrap(), None);
+        assert_eq!(ensure_claude_mcp_config(dir.path(), None, false).unwrap(), None);
 
-        let bridge_only = ensure_claude_mcp_config(dir.path(), false, true).unwrap().unwrap();
+        let bridge_only = ensure_claude_mcp_config(dir.path(), None, true).unwrap().unwrap();
         assert_eq!(bridge_only.file_name().unwrap(), "umbratic-mcp.json");
         let raw_only = std::fs::read_to_string(&bridge_only).unwrap();
         assert!(!raw_only.contains(crate::mcp::ENV_TOKEN));
@@ -4968,7 +5103,8 @@ mod tests {
         assert!(parsed_only["mcpServers"].get(BROWSER_MCP_NAME).is_none());
         assert_eq!(parsed_only["mcpServers"][UMBRATIC_MCP_NAME]["args"], json!(["--mcp-bridge"]));
 
-        let both = ensure_claude_mcp_config(dir.path(), true, true).unwrap().unwrap();
+        let browser = browser_command(Browser::Chrome, Path::new(""), false);
+        let both = ensure_claude_mcp_config(dir.path(), Some(&browser), true).unwrap().unwrap();
         assert_eq!(both.file_name().unwrap(), "direct-mcp.json");
         let parsed_both: Value = serde_json::from_str(&std::fs::read_to_string(&both).unwrap()).unwrap();
         assert!(parsed_both["mcpServers"].get(BROWSER_MCP_NAME).is_some());
@@ -4987,7 +5123,7 @@ mod tests {
             session: Some("s-1"),
             prompt: "Coordinate.",
             images: &[],
-            browser: false,
+            browser: None,
             browser_mcp_config: Some(&bridge_only),
             bridge,
             live: None,
@@ -5012,7 +5148,7 @@ mod tests {
             session: Some("t-1"),
             prompt: "Coordinate.",
             images: &[],
-            browser: false,
+            browser: None,
             browser_mcp_config: None,
             bridge,
             live: None,
@@ -5052,7 +5188,7 @@ mod tests {
                 session: None,
                 prompt: "Coordinate.",
                 images: &[],
-                browser: false,
+                browser: None,
                 browser_mcp_config: None,
                 bridge,
                 live: None,
@@ -5103,7 +5239,7 @@ mod tests {
                 session: None,
                 prompt: "Do it.",
                 images: &[],
-                browser: false,
+                browser: None,
                 browser_mcp_config: None,
                 bridge: None,
                 live: None,
@@ -5184,7 +5320,7 @@ mod tests {
             session,
             prompt,
             images: &images,
-            browser: false,
+            browser: None,
             browser_mcp_config: None,
             bridge: None,
             live: None,
@@ -5336,7 +5472,7 @@ mod tests {
             session,
             prompt: "Do it.",
             images: &[],
-            browser: false,
+            browser: None,
             browser_mcp_config: None,
             bridge: None,
             live: None,
@@ -5377,7 +5513,8 @@ mod tests {
         // A lead: read-only, no sub-agents of its own, Umbratic's tools as a server of its own whose tools are allowed,
         // all in one object laid over the person's own.
         let binary = bridge_binary().unwrap();
-        let lead = Turn { bridge: Some(BridgeEnv { port: 43210, token: "t-1", lead: true }), teammates: true, browser: true, ..turn(Access::Read, None) };
+        let browser_line = browser_command(Browser::Edge, Path::new(""), false);
+        let lead = Turn { bridge: Some(BridgeEnv { port: 43210, token: "t-1", lead: true }), teammates: true, browser: Some(&browser_line), ..turn(Access::Read, None) };
         let own = r#"{"permissions":[{"action":"webfetch","resource":"*","effect":"deny"}],"mcp":{"servers":{"mine":{"type":"local","command":["mine"]}}}}"#;
         let v2 = config(&lead, false, Some(own)).unwrap();
         assert_eq!(
@@ -5398,7 +5535,7 @@ mod tests {
                 crate::mcp::ENV_PORT: "43210", crate::mcp::ENV_TOKEN: "t-1", crate::mcp::ENV_TOOLS: "lead"
             }})
         );
-        let (command, args) = playwright_mcp_command();
+        let (command, args) = browser_line.clone();
         let browser: Vec<String> = std::iter::once(command.clone()).chain(args).collect();
         assert_eq!(servers[BROWSER_MCP_NAME], json!({"type": "local", "command": browser, "environment": {}, "codemode": false}));
         let v1 = config(&lead, true, None).unwrap();

@@ -14,7 +14,7 @@ export type EngineProps = {url: string; key: string; theme?: Theme};
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
-  sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
+  sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [],
 };
 
@@ -191,7 +191,7 @@ function sameSettings(a: Settings, b: Settings): boolean {
   }
   const ab = a.browser, bb = b.browser;
   if (ab.claude !== bb.claude || ab.codex !== bb.codex
-    || ab.antigravity !== bb.antigravity || ab.grok !== bb.grok || ab.opencode !== bb.opencode) {
+    || ab.antigravity !== bb.antigravity || ab.grok !== bb.grok || ab.opencode !== bb.opencode || ab.chosen !== bb.chosen) {
     return false;
   }
   const ae = Object.keys(a.efforts), be = Object.keys(b.efforts);
@@ -800,6 +800,8 @@ export function useEngine(props: EngineProps | undefined) {
     /** Looks for the CLIs again; with `updates`, for their newest versions too. Ends when the engine has looked. */
     refreshProviders(updates?: boolean) { return call('providers.refresh', {updates}).then(accept, fail); },
     install(provider: ProviderId) { call('providers.install', {provider}).catch(fail); },
+    /** Downloads Chromium for Browser access; how it goes arrives in snapshots. */
+    downloadBrowser() { call('browser.download', {}).catch(fail); },
     update(provider: ProviderId) { call('providers.update', {provider}).catch(fail); },
     signIn(provider: ProviderId) { call('providers.signIn', {provider}).catch(fail); },
     signOut(provider: ProviderId) { call('providers.signOut', {provider}).catch(fail); },

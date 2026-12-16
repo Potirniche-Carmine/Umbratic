@@ -499,8 +499,20 @@ pub enum Theme {
     Dark,
 }
 
-/// Browser access through Playwright MCP, a switch for each CLI. Every CLI starts without it; the switch in
-/// Settings › General turns it on or off for all of them at once.
+/// A browser the Playwright MCP server drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Browser {
+    /// Chrome's headless shell, which Umbratic downloads into Playwright's cache once the person agrees.
+    Chromium,
+    /// Google Chrome, when it is installed.
+    Chrome,
+    /// Microsoft Edge, when it is installed.
+    Edge,
+}
+
+/// Browser access through Playwright MCP, a switch for each CLI, and the browser they all use. Every CLI starts
+/// without it; the switch in Settings › General turns it on or off for all of them at once.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BrowserSettings {
@@ -509,6 +521,9 @@ pub struct BrowserSettings {
     pub antigravity: bool,
     pub grok: bool,
     pub opencode: bool,
+    /// The browser the person chose. None, or one no longer installed: Google Chrome if installed, else Microsoft
+    /// Edge, else Chromium.
+    pub chosen: Option<Browser>,
 }
 
 impl BrowserSettings {
@@ -636,6 +651,31 @@ impl Default for Settings {
     }
 }
 
+/// Something Umbratic downloads for itself: how far a download that runs has got, and why the last one failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Download {
+    /// Percent done while it runs; None while none runs.
+    pub progress: Option<u8>,
+    /// Why the last one failed. Cleared when another starts.
+    pub error: Option<String>,
+}
+
+/// The browser agents use with Browser access, and Chromium's download.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserState {
+    /// The browser in effect: the one chosen when it is there, else Google Chrome, else Microsoft Edge, else Chromium.
+    pub current: Browser,
+    /// Google Chrome and Microsoft Edge, those installed on this computer.
+    pub installed: Vec<Browser>,
+    /// Chromium for this version of Umbratic is downloaded.
+    pub downloaded: bool,
+    pub download: Download,
+    /// About how many megabytes Chromium's download is.
+    pub megabytes: u32,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub providers: Vec<Provider>,
@@ -643,6 +683,8 @@ pub struct Snapshot {
     pub team: Team,
     pub current: Option<String>,
     pub settings: Settings,
+    /// The browser agents use with Browser access, and whether it is ready.
+    pub browser: BrowserState,
     pub drafts: BTreeMap<String, String>,
     /// The ids of the channels with images kept in their unsent draft. The images are read with `channels.draftImages`.
     #[serde(rename = "draftImages")]

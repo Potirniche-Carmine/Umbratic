@@ -1,4 +1,6 @@
-import type {BrowserSettings, ProviderId} from './protocol';
+import type {Browser, BrowserSettings, BrowserState, ProviderId} from './protocol';
+
+const CLIS: ProviderId[] = ['claude', 'codex', 'antigravity', 'grok', 'opencode'];
 
 export function parseCopyIgnored(raw: string): string[] {
   const seen = new Set<string>();
@@ -20,7 +22,7 @@ export function formatCopyIgnored(list: string[]): string {
  * Browser access for many CLIs at once: what the switch in Settings › General turns on or off. On, it is on for the
  * `installed` CLIs only (every CLI when not given); off, it is off for all of them.
  */
-export function everyBrowser(on: boolean, installed?: readonly ProviderId[]): BrowserSettings {
+export function everyBrowser(on: boolean, installed?: readonly ProviderId[]): Omit<BrowserSettings, 'chosen'> {
   const has = (id: ProviderId) => on && (!installed || installed.includes(id));
   return {claude: has('claude'), codex: has('codex'), antigravity: has('antigravity'), grok: has('grok'), opencode: has('opencode')};
 }
@@ -28,5 +30,24 @@ export function everyBrowser(on: boolean, installed?: readonly ProviderId[]): Br
 /** Whether any of the `installed` CLIs (any CLI when not given) has browser access: then the switch in Settings ›
  * General is on and lists them. */
 export function anyBrowser(browser: BrowserSettings, installed?: readonly ProviderId[]): boolean {
-  return (Object.keys(browser) as ProviderId[]).some(id => browser[id] && (!installed || installed.includes(id)));
+  return CLIS.some(id => browser[id] && (!installed || installed.includes(id)));
+}
+
+/** Each browser by the name it has on screen. */
+export const BROWSER_NAMES: Record<Browser, string> = {chromium: 'Chromium', chrome: 'Google Chrome', edge: 'Microsoft Edge'};
+
+/** What the Browser picker offers: Chromium always, which is downloaded when it is not, and Google Chrome and
+ * Microsoft Edge where they are installed. */
+export function browserChoices(state: BrowserState): {id: Browser; label: string}[] {
+  return (['chromium', 'chrome', 'edge'] as Browser[])
+    .filter(id => id === 'chromium' || state.installed.includes(id))
+    .map(id => ({id, label: BROWSER_NAMES[id]}));
+}
+
+/** Whether `next` Browser access, from `before`, has to download Chromium first: it turns access on for a CLI or
+ * chooses Chromium, and Chromium is then the browser in effect, not downloaded, and not downloading. */
+export function needsDownload(before: BrowserSettings, next: BrowserSettings, state: BrowserState): boolean {
+  const browser = next.chosen !== before.chosen && next.chosen ? next.chosen : state.current;
+  const asked = CLIS.some(id => next[id] && !before[id]) || (next.chosen !== before.chosen && anyBrowser(next));
+  return asked && browser === 'chromium' && !state.downloaded && state.download.progress === null;
 }

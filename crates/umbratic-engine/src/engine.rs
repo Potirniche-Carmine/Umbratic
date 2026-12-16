@@ -28,13 +28,13 @@ use crate::automations::{self, Schedule};
 use crate::finder;
 use crate::handoff;
 use crate::model::{
-    agents, Access, Activity, Agent, Author, Automation, Browse, BrowseEntry, BrowserSettings, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView, Found,
+    agents, Access, Activity, Agent, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView, Found,
     GitState,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
     Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, AUTOMATION, DEFAULT, LEAD,
     REVIEWER, USER,
 };
-use crate::providers::{self, extensions, strip_ansi, Heard, Paths, Steering, Turn, TurnUsage};
+use crate::providers::{self, extensions, strip_ansi, Heard, McpCommand, Paths, Steering, Turn, TurnUsage};
 use crate::skills;
 use crate::store::{random_id, Draft, SeatState, Store, StoredChannel, StoredTask};
 use crate::team;
@@ -243,8 +243,13 @@ pub struct Engine {
     observed_windows: Mutex<HashMap<(ProviderId, String), u64>>,
     /// One-shot compaction summary to prepend to the lead's next fresh session (used when a CLI compacts by handoff).
     handoffs: Mutex<HashMap<String, String>>,
-    /// Last synchronized Playwright MCP state for CLIs without per-turn MCP flags (Antigravity, Grok).
-    browser_synced: Mutex<HashMap<ProviderId, bool>>,
+    /// The Playwright MCP server last registered with a CLI without per-turn MCP flags (Antigravity, Grok), or None
+    /// when it was taken off.
+    browser_synced: Mutex<HashMap<ProviderId, Option<McpCommand>>>,
+    /// Where Playwright keeps the browsers it downloads: Chromium among them.
+    playwright_browsers: PathBuf,
+    /// Chromium's download.
+    chromium: Mutex<crate::model::Download>,
     /// Serializes Playwright MCP sync commands per CLI so rapid setting toggles apply in order.
     browser_sync_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Loopback MCP bridge port (`127.0.0.1`), started lazily on the first Direct-mode run.
@@ -416,6 +421,8 @@ struct Context {
     direct: bool,
     access: Access,
     browser: BrowserSettings,
+    /// The command that starts the browser agents use, or None when it is not ready: no CLI gets browser access then.
+    browser_command: Option<McpCommand>,
     copy_ignored: Vec<String>,
     want_worktrees: bool,
     channel_name: String,
@@ -423,6 +430,13 @@ struct Context {
     person: String,
     /// Ephemeral `(port, token)` for the MCP bridge of a DM's agent or a channel's lead, while it runs.
     bridge: Option<(u16, String)>,
+}
+
+impl Context {
+    /// The command that starts the browser for `id`'s agents: None without browser access, or before it is ready.
+    fn browser_for(&self, id: ProviderId) -> Option<&McpCommand> {
+        self.browser_command.as_ref().filter(|_| self.browser.active_for(id))
+    }
 }
 
 #[derive(Clone)]
@@ -595,6 +609,9 @@ impl Engine {
             observed_windows: Mutex::default(),
             handoffs: Mutex::default(),
             browser_synced: Mutex::default(),
+            // Tests keep their browsers in their own data folder, so nothing they do reaches the person's cache.
+            playwright_browsers: if cfg!(test) { data.join("ms-playwright") } else { providers::playwright_browsers() },
+            chromium: Mutex::default(),
             browser_sync_locks: Mutex::default(),
             bridge_port: tokio::sync::OnceCell::new(),
             bridge_grants: Mutex::default(),
@@ -611,11 +628,8 @@ impl Engine {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let paused = engine.clone();
             runtime.spawn(async move {
-                let paths = paused.ready().await;
+                paused.ready().await;
                 paused.wake_paused();
-                if paused.settings().is_ok_and(|settings| ProviderId::ALL.into_iter().any(|id| settings.browser.active_for(id))) {
-                    providers::warm_playwright_browser(paths).await;
-                }
             });
             runtime.spawn(Self::keep_time(Arc::downgrade(&engine)));
         }
@@ -1071,6 +1085,7 @@ impl Engine {
             channels,
             team,
             current,
+            browser: self.browser_state(&data.settings.browser),
             settings: (*data.settings).clone(),
             drafts,
             draft_images,
@@ -1090,20 +1105,80 @@ impl Engine {
         self.settings().map(|settings| settings.theme).unwrap_or_default()
     }
 
+    /// The browser agents use, and whether Chromium is downloaded.
+    fn browser_state(&self, settings: &BrowserSettings) -> BrowserState {
+        let installed = providers::installed_browsers();
+        BrowserState {
+            current: providers::browser_in_effect(settings.chosen, &installed),
+            installed,
+            downloaded: providers::chromium_in(&self.playwright_browsers).is_some(),
+            download: held(&self.chromium).clone(),
+            megabytes: providers::CHROMIUM_MEGABYTES,
+        }
+    }
+
+    /// The command that starts the browser agents use, or None while it is not ready: Chromium not downloaded.
+    fn browser_command(&self, settings: &BrowserSettings) -> Option<McpCommand> {
+        providers::playwright_mcp_command(providers::browser_in_effect(settings.chosen, &providers::installed_browsers()), &self.playwright_browsers)
+    }
+
+    /// Downloads Chromium, its progress and how it ended told in snapshots. One already under way goes on.
+    fn download_chromium(self: &Arc<Self>) {
+        {
+            let mut chromium = held(&self.chromium);
+            if chromium.progress.is_some() {
+                return;
+            }
+            *chromium = crate::model::Download { progress: Some(0), error: None };
+        }
+        self.changed();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let before = engine.settings().ok().map(|settings| engine.browser_command(&settings.browser));
+            let paths = engine.ready().await;
+            let ended = providers::download_chromium(paths, &engine.playwright_browsers, |percent| {
+                held(&engine.chromium).progress = Some(percent);
+                engine.changed();
+            })
+            .await;
+            if let Err(why) = &ended {
+                crate::log_warn!("browser", "{why}");
+            }
+            *held(&engine.chromium) = crate::model::Download { progress: None, error: ended.err() };
+            engine.changed();
+            if let (Some(before), Ok(settings)) = (before, engine.settings()) {
+                engine.sync_browsers((&settings.browser, before), &settings.browser);
+            }
+        });
+    }
+
+    /// Registers the browser again with Antigravity and Grok Build where what they should have differs from what they
+    /// had `before`, by its settings and the command then in effect: a switch, the browser chosen, or Chromium downloaded.
+    fn sync_browsers(self: &Arc<Self>, before: (&BrowserSettings, Option<McpCommand>), settings: &BrowserSettings) {
+        let now = self.browser_command(settings);
+        for id in [ProviderId::Antigravity, ProviderId::Grok] {
+            let want = now.clone().filter(|_| settings.active_for(id));
+            if want != before.1.clone().filter(|_| before.0.active_for(id)) {
+                let engine = self.clone();
+                tokio::spawn(async move { engine.sync_browser_provider(id, want).await });
+            }
+        }
+    }
+
     /// Synchronizes Playwright MCP for a CLI without per-turn MCP flags (Antigravity / Grok) in serialized order.
-    async fn sync_browser_provider(self: &Arc<Self>, id: ProviderId, enabled: bool) {
+    async fn sync_browser_provider(self: &Arc<Self>, id: ProviderId, want: Option<McpCommand>) {
         if !matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
             return;
         }
         let lock = held(&self.browser_sync_locks).entry(id).or_default().clone();
         let _guard = lock.lock().await;
-        if held(&self.browser_synced).get(&id).copied() == Some(enabled) {
+        if held(&self.browser_synced).get(&id) == Some(&want) {
             return;
         }
         let paths = self.ready().await;
-        match extensions::sync_browser(id, paths, enabled).await {
+        match extensions::sync_browser(id, paths, want.as_ref()).await {
             Ok(changed) => {
-                held(&self.browser_synced).insert(id, enabled);
+                held(&self.browser_synced).insert(id, want);
                 if changed {
                     let mut map = held(&self.extensions);
                     let kept = map.entry(id).or_default();
@@ -1114,6 +1189,14 @@ impl Engine {
             Err(_) => {
                 // Leave `browser_synced` unrecorded so the next turn retries once the CLI is ready.
             }
+        }
+    }
+
+    /// Before a turn of Antigravity or Grok Build: registers the browser it is to have, when it had another or none.
+    async fn sync_browser_for_turn(self: &Arc<Self>, id: ProviderId, browser: Option<&McpCommand>) {
+        let synced = held(&self.browser_synced).get(&id).cloned().flatten();
+        if matches!(id, ProviderId::Antigravity | ProviderId::Grok) && synced.as_ref() != browser {
+            self.sync_browser_provider(id, browser.cloned()).await;
         }
     }
 
@@ -1142,6 +1225,7 @@ impl Engine {
     /// Changes the settings the interface names and leaves the others as they are.
     fn set_settings(self: &Arc<Self>, changes: &Value) -> Answer<Settings> {
         let prev = self.settings()?;
+        let before = self.browser_command(&prev.browser);
         let mut merged = serde_json::to_value(&prev).map_err(|error| error.to_string())?;
         let (Some(kept), Some(changes)) = (merged.as_object_mut(), changes.as_object()) else {
             return Err("The request is missing the settings to change.".to_owned());
@@ -1163,20 +1247,11 @@ impl Engine {
         settings.check()?;
         self.store.set_settings(SETTINGS, &settings)?;
         self.emit("settings", &settings);
-        if settings.browser.active_for(ProviderId::Claude) {
-            let _ = providers::ensure_playwright_mcp_config(&self.data_dir);
+        if settings.browser.chosen != prev.browser.chosen {
+            // The browser in effect is in the snapshot.
+            self.changed();
         }
-        if ProviderId::ALL.into_iter().any(|id| settings.browser.active_for(id) && !prev.browser.active_for(id)) {
-            let engine = self.clone();
-            tokio::spawn(async move { providers::warm_playwright_browser(engine.ready().await).await });
-        }
-        for id in [ProviderId::Antigravity, ProviderId::Grok] {
-            let want = settings.browser.active_for(id);
-            if want != prev.browser.active_for(id) {
-                let engine = self.clone();
-                tokio::spawn(async move { engine.sync_browser_provider(id, want).await });
-            }
-        }
+        self.sync_browsers((&prev.browser, before), &settings.browser);
         Ok(settings)
     }
 
@@ -1391,6 +1466,10 @@ impl Engine {
                 let snap = self.snapshot()?;
                 self.emit("snapshot", &snap);
                 answer(snap)
+            }
+            "browser.download" => {
+                self.download_chromium();
+                Ok(Value::Null)
             }
             "providers.install" => self.tend(given(params, "provider")?, Busy::Installing).map(|()| Value::Null),
             "providers.update" => self.tend(given(params, "provider")?, Busy::Updating).map(|()| Value::Null),
@@ -2685,6 +2764,7 @@ impl Engine {
             team,
             access,
             browser: settings.browser.clone(),
+            browser_command: self.browser_command(&settings.browser),
             copy_ignored: settings.copy_ignored.clone(),
             channel_name: stored.name,
             person: team::user_handle(&settings.user_name),
@@ -3829,13 +3909,11 @@ impl Engine {
         let _turn = one_at_a_time.lock().await;
         let _working = Working::start(self, &context.channel_id, &agent.handle);
         let (effort, fast) = self.takes(agent);
-        let browser = context.browser.active_for(agent.provider);
-        let claude_mcp = if browser && agent.provider == ProviderId::Claude { providers::ensure_claude_mcp_config(&self.data_dir, true, false)? } else { None };
-        if matches!(agent.provider, ProviderId::Antigravity | ProviderId::Grok) && held(&self.browser_synced).get(&agent.provider).copied().unwrap_or(false) != browser {
-            self.sync_browser_provider(agent.provider, browser).await;
-        }
+        let browser = context.browser_for(agent.provider);
+        let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude { providers::ensure_claude_mcp_config(&self.data_dir, browser, false)? } else { None };
+        self.sync_browser_for_turn(agent.provider, browser).await;
         // A fresh session opens with a worker's or the reviewer's brief: it hears of the browser tools after it.
-        let briefed = session.is_none().then(|| team::with_browser(prompt.to_owned(), browser));
+        let briefed = session.is_none().then(|| team::with_browser(prompt.to_owned(), browser.is_some()));
         let prompt = briefed.as_deref().unwrap_or(prompt);
         let turn = Turn {
             provider: agent.provider,
@@ -4433,21 +4511,16 @@ impl Engine {
         // An answer told while the turn goes on (`Heard::Said`) is a message of its own: what is done next comes after it.
         let after = AtomicI64::new(self.store.newest(&context.channel_id)?);
         let after = &after;
-        let browser = context.browser.active_for(agent.provider);
+        let browser = context.browser_for(agent.provider);
         let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str(), lead: !context.direct });
         let browser_mcp_config = if agent.provider == ProviderId::Claude {
             providers::ensure_claude_mcp_config(&self.data_dir, browser, bridge_env.is_some())?
         } else {
             None
         };
-        if matches!(agent.provider, ProviderId::Antigravity | ProviderId::Grok) {
-            let synced = held(&self.browser_synced).get(&agent.provider).copied().unwrap_or(false);
-            if browser != synced {
-                self.sync_browser_provider(agent.provider, browser).await;
-            }
-            if bridge_env.is_some() {
-                self.sync_bridge_provider(agent.provider).await;
-            }
+        self.sync_browser_for_turn(agent.provider, browser).await;
+        if matches!(agent.provider, ProviderId::Antigravity | ProviderId::Grok) && bridge_env.is_some() {
+            self.sync_bridge_provider(agent.provider).await;
         }
         // A DM's agent hears which CLIs it can spawn subagents on; a channel's lead what its channel holds.
         let brief = if context.direct {
@@ -4462,7 +4535,7 @@ impl Engine {
             Some(handoff) => format!("{brief}\n\n{handoff}"),
             None => brief,
         };
-        let brief = team::with_browser(brief, browser);
+        let brief = team::with_browser(brief, browser.is_some());
         let brief = brief.as_str();
         // A channel's lead reads only: its workers write.
         let access = if context.direct { context.access } else { Access::Read };
@@ -5115,11 +5188,11 @@ impl Engine {
         // It works where the agent that started it does: in the folder itself.
         let cwd = &context.team_cwd;
         let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), spec.read_only);
-        let brief = team::with_browser(brief, context.browser.active_for(agent.provider));
+        let browser = context.browser_for(agent.provider);
+        let brief = team::with_browser(brief, browser.is_some());
         let full_prompt = format!("{brief}\n\n{}", spec.prompt);
-        let browser = context.browser.active_for(agent.provider);
-        let claude_mcp = if browser && agent.provider == ProviderId::Claude {
-            match providers::ensure_claude_mcp_config(&self.data_dir, true, false) {
+        let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude {
+            match providers::ensure_claude_mcp_config(&self.data_dir, browser, false) {
                 Ok(cfg) => cfg,
                 Err(error) => {
                     self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
@@ -5129,12 +5202,7 @@ impl Engine {
         } else {
             None
         };
-        if matches!(agent.provider, ProviderId::Antigravity | ProviderId::Grok) {
-            let synced = held(&self.browser_synced).get(&agent.provider).copied().unwrap_or(false);
-            if browser != synced {
-                self.sync_browser_provider(agent.provider, browser).await;
-            }
-        }
+        self.sync_browser_for_turn(agent.provider, browser).await;
 
         // Its first turn. Those after it differ only in the session they continue and what they are told.
         let first = Turn {
@@ -6683,26 +6751,58 @@ mod tests {
         engine.ready().await;
 
         let initial = engine.call("snapshot", &json!({})).await.unwrap();
-        assert_eq!(initial["settings"]["browser"], json!({"claude": false, "codex": false, "antigravity": false, "grok": false, "opencode": false}));
-        assert!(!data.join("playwright-mcp.json").exists());
+        assert_eq!(initial["settings"]["browser"], json!({"claude": false, "codex": false, "antigravity": false, "grok": false, "opencode": false, "chosen": null}));
 
-        // Turning it on for Claude Code writes playwright-mcp.json inside the data folder.
         let one = engine.call("settings.set", &json!({"browser": {"claude": true}})).await.unwrap();
-        assert_eq!(one["browser"], json!({"claude": true, "codex": false, "antigravity": false, "grok": false, "opencode": false}));
-        assert!(data.join("playwright-mcp.json").is_file());
+        assert_eq!(one["browser"], json!({"claude": true, "codex": false, "antigravity": false, "grok": false, "opencode": false, "chosen": null}));
 
-        // Each CLI's switch is its own: changing some leaves the others as they are.
-        let more = engine.call("settings.set", &json!({"browser": {"codex": true, "grok": true}})).await.unwrap();
-        assert_eq!(more["browser"], json!({"claude": true, "codex": true, "antigravity": false, "grok": true, "opencode": false}));
+        // Each CLI's switch is its own, and so is the browser chosen: changing some leaves the others as they are.
+        let more = engine.call("settings.set", &json!({"browser": {"codex": true, "opencode": true}})).await.unwrap();
+        assert_eq!(more["browser"], json!({"claude": true, "codex": true, "antigravity": false, "grok": false, "opencode": true, "chosen": null}));
+        let chosen = engine.call("settings.set", &json!({"browser": {"chosen": "chromium"}})).await.unwrap();
+        assert_eq!(chosen["browser"], json!({"claude": true, "codex": true, "antigravity": false, "grok": false, "opencode": true, "chosen": "chromium"}));
         let less = engine.call("settings.set", &json!({"browser": {"claude": false}})).await.unwrap();
-        assert_eq!(less["browser"], json!({"claude": false, "codex": true, "antigravity": false, "grok": true, "opencode": false}));
+        assert_eq!(less["browser"], json!({"claude": false, "codex": true, "antigravity": false, "grok": false, "opencode": true, "chosen": "chromium"}));
+        assert!(engine.call("settings.set", &json!({"browser": {"chosen": "firefox"}})).await.is_err());
 
-        // The switches are as they were left after Umbratic starts again.
+        // The switches and the browser are as they were left after Umbratic starts again.
         drop(engine);
         let engine = Engine::start(&data, false).unwrap();
         engine.ready().await;
         let restarted = engine.call("snapshot", &json!({})).await.unwrap();
-        assert_eq!(restarted["settings"]["browser"], json!({"claude": false, "codex": true, "antigravity": false, "grok": true, "opencode": false}));
+        assert_eq!(restarted["settings"]["browser"], json!({"claude": false, "codex": true, "antigravity": false, "grok": false, "opencode": true, "chosen": "chromium"}));
+        assert_eq!(restarted["browser"]["current"], "chromium");
+        assert_eq!(restarted["browser"]["downloaded"], false);
+        assert_eq!(restarted["browser"]["download"], json!({"progress": null, "error": null}));
+        assert_eq!(restarted["browser"]["megabytes"], crate::providers::CHROMIUM_MEGABYTES);
+    }
+
+    #[tokio::test]
+    async fn no_turn_gets_the_browser_before_chromium_is_downloaded() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let engine = Engine::start(&data, false).unwrap();
+        engine.ready().await;
+        engine.call("settings.set", &json!({"browser": {"claude": true, "codex": true, "chosen": "chromium"}})).await.unwrap();
+        let channel = engine.call("channels.create", &json!({"name": "Web"})).await.unwrap();
+        let stored = engine.store.channel(channel["id"].as_str().unwrap()).unwrap();
+        let context = |engine: &Engine| engine.context(stored.clone(), data.clone(), &engine.settings().unwrap(), "run".to_owned());
+
+        // Not downloaded: no CLI has the browser, so none is handed its tools or told of them.
+        let before = context(&engine);
+        assert_eq!(before.browser_for(ProviderId::Claude), None);
+        assert_eq!(before.browser_for(ProviderId::Codex), None);
+        assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["browser"]["downloaded"], false);
+        assert!(!data.join("playwright-mcp.json").exists());
+
+        // Downloaded: the CLIs with access have it, and it starts Chromium where it was downloaded.
+        let program = crate::providers::tests::place_chromium(&data.join("ms-playwright"));
+        let after = context(&engine);
+        let (_, args) = after.browser_for(ProviderId::Claude).unwrap();
+        assert!(args.windows(2).any(|pair| pair[0] == "--executable-path" && pair[1] == program.display().to_string()));
+        assert_eq!(after.browser_for(ProviderId::Codex), after.browser_for(ProviderId::Claude));
+        assert_eq!(after.browser_for(ProviderId::Grok), None);
+        assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["browser"]["downloaded"], true);
     }
 
     #[tokio::test]

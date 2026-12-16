@@ -1,7 +1,7 @@
 // The engine of the website's demo. The interface's `useEngine` takes this in place of `packages/app/src/engine.ts`
 // (`apps/web/build.mjs --demo` swaps it in): the same calls and events, answered in the page from the sample world in
 // `world.ts`, with each run played from a script. Nothing is stored and nothing goes over the network.
-import type {Activity, Agent, Automation, Channel, Events, Extensions, FileView, Found, ImageAttachment, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
+import type {Activity, Agent, Automation, Browser, BrowserState, Channel, Events, Extensions, FileView, Found, ImageAttachment, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
   Snapshot, SkillText, Step, Task, Team, TeamSetup, UmbraticSkill} from '../../../../packages/app/src/protocol';
 import {baseName, rank} from '../../../../packages/app/src/lookup';
 import {question} from '../../../../packages/app/src/runs';
@@ -91,8 +91,11 @@ export class Engine {
   /** The pictures of unsent drafts, by channel, as the page has them. */
   private draftImages: Record<string, ImageAttachment[]> = {};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
-    panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
+    panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
     copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], ...shown};
+  /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
+  private browsers: Browser[] = ['chrome'];
+  private chromium: Pick<BrowserState, 'downloaded' | 'download'> = {downloaded: false, download: {progress: null, error: null}};
   /** Umbratic's skills, by name, with when each was last saved. */
   private skills = new Map<string, SkillText & {updatedAt: number}>(SKILLS.map(skill => [skill.name, {...skill}]));
   /** The channels' automations. They run only when the visitor says Run now: the demo keeps no time. */
@@ -163,7 +166,29 @@ export class Engine {
 
   private snapshot(): Snapshot {
     return {providers: PROVIDERS, channels: this.channels.map(item => this.view(item)), team: this.team, current: this.current,
-      settings: {...this.settings}, drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
+      settings: {...this.settings}, browser: this.browser(), drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
+  }
+
+  private browser(): BrowserState {
+    const chosen = this.settings.browser.chosen;
+    const current: Browser = chosen === 'chromium' || (chosen && this.browsers.includes(chosen)) ? chosen
+      : (['chrome', 'edge'] as Browser[]).find(browser => this.browsers.includes(browser)) ?? 'chromium';
+    return {current, installed: [...this.browsers], ...this.chromium, download: {...this.chromium.download}, megabytes: 110};
+  }
+
+  /** A download that takes a few seconds, told in snapshots as the engine tells it. */
+  private download() {
+    if (this.chromium.download.progress !== null || this.chromium.downloaded) return;
+    this.chromium = {downloaded: false, download: {progress: 0, error: null}};
+    this.changed();
+    const step = () => {
+      if (this.closed) return;
+      const progress = (this.chromium.download.progress ?? 0) + 10;
+      this.chromium = progress > 100 ? {downloaded: true, download: {progress: null, error: null}} : {downloaded: false, download: {progress, error: null}};
+      this.changed();
+      if (progress <= 100) setTimeout(step, 350);
+    };
+    setTimeout(step, 350);
   }
 
   private find(id: string): Kept {
@@ -535,10 +560,13 @@ export class Engine {
       case 'providers.install': case 'providers.update': case 'providers.signIn': case 'providers.submitCode': case 'providers.signOut':
       case 'providers.limits': case 'providers.cancel': return null;
       case 'settings.set': {
+        const chosen = this.settings.browser.chosen;
         this.settings = {...this.settings, ...(params as Partial<Settings>)};
         this.emit('settings', {...this.settings});
+        if (this.settings.browser.chosen !== chosen) this.changed();
         return {...this.settings};
       }
+      case 'browser.download': this.download(); return null;
       case 'team.set': {
         this.team = teamOf(params as TeamSetup);
         this.changed();

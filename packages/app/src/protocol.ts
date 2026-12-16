@@ -325,13 +325,41 @@ export type Channel = {
 
 export type Theme = 'system' | 'light' | 'dark';
 
-/** Browser access through Playwright MCP: globally and for each CLI individually. */
+/** A browser the Playwright MCP server drives. Chromium is Chrome's headless shell, which Umbratic downloads once the
+ * person agrees; Google Chrome and Microsoft Edge are used when installed. */
+export type Browser = 'chromium' | 'chrome' | 'edge';
+
+/** Browser access through Playwright MCP: globally and for each CLI individually, and the browser they all use. */
 export type BrowserSettings = {
   claude: boolean;
   codex: boolean;
   antigravity: boolean;
   grok: boolean;
   opencode: boolean;
+  /** The browser the person chose. Null, or one no longer installed: Google Chrome if installed, else Microsoft
+   * Edge, else Chromium. */
+  chosen: Browser | null;
+};
+
+/** Something Umbratic downloads for itself: how far a download that runs has got, and why the last one failed. */
+export type Download = {
+  /** Percent done while it runs; null while none runs. */
+  progress: number | null;
+  /** Why the last one failed. Cleared when another starts. */
+  error: string | null;
+};
+
+/** The browser agents use with Browser access, and Chromium's download. */
+export type BrowserState = {
+  /** The browser in effect: the one chosen when it is there, else Google Chrome, else Microsoft Edge, else Chromium. */
+  current: Browser;
+  /** Google Chrome and Microsoft Edge, those installed on this computer. */
+  installed: Browser[];
+  /** Chromium for this version of Umbratic is downloaded. */
+  downloaded: boolean;
+  download: Download;
+  /** About how many megabytes Chromium's download is. */
+  megabytes: number;
 };
 
 /** What the person set in Settings. The engine keeps it with everything else. */
@@ -374,6 +402,8 @@ export type Snapshot = {
   /** The channel last opened, if it still exists. */
   current: string | null;
   settings: Settings;
+  /** The browser agents use with Browser access, and whether it is ready. */
+  browser: BrowserState;
   /** Saved unsent composer drafts keyed by channel id (only non-empty drafts). */
   drafts: Record<string, string>;
   /** Ids of channels with at least one saved unsent composer image; `channels.draftImages` gives the images. */
@@ -607,6 +637,9 @@ export type Methods = {
   'providers.plugins': {params: {provider: ProviderId; query: string; most: number}; result: Plugin[]};
   /** Makes one change with the CLI's own command, and answers with the lists as they are after it. */
   'providers.extend': {params: Extend; result: Extensions};
+  /** Downloads Chromium for Browser access. Progress arrives in snapshots (`browser.download`, then
+   * `browser.downloaded` or `browser.download.error`). */
+  'browser.download': {params: {}; result: null};
   /** Changes the settings named and keeps the others. */
   'settings.set': {params: Partial<Settings>; result: Settings};
   /** Keeps the team every channel has. A run at work goes on with the team it started with. */
