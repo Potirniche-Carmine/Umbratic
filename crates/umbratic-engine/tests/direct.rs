@@ -425,7 +425,10 @@ async fn a_dm_with_opencode(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     let config: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-config")).unwrap()).unwrap();
     let tools = &config["mcp"]["servers"]["umbratic"];
     assert_eq!((&tools["command"][1], &tools["codemode"], &tools["environment"]["UMBRATIC_BRIDGE_TOOLS"]), (&json!("--mcp-bridge"), &json!(false), &json!("dm")));
-    assert_eq!(config["permissions"], json!([{"action": "umbratic_*", "resource": "*", "effect": "allow"}]));
+    assert_eq!(
+        config["permissions"],
+        json!([{"action": "external_directory", "resource": "*", "effect": "deny"}, {"action": "umbratic_*", "resource": "*", "effect": "allow"}])
+    );
 
     ask(engine, "dms.setEffort", json!({"id": dm, "effort": "high", "fast": false})).await;
     let again = turn(engine, state, &dm, "Carry on with the analysis").await;
@@ -441,7 +444,7 @@ async fn a_dm_with_opencode(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     turn(engine, state, &dm, "Carry on with the analysis").await;
     assert_eq!(last_call(state, "opencode"), format!("opencode run --format json -m ollama/qwen3-coder --variant high -s {} --auto autoupdate=1", first.session));
     let config: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-config")).unwrap()).unwrap();
-    assert_eq!((&config["mcp"]["umbratic"]["enabled"], &config["permission"]["umbratic_*"]), (&json!(true), &json!("allow")));
+    assert_eq!((&config["mcp"]["umbratic"]["enabled"], &config["permission"]["umbratic_*"], &config["permission"]["external_directory"]), (&json!(true), &json!("allow"), &json!("deny")));
 
     // What it complained of reaches the chat without a terminal's colours.
     run_prompt(engine, &dm, "Break in colour").await;

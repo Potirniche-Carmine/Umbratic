@@ -121,6 +121,7 @@ mod tests {
             context_window: None,
             fast: false,
             default: default == Some(*id),
+            local: false,
         };
         ids.iter().map(model).collect()
     }

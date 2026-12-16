@@ -1,6 +1,6 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
-import type {Automation, Model, Provider, ProviderId, Seat, SkillText} from '../../../../packages/app/src/protocol';
+import type {Automation, LocalModel, LocalModels, Model, Provider, ProviderId, Seat, SkillText} from '../../../../packages/app/src/protocol';
 import {output, text, tool, under, type Changes, type Script} from './script';
 
 export const HOME = '/Users/you';
@@ -41,8 +41,25 @@ export const PROVIDERS: Provider[] = [
   {...provider('opencode', 'OpenCode', 'OpenCode', 'opencode', [
     model('opencode/big-pickle', 'opencode/big-pickle', efforts()),
     model('opencode/deepseek-v4.1-flash-free', 'opencode/deepseek-v4.1-flash-free', efforts()),
+    {...model('umbratic/qwen4-35b-a3b', 'Qwen4 35B A3B', efforts()), contextWindow: 131_072, local: true},
   ], []), freeOnly: true, signIn: 'opencode auth login', canSignIn: false, canSignOut: false, tellsLimits: false},
 ];
+
+const GIB = 2 ** 30;
+const local = (id: string, name: string, size: number, memory: number, ready: boolean): LocalModel => ({id, name, model: `umbratic/${id}`, size, memory: memory * GIB,
+  fits: memory * GIB <= 48 * GIB, context: 131_072, output: 16_384, state: ready ? 'ready' : 'absent', done: ready ? size : 0, total: size, step: null, error: null});
+
+/** The models that run on the made-up Mac: Splash is there, one model is downloaded, the others are not. */
+export const LOCAL: LocalModels = {
+  support: {engine: 'splash', supported: true, reason: null, memory: 48 * GIB},
+  engineReady: true,
+  engineSize: 142_486_895,
+  models: [
+    local('qwen4-35b-a3b', 'Qwen4 35B A3B', 35_974_913_368, 24, true),
+    local('qwen3.6-27b', 'Qwen3.6 27B', 20_666_062_280, 36, false),
+    local('qwen4-35b-a3b-uncensored', 'Qwen4 35B A3B Uncensored', 39_367_040_536, 24, false),
+  ],
+};
 
 /** The folders the folder browser shows, and the files in them that a chat names. */
 export const DISK: Record<string, string[]> = {

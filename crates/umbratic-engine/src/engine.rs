@@ -272,6 +272,8 @@ pub struct Engine {
     automations_changed: Arc<Notify>,
     /// One look at the automations at a time, so a run that is due fires once.
     firing: Mutex<()>,
+    /// The models that run on this computer (`local.rs`).
+    local: Arc<crate::local::Local>,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -623,7 +625,15 @@ impl Engine {
             clock,
             automations_changed: Arc::new(Notify::new()),
             firing: Mutex::new(()),
+            local: crate::local::Local::new(data.join("local"), crate::local::offered()),
         });
+        let told = Arc::downgrade(&engine);
+        engine.local.when_changed(move |ready_changed| {
+            if let Some(engine) = told.upgrade() {
+                engine.local_changed(ready_changed);
+            }
+        });
+        crate::local::share(engine.local.clone());
         // What was paused at a usage limit when Umbratic closed goes on at its time.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let paused = engine.clone();
@@ -1519,6 +1529,19 @@ impl Engine {
                 self.found(providers::detect(provider, paths).await);
                 Ok(Value::Null)
             }
+            "local.list" => answer(self.local.list()),
+            "local.download" => {
+                self.local.download(&given::<String>(params, "id")?)?;
+                answer(self.local.list())
+            }
+            "local.cancel" => {
+                self.local.cancel(&given::<String>(params, "id")?);
+                answer(self.local.list())
+            }
+            "local.remove" => {
+                self.local.remove(&given::<String>(params, "id")?).await?;
+                answer(self.local.list())
+            }
             "automations.list" => answer(self.store.automations()?),
             "automations.set" => answer(self.set_automation(params)?),
             "automations.remove" => {
@@ -2199,6 +2222,14 @@ impl Engine {
         }
         if changed {
             self.changed();
+        }
+    }
+
+    /// Tells the windows where the local models stand, and when one became ready or went, lists OpenCode's anew.
+    fn local_changed(&self, ready_changed: bool) {
+        self.emit("local", &self.local.list());
+        if ready_changed {
+            self.provider(ProviderId::OpenCode, crate::local::list_in);
         }
     }
 

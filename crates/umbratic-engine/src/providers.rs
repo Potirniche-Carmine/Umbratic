@@ -420,6 +420,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     let (models, free_only) = listed.unwrap_or_default();
     provider.models = models;
     provider.free_only = free_only;
+    crate::local::list_in(&mut provider);
     provider
 }
 
@@ -592,6 +593,7 @@ fn claude_models(said: &Value) -> Option<Vec<Model>> {
             context_window: None,
             fast: entry["supportsFastMode"].as_bool() == Some(true),
             default: false,
+            local: false,
         }
     };
     let default = entries.iter().position(|entry| entry["value"] == DEFAULT);
@@ -622,6 +624,7 @@ fn codex_models(catalog: &Value) -> Option<Vec<Model>> {
             context_window: entry["context_window"].as_u64().filter(|&n| n > 0),
             fast,
             default: false,
+            local: false,
         })
     };
     Some(listed.filter_map(model).collect())
@@ -755,7 +758,7 @@ fn grok_models(text: &str) -> Option<Vec<Model>> {
     Some(
         listed
             .into_iter()
-            .map(|(after, id)| Model { label: id.clone(), id, efforts: Vec::new(), context_window: None, fast: false, default: !after })
+            .map(|(after, id)| Model { label: id.clone(), id, efforts: Vec::new(), context_window: None, fast: false, default: !after, local: false })
             .collect(),
     )
 }
@@ -799,10 +802,10 @@ fn agy_models(text: &str) -> Vec<Model> {
                     existing.efforts.push(effort.to_owned());
                 }
             } else {
-                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()], context_window: None, fast: false, default: false });
+                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()], context_window: None, fast: false, default: false, local: false });
             }
         } else {
-            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new(), context_window: None, fast: false, default: false });
+            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new(), context_window: None, fast: false, default: false, local: false });
         }
     }
     for model in &mut models {
@@ -2995,10 +2998,83 @@ fn stop_group(id: u32) {
     stop_groups(&[id]);
 }
 
-/// Stops every CLI still running. Called as the engine exits.
+/// Stops every CLI still running, and the local models' programs (`Process`). Called as the engine exits.
 pub fn stop_all() {
     let ids = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     stop_groups(&ids);
+}
+
+/// A program `local.rs` runs for the local models: `curl`, `tar`, or a model's server. It starts with none of the
+/// person's environment but `env`, in a process group of its own, and is stopped with everything it started when it
+/// is dropped, or as the engine exits (`stop_all`).
+pub struct Process {
+    pub child: tokio::process::Child,
+    running: Running,
+}
+
+/// Starts one of the local models' programs (`Process`).
+pub fn start_process(program: &Path, arguments: &[OsString], env: &[(String, OsString)], folder: Option<&Path>, output: Stdio, errors: Stdio) -> std::io::Result<Process> {
+    let mut command = Command::new(program);
+    command.args(arguments).env_clear().envs(env.iter().map(|(key, value)| (key, value))).stdin(Stdio::null()).stdout(output).stderr(errors).kill_on_drop(true);
+    if let Some(folder) = folder {
+        command.current_dir(folder);
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let child = command.spawn()?;
+    let running = Running::of(&child);
+    Ok(Process { child, running })
+}
+
+impl Process {
+    pub fn id(&self) -> Option<u32> {
+        self.running.0
+    }
+
+    /// It ended by itself, and what it started with it: nothing is left to stop.
+    pub fn ended(mut self) {
+        self.running.forget();
+    }
+
+    /// Asks it to stop, as a terminal's Ctrl+C would, gives it `grace` to do so, then stops whatever is left of it.
+    pub async fn stop(mut self, grace: Duration) {
+        #[cfg(unix)]
+        if let Some(id) = self.running.0 {
+            // SAFETY: signals only the process group this program was started in.
+            unsafe {
+                libc::killpg(id as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = grace;
+        #[cfg(unix)]
+        let _ = tokio::time::timeout(grace, self.child.wait()).await;
+        // Dropped, it stops the rest of its group and its descendants.
+    }
+}
+
+/// The command line of a process of this computer, to tell whether one a previous run of the engine left behind is
+/// a server of its own. None when it is not running or cannot be asked.
+pub fn command_line(id: u32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let bin = if Path::new("/bin/ps").exists() { "/bin/ps" } else { "ps" };
+        let output = std::process::Command::new(bin).args(["-o", "command=", "-p", &id.to_string()]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (output.status.success() && !line.is_empty()).then_some(line)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+/// Stops a process another run of the engine started, with its group and everything it started.
+pub fn stop_left(id: u32) {
+    stop_group(id);
 }
 
 /// How often Grok Build sends a call again that was answered "too many requests": as often as any other failed call.
@@ -3145,13 +3221,25 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     if !turn.folder.is_dir() {
         return Err(format!("The folder {} is not there.", turn.folder.display()));
     }
+    // A model of this computer's is served for the turn, and kept running until it ends (`local.rs`).
+    let lease = match crate::local::named(turn.model).filter(|_| turn.provider == ProviderId::OpenCode) {
+        Some(id) => {
+            let local = crate::local::shared().ok_or("Local models are not set up.")?;
+            Some(local.lease(id, |note: &str| heard(Heard::Doing(note.to_owned()))).await?)
+        }
+        None => None,
+    };
     let (arguments, stdin_payload) = arguments(&turn)?;
     let mut command = turn_command(paths, &program, turn.provider);
     command.args(arguments).current_dir(turn.folder);
     if turn.provider == ProviderId::OpenCode {
         let own = std::env::var(OPENCODE_CONFIG_CONTENT).ok();
-        if let Some(config) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref())? {
+        if let Some(config) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref(), lease.as_ref())? {
             command.env(OPENCODE_CONFIG_CONTENT, config);
+        }
+        // On a local model OpenCode asks nothing of anyone: not even the list of models it would otherwise fetch.
+        if lease.is_some() {
+            command.env("OPENCODE_DISABLE_MODELS_FETCH", "1");
         }
     }
     if let Some(bridge) = turn.bridge {
@@ -3274,6 +3362,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     }
     let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
     running.ended();
+    drop(lease);
     let complaints = strip_ansi(&complaints.await.unwrap_or_default());
     crate::log_debug!(
         "providers",
@@ -3586,6 +3675,7 @@ fn opencode_model(id: &str, said: Option<&Value>) -> Model {
         context_window: said["limit"]["context"].as_u64().filter(|&window| window > 0),
         fast: false,
         default: false,
+        local: false,
     }
 }
 
@@ -3653,12 +3743,17 @@ fn opencode_arguments(turn: &Turn, v1: bool) -> Vec<String> {
 
 /// What an OpenCode turn is told in its configuration, laid over `own`, the person's own `OPENCODE_CONFIG_CONTENT`: a
 /// read-only turn may not edit or run commands, a lead with teammates starts no sub-agents of OpenCode's own, and
-/// Umbratic's tools and the browser are servers it runs, with Umbratic's allowed by name. OpenCode 2 and OpenCode 1
-/// write each in their own shape. None when there is nothing to tell.
-fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>) -> Result<Option<String>, String> {
+/// Umbratic's tools and the browser are servers it runs, with Umbratic's allowed by name. Only on Full access may it
+/// reach outside its folder: OpenCode would otherwise approve that by itself under `--auto`. A turn on a local model
+/// is told the model's server (`local.rs`). OpenCode 2 and OpenCode 1 write each in their own shape. None when there
+/// is nothing to tell.
+fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>, local: Option<&crate::local::Lease>) -> Result<Option<String>, String> {
     let mut rules: Vec<(&str, &str)> = Vec::new();
     if turn.access == Access::Read {
         rules.extend([("edit", "deny"), (if v1 { "bash" } else { "shell" }, "deny")]);
+    }
+    if turn.access != Access::Full {
+        rules.push(("external_directory", "deny"));
     }
     if turn.teammates {
         rules.push((if v1 { "task" } else { "subagent" }, "deny"));
@@ -3676,10 +3771,17 @@ fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>) -> Result<Option<St
         servers.push((UMBRATIC_MCP_NAME, vec![bridge_binary()?, "--mcp-bridge".to_owned()], environment));
         rules.push((&tools, "allow"));
     }
-    if rules.is_empty() && servers.is_empty() {
+    if rules.is_empty() && servers.is_empty() && local.is_none() {
         return Ok(None);
     }
     let mut config = own.and_then(|own| serde_json::from_str::<Value>(own).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if let Some(local) = local {
+        let providers = if v1 { "provider" } else { "providers" };
+        if !config[providers].is_object() {
+            config[providers] = json!({});
+        }
+        config[providers][crate::local::PROVIDER] = local.provider(v1);
+    }
     if v1 {
         if !config["permission"].is_object() {
             config["permission"] = match config["permission"].take() {
@@ -5446,8 +5548,8 @@ pub(crate) mod tests {
 
         // Catalog lookup prefers model-specific window, then default model's window, then provider fallback.
         let catalog = vec![
-            Model { id: "gpt-default".into(), label: "GPT".into(), efforts: vec![], context_window: Some(272_000), fast: false, default: false },
-            Model { id: "gpt-big".into(), label: "GPT Big".into(), efforts: vec![], context_window: Some(500_000), fast: false, default: false },
+            Model { id: "gpt-default".into(), label: "GPT".into(), efforts: vec![], context_window: Some(272_000), fast: false, default: false, local: false },
+            Model { id: "gpt-big".into(), label: "GPT Big".into(), efforts: vec![], context_window: Some(500_000), fast: false, default: false, local: false },
         ];
         assert_eq!(context_window_for(ProviderId::Codex, "gpt-big", &catalog), 500_000);
         assert_eq!(context_window_for(ProviderId::Codex, DEFAULT, &catalog), 272_000);
@@ -5498,17 +5600,25 @@ pub(crate) mod tests {
         assert_eq!(arguments(&turn(Access::Auto, None)).unwrap().1.as_deref(), Some("Do it."));
         assert_eq!(arguments(&pictured).unwrap().1.as_deref(), Some("See attached image(s)."));
 
-        // Auto and Full are told nothing more; Read is denied edits and commands.
-        let config = |turn: &Turn, v1, own: Option<&str>| opencode_config(turn, v1, own).unwrap().map(|text| serde_json::from_str::<Value>(&text).unwrap());
-        assert_eq!(config(&turn(Access::Auto, None), false, None), None);
+        // Full is told nothing more; Auto may not reach outside its folder; Read is denied edits and commands too.
+        let config = |turn: &Turn, v1, own: Option<&str>| opencode_config(turn, v1, own, None).unwrap().map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        assert_eq!(config(&turn(Access::Full, None), false, None), None);
+        assert_eq!(
+            config(&turn(Access::Auto, None), false, None),
+            Some(json!({"permissions": [{"action": "external_directory", "resource": "*", "effect": "deny"}], "mcp": {}}))
+        );
         assert_eq!(
             config(&turn(Access::Read, None), false, None),
             Some(json!({"permissions": [
                 {"action": "edit", "resource": "*", "effect": "deny"},
-                {"action": "shell", "resource": "*", "effect": "deny"}
+                {"action": "shell", "resource": "*", "effect": "deny"},
+                {"action": "external_directory", "resource": "*", "effect": "deny"}
             ], "mcp": {}}))
         );
-        assert_eq!(config(&turn(Access::Read, None), true, None), Some(json!({"permission": {"edit": "deny", "bash": "deny"}, "mcp": {}})));
+        assert_eq!(
+            config(&turn(Access::Read, None), true, None),
+            Some(json!({"permission": {"edit": "deny", "bash": "deny", "external_directory": "deny"}, "mcp": {}}))
+        );
 
         // A lead: read-only, no sub-agents of its own, Umbratic's tools as a server of its own whose tools are allowed,
         // all in one object laid over the person's own.
@@ -5523,6 +5633,7 @@ pub(crate) mod tests {
                 {"action": "webfetch", "resource": "*", "effect": "deny"},
                 {"action": "edit", "resource": "*", "effect": "deny"},
                 {"action": "shell", "resource": "*", "effect": "deny"},
+                {"action": "external_directory", "resource": "*", "effect": "deny"},
                 {"action": "subagent", "resource": "*", "effect": "deny"},
                 {"action": format!("{UMBRATIC_MCP_NAME}_*"), "resource": "*", "effect": "allow"}
             ])
@@ -5539,7 +5650,7 @@ pub(crate) mod tests {
         let browser: Vec<String> = std::iter::once(command.clone()).chain(args).collect();
         assert_eq!(servers[BROWSER_MCP_NAME], json!({"type": "local", "command": browser, "environment": {}, "codemode": false}));
         let v1 = config(&lead, true, None).unwrap();
-        assert_eq!(v1["permission"], json!({"edit": "deny", "bash": "deny", "task": "deny", format!("{UMBRATIC_MCP_NAME}_*"): "allow"}));
+        assert_eq!(v1["permission"], json!({"edit": "deny", "bash": "deny", "external_directory": "deny", "task": "deny", format!("{UMBRATIC_MCP_NAME}_*"): "allow"}));
         assert_eq!(v1["mcp"][UMBRATIC_MCP_NAME]["enabled"], true);
         assert_eq!(v1["mcp"][UMBRATIC_MCP_NAME]["timeout"], 3_600_000);
         assert_eq!(v1["mcp"][UMBRATIC_MCP_NAME]["environment"][crate::mcp::ENV_TOOLS], "lead");
@@ -5547,11 +5658,17 @@ pub(crate) mod tests {
         // A DM's agent writes as it likes, with its subagent tools; the token stays off the command line.
         let dm = Turn { bridge: Some(BridgeEnv { port: 1, token: "secret", lead: false }), ..turn(Access::Auto, None) };
         let said = config(&dm, false, Some("not json")).unwrap();
-        assert_eq!(said["permissions"], json!([{"action": format!("{UMBRATIC_MCP_NAME}_*"), "resource": "*", "effect": "allow"}]));
+        assert_eq!(
+            said["permissions"],
+            json!([
+                {"action": "external_directory", "resource": "*", "effect": "deny"},
+                {"action": format!("{UMBRATIC_MCP_NAME}_*"), "resource": "*", "effect": "allow"}
+            ])
+        );
         assert_eq!(said["mcp"]["servers"][UMBRATIC_MCP_NAME]["environment"][crate::mcp::ENV_TOOLS], "dm");
         assert!(!line(&dm, false).contains("secret"));
         // A person's own permission said in one word stays theirs, under Umbratic's.
-        assert_eq!(config(&turn(Access::Read, None), true, Some(r#"{"permission":"ask"}"#)).unwrap()["permission"], json!({"*": "ask", "edit": "deny", "bash": "deny"}));
+        assert_eq!(config(&turn(Access::Read, None), true, Some(r#"{"permission":"ask"}"#)).unwrap()["permission"], json!({"*": "ask", "edit": "deny", "bash": "deny", "external_directory": "deny"}));
     }
 
     /// The lines are the shapes in OpenCode's source and its research notes; none was captured from a real run.
@@ -5635,7 +5752,7 @@ pub(crate) mod tests {
         let listed = opencode_listed("anthropic/claude-sonnet-5-5\nopencode/big-pickle\nopenrouter/anthropic/claude-sonnet-5.5\n");
         let models: Vec<Model> = listed.iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();
         assert_eq!(models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["anthropic/claude-sonnet-5-5", "opencode/big-pickle", "openrouter/anthropic/claude-sonnet-5.5"]);
-        assert_eq!(models[2], Model { id: "openrouter/anthropic/claude-sonnet-5.5".into(), label: "openrouter/anthropic/claude-sonnet-5.5".into(), efforts: vec![], context_window: None, fast: false, default: false });
+        assert_eq!(models[2], Model { id: "openrouter/anthropic/claude-sonnet-5.5".into(), label: "openrouter/anthropic/claude-sonnet-5.5".into(), efforts: vec![], context_window: None, fast: false, default: false, local: false });
         // OpenCode 1's `--verbose` says each model's variants and context under it.
         let verbose = "opencode/big-pickle\n{\n  \"id\": \"big-pickle\",\n  \"limit\": {\n    \"context\": 200000,\n    \"output\": 32000\n  },\n  \"variants\": {}\n}\nanthropic/claude-sonnet-5-5\n{\n  \"id\": \"claude-sonnet-5-5\",\n  \"limit\": {\n    \"context\": 1000000\n  },\n  \"variants\": {\n    \"max\": {},\n    \"high\": {},\n    \"weird value\": {}\n  }\n}\n";
         let models: Vec<Model> = opencode_listed(verbose).iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();

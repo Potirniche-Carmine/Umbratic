@@ -8,6 +8,7 @@ pub mod engine;
 pub mod finder;
 pub mod handoff;
 pub mod link;
+pub mod local;
 pub mod logging;
 pub mod mcp;
 pub mod model;

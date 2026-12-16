@@ -5,7 +5,7 @@ import {Engine, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur} from './host';
 import {createNotifier} from './notify';
 import {keepNotes, tellNote} from './notes';
-import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, SkillText, Theme, UmbraticSkill} from './protocol';
+import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, SkillText, Theme, UmbraticSkill} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -745,6 +745,8 @@ export function useEngine(props: EngineProps | undefined) {
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
     onExtensions(heard: (listed: Extensions) => void): () => void { return engine ? engine.on('extensions', heard) : () => undefined; },
+    /** Calls `heard` with the local models whenever they change, and as a download goes. Returns what stops it. */
+    onLocal(heard: (local: LocalModels) => void): () => void { return engine ? engine.on('local', heard) : () => undefined; },
     /** Calls `heard` with each channel the engine changes, and with each snapshot. Returns what stops it. */
     onChannels(heard: () => void): () => void {
       if (!engine) return () => undefined;
@@ -811,6 +813,14 @@ export function useEngine(props: EngineProps | undefined) {
     askLimits(provider: ProviderId) { call('providers.limits', {provider}).catch(fail); },
     /** Stops an install, an update or a sign-in. */
     cancel(provider: ProviderId) { call('providers.cancel', {provider}).catch(fail); },
+    /** The models that run on this computer, and whether it can run them. */
+    localModels(): Promise<LocalModels> { return call('local.list', {}); },
+    /** Downloads a local model (and the engine, the first time). How it goes arrives through `onLocal`. */
+    downloadLocal(id: string) { return call('local.download', {id}).catch(cause => { fail(cause); throw cause; }); },
+    /** Stops a local model's download; the next goes on from what it fetched. */
+    cancelLocal(id: string) { return call('local.cancel', {id}).catch(cause => { fail(cause); throw cause; }); },
+    /** Removes a local model from this computer. */
+    removeLocal(id: string) { return call('local.remove', {id}).catch(cause => { fail(cause); throw cause; }); },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
     extensions(provider: ProviderId, refresh?: boolean) {
       return call('providers.extensions', refresh === undefined ? {provider} : {provider, refresh}).then(listed => {

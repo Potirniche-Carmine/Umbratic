@@ -53,6 +53,97 @@ pub struct Model {
     /// The CLI says this is its default model. False for every model of a CLI that does not say.
     #[serde(default)]
     pub default: bool,
+    /// A model that runs on this computer (`LocalModel`), listed among OpenCode's once it is downloaded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+}
+
+/// What serves the local models on this computer: Splash on a Mac with Apple silicon, llama.cpp on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalEngine {
+    Splash,
+    Llamacpp,
+}
+
+/// Where a local model stands on this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalState {
+    /// Not on this computer, or only part of it after a download that was stopped: `done` says how much.
+    Absent,
+    Downloading,
+    /// On this computer, and listed among OpenCode's models.
+    Ready,
+    /// Its last download failed: `error` says why. Downloading again goes on from what is on disk.
+    Failed,
+}
+
+/// What a download is doing now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalStep {
+    /// Fetching the program that serves the models (`LocalModels::engine_size`), once for all of them.
+    Engine,
+    /// Fetching the model's own files.
+    Model,
+    /// Checking what was fetched against its checksum, unpacking it, or setting the model up.
+    Checking,
+}
+
+/// Whether this computer can run local models at all.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSupport {
+    /// None on a computer that has no engine: neither a Mac with Apple silicon nor Windows.
+    pub engine: Option<LocalEngine>,
+    pub supported: bool,
+    /// Why not, in words for the person: "Local models need a Mac with Apple silicon.", "… macOS 26.4 or newer."
+    pub reason: Option<String>,
+    /// The memory of this computer, in bytes. 0 when it could not be told.
+    pub memory: u64,
+}
+
+/// One model this computer can run, as offered: the same few on every computer, each served by its engine.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModel {
+    /// "qwen4-35b-a3b".
+    pub id: String,
+    /// "Qwen4 35B A3B".
+    pub name: String,
+    /// Its id among OpenCode's models, which a seat or a direct message names: "umbratic/qwen4-35b-a3b".
+    pub model: String,
+    /// What it downloads, in bytes: its files, and for Splash its draft model, but not the engine.
+    pub size: u64,
+    /// The memory a computer needs for it, in bytes.
+    pub memory: u64,
+    /// Whether this computer has that memory.
+    pub fits: bool,
+    /// The context it is given, in tokens, and the most it writes in one answer.
+    pub context: u64,
+    pub output: u64,
+    pub state: LocalState,
+    /// Bytes on this computer, of `total`: while downloading, the engine's and the model's together; otherwise what a
+    /// stopped download left, which the next one goes on from.
+    pub done: u64,
+    pub total: u64,
+    /// What the download is doing now; None unless downloading.
+    pub step: Option<LocalStep>,
+    /// Why its last download failed.
+    pub error: Option<String>,
+}
+
+/// The local models and whether this computer can run them. Sent with `local.*` and as the `local` event.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModels {
+    pub support: LocalSupport,
+    /// Whether the engine is on this computer already; until it is, the first download fetches it first.
+    pub engine_ready: bool,
+    /// What the engine downloads, in bytes.
+    pub engine_size: u64,
+    pub models: Vec<LocalModel>,
 }
 
 /// The model of `models` a seat's `id` means: the one with that id, or else the one whose id has it as a word. A

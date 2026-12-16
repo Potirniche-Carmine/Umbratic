@@ -1,12 +1,12 @@
 // The engine of the website's demo. The interface's `useEngine` takes this in place of `packages/app/src/engine.ts`
 // (`apps/web/build.mjs --demo` swaps it in): the same calls and events, answered in the page from the sample world in
 // `world.ts`, with each run played from a script. Nothing is stored and nothing goes over the network.
-import type {Activity, Agent, Automation, Browser, BrowserState, Channel, Events, Extensions, FileView, Found, ImageAttachment, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
+import type {Activity, Agent, Automation, Browser, BrowserState, Channel, Events, Extensions, FileView, Found, ImageAttachment, LocalModels, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
   Snapshot, SkillText, Step, Task, Team, TeamSetup, UmbraticSkill} from '../../../../packages/app/src/protocol';
 import {baseName, rank} from '../../../../packages/app/src/lookup';
 import {question} from '../../../../packages/app/src/runs';
 import {beats, followUp, type Beat, type Changes, type Script} from './script';
-import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, place, PROVIDERS, receipt, SKILLS, type Start, weeklyUpdate} from './world';
+import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, LOCAL, place, PROVIDERS, receipt, SKILLS, type Start, weeklyUpdate} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -100,6 +100,9 @@ export class Engine {
   private skills = new Map<string, SkillText & {updatedAt: number}>(SKILLS.map(skill => [skill.name, {...skill}]));
   /** The channels' automations. They run only when the visitor says Run now: the demo keeps no time. */
   private automations: Automation[] = AUTOMATIONS.map(automation => ({...automation}));
+  private local: LocalModels = structuredClone(LOCAL);
+  /** The downloads under way, each advancing on a timer. */
+  private downloads = new Map<string, ReturnType<typeof setInterval>>();
   private ids = 0;
   private stepId = 0;
   private quiet = false;
@@ -140,6 +143,7 @@ export class Engine {
 
   close() {
     this.closed = true;
+    this.downloads.forEach(clearInterval);
     for (const channel of this.channels) channel.timers.forEach(clearTimeout);
   }
 
@@ -544,6 +548,38 @@ export class Engine {
     return this.add({id: this.id('dm'), kind: 'dm', name: 'New chat', folder, model: seat, worktree});
   }
 
+  /** A download that advances on its own: a few percent each half second, then checking, then ready. */
+  private downloadLocal(id: string) {
+    const model = this.local.models.find(item => item.id === id);
+    if (!model || model.state === 'ready' || this.downloads.has(id)) return;
+    Object.assign(model, {state: 'downloading', step: 'model', error: null, total: model.size});
+    this.downloads.set(id, setInterval(() => {
+      model.done = Math.min(model.total, model.done + Math.round(model.total * 0.04));
+      if (model.done >= model.total && model.step === 'model') model.step = 'checking';
+      else if (model.step === 'checking') {
+        clearInterval(this.downloads.get(id));
+        this.downloads.delete(id);
+        Object.assign(model, {state: 'ready', step: null});
+        this.listLocal();
+      }
+      this.emit('local', structuredClone(this.local));
+    }, 500));
+  }
+
+  private stopDownload(id: string) {
+    clearInterval(this.downloads.get(id));
+    this.downloads.delete(id);
+  }
+
+  /** The ready local models among OpenCode's, as the engine lists them. */
+  private listLocal() {
+    const opencode = providerOf('opencode');
+    const ready = this.local.models.filter(item => item.state === 'ready')
+      .map(item => ({id: item.model, label: item.name, efforts: [], contextWindow: item.context, fast: false, default: false, local: true}));
+    opencode.models = [...opencode.models.filter(item => !item.local), ...ready];
+    this.changed();
+  }
+
   private skillList(): UmbraticSkill[] {
     return [...this.skills.values()].sort((a, b) => a.name.localeCompare(b.name))
       .map(skill => ({name: skill.name, description: skill.description, updatedAt: skill.updatedAt}));
@@ -559,6 +595,29 @@ export class Engine {
       case 'providers.extend': throw new Error('Plugins and connectors are in the app, not the demo.');
       case 'providers.install': case 'providers.update': case 'providers.signIn': case 'providers.submitCode': case 'providers.signOut':
       case 'providers.limits': case 'providers.cancel': return null;
+      case 'local.list': return structuredClone(this.local);
+      case 'local.download': {
+        this.downloadLocal((params as Methods['local.download']['params']).id);
+        this.emit('local', structuredClone(this.local));
+        return structuredClone(this.local);
+      }
+      case 'local.cancel': {
+        const id = (params as Methods['local.cancel']['params']).id;
+        const model = this.local.models.find(item => item.id === id);
+        this.stopDownload(id);
+        if (model?.state === 'downloading') Object.assign(model, {state: 'absent', step: null});
+        this.emit('local', structuredClone(this.local));
+        return structuredClone(this.local);
+      }
+      case 'local.remove': {
+        const id = (params as Methods['local.remove']['params']).id;
+        const model = this.local.models.find(item => item.id === id);
+        this.stopDownload(id);
+        if (model) Object.assign(model, {state: 'absent', step: null, done: 0, error: null});
+        this.listLocal();
+        this.emit('local', structuredClone(this.local));
+        return structuredClone(this.local);
+      }
       case 'settings.set': {
         const chosen = this.settings.browser.chosen;
         this.settings = {...this.settings, ...(params as Partial<Settings>)};

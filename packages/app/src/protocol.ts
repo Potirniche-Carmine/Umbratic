@@ -26,7 +26,69 @@ export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok' | 'opencode
 /** Something a CLI can run. `efforts` are the reasoning efforts it takes, lowest first; empty when it has none to choose.
  * `fast`: it has a fast mode. `default`: the CLI says it is its default model; false for every model of a CLI that does
  * not say. */
-export type Model = {id: string; label: string; efforts: string[]; contextWindow?: number; fast: boolean; default: boolean};
+/** `local`: a model that runs on this computer (`LocalModel`), listed among OpenCode's once it is downloaded. */
+export type Model = {id: string; label: string; efforts: string[]; contextWindow?: number; fast: boolean; default: boolean; local?: boolean};
+
+/** What serves the local models on this computer: Splash on a Mac with Apple silicon, llama.cpp on Windows. */
+export type LocalEngine = 'splash' | 'llamacpp';
+
+/**
+ * Where a local model stands. `absent`: not on this computer, or only part of it after a download that was stopped
+ * (`done` says how much; downloading again goes on from it). `ready`: on this computer and listed among OpenCode's
+ * models. `failed`: its last download failed, `error` says why.
+ */
+export type LocalState = 'absent' | 'downloading' | 'ready' | 'failed';
+
+/** What a download is doing now: fetching the engine (once, for all models), the model's files, or checking and
+ * setting up what it fetched. */
+export type LocalStep = 'engine' | 'model' | 'checking';
+
+/** Whether this computer can run local models at all, and if not why, in words for the person. */
+export type LocalSupport = {
+  /** Null on a computer that has no engine: neither a Mac with Apple silicon nor Windows. */
+  engine: LocalEngine | null;
+  supported: boolean;
+  /** "Local models need a Mac with Apple silicon.", "… macOS 26.4 or newer; this Mac has macOS 26.2.", or too little memory. */
+  reason: string | null;
+  /** This computer's memory, in bytes; 0 when it could not be told. */
+  memory: number;
+};
+
+/** One model this computer can run: the same few on every computer, each served by its engine. */
+export type LocalModel = {
+  /** "qwen4-35b-a3b". */
+  id: string;
+  /** "Qwen4 35B A3B". */
+  name: string;
+  /** Its id among OpenCode's models, which a seat or a direct message names: "umbratic/qwen4-35b-a3b". */
+  model: string;
+  /** What it downloads, in bytes: its files, and for Splash its draft model, but not the engine. */
+  size: number;
+  /** The memory a computer needs for it, in bytes, and whether this one has it. A download is refused without. */
+  memory: number;
+  fits: boolean;
+  /** The context it is given, in tokens, and the most it writes in one answer. */
+  context: number;
+  output: number;
+  state: LocalState;
+  /** Bytes of `total` on this computer: while downloading, the engine's and the model's together. */
+  done: number;
+  total: number;
+  /** What the download is doing now; null unless downloading. */
+  step: LocalStep | null;
+  /** Why its last download failed. */
+  error: string | null;
+};
+
+/** The local models and whether this computer can run them. The `local` event sends it whenever it changes. */
+export type LocalModels = {
+  support: LocalSupport;
+  /** Whether the engine is on this computer already; until it is, the first download fetches it first. */
+  engineReady: boolean;
+  /** What the engine downloads, in bytes. */
+  engineSize: number;
+  models: LocalModel[];
+};
 
 /** One window of a CLI's usage limit, as the CLI itself reports it. */
 export type Limit = {
@@ -622,6 +684,16 @@ export type Methods = {
   'providers.limits': {params: {provider: ProviderId}; result: null};
   /** Stops what the engine is doing with a CLI: an install, an update, a sign-in or a sign-out. */
   'providers.cancel': {params: {provider: ProviderId}; result: null};
+  /** The local models and where each stands. */
+  'local.list': {params: {}; result: LocalModels};
+  /** Downloads a model, and the engine first if it is not here yet; the only time local models use the network. How
+   * it goes arrives as `local` events. Refused on a computer that cannot run it. Goes on from what an earlier
+   * download left. */
+  'local.download': {params: {id: string}; result: LocalModels};
+  /** Stops a download. What it fetched stays, and the next download goes on from it. */
+  'local.cancel': {params: {id: string}; result: LocalModels};
+  /** Removes a model from this computer, stopping its download or its server. Refused while a turn uses it. */
+  'local.remove': {params: {id: string}; result: LocalModels};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
    * and every five hours. With `refresh` (a manual refresh), or if the CLI has listed nothing yet, the CLI is asked
@@ -765,6 +837,8 @@ export type Events = {
   skills: UmbraticSkill[];
   /** Every automation as it is now, after one was made, changed, ran or removed. */
   automations: Automation[];
+  /** The local models, whenever one's state changes, and as a download goes, at most twice a second. */
+  local: LocalModels;
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};
