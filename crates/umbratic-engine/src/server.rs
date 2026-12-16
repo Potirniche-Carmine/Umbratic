@@ -84,10 +84,18 @@ async fn open(State(door): State<Door>, headers: HeaderMap, upgrade: WebSocketUp
 async fn talk(door: Door, socket: WebSocket) {
     let (mut out, mut incoming) = socket.split();
     let Ok(Some(Ok(Message::Text(opening)))) = tokio::time::timeout(OPENING, incoming.next()).await else { return };
-    let Some((reply, mut sealer, mut opener)) = door.key.accept(opening.as_str()) else { return };
+    let Some((reply, mut sealer, mut opener, binary)) = door.key.accept_mode(opening.as_str()) else { return };
     if out.send(Message::Text(reply.into())).await.is_err() {
         return;
     }
+
+    let seal_msg = |sealer: &mut crate::link::Sealer, payload: &str| -> Message {
+        if binary {
+            Message::Binary(sealer.seal_bytes(payload).into())
+        } else {
+            Message::Text(sealer.seal(payload).into())
+        }
+    };
 
     let engine = door.engine;
     // Events are for a window that has shown it holds the key: it starts hearing them with its first request.
@@ -112,17 +120,17 @@ async fn talk(door: Door, socket: WebSocket) {
                             continue;
                         }
                     }
-                    sealer.seal(&event.line)
+                    seal_msg(&mut sealer, &event.line)
                 }
                 // A window that fell behind gets told to ask for everything again.
                 Err(RecvError::Lagged(skipped)) => {
                     crate::log_warn!("server", "websocket client lagged behind by {skipped} event(s); sending resync");
                     let behind = json!({"event": "behind", "data": null}).to_string();
-                    sealer.seal(&behind)
+                    seal_msg(&mut sealer, &behind)
                 }
                 Err(RecvError::Closed) => break,
             },
-            Some(answer) = answers.recv() => sealer.seal(&answer),
+            Some(answer) = answers.recv() => seal_msg(&mut sealer, &answer),
             frame = incoming.next() => match frame {
                 Some(Ok(Message::Text(frame))) => {
                     // A frame that does not open was not sealed by the holder of the key: the conversation is over.
@@ -140,18 +148,42 @@ async fn talk(door: Door, socket: WebSocket) {
                         }
                         step_filter = Some(targets);
                         let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
-                        if out.send(Message::Text(sealer.seal(&reply).into())).await.is_err() {
+                        if out.send(seal_msg(&mut sealer, &reply)).await.is_err() {
                             break;
                         }
                         continue;
                     }
                     let (engine, answered) = (engine.clone(), answered.clone());
                     tokio::spawn(async move {
-                        let answer = match engine.call(request["method"].as_str().unwrap_or_default(), &request["params"]).await {
-                            Ok(result) => json!({"id": request["id"], "ok": true, "result": result}),
-                            Err(error) => json!({"id": request["id"], "ok": false, "error": error}),
-                        };
-                        let _ = answered.send(answer.to_string());
+                        let wire = engine.call_wire(&request["id"], request["method"].as_str().unwrap_or_default(), &request["params"]).await;
+                        let _ = answered.send(wire);
+                    });
+                    continue;
+                }
+                Some(Ok(Message::Binary(frame))) => {
+                    let Some(request) = opener.open_bytes(&frame) else { break };
+                    let request: Value = serde_json::from_slice(&request).unwrap_or_default();
+                    if events.is_none() {
+                        events = Some(engine.events());
+                        step_watch = Some(engine.register_step_watcher());
+                    }
+                    let method = request["method"].as_str().unwrap_or_default();
+                    if method == "steps.watch" {
+                        let targets = watched(&request["params"]["targets"]);
+                        if let Some(guard) = step_watch.as_mut() {
+                            guard.set(Some(&targets));
+                        }
+                        step_filter = Some(targets);
+                        let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
+                        if out.send(seal_msg(&mut sealer, &reply)).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let (engine, answered) = (engine.clone(), answered.clone());
+                    tokio::spawn(async move {
+                        let wire = engine.call_wire(&request["id"], request["method"].as_str().unwrap_or_default(), &request["params"]).await;
+                        let _ = answered.send(wire);
                     });
                     continue;
                 }
@@ -159,7 +191,7 @@ async fn talk(door: Door, socket: WebSocket) {
                 _ => break,
             },
         };
-        if out.send(Message::Text(sealed.into())).await.is_err() {
+        if out.send(sealed).await.is_err() {
             break;
         }
     }

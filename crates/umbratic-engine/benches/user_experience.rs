@@ -132,6 +132,19 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
             )
             .unwrap();
 
+        let mut ins_task = tx
+            .prepare(
+                "insert into tasks (channel_id, id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2, ?9, ?10, ?11)",
+            )
+            .unwrap();
+        let mut ins_auto = tx
+            .prepare(
+                "insert into automations (id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at)
+                 values (?1, ?2, ?3, 'Check status', '{\"kind\":\"daily\",\"time\":\"09:00\"}', '[]', ?4, null, 0, ?5)",
+            )
+            .unwrap();
+
         let base_ts: i64 = 1_750_000_000_000;
         let mut msg_counter = 0u64;
 
@@ -147,6 +160,46 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                     .execute(rusqlite::params![wid, format!("Channel {idx}"), folder, read_seq, base_ts + idx as i64, draft])
                     .unwrap();
                 ws_ids.push(wid.clone());
+
+                // 20 tasks per channel (1,000 total: mix of working/waiting/paused/done/failed)
+                for t in 1..=20 {
+                    let status = match t % 10 {
+                        0 => "working",
+                        1 => "waiting",
+                        2 => "paused",
+                        3 => "failed",
+                        _ => "done",
+                    };
+                    let created = base_ts + (t * 1_000) as i64;
+                    let updated = base_ts + (idx * 100 + t * 5_000) as i64;
+                    ins_task
+                        .execute(rusqlite::params![
+                            wid,
+                            t.to_string(),
+                            format!("worker-{}", (t % 3) + 1),
+                            format!("Refactor subsystem {t}"),
+                            status,
+                            t % 2 == 0,
+                            "Update storage queries and verify benchmarks pass.",
+                            &worker_author,
+                            (t * 16) as i64,
+                            created,
+                            updated
+                        ])
+                        .unwrap();
+                }
+                // 2 automations per channel (100 total)
+                for a in 0..2 {
+                    ins_auto
+                        .execute(rusqlite::params![
+                            format!("auto-{idx:03}-{a}"),
+                            wid,
+                            format!("Daily check {idx}-{a}"),
+                            base_ts + 86_400_000,
+                            base_ts + idx as i64
+                        ])
+                        .unwrap();
+                }
 
                 // 400 messages per channel = 50 runs × 8 messages (2 main, 6 internal)
                 for run in 0..50 {
@@ -495,6 +548,52 @@ fn bench_database() {
         open_lat.len()
     );
 
+    // 1g2. Board tasks query (1,000 tasks across 50 channels)
+    let cutoff = 1_750_000_000_000i64 - 7 * 24 * 60 * 60 * 1000;
+    let mut board_times = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let rows = store.board_tasks(cutoff, 200).unwrap();
+        board_times.push(t0.elapsed());
+        assert!(!rows.is_empty());
+    }
+    board_times.sort();
+    println!(
+        "  Board tasks query (p50/p95):         {:>10} / {:>10}",
+        fmt_us(percentile(&board_times, 0.5)),
+        fmt_us(percentile(&board_times, 0.95))
+    );
+
+    // 1g3. Last tool step per agent (`last_steps`)
+    let mut last_step_times = Vec::with_capacity(200);
+    for i in 0..200 {
+        let ws = &ws_ids[i % ws_ids.len()];
+        let t0 = Instant::now();
+        let last = store.last_steps(ws).unwrap();
+        last_step_times.push(t0.elapsed());
+        assert!(!last.is_empty());
+    }
+    last_step_times.sort();
+    println!(
+        "  Last tool steps per ch (p50/p95):    {:>10} / {:>10}",
+        fmt_us(percentile(&last_step_times, 0.5)),
+        fmt_us(percentile(&last_step_times, 0.95))
+    );
+
+    // 1g4. Prune old steps (`prune_steps` keeping latest 200 steps on 10 channels)
+    let mut prune_times = Vec::with_capacity(10);
+    for ws in &ws_ids[40..50] {
+        let t0 = Instant::now();
+        let _ = store.prune_steps(ws, None, 200).unwrap();
+        prune_times.push(t0.elapsed());
+    }
+    prune_times.sort();
+    println!(
+        "  Prune steps per channel (p50/p95):   {:>10} / {:>10}",
+        fmt_us(percentile(&prune_times, 0.5)),
+        fmt_us(percentile(&prune_times, 0.95))
+    );
+
     // 1i. Disk footprint before & after deleting half the channels
     let before_del_bytes = db_disk_bytes(&db_path);
     let del_start = Instant::now();
@@ -514,6 +613,169 @@ fn bench_database() {
         before_del_bytes as f64 / (1024.0 * 1024.0),
         after_del_bytes as f64 / (1024.0 * 1024.0)
     );
+}
+
+fn bench_engine_rpc() {
+    println!("\n=== 1B. ENGINE RPC END-TO-END (DB + STRUCT BUILD + WIRE JSON SERIALIZE) ===");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("umbratic.sqlite");
+        let ws_ids = seed_realistic_db(&db_path);
+        // Also seed 30 DMs to benchmark `dms.past`
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let base_ts = 1_750_000_000_000i64;
+            let tx = conn.unchecked_transaction().unwrap();
+            for d in 0..30 {
+                tx.execute(
+                    "insert into channels (id, kind, name, folder, model, read_seq, last_seq, created_at)
+                     values (?1, 'dm', ?2, ?3, ?4, 1, 1, ?5)",
+                    rusqlite::params![
+                        format!("dm-{d:03}"),
+                        format!("DM Chat {d}"),
+                        "/workspace/project-0",
+                        r#"{"provider":"claude","model":"opus","effort":"default","fast":false}"#,
+                        base_ts + d as i64
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let engine = umbratic_engine::engine::Engine::start(dir.path(), false).expect("start engine");
+        let empty = json!({});
+        // Warm provider resolution once (outside steady-state RPC timings)
+        let _ = engine.call("snapshot", &empty).await.unwrap();
+
+        // snapshot RPC + wire serialization (both legacy Value path and direct call_wire used by server.rs)
+        let mut snap_times = Vec::with_capacity(100);
+        let mut snap_wire_times = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let t0 = Instant::now();
+            let val = engine.call("snapshot", &empty).await.unwrap();
+            let wire = json!({"id": 1, "ok": true, "result": val}).to_string();
+            snap_times.push(t0.elapsed());
+            assert!(wire.len() > 1000);
+
+            let t1 = Instant::now();
+            let direct_wire = engine.call_wire(&json!(1), "snapshot", &empty).await;
+            snap_wire_times.push(t1.elapsed());
+            assert!(direct_wire.len() > 1000);
+        }
+        snap_times.sort();
+        snap_wire_times.sort();
+        println!(
+            "  RPC snapshot + wire JSON (p50/p95):  {:>10} / {:>10}",
+            fmt_us(percentile(&snap_times, 0.5)),
+            fmt_us(percentile(&snap_times, 0.95))
+        );
+        println!(
+            "  RPC snapshot call_wire (p50/p95):    {:>10} / {:>10}",
+            fmt_us(percentile(&snap_wire_times, 0.5)),
+            fmt_us(percentile(&snap_wire_times, 0.95))
+        );
+
+        // channels.open RPC + wire serialization (400 msgs full + warm afterSeq delta sync)
+        let mut open_times = Vec::with_capacity(50);
+        let mut open_wire_times = Vec::with_capacity(50);
+        let mut open_delta_times = Vec::with_capacity(50);
+        for ws in &ws_ids {
+            let params = json!({"id": ws});
+            let t0 = Instant::now();
+            let val = engine.call("channels.open", &params).await.unwrap();
+            let wire = json!({"id": 2, "ok": true, "result": val}).to_string();
+            open_times.push(t0.elapsed());
+            assert!(wire.len() > 50_000);
+
+            let t1 = Instant::now();
+            let direct_wire = engine.call_wire(&json!(2), "channels.open", &params).await;
+            open_wire_times.push(t1.elapsed());
+            assert!(direct_wire.len() > 50_000);
+
+            let delta_params = json!({"id": ws, "afterSeq": 400});
+            let t2 = Instant::now();
+            let delta_wire = engine.call_wire(&json!(2), "channels.open", &delta_params).await;
+            open_delta_times.push(t2.elapsed());
+            assert!(delta_wire.len() > 20);
+        }
+        open_times.sort();
+        open_wire_times.sort();
+        open_delta_times.sort();
+        println!(
+            "  RPC channels.open + wire (p50/p95):  {:>10} / {:>10}",
+            fmt_us(percentile(&open_times, 0.5)),
+            fmt_us(percentile(&open_times, 0.95))
+        );
+        println!(
+            "  RPC channels.open call_wire (p50/p95):{:>9} / {:>10}",
+            fmt_us(percentile(&open_wire_times, 0.5)),
+            fmt_us(percentile(&open_wire_times, 0.95))
+        );
+        println!(
+            "  RPC channels.open afterSeq (p50/p95): {:>9} / {:>10}",
+            fmt_us(percentile(&open_delta_times, 0.5)),
+            fmt_us(percentile(&open_delta_times, 0.95))
+        );
+
+        // board RPC + wire serialization
+        let mut board_times = Vec::with_capacity(100);
+        let mut board_wire_times = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let t0 = Instant::now();
+            let val = engine.call("board", &empty).await.unwrap();
+            let wire = json!({"id": 3, "ok": true, "result": val}).to_string();
+            board_times.push(t0.elapsed());
+            assert!(wire.len() > 1000);
+
+            let t1 = Instant::now();
+            let direct_wire = engine.call_wire(&json!(3), "board", &empty).await;
+            board_wire_times.push(t1.elapsed());
+            assert!(direct_wire.len() > 1000);
+        }
+        board_times.sort();
+        board_wire_times.sort();
+        println!(
+            "  RPC board + wire JSON (p50/p95):     {:>10} / {:>10}",
+            fmt_us(percentile(&board_times, 0.5)),
+            fmt_us(percentile(&board_times, 0.95))
+        );
+        println!(
+            "  RPC board call_wire (p50/p95):       {:>10} / {:>10}",
+            fmt_us(percentile(&board_wire_times, 0.5)),
+            fmt_us(percentile(&board_wire_times, 0.95))
+        );
+
+        // dms.past RPC + wire serialization
+        let dm_params = json!({"provider": "claude", "model": "opus"});
+        let mut dm_times = Vec::with_capacity(100);
+        let mut dm_wire_times = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let t0 = Instant::now();
+            let val = engine.call("dms.past", &dm_params).await.unwrap();
+            let wire = json!({"id": 4, "ok": true, "result": val}).to_string();
+            dm_times.push(t0.elapsed());
+            assert!(wire.len() > 100);
+
+            let t1 = Instant::now();
+            let direct_wire = engine.call_wire(&json!(4), "dms.past", &dm_params).await;
+            dm_wire_times.push(t1.elapsed());
+            assert!(direct_wire.len() > 100);
+        }
+        dm_times.sort();
+        dm_wire_times.sort();
+        println!(
+            "  RPC dms.past + wire JSON (p50/p95):  {:>10} / {:>10}",
+            fmt_us(percentile(&dm_times, 0.5)),
+            fmt_us(percentile(&dm_times, 0.95))
+        );
+        println!(
+            "  RPC dms.past call_wire (p50/p95):    {:>10} / {:>10}",
+            fmt_us(percentile(&dm_wire_times, 0.5)),
+            fmt_us(percentile(&dm_wire_times, 0.95))
+        );
+    });
 }
 
 fn bench_link() {
@@ -547,10 +809,24 @@ fn bench_link() {
     }
     let d_small = t0.elapsed();
     println!(
-        "  Seal 2,000 step frames:              {:>10} ({:>8}/frame, {:.1} MiB wire)",
+        "  Seal 2,000 step frames (hex):        {:>10} ({:>8}/frame, {:.1} MiB wire)",
         fmt_us(d_small),
         fmt_us(d_small / 2_000),
         total_bytes as f64 / (1024.0 * 1024.0)
+    );
+
+    let t0b = Instant::now();
+    let mut total_bin_bytes = 0usize;
+    for _ in 0..2_000 {
+        let sealed = sealer.seal_bytes(&small_step);
+        total_bin_bytes += sealed.len();
+    }
+    let d_small_bin = t0b.elapsed();
+    println!(
+        "  Seal 2,000 step frames (binary):     {:>10} ({:>8}/frame, {:.1} MiB wire)",
+        fmt_us(d_small_bin),
+        fmt_us(d_small_bin / 2_000),
+        total_bin_bytes as f64 / (1024.0 * 1024.0)
     );
 
     let large_payload = format!(r#"{{"id":1,"ok":true,"result":{{"messages":"{}"}}}}"#, "x".repeat(64 * 1024));
@@ -560,9 +836,20 @@ fn bench_link() {
     }
     let d_large = t1.elapsed();
     println!(
-        "  Seal 100 × 64 KiB open payloads:     {:>10} ({:>8}/frame)",
+        "  Seal 100 × 64 KiB payloads (hex):    {:>10} ({:>8}/frame)",
         fmt_us(d_large),
         fmt_us(d_large / 100)
+    );
+
+    let t1b = Instant::now();
+    for _ in 0..100 {
+        let _ = sealer.seal_bytes(&large_payload);
+    }
+    let d_large_bin = t1b.elapsed();
+    println!(
+        "  Seal 100 × 64 KiB payloads (binary): {:>10} ({:>8}/frame)",
+        fmt_us(d_large_bin),
+        fmt_us(d_large_bin / 100)
     );
 }
 
@@ -690,6 +977,7 @@ fn bench_cli_stream() {
 fn main() {
     println!("Umbratic User-Experience Benchmark Suite\n");
     bench_database();
+    bench_engine_rpc();
     bench_link();
     bench_cli_stream();
 }

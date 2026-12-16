@@ -78,6 +78,19 @@ const BOARD_KEEPS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// The most tasks the Board is sent that are not over, and the most that are.
 const BOARD_MOST: usize = 200;
 
+#[derive(Serialize)]
+struct OpenChannelResult {
+    messages: Vec<Message>,
+    activity: Vec<Activity>,
+    last: Vec<crate::model::Step>,
+    tasks: Vec<Task>,
+}
+
+#[derive(Serialize)]
+struct BoardResult {
+    tasks: Vec<Task>,
+}
+
 /// Lead context-window tracking held in memory per channel, tagged with the lead's provider and model so switching
 /// seats resets stale token counts cleanly.
 #[derive(Clone)]
@@ -505,10 +518,6 @@ impl Engine {
         std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
         only_mine(data);
         let store = Store::open(&data.join("umbratic.sqlite"))?;
-        let cleaned = store.cleanup_orphans();
-        if cleaned > 0 {
-            crate::log_debug!("engine", "removed {cleaned} orphaned attachment/worktree folder(s) on startup");
-        }
         let connected_providers: HashSet<ProviderId> = store
             .setting(CONNECTED_PROVIDERS)?
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -550,14 +559,27 @@ impl Engine {
             automations_changed: Arc::new(Notify::new()),
             firing: Mutex::new(()),
         });
-        // What was paused at a usage limit when Umbratic closed goes on at its time.
+        // What was paused at a usage limit when Umbratic closed goes on at its time, and orphan folder cleanup runs
+        // off the critical startup path so frame 1 is never delayed by filesystem scans.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let cleanup_engine = engine.clone();
+            runtime.spawn_blocking(move || {
+                let cleaned = cleanup_engine.store.cleanup_orphans();
+                if cleaned > 0 {
+                    crate::log_debug!("engine", "removed {cleaned} orphaned attachment/worktree folder(s) on startup");
+                }
+            });
             let paused = engine.clone();
             runtime.spawn(async move {
                 paused.ready().await;
                 paused.wake_paused();
             });
             runtime.spawn(Self::keep_time(Arc::downgrade(&engine)));
+        } else {
+            let cleaned = engine.store.cleanup_orphans();
+            if cleaned > 0 {
+                crate::log_debug!("engine", "removed {cleaned} orphaned attachment/worktree folder(s) on startup");
+            }
         }
         Ok(engine)
     }
@@ -762,9 +784,9 @@ impl Engine {
         self.emit_context(channel_id, &updated);
     }
 
-    /// The global team as the person set it on the members panel.
+    /// The global team as the person set it on the members panel (served from the warm snapshot cache when available).
     fn setup(&self) -> TeamSetup {
-        self.store.setting(TEAM).ok().flatten().and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default()
+        self.store.cached_team_setup(TEAM).map(|arc| (*arc).clone()).unwrap_or_default()
     }
 
     /// The global team as it works now, each seat on Auto marked as such.
@@ -793,29 +815,37 @@ impl Engine {
         }
     }
 
+    fn fallback_window_for(
+        provider: ProviderId,
+        model: &str,
+        providers: &[Provider],
+        observed_windows: &HashMap<(ProviderId, String), u64>,
+    ) -> u64 {
+        if !observed_windows.is_empty() {
+            if let Some(&w) = observed_windows.iter().find(|((p, m), _)| *p == provider && m == model).map(|(_, w)| w) {
+                return w;
+            }
+        }
+        let catalog = providers.iter().find(|known| known.id == provider).map(|known| known.models.as_slice()).unwrap_or_default();
+        providers::context_window_for(provider, model, catalog)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn build_channel(
+    fn build_channel_with_lead(
         stored: &StoredChannel,
         data: &crate::store::SnapshotData,
-        providers: &[Provider],
-        team: &Team,
+        lead: Option<(ProviderId, &str, u64)>,
         working: bool,
         handoffs: &HashMap<String, String>,
         contexts: &HashMap<String, KeptContext>,
-        observed_windows: &HashMap<(ProviderId, String), u64>,
     ) -> Channel {
-        let context = team.agents.first().map(|lead| {
-            let catalog = providers.iter().find(|known| known.id == lead.provider).map(|known| known.models.as_slice()).unwrap_or_default();
-            let fallback_window = observed_windows
-                .get(&(lead.provider, lead.model.clone()))
-                .copied()
-                .unwrap_or_else(|| providers::context_window_for(lead.provider, &lead.model, catalog));
+        let context = lead.map(|(lead_provider, lead_model, fallback_window)| {
             let has_session =
-                data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead.provider.as_str())) || handoffs.contains_key(&stored.id);
+                data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead_provider.as_str())) || handoffs.contains_key(&stored.id);
             if let Some(kept) = contexts.get(&stored.id) {
-                if kept.provider == lead.provider {
+                if kept.provider == lead_provider {
                     let mut usage = kept.usage.clone();
-                    if usage.window == 0 || kept.model != lead.model {
+                    if usage.window == 0 || kept.model != lead_model {
                         usage.window = fallback_window;
                     }
                     usage.has_session = has_session || usage.has_session;
@@ -859,11 +889,51 @@ impl Engine {
         let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
         let working = self.busy(id);
         let providers = held(&self.providers).clone();
-        let team = Self::team_of(stored, &self.setup(), &connected(&providers));
         let handoffs = held(&self.handoffs);
         let contexts = held(&self.contexts);
         let observed_windows = held(&self.observed_windows);
-        Ok(Self::build_channel(stored, &data, &providers, &team, working, &handoffs, &contexts, &observed_windows))
+        let dm_lead = stored.model.as_ref().filter(|_| stored.kind == ChannelKind::Dm);
+        let lead = match dm_lead {
+            Some(seat) => Some((seat.provider, seat.model.as_str(), Self::fallback_window_for(seat.provider, &seat.model, &providers, &observed_windows))),
+            None => {
+                let global = Self::global_team(&data.team_setup, &connected(&providers));
+                return Ok(Self::build_channel_with_lead(
+                    stored,
+                    &data,
+                    global.agents.first().map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows))),
+                    working,
+                    &handoffs,
+                    &contexts,
+                ));
+            }
+        };
+        Ok(Self::build_channel_with_lead(stored, &data, lead, working, &handoffs, &contexts))
+    }
+
+    fn dms_past_channels(&self, provider: ProviderId, model: &str) -> Answer<Vec<Channel>> {
+        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
+        let mut active: HashSet<String> = held(&self.runs).keys().cloned().collect();
+        active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
+        let providers = held(&self.providers).clone();
+        let handoffs = held(&self.handoffs);
+        let contexts = held(&self.contexts);
+        let observed_windows = held(&self.observed_windows);
+        let fallback_window = Self::fallback_window_for(provider, model, &providers, &observed_windows);
+        let mut past: Vec<&StoredChannel> = data
+            .channels
+            .iter()
+            .map(|c| c.as_ref())
+            .filter(|stored| Self::chats_with(stored, provider, model))
+            .collect();
+        past.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        let channels = past
+            .into_iter()
+            .map(|stored| {
+                let lead = Some((provider, model, fallback_window));
+                Self::build_channel_with_lead(stored, &data, lead, active.contains(&stored.id), &handoffs, &contexts)
+            })
+            .collect();
+        Ok(channels)
     }
 
     fn snapshot(&self) -> Answer<Snapshot> {
@@ -872,19 +942,33 @@ impl Engine {
         active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
-        let setup = self.setup();
-        let team = Self::global_team(&setup, &connected_list);
+        let team = Self::global_team(&data.team_setup, &connected_list);
         let handoffs = held(&self.handoffs);
         let contexts = held(&self.contexts);
         let observed_windows = held(&self.observed_windows);
-        let channels: Vec<Channel> = data
-            .channels
-            .iter()
-            .map(|stored| {
-                let own = Self::team_of(stored, &setup, &connected_list);
-                Self::build_channel(stored, &data, &providers, &own, active.contains(&stored.id), &handoffs, &contexts, &observed_windows)
-            })
-            .collect();
+        let global_lead = team
+            .agents
+            .first()
+            .map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
+        let mut channels = Vec::with_capacity(data.channels.len());
+        let mut dm_windows: Vec<(ProviderId, &str, u64)> = Vec::new();
+        for stored in &data.channels {
+            let lead = match stored.model.as_ref().filter(|_| stored.kind == ChannelKind::Dm) {
+                Some(seat) => {
+                    let window = match dm_windows.iter().find(|(p, m, _)| *p == seat.provider && *m == seat.model.as_str()) {
+                        Some(&(_, _, w)) => w,
+                        None => {
+                            let w = Self::fallback_window_for(seat.provider, &seat.model, &providers, &observed_windows);
+                            dm_windows.push((seat.provider, seat.model.as_str(), w));
+                            w
+                        }
+                    };
+                    Some((seat.provider, seat.model.as_str(), window))
+                }
+                None => global_lead,
+            };
+            channels.push(Self::build_channel_with_lead(stored, &data, lead, active.contains(&stored.id), &handoffs, &contexts));
+        }
         drop(observed_windows);
         drop(contexts);
         drop(handoffs);
@@ -899,7 +983,7 @@ impl Engine {
             channels,
             team,
             current,
-            settings: data.settings.clone(),
+            settings: (*data.settings).clone(),
             drafts,
             home: self.home.clone(),
             data: self.data_display.clone(),
@@ -1026,6 +1110,92 @@ impl Engine {
         }
     }
 
+    fn open_channel_result(&self, params: &Value) -> Answer<OpenChannelResult> {
+        let id: String = given(params, "id")?;
+        let include_last = params["includeLast"].as_bool() != Some(false);
+        let set_current = params["setCurrent"].as_bool() != Some(false);
+        let after_seq = params["afterSeq"].as_i64();
+        let opened = self.store.open_channel_since(&id, CURRENT, include_last, set_current, after_seq)?;
+        if opened.unread_cleared && self.paths.initialized() {
+            self.changed_channel(&id);
+        }
+        let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.channel_id == id).cloned().collect();
+        Ok(OpenChannelResult {
+            messages: opened.messages,
+            activity,
+            last: opened.last,
+            tasks: opened.tasks,
+        })
+    }
+
+    fn board_result(&self) -> Answer<BoardResult> {
+        let tasks: Vec<Task> = self.store.board_tasks(crate::store::now() - BOARD_KEEPS, BOARD_MOST)?.into_iter().map(|kept| kept.task).collect();
+        Ok(BoardResult { tasks })
+    }
+
+    /// Direct single-pass JSON wire encoder for WebSocket RPC responses (`server.rs`), bypassing intermediate
+    /// `serde_json::Value` DOM construction on hot read endpoints (`snapshot`, `channels.open`, `board`, `steps`, `dms.past`).
+    pub async fn call_wire(self: &Arc<Self>, id: &Value, method: &str, params: &Value) -> String {
+        #[derive(Serialize)]
+        struct WireOk<'a, T: Serialize> {
+            id: &'a Value,
+            ok: bool,
+            result: T,
+        }
+        #[derive(Serialize)]
+        struct WireErr<'a> {
+            id: &'a Value,
+            ok: bool,
+            error: String,
+        }
+        fn encode<T: Serialize>(id: &Value, res: Answer<T>) -> String {
+            match res {
+                Ok(result) => serde_json::to_string(&WireOk { id, ok: true, result }).unwrap_or_else(|e| {
+                    serde_json::to_string(&WireErr { id, ok: false, error: e.to_string() }).unwrap_or_default()
+                }),
+                Err(error) => serde_json::to_string(&WireErr { id, ok: false, error }).unwrap_or_default(),
+            }
+        }
+        match method {
+            "channels.open" => return encode(id, self.open_channel_result(params)),
+            "board" => return encode(id, self.board_result()),
+            "steps" => {
+                let res = (|| -> Answer<Vec<crate::model::Step>> {
+                    let limit = params["limit"].as_u64().map(|n| n as usize);
+                    let before_id = params["beforeId"].as_i64();
+                    self.store.steps_page(
+                        &given::<String>(params, "channelId")?,
+                        &given::<String>(params, "runId")?,
+                        &given::<String>(params, "handle")?,
+                        limit,
+                        before_id,
+                    )
+                })();
+                return encode(id, res);
+            }
+            "snapshot" => {
+                let _ = self.ready().await;
+                return encode(id, self.snapshot());
+            }
+            "dms.past" => {
+                let _ = self.ready().await;
+                let res = (|| -> Answer<Vec<Channel>> {
+                    let provider: ProviderId = given(params, "provider")?;
+                    let model: String = given(params, "model")?;
+                    self.dms_past_channels(provider, &model)
+                })();
+                return encode(id, res);
+            }
+            "automations.list" => {
+                let _ = self.ready().await;
+                return encode(id, self.store.automations());
+            }
+            "browse" => return encode(id, browse(params["path"].as_str(), params["files"].as_bool() == Some(true))),
+            _ => {}
+        }
+        encode(id, self.call(method, params).await)
+    }
+
     /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.
     pub async fn call(self: &Arc<Self>, method: &str, params: &Value) -> Answer {
         // Pure local reads do not touch CLI paths or provider status, so answer them without waiting on CLI detection.
@@ -1069,10 +1239,7 @@ impl Engine {
                 )?);
             }
             "steps.watch" => return Ok(Value::Null),
-            "board" => {
-                let tasks: Vec<Task> = self.store.board_tasks(crate::store::now() - BOARD_KEEPS, BOARD_MOST)?.into_iter().map(|kept| kept.task).collect();
-                return Ok(json!({"tasks": tasks}));
-            }
+            "board" => return answer(self.board_result()?),
             "skills.list" => return answer(skills::list(&self.skills_folder())),
             "skills.get" => return answer(skills::get(&self.skills_folder(), &given::<String>(params, "name")?)?),
             "skills.save" => {
@@ -1085,18 +1252,7 @@ impl Engine {
                 self.skills_changed();
                 return Ok(Value::Null);
             }
-            "channels.open" => {
-                let id: String = given(params, "id")?;
-                let include_last = params["includeLast"].as_bool() != Some(false);
-                let set_current = params["setCurrent"].as_bool() != Some(false);
-                let opened = self.store.open_channel(&id, CURRENT, include_last, set_current)?;
-                if opened.unread_cleared && self.paths.initialized() {
-                    self.changed_channel(&id);
-                }
-                let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.channel_id == id).cloned().collect();
-                let tasks: Vec<Task> = self.store.tasks(&id)?.into_iter().map(|kept| kept.task).collect();
-                return Ok(json!({"messages": opened.messages, "activity": activity, "last": opened.last, "tasks": tasks}));
-            }
+            "channels.open" => return answer(self.open_channel_result(params)?),
             "channels.setNotes" => {
                 let id: String = given(params, "id")?;
                 self.set_notes(&id, &given::<String>(params, "notes")?)?;
@@ -1240,11 +1396,7 @@ impl Engine {
             "dms.past" => {
                 let provider: ProviderId = given(params, "provider")?;
                 let model: String = given(params, "model")?;
-                let mut past: Vec<StoredChannel> =
-                    self.store.snapshot_data(SETTINGS, CURRENT)?.channels.iter().filter(|stored| Self::chats_with(stored, provider, &model)).cloned().collect();
-                past.sort_by_key(|stored| std::cmp::Reverse((stored.created_at, stored.id.clone())));
-                let channels: Vec<Channel> = past.iter().filter_map(|stored| self.single_channel(&stored.id).ok()).collect();
-                answer(channels)
+                answer(self.dms_past_channels(provider, &model)?)
             }
             "dms.setWorkspace" => {
                 let id: String = given(params, "id")?;
@@ -1635,7 +1787,7 @@ impl Engine {
                 if seat != kept {
                     self.store.set_channel_model(&stored.id, &seat)?;
                 }
-                stored.id
+                stored.id.clone()
             }
             None => {
                 let effort = match params["effort"].as_str() {
@@ -2073,10 +2225,10 @@ impl Engine {
         let brief = team::worker_brief(&kept.task.handle, &cwd.display().to_string(), kept.worktree.is_some(), kept.task.writes, &notes, &kept.task.request, &given);
         let thread: Vec<Message> = self
             .store
-            .messages(&context.channel_id)
+            .thread_messages(&context.channel_id, &kept.task.id)
             .unwrap_or_default()
             .into_iter()
-            .filter(|message| message.thread.as_deref() == Some(kept.task.id.as_str()) && !matches!(message.kind, MessageKind::Moved | MessageKind::Task))
+            .filter(|message| !matches!(message.kind, MessageKind::Moved | MessageKind::Task))
             .collect();
         let mut stat = None;
         if kept.task.writes {
@@ -2245,7 +2397,7 @@ impl Engine {
         };
         drop(runs);
         self.emit("message", &message);
-        self.changed();
+        self.changed_channel(channel_id);
         Ok(message)
     }
 

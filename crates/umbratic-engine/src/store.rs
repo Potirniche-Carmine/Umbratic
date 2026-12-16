@@ -1,30 +1,30 @@
 //! What Umbratic keeps between launches: channels and DMs, every message, what each agent did in its turns, and
 //! each agent's CLI session. One SQLite file in the data folder.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 
 use crate::model::{
     Automation, Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Seat, Settings, Step, StepKind, Task, TaskLanding,
-    TaskStatus,
-    Verdict, Waiting, LEAD,
+    TaskStatus, TeamSetup, Verdict, Waiting, LEAD,
 };
 use crate::providers::Did;
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 const MAX_SCHEMA_BACKUPS: usize = 3;
+const MAX_READERS: usize = 4;
 
 /// The tables of a fresh database. A database of an earlier schema is backed up and replaced by these.
 const SCHEMA: &str = "
 create table channels (id text primary key, kind text not null, name text not null, folder text, model text,
   worktree integer not null default 0, draft text, read_seq integer not null default 0, last_seq integer not null default 0,
-  unread_count integer not null default 0, replied_at integer, waiting text, branch text, base_branch text, base_commit text,
+  unread_count integer not null default 0, replied_at integer, waiting text, question text, branch text, base_branch text, base_commit text,
   landing text, session_boundary_seq integer not null default 0, notes text not null default '', paused_until integer,
   paused_by text, paused_items text, created_at integer not null);
 create table messages (id text primary key, channel_id text not null references channels(id) on delete cascade,
@@ -32,11 +32,15 @@ create table messages (id text primary key, channel_id text not null references 
   main integer not null, body text not null, verdict text, author text, at integer not null, images text, thread text);
 create index messages_by_channel on messages (channel_id, seq);
 create index messages_main on messages (channel_id, seq, sender) where main = 1;
+create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;
 create table tasks (channel_id text not null references channels(id) on delete cascade, id text not null,
   handle text not null, title text not null, status text not null, writes integer not null, request text not null,
   author text not null, replies integer not null default 0, root_seq integer not null default 0, session text,
   worktree text, base text, reviews integer not null default 0, land_from text, land_to text, landing text,
   resumes_at integer, seat text, skills text, created_at integer not null, updated_at integer not null, primary key (channel_id, id));
+create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');
+create index tasks_board_done on tasks (updated_at desc) where status in ('done', 'failed', 'stopped');
+create index tasks_by_status on tasks (status) where status in ('working', 'paused');
 create table sessions (channel_id text not null references channels(id) on delete cascade, handle text not null,
   provider text not null, session text not null, model text not null default '', roster text,
   primary key (channel_id, handle, provider));
@@ -45,11 +49,14 @@ create table steps (id integer primary key, channel_id text not null references 
   run_id text not null, handle text not null, after_seq integer not null, kind text not null, body text not null,
   detail text, at integer not null, call_id text, within_call text);
 create index steps_by_agent on steps (channel_id, run_id, handle, id);
+create index steps_by_channel_id on steps (channel_id, id);
+create index steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';
 create table worktree_seats (channel_id text not null references channels(id) on delete cascade, handle text not null,
   state text not null, last_commit text, primary key (channel_id, handle));
 create table automations (id text primary key, channel_id text not null references channels(id) on delete cascade,
   title text not null, prompt text not null, schedule text not null, skills text not null, next_run integer not null,
   last_run integer, paused integer not null default 0, created_at integer not null);
+create index automations_by_channel on automations (channel_id);
 create table settings (key text primary key, value text not null);
 ";
 
@@ -58,6 +65,20 @@ create table settings (key text primary key, value text not null);
 const MIGRATE_19_TO_20: &str = "
 alter table steps add column call_id text;
 alter table steps add column within_call text;
+";
+
+/// Brings a v20 database to v21 in place: denormalizes `channels.question` so channel listing never runs a correlated
+/// subquery on `messages`, and adds covering/partial indexes for Board, last tool steps, step pruning, thread queries,
+/// and FK cascades.
+const MIGRATE_20_TO_21: &str = "
+alter table channels add column question text;
+create index if not exists messages_by_thread on messages (channel_id, thread, seq) where thread is not null;
+create index if not exists tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');
+create index if not exists tasks_board_done on tasks (updated_at desc) where status in ('done', 'failed', 'stopped');
+create index if not exists tasks_by_status on tasks (status) where status in ('working', 'paused');
+create index if not exists steps_by_channel_id on steps (channel_id, id);
+create index if not exists steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';
+create index if not exists automations_by_channel on automations (channel_id);
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,14 +103,159 @@ impl SeatState {
     }
 }
 
+/// One pending `add_step` request waiting in the synchronous group-commit queue.
+struct PendingStep {
+    channel_id: String,
+    run_id: String,
+    handle: String,
+    after: i64,
+    at: i64,
+    did: Did,
+    slot: Arc<(Mutex<Option<Result<Step>>>, Condvar)>,
+}
+
+/// Coalesces concurrent `add_step` calls across parallel workers into a single SQLite WAL transaction while preserving
+/// strict synchronous durability and zero extra latency when uncontended.
+#[derive(Default)]
+struct StepBatcher {
+    committing: bool,
+    queue: VecDeque<PendingStep>,
+}
+
+/// Lazy pool of read-only WAL connections so concurrent UI reads never serialize behind each other, while opening only
+/// one reader eagerly at `Store::open` for fast cold startup.
+struct ReaderPool {
+    file: PathBuf,
+    conns: Mutex<Vec<Option<Connection>>>,
+    available: Condvar,
+    opened: Mutex<usize>,
+}
+
+struct PooledReader<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl std::ops::Deref for PooledReader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("pooled reader connection present")
+    }
+}
+
+impl Drop for PooledReader<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut slots = self.pool.conns.lock().unwrap_or_else(|p| p.into_inner());
+            slots.push(Some(conn));
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+/// Exclusive drain of all open reader connections, held during `wal_checkpoint(truncate)` so truncation can reclaim WAL
+/// frames without interference.
+struct AllReadersGuard<'a> {
+    pool: &'a ReaderPool,
+    conns: Vec<Connection>,
+}
+
+impl Drop for AllReadersGuard<'_> {
+    fn drop(&mut self) {
+        let mut slots = self.pool.conns.lock().unwrap_or_else(|p| p.into_inner());
+        for conn in self.conns.drain(..) {
+            slots.push(Some(conn));
+        }
+        self.pool.available.notify_all();
+    }
+}
+
+impl ReaderPool {
+    fn new(file: PathBuf, first: Connection) -> Self {
+        let mut slots = Vec::with_capacity(MAX_READERS);
+        slots.push(Some(first));
+        Self {
+            file,
+            conns: Mutex::new(slots),
+            available: Condvar::new(),
+            opened: Mutex::new(1),
+        }
+    }
+
+    fn open_one(file: &Path) -> Result<Connection> {
+        let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
+        reader
+            .execute_batch(
+                "pragma query_only = on;
+                 pragma busy_timeout = 5000;
+                 pragma temp_store = memory;
+                 pragma cache_size = -16000;
+                 pragma mmap_size = 268435456;",
+            )
+            .map_err(failed)?;
+        Ok(reader)
+    }
+
+    fn checkout(&self) -> PooledReader<'_> {
+        let mut slots = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(Some(conn)) = slots.pop() {
+                return PooledReader { pool: self, conn: Some(conn) };
+            }
+            // All currently opened readers are checked out; lazily open another up to MAX_READERS.
+            let can_open = {
+                let mut count = self.opened.lock().unwrap_or_else(|p| p.into_inner());
+                if *count < MAX_READERS {
+                    *count += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if can_open {
+                drop(slots);
+                match Self::open_one(&self.file) {
+                    Ok(conn) => return PooledReader { pool: self, conn: Some(conn) },
+                    Err(_) => {
+                        let mut count = self.opened.lock().unwrap_or_else(|p| p.into_inner());
+                        *count = count.saturating_sub(1);
+                        slots = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+                    }
+                }
+            } else {
+                slots = self.available.wait(slots).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+    }
+
+    fn lock_all(&self) -> AllReadersGuard<'_> {
+        let target = *self.opened.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slots = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+        let mut held = Vec::with_capacity(target);
+        loop {
+            while let Some(Some(conn)) = slots.pop() {
+                held.push(conn);
+            }
+            let current_target = *self.opened.lock().unwrap_or_else(|p| p.into_inner());
+            if held.len() >= current_target {
+                return AllReadersGuard { pool: self, conns: held };
+            }
+            slots = self.available.wait(slots).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
 pub struct Store {
-    /// Dedicated read-only SQLite connection in WAL mode so concurrent `add_step` / `post` writes from parallel
+    /// Lazy pool of read-only SQLite connections in WAL mode so concurrent `add_step` / `post` writes from parallel
     /// workers never block UI reads (`open_channel`, `steps_page`, `snapshot_data`).
-    /// Declared before `inner` so Rust drops `reader` first and lets `inner` run SQLite's final close WAL checkpoint.
-    reader: Mutex<Connection>,
+    /// Declared before `inner` so Rust drops readers first and lets `inner` run SQLite's final close WAL checkpoint.
+    readers: ReaderPool,
     inner: Mutex<Connection>,
-    /// Read-concurrent cache of snapshot metadata (`channels`, `settings`, `current`, `lead_sessions`).
-    /// Lock order: always acquire `inner` before `snapshot` write lock or `reader` when mutating so deadlocks are impossible.
+    /// Group-commit queue for concurrent `add_step` calls.
+    step_batcher: (Mutex<StepBatcher>, Condvar),
+    /// Read-concurrent cache of snapshot metadata (`channels`, `settings`, `team_setup`, `current`, `lead_sessions`).
+    /// Lock order: always acquire `inner` before `snapshot` write lock or `readers.lock_all` when mutating so deadlocks are impossible.
     snapshot: RwLock<Option<Arc<SnapshotData>>>,
     /// Monotonic mutation counter so a concurrent WAL reader cold-fill never installs stale data over a newer write.
     snapshot_epoch: AtomicU64,
@@ -140,13 +306,16 @@ pub struct StoredChannel {
 }
 
 /// Everything `Engine::snapshot` needs from SQLite, loaded under one connection lock.
+/// Uses component-level `Arc` sharing so patching one channel only clones the channel being modified, not every
+/// channel, `Settings`, `TeamSetup`, or `lead_sessions`.
 #[derive(Clone)]
 pub struct SnapshotData {
-    pub settings: Settings,
+    pub settings: Arc<Settings>,
+    pub team_setup: Arc<TeamSetup>,
     pub current: Option<String>,
-    pub channels: Vec<StoredChannel>,
+    pub channels: Vec<Arc<StoredChannel>>,
     /// `channel_id -> set of provider strings` for channels holding saved lead CLI sessions.
-    pub lead_sessions: HashMap<String, HashSet<String>>,
+    pub lead_sessions: Arc<HashMap<String, HashSet<String>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,22 +352,20 @@ pub struct StoredTask {
 pub struct OpenedChannel {
     pub messages: Vec<Message>,
     pub last: Vec<Step>,
+    pub tasks: Vec<Task>,
     /// Whether opening changed `current` or cleared unread messages in SQLite.
     pub changed: bool,
     /// Whether opening actually cleared unread messages for this channel (and warrants pushing a channel update).
     pub unread_cleared: bool,
 }
 
-/// A channel with its maintained summary fields (`unread_count`, `waiting`, `replied_at`) read directly from
-/// `channels` without scanning `messages`.
+/// A channel with its maintained summary fields (`unread_count`, `waiting`, `question`, `replied_at`) read directly
+/// from `channels` without scanning `messages`.
 macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, notes, created_at,
-           paused_until, paused_by, paused_items,
-           case when waiting = 'question' then (select body from messages
-             where messages.channel_id = channels.id and main = 1 and sender not in ('user', 'automation') and kind <> 'skill'
-             order by seq desc limit 1) end
+           paused_until, paused_by, paused_items, question
          from channels"
     };
 }
@@ -349,14 +516,22 @@ fn parse_recipients(raw: &str) -> Vec<String> {
     serde_json::from_str(raw).unwrap_or_default()
 }
 
-fn parse_author_cached(raw: Option<String>, cache: &mut Vec<(String, Author)>) -> Option<Author> {
+fn col_str<'a>(row: &'a Row, idx: usize) -> rusqlite::Result<&'a str> {
+    row.get_ref(idx)?.as_str().map_err(|err| rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(err)))
+}
+
+fn col_opt_str<'a>(row: &'a Row, idx: usize) -> rusqlite::Result<Option<&'a str>> {
+    row.get_ref(idx)?.as_str_or_null().map_err(|err| rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(err)))
+}
+
+fn parse_author_cached(raw: Option<&str>, cache: &mut Vec<(String, Author)>) -> Option<Author> {
     let raw = raw?;
-    if let Some((_, found)) = cache.iter().find(|(key, _)| key == &raw) {
+    if let Some((_, found)) = cache.iter().find(|(key, _)| key.as_str() == raw) {
         return Some(found.clone());
     }
-    let parsed: Author = serde_json::from_str(&raw).ok()?;
+    let parsed: Author = serde_json::from_str(raw).ok()?;
     if cache.len() < 16 {
-        cache.push((raw, parsed.clone()));
+        cache.push((raw.to_owned(), parsed.clone()));
     }
     Some(parsed)
 }
@@ -381,14 +556,14 @@ fn step_of(id: i64, channel_id: &str, run_id: &str, handle: &str, after: i64, at
 }
 
 fn map_step_row(channel_id: &str, row: &Row) -> rusqlite::Result<Step> {
-    let kind: String = row.get(4)?;
+    let kind = col_str(row, 4)?;
     Ok(Step {
         id: row.get(0)?,
         channel_id: channel_id.to_owned(),
         run_id: row.get(1)?,
         handle: row.get(2)?,
         after: row.get(3)?,
-        kind: step_kind_from_str(&kind),
+        kind: step_kind_from_str(kind),
         body: row.get(5)?,
         detail: row.get(6)?,
         at: row.get(7)?,
@@ -465,10 +640,43 @@ fn backup_before_migration(db: &Connection, file: &Path, from_version: i64) -> b
     true
 }
 
+/// Populates the denormalized `channels.question` column for any channel currently waiting on a question during a
+/// schema v19/v20 -> v21 in-place migration.
+fn backfill_channel_questions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let pending: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "select c.id, (select m.body from messages m
+                   where m.channel_id = c.id and m.main = 1 and m.sender not in ('user', 'automation') and m.kind <> 'skill'
+                   order by m.seq desc limit 1)
+                 from channels c where c.waiting = 'question'",
+            )
+            .map_err(failed)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
+            .map_err(failed)?;
+        rows.filter_map(|r| match r {
+            Ok((id, Some(body))) => Some(Ok((id, team::question_line(&body)))),
+            Ok((_, None)) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<rusqlite::Result<_>>()
+        .map_err(failed)?
+    };
+    if !pending.is_empty() {
+        let mut update = tx.prepare("update channels set question = ?2 where id = ?1").map_err(failed)?;
+        for (id, question) in pending {
+            update.execute(params![id, question]).map_err(failed)?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     fn connect(file: &Path) -> Result<Connection> {
         let db = Connection::open(file).map_err(failed)?;
-        // Per-connection pragmas: WAL + synchronous=NORMAL + compact 4 MiB cache & 8 MiB mmap keeps reads fast and RAM lean.
+        // Per-connection pragmas: WAL + synchronous=NORMAL + 32 MiB cache & 256 MiB mmap keeps hot reads, indexes,
+        // and cascade deletes in memory without disk thrashing.
         db.execute_batch(
             "pragma auto_vacuum = incremental;
              pragma journal_mode = wal;
@@ -476,16 +684,17 @@ impl Store {
              pragma busy_timeout = 5000;
              pragma foreign_keys = on;
              pragma temp_store = memory;
-             pragma cache_size = -4000;
-             pragma mmap_size = 8388608;
-             pragma journal_size_limit = 8388608;",
+             pragma cache_size = -32000;
+             pragma mmap_size = 268435456;
+             pragma wal_autocheckpoint = 4000;
+             pragma journal_size_limit = 16777216;",
         )
         .map_err(failed)?;
         Ok(db)
     }
 
-    /// Opens the database in `file`. One of v19 is brought to v20 in place. One of an earlier schema is backed up to
-    /// `backups/` and replaced by a fresh one, with the worktrees its channels had: nothing of it carries over.
+    /// Opens the database in `file`. One of v19 or v20 is brought to v21 in place. One of an earlier schema is backed
+    /// up to `backups/` and replaced by a fresh one, with the worktrees its channels had: nothing of it carries over.
     /// A database of a newer schema is refused.
     pub fn open(file: &Path) -> Result<Store> {
         let mut db = Self::connect(file)?;
@@ -496,54 +705,57 @@ impl Store {
             ));
         }
         let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0)).map_err(failed)?;
-        if version == 19 && tables > 0 {
-            let tx = db.unchecked_transaction().map_err(failed)?;
-            tx.execute_batch(MIGRATE_19_TO_20).map_err(failed)?;
-            tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
-            tx.commit().map_err(failed)?;
-            crate::log_info!("store", "brought the schema v19 database to v{SCHEMA_VERSION}");
-        } else if version < SCHEMA_VERSION {
-            if tables > 0 {
-                if !backup_before_migration(&db, file, version) {
-                    return Err(format!(
-                        "Umbratic could not back up its data from an earlier version (schema v{version}) before replacing it."
-                    ));
+        if version < SCHEMA_VERSION {
+            let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0)).map_err(failed)?;
+            if (version == 19 || version == 20) && tables > 0 {
+                let tx = db.unchecked_transaction().map_err(failed)?;
+                if version == 19 {
+                    tx.execute_batch(MIGRATE_19_TO_20).map_err(failed)?;
                 }
-                drop(db);
-                for suffix in ["", "-wal", "-shm"] {
-                    let mut name = file.as_os_str().to_owned();
-                    name.push(suffix);
-                    let _ = std::fs::remove_file(PathBuf::from(name));
+                tx.execute_batch(MIGRATE_20_TO_21).map_err(failed)?;
+                backfill_channel_questions(&tx)?;
+                tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
+                tx.commit().map_err(failed)?;
+                crate::log_info!("store", "brought the schema v{version} database to v{SCHEMA_VERSION}");
+            } else {
+                if tables > 0 {
+                    if !backup_before_migration(&db, file, version) {
+                        return Err(format!(
+                            "Umbratic could not back up its data from an earlier version (schema v{version}) before replacing it."
+                        ));
+                    }
+                    drop(db);
+                    for suffix in ["", "-wal", "-shm"] {
+                        let mut name = file.as_os_str().to_owned();
+                        name.push(suffix);
+                        let _ = std::fs::remove_file(PathBuf::from(name));
+                    }
+                    remove_own_folder(&data_dir, &data_dir.join("worktrees"));
+                    crate::log_info!("store", "replaced the schema v{version} database with a fresh v{SCHEMA_VERSION} one");
+                    db = Self::connect(file)?;
                 }
-                remove_own_folder(&data_dir, &data_dir.join("worktrees"));
-                crate::log_info!("store", "replaced the schema v{version} database with a fresh v{SCHEMA_VERSION} one");
-                db = Self::connect(file)?;
+                let tx = db.unchecked_transaction().map_err(failed)?;
+                tx.execute_batch(SCHEMA).map_err(failed)?;
+                tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
+                tx.commit().map_err(failed)?;
             }
-            let tx = db.unchecked_transaction().map_err(failed)?;
-            tx.execute_batch(SCHEMA).map_err(failed)?;
-            tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
-            tx.commit().map_err(failed)?;
         }
-        // No worker survives a restart: a task that was working when Umbratic closed has stopped.
-        db.execute("update tasks set status = 'stopped' where status = 'working'", []).map_err(failed)?;
-
-        let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
-        reader
-            .execute_batch(
-                "pragma query_only = on;
-                 pragma busy_timeout = 5000;
-                 pragma temp_store = memory;
-                 pragma cache_size = -2000;
-                 pragma mmap_size = 8388608;",
-            )
+        // No worker survives a restart: only acquire a write transaction if any task was left `working`.
+        let has_working: bool = db
+            .query_row("select exists(select 1 from tasks where status = 'working')", [], |row| row.get(0))
             .map_err(failed)?;
+        if has_working {
+            db.execute("update tasks set status = 'stopped' where status = 'working'", []).map_err(failed)?;
+        }
+
+        let first_reader = ReaderPool::open_one(file)?;
         let images_dir = data_dir.join("images");
         Ok(Store {
             inner: Mutex::new(db),
+            step_batcher: (Mutex::new(StepBatcher::default()), Condvar::new()),
             snapshot: RwLock::new(None),
             snapshot_epoch: AtomicU64::new(0),
-            reader: Mutex::new(reader),
+            readers: ReaderPool::new(file.to_path_buf(), first_reader),
             data_dir,
             images_dir,
         })
@@ -553,8 +765,8 @@ impl Store {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn read_lock(&self) -> MutexGuard<'_, Connection> {
-        self.reader.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn read_lock(&self) -> PooledReader<'_> {
+        self.readers.checkout()
     }
 
     fn snapshot_read(&self) -> RwLockReadGuard<'_, Option<Arc<SnapshotData>>> {
@@ -596,7 +808,7 @@ impl Store {
     /// updates and restarts always see a compact, single-file SQLite database.
     pub fn close_cleanly(&self) {
         let db = self.lock();
-        let _reader = self.read_lock();
+        let _readers = self.readers.lock_all();
         Self::reclaim_freelist(&db, None);
         let _ = db.execute_batch("pragma optimize; pragma wal_checkpoint(truncate);");
         crate::log_debug!("store", "checkpointed and optimized database on shutdown");
@@ -642,32 +854,34 @@ impl Store {
     const CHANNEL_ONE: &'static str = concat!(channel_select!(), " where id = ?1");
 
     fn channel_row(row: &Row) -> rusqlite::Result<StoredChannel> {
-        let kind: String = row.get(1)?;
-        let model: Option<String> = row.get(4)?;
-        let waiting: Option<String> = row.get(7)?;
-        let landing: Option<String> = row.get(13)?;
+        let kind = col_str(row, 1)?;
+        let model = col_opt_str(row, 4)?;
+        let waiting = col_opt_str(row, 7)?;
+        let landing = col_opt_str(row, 13)?;
+        let paused_by = col_opt_str(row, 18)?;
+        let paused_items = col_opt_str(row, 19)?;
         Ok(StoredChannel {
             id: row.get(0)?,
-            kind: channel_kind_from_str(&kind),
+            kind: channel_kind_from_str(kind),
             name: row.get(2)?,
             folder: row.get(3)?,
-            model: model.and_then(|raw| serde_json::from_str(&raw).ok()),
+            model: model.and_then(|raw| serde_json::from_str(raw).ok()),
             worktree: row.get(5)?,
             unread: row.get(6)?,
-            waiting: waiting.as_deref().and_then(waiting_from_str),
-            question: row.get::<_, Option<String>>(20)?.map(|body| team::question_line(&body)),
+            waiting: waiting.and_then(waiting_from_str),
+            question: row.get(20)?,
             replied_at: row.get(8)?,
             draft: row.get(9)?,
             branch: row.get(10)?,
             base_branch: row.get(11)?,
             base_commit: row.get(12)?,
-            landing: landing.and_then(|raw| serde_json::from_str(&raw).ok()),
+            landing: landing.and_then(|raw| serde_json::from_str(raw).ok()),
             session_boundary_seq: row.get(14)?,
             notes: row.get(15)?,
             created_at: row.get(16)?,
             paused_until: row.get(17)?,
-            paused_by: row.get::<_, Option<String>>(18)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
-            paused_items: row.get::<_, Option<String>>(19)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
+            paused_by: paused_by.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
+            paused_items: paused_items.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
         })
     }
 
@@ -688,7 +902,7 @@ impl Store {
     }
 
     /// Loads everything `Engine::snapshot` needs without ever acquiring the SQLite writer lock:
-    /// cache hits take a shared read lock (zero SQLite I/O), and misses read on the WAL reader connection.
+    /// cache hits take a shared read lock (zero SQLite I/O), and misses read on a WAL reader connection.
     pub fn snapshot_data(&self, settings_key: &str, current_key: &str) -> Result<Arc<SnapshotData>> {
         if let Some(cached) = self.snapshot_read().as_ref() {
             return Ok(Arc::clone(cached));
@@ -696,23 +910,30 @@ impl Store {
         let epoch = self.snapshot_epoch.load(Ordering::Acquire);
         let data = {
             let db = self.read_lock();
-            let mut settings_raw: Option<String> = None;
+            let mut settings: Settings = Settings::default();
+            let mut team_setup: TeamSetup = TeamSetup::default();
             let mut current = None;
             {
-                let mut query = db.prepare_cached("select key, value from settings where key in (?1, ?2)").map_err(failed)?;
+                let mut query = db.prepare_cached("select key, value from settings where key in (?1, ?2, 'team')").map_err(failed)?;
                 let mut rows = query.query(params![settings_key, current_key]).map_err(failed)?;
                 while let Some(row) = rows.next().map_err(failed)? {
-                    let key: String = row.get(0).map_err(failed)?;
-                    let value: String = row.get(1).map_err(failed)?;
+                    let key = col_str(row, 0).map_err(failed)?;
                     if key == settings_key {
-                        settings_raw = Some(value);
+                        let raw = col_str(row, 1).map_err(failed)?;
+                        if let Ok(parsed) = serde_json::from_str::<Settings>(raw) {
+                            settings = parsed;
+                        }
                     } else if key == current_key {
-                        current = Some(value);
+                        current = Some(row.get::<_, String>(1).map_err(failed)?);
+                    } else if key == "team" {
+                        let raw = col_str(row, 1).map_err(failed)?;
+                        if let Ok(parsed) = serde_json::from_str::<TeamSetup>(raw) {
+                            team_setup = parsed;
+                        }
                     }
                 }
             }
-            let settings: Settings = settings_raw.as_deref().and_then(|kept| serde_json::from_str(kept).ok()).unwrap_or_default();
-            let channels = Self::channels_in(&db)?;
+            let channels: Vec<Arc<StoredChannel>> = Self::channels_in(&db)?.into_iter().map(Arc::new).collect();
             let mut lead_sessions: HashMap<String, HashSet<String>> = HashMap::new();
             {
                 let mut query = db.prepare_cached("select channel_id, provider from sessions where handle = 'lead'").map_err(failed)?;
@@ -723,7 +944,13 @@ impl Store {
                     lead_sessions.entry(channel_id).or_default().insert(provider);
                 }
             }
-            Arc::new(SnapshotData { settings, current, channels, lead_sessions })
+            Arc::new(SnapshotData {
+                settings: Arc::new(settings),
+                team_setup: Arc::new(team_setup),
+                current,
+                channels,
+                lead_sessions: Arc::new(lead_sessions),
+            })
         };
         let mut guard = self.snapshot_write();
         if self.snapshot_epoch.load(Ordering::Acquire) == epoch {
@@ -735,53 +962,91 @@ impl Store {
     /// Reads typed `Settings`, returning the in-memory cached snapshot copy when warm to avoid SQLite + JSON parsing.
     pub fn cached_settings(&self, settings_key: &str) -> Result<Settings> {
         if let Some(cached) = self.snapshot_read().as_ref() {
-            return Ok(cached.settings.clone());
+            return Ok((*cached.settings).clone());
         }
         Ok(self.setting(settings_key)?.and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default())
     }
 
-    /// Loads messages (and optionally latest tool steps) for a channel on the WAL reader connection so concurrent
-    /// worker writes never stall UI opens; acquires the writer lock only if `current` or `read_seq` actually changes.
-    /// When `set_current` is false (e.g. opening a secondary split pane), `current` in SQLite is left untouched.
+    /// Reads the cached global `TeamSetup` when the snapshot is warm, avoiding SQLite + JSON parsing.
+    pub fn cached_team_setup(&self, team_key: &str) -> Result<Arc<TeamSetup>> {
+        if let Some(cached) = self.snapshot_read().as_ref() {
+            return Ok(Arc::clone(&cached.team_setup));
+        }
+        let parsed = self.setting(team_key)?.and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default();
+        Ok(Arc::new(parsed))
+    }
+
+    /// Loads messages, tasks (and optionally latest tool steps) for a channel on a WAL reader connection so concurrent
+    /// worker writes never stall UI opens; acquires the writer lock in one transaction only if `current` or `read_seq`
+    /// actually changes. When `set_current` is false (e.g. opening a secondary split pane), `current` is left untouched.
     pub fn open_channel(&self, id: &str, current_key: &str, include_last: bool, set_current: bool) -> Result<OpenedChannel> {
-        let (read_seq, unread_count, messages, prev_current, last) = {
+        self.open_channel_since(id, current_key, include_last, set_current, None)
+    }
+
+    /// Incremental variant of `open_channel`: when `after_seq` is `Some(seq)`, only messages with `seq > after_seq` are
+    /// loaded (zero message rows when the client's cached tail is already up to date).
+    pub fn open_channel_since(
+        &self,
+        id: &str,
+        current_key: &str,
+        include_last: bool,
+        set_current: bool,
+        after_seq: Option<i64>,
+    ) -> Result<OpenedChannel> {
+        let cached_current: Option<Option<String>> = if set_current {
+            self.snapshot_read().as_ref().map(|snap| snap.current.clone())
+        } else {
+            None
+        };
+        let (read_seq, unread_count, last_seq, messages, prev_current, last, tasks) = {
             let db = self.read_lock();
-            let (read_seq, unread_count): (i64, u32) = db
-                .prepare_cached("select read_seq, unread_count from channels where id = ?1")
+            let (read_seq, unread_count, last_seq): (i64, u32, i64) = db
+                .prepare_cached("select read_seq, unread_count, last_seq from channels where id = ?1")
                 .map_err(failed)?
-                .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                 .optional()
                 .map_err(failed)?
                 .ok_or_else(|| "That channel no longer exists.".to_owned())?;
-            let messages = Self::messages_in(&db, id)?;
+            let messages = match after_seq {
+                Some(since) if last_seq <= since => Vec::new(),
+                Some(since) => Self::messages_after_in(&db, id, since)?,
+                None => Self::messages_in(&db, id)?,
+            };
             let prev_current: Option<String> = if set_current {
-                db.prepare_cached("select value from settings where key = ?1")
-                    .map_err(failed)?
-                    .query_row([current_key], |row| row.get(0))
-                    .optional()
-                    .map_err(failed)?
+                match cached_current {
+                    Some(prev) => prev,
+                    None => db
+                        .prepare_cached("select value from settings where key = ?1")
+                        .map_err(failed)?
+                        .query_row([current_key], |row| row.get(0))
+                        .optional()
+                        .map_err(failed)?,
+                }
             } else {
                 None
             };
             let last = if include_last { Self::last_steps_in(&db, id)? } else { Vec::new() };
-            (read_seq, unread_count, messages, prev_current, last)
+            let tasks = Self::tasks_in(&db, id)?.into_iter().map(|stored| stored.task).collect();
+            (read_seq, unread_count, last_seq, messages, prev_current, last, tasks)
         };
-        let max_seq = messages.last().map_or(0, |message| message.seq);
-        let has_unread = unread_count > 0 || messages.iter().any(|message| message.main && message.from != "user" && message.from != "automation" && message.seq > read_seq);
+        let max_seq = messages.last().map_or(last_seq, |message| message.seq.max(last_seq));
+        let has_unread = unread_count > 0
+            || messages.iter().any(|message| message.main && message.from != "user" && message.from != "automation" && message.seq > read_seq);
         let need_current = set_current && prev_current.as_deref() != Some(id);
         let need_read_seq = max_seq > read_seq || unread_count > 0;
         let mut changed = false;
         if need_current || need_read_seq {
             let db = self.lock();
+            let tx = db.unchecked_transaction().map_err(failed)?;
             if need_current {
-                db.prepare_cached("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value")
+                tx.prepare_cached("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value")
                     .map_err(failed)?
                     .execute(params![current_key, id])
                     .map_err(failed)?;
                 changed = true;
             }
             if need_read_seq {
-                db.prepare_cached(
+                tx.prepare_cached(
                     "update channels
                      set read_seq = max(read_seq, ?2),
                          unread_count = case when max(read_seq, ?2) >= last_seq then 0
@@ -794,6 +1059,7 @@ impl Store {
                 .map_err(failed)?;
                 changed = true;
             }
+            tx.commit().map_err(failed)?;
             if changed {
                 self.mutate_snapshot(|slot| {
                     if let Some(cached) = slot.as_mut() {
@@ -803,14 +1069,14 @@ impl Store {
                         }
                         if need_read_seq {
                             if let Some(ws) = snap.channels.iter_mut().find(|ws| ws.id == id) {
-                                ws.unread = 0;
+                                Arc::make_mut(ws).unread = 0;
                             }
                         }
                     }
                 });
             }
         }
-        Ok(OpenedChannel { messages, last, changed, unread_cleared: has_unread && need_read_seq })
+        Ok(OpenedChannel { messages, last, tasks, changed, unread_cleared: has_unread && need_read_seq })
     }
 
     /// Keeps a new channel or DM. One with no folder gets its scratch folder.
@@ -849,7 +1115,7 @@ impl Store {
             paused_items: Vec::new(),
             created_at,
         };
-        let cached = inserted.clone();
+        let cached = Arc::new(inserted.clone());
         self.mutate_snapshot(|slot| {
             if let Some(snap) = slot.as_mut() {
                 Arc::make_mut(snap).channels.push(cached);
@@ -863,7 +1129,7 @@ impl Store {
         self.mutate_snapshot(|slot| {
             if let Some(cached) = slot.as_mut() {
                 match Arc::make_mut(cached).channels.iter_mut().find(|channel| channel.id == id) {
-                    Some(channel) => patch(channel),
+                    Some(channel) => patch(Arc::make_mut(channel)),
                     None => *slot = None,
                 }
             }
@@ -918,22 +1184,26 @@ impl Store {
     pub fn remove_channel(&self, id: &str) -> Result<()> {
         {
             let db = self.lock();
-            db.prepare_cached("delete from channels where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
-            Self::reclaim_freelist(&db, None);
-            {
-                let _reader = self.read_lock();
-                let _ = db.execute_batch("pragma wal_checkpoint(truncate);");
-            }
-            self.mutate_snapshot(|slot| {
-                if let Some(cached) = slot.as_mut() {
-                    let snap = Arc::make_mut(cached);
-                    snap.channels.retain(|channel| channel.id != id);
-                    snap.lead_sessions.remove(id);
-                    if snap.current.as_deref() == Some(id) {
-                        snap.current = None;
-                    }
+            let deleted = db.prepare_cached("delete from channels where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
+            if deleted > 0 {
+                Self::reclaim_freelist(&db, None);
+                {
+                    let _readers = self.readers.lock_all();
+                    let _ = db.execute_batch("pragma wal_checkpoint(truncate);");
                 }
-            });
+                self.mutate_snapshot(|slot| {
+                    if let Some(cached) = slot.as_mut() {
+                        let snap = Arc::make_mut(cached);
+                        snap.channels.retain(|channel| channel.id != id);
+                        if snap.lead_sessions.contains_key(id) {
+                            Arc::make_mut(&mut snap.lead_sessions).remove(id);
+                        }
+                        if snap.current.as_deref() == Some(id) {
+                            snap.current = None;
+                        }
+                    }
+                });
+            }
         }
         remove_own_folder(&self.images_dir, &self.images_dir.join(id));
         let scratch = self.data_dir.join("scratch");
@@ -956,14 +1226,7 @@ impl Store {
             .map_err(failed)?
             .execute(params![id, value])
             .map_err(failed)?;
-        self.mutate_snapshot(|slot| {
-            if let Some(cached) = slot.as_mut() {
-                let snap = Arc::make_mut(cached);
-                if let Some(ws) = snap.channels.iter_mut().find(|ws| ws.id == id) {
-                    ws.draft = value.map(str::to_owned);
-                }
-            }
-        });
+        self.patch_channel(id, |ws| ws.draft = value.map(str::to_owned));
         Ok(())
     }
 
@@ -974,17 +1237,10 @@ impl Store {
             .map_err(failed)?
             .execute(params![id, branch, base_branch, base_commit])
             .map_err(failed)?;
-        self.mutate_snapshot(|slot| {
-            if let Some(cached) = slot.as_mut() {
-                let snap = Arc::make_mut(cached);
-                if let Some(ws) = snap.channels.iter_mut().find(|ws| ws.id == id) {
-                    ws.branch = Some(branch.to_owned());
-                    ws.base_branch = Some(base_branch.to_owned());
-                    ws.base_commit = Some(base_commit.to_owned());
-                } else {
-                    *slot = None;
-                }
-            }
+        self.patch_channel(id, |ws| {
+            ws.branch = Some(branch.to_owned());
+            ws.base_branch = Some(base_branch.to_owned());
+            ws.base_commit = Some(base_commit.to_owned());
         });
         Ok(())
     }
@@ -1000,16 +1256,7 @@ impl Store {
             .map_err(failed)?
             .execute(params![id, raw])
             .map_err(failed)?;
-        self.mutate_snapshot(|slot| {
-            if let Some(cached) = slot.as_mut() {
-                let snap = Arc::make_mut(cached);
-                if let Some(ws) = snap.channels.iter_mut().find(|ws| ws.id == id) {
-                    ws.landing = landing.cloned();
-                } else {
-                    *slot = None;
-                }
-            }
-        });
+        self.patch_channel(id, |ws| ws.landing = landing.cloned());
         Ok(())
     }
 
@@ -1020,16 +1267,7 @@ impl Store {
             .map_err(failed)?
             .execute(params![id, seq])
             .map_err(failed)?;
-        self.mutate_snapshot(|slot| {
-            if let Some(cached) = slot.as_mut() {
-                let snap = Arc::make_mut(cached);
-                if let Some(ws) = snap.channels.iter_mut().find(|ws| ws.id == id) {
-                    ws.session_boundary_seq = seq;
-                } else {
-                    *slot = None;
-                }
-            }
-        });
+        self.patch_channel(id, |ws| ws.session_boundary_seq = seq);
         Ok(())
     }
 
@@ -1115,26 +1353,46 @@ impl Store {
         })
     }
 
-    const TASK_SELECT: &'static str = "select id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at,
-           session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks";
+    const TASKS_BY_CHANNEL: &'static str = "select id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at,
+           session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
+           where channel_id = ?1 order by created_at, cast(id as integer)";
+    const TASK_ONE: &'static str = "select id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at,
+           session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
+           where channel_id = ?1 and id = ?2";
+    const BOARD_TASKS_OPEN: &'static str = "select id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at,
+           session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
+           where status in ('working', 'waiting', 'paused') order by updated_at desc limit ?1";
+    const BOARD_TASKS_DONE: &'static str = "select id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at,
+           session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
+           where status in ('done', 'failed', 'stopped') and updated_at >= ?2 order by updated_at desc limit ?1";
+    const TASKS_PAUSED: &'static str = "select id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at,
+           session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
+           where status = 'paused'";
 
-    fn task_row(row: &Row) -> rusqlite::Result<StoredTask> {
-        let status: String = row.get(3)?;
-        let author: String = row.get(6)?;
+    fn task_row_cached(row: &Row, author_cache: &mut Vec<(String, Author)>) -> rusqlite::Result<StoredTask> {
+        let status = col_str(row, 3)?;
+        let author_raw = col_str(row, 6)?;
+        let author = match parse_author_cached(Some(author_raw), author_cache) {
+            Some(found) => found,
+            None => serde_json::from_str(author_raw)
+                .map_err(|error| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error)))?,
+        };
+        let landing = col_opt_str(row, 18)?;
+        let seat = col_opt_str(row, 20)?;
+        let skills = col_opt_str(row, 21)?;
         Ok(StoredTask {
             task: Task {
                 id: row.get(0)?,
                 channel_id: row.get(15)?,
                 handle: row.get(1)?,
                 title: row.get(2)?,
-                status: task_status_from_str(&status),
+                status: task_status_from_str(status),
                 writes: row.get(4)?,
                 request: row.get(5)?,
-                author: serde_json::from_str(&author)
-                    .map_err(|error| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error)))?,
+                author,
                 replies: row.get(7)?,
                 root_seq: row.get(8)?,
-                landing: row.get::<_, Option<String>>(18)?.and_then(|raw| serde_json::from_str(&raw).ok()),
+                landing: landing.and_then(|raw| serde_json::from_str(raw).ok()),
                 resumes_at: row.get(19)?,
                 created_at: row.get(9)?,
                 updated_at: row.get(10)?,
@@ -1145,23 +1403,32 @@ impl Store {
             reviews: row.get(14)?,
             land_from: row.get(16)?,
             land_to: row.get(17)?,
-            seat: row.get::<_, Option<String>>(20)?.and_then(|raw| serde_json::from_str(&raw).ok()),
-            skills: row.get::<_, Option<String>>(21)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
+            seat: seat.and_then(|raw| serde_json::from_str(raw).ok()),
+            skills: skills.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
         })
+    }
+
+    fn tasks_in(db: &Connection, channel_id: &str) -> Result<Vec<StoredTask>> {
+        let mut query = db.prepare_cached(Self::TASKS_BY_CHANNEL).map_err(failed)?;
+        let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
+        let mut rows = query.query([channel_id]).map_err(failed)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            out.push(Self::task_row_cached(row, &mut author_cache).map_err(failed)?);
+        }
+        Ok(out)
     }
 
     /// Every task of a channel, oldest first.
     pub fn tasks(&self, channel_id: &str) -> Result<Vec<StoredTask>> {
-        let db = self.read_lock();
-        let mut query = db.prepare_cached(&format!("{} where channel_id = ?1 order by created_at, cast(id as integer)", Self::TASK_SELECT)).map_err(failed)?;
-        let rows = query.query_map([channel_id], Self::task_row).map_err(failed)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+        Self::tasks_in(&self.read_lock(), channel_id)
     }
 
     pub fn task(&self, channel_id: &str, id: &str) -> Result<Option<StoredTask>> {
         let db = self.read_lock();
-        let mut query = db.prepare_cached(&format!("{} where channel_id = ?1 and id = ?2", Self::TASK_SELECT)).map_err(failed)?;
-        query.query_row(params![channel_id, id], Self::task_row).optional().map_err(failed)
+        let mut query = db.prepare_cached(Self::TASK_ONE).map_err(failed)?;
+        let mut cache = Vec::new();
+        query.query_row(params![channel_id, id], |row| Self::task_row_cached(row, &mut cache)).optional().map_err(failed)
     }
 
     pub fn set_task_status(&self, channel_id: &str, id: &str, status: TaskStatus) -> Result<()> {
@@ -1187,16 +1454,21 @@ impl Store {
     /// `since`, in milliseconds since 1970. At most `most` of each.
     pub fn board_tasks(&self, since: i64, most: usize) -> Result<Vec<StoredTask>> {
         let db = self.read_lock();
-        let mut out = Vec::new();
-        for (filter, at) in [("status in ('working', 'waiting', 'paused')", None), ("status in ('done', 'failed', 'stopped') and updated_at >= ?2", Some(since))] {
-            let sql = format!("{} where {filter} order by updated_at desc limit ?1", Self::TASK_SELECT);
-            let mut query = db.prepare_cached(&sql).map_err(failed)?;
-            let rows = match at {
-                Some(at) => query.query_map(params![most as i64, at], Self::task_row),
-                None => query.query_map(params![most as i64], Self::task_row),
+        let mut out = Vec::with_capacity(most.min(64));
+        let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
+        {
+            let mut query = db.prepare_cached(Self::BOARD_TASKS_OPEN).map_err(failed)?;
+            let mut rows = query.query([most as i64]).map_err(failed)?;
+            while let Some(row) = rows.next().map_err(failed)? {
+                out.push(Self::task_row_cached(row, &mut author_cache).map_err(failed)?);
             }
-            .map_err(failed)?;
-            out.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(failed)?);
+        }
+        {
+            let mut query = db.prepare_cached(Self::BOARD_TASKS_DONE).map_err(failed)?;
+            let mut rows = query.query(params![most as i64, since]).map_err(failed)?;
+            while let Some(row) = rows.next().map_err(failed)? {
+                out.push(Self::task_row_cached(row, &mut author_cache).map_err(failed)?);
+            }
         }
         Ok(out)
     }
@@ -1204,9 +1476,14 @@ impl Store {
     /// Every paused task, in every channel: what goes on at its time, also after a restart.
     pub fn paused_tasks(&self) -> Result<Vec<StoredTask>> {
         let db = self.read_lock();
-        let mut query = db.prepare_cached(&format!("{} where status = 'paused'", Self::TASK_SELECT)).map_err(failed)?;
-        let rows = query.query_map([], Self::task_row).map_err(failed)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+        let mut query = db.prepare_cached(Self::TASKS_PAUSED).map_err(failed)?;
+        let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
+        let mut rows = query.query([]).map_err(failed)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            out.push(Self::task_row_cached(row, &mut author_cache).map_err(failed)?);
+        }
+        Ok(out)
     }
 
     /// Moves a task's worker onto `seat`, as `author`; `None` puts it back on its handle's seat.
@@ -1286,9 +1563,9 @@ impl Store {
             .prepare_cached("select state, last_commit from worktree_seats where channel_id = ?1 and handle = ?2")
             .map_err(failed)?
             .query_row(params![channel_id, handle], |row| {
-                let state: String = row.get(0)?;
+                let state = col_str(row, 0)?;
                 let last_commit: Option<String> = row.get(1)?;
-                Ok((SeatState::parse(&state), last_commit))
+                Ok((SeatState::parse(state), last_commit))
             })
             .optional()
             .map_err(failed)
@@ -1318,16 +1595,7 @@ impl Store {
             .map_err(failed)?
             .execute([id])
             .map_err(failed)?;
-        self.mutate_snapshot(|slot| {
-            if let Some(cached) = slot.as_mut() {
-                let snap = Arc::make_mut(cached);
-                if let Some(ws) = snap.channels.iter_mut().find(|ws| ws.id == id) {
-                    ws.unread = 0;
-                } else {
-                    *slot = None;
-                }
-            }
-        });
+        self.patch_channel(id, |ws| ws.unread = 0);
         Ok(())
     }
 
@@ -1341,6 +1609,7 @@ impl Store {
         } else {
             None
         };
+        let next_question = (next_waiting == Some(Waiting::Question)).then(|| team::question_line(draft.body));
         let recipients_json = serde_json::to_string(&draft.to).unwrap_or_default();
         let author_json = draft.author.as_ref().and_then(|author| serde_json::to_string(author).ok());
         let images_json = (!draft.images.is_empty()).then(|| serde_json::to_string(&draft.images).ok()).flatten();
@@ -1351,7 +1620,7 @@ impl Store {
         let (seq, updated_unread): (i64, u32) = if draft.main && draft.from == "user" {
             tx.prepare_cached(
                 "update channels
-                 set last_seq = last_seq + 1, draft = null, waiting = null
+                 set last_seq = last_seq + 1, draft = null, waiting = null, question = null
                  where id = ?1
                  returning last_seq, unread_count",
             )
@@ -1366,12 +1635,15 @@ impl Store {
                  set last_seq = last_seq + 1,
                      unread_count = case when last_seq + 1 > read_seq then unread_count + 1 else unread_count end,
                      replied_at = ?2,
-                     waiting = ?3
+                     waiting = ?3,
+                     question = ?4
                  where id = ?1
                  returning last_seq, unread_count",
             )
             .map_err(failed)?
-            .query_row(params![draft.channel_id, at, next_waiting.map(waiting_str)], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(params![draft.channel_id, at, next_waiting.map(waiting_str), next_question.as_deref()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()
             .map_err(failed)?
             .ok_or_else(|| "That channel no longer exists.".to_owned())?
@@ -1380,7 +1652,8 @@ impl Store {
                 "update channels
                  set last_seq = last_seq + 1,
                      draft = case when ?2 = 'user' then null else draft end,
-                     waiting = case when ?2 = 'user' then null else waiting end
+                     waiting = case when ?2 = 'user' then null else waiting end,
+                     question = case when ?2 = 'user' then null else question end
                  where id = ?1
                  returning last_seq, unread_count",
             )
@@ -1442,23 +1715,16 @@ impl Store {
 
         // Patch the cached snapshot in-place instead of invalidating the entire snapshot on every message post.
         if reply || message.from == "user" {
-            self.mutate_snapshot(|slot| {
-                if let Some(cached) = slot.as_mut() {
-                    let snap = Arc::make_mut(cached);
-                    if let Some(ws) = snap.channels.iter_mut().find(|ws| ws.id == message.channel_id) {
-                        if message.from == "user" {
-                            ws.draft = None;
-                            ws.waiting = None;
-                            ws.question = None;
-                        } else if reply {
-                            ws.unread = updated_unread;
-                            ws.replied_at = Some(at);
-                            ws.waiting = next_waiting;
-                            ws.question = (next_waiting == Some(Waiting::Question)).then(|| team::question_line(&message.body));
-                        }
-                    } else {
-                        *slot = None;
-                    }
+            self.patch_channel(&message.channel_id, |ws| {
+                if message.from == "user" {
+                    ws.draft = None;
+                    ws.waiting = None;
+                    ws.question = None;
+                } else if reply {
+                    ws.unread = updated_unread;
+                    ws.replied_at = Some(at);
+                    ws.waiting = next_waiting;
+                    ws.question = next_question;
                 }
             });
         }
@@ -1477,15 +1743,140 @@ impl Store {
             .unwrap_or(0))
     }
 
+    /// Commits a drained batch of queued `PendingStep`s in a single SQLite transaction and delivers each caller's
+    /// persisted `Step` (with exact rowid) via its condvar slot.
+    fn commit_pending_steps(&self, batch: Vec<PendingStep>) {
+        let mut results: Vec<Result<Step>> = Vec::with_capacity(batch.len());
+        let slots: Vec<Arc<(Mutex<Option<Result<Step>>>, Condvar)>> = batch.iter().map(|p| Arc::clone(&p.slot)).collect();
+        {
+            let db = self.lock();
+            match db.unchecked_transaction().map_err(failed) {
+                Err(err) => {
+                    for _ in 0..batch.len() {
+                        results.push(Err(err.clone()));
+                    }
+                }
+                Ok(tx) => {
+                    let mut failed_err: Option<String> = None;
+                    let mut produced = Vec::with_capacity(batch.len());
+                    {
+                        match tx.prepare_cached(INSERT_STEP).map_err(failed) {
+                            Err(err) => failed_err = Some(err),
+                            Ok(mut stmt) => {
+                                for item in batch {
+                                    match stmt
+                                        .execute(params![
+                                            item.channel_id,
+                                            item.run_id,
+                                            item.handle,
+                                            item.after,
+                                            step_kind_str(item.did.kind),
+                                            item.did.body,
+                                            item.did.detail,
+                                            item.at,
+                                            item.did.call,
+                                            item.did.within
+                                        ])
+                                        .map_err(failed)
+                                    {
+                                        Ok(_) => produced.push(step_of(tx.last_insert_rowid(), &item.channel_id, &item.run_id, &item.handle, item.after, item.at, item.did)),
+                                        Err(err) => {
+                                            failed_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = failed_err {
+                        let _ = tx.rollback();
+                        for _ in 0..slots.len() {
+                            results.push(Err(err.clone()));
+                        }
+                    } else if let Err(err) = tx.commit().map_err(failed) {
+                        for _ in 0..slots.len() {
+                            results.push(Err(err.clone()));
+                        }
+                    } else {
+                        for step in produced {
+                            results.push(Ok(step));
+                        }
+                    }
+                }
+            };
+        }
+        for (slot, res) in slots.into_iter().zip(results.into_iter()) {
+            let (lock, cvar) = &*slot;
+            *lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(res);
+            cvar.notify_one();
+        }
+    }
+
     /// Keeps one thing an agent did in a turn that began after the message with the `seq` `after`.
+    /// Uses synchronous group-commit batching when multiple workers write concurrently, with zero overhead when uncontended.
     pub fn add_step(&self, channel_id: &str, run_id: &str, handle: &str, after: i64, did: Did) -> Result<Step> {
-        let db = self.lock();
         let at = now();
-        db.prepare_cached(INSERT_STEP)
-            .map_err(failed)?
-            .execute(params![channel_id, run_id, handle, after, step_kind_str(did.kind), did.body, did.detail, at, did.call, did.within])
-            .map_err(failed)?;
-        Ok(step_of(db.last_insert_rowid(), channel_id, run_id, handle, after, at, did))
+        let (lock, _) = &self.step_batcher;
+        let role = {
+            let mut batcher = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !batcher.committing && batcher.queue.is_empty() {
+                batcher.committing = true;
+                Ok(did)
+            } else {
+                let slot = Arc::new((Mutex::new(None), Condvar::new()));
+                batcher.queue.push_back(PendingStep {
+                    channel_id: channel_id.to_owned(),
+                    run_id: run_id.to_owned(),
+                    handle: handle.to_owned(),
+                    after,
+                    at,
+                    did,
+                    slot: Arc::clone(&slot),
+                });
+                Err(slot)
+            }
+        };
+
+        let did = match role {
+            Ok(did) => did,
+            Err(slot) => {
+                let (res_lock, cvar) = &*slot;
+                let mut guard = res_lock.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if let Some(res) = guard.take() {
+                        return res;
+                    }
+                    guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+        };
+
+        // Leader path: commit our own step directly, then drain any followers that arrived while committing.
+        let own_result = {
+            let db = self.lock();
+            db.prepare_cached(INSERT_STEP)
+                .map_err(failed)
+                .and_then(|mut stmt| {
+                    stmt.execute(params![channel_id, run_id, handle, after, step_kind_str(did.kind), did.body, did.detail, at, did.call, did.within])
+                        .map_err(failed)
+                })
+                .map(|_| step_of(db.last_insert_rowid(), channel_id, run_id, handle, after, at, did))
+        };
+
+        loop {
+            let batch: Vec<PendingStep> = {
+                let mut batcher = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if batcher.queue.is_empty() {
+                    batcher.committing = false;
+                    break;
+                }
+                batcher.queue.drain(..).collect()
+            };
+            self.commit_pending_steps(batch);
+        }
+
+        own_result
     }
 
     /// Keeps a batch of steps from one agent turn in a single SQLite transaction and lock acquisition.
@@ -1612,6 +2003,30 @@ impl Store {
         Self::last_steps_in(&self.read_lock(), channel_id)
     }
 
+    fn map_message_row(channel_id: &str, row: &Row, author_cache: &mut Vec<(String, Author)>) -> rusqlite::Result<Message> {
+        let recipients = col_str(row, 4)?;
+        let kind = col_str(row, 5)?;
+        let verdict = col_opt_str(row, 8)?;
+        let author = col_opt_str(row, 9)?;
+        let images = col_opt_str(row, 11)?;
+        Ok(Message {
+            id: row.get(0)?,
+            channel_id: channel_id.to_owned(),
+            run_id: row.get(1)?,
+            seq: row.get(2)?,
+            from: row.get(3)?,
+            to: parse_recipients(recipients),
+            kind: message_kind_from_str(kind),
+            main: row.get(6)?,
+            body: row.get(7)?,
+            images: images.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
+            verdict: verdict.and_then(verdict_from_str),
+            author: parse_author_cached(author, author_cache),
+            thread: row.get(12)?,
+            at: row.get(10)?,
+        })
+    }
+
     fn messages_in(db: &Connection, channel_id: &str) -> Result<Vec<Message>> {
         let mut query = db
             .prepare_cached("select id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images, thread from messages where channel_id = ?1 order by seq")
@@ -1620,47 +2035,63 @@ impl Store {
         let mut rows = query.query([channel_id]).map_err(failed)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(failed)? {
-            let recipients: String = row.get(4).map_err(failed)?;
-            let kind: String = row.get(5).map_err(failed)?;
-            let verdict: Option<String> = row.get(8).map_err(failed)?;
-            let author: Option<String> = row.get(9).map_err(failed)?;
-            let images: Option<String> = row.get(11).map_err(failed)?;
-            out.push(Message {
-                id: row.get(0).map_err(failed)?,
-                channel_id: channel_id.to_owned(),
-                run_id: row.get(1).map_err(failed)?,
-                seq: row.get(2).map_err(failed)?,
-                from: row.get(3).map_err(failed)?,
-                to: parse_recipients(&recipients),
-                kind: message_kind_from_str(&kind),
-                main: row.get(6).map_err(failed)?,
-                body: row.get(7).map_err(failed)?,
-                images: images.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
-                verdict: verdict.as_deref().and_then(verdict_from_str),
-                author: parse_author_cached(author, &mut author_cache),
-                thread: row.get(12).map_err(failed)?,
-                at: row.get(10).map_err(failed)?,
-            });
+            out.push(Self::map_message_row(channel_id, row, &mut author_cache).map_err(failed)?);
+        }
+        Ok(out)
+    }
+
+    fn messages_after_in(db: &Connection, channel_id: &str, after_seq: i64) -> Result<Vec<Message>> {
+        let mut query = db
+            .prepare_cached(
+                "select id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images, thread
+                 from messages where channel_id = ?1 and seq > ?2 order by seq",
+            )
+            .map_err(failed)?;
+        let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
+        let mut rows = query.query(params![channel_id, after_seq]).map_err(failed)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            out.push(Self::map_message_row(channel_id, row, &mut author_cache).map_err(failed)?);
+        }
+        Ok(out)
+    }
+
+    /// Every message in a specific task thread, oldest first, using the partial `messages_by_thread` index.
+    pub fn thread_messages(&self, channel_id: &str, thread: &str) -> Result<Vec<Message>> {
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached(
+                "select id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images, thread
+                 from messages where channel_id = ?1 and thread = ?2 order by seq",
+            )
+            .map_err(failed)?;
+        let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
+        let mut rows = query.query(params![channel_id, thread]).map_err(failed)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            out.push(Self::map_message_row(channel_id, row, &mut author_cache).map_err(failed)?);
         }
         Ok(out)
     }
 
     // ---- Automations
 
-    const AUTOMATION_SELECT: &'static str =
-        "select id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at from automations";
+    const AUTOMATIONS_ALL: &'static str =
+        "select id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at from automations order by created_at, rowid";
+    const AUTOMATION_ONE: &'static str =
+        "select id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at from automations where id = ?1";
 
     fn automation_row(row: &Row) -> rusqlite::Result<Automation> {
-        let schedule: String = row.get(4)?;
-        let skills: String = row.get(5)?;
+        let schedule = col_str(row, 4)?;
+        let skills = col_str(row, 5)?;
         Ok(Automation {
             id: row.get(0)?,
             channel_id: row.get(1)?,
             title: row.get(2)?,
             prompt: row.get(3)?,
-            schedule: serde_json::from_str(&schedule)
+            schedule: serde_json::from_str(schedule)
                 .map_err(|error| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error)))?,
-            skills: serde_json::from_str(&skills).unwrap_or_default(),
+            skills: serde_json::from_str(skills).unwrap_or_default(),
             next_run: row.get(6)?,
             last_run: row.get(7)?,
             paused: row.get(8)?,
@@ -1671,14 +2102,14 @@ impl Store {
     /// Every automation, oldest first.
     pub fn automations(&self) -> Result<Vec<Automation>> {
         let db = self.read_lock();
-        let mut query = db.prepare_cached(&format!("{} order by created_at, rowid", Self::AUTOMATION_SELECT)).map_err(failed)?;
+        let mut query = db.prepare_cached(Self::AUTOMATIONS_ALL).map_err(failed)?;
         let rows = query.query_map([], Self::automation_row).map_err(failed)?;
         rows.collect::<rusqlite::Result<_>>().map_err(failed)
     }
 
     pub fn automation(&self, id: &str) -> Result<Automation> {
         let db = self.read_lock();
-        let mut query = db.prepare_cached(&format!("{} where id = ?1", Self::AUTOMATION_SELECT)).map_err(failed)?;
+        let mut query = db.prepare_cached(Self::AUTOMATION_ONE).map_err(failed)?;
         query.query_row([id], Self::automation_row).optional().map_err(failed)?.ok_or_else(|| format!("There is no automation {id}."))
     }
 
@@ -1743,29 +2174,9 @@ impl Store {
             .map_err(failed)?;
         let mut author_cache: Vec<(String, Author)> = Vec::with_capacity(8);
         let mut rows = query.query(params![channel_id, after_seq, up_to_seq, limit as i64]).map_err(failed)?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(limit.min(32));
         while let Some(row) = rows.next().map_err(failed)? {
-            let recipients: String = row.get(4).map_err(failed)?;
-            let kind: String = row.get(5).map_err(failed)?;
-            let verdict: Option<String> = row.get(8).map_err(failed)?;
-            let author: Option<String> = row.get(9).map_err(failed)?;
-            let images: Option<String> = row.get(11).map_err(failed)?;
-            out.push(Message {
-                id: row.get(0).map_err(failed)?,
-                channel_id: channel_id.to_owned(),
-                run_id: row.get(1).map_err(failed)?,
-                seq: row.get(2).map_err(failed)?,
-                from: row.get(3).map_err(failed)?,
-                to: parse_recipients(&recipients),
-                kind: message_kind_from_str(&kind),
-                main: row.get(6).map_err(failed)?,
-                body: row.get(7).map_err(failed)?,
-                images: images.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
-                verdict: verdict.as_deref().and_then(verdict_from_str),
-                author: parse_author_cached(author, &mut author_cache),
-                thread: row.get(12).map_err(failed)?,
-                at: row.get(10).map_err(failed)?,
-            });
+            out.push(Self::map_message_row(channel_id, row, &mut author_cache).map_err(failed)?);
         }
         out.reverse();
         Ok(out)
@@ -1809,15 +2220,16 @@ impl Store {
             self.mutate_snapshot(|slot| {
                 if let Some(cached) = slot.as_mut() {
                     let snap = Arc::make_mut(cached);
+                    let sessions = Arc::make_mut(&mut snap.lead_sessions);
                     match session {
                         Some(_) => {
-                            snap.lead_sessions.entry(channel_id.to_owned()).or_default().insert(provider.as_str().to_owned());
+                            sessions.entry(channel_id.to_owned()).or_default().insert(provider.as_str().to_owned());
                         }
                         None => {
-                            if let Some(set) = snap.lead_sessions.get_mut(channel_id) {
+                            if let Some(set) = sessions.get_mut(channel_id) {
                                 set.remove(provider.as_str());
                                 if set.is_empty() {
-                                    snap.lead_sessions.remove(channel_id);
+                                    sessions.remove(channel_id);
                                 }
                             }
                         }
@@ -1835,7 +2247,9 @@ impl Store {
         if handle == LEAD {
             self.mutate_snapshot(|slot| {
                 if let Some(cached) = slot.as_mut() {
-                    Arc::make_mut(cached).lead_sessions.remove(channel_id);
+                    if cached.lead_sessions.contains_key(channel_id) {
+                        Arc::make_mut(&mut Arc::make_mut(cached).lead_sessions).remove(channel_id);
+                    }
                 }
             });
         }
@@ -1856,8 +2270,9 @@ impl Store {
         db.prepare_cached("delete from sessions where channel_id = ?1").map_err(failed)?.execute([channel_id]).map_err(failed)?;
         self.mutate_snapshot(|slot| {
             if let Some(cached) = slot.as_mut() {
-                let snap = Arc::make_mut(cached);
-                snap.lead_sessions.remove(channel_id);
+                if cached.lead_sessions.contains_key(channel_id) {
+                    Arc::make_mut(&mut Arc::make_mut(cached).lead_sessions).remove(channel_id);
+                }
             }
         });
         Ok(())
@@ -1884,6 +2299,14 @@ impl Store {
                     Arc::make_mut(cached).current = Some(value.to_owned());
                 }
             });
+        } else if key == "team" {
+            let parsed: TeamSetup = serde_json::from_str(value).unwrap_or_default();
+            let team_arc = Arc::new(parsed);
+            self.mutate_snapshot(|slot| {
+                if let Some(cached) = slot.as_mut() {
+                    Arc::make_mut(cached).team_setup = team_arc;
+                }
+            });
         } else if key == "settings" {
             self.mutate_snapshot(|slot| *slot = None);
         }
@@ -1898,9 +2321,10 @@ impl Store {
             .map_err(failed)?
             .execute(params![key, serialized])
             .map_err(failed)?;
+        let settings_arc = Arc::new(settings.clone());
         self.mutate_snapshot(|slot| {
             if let Some(cached) = slot.as_mut() {
-                Arc::make_mut(cached).settings = settings.clone();
+                Arc::make_mut(cached).settings = settings_arc;
             }
         });
         Ok(())
@@ -2222,7 +2646,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(data.path().join("backups")).unwrap().flatten().filter(sqlite).count(), 1);
     }
 
-    /// A v19 database is kept and brought to v20 in place: what it had stays, and a step can say which call started a
+    /// A v19 database is kept and brought to v21 in place: what it had stays, and a step can say which call started a
     /// CLI's own sub-agent and which call it belongs to.
     #[test]
     fn a_v19_database_is_kept_and_steps_say_their_sub_agent_call() {
@@ -2230,7 +2654,16 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v19 = SCHEMA.replace(", call_id text, within_call text", "");
+            let v19 = SCHEMA
+                .replace(", call_id text, within_call text", "")
+                .replace(", question text", "")
+                .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
+                .replace("create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');\n", "")
+                .replace("create index tasks_board_done on tasks (updated_at desc) where status in ('done', 'failed', 'stopped');\n", "")
+                .replace("create index tasks_by_status on tasks (status) where status in ('working', 'paused');\n", "")
+                .replace("create index steps_by_channel_id on steps (channel_id, id);\n", "")
+                .replace("create index steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';\n", "")
+                .replace("create index automations_by_channel on automations (channel_id);\n", "");
             assert_ne!(v19, SCHEMA);
             db.execute_batch(&v19).unwrap();
             db.execute_batch(
@@ -2274,6 +2707,41 @@ mod tests {
                 (single.id, None, Some("toolu_1".to_owned())),
             ]
         );
+    }
+
+    /// A v20 database is brought to v21 in place: `channels.question` is backfilled from existing messages and all v21
+    /// indexes are created without touching existing data.
+    #[test]
+    fn a_v20_database_is_migrated_in_place_to_v21_with_question_backfill() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            let v20 = SCHEMA
+                .replace(", question text", "")
+                .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
+                .replace("create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');\n", "")
+                .replace("create index tasks_board_done on tasks (updated_at desc) where status in ('done', 'failed', 'stopped');\n", "")
+                .replace("create index tasks_by_status on tasks (status) where status in ('working', 'paused');\n", "")
+                .replace("create index steps_by_channel_id on steps (channel_id, id);\n", "")
+                .replace("create index steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';\n", "")
+                .replace("create index automations_by_channel on automations (channel_id);\n", "");
+            assert_ne!(v20, SCHEMA);
+            db.execute_batch(&v20).unwrap();
+            db.execute_batch(
+                "insert into channels (id, kind, name, waiting, last_seq, created_at) values ('c1', 'channel', 'General', 'question', 1, 1);
+                 insert into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, at)
+                   values ('m1', 'c1', 'r1', 1, 'lead', '[\"user\"]', 'message', 1, 'Details.\n\nQUESTION: Proceed with v21?\n- Yes', 2);
+                 pragma user_version = 20;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(!data.path().join("backups").exists());
+        let ch = store.channel("c1").unwrap();
+        assert_eq!((ch.waiting, ch.question.as_deref()), (Some(Waiting::Question), Some("Proceed with v21?")));
     }
 
     #[test]
@@ -2435,10 +2903,10 @@ mod tests {
         let id = store.add_channel(ChannelKind::Channel, "general", Some("/tmp/repo"), None, false).unwrap().id;
         let lead = |kind, body| Draft { channel_id: &id, run_id: "r1", from: LEAD, to: vec!["user".into()], kind, main: true, body, images: Vec::new(), verdict: None, author: None, thread: None };
         store.post(lead(MessageKind::Message, "Two ways.\n\nQUESTION: Ship it today?\n- Yes\n- No")).unwrap();
-        let cached = store.snapshot_data("settings", "current").unwrap().channels[0].clone();
+        let cached = (*store.snapshot_data("settings", "current").unwrap().channels[0]).clone();
         assert_eq!((cached.waiting, cached.question.as_deref(), cached.unread), (Some(Waiting::Question), Some("Ship it today?"), 1));
         store.post(lead(MessageKind::Skill, "weekly-update")).unwrap();
-        for channel in [store.channel(&id).unwrap(), store.snapshot_data("settings", "current").unwrap().channels[0].clone()] {
+        for channel in [store.channel(&id).unwrap(), (*store.snapshot_data("settings", "current").unwrap().channels[0]).clone()] {
             assert_eq!((channel.waiting, channel.question.as_deref(), channel.unread), (Some(Waiting::Question), Some("Ship it today?"), 1));
         }
         assert_eq!(store.messages(&id).unwrap()[1].kind, MessageKind::Skill);
@@ -2504,6 +2972,20 @@ mod tests {
         assert!(msg_plan.iter().any(|line| line.contains("messages_main")), "{msg_plan:?}");
         let lead_sess_plan = plan("select channel_id, provider from sessions where handle = 'lead'");
         assert!(lead_sess_plan.iter().any(|line| line.contains("sessions_lead")), "{lead_sess_plan:?}");
+        let board_open_plan = plan("select id from tasks where status in ('working', 'waiting', 'paused') order by updated_at desc limit 200");
+        assert!(board_open_plan.iter().any(|line| line.contains("tasks_board_open")), "{board_open_plan:?}");
+        assert!(!board_open_plan.iter().any(|line| line.contains("TEMP B-TREE")), "{board_open_plan:?}");
+        let board_done_plan = plan("select id from tasks where status in ('done', 'failed', 'stopped') and updated_at >= 100 order by updated_at desc limit 200");
+        assert!(board_done_plan.iter().any(|line| line.contains("tasks_board_done")), "{board_done_plan:?}");
+        assert!(!board_done_plan.iter().any(|line| line.contains("TEMP B-TREE")), "{board_done_plan:?}");
+        let prune_plan = plan("select id from steps where channel_id = 'w' order by id desc limit 1 offset 200");
+        assert!(prune_plan.iter().any(|line| line.contains("steps_by_channel_id")), "{prune_plan:?}");
+        let last_tool_plan = plan("select max(id) from steps where channel_id = 'w' and kind = 'tool' group by handle");
+        assert!(last_tool_plan.iter().any(|line| line.contains("steps_last_tool")), "{last_tool_plan:?}");
+        let thread_plan = plan("select id from messages where channel_id = 'w' and thread = '1' order by seq");
+        assert!(thread_plan.iter().any(|line| line.contains("messages_by_thread")), "{thread_plan:?}");
+        let auto_plan = plan("select id from automations where channel_id = 'w'");
+        assert!(auto_plan.iter().any(|line| line.contains("automations_by_channel")), "{auto_plan:?}");
     }
 
     #[test]

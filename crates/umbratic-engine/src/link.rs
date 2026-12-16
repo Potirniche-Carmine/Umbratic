@@ -37,6 +37,16 @@ const UNHEX: [u8; 256] = {
     table
 };
 
+const HEX_PAIRS: [[u8; 2]; 256] = {
+    let mut table = [[0u8; 2]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i] = [HEX[i >> 4], HEX[i & 0x0f]];
+        i += 1;
+    }
+    table
+};
+
 fn random() -> [u8; 32] {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("the system has no source of random numbers");
@@ -46,8 +56,7 @@ fn random() -> [u8; 32] {
 fn hex(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len() * 2);
     for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize]);
-        out.push(HEX[(byte & 0x0f) as usize]);
+        out.extend_from_slice(&HEX_PAIRS[byte as usize]);
     }
     // SAFETY: every byte pushed comes from the ASCII table `HEX`.
     unsafe { String::from_utf8_unchecked(out) }
@@ -146,14 +155,28 @@ impl Key {
     /// The engine's side of a connection: its opening line, and the two ends that line and the interface's make.
     /// `None` when the interface's opening line is not one.
     pub fn accept(&self, opening: &str) -> Option<(String, Sealer, Opener)> {
+        let (reply, sealer, opener, _) = self.accept_mode(opening)?;
+        Some((reply, sealer, opener))
+    }
+
+    /// Like `accept`, also negotiating optional raw binary WebSocket framing when the client sends `"binary": true`
+    /// in its opening handshake (eliminating hex encoding/decoding and cutting wire frame sizes in half).
+    pub fn accept_mode(&self, opening: &str) -> Option<(String, Sealer, Opener, bool)> {
         let opening: Value = serde_json::from_str(opening).ok()?;
         let theirs = unhex(opening["salt"].as_str()?).filter(|salt| salt.len() == 32 && opening["umbratic"] == VERSION)?;
+        let binary = opening["binary"].as_bool() == Some(true);
         let ours = random();
         let (to_engine, to_interface) = self.derive(&theirs, &ours);
+        let reply = if binary {
+            json!({"umbratic": VERSION, "salt": hex(&ours), "binary": true}).to_string()
+        } else {
+            json!({"umbratic": VERSION, "salt": hex(&ours)}).to_string()
+        };
         Some((
-            json!({"umbratic": VERSION, "salt": hex(&ours)}).to_string(),
+            reply,
             Sealer { cipher: to_interface, sent: 0, scratch: Vec::with_capacity(4096) },
             Opener { cipher: to_engine, opened: 0 },
+            binary,
         ))
     }
 
@@ -201,6 +224,17 @@ impl Sealer {
         }
         encoded
     }
+
+    /// Seals directly to raw AES-256-GCM ciphertext+tag bytes for binary WebSocket frames (no hex overhead).
+    pub fn seal_bytes(&mut self, json: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(json.len() + 32);
+        ascii_into(json, &mut out);
+        self.cipher
+            .encrypt_in_place(Nonce::from_slice(&nonce(self.sent)), b"", &mut out)
+            .expect("a frame is far below what AES-GCM can seal");
+        self.sent += 1;
+        out
+    }
 }
 
 /// Opens what the interface sends on one connection, in the order it was sent.
@@ -216,6 +250,14 @@ impl Opener {
         if !unhex_into(frame, &mut buf) {
             return None;
         }
+        self.cipher.decrypt_in_place(Nonce::from_slice(&nonce(self.opened)), b"", &mut buf).ok()?;
+        self.opened += 1;
+        Some(buf)
+    }
+
+    /// Opens a raw binary AES-256-GCM frame directly without hex decoding.
+    pub fn open_bytes(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        let mut buf = frame.to_vec();
         self.cipher.decrypt_in_place(Nonce::from_slice(&nonce(self.opened)), b"", &mut buf).ok()?;
         self.opened += 1;
         Some(buf)

@@ -2534,9 +2534,9 @@ fn turn_command(paths: &Paths, program: &Path, provider: ProviderId) -> Command 
 /// Maximum bytes retained from a CLI's stderr stream (only the tail is ever surfaced in error diagnostics).
 const STDERR_TAIL_BYTES: usize = 16 * 1024;
 /// Maximum ready steps coalesced into one `Heard::Did` batch while additional buffered stdout bytes await reading.
-const MAX_STEP_BATCH: usize = 32;
+const MAX_STEP_BATCH: usize = 64;
 /// Read buffer size for CLI stdout JSONL streams (reduces `read()` syscalls on verbose streams).
-const STDOUT_BUF_BYTES: usize = 64 * 1024;
+const STDOUT_BUF_BYTES: usize = 128 * 1024;
 
 async fn read_stderr_tail<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String {
     let mut ring = Vec::with_capacity(4096);
@@ -2561,15 +2561,70 @@ async fn read_stderr_tail<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Str
     String::from_utf8_lossy(&ring).into_owned()
 }
 
-/// Fast-skips Claude Code `user` lines (often 20–500 KiB file-read `tool_result` JSON) when no Bash/PowerShell
-/// command output is pending, avoiding full `serde_json::Value` DOM construction on ignored payloads.
 #[inline]
-fn is_skippable_claude_user_line(trimmed: &str, commands_empty: bool) -> bool {
-    if !commands_empty {
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if b.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = bytes.split_last() {
+        if b.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
         return false;
     }
-    let rest = trimmed.trim_start_matches('{').trim_start();
-    rest.starts_with(r#""type":"user""#) || rest.starts_with(r#""type": "user""#)
+    let first = needle[0];
+    let limit = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fast-skips Claude Code `user` lines (often 20–500 KiB file-read `tool_result` JSON) directly on raw bytes before
+/// UTF-8 validation or `serde_json::Value` DOM construction when no Bash/PowerShell command output is pending.
+/// Handles both `"type":"user"` at the start of the object and at the end (e.g. alphabetically sorted JSON).
+#[inline]
+fn is_skippable_claude_user_bytes(trimmed: &[u8], commands_empty: bool, check_replay: bool) -> bool {
+    if !commands_empty || trimmed.len() < 16 || trimmed[0] != b'{' || *trimmed.last().unwrap_or(&0) != b'}' {
+        return false;
+    }
+    let head = &trimmed[1..trimmed.len().min(96)];
+    let head_trimmed = trim_ascii_bytes(head);
+    let is_user_head = head_trimmed.starts_with(br#""type":"user""#) || head_trimmed.starts_with(br#""type": "user""#);
+    let is_user_tail = if is_user_head {
+        false
+    } else {
+        let tail_start = trimmed.len().saturating_sub(32);
+        let tail = &trimmed[tail_start..];
+        (tail.ends_with(br#","type":"user"}"#) || tail.ends_with(br#", "type": "user"}"#))
+            && !head_trimmed.starts_with(br#""type":"assistant""#)
+            && !head_trimmed.starts_with(br#""type":"result""#)
+            && !head_trimmed.starts_with(br#""type":"system""#)
+    };
+    if !is_user_head && !is_user_tail {
+        return false;
+    }
+    if check_replay && contains_bytes(trimmed, br#""isReplay":true"#) {
+        return false;
+    }
+    true
 }
 
 /// What an agent is doing, said only as the kind of work: thinking, writing, or working with its tools. Which
@@ -2642,27 +2697,25 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
 
     let mut progress = Progress { folder: turn.folder.to_owned(), model: turn.model.to_owned(), ..Progress::default() };
     let mut reader = BufReader::with_capacity(STDOUT_BUF_BYTES, child.stdout.take().expect("stdout is piped"));
-    let mut line = String::with_capacity(4096);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut pending_did: Vec<Did> = Vec::new();
     let mut last_doing: Option<String> = None;
 
     loop {
-        line.clear();
-        let bytes = match reader.read_line(&mut line).await {
+        line_buf.clear();
+        let bytes = match reader.read_until(b'\n', &mut line_buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
         let _ = bytes;
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
+        let trimmed = trim_ascii_bytes(&line_buf);
+        if trimmed.first() != Some(&b'{') {
             continue;
         }
-        // A message the CLI says it read is one of its `user` lines too, and is not skipped.
-        let read_one = live.is_some() && trimmed.contains(r#""isReplay":true"#);
-        if turn.provider == ProviderId::Claude && !read_one && is_skippable_claude_user_line(trimmed, progress.commands.is_empty()) {
+        if turn.provider == ProviderId::Claude && is_skippable_claude_user_bytes(trimmed, progress.commands.is_empty(), live.is_some()) {
             continue;
         }
-        let Ok(event) = serde_json::from_str::<Value>(trimmed) else { continue };
+        let Ok(event) = serde_json::from_slice::<Value>(trimmed) else { continue };
         if live.is_some_and(|live| live.hears(&event)) {
             continue;
         }
