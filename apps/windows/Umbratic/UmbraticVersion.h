@@ -1,3 +1,3 @@
 #pragma once
 // Kept in lockstep with package.json by scripts/release/version.mjs.
-#define UMBRATIC_VERSION "0.2.4"
+#define UMBRATIC_VERSION "0.2.5"

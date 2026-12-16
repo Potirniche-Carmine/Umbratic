@@ -4,7 +4,7 @@ import {RefreshButton} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {ConfirmDialog, Dialog} from './Dialog';
 import {copyText, desktop, macos, openFolder} from './host';
-import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, fitWords, kvLabel, localRow, sizeLabel} from './localModels';
+import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, kvLabel, localRow, needsWords, sizeLabel, verdict, type LocalVerdict} from './localModels';
 import type {LocalModel, LocalModels, LocalModelSettings, LocalSupport} from './protocol';
 import {themed, useTheme} from './theme';
 
@@ -23,7 +23,7 @@ export type LocalActions = {
 };
 
 /**
- * Settings › Local models: each model with its size and what this computer makes of it, Download (or Resume), how far
+ * Settings › Local models: each model with its size and whether it is recommended for this computer, Download (or Resume), how far
  * a download is with Cancel, or Delete once it is here; pressing a model opens its settings. Under the list Import…
  * and Refresh, then the models folder with Open folder, and on a Mac the Internet access switch. The list is asked for
  * as the section opens, which looks at the folder again, and follows the engine while it is open.
@@ -118,12 +118,14 @@ const LocalRow = memo(function LocalRow({model, support, busy, onOpen, onDownloa
   const {colors} = useTheme(); const styles = useStyles();
   const {status, reason, danger, action} = localRow(model, support);
   const meta = [model.detail, sizeLabel(model.size)].filter(Boolean).join(' · ');
+  const mark = verdict(model, support);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${model.name}, its settings`} onPress={() => onOpen(model)}
     style={({hovered}) => [styles.row, busy && action === 'delete' && styles.leaving, hovered && {backgroundColor: colors.fill}]}>
     <View style={styles.copy}>
       <View style={styles.nameRow}>
         <Text numberOfLines={1} style={styles.name}>{model.name}</Text>
         <Text numberOfLines={1} style={styles.meta}>{meta}</Text>
+        {mark ? <Mark verdict={mark} /> : null}
       </View>
       {reason ? <Text selectable={danger} accessibilityRole={danger ? 'alert' : undefined} style={[styles.about, danger && {color: colors.danger}]}>{reason}</Text> : null}
     </View>
@@ -142,7 +144,7 @@ function ModelSettings({model, support, chosen, onChange, onClose}: {
   onChange: (next: LocalModelSettings) => void; onClose: () => void;
 }) {
   const styles = useStyles();
-  const fit = fitWords(model, support);
+  const mark = verdict(model, support);
   return <Dialog title={model.name} onClose={onClose} style={styles.dialog} actions={<Button label="Done" primary onPress={onClose} />}>
     <View style={styles.choice}>
       <Text style={styles.label}>Context length</Text>
@@ -154,8 +156,22 @@ function ModelSettings({model, support, chosen, onChange, onClose}: {
       <Segmented label={`KV cache of ${model.name}`} value={model.kv} options={model.kvs.map(id => ({id, label: kvLabel(id)}))}
         onChange={kv => onChange({...chosen, kv})} />
     </View>
-    {fit ? <Text accessibilityLiveRegion="polite" style={styles.about}>{fit}</Text> : null}
+    <View accessibilityLiveRegion="polite" style={styles.copy}>
+      <View style={styles.nameRow}>
+        <Text style={styles.about}>{needsWords(model)}</Text>
+        {mark ? <Mark verdict={mark} /> : null}
+      </View>
+      {mark?.note ? <Text style={styles.about}>{mark.note}</Text> : null}
+    </View>
   </Dialog>;
+}
+
+/** Whether a model is recommended for this computer, beside its name: green when it is. */
+function Mark({verdict}: {verdict: LocalVerdict}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <View style={[styles.mark, {backgroundColor: verdict.recommended ? colors.passTint : colors.failTint}]}>
+    <Text selectable={false} numberOfLines={1} style={[styles.markText, {color: verdict.recommended ? colors.pass : colors.fail}]}>{verdict.label}</Text>
+  </View>;
 }
 
 /** A line in place of the list: why this computer cannot run local models. */
@@ -175,6 +191,8 @@ const useStyles = themed(colors => StyleSheet.create({
   name: {flexShrink: 0, maxWidth: '100%', fontSize: 14, lineHeight: 19, fontWeight: '500', color: colors.text},
   meta: {flexShrink: 1, fontSize: 12.5, lineHeight: 19, color: colors.muted},
   about: {fontSize: 12.5, lineHeight: 17, color: colors.secondary},
+  mark: {flexShrink: 0, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1.5},
+  markText: {fontSize: 11, lineHeight: 14, fontWeight: '600'},
   fetching: {flexShrink: 0, fontSize: 13, color: colors.secondary, fontVariant: ['tabular-nums']},
   note: {flex: 1, fontSize: 13.5, lineHeight: 19, color: colors.muted},
   // Download and Resume take each other's place.

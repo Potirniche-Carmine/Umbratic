@@ -547,6 +547,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const anyWorking = useMemo(() => !!channels?.some(item => item.working), [channels]);
   const onHome = useCallback(() => { onCloseSettings(); actions.goHome(); }, [onCloseSettings, actions]);
   const onToggleSettings = useCallback(() => (settingsAt ? onCloseSettings() : openSettings('general')), [settingsAt, onCloseSettings, openSettings]);
+  const onDmSettings = useCallback(() => openSettings('dms'), [openSettings]);
   const onOpenBoardTask = useCallback((id: string, taskId: string) => {
     if (id === channelId) openTask(taskId);
     else { taskToOpen.current = taskId; setPanelOpen(true); }
@@ -702,7 +703,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={onNewChannel}
         onRename={onRenameChannel} onMarkRead={onMarkRead} onRemove={onRemoveChannel}
         onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onProfile={onEditProfile}
-        onSettings={hasSettings ? onToggleSettings : undefined} onMenu={setMenuOpen} />}
+        onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen} />}
       <View style={styles.main}>{body}</View>
       {snapshot && settingsShown ? (
         <Animated.View pointerEvents={settingsOpen ? 'auto' : 'none'}

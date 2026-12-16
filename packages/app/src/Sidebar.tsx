@@ -108,12 +108,12 @@ function SectionHeader({title, children}: {title: string; children?: React.React
 
 /**
  * Down the left of the window: the Board; the channels, with + for a new one, each with its dot and a pencil where a draft
- * waits, Rename and Remove in its menu; the models to DM, each opening its latest chat; and at the foot a waiting
- * update, the usage rings of the CLIs, the person and Settings. Its right edge resizes it between 200 and 400 points; a double-click
- * there puts it back to 240.
+ * waits, Rename and Remove in its menu; the models to DM, each opening its latest chat, with a gear that opens their settings; and at the foot a waiting
+ * update, the usage rings of the CLIs, the person and Settings. Its right edge resizes it between 200 and 400 points, following
+ * the pointer as it is dragged; a double-click there puts it back to 240.
  */
 export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen, update, onUpdate,
-  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onMenu}: {
+  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu}: {
   channels: Channel[]; dms: Seat[]; currentId: string | null; homeOpen: boolean; width: number; providers: Provider[]; userName: string;
   newTip: string; homeTip: string; settingsTip: string; settingsOpen: boolean;
   /** An update that waits, and what opens it in Settings. */
@@ -124,6 +124,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   onAskLimits: (id: ProviderId) => void; onOpenProvider: (id: ProviderId) => void; onProfile: () => void;
   /** Absent where there is no Settings to open: the website's demo. */
   onSettings?: () => void;
+  /** Opens Settings › Direct Messages, where the models listed are chosen. Absent with Settings. */
+  onDmSettings?: () => void;
   /** Told when a channel's menu opens and closes. */
   onMenu: (open: boolean) => void;
 }) {
@@ -137,6 +139,10 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   const clampedWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, width));
   // The width it is drawn at: the one it was given, and while its edge is dragged the pointer's, at most once a frame.
   const [liveWidth, setLiveWidth] = useState(clampedWidth);
+  // The room it keeps beside the chat while its edge is dragged: the width the drag began at. The sidebar is drawn
+  // over that room at the pointer's width, so the chat is laid out again once, on release, and not at every step:
+  // on a Mac a long chat takes longer than a frame to lay out, and the edge would not keep up with the pointer.
+  const [held, setHeld] = useState<number | null>(null);
   const liveRef = useRef(liveWidth);
   liveRef.current = liveWidth;
   const resizingRef = useRef(false);
@@ -151,7 +157,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
     if (!resizingRef.current) setLiveWidth(clampedWidth);
   }, [clampedWidth]);
 
-  const [resizing, setResizing] = useState(false);
+  const resizing = held !== null;
   const [gripHovered, setGripHovered] = useState(false);
   useHoverCursor('col-resize', gripHovered);
   useEffect(() => () => {
@@ -173,7 +179,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       }
       lockDragCursor(null);
       resizingRef.current = false;
-      setResizing(false);
+      setHeld(null);
       const dragged = pendingWidth.current ?? startWidth.current;
       pendingWidth.current = null;
       if (moved) {
@@ -201,7 +207,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         startWidth.current = liveRef.current;
         pendingWidth.current = liveRef.current;
         resizingRef.current = true;
-        setResizing(true);
+        setHeld(liveRef.current);
         lockDragCursor('col-resize');
       },
       onPanResponderMove: (_, gesture) => {
@@ -227,7 +233,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   const person = userName.trim() || 'You';
   const ringed = useMemo(() => providers.some(hasRing), [providers]);
 
-  return <View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: liveWidth}]}>
+  return <View style={[styles.room, {width: held ?? liveWidth}]}>
+    <View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: liveWidth}]}>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
       <Tip text={homeTip}>
         <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} paused={settingsOpen} onPress={onHome} />
@@ -238,7 +245,9 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       {listed.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="hash" state={dot(item)} bold={outstanding(item)}
         draft={item.id !== currentId && hasDraft(item.id)} selected={!homeOpen && item.id === currentId} open={menu?.channelId === item.id}
         paused={settingsOpen} onOpenChannel={onOpen} onOpenMenu={openChannelMenu} />)}
-      <SectionHeader title="Direct Messages" />
+      <SectionHeader title="Direct Messages">
+        {onDmSettings ? <Tip text="Direct Messages settings"><SideButton icon="settings" label="Direct Messages settings" size={15} box={26} onPress={onDmSettings} /></Tip> : null}
+      </SectionHeader>
       {dms.map((seat, index) => {
         const key = `${seat.provider}/${seat.model}`;
         const state = dmDotMap.get(key) ?? null;
@@ -272,11 +281,13 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       <MenuRule />
       <MenuRow label="Remove…" icon="trash" danger onPress={run(() => onRemove(shown))} />
     </Popover> : null}
+    </View>
   </View>;
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  sidebar: {zIndex: 1, backgroundColor: colors.panel, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  room: {zIndex: 1},
+  sidebar: {position: 'absolute', top: 0, bottom: 0, left: 0, backgroundColor: colors.panel, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   scroll: {flex: 1},
   list: {paddingHorizontal: 8, paddingTop: 10, paddingBottom: 12, gap: 1},
   section: {height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 10, paddingRight: 3, marginTop: 14},

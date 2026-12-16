@@ -192,7 +192,9 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
   const clampedPropWidth = Math.max(minWidth, Math.min(maxWidth, width));
 
   // The width while the sash is dragged, set at most once a frame. What the panel shows is memoised or handed in as
-  // elements made by the caller, so drawing it at a new width each frame re-renders little.
+  // elements made by the caller, so drawing it at a new width each frame re-renders little. Beside the chat it keeps
+  // the room it had as the drag began and is drawn over it, so the chat is laid out again once, on release: on a Mac
+  // a long chat takes longer than a frame to lay out, and the sash would not keep up with the pointer.
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const shownWidth = dragWidth ?? clampedPropWidth;
 
@@ -227,7 +229,8 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
     }
   }
 
-  return <View accessibilityLabel="Side panel" style={[styles.docked, {width: shownWidth}]}>
+  return <View style={[styles.room, {width: clampedPropWidth}]}>
+    <View accessibilityLabel="Side panel" style={[styles.docked, {width: shownWidth}]}>
     <PanelSash width={shownWidth} minWidth={minWidth} maxWidth={maxWidth} onDrag={setDragWidth}
       onResize={onResize} onResizeEnd={onResizeEnd} />
     <View style={styles.panelBody}>
@@ -246,6 +249,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
           backLabel={view.back?.kind === 'threads' ? 'Back to sub-agent threads' : 'Back'}
           onBack={goBack} onOpenAgent={selectAgentFromLog} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (view.kind === 'task' || view.kind === 'diff' || view.kind === 'notes') && side ? side : home}
+    </View>
     </View>
   </View>;
 });
@@ -581,7 +585,9 @@ const AgentLog = memo(function AgentLog({channelId, run, handle, agents, provide
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  docked: {backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, flexShrink: 0, overflow: 'hidden'},
+  room: {flexShrink: 0, zIndex: 1},
+  docked: {position: 'absolute', top: 0, bottom: 0, right: 0, backgroundColor: colors.panel, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline,
+    overflow: 'hidden'},
   panelBody: {flex: 1, minWidth: 0},
   sash: {position: 'absolute', left: -4, top: 0, bottom: 0, width: 9, alignItems: 'center', zIndex: 10},
   sashLine: {width: 2, flex: 1, backgroundColor: 'transparent'},

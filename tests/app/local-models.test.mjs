@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, fitWords, kvLabel, localRow, percent, sizeLabel} from '../../packages/app/src/localModels.ts';
+import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, kvLabel, localRow, needsWords, percent, sizeLabel, verdict} from '../../packages/app/src/localModels.ts';
 
 const GIB = 2 ** 30;
 const model = (change = {}) => ({id: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', model: 'umbratic/qwen4-35b-a3b', size: 35_974_913_368, imported: false,
@@ -31,18 +31,25 @@ test('context lengths and cache precisions read as they are offered', () => {
   assert.deepEqual([4, 8, 16].map(kvLabel), ['4-bit', '8-bit', '16-bit']);
 });
 
-test('whether a model runs reads as what it needs against what there is', () => {
-  assert.equal(fitWords(model(), support), 'Needs 26 of 36 GB');
-  assert.equal(fitWords(model({fit: 'slow'}), {...support, memory: 24 * GIB, room: 16 * GIB}), 'Runs slowly: needs 26 GB, 16 GB here');
-  assert.equal(fitWords(model({fit: 'none', needs: 52 * GIB}), support), 'Too large: needs 52 GB, 36 GB here');
-  assert.equal(fitWords(model({needs: 9.5 * GIB}), windows), 'Needs 10 of 12 GB on the graphics card');
-  assert.equal(fitWords(model({fit: 'slow', needs: 20 * GIB}), windows), 'Runs slowly: needs 20 GB, the graphics card has 12 GB');
-  assert.equal(fitWords(model({fit: 'slow', needs: 20 * GIB}), {...windows, graphics: 0}), 'Runs slowly on the processor: needs 20 of 48 GB');
-  assert.equal(fitWords(model(), {...support, memory: 0}), null);
+test('a model is marked recommended where it runs fast, and says what to expect where it does not', () => {
+  assert.deepEqual(verdict(model(), support), {recommended: true, label: 'Recommended', note: null});
+  assert.deepEqual(verdict(model({fit: 'slow'}), {...support, memory: 24 * GIB}), {recommended: false, label: 'Not recommended', note: 'It may run slowly on this Mac, or not at all.'});
+  assert.deepEqual(verdict(model({fit: 'none'}), support), {recommended: false, label: 'Too large', note: 'It needs more memory than this Mac has.'});
+  assert.deepEqual(verdict(model(), windows), {recommended: true, label: 'Recommended', note: null});
+  assert.equal(verdict(model({fit: 'slow'}), windows).note, 'It may run slowly on this computer, or not at all.');
+  assert.equal(verdict(model({fit: 'none'}), windows).note, 'It needs more memory than this computer has.');
+  // A computer whose memory could not be told marks nothing.
+  assert.equal(verdict(model(), {...support, memory: 0}), null);
+});
+
+test('a model\'s settings say the memory it needs, rounded up', () => {
+  assert.equal(needsWords(model()), 'Needs about 26 GB of memory');
+  assert.equal(needsWords(model({needs: 9.5 * GIB})), 'Needs about 10 GB of memory');
 });
 
 test('each state of a model reads as its row', () => {
-  const fits = 'Needs 26 of 36 GB';
+  // One that is recommended has no line under its name: its mark says so.
+  const fits = null;
   assert.deepEqual(localRow(model(), support), {status: null, reason: fits, danger: false, action: 'download'});
   assert.deepEqual(localRow(model({done: 1000}), support), {status: null, reason: fits, danger: false, action: 'resume'});
   assert.deepEqual(localRow(model({state: 'downloading', step: 'model', done: 34, total: 100}), support), {status: 'Downloading… 34%', reason: fits, danger: false, action: 'cancel'});
@@ -54,7 +61,7 @@ test('each state of a model reads as its row', () => {
   assert.deepEqual(localRow(model({state: 'failed', error: 'The download was cut off.'}), support), {status: null, reason: 'The download was cut off.', danger: true, action: 'download'});
   assert.equal(localRow(model({state: 'failed'}), support).reason, 'The download failed.');
   // Too large: no download, whatever happened before.
-  assert.deepEqual(localRow(model({fit: 'none', needs: 52 * GIB}), support), {status: null, reason: 'Too large: needs 52 GB, 36 GB here', danger: false, action: null});
+  assert.deepEqual(localRow(model({fit: 'none', needs: 52 * GIB}), support), {status: null, reason: 'It needs more memory than this Mac has.', danger: false, action: null});
   assert.equal(localRow(model({fit: 'none', state: 'failed', error: 'x'}), support).action, null);
   // A file brought in: one that is no model, or that Splash refused, is deleted; one too large is still listed.
   assert.deepEqual(localRow(model({imported: true, state: 'failed', error: 'It is not a model: it is not a GGUF file.'}), support),

@@ -33,23 +33,27 @@ export function kvLabel(bits: number): string {
   return `${bits}-bit`;
 }
 
+/** What this computer makes of a model with its settings: the mark beside its name, green when it is recommended
+ * here, and for one that is not, the line that says what to expect of it. */
+export type LocalVerdict = {recommended: boolean; label: string; note: string | null};
+
 /**
- * Whether this computer runs a model with its settings, in a few words: what it needs against what there is. Memory
- * counts in 1024s, what it needs rounded up and what there is down. On Windows the graphics card's memory is what
- * there is while it fits there; else main memory, slowly.
+ * Whether a model with its settings is recommended for this computer: one that runs where it runs fast, a Mac's
+ * memory or the graphics card's. One that runs slowly is not, and may not work; one too large is not downloaded.
+ * Null when this computer's memory could not be told.
  */
-export function fitWords(model: Pick<LocalModel, 'needs' | 'fit'>, support: Pick<LocalSupport, 'engine' | 'room' | 'graphics' | 'memory'>): string | null {
+export function verdict(model: Pick<LocalModel, 'fit'>, support: Pick<LocalSupport, 'engine' | 'memory'>): LocalVerdict | null {
   if (!support.memory) return null;
-  const needs = Math.ceil(model.needs / GIB);
-  const room = Math.floor(support.room / GIB);
-  const card = support.engine === 'llamacpp' && support.graphics > 0 ? Math.floor(support.graphics / GIB) : null;
-  if (model.fit === 'good') return card !== null ? `Needs ${needs} of ${card} GB on the graphics card` : `Needs ${needs} of ${room} GB`;
-  if (model.fit === 'slow') {
-    if (card !== null) return `Runs slowly: needs ${needs} GB, the graphics card has ${card} GB`;
-    if (support.engine === 'llamacpp') return `Runs slowly on the processor: needs ${needs} of ${room} GB`;
-    return `Runs slowly: needs ${needs} GB, ${room} GB here`;
-  }
-  return `Too large: needs ${needs} GB, ${room} GB here`;
+  const here = support.engine === 'splash' ? 'this Mac' : 'this computer';
+  if (model.fit === 'good') return {recommended: true, label: 'Recommended', note: null};
+  if (model.fit === 'slow') return {recommended: false, label: 'Not recommended', note: `It may run slowly on ${here}, or not at all.`};
+  return {recommended: false, label: 'Too large', note: `It needs more memory than ${here} has.`};
+}
+
+/** The memory a model needs with its settings, as its settings say it while they change: "Needs about 26 GB of
+ * memory". Memory counts in 1024s, rounded up. */
+export function needsWords(model: Pick<LocalModel, 'needs'>): string {
+  return `Needs about ${Math.ceil(model.needs / GIB)} GB of memory`;
 }
 
 /** What a model's row offers at its right. */
@@ -64,11 +68,11 @@ function doing(model: LocalModel): string {
 
 /**
  * A model's row in words: what it says at the right while it downloads, the line under its name (a failure in the
- * danger colour, else whether this computer runs it), and its button. One that does not fit is not downloaded; a
- * file brought in that failed can be deleted.
+ * danger colour, else what to expect of one that is not recommended), and its button. One that does not fit is not
+ * downloaded; a file brought in that failed can be deleted.
  */
 export function localRow(model: LocalModel, support: LocalSupport): {status: string | null; reason: string | null; danger: boolean; action: LocalAction} {
-  const fit = fitWords(model, support);
+  const fit = verdict(model, support)?.note ?? null;
   if (model.state === 'downloading') return {status: doing(model), reason: fit, danger: false, action: 'cancel'};
   if (model.state === 'ready') return {status: null, reason: fit, danger: false, action: 'delete'};
   if (model.state === 'failed') {
