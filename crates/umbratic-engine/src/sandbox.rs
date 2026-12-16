@@ -436,7 +436,8 @@ impl Drop for Sandbox {
     }
 }
 
-#[cfg(test)]
+// The sandbox is a Mac's, and so are its tests: they name a Mac's programs and folders no other system allows.
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
