@@ -552,7 +552,8 @@ export type Automation = {
 };
 
 /** Who wrote a message, kept with it because a team can change later. */
-export type Author = {name: string; role: Role; provider: ProviderId; model: string};
+/** `speed` is the tokens a second a model of this computer's wrote the message's turn at, as its server said. */
+export type Author = {name: string; role: Role; provider: ProviderId; model: string; speed?: number};
 
 /** An image attached to a message being sent: a `data:` URL or `file://` URL. */
 export type ImageAttachment = {

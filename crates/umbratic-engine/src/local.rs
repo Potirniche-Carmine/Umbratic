@@ -53,6 +53,10 @@ const STALL: Duration = Duration::from_secs(3 * 60);
 const STALL_RESTARTS: u32 = 3;
 const GB: u64 = 1_000_000_000;
 const GIB: u64 = 1 << 30;
+/// The reasoning efforts both engines take in a request, least first. A model whose own efforts are not known, one
+/// the person brought or any that llama.cpp runs, is offered them all: Splash reads one its chat template does not tell
+/// apart as the nearest it does, and so does llama.cpp, but for those the template refuses (`Lease::provider`).
+const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 /// A release of an engine: one archive, pinned by its address, size and SHA-256.
 #[derive(Clone, Debug)]
@@ -494,6 +498,8 @@ struct Serving {
     asked: (u64, u8),
     context: u64,
     output: u64,
+    /// The efforts its chat template refuses, which llama.cpp answers with an error.
+    rejected: Vec<String>,
     users: usize,
     last: Instant,
     process: Option<Process>,
@@ -553,6 +559,10 @@ pub struct Lease {
     pub output: u64,
     /// The reasoning efforts its server takes (`Local::efforts`), which OpenCode is told as the model's variants.
     pub efforts: Vec<String>,
+    /// Those of them its chat template refuses: each is sent as the nearest it takes.
+    pub rejected: Vec<String>,
+    /// How far the server's log had got when the turn began: what follows is of this turn.
+    mark: u64,
 }
 
 impl Lease {
@@ -563,10 +573,15 @@ impl Lease {
         let url = format!("http://127.0.0.1:{}/v1", self.port);
         let mut model = json!({"name": self.name, "limit": {"context": self.context, "output": self.output}});
         if !self.efforts.is_empty() {
+            // An effort the template refuses is sent as the nearest it takes, or not at all.
+            let sent = |effort: &String| match taken(effort, &self.rejected) {
+                Some(effort) => json!({"reasoningEffort": effort}),
+                None => json!({}),
+            };
             model["variants"] = if v1 {
-                self.efforts.iter().map(|effort| (effort.clone(), json!({"reasoningEffort": effort}))).collect::<serde_json::Map<String, Value>>().into()
+                self.efforts.iter().map(|effort| (effort.clone(), sent(effort))).collect::<serde_json::Map<String, Value>>().into()
             } else {
-                self.efforts.iter().map(|effort| json!({"id": effort, "settings": {"reasoningEffort": effort}})).collect::<Vec<Value>>().into()
+                self.efforts.iter().map(|effort| json!({"id": effort, "settings": sent(effort)})).collect::<Vec<Value>>().into()
             };
             if v1 {
                 model["reasoning"] = json!(true);
@@ -579,6 +594,54 @@ impl Lease {
             json!({"name": "Umbratic", "package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": url}, "models": models})
         }
     }
+
+    /// The tokens a second the model wrote this turn's answers at, as its server said of each in its log.
+    pub fn speed(&self) -> Option<f64> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut log = std::fs::File::open(self.local.root.join(SERVER_LOG)).ok()?;
+        log.seek(SeekFrom::Start(self.mark)).ok()?;
+        let mut said = Vec::new();
+        log.read_to_end(&mut said).ok()?;
+        speed_said(&String::from_utf8_lossy(&said))
+    }
+}
+
+/// The effort sent for `effort` to a server whose chat template refuses `rejected`: itself when it is taken, else the
+/// nearest that is, a lesser one first. None, which turns thinking off, stands in for no other and no other for it.
+fn taken<'a>(effort: &'a str, rejected: &[String]) -> Option<&'a str> {
+    let refused = |effort: &str| rejected.iter().any(|rejected| rejected == effort);
+    if !refused(effort) {
+        return Some(effort);
+    }
+    let levels = &EFFORTS[1..];
+    let at = levels.iter().position(|level| *level == effort)?;
+    levels[..at].iter().rev().chain(&levels[at + 1..]).find(|level| !refused(level)).copied()
+}
+
+/// The tokens a second a server's log says it wrote at, over every answer in `log`: the tokens of all of them by the
+/// time they all took. Splash ends each with "Done · … · output 103 · … · 91.7 tok/s · …"; llama.cpp with
+/// "eval time = 1234.56 ms / 100 tokens (…)", under a line of the same shape for the prompt it read.
+fn speed_said(log: &str) -> Option<f64> {
+    let number = |text: &str| text.trim().replace(',', "").parse::<f64>().ok();
+    let (mut tokens, mut seconds) = (0.0, 0.0);
+    for line in log.lines() {
+        let answer = if line.contains("Done · ") {
+            let part = |unit: &str| line.split(" · ").find_map(|part| part.trim().strip_suffix(unit).and_then(number));
+            let written = line.split(" · ").find_map(|part| part.trim().strip_prefix("output ").and_then(number));
+            written.zip(part(" tok/s")).filter(|(_, rate)| *rate > 0.0).map(|(written, rate)| (written, written / rate))
+        } else if let Some(rest) = line.trim_start().strip_prefix("eval time =") {
+            let (took, rest) = rest.split_once(" ms /").unzip();
+            let written = rest.and_then(|rest| rest.split_once(" tokens")).and_then(|(written, _)| number(written));
+            took.and_then(number).zip(written).map(|(took, written)| (written, took / 1000.0))
+        } else {
+            None
+        };
+        if let Some((written, took)) = answer {
+            tokens += written;
+            seconds += took;
+        }
+    }
+    (tokens > 0.0 && seconds > 0.0).then(|| (tokens / seconds * 10.0).round() / 10.0)
 }
 
 impl Drop for Lease {
@@ -657,8 +720,7 @@ pub fn opencode_keeps(data: &Path, session: &str) -> bool {
 }
 
 /// Lists the local models that are ready among OpenCode's, in place of those listed before, once OpenCode is
-/// installed: it runs them. OpenCode is ready to run, signed in, while it lists any model (`providers::detect`): with
-/// one ready, without any provider of the person's, and no longer once the last is removed and it lists none of its own.
+/// installed: it runs them.
 pub fn list_in(provider: &mut Provider) {
     if provider.id != ProviderId::OpenCode {
         return;
@@ -670,9 +732,6 @@ pub fn list_in(provider: &mut Provider) {
 fn list_ready(provider: &mut Provider, ready: Vec<Model>) {
     provider.models.retain(|model| !model.local);
     provider.models.extend(ready);
-    if provider.installed {
-        provider.signed_in = !provider.models.is_empty();
-    }
 }
 
 impl Local {
@@ -794,19 +853,15 @@ impl Local {
         }
     }
 
-    /// The reasoning efforts a model takes, least first: those Splash recorded as it installed the model, by what the
-    /// model's own chat template makes of them, with "none" first where the model thinks unasked and none turns
-    /// that off. Empty until the model is installed, where its template tells no efforts apart, and with llama.cpp.
+    /// The reasoning efforts a model takes, least first. One Splash installed has those Splash recorded as it did, by
+    /// what the model's own chat template makes of them, with "none" first where the model thinks unasked and none
+    /// turns that off: empty until it is installed, and where its template tells no efforts apart. One the person
+    /// brought, and any that llama.cpp runs, has them all (`EFFORTS`).
     pub fn efforts(&self, entry: &Entry) -> Vec<String> {
-        if self.catalog.as_ref().is_none_or(|catalog| catalog.engine != LocalEngine::Splash) {
-            return Vec::new();
+        match &entry.source {
+            Source::Splash { model, .. } => splash_efforts(&self.model_dir(&entry.id).join("home"), model),
+            Source::Brought { .. } | Source::Gguf { .. } => EFFORTS.iter().map(|effort| (*effort).to_owned()).collect(),
         }
-        let (home, model) = match &entry.source {
-            Source::Splash { model, .. } => (self.model_dir(&entry.id).join("home"), model.clone()),
-            Source::Brought { .. } => (self.brought_home(), format!("{PROVIDER}/{}", entry.id)),
-            Source::Gguf { .. } => return Vec::new(),
-        };
-        splash_efforts(&home, &model)
     }
 
     /// The models that are ready, as OpenCode lists them.
@@ -1781,7 +1836,18 @@ impl Local {
     }
 
     fn leased(self: &Arc<Self>, entry: &Entry, serving: &Serving, efforts: Vec<String>) -> Lease {
-        Lease { local: self.clone(), id: entry.id.clone(), name: entry.name.clone(), port: serving.port, context: serving.context, output: serving.output, efforts }
+        let mark = std::fs::metadata(self.root.join(SERVER_LOG)).map_or(0, |log| log.len());
+        Lease {
+            local: self.clone(),
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            port: serving.port,
+            context: serving.context,
+            output: serving.output,
+            efforts,
+            rejected: serving.rejected.clone(),
+            mark,
+        }
     }
 
     /// What starts the server of a model with `asked`, its context and its KV cache's bits, on `port`: the program,
@@ -1823,7 +1889,7 @@ impl Local {
     /// Starts the server of a model and waits until it answers. A server that does not start is stopped.
     async fn start(&self, entry: &Entry, asked: (u64, u8)) -> Result<Serving, String> {
         let port = free_port()?;
-        let log_path = self.root.join("server.log");
+        let log_path = self.root.join(SERVER_LOG);
         let log = std::fs::File::create(&log_path).map_err(|error| format!("{} could not be started: {error}.", entry.name))?;
         let errors = log.try_clone().map_err(|error| format!("{} could not be started: {error}.", entry.name))?;
         let (program, arguments, folder, environment, ready) = self.server_command(entry, asked, port)?;
@@ -1851,7 +1917,7 @@ impl Local {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         // The context the server says it serves, which may be less than was asked: Splash's, as this Mac's memory holds.
-        let served = served_context(port, ready == "/ready").await;
+        let (served, rejected) = served(port, ready == "/ready").await;
         let context = served.map_or(asked.0, |served| served.min(asked.0));
         Ok(Serving {
             id: entry.id.clone(),
@@ -1859,6 +1925,7 @@ impl Local {
             asked,
             context,
             output: entry.output.min(context / 4),
+            rejected,
             users: 1,
             last: Instant::now(),
             process: Some(process),
@@ -1942,6 +2009,8 @@ type ServerCommand = (PathBuf, Vec<OsString>, Option<PathBuf>, Vec<(String, OsSt
 
 const READY: &str = ".ready";
 const SERVER: &str = "server.json";
+/// What the server running now printed, from its start.
+const SERVER_LOG: &str = "server.log";
 /// In a model's folder while Splash installs it: the installer's process.
 const INSTALLER: &str = "installer.json";
 
@@ -2071,11 +2140,15 @@ fn llama_arguments(file: &Path, id: &str, port: u16, context: u64, kv: u8) -> Ve
     arguments
 }
 
-/// The context a server says it serves: Splash's `/status` says what this Mac's memory holds, llama.cpp's `/props`
-/// what it made.
-async fn served_context(port: u16, splash: bool) -> Option<u64> {
+/// What a server says of itself once it has loaded: the context it serves, and the efforts it refuses. Splash's
+/// `/status` says what context this Mac's memory holds, and Splash refuses no effort; llama.cpp's `/props` says the
+/// context it made, and which efforts the model's chat template raises on (`chat_template_caps`).
+async fn served(port: u16, splash: bool) -> (Option<u64>, Vec<String>) {
     let (path, pointer) = if splash { ("/status", "/capabilities/max_context_tokens") } else { ("/props", "/default_generation_settings/n_ctx") };
-    get(port, path).await.and_then(|(_, body)| serde_json::from_str::<Value>(&body).ok()).and_then(|said| said.pointer(pointer)?.as_u64()).filter(|&tokens| tokens > 0)
+    let Some(said) = get(port, path).await.and_then(|(_, body)| serde_json::from_str::<Value>(&body).ok()) else { return (None, Vec::new()) };
+    let context = said.pointer(pointer).and_then(Value::as_u64).filter(|&tokens| tokens > 0);
+    let rejected = said.pointer("/chat_template_caps/reasoning_effort_rejected").and_then(Value::as_array);
+    (context, rejected.map(|rejected| rejected.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default())
 }
 
 /// Where Splash records how its start on `port` goes, under the HOME it runs with.
@@ -2556,7 +2629,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::new(dir.path().to_owned(), None);
         let mut lease =
-            Lease { local: local.clone(), id: "qwen4-35b-a3b".into(), name: "Qwen4 35B A3B".into(), port: 4321, context: 131_072, output: 16_384, efforts: Vec::new() };
+            Lease { local: local.clone(), id: "qwen4-35b-a3b".into(), name: "Qwen4 35B A3B".into(), port: 4321, context: 131_072, output: 16_384, efforts: Vec::new(), rejected: Vec::new(), mark: 0 };
         assert_eq!(
             lease.provider(false),
             json!({"name": "Umbratic", "package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": "http://127.0.0.1:4321/v1"},
@@ -2573,6 +2646,36 @@ mod tests {
         let v1 = lease.provider(true);
         assert_eq!(v1["models"]["qwen4-35b-a3b"]["variants"], json!({"none": {"reasoningEffort": "none"}, "high": {"reasoningEffort": "high"}}));
         assert_eq!(v1["models"]["qwen4-35b-a3b"]["reasoning"], true);
+        // An effort the model's chat template refuses is sent as the nearest it takes, a lesser one first.
+        lease.efforts = EFFORTS.iter().map(|effort| (*effort).to_owned()).collect();
+        lease.rejected = vec!["xhigh".into(), "max".into()];
+        let sent: Vec<Value> = lease.provider(false)["models"]["qwen4-35b-a3b"]["variants"].as_array().unwrap().iter().map(|variant| variant["settings"]["reasoningEffort"].clone()).collect();
+        assert_eq!(sent, ["none", "low", "medium", "high", "high", "high"]);
+        let refused = |efforts: &[&str]| efforts.iter().map(|effort| (*effort).to_owned()).collect::<Vec<String>>();
+        assert_eq!(taken("low", &refused(&["low"])), Some("medium"));
+        assert_eq!(taken("none", &refused(&["none"])), None);
+        assert_eq!(taken("high", &refused(&["low", "medium", "high", "xhigh", "max"])), None);
+
+        // What the server printed since the turn began says how fast it wrote.
+        std::fs::write(dir.path().join(SERVER_LOG), "12:00:00 Done · request 1 · input 9 · output 500 · TTFT 0.1s · 250.0 tok/s\n").unwrap();
+        assert_eq!(lease.speed(), Some(250.0));
+        lease.mark = std::fs::metadata(dir.path().join(SERVER_LOG)).unwrap().len();
+        assert_eq!(lease.speed(), None);
+    }
+
+    /// How fast a server wrote is the tokens of all its answers by the time they took, in Splash's log and llama.cpp's.
+    #[test]
+    fn speed_is_read_from_the_servers_log() {
+        let splash = "12:36:04 Done · request 1 · input 915 · cached 0 · output 100 · TTFT 0.2s · 100.0 tok/s · 3.8 tok/cycle\n\
+            12:36:05 Engine restarted\n\
+            12:36:06 Done · request 2 · input 7,679 · cached 0 · output 1,200 · tools 15·ef50d63a · TTFT 2.2s · 400.0 tok/s · 2.8 tok/cycle\n";
+        assert_eq!(speed_said(splash), Some(1300.0 / 4.0));
+        let llama = "slot print_timing: id  0 | task 0 | \n\
+            prompt eval time =     120.00 ms /    30 tokens (    4.00 ms per token,   250.00 tokens per second)\n       \
+            eval time =    2000.00 ms /   100 tokens (   20.00 ms per token,    50.00 tokens per second)\n      \
+            total time =    2120.00 ms /   130 tokens\n";
+        assert_eq!(speed_said(llama), Some(50.0));
+        assert_eq!(speed_said("12:36:04 Loading\n"), None);
     }
 
     /// A model's efforts are those Splash recorded as it installed it, with none first where it thinks unasked.
@@ -2595,6 +2698,17 @@ mod tests {
         assert!(splash_efforts(dir.path(), "a/plain:Q4").is_empty());
         assert_eq!(splash_efforts(dir.path(), "a/odd:Q4"), ["none", "low"]);
         assert!(splash_efforts(dir.path(), "a/old:Q4").is_empty() && splash_efforts(dir.path(), "a/other:Q4").is_empty());
+    }
+
+    /// A model the person brought, and any that llama.cpp runs, is offered every effort.
+    #[test]
+    fn a_model_of_unknown_efforts_is_offered_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::new(dir.path().to_owned(), None);
+        let entry = |source: Source| Entry { id: "m".into(), name: "M".into(), size: 0, memory: 0, context: 4096, output: 1024, weights: 0, kv_token: 0, four_bit: true, streams: false, source };
+        assert_eq!(local.efforts(&entry(Source::Brought { files: Vec::new(), detail: None })), EFFORTS);
+        assert_eq!(local.efforts(&entry(Source::Gguf { files: Vec::new() })), EFFORTS);
+        assert!(local.efforts(&entry(Source::Splash { model: "a/b:Q4".into(), revision: None })).is_empty());
     }
 
     /// An engine archive and a model fetched from a stand-in source: checked, unpacked, kept, listed, gone on with from
@@ -3099,10 +3213,9 @@ time.sleep(60)
         let _ = stranger.wait();
     }
 
-    /// OpenCode is signed in while it lists a model: its own or a local one, ready. Once the last local one is
-    /// removed and it lists none of its own, it is not.
+    /// The local models that are ready take the place of those listed before among OpenCode's, and leave its own.
     #[test]
-    fn opencode_is_signed_in_only_while_it_lists_a_model() {
+    fn ready_models_join_opencodes_own() {
         let model =
             |id: &str, local: bool| Model { id: id.into(), label: id.into(), efforts: Vec::new(), context_window: None, fast: false, default: false, local };
         let mut opencode = Provider {
@@ -3134,23 +3247,14 @@ time.sleep(60)
             limited_until: None,
         };
         list_ready(&mut opencode, vec![model("umbratic/m", true)]);
-        assert!(opencode.signed_in);
+        assert_eq!(opencode.models, vec![model("umbratic/m", true)]);
         list_ready(&mut opencode, Vec::new());
-        assert!(!opencode.signed_in && opencode.models.is_empty());
+        assert!(opencode.models.is_empty());
 
         opencode.models = vec![model("openai/gpt", false)];
-        opencode.signed_in = true;
         list_ready(&mut opencode, vec![model("umbratic/m", true)]);
         list_ready(&mut opencode, Vec::new());
-        assert!(opencode.signed_in);
         assert_eq!(opencode.models, vec![model("openai/gpt", false)]);
-
-        // Not installed, it is not told it is signed in.
-        opencode.installed = false;
-        opencode.models.clear();
-        opencode.signed_in = false;
-        list_ready(&mut opencode, vec![model("umbratic/m", true)]);
-        assert!(!opencode.signed_in);
     }
 
     fn support(memory: u64, graphics: u64) -> LocalSupport {

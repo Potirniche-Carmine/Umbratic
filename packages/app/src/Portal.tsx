@@ -2,7 +2,11 @@ import React, {createContext, useContext, useId, useLayoutEffect, useMemo, useSt
 import {StyleSheet, View, useWindowDimensions} from 'react-native';
 
 export type Viewport = {width: number; height: number};
-export type Rect = {x: number; y: number; width: number; height: number};
+export type Rect = {
+  x: number; y: number; width: number; height: number;
+  /** The pointer's place at a secondary click, not a view's: a menu anchored to it opens right there. */
+  pointed?: boolean;
+};
 
 type Layers = {set: (key: string, node: ReactNode | null) => void};
 const PortalContext = createContext<Layers>({set: () => undefined});
@@ -80,6 +84,18 @@ function inWindow(node: View | null): Promise<Rect> {
 export function measure(ref: RefObject<View | null>): Promise<Rect> {
   return Promise.all([inWindow(ref.current), inWindow(layer)]).then(([rect, origin]) => (
     {x: rect.x - origin.x, y: rect.y - origin.y, width: rect.width, height: rect.height}));
+}
+
+/** A place in the window (`pressedAt`) as an anchor in the top layer: where the pointer was at a secondary click, for
+ * a menu to open right there. */
+export function pointed(at: {x: number; y: number}): Promise<Rect> {
+  return inWindow(layer).then(origin => ({x: at.x - origin.x, y: at.y - origin.y, width: 0, height: 0, pointed: true}));
+}
+
+/** The anchor of a row's menu, `width` wide: under the row with its right edge at the row's, or where the pointer was
+ * when a secondary click there opened it. */
+export function rowMenu(anchor: Rect, width: number, height: number = anchor.height): Rect {
+  return anchor.pointed ? anchor : {x: anchor.x + anchor.width - width, y: anchor.y, width, height};
 }
 
 /** Draws `children` in the window's top layer, in the order the portals opened. Handed over in a layout effect, so

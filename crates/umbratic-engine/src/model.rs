@@ -879,11 +879,22 @@ pub struct Author {
     pub role: Role,
     pub provider: ProviderId,
     pub model: String,
+    /// The tokens a second a model of this computer's wrote the message's turn at, as its server said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
 }
 
 impl From<&Agent> for Author {
     fn from(agent: &Agent) -> Self {
-        Author { name: agent.name.clone(), role: agent.role, provider: agent.provider, model: agent.model.clone() }
+        Author { name: agent.name.clone(), role: agent.role, provider: agent.provider, model: agent.model.clone(), speed: None }
+    }
+}
+
+impl Author {
+    /// The author of a message whose turn was written at `speed`.
+    pub fn at(mut self, speed: Option<f64>) -> Author {
+        self.speed = speed;
+        self
     }
 }
 

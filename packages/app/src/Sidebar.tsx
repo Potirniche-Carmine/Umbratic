@@ -1,15 +1,15 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
-import {PanResponder, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {PanResponder, Pressable, ScrollView, StyleSheet, Text, View, type GestureResponderEvent} from 'react-native';
 import {Avatar, CircleDot} from './Avatar';
 import {dot, outstanding, readable, summary, type Dot} from './attention';
 import {Pulse} from './Chat';
 import {Hoverable, Tip} from './controls';
 import {chatsWith, modelDots} from './dms';
 import {draftsVersion, hasDraft, subscribeDrafts} from './drafts';
-import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, secondaryProps, useHoverCursor} from './host';
+import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, pressedAt, secondaryProps, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
 import {hasRing, LimitRings} from './LimitRings';
-import {measure, MenuRow, MenuRule, Popover, type Rect} from './Menu';
+import {isControlClick, measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
 import type {Channel, Provider, ProviderId, Seat} from './protocol';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
@@ -54,17 +54,22 @@ const Row = memo(function Row({label, icon, provider, state, bold, draft, select
   const [overMore, setOverMore] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
   useHoverCursor('pointer', overMore);
-  const handlePress = useCallback(() => {
-    if (onPress) onPress();
-    else if (channelId && onOpenChannel) onOpenChannel(channelId);
-    else if (seat && onOpenDm) onOpenDm(seat);
-  }, [onPress, channelId, onOpenChannel, seat, onOpenDm]);
   const hasMenu = !!(channelId && onOpenMenu);
   const menu = useMemo(() => (hasMenu ? () => { measure(ref).then(anchor => onOpenMenu!(channelId!, anchor)); } : undefined), [hasMenu, channelId, onOpenMenu]);
+  // A secondary click opens the menu where the pointer is; ⋯ opens it under the row.
+  const menuAt = useMemo(() => (hasMenu ? (at: {x: number; y: number} | null) => {
+    (at ? pointed(at) : measure(ref)).then(anchor => onOpenMenu!(channelId!, anchor));
+  } : undefined), [hasMenu, channelId, onOpenMenu]);
+  const handlePress = useCallback((event: GestureResponderEvent) => {
+    if (menuAt && isControlClick(event)) menuAt(pressedAt(event));
+    else if (onPress) onPress();
+    else if (channelId && onOpenChannel) onOpenChannel(channelId);
+    else if (seat && onOpenDm) onOpenDm(seat);
+  }, [menuAt, onPress, channelId, onOpenChannel, seat, onOpenDm]);
   const menuShown = hasMenu && (hovered || !!open);
   return <View ref={ref} collapsable={false} {...hover}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${draft ? ', draft' : ''}`}
-      accessibilityState={{selected}} onPress={handlePress} {...secondaryProps(menu)}
+      accessibilityState={{selected}} onPress={handlePress} {...secondaryProps(menuAt)}
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
       <View style={styles.icon}>
         {provider ? <Avatar provider={provider} size={20} />
@@ -274,7 +279,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
     <View {...grip.panHandlers} {...hoverProps(setGripHovered)} accessibilityLabel="Resize sidebar" style={[styles.grip, cursorStyle('col-resize')]}>
       <View style={[styles.gripLine, (gripHovered || resizing) && {backgroundColor: colors.faint}]} />
     </View>
-    {shown && menu ? <Popover anchor={{x: menu.anchor.x + menu.anchor.width - 190, y: menu.anchor.y, width: 190, height: menu.anchor.height}} width={190} offset={0}
+    {shown && menu ? <Popover anchor={rowMenu(menu.anchor, 190)} width={190} offset={0}
       label={`Options for ${shown.name}`} onClose={() => setMenu(null)} style={styles.menu}>
       <MenuRow label="Rename…" icon="pencil" onPress={run(() => onRename(shown))} />
       {readable(shown) ? <MenuRow label="Mark as read" icon="check" onPress={run(() => onMarkRead(shown))} /> : null}

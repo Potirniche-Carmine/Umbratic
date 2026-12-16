@@ -1,7 +1,7 @@
 import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
 import {StyleSheet, Text, View, type LayoutChangeEvent} from 'react-native';
 import {since} from './attention';
-import {useNow} from './Chat';
+import {Pulse, useNow} from './Chat';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import type {Activity, Agent, Provider, Step, Task} from './protocol';
@@ -10,12 +10,14 @@ import {taskRun} from './tasks';
 import {themed, useTheme} from './theme';
 import type {StepsSource} from './Work';
 
-const CARD_WIDTH = 120;
+const CARD_WIDTH = 184;
 /** Narrower than this, the chat has no room for the card beside readable text, and it is not shown. */
-const ROOM = 720;
-const ROW_HEIGHT = 26;
-/** Around the rows: the card's padding and the room kept above and below it in the chat. */
-const AROUND = 2 * 4 + 2 * 10;
+const ROOM = 780;
+const ROW_HEIGHT = 32;
+/** The line over the rows that says what the card is. */
+const HEAD_HEIGHT = 26;
+/** Around the rows: the card's padding, its heading, and the room kept above and below it in the chat. */
+const AROUND = 2 * 5 + HEAD_HEIGHT + 2 * 10;
 /** Steps read of each turn under way when the card opens on it: enough to find a to-do started long before. */
 const LOG_PAGE = 500;
 const NO_LOGS: Step[][] = [];
@@ -70,8 +72,9 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
 }
 
 /**
- * A small card at the middle of the chat's right edge with what is running in it now: the subagents at work, the
- * commands left running in the background and the tasks being worked on, one row each with how long it has been going. It is not there while nothing runs. Its
+ * A card at the middle of the chat's right edge with what is running in it now, under a breathing dot and the word
+ * Running with how many: the subagents at work, the commands left running in the background and the tasks being
+ * worked on, one row each with its kind's icon on a tile, its name and how long it has been going. It is not there while nothing runs. Its
  * wrapper fills the chat, above the message box, and lets everything outside the card through to the messages; the
  * card stays inside it, as a view outside its parent gets no hover or click on the Mac.
  */
@@ -82,7 +85,7 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
   activity: Record<string, Activity>; tasks: Task[]; agents: Agent[]; providers: Provider[]; steps: StepsSource;
   onOpenAgent: (handle: string, runId?: string, call?: string) => void; onOpenTask: (taskId: string) => void;
 }) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   const now = useNow();
   const [size, setSize] = useState({width: 0, height: 0});
   const onLayout = useCallback((event: LayoutChangeEvent) => {
@@ -116,6 +119,11 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
   }, [onOpenAgent, onOpenTask, runId]);
   return <View pointerEvents="box-none" style={styles.place} onLayout={onLayout}>
     {(rows.length || more) && size.width >= ROOM ? <View style={styles.card}>
+      <View style={styles.head}>
+        <Pulse size={7} color={colors.pass} />
+        <Text selectable={false} numberOfLines={1} style={styles.heading}>Running</Text>
+        <Text selectable={false} style={styles.count}>{items.length}</Text>
+      </View>
       {rows.map(item => <RunningRow key={item.key} item={item} now={now} onOpen={item.open ? open : undefined} />)}
       {more ? <Text selectable={false} style={styles.more}>{`+${more} more`}</Text> : null}
     </View> : null}
@@ -134,8 +142,8 @@ const RunningRow = memo(function RunningRow({item, now, onOpen}: {item: Running;
   const [icon, kind] = KINDS[item.kind];
   const label = `${named}, ${kind}, ${time}`;
   const row = (hovered: boolean) => <>
-    <Icon name={icon} color={hovered ? colors.text : colors.muted} size={13} />
-    <Text selectable={false} numberOfLines={1} style={[styles.name, hovered && {color: colors.text}]}>{item.name}</Text>
+    <View style={[styles.tile, hovered && {backgroundColor: colors.menuSelected}]}><Icon name={icon} color={hovered ? colors.text : colors.secondary} size={14} /></View>
+    <Text selectable={false} numberOfLines={1} style={styles.name}>{item.name}</Text>
     <Text selectable={false} numberOfLines={1} style={styles.time}>{time}</Text>
   </>;
   return <Tip text={named}>
@@ -151,12 +159,16 @@ const RunningRow = memo(function RunningRow({item, now, onOpen}: {item: Running;
 const useStyles = themed(colors => StyleSheet.create({
   // Over the whole chat, the card at the middle of its right edge.
   place: {...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'flex-end', paddingVertical: 10, paddingRight: 12},
-  card: {width: CARD_WIDTH, padding: 4, borderRadius: 10, backgroundColor: colors.panel,
-    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder,
-    shadowColor: colors.shadow, shadowOpacity: 0.08, shadowRadius: 10, shadowOffset: {width: 0, height: 3}},
-  row: {flexDirection: 'row', alignItems: 'center', gap: 6, height: ROW_HEIGHT, paddingHorizontal: 6, borderRadius: 6},
-  name: {flex: 1, minWidth: 0, fontSize: 12.5, lineHeight: 17, fontWeight: '500', color: colors.secondary},
+  card: {width: CARD_WIDTH, padding: 5, borderRadius: 12, backgroundColor: colors.raised,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
+    shadowColor: colors.shadow, shadowOpacity: 0.14, shadowRadius: 16, shadowOffset: {width: 0, height: 5}},
+  head: {flexDirection: 'row', alignItems: 'center', gap: 7, height: HEAD_HEIGHT, paddingHorizontal: 8},
+  heading: {flex: 1, minWidth: 0, fontSize: 12, lineHeight: 16, fontWeight: '600', color: colors.secondary},
+  count: {fontSize: 12, lineHeight: 16, color: colors.muted, fontVariant: ['tabular-nums']},
+  row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: ROW_HEIGHT, paddingHorizontal: 5, borderRadius: 8},
+  tile: {width: 22, height: 22, borderRadius: 6, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
+  name: {flex: 1, minWidth: 0, fontSize: 13, lineHeight: 18, fontWeight: '500', color: colors.text},
   // As the task rows' times: room for the widest of now, 59m, 23h, so a row's words keep their place.
-  time: {fontSize: 12, lineHeight: 17, color: colors.faint, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 26, textAlign: 'right'},
-  more: {fontSize: 12, lineHeight: 17, color: colors.faint, paddingHorizontal: 6, paddingTop: 3, paddingBottom: 4},
+  time: {fontSize: 12, lineHeight: 17, color: colors.muted, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 26, textAlign: 'right'},
+  more: {fontSize: 12, lineHeight: 17, color: colors.muted, paddingHorizontal: 8, paddingTop: 3, paddingBottom: 4},
 }));

@@ -386,12 +386,25 @@ export function pressedKey(event: NativeKey): KeyInfo {
   return {key: key || code || '', shift: !!shiftKey, mod: !!metaKey || (!macos && !!ctrlKey)};
 }
 
-/** Props that call `handler` on a secondary click: the right button, or Control-click on a Mac. A browser reports it
- * as a context menu; macOS gives it no press, only the button of the touch that ends it. */
-export function secondaryProps(handler: (() => void) | undefined): object {
+/** Where a press or a secondary click was in the window, from its top-left corner, or null when its event does not
+ * say: a browser gives it in the page it shows, a desktop host in the window's root view. */
+export function pressedAt(event: unknown): {x: number; y: number} | null {
+  if (!event || typeof event !== 'object') return null;
+  const outer = event as Record<string, unknown>;
+  const inner = (outer.nativeEvent && typeof outer.nativeEvent === 'object' ? outer.nativeEvent : {}) as Record<string, unknown>;
+  const pair = (from: Record<string, unknown>, x: string, y: string) => (
+    typeof from[x] === 'number' && typeof from[y] === 'number' && Number.isFinite(from[x]) && Number.isFinite(from[y])
+      ? {x: from[x] as number, y: from[y] as number} : null);
+  if (web) return pair(outer, 'clientX', 'clientY') ?? pair(inner, 'clientX', 'clientY');
+  return pair(inner, 'pageX', 'pageY');
+}
+
+/** Props that call `handler` on a secondary click, with where it was (`pressedAt`): the right button, or Control-click
+ * on a Mac. A browser reports it as a context menu; macOS gives it no press, only the button of the touch that ends it. */
+export function secondaryProps(handler: ((at: {x: number; y: number} | null) => void) | undefined): object {
   if (!handler) return {};
-  if (web) return {onContextMenu: (event: {preventDefault(): void}) => { event.preventDefault(); handler(); }};
-  if (macos) return {onTouchEnd: (event: {nativeEvent: {button?: number}}) => { if (event.nativeEvent.button === 2) handler(); }};
+  if (web) return {onContextMenu: (event: {preventDefault(): void}) => { event.preventDefault(); handler(pressedAt(event)); }};
+  if (macos) return {onTouchEnd: (event: {nativeEvent: {button?: number}}) => { if (event.nativeEvent.button === 2) handler(pressedAt(event)); }};
   return {};
 }
 

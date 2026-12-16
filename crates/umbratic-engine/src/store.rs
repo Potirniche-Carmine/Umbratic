@@ -1327,6 +1327,21 @@ impl Store {
         Ok(())
     }
 
+    /// A chat begins with its first message, however long ago it was made and left empty: it is from then, and takes
+    /// `name`, when the message gives it one.
+    pub fn begin_chat(&self, id: &str, name: Option<&str>) -> Result<()> {
+        let at = now();
+        let db = self.lock();
+        db.prepare_cached("update channels set created_at = ?2, name = coalesce(?3, name) where id = ?1").map_err(failed)?.execute(params![id, at, name]).map_err(failed)?;
+        self.patch_channel(id, |channel| {
+            channel.created_at = at;
+            if let Some(name) = name {
+                channel.name = name.to_owned();
+            }
+        });
+        Ok(())
+    }
+
     /// Moves a channel to another folder, or to its scratch folder with `None`. What it kept of the folder it worked
     /// in goes: its branch and landing card. Its scratch folder is made on demand.
     pub fn set_channel_folder(&self, id: &str, folder: Option<&str>) -> Result<()> {
@@ -3223,6 +3238,25 @@ mod tests {
         assert!(err.contains("newer version"), "unexpected error: {err}");
     }
 
+    /// A chat is from its first message: one made and left empty is dated anew when it begins, and named then.
+    #[test]
+    fn a_chat_is_dated_from_when_it_begins() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let dm = store.add_channel(ChannelKind::Dm, "New chat", None, Some(&seat()), false).unwrap();
+        store.lock().execute("update channels set created_at = 1 where id = ?1", [&dm.id]).unwrap();
+        let before = now();
+        store.begin_chat(&dm.id, Some("Fix the parser")).unwrap();
+        let kept = store.channel(&dm.id).unwrap();
+        assert!(kept.created_at >= before);
+        assert_eq!(kept.name, "Fix the parser");
+        let stored: (i64, String) = store.lock().query_row("select created_at, name from channels where id = ?1", [&dm.id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(stored, (kept.created_at, "Fix the parser".to_owned()));
+        // With no name to give, the one it has stays.
+        store.begin_chat(&dm.id, None).unwrap();
+        assert_eq!(store.channel(&dm.id).unwrap().name, "Fix the parser");
+    }
+
     /// A channel with no folder works in a scratch folder of its own, which goes with it.
     #[test]
     fn channels_keep_their_folder_or_a_scratch_one() {
@@ -3316,7 +3350,7 @@ mod tests {
         assert_eq!(store.snapshot_data("settings", "current").unwrap().channels[0].notes, "Ships Fridays.");
 
         // Tasks are numbered per channel, and a thread message counts as a reply of its task.
-        let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into() };
+        let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), speed: None };
         let first = store.add_task(&id, "worker-1", "Fix login", true, "Fix the login.", &author, 4, &[]).unwrap();
         let second = store.add_task(&id, "worker-2", "Read docs", false, "Read the docs.", &author, 4, &[]).unwrap();
         assert_eq!((first.task.id.as_str(), second.task.id.as_str()), ("1", "2"));
@@ -3344,7 +3378,7 @@ mod tests {
         let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
         let one = store.add_channel(ChannelKind::Channel, "one", Some("/tmp/one"), None, false).unwrap().id;
         let two = store.add_channel(ChannelKind::Channel, "two", Some("/tmp/two"), None, false).unwrap().id;
-        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into() };
+        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), speed: None };
         for (channel, title) in [(&one, "Open"), (&one, "Done lately"), (&two, "Waiting"), (&two, "Done long ago"), (&two, "Old but open")] {
             store.add_task(channel, "worker-1", title, true, "Do it.", &author, 0, &["weekly-update".to_owned()]).unwrap();
         }

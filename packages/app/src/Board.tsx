@@ -11,7 +11,7 @@ import {ConfirmDialog} from './Dialog';
 import {folderName} from './dms';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
 import {Icon} from './Icon';
-import {measure, MenuRow, MenuRule, Popover, type Rect} from './Menu';
+import {measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
 import type {Agent, Automation, Channel, Provider, Schedule, Task} from './protocol';
 import {scheduleWords} from './schedules';
 import {agentModelName, authorModelName, roleLabel} from './team';
@@ -109,8 +109,10 @@ const AutomationCard = memo(function AutomationCard({automation, channel, now, o
   const [hovered, setHovered] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
   const menu = () => { measure(ref).then(anchor => onMenu(automation, anchor)); };
+  // A secondary click opens the menu where the pointer is; ⋯ opens it under the card's right end.
+  const menuAt = (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(automation, anchor)); };
   return <View ref={ref} collapsable={false} {...hover}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(channel.id)} {...secondaryProps(menu)}
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(channel.id)} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
       <Text selectable={false} numberOfLines={2} style={[styles.title, styles.automationTitle]}>{automation.title}</Text>
       <View style={styles.line}>
@@ -217,7 +219,7 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
           paused={paused} stacked={stacked} onOpen={onOpen} onOpenTask={onOpenTask} onMenu={onMenu} />)}
       </View>
     </View>
-    {menu ? <Popover anchor={{x: menu.anchor.x + menu.anchor.width - 190, y: menu.anchor.y, width: 190, height: 30}} width={190} offset={4}
+    {menu ? <Popover anchor={rowMenu(menu.anchor, 190, 30)} width={190} offset={4}
       label={`Options for ${menu.automation.title}`} onClose={() => setMenu(null)}>
       <MenuRow label="Run now" icon="play" onPress={run(automation => automationActions.run(automation.id))} />
       {menu.automation.paused

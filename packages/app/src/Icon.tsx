@@ -1,47 +1,49 @@
 import React from 'react';
+import {PixelRatio} from 'react-native';
 import Svg, {Circle, Path, Rect} from 'react-native-svg';
-import ArrowUpIcon from 'lucide-react-native/icons/arrow-up';
-import ArchiveIcon from 'lucide-react-native/icons/archive';
-import UnarchiveIcon from 'lucide-react-native/icons/archive-restore';
-import SwapIcon from 'lucide-react-native/icons/arrow-left-right';
-import BookOpenIcon from 'lucide-react-native/icons/book-open';
-import BotIcon from 'lucide-react-native/icons/bot';
-import CheckIcon from 'lucide-react-native/icons/check';
-import ChevronDownIcon from 'lucide-react-native/icons/chevron-down';
-import ChevronLeftIcon from 'lucide-react-native/icons/chevron-left';
-import ChevronRightIcon from 'lucide-react-native/icons/chevron-right';
-import CircleAlertIcon from 'lucide-react-native/icons/circle-alert';
-import CircleCheckIcon from 'lucide-react-native/icons/circle-check';
-import ClockIcon from 'lucide-react-native/icons/clock';
-import GoalIcon from 'lucide-react-native/icons/goal';
-import CopyIcon from 'lucide-react-native/icons/copy';
-import UpIcon from 'lucide-react-native/icons/corner-left-up';
-import DownloadIcon from 'lucide-react-native/icons/download';
-import MoreIcon from 'lucide-react-native/icons/ellipsis';
-import NotesIcon from 'lucide-react-native/icons/notebook-text';
-import ExternalIcon from 'lucide-react-native/icons/external-link';
-import FileIcon from 'lucide-react-native/icons/file';
-import FolderIcon from 'lucide-react-native/icons/folder';
-import BranchIcon from 'lucide-react-native/icons/git-branch';
-import ZapIcon from 'lucide-react-native/icons/zap';
-import HashIcon from 'lucide-react-native/icons/hash';
-import BoardIcon from 'lucide-react-native/icons/square-kanban';
-import ListTodoIcon from 'lucide-react-native/icons/list-todo';
-import PaperclipIcon from 'lucide-react-native/icons/paperclip';
-import PauseIcon from 'lucide-react-native/icons/pause';
-import PencilIcon from 'lucide-react-native/icons/pencil';
-import PlayIcon from 'lucide-react-native/icons/play';
-import PlugIcon from 'lucide-react-native/icons/plug';
-import RefreshIcon from 'lucide-react-native/icons/refresh-cw';
-import ResetIcon from 'lucide-react-native/icons/rotate-ccw';
-import SettingsIcon from 'lucide-react-native/icons/settings';
-import ShieldCheckIcon from 'lucide-react-native/icons/shield-check';
-import SlashIcon from 'lucide-react-native/icons/square-slash';
-import TerminalIcon from 'lucide-react-native/icons/square-terminal';
-import PlusIcon from 'lucide-react-native/icons/plus';
-import TrashIcon from 'lucide-react-native/icons/trash-2';
-import UsersIcon from 'lucide-react-native/icons/users';
-import CloseIcon from 'lucide-react-native/icons/x';
+import {outline, type Shape} from './glyph';
+import {__iconData as ArrowUpIcon} from 'lucide-react-native/icons/arrow-up';
+import {__iconData as ArchiveIcon} from 'lucide-react-native/icons/archive';
+import {__iconData as UnarchiveIcon} from 'lucide-react-native/icons/archive-arrow-up';
+import {__iconData as SwapIcon} from 'lucide-react-native/icons/arrow-left-right';
+import {__iconData as BookOpenIcon} from 'lucide-react-native/icons/book-open';
+import {__iconData as BotIcon} from 'lucide-react-native/icons/bot';
+import {__iconData as CheckIcon} from 'lucide-react-native/icons/check';
+import {__iconData as ChevronDownIcon} from 'lucide-react-native/icons/chevron-down';
+import {__iconData as ChevronLeftIcon} from 'lucide-react-native/icons/chevron-left';
+import {__iconData as ChevronRightIcon} from 'lucide-react-native/icons/chevron-right';
+import {__iconData as CircleAlertIcon} from 'lucide-react-native/icons/circle-exclamation-point';
+import {__iconData as CircleCheckIcon} from 'lucide-react-native/icons/circle-check';
+import {__iconData as ClockIcon} from 'lucide-react-native/icons/clock';
+import {__iconData as GoalIcon} from 'lucide-react-native/icons/goal';
+import {__iconData as CopyIcon} from 'lucide-react-native/icons/copy';
+import {__iconData as UpIcon} from 'lucide-react-native/icons/corner-left-up';
+import {__iconData as DownloadIcon} from 'lucide-react-native/icons/download';
+import {__iconData as MoreIcon} from 'lucide-react-native/icons/ellipsis';
+import {__iconData as NotesIcon} from 'lucide-react-native/icons/notebook-text';
+import {__iconData as ExternalIcon} from 'lucide-react-native/icons/external-link';
+import {__iconData as FileIcon} from 'lucide-react-native/icons/file';
+import {__iconData as FolderIcon} from 'lucide-react-native/icons/folder';
+import {__iconData as BranchIcon} from 'lucide-react-native/icons/git-branch';
+import {__iconData as ZapIcon} from 'lucide-react-native/icons/zap';
+import {__iconData as HashIcon} from 'lucide-react-native/icons/hash';
+import {__iconData as BoardIcon} from 'lucide-react-native/icons/square-kanban';
+import {__iconData as ListTodoIcon} from 'lucide-react-native/icons/list-todo';
+import {__iconData as PaperclipIcon} from 'lucide-react-native/icons/paperclip';
+import {__iconData as PauseIcon} from 'lucide-react-native/icons/pause';
+import {__iconData as PencilIcon} from 'lucide-react-native/icons/pencil';
+import {__iconData as PlayIcon} from 'lucide-react-native/icons/play';
+import {__iconData as PlugIcon} from 'lucide-react-native/icons/plug';
+import {__iconData as RefreshIcon} from 'lucide-react-native/icons/refresh-cw';
+import {__iconData as ResetIcon} from 'lucide-react-native/icons/rotate-ccw';
+import {__iconData as SettingsIcon} from 'lucide-react-native/icons/settings';
+import {__iconData as ShieldCheckIcon} from 'lucide-react-native/icons/shield-check';
+import {__iconData as SlashIcon} from 'lucide-react-native/icons/square-slash';
+import {__iconData as TerminalIcon} from 'lucide-react-native/icons/square-terminal';
+import {__iconData as PlusIcon} from 'lucide-react-native/icons/plus';
+import {__iconData as TrashIcon} from 'lucide-react-native/icons/trash';
+import {__iconData as UsersIcon} from 'lucide-react-native/icons/users';
+import {__iconData as CloseIcon} from 'lucide-react-native/icons/x';
 
 type GlyphProps = {size?: number; color?: string; strokeWidth?: number; accessible?: boolean};
 
@@ -116,35 +118,63 @@ function ChatDotsGlyph({size = 16, color = 'currentColor', strokeWidth, accessib
   </Svg>;
 }
 
-// One import per icon keeps the rest of Lucide out of the bundle.
-const icons = {
-  archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, bot: BotIcon, check: CheckIcon,
-  chatDots: ChatDotsGlyph, chevronDown: ChevronDownIcon,
-  chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
+// One import per icon keeps the rest of Lucide out of the bundle. Each is the icon's drawing, on Lucide's 24-unit grid.
+const drawings = {
+  archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, bot: BotIcon, check: CheckIcon,
+  chevronDown: ChevronDownIcon, chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, goal: GoalIcon,
   hash: HashIcon, board: BoardIcon, swap: SwapIcon, listTodo: ListTodoIcon,
-  mic: MicIcon, micOff: MicOffIcon,
-  panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
-  shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon, terminal: TerminalIcon,
+  shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
   trash: TrashIcon, users: UsersIcon, close: CloseIcon, branch: BranchIcon, zap: ZapIcon,
 };
 
-export type IconName = keyof typeof icons;
+/** The glyphs drawn here: the microphone, and the pixel-snapped 16-unit ones, which keep their own stroke unless one is given. */
+const glyphs = {
+  mic: MicIcon, micOff: MicOffIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, chatDots: ChatDotsGlyph, search: SearchGlyph,
+  panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
+};
 
-/** The pixel-snapped 16-unit glyphs: each keeps its own stroke unless one is given. */
+export type IconName = keyof typeof drawings | keyof typeof glyphs;
+
 const snapped = new Set<IconName>(['panelLeft', 'panelLeftOpen', 'panelRight', 'panelRightOpen', 'arrowLeft', 'arrowRight', 'search', 'chatDots']);
+
+/** The outlines already fitted, by icon, size and the screen's pixels: a list of rows draws the same few many times. */
+const fitted = new Map<string, {d: string; box: number; line: number}>();
+
+/** A Lucide drawing fitted to the screen's pixels (`glyph.ts`): its path, in pixels of an icon `size` points across
+ * on a screen of `scale` pixels a point, with lines `points` wide that fill whole pixels. */
+function fit(name: keyof typeof drawings, size: number, points: number, scale: number) {
+  const key = `${name}:${size}:${points}:${scale}`;
+  let known = fitted.get(key);
+  if (!known) {
+    const pixels = points * scale;
+    const whole = Math.max(1, Math.round(pixels / 1.2));
+    const box = size * scale;
+    known = {d: outline(drawings[name].node as readonly Shape[], box, whole), box, line: Math.max(pixels, whole)};
+    fitted.set(key, known);
+  }
+  return known;
+}
 
 /**
  * A glyph in one colour. `stroke` (1.8 by default) is in the 24-unit grid of the drawing, so it thins as the icon
- * shrinks: below 16px it is thickened to draw as wide a line as at 16px, so small icons do not fade. The 16-unit
+ * shrinks: below 16px it is thickened to draw as wide a line as at 16px, so small icons do not fade. A Lucide drawing
+ * is fitted to the screen's pixels, so its straight lines are sharp where a point is one pixel too. The 16-unit
  * glyphs take `stroke` as given, or their own.
  */
 export const Icon = React.memo(function Icon({name, color, size = 16, stroke}: {name: IconName; color: string; size?: number; stroke?: number}) {
-  const Glyph = icons[name];
-  if (snapped.has(name)) return <Glyph accessible={false} size={size} color={color} strokeWidth={stroke} />;
+  if (name in glyphs) {
+    const Glyph = glyphs[name as keyof typeof glyphs];
+    const line = stroke ?? 1.8;
+    const strokeWidth = snapped.has(name) ? stroke : size < 16 ? Math.min(line * 16 / size, 3) : line;
+    return <Glyph accessible={false} size={size} color={color} strokeWidth={strokeWidth} />;
+  }
   const line = stroke ?? 1.8;
-  const strokeWidth = size < 16 ? Math.min(line * 16 / size, 3) : line;
-  return <Glyph accessible={false} size={size} color={color} strokeWidth={strokeWidth} />;
+  const points = (size < 16 ? Math.min(line * 16 / size, 3) : line) * size / 24;
+  const {d, box, line: width} = fit(name as keyof typeof drawings, size, points, PixelRatio.get() || 1);
+  return <Svg width={size} height={size} viewBox={`0 0 ${box} ${box}`} fill="none" accessible={false}>
+    <Path d={d} stroke={color} strokeWidth={width} strokeLinecap="round" strokeLinejoin="round" />
+  </Svg>;
 });

@@ -8,7 +8,7 @@ import {hoverProps, onWindowBlur, pointerAt, secondaryProps, useCursorOver, useS
 import {Icon, type IconName} from './Icon';
 import {measure, Portal, useViewport, type Rect} from './Portal';
 
-export {measure, type Rect} from './Portal';
+export {measure, pointed, rowMenu, type Rect} from './Portal';
 
 /**
  * All of the window behind what is open over it: a press there closes that immediately (including fast clicks,

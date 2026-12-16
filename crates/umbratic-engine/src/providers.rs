@@ -398,7 +398,12 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         paths.output(&program, &["--version"], QUICK),
         async {
             if id == ProviderId::OpenCode {
-                opencode_models(paths, &program).await.map(|(models, own)| (models, !own))
+                // A listing that fails says nothing of what there is to run, so it is asked for once more.
+                let listed = match opencode_models(paths, &program).await {
+                    None => opencode_models(paths, &program).await,
+                    listed => listed,
+                };
+                listed.map(|(models, own)| (models, !own))
             } else {
                 models(id, paths, &program).await.map(|models| (models, false))
             }
@@ -415,9 +420,11 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
     provider.version = said.map(|line| version_in(&line).unwrap_or(line));
     // Antigravity and Grok Build have no command that says whether they are signed in. Antigravity lists its models
-    // only when it is, and Grok Build says so above its list. OpenCode is ready once it lists any model.
-    provider.signed_in = authed.unwrap_or_else(|| listed.is_some());
-    let (models, free_only) = listed.unwrap_or_default();
+    // only when it is, and Grok Build says so above its list. OpenCode needs no sign-in: installed, it is ready, and
+    // until it lists a provider of the person's it is offered one.
+    let open = id == ProviderId::OpenCode;
+    provider.signed_in = authed.unwrap_or_else(|| open || listed.is_some());
+    let (models, free_only) = listed.unwrap_or((Vec::new(), open));
     provider.models = models;
     provider.free_only = free_only;
     crate::local::list_in(&mut provider);
@@ -1674,6 +1681,8 @@ impl Steering {
 pub struct Reply {
     pub text: String,
     pub session: Option<String>,
+    /// The tokens a second a model of this computer's wrote the turn at (`Lease::speed`).
+    pub speed: Option<f64>,
 }
 
 /// Result of compacting a CLI session.
@@ -1837,8 +1846,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             add(&["-p", &prompt, "--output-format", "stream-json"]);
             let bridge = turn.bridge.is_some();
             match turn.access {
-                Access::Read if bridge => add(&["--mode", "plan", "--sandbox", "--settings", &antigravity_read_settings()]),
-                Access::Read => add(&["--mode", "plan", "--sandbox"]),
+                Access::Read => add(&["--mode", "plan", "--sandbox", "--settings", &antigravity_read_settings(bridge)]),
                 Access::Auto => add(&["--mode", "auto", "--sandbox", "--settings", &antigravity_settings(turn.folder, bridge)]),
                 Access::Full => add(&["--mode", "auto", "--dangerously-skip-permissions"]),
             }
@@ -1949,17 +1957,22 @@ fn claude_message(text: &str, images: &[MessageImage]) -> Result<String, String>
 /// its history, so that is allowed by name.
 fn antigravity_settings(folder: &Path, bridge: bool) -> String {
     let mut settings = json!({"toolPermission": "proceed-in-sandbox"});
-    let mut allow = Vec::new();
+    let mut allow = vec![antigravity_tools_rule()];
     if let Some(history) = history_outside(folder) {
         allow.push(format!("write_file({})", history.display().to_string().replace('\\', "/")));
     }
     if bridge {
         allow.push(antigravity_bridge_rule());
     }
-    if !allow.is_empty() {
-        settings["permissions"] = json!({"allow": allow});
-    }
+    settings["permissions"] = json!({"allow": allow});
     settings.to_string()
+}
+
+/// Antigravity keeps what each tool of an MCP server takes in a file of its own, under its folder in the person's
+/// home, and reads it before it first calls the tool. That folder is outside the one the turn works in, so headless
+/// the reading is refused, and Antigravity ends a turn at the first thing refused: it is allowed by name.
+fn antigravity_tools_rule() -> String {
+    format!("read_file({})", home().join(".gemini/antigravity-cli/mcp").display().to_string().replace('\\', "/"))
 }
 
 /// Headless, Antigravity says no to a tool it would ask about, as it would about Umbratic's: they are allowed by name.
@@ -1967,8 +1980,12 @@ fn antigravity_bridge_rule() -> String {
     format!("mcp({UMBRATIC_MCP_NAME}/*)")
 }
 
-fn antigravity_read_settings() -> String {
-    json!({"permissions": {"allow": [antigravity_bridge_rule()]}}).to_string()
+fn antigravity_read_settings(bridge: bool) -> String {
+    let mut allow = vec![antigravity_tools_rule()];
+    if bridge {
+        allow.push(antigravity_bridge_rule());
+    }
+    json!({"permissions": {"allow": allow}}).to_string()
 }
 
 /// The folder a repository keeps its history in, when that is not inside `folder`: a worktree's is in the
@@ -3703,6 +3720,8 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     }
     let status = child.wait().await.map_err(|error| format!("{} stopped unexpectedly: {error}.", facts.name))?;
     running.ended();
+    // What the model's server said of its speed is read before the server is let go.
+    let speed = lease.as_ref().and_then(crate::local::Lease::speed);
     drop(lease);
     let complaints = strip_ansi(&complaints.await.unwrap_or_default());
     crate::log_debug!(
@@ -3722,10 +3741,10 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     }
     // With its answers told apart, the reply is the one not told yet; with all of them told, it is nothing more.
     if turn.apart && (said_apart || !progress.answers.is_empty()) {
-        return Ok(Reply { text: progress.answers.join("\n\n"), session: progress.session });
+        return Ok(Reply { text: progress.answers.join("\n\n"), session: progress.session, speed });
     }
     match progress.text {
-        Some(text) if !text.trim().is_empty() => Ok(Reply { text: text.trim().to_owned(), session: progress.session }),
+        Some(text) if !text.trim().is_empty() => Ok(Reply { text: text.trim().to_owned(), session: progress.session, speed }),
         _ if status.success() => Err(format!("{} ended its turn without an answer.", facts.name)),
         _ => Err(format!("{} could not run: {}", facts.name, clip_end(&complaints))),
     }
@@ -5714,13 +5733,16 @@ pub(crate) mod tests {
             line(turn(ProviderId::Codex, Access::Full, Some("t-2"))),
             "exec --json --skip-git-repo-check --color never -c approval_policy=\"never\" --dangerously-bypass-approvals-and-sandbox -c sandbox_mode=\"danger-full-access\" --model m resume t-2 -"
         );
+        // Antigravity may read what its MCP tools take, in its own folder outside the one it works in.
+        let tools = antigravity_tools_rule();
+        assert!(tools.starts_with("read_file(") && tools.ends_with("/.gemini/antigravity-cli/mcp)"));
         assert_eq!(
             line(turn(ProviderId::Antigravity, Access::Read, None)),
-            "-p Do it. --output-format stream-json --mode plan --sandbox --model m"
+            format!("-p Do it. --output-format stream-json --mode plan --sandbox --settings {{\"permissions\":{{\"allow\":[\"{tools}\"]}}}} --model m")
         );
         assert_eq!(
             line(turn(ProviderId::Antigravity, Access::Auto, None)),
-            "-p Do it. --output-format stream-json --mode auto --sandbox --settings {\"toolPermission\":\"proceed-in-sandbox\"} --model m"
+            format!("-p Do it. --output-format stream-json --mode auto --sandbox --settings {{\"permissions\":{{\"allow\":[\"{tools}\"]}},\"toolPermission\":\"proceed-in-sandbox\"}} --model m")
         );
     }
 
@@ -5871,10 +5893,12 @@ pub(crate) mod tests {
         assert_eq!(history_outside(&repo.join("docs")), Some(repo.join(".git")));
         assert_eq!(history_outside(&worktree), Some(repo.join(".git")));
         assert_eq!(history_outside(&worktree.join("src")), Some(repo.join(".git")));
-        assert_eq!(antigravity_settings(&repo, false), r#"{"toolPermission":"proceed-in-sandbox"}"#);
+        let tools = antigravity_tools_rule();
+        let settings: Value = serde_json::from_str(&antigravity_settings(&repo, false)).unwrap();
+        assert_eq!(settings, json!({"toolPermission": "proceed-in-sandbox", "permissions": {"allow": [tools]}}));
         let settings: Value = serde_json::from_str(&antigravity_settings(&worktree, false)).unwrap();
         let history = repo.join(".git").display().to_string().replace('\\', "/");
-        assert_eq!(settings, json!({"toolPermission": "proceed-in-sandbox", "permissions": {"allow": [format!("write_file({history})")]}}));
+        assert_eq!(settings, json!({"toolPermission": "proceed-in-sandbox", "permissions": {"allow": [tools, format!("write_file({history})")]}}));
     }
 
     #[test]
@@ -6180,7 +6204,9 @@ pub(crate) mod tests {
         let antigravity = line(ProviderId::Antigravity, lead);
         assert!(antigravity.contains("--mode plan --sandbox --settings"));
         assert!(antigravity.contains(&format!("mcp({UMBRATIC_MCP_NAME}/*)")));
-        assert!(!line(ProviderId::Antigravity, None).contains("--settings"));
+        // Without Umbratic's tools it is allowed only the reading of what its other tools take.
+        assert!(!line(ProviderId::Antigravity, None).contains("mcp("));
+        assert!(line(ProviderId::Antigravity, None).contains(&antigravity_tools_rule()));
 
         let grok = line(ProviderId::Grok, lead);
         assert!(grok.contains("--permission-mode plan --sandbox read-only"));
@@ -6227,7 +6253,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             line(ProviderId::Antigravity, "high"),
-            "-p Do it. --output-format stream-json --mode auto --sandbox --settings {\"toolPermission\":\"proceed-in-sandbox\"} --model m --effort high"
+            format!(
+                "-p Do it. --output-format stream-json --mode auto --sandbox --settings {{\"permissions\":{{\"allow\":[\"{}\"]}},\"toolPermission\":\"proceed-in-sandbox\"}} --model m --effort high",
+                antigravity_tools_rule()
+            )
         );
         assert_eq!(
             line(ProviderId::Grok, "high"),

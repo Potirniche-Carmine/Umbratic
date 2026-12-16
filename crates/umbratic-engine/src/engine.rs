@@ -2546,7 +2546,7 @@ impl Engine {
     /// Says so in its thread, tells the lead, and returns what the worker is told.
     async fn move_task(&self, context: &Context, kept: &StoredTask, from: &Agent, seat: &Seat, until: Option<i64>) -> String {
         let (channel_id, id) = (&context.channel_id, &kept.task.id);
-        let author = Author { name: providers::agent_name(seat.provider), role: Role::Worker, provider: seat.provider, model: seat.model.clone() };
+        let author = Author { name: providers::agent_name(seat.provider), role: Role::Worker, provider: seat.provider, model: seat.model.clone(), speed: None };
         let _ = self.store.set_task_seat(channel_id, id, Some(seat), &author);
         let _ = self.store.set_task_session(channel_id, id, None);
         let moved = json!({"from": from.provider, "to": seat.provider, "until": until}).to_string();
@@ -2654,11 +2654,10 @@ impl Engine {
             self.store.set_archived(std::slice::from_ref(&stored.id), false)?;
             self.changed_channel(channel_id);
         }
-        // A DM is named by its first message.
-        if stored.kind == ChannelKind::Dm && stored.name == NEW_CHAT && self.store.newest(channel_id)? == 0 {
-            if let Some(name) = chat_name(body) {
-                self.store.rename_channel(channel_id, &name)?;
-            }
+        // A DM begins with its first message, which names it: one opened and left empty a day ago is from now.
+        if stored.kind == ChannelKind::Dm && self.store.newest(channel_id)? == 0 {
+            let name = if stored.name == NEW_CHAT { chat_name(body) } else { None };
+            self.store.begin_chat(channel_id, name.as_deref())?;
         }
         let folder = self.folder_of(&stored);
         if stored.folder.is_none() {
@@ -3335,7 +3334,7 @@ impl Engine {
                             biased;
                             _ = cancel.notified() => return,
                             // Ended early, the turn says nothing: what it did is in its session.
-                            _ = interrupt.notified() => Ok(String::new()),
+                            _ = interrupt.notified() => Ok((String::new(), None)),
                             turned = self.turn_in(&context, &context.team_cwd, &lead, &prompt, &images) => turned,
                         })
                     }
@@ -3366,7 +3365,7 @@ impl Engine {
                 return self.pause_lead(&context.channel_id, lead.provider, until, waiting);
             };
             match turned {
-                Ok(reply) => {
+                Ok((reply, speed)) => {
                     if context.direct {
                         let _ = self.snapshot_team(&context).await;
                     }
@@ -3375,7 +3374,7 @@ impl Engine {
                     let said = if quiet {
                         None
                     } else {
-                        self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Message, true, &reply, None, false)
+                        self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, &reply, None, false, speed)
                     };
                     let started = held(&self.runs)
                         .get_mut(&context.channel_id)
@@ -3914,7 +3913,7 @@ impl Engine {
             if let Some(session) = reply.session.as_deref() {
                 let _ = self.store.set_task_session(&channel_id, &task_id, Some(session));
             }
-            self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Report, &reply.text, None, Some(Author::from(&agent)));
+            self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Report, &reply.text, None, Some(Author::from(&agent).at(reply.speed)));
             // What was written to it meanwhile is its next turn. With nothing, its report wakes the lead and it is done
             // until written to again.
             let mut queued = done.take(false);
@@ -4090,7 +4089,7 @@ impl Engine {
             match reviewed {
                 Ok(review) => {
                     let verdict = team::verdict(&review.text);
-                    self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Review, &review.text, Some(verdict), Some(Author::from(reviewer)));
+                    self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Review, &review.text, Some(verdict), Some(Author::from(reviewer).at(review.speed)));
                     if verdict == Verdict::Fail && round < REVIEW_ROUNDS {
                         return Ok(team::completion_rework_prompt(&review.text, handle, &named));
                     }
@@ -4537,7 +4536,7 @@ impl Engine {
 
     /// One turn of a DM's agent or a channel's lead in `cwd`: its CLI continues the lead's session, or starts one
     /// with its brief.
-    async fn turn_in(self: &Arc<Self>, context: &Context, cwd: &Path, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<String> {
+    async fn turn_in(self: &Arc<Self>, context: &Context, cwd: &Path, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<(String, Option<f64>)> {
         let key = (context.channel_id.clone(), agent.handle.clone());
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
@@ -4716,7 +4715,7 @@ impl Engine {
                 self.emit_context(&context.channel_id, &usage);
             }
         }
-        Ok(reply.text)
+        Ok((reply.text, reply.speed))
     }
 
     /// Says whether the lead's turn under way goes on in a kept session, and so whether Send now can end it early.
@@ -4789,6 +4788,23 @@ impl Engine {
         verdict: Option<Verdict>,
         broadcast_snapshot: bool,
     ) -> Option<Message> {
+        self.say_written(context, from, to, kind, main, body, verdict, broadcast_snapshot, None)
+    }
+
+    /// Says what a turn ended with, written at `speed` when a model of this computer's wrote it.
+    #[allow(clippy::too_many_arguments)]
+    fn say_written(
+        &self,
+        context: &Context,
+        from: &str,
+        to: &[&str],
+        kind: MessageKind,
+        main: bool,
+        body: &str,
+        verdict: Option<Verdict>,
+        broadcast_snapshot: bool,
+        speed: Option<f64>,
+    ) -> Option<Message> {
         let draft = Draft {
             channel_id: &context.channel_id,
             run_id: &context.run_id,
@@ -4799,7 +4815,7 @@ impl Engine {
             body,
             images: Vec::new(),
             verdict,
-            author: context.agent(from).map(Author::from),
+            author: context.agent(from).map(|agent| Author::from(agent).at(speed)),
             thread: None,
         };
         // A channel removed while its team worked has nowhere to keep this.
@@ -7296,7 +7312,7 @@ mod tests {
         let (_scratch, project, engine) = started().await;
         let one = channel_in(&engine, &project).await;
         let two = channel_in(&engine, &project).await;
-        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into() };
+        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), speed: None };
         engine.store.add_task(&one, "worker-1", "Fix login", true, "Fix it.", &author, 0, &[]).unwrap();
         engine.store.add_task(&two, "worker-1", "Read docs", false, "Read them.", &author, 0, &[]).unwrap();
         engine.store.set_task_status(&two, "1", crate::model::TaskStatus::Done).unwrap();

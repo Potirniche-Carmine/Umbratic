@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, kvLabel, loadedLocal, localRow, needsWords, percent, sizeLabel, verdict} from '../../packages/app/src/localModels.ts';
+import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, kvLabel, loadedLocal, localRow, needsWords, percent, sizeLabel, speedWords, verdict} from '../../packages/app/src/localModels.ts';
 
 const GIB = 2 ** 30;
 const model = (change = {}) => ({id: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', model: 'umbratic/qwen4-35b-a3b', size: 35_974_913_368, imported: false,
@@ -109,4 +109,10 @@ test('the delete dialog says how much room it frees, and that a brought file goe
   assert.equal(deleteAsksFirst(model({imported: true, state: 'failed', done: 5})), true);
   // A file that never came in only leaves the list.
   assert.equal(deleteAsksFirst(model({imported: true, state: 'failed', done: 0})), false);
+});
+
+test('a local model\'s speed is said in whole tokens a second, a slow one to a tenth', () => {
+  assert.equal(speedWords(204.6), '205 tok/s');
+  assert.equal(speedWords(91.7), '92 tok/s');
+  assert.equal(speedWords(8.44), '8.4 tok/s');
 });

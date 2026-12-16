@@ -5,9 +5,9 @@ import {Button, Hoverable} from './controls';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {lastAt, pastChats, type ChatGroup} from './dms';
 import {FadingScroll} from './FadingScroll';
-import {cursorStyle, hoverProps, noFocusRing, secondaryProps, useHoverCursor} from './host';
+import {cursorStyle, hoverProps, noFocusRing, pressedAt, secondaryProps, useHoverCursor} from './host';
 import {Icon} from './Icon';
-import {isControlClick, measure, MenuRow, MenuRule, Popover, type Rect} from './Menu';
+import {isControlClick, measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
 import type {Channel, Seat} from './protocol';
 import {StatusDot} from './Sidebar';
 import {themed, useTheme} from './theme';
@@ -135,7 +135,7 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
         {folded ? null : archived.map(row)}
       </View> : null}
     </FadingScroll>
-    {menu ? <Popover anchor={{x: menu.anchor.x + menu.anchor.width - MENU_WIDTH, y: menu.anchor.y, width: MENU_WIDTH, height: menu.anchor.height}}
+    {menu ? <Popover anchor={rowMenu(menu.anchor, MENU_WIDTH)}
       width={MENU_WIDTH} offset={0} label={`Options for ${menu.kind === 'chat' ? menu.chat.name : menu.group.name}`} onClose={() => setMenu(null)} style={styles.menu}>
       {menu.kind === 'folder' ? <>
         <MenuRow label="Archive all" icon="archive" onPress={run(() => archive(menu.group.chats.map(item => item.id), true))} />
@@ -191,11 +191,13 @@ const ChatRow = memo(function ChatRow({item, current, now, menuOpen, onOpen, onM
   const [hovered, setHovered] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
   const menu = () => { measure(ref).then(anchor => onMenu(item, anchor)); };
+  // A secondary click opens the menu where the pointer is; ⋯ opens it under the row.
+  const menuAt = (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(item, anchor)); };
   const shown = hovered || menuOpen;
   const state = dot(item);
   return <View ref={ref} collapsable={false} {...hover}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={item.name} accessibilityState={{selected: current}}
-      onPress={event => { if (isControlClick(event)) menu(); else if (!current) onOpen(item.id); }} {...secondaryProps(menu)}
+      onPress={event => { if (isControlClick(event)) menuAt(pressedAt(event)); else if (!current) onOpen(item.id); }} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.row, cursorStyle('pointer'), current ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill},
         pressed && {opacity: 0.75}]}>
       <Text selectable={false} numberOfLines={1} style={[styles.name, current && styles.nameCurrent]}>{item.name}</Text>
@@ -214,7 +216,8 @@ function FolderHeading({group, menuOpen, onMenu}: {group: ChatGroup; menuOpen: b
   const [hovered, setHovered] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
   const menu = () => { measure(ref).then(onMenu); };
-  return <View ref={ref} collapsable={false} {...hover} {...secondaryProps(menu)} style={styles.group}>
+  const menuAt = (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(onMenu); };
+  return <View ref={ref} collapsable={false} {...hover} {...secondaryProps(menuAt)} style={styles.group}>
     <Icon name="folder" color={colors.secondary} size={16} />
     <Text selectable={false} numberOfLines={1} style={styles.groupTitle}>{group.name}</Text>
     <MoreButton label={group.name} shown={hovered || menuOpen} open={menuOpen} onPress={menu} style={styles.groupMore} />

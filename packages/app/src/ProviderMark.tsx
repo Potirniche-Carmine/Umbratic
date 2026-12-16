@@ -1,4 +1,5 @@
 import React, {useId} from 'react';
+import {PixelRatio} from 'react-native';
 import Svg, {Defs, Path, RadialGradient, Stop} from 'react-native-svg';
 import {brandColors} from './colors';
 import type {ProviderId} from './protocol';
@@ -17,10 +18,17 @@ const ANTIGRAVITY = 'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 
 const GROK_SLASH = 'M395.479 633.828L735.91 381.105C752.599 368.715 776.454 373.548 784.406 392.792C826.26 494.285 807.561 616.253 724.288 699.996C641.016 783.739 525.151 802.104 419.247 760.277L303.556 814.143C469.49 928.202 670.987 899.995 796.901 773.282C896.776 672.843 927.708 535.937 898.785 412.476L899.047 412.739C857.105 231.37 909.358 158.874 1016.4 10.6326C1018.93 7.11771 1021.47 3.60279 1024 0L883.144 141.651V141.212L395.392 633.916';
 const GROK_RING = 'M325.226 695.251C206.128 580.84 226.662 403.776 328.285 301.668C403.431 226.097 526.549 195.254 634.026 240.596L749.454 186.994C728.657 171.88 702.007 155.623 671.424 144.2C533.19 86.9942 367.693 115.465 255.323 228.382C147.234 337.081 113.244 504.215 171.613 646.833C215.216 753.423 143.739 828.818 71.7385 904.916C46.2237 931.893 20.6216 958.87 0 987.429L325.139 695.339';
 
-/** Official OpenCode mark, from opencode.ai's favicon (viewBox 0 0 512 512, cropped here to the square around it):
- * a frame with an open centre, and the block filling the centre's lower part. */
-const OPENCODE_FRAME = 'M384 416H128V96H384V416ZM320 160H192V352H320V160Z';
-const OPENCODE_BLOCK = 'M320 224V352H192V224H320Z';
+/** Official OpenCode mark, from opencode.ai's favicon (viewBox 0 0 512 512, cropped here to the square around it,
+ * 96 to 416): a frame with an open centre, and the block filling the centre's lower part. It is all level and upright
+ * edges, so each is put on a pixel's edge of a mark `pixels` across: between pixels they draw soft where a point is
+ * one pixel. */
+function opencodeMark(pixels: number): {frame: string; block: string} {
+  const at = (unit: number) => Math.round((unit - 96) * pixels / 320);
+  return {
+    frame: `M${at(128)} ${at(96)}H${at(384)}V${at(416)}H${at(128)}ZM${at(192)} ${at(160)}V${at(352)}H${at(320)}V${at(160)}Z`,
+    block: `M${at(192)} ${at(224)}H${at(320)}V${at(352)}H${at(192)}Z`,
+  };
+}
 
 function AntigravityMark({size}: {size: number}) {
   const gradId = `pm-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -79,12 +87,14 @@ export const ProviderMark = React.memo(function ProviderMark({provider, size, co
       </Svg>;
     }
     case 'opencode': {
-      const frame = color ?? (badge ? brandColors.onBrand : colors.text);
-      return <Svg width={size} height={size} viewBox="96 96 320 320">
-        <Path d={OPENCODE_FRAME} fill={frame} fillRule="evenodd" />
+      const ink = color ?? (badge ? brandColors.onBrand : colors.text);
+      const pixels = size * (PixelRatio.get() || 1);
+      const {frame, block} = opencodeMark(pixels);
+      return <Svg width={size} height={size} viewBox={`0 0 ${pixels} ${pixels}`}>
+        <Path d={frame} fill={ink} fillRule="evenodd" />
         {badge && !color
-          ? <Path d={OPENCODE_BLOCK} fill={brandColors.opencodeInner} />
-          : <Path d={OPENCODE_BLOCK} fill={frame} fillOpacity={0.38} />}
+          ? <Path d={block} fill={brandColors.opencodeInner} />
+          : <Path d={block} fill={ink} fillOpacity={0.38} />}
       </Svg>;
     }
   }

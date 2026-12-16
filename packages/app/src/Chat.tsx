@@ -12,6 +12,7 @@ import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
 import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
+import {speedWords} from './localModels';
 import type {Activity, Agent, Author, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
 import {chosen, dmLive, dmTurn, groupRuns, modelStarts, question, recommended, stepAfter, stepsBetween, took, type Choice, type Mark, type Run} from './runs';
 import {automationRun, scheduledBy, scheduledLine} from './schedules';
@@ -392,6 +393,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
           {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         </>)}
       {tasks?.length && onOpenTask ? <TaskRows tasks={tasks} agents={agents} providers={providers} paused={paused} changes={changes} onOpen={onOpenTask} /> : null}
+      {author?.speed ? <Text selectable={false} style={styles.speed}>{speedWords(author.speed)}</Text> : null}
       {mark ? <Text selectable={false} accessibilityLiveRegion="polite" style={styles.mark}>{mark}</Text> : null}
     </View>
   </View>;
@@ -864,6 +866,7 @@ const useStyles = themed(colors => StyleSheet.create({
   floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
   // Under the message, at its right edge: small and close to it.
   mark: {alignSelf: 'flex-end', fontSize: 11.5, lineHeight: 15, fontWeight: '500', color: colors.muted, marginTop: 2},
+  speed: {fontSize: 11.5, lineHeight: 15, color: colors.muted, marginTop: 4},
   // A command the person opened a message with: a mention's colours, on a line of its own over their words.
   // The model that starts here: its name between two hairlines, across the column.
   model: {flexDirection: 'row', alignItems: 'center', gap: 12, maxWidth: TEXT_WIDTH, marginBottom: 20},

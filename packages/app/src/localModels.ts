@@ -57,6 +57,11 @@ export function needsWords(model: Pick<LocalModel, 'needs'>): string {
 }
 
 /** The local model in memory now, as a chat on it marks it: which it is, and whether a turn is using it. */
+/** How fast a local model wrote, as said under its answer: "205 tok/s", and "8.4 tok/s" for a slow one. */
+export function speedWords(speed: number): string {
+  return `${speed < 10 ? Math.round(speed * 10) / 10 : Math.round(speed)} tok/s`;
+}
+
 export type LoadedLocal = Pick<LocalModel, 'id' | 'model' | 'name' | 'inUse'>;
 
 /** The model in memory among those listed, or none: one is at a time. The same object as `before` when nothing of

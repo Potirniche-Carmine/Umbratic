@@ -10,7 +10,7 @@ import {themed} from './theme';
 /** The most room a picture takes, in points: it keeps its own shape inside it and never grows past its own size. */
 export type PictureBounds = {width: number; height: number};
 /** A picture in a sent message, as a chat app shows an attachment. */
-export const MESSAGE_PICTURE: PictureBounds = {width: 320, height: 220};
+export const MESSAGE_PICTURE: PictureBounds = {width: 200, height: 140};
 /** A picture a step looked at, under the step's line: small, as a glance at what the agent saw. */
 export const STEP_PICTURE: PictureBounds = {width: 200, height: 96};
 /** A picture in the message box: a strip as tall as the row, a panorama kept from taking all of it. */
