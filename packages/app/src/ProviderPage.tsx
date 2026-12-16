@@ -5,7 +5,7 @@ import {mono} from './colors';
 import {ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {ConfirmDialog, DialogSheet, SingleLineInput} from './Dialog';
-import {noFocusRing, openLink} from './host';
+import {macos, noFocusRing, openLink} from './host';
 import {LimitBars} from './LimitRings';
 import {asksFirst, deleteConfirm, downloadConfirm, localRow, sizeLabel} from './localModels';
 import {Markdown} from './Markdown';
@@ -74,13 +74,16 @@ function skillFileView(skill: Skill, loadedContent?: string | null): FileView {
  * The plugins on offer are whatever the CLI's marketplaces say: the page starts with the first of them, shows more
  * when asked, and the search looks through them all.
  */
-export const ProviderPage = memo(function ProviderPage({provider, cached, actions, extensions, local, browserEnabled, onToggleBrowser, onAskLimits, onOpenFile, onError}: {
+export const ProviderPage = memo(function ProviderPage({provider, cached, actions, extensions, local, localInternet, onLocalInternet, browserEnabled, onToggleBrowser, onAskLimits, onOpenFile, onError}: {
   provider: Provider;
   cached?: Extensions | null;
   actions: ProviderActions;
   extensions: ExtensionActions;
   /** The models that run on this computer, which OpenCode's page lists. */
   local?: LocalActions;
+  /** Whether agents on those models may use the internet: only a Mac's sandbox keeps them off it. */
+  localInternet?: boolean;
+  onLocalInternet?: (on: boolean) => void;
   browserEnabled?: boolean;
   onToggleBrowser?: (enabled: boolean) => void;
   onAskLimits: (id: ProviderId) => void;
@@ -306,7 +309,7 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
         <Switch label={`Browser access for ${provider.name}`} value={!!browserEnabled} onChange={onToggleBrowser} />
       </View>
     </View> : null}
-    {installed && provider.id === 'opencode' && local ? <LocalSection actions={local} onError={onError} /> : null}
+    {installed && provider.id === 'opencode' && local ? <LocalSection actions={local} internet={!!localInternet} onInternet={onLocalInternet} onError={onError} /> : null}
     {/* OpenCode keeps its plugins, connectors and skills in its own config, which Umbratic does not change. */}
     {installed && provider.id !== 'opencode' ? <>
       <View style={styles.bar}>
@@ -335,7 +338,9 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
  * Resume, for a download that was stopped), how far its download is with Cancel, or Delete once it is here. The list
  * is asked for as the page opens and follows the engine while it is open.
  */
-function LocalSection({actions, onError}: {actions: LocalActions; onError: (error: string | null) => void}) {
+function LocalSection({actions, internet, onInternet, onError}: {
+  actions: LocalActions; internet: boolean; onInternet?: (on: boolean) => void; onError: (error: string | null) => void;
+}) {
   const styles = useStyles();
   const [local, setLocal] = useState<LocalModels | null>(null);
   const [asking, setAsking] = useState<{model: LocalModel; kind: 'download' | 'delete'} | null>(null);
@@ -366,6 +371,16 @@ function LocalSection({actions, onError}: {actions: LocalActions; onError: (erro
           onCancel={item => run(item.id, actions.cancel)} onDelete={item => setAsking({model: item, kind: 'delete'})} />)
         : <Note>{local.support.reason ?? 'This computer cannot run local models.'}</Note>}
     </View>
+    {/* Only a Mac has the sandbox that keeps agents on local models off the internet. */}
+    {macos && local.support.supported && onInternet ? <View style={[styles.list, styles.account]}>
+      <View style={styles.row}>
+        <View style={styles.copy}>
+          <Text style={styles.name}>Internet access</Text>
+          <Text style={styles.about}>Let agents on local models use the internet.</Text>
+        </View>
+        <Switch label="Internet access for agents on local models" value={internet} onChange={onInternet} />
+      </View>
+    </View> : null}
     {asking && asked ? <ConfirmDialog title={asked.title} body={asked.body} confirm={asking.kind === 'download' ? 'Download' : 'Delete'}
       onClose={() => setAsking(null)} onConfirm={() => run(asking.model.id, asking.kind === 'download' ? actions.download : actions.remove)} /> : null}
   </>;

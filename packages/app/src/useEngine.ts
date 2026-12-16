@@ -15,7 +15,7 @@ export type EngineProps = {url: string; key: string; theme?: Theme};
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
   sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
-  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [],
+  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false,
 };
 
 const MAX_MESSAGE_CACHE = 24;
@@ -177,7 +177,8 @@ function sameSettings(a: Settings, b: Settings): boolean {
   if (a === b) return true;
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
-    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.queueMessages !== b.queueMessages) {
+    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.queueMessages !== b.queueMessages
+    || a.localInternet !== b.localInternet) {
     return false;
   }
   if (a.dmModels.length !== b.dmModels.length || a.dmModels.some((seat, i) => {

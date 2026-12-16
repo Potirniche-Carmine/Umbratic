@@ -494,7 +494,9 @@ async fn whole_run() {
         std::fs::create_dir_all(&place).unwrap();
         place
     };
-    let (bin, state, home, data, project) = (place("bin"), place("state"), place("home"), scratch.path().join("data"), place("project"));
+    // The stand-ins keep what they saw where OpenCode keeps its state: on a Mac its turns run in a sandbox that lets
+    // them write there, and in the folders they work in, and nowhere else (`sandbox.rs`).
+    let (bin, state, home, data, project) = (place("bin"), place("xdg-state/opencode"), place("home"), scratch.path().join("data"), place("project"));
     for (name, program) in [("claude", CLAUDE), ("codex", CODEX), ("grok", GROK), ("opencode", OPENCODE), ("curl", CURL)] {
         std::fs::write(bin.join(name), program).unwrap();
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -505,6 +507,7 @@ async fn whole_run() {
     // The one test of this file, so nothing else reads the environment while it changes.
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_STATE_HOME", scratch.path().join("xdg-state"));
     std::env::set_var("UMBRATIC_STAND_IN", &state);
     std::env::set_var("UMBRATIC_BRIDGE_BIN", env!("CARGO_BIN_EXE_umbratic-engine"));
 
@@ -1196,13 +1199,21 @@ async fn whole_run() {
     assert_eq!((&providers[4]["tellsLimits"], &providers[4]["limits"]), (&json!(false), &json!([])));
     ask(&engine, "team.set", team.clone()).await;
 
-    // These are the CLIs' own folders in the person's home, written here by the stand-ins and by this test.
+    // These are the CLIs' own folders in the person's home, written here by the stand-ins and by this test, and
+    // OpenCode's, which Umbratic makes before a sandboxed turn on a Mac: OpenCode would make them, and may not in its
+    // sandbox.
     std::fs::remove_dir_all(home.join(".claude")).unwrap();
     std::fs::remove_dir_all(home.join(".gemini")).unwrap();
+    if cfg!(target_os = "macos") {
+        for opencode in [".config", ".local", ".cache"] {
+            std::fs::remove_dir_all(home.join(opencode)).unwrap();
+        }
+    }
 
-    // Everything Umbratic keeps is in its data folder.
+    // Everything Umbratic keeps is in its data folder; the sandboxed turns' temporary folders are gone with them.
     let kept: Vec<String> = std::fs::read_dir(&data).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert!(kept.iter().all(|name| name.starts_with("umbratic.sqlite")), "{kept:?}");
+    assert!(kept.iter().all(|name| name.starts_with("umbratic.sqlite") || name == "tmp"), "{kept:?}");
+    assert!(!data.join("tmp").exists() || std::fs::read_dir(data.join("tmp")).unwrap().next().is_none());
     assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0, "something was written to the home folder");
     assert!(only_holds(&project, &["part_one.txt"]), "the project holds only what the team wrote");
 }

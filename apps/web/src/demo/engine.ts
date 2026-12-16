@@ -92,7 +92,7 @@ export class Engine {
   private draftImages: Record<string, ImageAttachment[]> = {};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
     panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
-    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], ...shown};
+    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, ...shown};
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
   private browsers: Browser[] = ['chrome'];
   private chromium: Pick<BrowserState, 'downloaded' | 'download'> = {downloaded: false, download: {progress: null, error: null}};

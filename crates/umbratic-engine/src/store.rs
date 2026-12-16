@@ -941,7 +941,9 @@ impl Store {
             rows.filter_map(std::result::Result::ok).collect()
         };
         let mut removed = 0usize;
-        for sub in ["images", "worktrees", "scratch"] {
+        // `tmp` holds the temporary folders of sandboxed turns (`sandbox.rs`), named for no channel: one left by an engine
+        // that stopped is old.
+        for sub in ["images", "worktrees", "scratch", "tmp"] {
             let root = self.data_dir.join(sub);
             let Ok(entries) = std::fs::read_dir(&root) else { continue };
             for entry in entries.flatten() {

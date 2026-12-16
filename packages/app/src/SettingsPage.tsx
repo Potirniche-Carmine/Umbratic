@@ -229,6 +229,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       : <SkillList skills={skills} onOpen={onSkill} />;
   } else if (opened) {
     body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions} local={local}
+      localInternet={settings.localInternet} onLocalInternet={localInternet => onSet({localInternet})}
       browserEnabled={settings.browser[opened.id]} onToggleBrowser={on => setBrowser({...settings.browser, [opened.id]: on})}
       onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />;
   } else if (section === 'connections') {

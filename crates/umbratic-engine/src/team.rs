@@ -44,6 +44,8 @@ pub struct LeadBrief<'a> {
     pub recent: &'a str,
     /// Umbratic's skills, by name.
     pub skills: &'a [UmbraticSkill],
+    /// The handles of the team's agents that have no internet, the lead's among them when it has none.
+    pub offline: &'a [String],
 }
 
 /// The line that names a channel's folders besides the one an agent works in, after a space; empty when it has none.
@@ -58,8 +60,59 @@ fn also_folders(extra: &[String]) -> String {
 /// The most skills a lead's brief lists. Past them it says how many more there are.
 const MOST_LISTED_SKILLS: usize = 40;
 
-/// The seats a lead can hand work to, by handle, and whether a reviewer checks what they write.
-fn seats(team: &[Agent]) -> String {
+/// Handles as a sentence names them: `a`, `a and b`, `a, b and c`.
+fn listed(handles: &[&str]) -> String {
+    match handles {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What a lead is told of who on its team has no internet, after a space; empty when all of them have it. A worker
+/// without it is named, so that the lead does the research for it; a lead without it hands the research on.
+fn reach(team: &[Agent], offline: &[String]) -> String {
+    let workers = || team.iter().filter(|agent| agent.role == Role::Worker);
+    let without: Vec<&str> = workers().filter(|agent| offline.contains(&agent.handle)).map(|agent| agent.handle.as_str()).collect();
+    let with: Vec<&str> = workers().filter(|agent| !offline.contains(&agent.handle)).map(|agent| agent.handle.as_str()).collect();
+    let one = without.len() == 1;
+    if !offline.iter().any(|handle| handle == LEAD) {
+        if without.is_empty() {
+            return String::new();
+        }
+        return format!(
+            " {} {} no internet: {} cannot look anything up or install anything from the network. When a task for {} needs facts from the web, \
+             documentation or a package, find them yourself first and put everything needed into the task.",
+            listed(&without),
+            if one { "has" } else { "have" },
+            if one { "it" } else { "they" },
+            if one { "it" } else { "them" },
+        );
+    }
+    if with.is_empty() {
+        return " Nobody on the team has internet: work from what is on this computer, and say what needs looking up.".to_owned();
+    }
+    let mut out = format!(
+        " You have no internet yourself: you cannot look anything up. {} {} it: when work needs facts from the web, documentation or a package, \
+         start a task for {} to find them first.",
+        listed(&with),
+        if with.len() == 1 { "has" } else { "have" },
+        if with.len() == 1 { "it" } else { "one of them" },
+    );
+    if !without.is_empty() {
+        out.push_str(&format!(
+            " {} {} none either: put everything {} from that research into {} tasks.",
+            listed(&without),
+            if one { "has" } else { "have" },
+            if one { "it needs" } else { "they need" },
+            if one { "its" } else { "their" },
+        ));
+    }
+    out
+}
+
+/// The seats a lead can hand work to, by handle, whether a reviewer checks what they write, and who has no internet.
+fn seats(team: &[Agent], offline: &[String]) -> String {
     let workers: Vec<&str> = team.iter().filter(|agent| agent.role == Role::Worker).map(|agent| agent.handle.as_str()).collect();
     let workers = match workers.len() {
         0 => "There are no workers, so you cannot start tasks: do what you can yourself.".to_owned(),
@@ -71,13 +124,13 @@ fn seats(team: &[Agent]) -> String {
     } else {
         "No reviewer checks finished tasks.".to_owned()
     };
-    format!("{workers} {reviewed}")
+    format!("{workers} {reviewed}{}", reach(team, offline))
 }
 
 /// What a channel's lead is told at the start of a session: its role, the channel, its Notes, the tasks still open
 /// and the conversation so far.
 pub fn lead_brief(brief: &LeadBrief) -> String {
-    let LeadBrief { person, channel, folder, extra_folders, team, notes, open_tasks, recent, skills } = brief;
+    let LeadBrief { person, channel, folder, extra_folders, team, notes, open_tasks, recent, skills, offline } = brief;
     let mut out = format!(
         "You are {LEAD}, the front desk of a team of coding agents in Umbratic. You work for {person} in the channel #{channel}, \
          on the folder {folder}.{also} {person} talks only to you, and only what you write to them reaches them.\n\n\
@@ -93,7 +146,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          and read one with `read_skill`. When {person} asks you to remember how to do something, or you did a job that will come again, save how with `save_skill`.\n\n\
          You can schedule recurring work with `schedule` (`list_schedules`, `unschedule`); when the job has steps, save a skill for it and name it in `schedule`'s `skills`.\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
-        seats = seats(team),
+        seats = seats(team, offline),
         also = also_folders(extra_folders),
     );
     let notes = notes.trim();
@@ -122,13 +175,69 @@ pub fn with_browser(brief: String, browser: bool) -> String {
     if browser { format!("{brief}\n\n{BROWSER}") } else { brief }
 }
 
-/// What a lead's session that goes on after its team changed is told, once: its brief named the team as it was.
-/// Empty for any other agent, and for a lead alone with nobody to hand work to.
-pub fn roster(agent: &Agent, team: &[Agent]) -> String {
+/// What a lead's session that goes on after its team changed is told, once: its brief named the team as it was, and
+/// who had no internet. Empty for any other agent, and for a lead alone with nobody to hand work to.
+pub fn roster(agent: &Agent, team: &[Agent], offline: &[String]) -> String {
     if team.len() <= 1 || agent.role != Role::Lead {
         return String::new();
     }
-    format!("The team changed. {}", seats(team))
+    format!("The team changed. {}", seats(team, offline))
+}
+
+/// What an agent without internet is told of it.
+pub const OFFLINE: &str = "You have no internet: you cannot look anything up or install anything from the network, so do not try. \
+     When your work needs something from the web, documentation or a package that is not on this computer, say exactly what you need in your reply.";
+
+/// Whether an agent of a DM, on a model of this computer's, has the internet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// It runs on a hosted model, or outside the sandbox: nothing to tell.
+    Unbounded,
+    Offline,
+    Online,
+}
+
+/// What a DM's agent is told of its own internet and its subagents', in its brief and again whenever that changes:
+/// `subagents_offline` when subagents on local models would have none.
+pub fn direct_reach(own: Reach, subagents_offline: bool) -> String {
+    let own = match own {
+        Reach::Unbounded => "",
+        Reach::Offline => OFFLINE,
+        Reach::Online => "You can use the internet.",
+    };
+    let subagents = match (subagents_offline, own == OFFLINE) {
+        (false, _) => "",
+        (true, false) => {
+            "Subagents on OpenCode's local models (`umbratic/…`) have no internet: they cannot look anything up or install anything from the network. \
+             When their work needs facts from the web, documentation or a package, find them yourself first and put everything they need into their prompt."
+        }
+        (true, true) => {
+            "Subagents on OpenCode's local models (`umbratic/…`) have none either. Subagents on the other CLIs have it: when work needs facts from the web, \
+             documentation or a package, have one of them find them first, then put everything needed into the prompts of the others."
+        }
+    };
+    [own, subagents].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" ")
+}
+
+/// Where an agent in Umbratic's sandbox may write, and whether it has the internet (`sandbox.rs`).
+#[derive(Clone, Copy, Debug)]
+pub struct Sandboxed<'a> {
+    /// The folders it may change: none on Read.
+    pub writes: &'a [String],
+    pub internet: bool,
+}
+
+/// `brief` with what an agent in Umbratic's sandbox is told of it after it: where it may write, and that it has no
+/// internet when it has none. As it is without a sandbox.
+pub fn with_sandbox(brief: String, sandbox: Option<Sandboxed>) -> String {
+    let Some(sandbox) = sandbox else { return brief };
+    let place = if sandbox.writes.is_empty() {
+        "You work in a sandbox: you can write nowhere on this computer but $TMPDIR, for scratch files (not /tmp).".to_owned()
+    } else {
+        let folders: Vec<&str> = sandbox.writes.iter().map(String::as_str).collect();
+        format!("You work in a sandbox: you can write only in {}, and in $TMPDIR for scratch files (not /tmp).", listed(&folders))
+    };
+    if sandbox.internet { format!("{brief}\n\n{place}") } else { format!("{brief}\n\n{place} {OFFLINE}") }
 }
 
 /// What a worker is told at the start of its task: the task, what the channel's lead keeps in mind, where it works,
@@ -580,6 +689,7 @@ mod tests {
             open_tasks: &open,
             recent: "Recent turns:\n- User: Fix the login.",
             skills: &skills,
+            offline: &[],
         });
         let read = [
             lead.clone(),
@@ -592,7 +702,7 @@ mod tests {
             worker_failed("worker-2", &named_task("4", "Docs"), "Carmine"),
             wake_prompt("worker-1 finished task 3 'Export'.", "Carmine"),
             from_person("Carmine", "general", "Also the docs."),
-            roster(&team[0], &team),
+            roster(&team[0], &team, &[]),
         ];
         let names: Vec<String> =
             team.iter().flat_map(|agent| [agent.name.clone(), agent.model.clone(), agent.provider.as_str().to_owned(), agent.effort.clone()]).collect();
@@ -623,13 +733,79 @@ mod tests {
         let fewer: Vec<Agent> = before.iter().filter(|agent| agent.handle != "worker-2").cloned().collect();
         let no_reviewer: Vec<Agent> = before.iter().filter(|agent| agent.role != Role::Reviewer).cloned().collect();
         assert_eq!(
-            roster(&before[0], &fewer),
+            roster(&before[0], &fewer, &[]),
             "The team changed. Your one worker is worker-1. When you finish a task that changed files, reviewer checks its diff against the task's request."
         );
-        assert_ne!(roster(&before[0], &before), roster(&before[0], &fewer));
-        assert!(roster(&before[0], &no_reviewer).contains("No reviewer checks finished tasks."));
-        assert_eq!(roster(&before[1], &before), "");
-        assert_eq!(roster(&before[3], &before), "");
+        assert_ne!(roster(&before[0], &before, &[]), roster(&before[0], &fewer, &[]));
+        assert!(roster(&before[0], &no_reviewer, &[]).contains("No reviewer checks finished tasks."));
+        assert_eq!(roster(&before[1], &before, &[]), "");
+        assert_eq!(roster(&before[3], &before, &[]), "");
+    }
+
+    /// A lead hears who on its team has no internet, worker by worker, so it looks things up for them; a lead without
+    /// it hears who has it. A change of either is a changed roster, which the lead is told again.
+    #[test]
+    fn a_lead_hears_who_has_no_internet() {
+        let team = team();
+        let offline = |handles: &[&str]| handles.iter().map(|handle| (*handle).to_owned()).collect::<Vec<String>>();
+        let all = roster(&team[0], &team, &[]);
+        assert!(!all.contains("internet"), "{all}");
+        let one = roster(&team[0], &team, &offline(&["worker-2"]));
+        assert_eq!(
+            one,
+            "The team changed. Your 2 workers are worker-1, worker-2. When you finish a task that changed files, reviewer checks its diff against the task's request. \
+             worker-2 has no internet: it cannot look anything up or install anything from the network. When a task for it needs facts from the web, \
+             documentation or a package, find them yourself first and put everything needed into the task."
+        );
+        assert_ne!(one, all);
+        let both = roster(&team[0], &team, &offline(&["worker-1", "worker-2"]));
+        assert!(both.contains(" worker-1 and worker-2 have no internet: they cannot look anything up"), "{both}");
+        assert!(both.contains("When a task for them needs facts"), "{both}");
+        let lead = roster(&team[0], &team, &offline(&["lead"]));
+        assert!(lead.ends_with(
+            " You have no internet yourself: you cannot look anything up. worker-1 and worker-2 have it: when work needs facts from the web, \
+             documentation or a package, start a task for one of them to find them first."
+        ), "{lead}");
+        let mixed = roster(&team[0], &team, &offline(&["lead", "worker-2"]));
+        assert!(mixed.contains("worker-1 has it: when work needs facts from the web, documentation or a package, start a task for it to find them first."), "{mixed}");
+        assert!(mixed.ends_with(" worker-2 has none either: put everything it needs from that research into its tasks."), "{mixed}");
+        let nobody = roster(&team[0], &team, &offline(&["lead", "worker-1", "worker-2"]));
+        assert!(nobody.ends_with(" Nobody on the team has internet: work from what is on this computer, and say what needs looking up."), "{nobody}");
+        // The reviewer is handed no work by the lead: whether it has internet is not the lead's to know.
+        assert_eq!(roster(&team[0], &team, &offline(&["reviewer"])), all);
+        let brief = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, notes: "", open_tasks: &[], recent: "", skills: &[], offline: &offline(&["worker-2"]) });
+        assert!(brief.contains("worker-2 has no internet"), "{brief}");
+    }
+
+    /// An agent in the sandbox is told where it may write and, without internet, that it has none.
+    #[test]
+    fn a_sandboxed_agent_is_told_its_bounds() {
+        let brief = "Brief.".to_owned();
+        assert_eq!(with_sandbox(brief.clone(), None), brief);
+        let folders = ["/work/wt".to_owned(), "/work/docs".to_owned()];
+        assert_eq!(
+            with_sandbox(brief.clone(), Some(Sandboxed { writes: &folders, internet: true })),
+            "Brief.\n\nYou work in a sandbox: you can write only in /work/wt and /work/docs, and in $TMPDIR for scratch files (not /tmp)."
+        );
+        assert_eq!(
+            with_sandbox(brief.clone(), Some(Sandboxed { writes: &[], internet: false })),
+            format!("Brief.\n\nYou work in a sandbox: you can write nowhere on this computer but $TMPDIR, for scratch files (not /tmp). {OFFLINE}")
+        );
+        assert!(OFFLINE.starts_with("You have no internet: you cannot look anything up or install anything from the network, so do not try."));
+    }
+
+    /// A DM's agent hears of its own internet, and of its subagents' on local models.
+    #[test]
+    fn a_dm_hears_of_its_own_internet_and_its_subagents() {
+        assert_eq!(direct_reach(Reach::Unbounded, false), "");
+        assert_eq!(direct_reach(Reach::Offline, false), OFFLINE);
+        assert_eq!(direct_reach(Reach::Online, false), "You can use the internet.");
+        let others = direct_reach(Reach::Unbounded, true);
+        assert!(others.starts_with("Subagents on OpenCode's local models (`umbratic/…`) have no internet"), "{others}");
+        assert!(others.contains("find them yourself first and put everything they need into their prompt"), "{others}");
+        let own = direct_reach(Reach::Offline, true);
+        assert!(own.starts_with(OFFLINE) && own.contains("Subagents on the other CLIs have it"), "{own}");
+        assert!(direct_reach(Reach::Unbounded, true).contains(&format!("`{}/…`", crate::local::PROVIDER)));
     }
 
     #[test]
@@ -661,7 +837,7 @@ mod tests {
     #[test]
     fn briefs_are_unhobbled() {
         let team = team();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, notes: "", open_tasks: &[], recent: "", skills: &[] });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, notes: "", open_tasks: &[], recent: "", skills: &[], offline: &[] });
         let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Build it.", &[]);
         let reviewer = reviewer_brief("/work", &[]);
         for text in [&lead, &worker, &reviewer] {
@@ -686,7 +862,7 @@ mod tests {
         let team = team();
         let extra = ["/work/docs".to_owned(), "/work/api".to_owned()];
         let line = "The folders /work/docs, /work/api are part of the job too.";
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &extra, team: &team, notes: "", open_tasks: &[], recent: "", skills: &[] });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &extra, team: &team, notes: "", open_tasks: &[], recent: "", skills: &[], offline: &[] });
         assert!(lead.contains(&format!("on the folder /work. {line} Carmine talks only to you")), "{lead}");
         let worker = worker_brief("worker-1", "/work/wt", &extra, true, true, "", "Build it.", &[]);
         assert!(worker.contains(&format!("Commit nothing: lead brings your work in when the task is done. {line}")), "{worker}");
@@ -705,7 +881,7 @@ mod tests {
         let team = team();
         let many: Vec<UmbraticSkill> =
             (0..45).map(|n| UmbraticSkill { name: format!("skill-{n:02}"), description: format!("Does {n}."), updated_at: 0 }).collect();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, notes: "", open_tasks: &[], recent: "", skills: &many });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, notes: "", open_tasks: &[], recent: "", skills: &many, offline: &[] });
         assert!(lead.contains("- skill-39: Does 39.\n- and 5 more, which `read_skill` names"), "{lead}");
         assert!(!lead.contains("skill-40"), "{lead}");
     }
@@ -728,7 +904,7 @@ mod tests {
             subagent_brief("subagent-1", "/work", false),
             worker_brief("worker-1", "/work", &[], true, true, "", "Fix it.", &[]),
             reviewer_brief("/work", &[]),
-            lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], notes: "", open_tasks: &[], recent: "", skills: &[] }),
+            lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], notes: "", open_tasks: &[], recent: "", skills: &[], offline: &[] }),
         ] {
             assert!(!brief.contains("umbratic_browser"));
             let on = with_browser(brief.clone(), true);

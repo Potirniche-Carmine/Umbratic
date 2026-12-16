@@ -453,6 +453,8 @@ export type Settings = {
   efforts: Record<string, string>;
   /** The models the person keeps in the list of DMs. */
   dmModels: Seat[];
+  /** Agents on local models may use the internet. Without it their sandbox (macOS only) lets them reach only their model and Umbratic's tools. */
+  localInternet: boolean;
 };
 
 export type Snapshot = {

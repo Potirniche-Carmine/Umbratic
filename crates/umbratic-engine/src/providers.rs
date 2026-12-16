@@ -1471,6 +1471,9 @@ pub struct Turn<'a> {
     /// a CLI that answers and works on, for a command it left in the background or for what the person wrote
     /// meanwhile, then reads as it does in its own app. Without it the answers are one reply, in their order.
     pub apart: bool,
+    /// What an OpenCode turn's sandbox, and the folders OpenCode keeps for local models, are made from (`sandbox.rs`).
+    /// None runs it without either.
+    pub sandbox: Option<crate::sandbox::Bounds<'a>>,
 }
 
 /// What the person writes to a turn while it runs. Claude Code reads it at the next step of its turn, or as a turn
@@ -1906,25 +1909,7 @@ fn antigravity_read_settings() -> String {
 /// The folder a repository keeps its history in, when that is not inside `folder`: a worktree's is in the
 /// repository it is of, and a folder inside a repository has it above itself.
 fn history_outside(folder: &Path) -> Option<PathBuf> {
-    let (at, marker) = folder.ancestors().map(|at| (at, at.join(".git"))).find(|(_, marker)| marker.exists())?;
-    if marker.is_dir() {
-        return (at != folder).then_some(marker);
-    }
-    // A worktree's `.git` is a file naming its own folder in the repository's, which names the repository's.
-    let named = std::fs::read_to_string(&marker).ok()?;
-    let own = at.join(named.lines().find_map(|line| line.strip_prefix("gitdir:"))?.trim());
-    let shared = std::fs::read_to_string(own.join("commondir")).map(|shared| own.join(shared.trim())).unwrap_or(own);
-    let mut history = PathBuf::new();
-    for part in shared.components() {
-        match part {
-            std::path::Component::ParentDir => {
-                history.pop();
-            }
-            std::path::Component::CurDir => {}
-            part => history.push(part),
-        }
-    }
-    Some(history)
+    crate::sandbox::repository(folder).filter(|history| !history.starts_with(folder))
 }
 
 fn encode_image(image: &MessageImage) -> Result<String, String> {
@@ -3098,6 +3083,21 @@ fn grok_config(own: Option<&str>) -> String {
 }
 
 /// A CLI's command for a turn, with what the CLI is told beside its arguments.
+/// Whether the sandbox starts a program, with `arguments` as a turn's sandbox gives them. A Mac without it, or one that
+/// does not know a rule of its profile, gets a plain error naming the sandbox, and the turn does not run at all.
+async fn sandbox_starts(program: &Path, arguments: Vec<std::ffi::OsString>) -> Result<(), String> {
+    let lead = "OpenCode's sandbox could not start on this Mac, so the turn did not run";
+    match Command::new(program).args(arguments).stdin(Stdio::null()).stdout(Stdio::null()).output().await {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let said = String::from_utf8_lossy(&output.stderr);
+            let said = said.lines().next().unwrap_or("").trim().trim_start_matches("sandbox-exec:").trim();
+            Err(if said.is_empty() { format!("{lead}.") } else { format!("{lead}: {said}.") })
+        }
+        Err(error) => Err(format!("{lead}: {} could not be run ({error}).", program.display())),
+    }
+}
+
 fn turn_command(paths: &Paths, program: &Path, provider: ProviderId) -> Command {
     let mut command = paths.command(program);
     if provider == ProviderId::Grok {
@@ -3230,8 +3230,41 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         None => None,
     };
     let (arguments, stdin_payload) = arguments(&turn)?;
-    let mut command = turn_command(paths, &program, turn.provider);
+    // An OpenCode turn on a Mac that is not on Full access runs in a sandbox made for it, which lasts as long as the turn.
+    let sandbox = match turn.sandbox.filter(|_| crate::sandbox::applies(turn.provider, turn.access)) {
+        Some(bounds) => {
+            let confined = crate::sandbox::Turn {
+                program: &program,
+                access: turn.access,
+                folder: turn.folder,
+                extra_folders: turn.extra_folders,
+                model_port: lease.as_ref().map(|lease| lease.port),
+                bridge_port: turn.bridge.map(|bridge| bridge.port),
+            };
+            let sandbox = crate::sandbox::Sandbox::new(bounds, &confined, &home())?;
+            sandbox_starts(Path::new(crate::sandbox::PROGRAM), sandbox.arguments(Path::new("/usr/bin/true"))).await?;
+            Some(sandbox)
+        }
+        None => None,
+    };
+    let mut command = match &sandbox {
+        Some(sandbox) => {
+            let mut command = paths.command(Path::new(crate::sandbox::PROGRAM));
+            command.args(sandbox.arguments(&program)).env("OPENCODE_DISABLE_AUTOUPDATE", "1").env("TMPDIR", sandbox.tmp());
+            command
+        }
+        None => turn_command(paths, &program, turn.provider),
+    };
     command.args(arguments).current_dir(turn.folder);
+    if let Some(bounds) = turn.sandbox.filter(|_| crate::sandbox::private(turn.provider, turn.model)) {
+        command.envs(crate::sandbox::private_folders(bounds.data, &home())?);
+    }
+    // A sandboxed turn on a local model is handed no keys or tokens from the engine's environment: it signs in nowhere.
+    if sandbox.is_some() && lease.is_some() {
+        for name in crate::sandbox::secret_variables() {
+            command.env_remove(name);
+        }
+    }
     if turn.provider == ProviderId::OpenCode {
         let own = std::env::var(OPENCODE_CONFIG_CONTENT).ok();
         if let Some(config) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref(), lease.as_ref())? {
@@ -3395,7 +3428,16 @@ const COMPACT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Compacts a saved CLI session using the CLI's own compaction mechanism (Claude `/compact`, Codex app-server
 /// `thread/compact/start`, Grok `/compact`), or summarizes into a clean handoff for Antigravity which does not
 /// accept slash commands in `stream-json`.
-pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &str, access: Access, folder: &Path, session: &str) -> Result<CompactReply, String> {
+pub async fn compact(
+    paths: &Paths,
+    provider: ProviderId,
+    model: &str,
+    effort: &str,
+    access: Access,
+    folder: &Path,
+    session: &str,
+    sandbox: Option<crate::sandbox::Bounds<'_>>,
+) -> Result<CompactReply, String> {
     let facts = facts(provider);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
     if !folder.is_dir() {
@@ -3403,7 +3445,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
+            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false, sandbox: None };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -3526,7 +3568,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
+            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false, sandbox };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -4774,6 +4816,18 @@ pub(crate) mod tests {
         assert!(!is_auth_error("Connection reset by peer"));
     }
 
+    /// A sandbox that does not start says so, naming it, rather than letting the turn run without it.
+    #[tokio::test]
+    async fn a_sandbox_that_cannot_start_says_so() {
+        let true_ = || vec!["-p".into(), "(version 1)\n(allow default)\n(deny no-such-operation)".into(), "/usr/bin/true".into()];
+        let missing = sandbox_starts(Path::new("/nowhere/sandbox-exec"), true_()).await.unwrap_err();
+        assert!(missing.starts_with("OpenCode's sandbox could not start on this Mac, so the turn did not run: /nowhere/sandbox-exec could not be run"), "{missing}");
+        if crate::sandbox::HERE {
+            let refused = sandbox_starts(Path::new(crate::sandbox::PROGRAM), true_()).await.unwrap_err();
+            assert_eq!(refused, "OpenCode's sandbox could not start on this Mac, so the turn did not run: unbound variable: no-such-operation at <input string>, line 3, column 7.".to_owned(), "{refused}");
+        }
+    }
+
     #[test]
     fn command_lines() {
         let folder = Path::new("/work");
@@ -4795,6 +4849,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: None,
         };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
         assert_eq!(
@@ -4890,6 +4945,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: None,
         };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
         assert_eq!(
@@ -4942,6 +4998,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: None,
         };
         let (arguments, stdin) = arguments(&turn).unwrap();
         assert_eq!(
@@ -5158,6 +5215,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: None,
         })
         .unwrap()
         .0;
@@ -5181,6 +5239,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: None,
         })
         .unwrap()
         .0;
@@ -5232,6 +5291,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: None,
         })
         .unwrap()
         .0;
@@ -5257,6 +5317,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: None,
         })
         .unwrap()
         .0;
@@ -5297,6 +5358,7 @@ pub(crate) mod tests {
                 teammates: true,
                 system: None,
                 apart: false,
+                sandbox: None,
             })
             .unwrap()
             .0
@@ -5348,6 +5410,7 @@ pub(crate) mod tests {
                 teammates: false,
                 system: None,
                 apart: false,
+                sandbox: None,
             })
             .unwrap()
             .0
@@ -5429,6 +5492,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: None,
         };
 
         let (claude_args, claude_stdin) = arguments(&turn(ProviderId::Claude, Access::Auto, None, "Check this")).unwrap();
@@ -5581,6 +5645,7 @@ pub(crate) mod tests {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: None,
         };
         let line = |turn: &Turn, v1| opencode_arguments(turn, v1).join(" ");
         assert_eq!(line(&turn(Access::Read, None), false), "run --standalone --format json -m ollama/qwen3-coder");

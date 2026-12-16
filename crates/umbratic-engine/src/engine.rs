@@ -432,12 +432,15 @@ struct Context {
     person: String,
     /// Ephemeral `(port, token)` for the MCP bridge of a DM's agent or a channel's lead, while it runs.
     bridge: Option<(u16, String)>,
+    /// Agents on local models may use the internet.
+    internet: bool,
 }
 
 impl Context {
-    /// The command that starts the browser for `id`'s agents: None without browser access, or before it is ready.
-    fn browser_for(&self, id: ProviderId) -> Option<&McpCommand> {
-        self.browser_command.as_ref().filter(|_| self.browser.active_for(id))
+    /// The command that starts the browser for `id`'s agents on `access`: None without browser access, before it is
+    /// ready, or in OpenCode's sandbox, where Playwright's server cannot start (npx may not write its cache there).
+    fn browser_for(&self, id: ProviderId, access: Access) -> Option<&McpCommand> {
+        self.browser_command.as_ref().filter(|_| self.browser.active_for(id) && !crate::sandbox::applies(id, access))
     }
 }
 
@@ -2800,6 +2803,7 @@ impl Engine {
             channel_name: stored.name,
             person: team::user_handle(&settings.user_name),
             bridge: None,
+            internet: settings.local_internet,
         })
     }
 
@@ -3199,6 +3203,7 @@ impl Engine {
             open_tasks: &open_tasks,
             recent: &recent,
             skills: &skills::list(&self.skills_folder()),
+            offline: &offline(&context.team, context.internet),
         })
     }
 
@@ -3940,11 +3945,14 @@ impl Engine {
         let _turn = one_at_a_time.lock().await;
         let _working = Working::start(self, &context.channel_id, &agent.handle);
         let (effort, fast) = self.takes(agent);
-        let browser = context.browser_for(agent.provider);
+        let browser = context.browser_for(agent.provider, access);
         let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude { providers::ensure_claude_mcp_config(&self.data_dir, browser, false)? } else { None };
         self.sync_browser_for_turn(agent.provider, browser).await;
         // A fresh session opens with a worker's or the reviewer's brief: it hears of the browser tools after it.
-        let briefed = session.is_none().then(|| team::with_browser(prompt.to_owned(), browser.is_some()));
+        let writes = writable(cwd, &context.extra_folders, access);
+        let briefed = session
+            .is_none()
+            .then(|| team::with_sandbox(team::with_browser(prompt.to_owned(), browser.is_some()), sandboxed(agent, access, &writes, context.internet)));
         let prompt = briefed.as_deref().unwrap_or(prompt);
         let turn = Turn {
             provider: agent.provider,
@@ -3964,6 +3972,7 @@ impl Engine {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: Some(self.bounds(context)),
         };
         let never = Notify::new();
         let reply = self.agent_turn(&context.channel_id, &task_run(task_id), agent, turn, &never).await;
@@ -4435,9 +4444,10 @@ impl Engine {
         } else {
             folder
         };
-        let reply = providers::compact(paths, lead.provider, &lead.model, effort, team.access, &compact_cwd, &session).await?;
+        let bounds = crate::sandbox::Bounds { data: &self.data_dir, internet: self.settings()?.local_internet };
+        let reply = providers::compact(paths, lead.provider, &lead.model, effort, team.access, &compact_cwd, &session, Some(bounds)).await?;
 
-        let roster = team::roster(&lead, &team.agents);
+        let roster = roster_of(&lead, &team.agents, stored.kind == ChannelKind::Dm, if stored.kind == ChannelKind::Dm { team.access } else { Access::Read }, bounds.internet);
         if let Some(handoff) = reply.handoff {
             self.store.set_session(id, LEAD, lead.provider, None, "", "")?;
             held(&self.handoffs).insert(id.to_owned(), handoff);
@@ -4504,6 +4514,11 @@ impl Engine {
         (effort, agent.fast && listed.is_some_and(|model| model.fast))
     }
 
+    /// What the sandbox of a turn of `context`'s, and the folders OpenCode keeps for local models, are made from.
+    fn bounds<'a>(&'a self, context: &Context) -> crate::sandbox::Bounds<'a> {
+        crate::sandbox::Bounds { data: &self.data_dir, internet: context.internet }
+    }
+
     /// One turn of a DM's agent or a channel's lead in `cwd`: its CLI continues the lead's session, or starts one
     /// with its brief.
     async fn turn_in(self: &Arc<Self>, context: &Context, cwd: &Path, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<String> {
@@ -4526,7 +4541,9 @@ impl Engine {
         let prompt = with_handoff.as_deref().unwrap_or(prompt);
         // A session that goes on after its team changed hears the team as it is now, once: its brief named the team
         // as it was. A command goes on its own, and the team is told with the next prompt.
-        let roster = team::roster(agent, &context.team);
+        // A channel's lead reads only: its workers write.
+        let access = if context.direct { context.access } else { Access::Read };
+        let roster = roster_of(agent, &context.team, context.direct, access, context.internet);
         // A session that opened with a command had its brief in the system prompt of that turn only: its CLI is
         // started anew for each turn, so the brief, which names the team, goes with the first prompt that is none.
         let unbriefed = told.as_deref() == Some(team::UNBRIEFED);
@@ -4542,7 +4559,7 @@ impl Engine {
         // An answer told while the turn goes on (`Heard::Said`) is a message of its own: what is done next comes after it.
         let after = AtomicI64::new(self.store.newest(&context.channel_id)?);
         let after = &after;
-        let browser = context.browser_for(agent.provider);
+        let browser = context.browser_for(agent.provider, access);
         let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str(), lead: !context.direct });
         let browser_mcp_config = if agent.provider == ProviderId::Claude {
             providers::ensure_claude_mcp_config(&self.data_dir, browser, bridge_env.is_some())?
@@ -4558,7 +4575,12 @@ impl Engine {
             let providers = held(&self.providers);
             let connected: Vec<&'static str> =
                 providers.iter().filter(|provider| provider.installed && provider.signed_in).map(|provider| provider.id.as_str()).collect();
-            team::direct_brief(&cwd.display().to_string(), &context.person, &connected)
+            let brief = team::direct_brief(&cwd.display().to_string(), &context.person, &connected);
+            // Where it may write; its own internet and its subagents' it hears in its roster, which is told again when it changes.
+            let writes = writable(cwd, &context.extra_folders, access);
+            let brief = team::with_sandbox(brief, sandboxed(agent, access, &writes, true));
+            let reach = roster_of(agent, &context.team, true, access, context.internet);
+            if reach.is_empty() { brief } else { format!("{brief}\n\n{reach}") }
         } else {
             self.lead_brief(context, cwd)
         };
@@ -4568,8 +4590,6 @@ impl Engine {
         };
         let brief = team::with_browser(brief, browser.is_some());
         let brief = brief.as_str();
-        // A channel's lead reads only: its workers write.
-        let access = if context.direct { context.access } else { Access::Read };
         let browser_mcp_ref = browser_mcp_config.as_deref();
         let attempt = |session: Option<String>| async move {
             let briefed;
@@ -4602,6 +4622,7 @@ impl Engine {
                 system,
                 // A DM reads as its CLI does in its own app: each answer where it was given.
                 apart: context.direct,
+                sandbox: Some(self.bounds(context)),
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
@@ -4931,7 +4952,7 @@ impl Engine {
             return crate::mcp::BridgeResponse { ok: false, text: "That tool is not available here.".to_owned() };
         }
         let done = match request {
-            Asked::ListProviders { .. } => return self.bridge_list_providers(),
+            Asked::ListProviders { .. } => return self.bridge_list_providers(&context),
             Asked::SpawnAgents { agents, .. } => return self.bridge_spawn_agents(grant, agents).await,
             Asked::StartTask { title, prompt, writes, worker, skills, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await,
             Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body),
@@ -4962,15 +4983,21 @@ impl Engine {
         writer.flush().await.map_err(|error| error.to_string())
     }
 
-    fn bridge_list_providers(&self) -> crate::mcp::BridgeResponse {
+    /// The CLIs a DM's agent can start subagents on, and their models: one a subagent on which would have no internet
+    /// says so.
+    fn bridge_list_providers(&self, context: &Context) -> crate::mcp::BridgeResponse {
         let providers = held(&self.providers).clone();
+        let offline = |provider: &Provider, model: &str| crate::sandbox::offline(provider.id, model, context.access, context.internet);
         let summary: Vec<Value> = providers
             .iter()
             .map(|provider| {
                 let models: Vec<Value> = provider
                     .models
                     .iter()
-                    .map(|model| json!({ "id": model.id, "label": model.label }))
+                    .map(|model| match offline(provider, &model.id) {
+                        true => json!({ "id": model.id, "label": model.label, "internet": false }),
+                        false => json!({ "id": model.id, "label": model.label }),
+                    })
                     .collect();
                 let default_model = provider.models.first().map(|model| model.id.as_str()).unwrap_or(DEFAULT);
                 json!({
@@ -4997,7 +5024,13 @@ impl Engine {
                 let model_list = if provider.models.is_empty() {
                     DEFAULT.to_owned()
                 } else {
-                    provider.models.iter().take(6).map(|model| model.id.as_str()).collect::<Vec<_>>().join(", ")
+                    provider
+                        .models
+                        .iter()
+                        .take(6)
+                        .map(|model| if offline(provider, &model.id) { format!("{} (no internet)", model.id) } else { model.id.clone() })
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
                 format!("- {} ({}): {} — models: {}", provider.id.as_str(), provider.name, status, model_list)
             })
@@ -5219,8 +5252,10 @@ impl Engine {
         // It works where the agent that started it does: in the folder itself.
         let cwd = &context.team_cwd;
         let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), spec.read_only);
-        let browser = context.browser_for(agent.provider);
+        let browser = context.browser_for(agent.provider, access);
         let brief = team::with_browser(brief, browser.is_some());
+        let writes = writable(cwd, &context.extra_folders, access);
+        let brief = team::with_sandbox(brief, sandboxed(&agent, access, &writes, context.internet));
         let full_prompt = format!("{brief}\n\n{}", spec.prompt);
         let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude {
             match providers::ensure_claude_mcp_config(&self.data_dir, browser, false) {
@@ -5254,6 +5289,7 @@ impl Engine {
             teammates: false,
             system: None,
             apart: false,
+            sandbox: Some(self.bounds(&context)),
         };
         if !held(&self.runs).contains_key(&context.channel_id) {
             let error = "Stopped before finishing.".to_owned();
@@ -5307,6 +5343,43 @@ impl Engine {
         );
         SubagentOutcome::ok(&agent, label.as_deref(), &final_report)
     }
+}
+
+/// The handles of a channel's agents that have no internet (`sandbox::offline`). Each is judged as on Read, which
+/// any of them may run on: the lead always, a worker on a task that only reads.
+fn offline(team: &[Agent], internet: bool) -> Vec<String> {
+    team.iter().filter(|agent| crate::sandbox::offline(agent.provider, &agent.model, Access::Read, internet)).map(|agent| agent.handle.clone()).collect()
+}
+
+/// What an agent's session is told again whenever it changes: a lead its team and who on it has no internet
+/// (`team::roster`), a DM's agent its own internet and its subagents' (`team::direct_reach`).
+fn roster_of(agent: &Agent, team: &[Agent], direct: bool, access: Access, internet: bool) -> String {
+    if !direct {
+        return team::roster(agent, team, &offline(team, internet));
+    }
+    let own = if !crate::sandbox::applies(agent.provider, access) || crate::local::named(&agent.model).is_none() {
+        team::Reach::Unbounded
+    } else if internet {
+        team::Reach::Online
+    } else {
+        team::Reach::Offline
+    };
+    let subagents = !internet && crate::sandbox::applies(ProviderId::OpenCode, access) && crate::local::shared().is_some_and(|local| !local.ready_models().is_empty());
+    team::direct_reach(own, subagents)
+}
+
+/// The folders a turn on `access` may change: the one it works in and the channel's others, or none on Read.
+fn writable(cwd: &Path, extra_folders: &[String], access: Access) -> Vec<String> {
+    if access == Access::Read {
+        return Vec::new();
+    }
+    std::iter::once(cwd.display().to_string()).chain(extra_folders.iter().cloned()).collect()
+}
+
+/// What an agent's turn is told of its sandbox, when it runs in one (`sandbox.rs`).
+fn sandboxed<'a>(agent: &Agent, access: Access, writes: &'a [String], internet: bool) -> Option<team::Sandboxed<'a>> {
+    crate::sandbox::applies(agent.provider, access)
+        .then(|| team::Sandboxed { writes, internet: !crate::sandbox::offline(agent.provider, &agent.model, access, internet) })
 }
 
 struct SubagentOutcome {
@@ -6810,29 +6883,34 @@ mod tests {
 
     #[tokio::test]
     async fn no_turn_gets_the_browser_before_chromium_is_downloaded() {
+        use crate::model::Access;
         let scratch = tempfile::tempdir().unwrap();
         let data = scratch.path().join("data");
         let engine = Engine::start(&data, false).unwrap();
         engine.ready().await;
-        engine.call("settings.set", &json!({"browser": {"claude": true, "codex": true, "chosen": "chromium"}})).await.unwrap();
+        engine.call("settings.set", &json!({"browser": {"claude": true, "codex": true, "opencode": true, "chosen": "chromium"}})).await.unwrap();
         let channel = engine.call("channels.create", &json!({"name": "Web"})).await.unwrap();
         let stored = engine.store.channel(channel["id"].as_str().unwrap()).unwrap();
         let context = |engine: &Engine| engine.context(stored.clone(), data.clone(), &engine.settings().unwrap(), "run".to_owned());
 
         // Not downloaded: no CLI has the browser, so none is handed its tools or told of them.
         let before = context(&engine);
-        assert_eq!(before.browser_for(ProviderId::Claude), None);
-        assert_eq!(before.browser_for(ProviderId::Codex), None);
+        assert_eq!(before.browser_for(ProviderId::Claude, Access::Auto), None);
+        assert_eq!(before.browser_for(ProviderId::Codex, Access::Auto), None);
         assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["browser"]["downloaded"], false);
         assert!(!data.join("playwright-mcp.json").exists());
 
         // Downloaded: the CLIs with access have it, and it starts Chromium where it was downloaded.
         let program = crate::providers::tests::place_chromium(&data.join("ms-playwright"));
         let after = context(&engine);
-        let (_, args) = after.browser_for(ProviderId::Claude).unwrap();
+        let (_, args) = after.browser_for(ProviderId::Claude, Access::Auto).unwrap();
         assert!(args.windows(2).any(|pair| pair[0] == "--executable-path" && pair[1] == program.display().to_string()));
-        assert_eq!(after.browser_for(ProviderId::Codex), after.browser_for(ProviderId::Claude));
-        assert_eq!(after.browser_for(ProviderId::Grok), None);
+        assert_eq!(after.browser_for(ProviderId::Codex, Access::Auto), after.browser_for(ProviderId::Claude, Access::Auto));
+        assert_eq!(after.browser_for(ProviderId::Grok, Access::Auto), None);
+        // OpenCode's sandbox on a Mac is no place Playwright's server can start in: only Full access, which has none, gets it.
+        assert_eq!(after.browser_for(ProviderId::OpenCode, Access::Auto).is_some(), !crate::sandbox::HERE);
+        assert_eq!(after.browser_for(ProviderId::OpenCode, Access::Read).is_some(), !crate::sandbox::HERE);
+        assert!(after.browser_for(ProviderId::OpenCode, Access::Full).is_some());
         assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["browser"]["downloaded"], true);
     }
 

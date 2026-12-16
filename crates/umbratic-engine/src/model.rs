@@ -657,6 +657,9 @@ pub struct Settings {
     pub efforts: BTreeMap<String, String>,
     /// The models the person keeps in the list of DMs.
     pub dm_models: Vec<Seat>,
+    /// Agents on local models may use the internet. Without it their sandbox lets them reach only their model and
+    /// Umbratic's tools (`sandbox.rs`).
+    pub local_internet: bool,
 }
 
 impl Settings {
@@ -738,6 +741,7 @@ impl Default for Settings {
             queue_messages: false,
             efforts: BTreeMap::new(),
             dm_models: Vec::new(),
+            local_internet: false,
         }
     }
 }

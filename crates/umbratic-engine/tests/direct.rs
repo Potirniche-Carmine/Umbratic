@@ -458,8 +458,10 @@ async fn a_dm_with_opencode(engine: &Arc<Engine>, repo: &Path, state: &Path) {
 async fn dms_end_to_end() {
     let scratch = tempfile::tempdir().unwrap();
     let bin = scratch.path().join("bin");
-    let state = scratch.path().join("state");
     let home = scratch.path().join("home");
+    // The stand-ins keep what they saw where OpenCode keeps its state: on a Mac its turns run in a sandbox that lets
+    // them write there, and in the folders they work in, and nowhere else (`sandbox.rs`).
+    let state = scratch.path().join("xdg-state/opencode");
     let data = scratch.path().join("data");
     let repo = scratch.path().join("repo");
     for dir in [&bin, &state, &home, &repo] {
@@ -477,6 +479,7 @@ async fn dms_end_to_end() {
     let prev_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
     std::env::set_var("PATH", format!("{}:{prev_path}", bin.display()));
     std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_STATE_HOME", scratch.path().join("xdg-state"));
     std::env::set_var("UMBRATIC_STAND_IN", &state);
 
     git(&repo, &["init", "-b", "main"]);

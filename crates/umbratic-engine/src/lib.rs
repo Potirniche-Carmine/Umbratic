@@ -13,6 +13,7 @@ pub mod logging;
 pub mod mcp;
 pub mod model;
 pub mod providers;
+pub mod sandbox;
 pub mod server;
 pub mod skills;
 pub mod store;

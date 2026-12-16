@@ -110,6 +110,7 @@ async fn turn(paths: &Paths, model: &str, folder: &std::path::Path, access: Acce
         live: None,
         teammates: false,
         apart: false,
+        sandbox: None,
     };
     providers::run(paths, turn, |heard| match heard {
         Heard::Doing(note) => say("doing", note),
