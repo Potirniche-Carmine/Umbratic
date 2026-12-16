@@ -115,7 +115,28 @@ export type LocalModels = {
   engineReady: boolean;
   /** What the engine downloads, in bytes. */
   engineSize: number;
+  /** The engine's release; null on a computer that has no engine. */
+  engine: LocalEngineState | null;
   models: LocalModel[];
+};
+
+/** The release of the engine in use, and the newest its makers publish once they were asked. */
+export type LocalEngineState = {
+  /** The version in use: "1.8.2" of Splash, "b13361" of llama.cpp. */
+  version: string;
+  /** The version Umbratic comes with. */
+  tested: string;
+  /** The newest its makers publish, once they were asked. */
+  latest: string | null;
+  /** That one is later than the one in use. */
+  newer: boolean;
+  checking: boolean;
+  /** It is being brought up to `latest`: `done` of `total` bytes are here. */
+  updating: boolean;
+  done: number;
+  total: number;
+  /** Why its makers could not be asked, or why it was not brought up to date. */
+  error: string | null;
 };
 
 /** One window of a CLI's usage limit, as the CLI itself reports it. */
@@ -741,6 +762,13 @@ export type Methods = {
   'local.remove': {params: {id: string}; result: LocalModels};
   /** Stops the server of a model that is loaded, which gives its memory back. Refused while a turn uses it. */
   'local.unload': {params: {id: string}; result: LocalModels};
+  /** Asks the engine's makers for their newest release. What they say arrives as a `local` event. */
+  'local.checkEngine': {params: {}; result: LocalModels};
+  /** Brings the engine up to the newest release its makers publish: downloaded, checked against the SHA-256 they say
+   * of it, and used from then on. How it goes arrives as `local` events. Refused while a model downloads. */
+  'local.updateEngine': {params: {}; result: LocalModels};
+  /** Goes back to the engine's version Umbratic comes with. Refused while a turn uses a local model. */
+  'local.resetEngine': {params: {}; result: LocalModels};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
    * and every five hours. With `refresh` (a manual refresh), or if the CLI has listed nothing yet, the CLI is asked

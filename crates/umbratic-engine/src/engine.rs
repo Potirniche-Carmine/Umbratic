@@ -1577,6 +1577,18 @@ impl Engine {
                 self.local.unload(&given::<String>(params, "id")?).await?;
                 answer(self.local.list())
             }
+            "local.checkEngine" => {
+                self.local.check_engine();
+                answer(self.local.list())
+            }
+            "local.updateEngine" => {
+                self.local.update_engine()?;
+                answer(self.local.list())
+            }
+            "local.resetEngine" => {
+                self.local.reset_engine().await?;
+                answer(self.local.list())
+            }
             "automations.list" => answer(self.store.automations()?),
             "automations.set" => answer(self.set_automation(params)?),
             "automations.remove" => {

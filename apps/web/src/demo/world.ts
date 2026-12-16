@@ -62,6 +62,7 @@ export const LOCAL: LocalModels = {
   folder: `${HOME}/Library/Application Support/Umbratic/local/models`,
   engineReady: true,
   engineSize: 142_486_895,
+  engine: {version: '1.8.2', tested: '1.8.2', latest: null, newer: false, checking: false, updating: false, done: 0, total: 0, error: null},
   models: [
     local('qwen4-35b-a3b', 'Qwen4 35B A3B', 35_974_913_368, 21, 35_974_913_368, {loaded: true, maxContext: 1_048_576, kvs: [4, 8, 16],
       contexts: [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]}),

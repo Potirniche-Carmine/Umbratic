@@ -5,7 +5,7 @@ import {RefreshButton} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {ConfirmDialog, Dialog} from './Dialog';
 import {copyText, desktop, macos, openFolder} from './host';
-import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, kvLabel, localRow, needsWords, sizeLabel, verdict, type LocalVerdict} from './localModels';
+import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, engineRow, kvLabel, localRow, needsWords, sizeLabel, verdict, type LocalVerdict} from './localModels';
 import type {LocalModel, LocalModels, LocalModelSettings, LocalSupport} from './protocol';
 import {themed, useTheme} from './theme';
 
@@ -21,6 +21,11 @@ export type LocalActions = {
   unload: (id: string) => Promise<LocalModels>;
   /** Brings a GGUF file into the models folder. */
   import: (path: string) => Promise<LocalModels>;
+  /** Asks the engine's makers for their newest release, brings the engine up to it, and goes back to the version
+   * Umbratic comes with. */
+  checkEngine: () => Promise<LocalModels>;
+  updateEngine: () => Promise<LocalModels>;
+  resetEngine: () => Promise<LocalModels>;
   /** Has the person choose a file, then calls `choose` with its path. */
   pick: (choose: (path: string) => void) => void;
 };
@@ -28,7 +33,8 @@ export type LocalActions = {
 /**
  * Settings › Local models: each model with its size and whether it is recommended for this computer, Download (or Resume), how far
  * a download is with Cancel, or Delete once it is here, and Unload while it is in memory; pressing a model opens its settings. Under the list Import…
- * and Refresh, then the models folder with Open folder, and on a Mac the Internet access switch. The list is asked for
+ * and Refresh, then the engine with its version and Check for updates (Update to the newest once there is one), the models folder
+ * with Open folder, and on a Mac the Internet access switch. The list is asked for
  * as the section opens, which looks at the folder again, and follows the engine while it is open.
  */
 export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose, onError}: {
@@ -74,6 +80,7 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
     return <View style={styles.list}><Note>{local.support.reason ?? 'This computer cannot run local models.'}</Note></View>;
   }
   const asked = asking ? (asking.kind === 'download' ? downloadConfirm(asking.model, local) : deleteConfirm(asking.model)) : null;
+  const engine = engineRow(local);
   const opened = open ? local.models.find(model => model.id === open) ?? null : null;
   return <>
     <View style={styles.list}>
@@ -86,6 +93,18 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
       <RefreshButton onRefresh={refresh} accessibilityLabel="Look at the models folder again" />
     </View>
     <View style={styles.group}>
+      {engine ? <View style={styles.setting}>
+        <View style={styles.settingTop}>
+          <Text numberOfLines={1} style={styles.label}>{engine.name}</Text>
+          <View style={styles.engine}>
+            {engine.status ? <Text accessibilityLiveRegion="polite" numberOfLines={1} style={styles.fetching}>{engine.status}</Text> : null}
+            {engine.back ? <Button label={engine.back} disabled={busy === ENGINE} onPress={() => run(ENGINE, actions.resetEngine)} /> : null}
+            {engine.update ? <Button label={engine.update} primary disabled={busy === ENGINE} onPress={() => run(ENGINE, actions.updateEngine)} /> : null}
+            {engine.check ? <Button label="Check for updates" disabled={busy === ENGINE} onPress={() => run(ENGINE, actions.checkEngine)} /> : null}
+          </View>
+        </View>
+        {local.engine?.error ? <Text selectable accessibilityRole="alert" style={styles.failed}>{local.engine.error}</Text> : null}
+      </View> : null}
       <View style={[styles.setting, !macos && styles.last]}>
         <View style={styles.settingTop}>
           <Text style={styles.label}>Models folder</Text>
@@ -112,6 +131,9 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
 }
 
 const said = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
+/** The engine's own place among the calls that are out: no model has this id. */
+const ENGINE = '.engine';
 
 /** One local model: its name and size, the line under them, and what can be done with it. Pressed, its settings.
  * One that is in memory says Loaded beside a green dot, with Unload, which waits while a turn uses the model. */
@@ -216,6 +238,8 @@ const useStyles = themed(colors => StyleSheet.create({
   settingTop: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 16, minHeight: 30},
   label: {fontSize: 14, color: colors.text},
   caption: {fontSize: 12.5, lineHeight: 17, color: colors.muted},
+  engine: {flexShrink: 0, flexDirection: 'row', alignItems: 'center', gap: 10},
+  failed: {marginTop: 6, fontSize: 12.5, lineHeight: 17, color: colors.danger},
   below: {marginTop: 10},
   dialog: {width: 480, maxWidth: '100%'},
   choice: {gap: 8},

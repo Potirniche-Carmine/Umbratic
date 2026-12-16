@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, kvLabel, loadedLocal, localRow, needsWords, percent, sizeLabel, speedWords, verdict} from '../../packages/app/src/localModels.ts';
+import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, engineRow, kvLabel, loadedLocal, localRow, needsWords, percent, sizeLabel, speedWords, verdict} from '../../packages/app/src/localModels.ts';
 
 const GIB = 2 ** 30;
 const model = (change = {}) => ({id: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', model: 'umbratic/qwen4-35b-a3b', size: 35_974_913_368, imported: false,
@@ -115,4 +115,19 @@ test('a local model\'s speed is said in whole tokens a second, a slow one to a t
   assert.equal(speedWords(204.6), '205 tok/s');
   assert.equal(speedWords(91.7), '92 tok/s');
   assert.equal(speedWords(8.44), '8.4 tok/s');
+});
+
+test('the engine says its version, and offers the newest once its makers were asked', () => {
+  const engine = (change = {}) => ({support, engine: {version: '1.8.2', tested: '1.8.2', latest: null, newer: false, checking: false, updating: false, done: 0, total: 0, error: null, ...change}});
+  assert.deepEqual(engineRow(engine()), {name: 'Splash 1.8.2', status: null, update: null, back: null, check: true});
+  assert.deepEqual(engineRow(engine({checking: true})), {name: 'Splash 1.8.2', status: 'Checking…', update: null, back: null, check: false});
+  assert.deepEqual(engineRow(engine({latest: '1.8.2'})), {name: 'Splash 1.8.2', status: 'Up to date', update: null, back: null, check: true});
+  assert.deepEqual(engineRow(engine({latest: '1.9.0', newer: true})), {name: 'Splash 1.8.2', status: null, update: 'Update to 1.9.0', back: null, check: false});
+  assert.equal(engineRow(engine({latest: '1.9.0', newer: true, updating: true, done: 34, total: 100})).status, 'Updating… 34%');
+  // After an update, the version Umbratic comes with is one press away.
+  assert.deepEqual(engineRow(engine({version: '1.9.0', latest: '1.9.0'})), {name: 'Splash 1.9.0', status: 'Up to date', update: null, back: 'Use 1.8.2 again', check: true});
+  // A check that failed says why under the row, not that all is well.
+  assert.equal(engineRow(engine({latest: '1.8.2', error: 'The newest release could not be looked up.'})).status, null);
+  assert.equal(engineRow({support: windows, engine: engine({version: 'b13361', tested: 'b13361'}).engine}).name, 'llama.cpp b13361');
+  assert.equal(engineRow({support, engine: null}), null);
 });

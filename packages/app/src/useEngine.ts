@@ -829,6 +829,12 @@ export function useEngine(props: EngineProps | undefined) {
     unloadLocalNow(id: string) { call('local.unload', {id}).catch(fail); },
     /** Brings a GGUF file into the models folder. */
     importLocal(path: string): Promise<LocalModels> { return call('local.import', {path}); },
+    /** Asks the makers of the local models' engine for their newest release. */
+    checkLocalEngine(): Promise<LocalModels> { return call('local.checkEngine', {}); },
+    /** Brings the local models' engine up to that release. */
+    updateLocalEngine(): Promise<LocalModels> { return call('local.updateEngine', {}); },
+    /** Goes back to the engine's version Umbratic comes with. */
+    resetLocalEngine(): Promise<LocalModels> { return call('local.resetEngine', {}); },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
     extensions(provider: ProviderId, refresh?: boolean) {
       return call('providers.extensions', refresh === undefined ? {provider} : {provider, refresh}).then(listed => {

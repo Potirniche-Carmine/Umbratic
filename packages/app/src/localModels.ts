@@ -102,6 +102,22 @@ export function localRow(model: LocalModel, support: LocalSupport): {status: str
   return {status: null, reason: fit, danger: false, action: model.done > 0 ? 'resume' : 'download'};
 }
 
+/**
+ * The engine's row in words: its name and version, what it says at the right while its makers are asked or it is
+ * brought up to date, and its buttons: Update to the newest once that is later, else Check for updates, and after an
+ * update the way back to the version Umbratic comes with.
+ */
+export function engineRow(local: Pick<LocalModels, 'support' | 'engine'>): {name: string; status: string | null; update: string | null; back: string | null; check: boolean} | null {
+  const engine = local.engine;
+  if (!engine || !local.support.engine) return null;
+  const name = `${ENGINE_NAMES[local.support.engine]} ${engine.version}`;
+  if (engine.updating) return {name, status: engine.total > 0 ? `Updating… ${percent(engine)}%` : 'Updating…', update: null, back: null, check: false};
+  if (engine.checking) return {name, status: 'Checking…', update: null, back: null, check: false};
+  const back = engine.version !== engine.tested ? `Use ${engine.tested} again` : null;
+  if (engine.newer && engine.latest) return {name, status: null, update: `Update to ${engine.latest}`, back, check: false};
+  return {name, status: engine.latest && !engine.error ? 'Up to date' : null, update: null, back, check: true};
+}
+
 /** Whether pressing Download asks first: only when nothing of the model is here yet. Resume, or trying again after a
  * failure, goes at once. */
 export function asksFirst(model: LocalModel): boolean {

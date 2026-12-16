@@ -181,7 +181,30 @@ pub struct LocalModels {
     pub engine_ready: bool,
     /// What the engine downloads, in bytes.
     pub engine_size: u64,
+    /// The engine's release; none on a computer that has no engine.
+    pub engine: Option<LocalEngineState>,
     pub models: Vec<LocalModel>,
+}
+
+/// The release of the engine in use, and the newest its makers publish once they were asked.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEngineState {
+    /// The version in use: "1.8.2" of Splash, "b13361" of llama.cpp.
+    pub version: String,
+    /// The version Umbratic comes with.
+    pub tested: String,
+    /// The newest its makers publish, once they were asked.
+    pub latest: Option<String>,
+    /// That one is later than the one in use.
+    pub newer: bool,
+    pub checking: bool,
+    /// It is being brought up to `latest`: `done` of `total` bytes are here.
+    pub updating: bool,
+    pub done: u64,
+    pub total: u64,
+    /// Why its makers could not be asked, or why it was not brought up to date.
+    pub error: Option<String>,
 }
 
 /// The model of `models` a seat's `id` means: the one with that id, or else the one whose id has it as a word. A

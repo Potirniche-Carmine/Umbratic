@@ -493,6 +493,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const local = useMemo(() => ({
     list: actions.localModels, listen: actions.onLocal, download: actions.downloadLocal, cancel: actions.cancelLocal, remove: actions.removeLocal,
     unload: actions.unloadLocal, import: actions.importLocal,
+    checkEngine: actions.checkLocalEngine, updateEngine: actions.updateLocalEngine, resetEngine: actions.resetLocalEngine,
     // A GGUF file is chosen with the folder browser every host has, from the home folder.
     pick: (choose: (path: string) => void) => setDialog({kind: 'browse', files: true, start: homePath, choose}),
   }), [actions, homePath]);

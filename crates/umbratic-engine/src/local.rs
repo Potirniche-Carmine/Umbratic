@@ -35,7 +35,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 
 use crate::gguf;
-use crate::model::{LocalEngine, LocalFit, LocalModel, LocalModelSettings, LocalModels, LocalState, LocalStep, LocalSupport, Model, Provider, ProviderId};
+use crate::model::{LocalEngine, LocalEngineState, LocalFit, LocalModel, LocalModelSettings, LocalModels, LocalState, LocalStep, LocalSupport, Model, Provider, ProviderId};
 use crate::providers::{self, Process};
 
 /// The provider OpenCode is told the local models are of: a model is `umbratic/<id>` among OpenCode's.
@@ -158,18 +158,106 @@ pub fn splash_release() -> Release {
 /// llama.cpp b13361 for a system and a chip: Vulkan on Windows x64, the CPU build on Windows on Arm. CUDA is not
 /// used. The macOS build is here only so the llama.cpp path can be tried on a Mac; a Mac is offered Splash.
 pub fn llama_release(os: &str, arch: &str) -> Option<Release> {
-    let (asset, size, sha256) = match (os, arch) {
-        ("windows", "x86_64") => ("llama-b13361-bin-win-vulkan-x64.zip", 30_597_316, "987b5fc2058fdbefac6cd17eeafb3cc64304ecb3a9a829ea9f1f3b88ed7467e4"),
-        ("windows", "aarch64") => ("llama-b13361-bin-win-cpu-arm64.zip", 15_280_674, "b554f8a766b709bc2887a29148a84ed99f1c683adbf06aed0edf50153168586f"),
-        ("macos", "aarch64") => ("llama-b13361-bin-macos-arm64.tar.gz", 17_622_670, "37b5ee4943c0beba867aa256c050c895eaf85ba7c238afbe09a3bf4e75568dc9"),
+    let (size, sha256) = match (os, arch) {
+        ("windows", "x86_64") => (30_597_316, "987b5fc2058fdbefac6cd17eeafb3cc64304ecb3a9a829ea9f1f3b88ed7467e4"),
+        ("windows", "aarch64") => (15_280_674, "b554f8a766b709bc2887a29148a84ed99f1c683adbf06aed0edf50153168586f"),
+        ("macos", "aarch64") => (17_622_670, "37b5ee4943c0beba867aa256c050c895eaf85ba7c238afbe09a3bf4e75568dc9"),
         _ => return None,
     };
     Some(Release {
         name: "llama-b13361".into(),
-        url: format!("https://github.com/ggml-org/llama.cpp/releases/download/b13361/{asset}"),
+        url: format!("https://github.com/ggml-org/llama.cpp/releases/download/b13361/{}", llama_asset("b13361", os, arch)?),
         size,
         sha256: sha256.into(),
     })
+}
+
+/// The archive of a llama.cpp build for a system and a chip, as its releases name it.
+fn llama_asset(build: &str, os: &str, arch: &str) -> Option<String> {
+    let made = match (os, arch) {
+        ("windows", "x86_64") => "win-vulkan-x64.zip",
+        ("windows", "aarch64") => "win-cpu-arm64.zip",
+        ("macos", "aarch64") => "macos-arm64.tar.gz",
+        _ => return None,
+    };
+    Some(format!("llama-{build}-bin-{made}"))
+}
+
+/// Where the engines' makers publish their releases.
+const GITHUB: &str = "https://api.github.com";
+/// The engine's own place among the downloads while it is brought up to date: how far it is, and why it failed.
+const ENGINE: &str = ".engine";
+/// In the root: the release the person brought the engine up to.
+const CHOSEN: &str = "engine.json";
+
+/// A release's version, as the folder it is unpacked to says it: "1.8.2" of "splash-1.8.2", "b13361" of "llama-b13361".
+fn version(release: &Release) -> &str {
+    release.name.split_once('-').map_or(release.name.as_str(), |(_, version)| version)
+}
+
+/// Whether one version of an engine is later than another: Splash's by its numbers, llama.cpp's by its build.
+fn later(version: &str, than: &str) -> bool {
+    providers::later(version.trim_start_matches('b'), than.trim_start_matches('b'))
+}
+
+/// The release kept in `engine.json`, when it is one of an engine: its folder's name is taken for nothing else.
+fn kept_release(root: &Path) -> Option<Release> {
+    let said: Value = serde_json::from_str(&std::fs::read_to_string(root.join(CHOSEN)).ok()?).ok()?;
+    let text = |name: &str| said[name].as_str().map(str::to_owned);
+    let release = Release { name: text("name")?, url: text("url")?, size: said["size"].as_u64()?, sha256: text("sha256")? };
+    let plain = release.name.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '.'));
+    ((release.name.starts_with("splash-") || release.name.starts_with("llama-")) && plain && !release.name.contains("..")).then_some(release)
+}
+
+/// The archive a published release has for this computer, as GitHub lists the release: the asset `wanted` picks,
+/// with its address, its size and the SHA-256 GitHub says of it. Unpacked, it is the folder `name`.
+fn published(said: &Value, name: String, from: &str, wanted: impl Fn(&str) -> bool) -> Result<Release, String> {
+    let assets = said["assets"].as_array().ok_or("The newest release could not be read.")?;
+    let asset = assets.iter().find(|asset| asset["name"].as_str().is_some_and(&wanted)).ok_or("The newest release has no download for this computer.")?;
+    let url = asset["browser_download_url"].as_str().filter(|url| downloads_from(url, from));
+    let sha256 = asset["digest"].as_str().and_then(|digest| digest.strip_prefix("sha256:")).filter(|sum| sum.len() == 64 && sum.chars().all(|letter| letter.is_ascii_hexdigit()));
+    match (url, asset["size"].as_u64(), sha256) {
+        (Some(url), Some(size), Some(sha256)) => Ok(Release { name, url: url.to_owned(), size, sha256: sha256.to_ascii_lowercase() }),
+        _ => Err("The newest release does not say what its download should be, so it cannot be checked.".to_owned()),
+    }
+}
+
+/// Whether a download a release names is where its makers keep theirs: on GitHub, as the release was asked there.
+fn downloads_from(url: &str, from: &str) -> bool {
+    url.starts_with("https://github.com/") || (from.starts_with("file://") && url.starts_with("file://"))
+}
+
+/// A release's tag, when it is plain enough to name a folder.
+fn tag_of(said: &Value) -> Result<&str, String> {
+    said["tag_name"]
+        .as_str()
+        .filter(|tag| !tag.is_empty() && tag.len() <= 32 && !tag.contains("..") && tag.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '.'))
+        .ok_or_else(|| "The newest release could not be read.".to_owned())
+}
+
+/// Whether a llama.cpp release is one of its builds, "b13361", which have the archives; its numbered releases only
+/// name the build they are.
+fn is_build(tag: &str) -> bool {
+    tag.strip_prefix('b').is_some_and(|number| !number.is_empty() && number.chars().all(|digit| digit.is_ascii_digit()))
+}
+
+/// Whether an unpacked engine has the program Umbratic starts.
+fn runs(engine: LocalEngine, dir: &Path) -> bool {
+    match engine {
+        LocalEngine::Splash => dir.join("python/bin/python3").is_file() && dir.join("install/launcher.py").is_file(),
+        LocalEngine::Llamacpp => llama_server(dir).is_some(),
+    }
+}
+
+/// Splash's archive for a Mac of this macOS, among a release's: "splash-1.8.2-arm64-macos26.tar.gz" is for macOS 26
+/// and later, and the latest one this Mac's macOS reaches is the one.
+fn splash_asset<'a>(names: impl Iterator<Item = &'a str>, tag: &str, macos: u64) -> Option<&'a str> {
+    let front = format!("splash-{tag}-arm64-macos");
+    names
+        .filter_map(|name| Some((name.strip_prefix(&front)?.strip_suffix(".tar.gz")?.parse::<u64>().ok()?, name)))
+        .filter(|(needs, _)| *needs <= macos)
+        .max_by_key(|(needs, _)| *needs)
+        .map(|(_, name)| name)
 }
 
 /// What Splash offers: the three models, in the GGUF form Splash lists first for each, with the draft each needs.
@@ -547,6 +635,14 @@ struct State {
     settings: std::collections::BTreeMap<String, LocalModelSettings>,
     /// Files that did not come into the models folder, by the id they were to have: their name and size.
     lost: HashMap<String, (String, u64)>,
+    /// The release the person brought the engine up to (`engine.json`), used while it is later than the catalog's.
+    chosen: Option<Release>,
+    /// The newest release the engine's makers publish, once they were asked (`check_engine`).
+    newest: Option<Release>,
+    /// They are being asked now.
+    checking: bool,
+    /// Where they are asked, when not GitHub.
+    published: Option<String>,
 }
 
 /// What a turn holds while it runs on a local model: the server it talks to, kept running until the turn ends.
@@ -759,6 +855,7 @@ impl Local {
             fetching_engine: tokio::sync::Mutex::new(()),
             told: OnceLock::new(),
         });
+        local.keeps_chosen();
         // Before any server of this run starts, so that its record is not taken for one left behind.
         local.tidy();
         local.rescan();
@@ -793,8 +890,16 @@ impl Local {
         })
     }
 
+    /// The release of the engine in use: the one the person brought it up to while that is later than the one
+    /// Umbratic comes with, else that one.
+    fn release(&self) -> Option<Release> {
+        let tested = &self.catalog.as_ref()?.release;
+        let chosen = self.held().chosen.clone();
+        Some(chosen.filter(|chosen| later(version(chosen), version(tested))).unwrap_or_else(|| tested.clone()))
+    }
+
     fn engine_dir(&self) -> Option<PathBuf> {
-        Some(self.root.join("engines").join(&self.catalog.as_ref()?.release.name))
+        Some(self.root.join("engines").join(self.release()?.name))
     }
 
     fn engine_ready(&self) -> bool {
@@ -901,7 +1006,7 @@ impl Local {
         let support = self.support_now();
         let folder = self.models_dir().to_string_lossy().into_owned();
         let Some(catalog) = &self.catalog else {
-            return LocalModels { support, folder, engine_ready: false, engine_size: 0, models: Vec::new() };
+            return LocalModels { support, folder, engine_ready: false, engine_size: 0, engine: None, models: Vec::new() };
         };
         let engine = catalog.engine;
         let state = self.held();
@@ -985,7 +1090,21 @@ impl Local {
                 models.push(row(&entry, LocalState::Downloading, download.progress, None, true));
             }
         }
-        LocalModels { support, folder, engine_ready, engine_size: catalog.release.size, models }
+        let chosen = state.chosen.clone().filter(|chosen| later(version(chosen), version(&catalog.release)));
+        let release = chosen.as_ref().unwrap_or(&catalog.release);
+        let updating = state.downloads.get(ENGINE).map(|download| download.progress);
+        let engine_state = LocalEngineState {
+            version: version(release).to_owned(),
+            tested: version(&catalog.release).to_owned(),
+            latest: state.newest.as_ref().map(|newest| version(newest).to_owned()),
+            newer: state.newest.as_ref().is_some_and(|newest| later(version(newest), version(release))),
+            checking: state.checking,
+            updating: updating.is_some(),
+            done: updating.map_or(0, |progress| progress.done),
+            total: updating.map_or(0, |progress| progress.total),
+            error: state.failed.get(ENGINE).cloned(),
+        };
+        LocalModels { support, folder, engine_ready, engine_size: release.size, engine: Some(engine_state), models }
     }
 
     /// Starts downloading a model, and the engine first if it is not here yet; for a brought one, the engine and the
@@ -1010,6 +1129,9 @@ impl Local {
             if state.downloads.contains_key(id) {
                 return Ok(());
             }
+            if state.downloads.contains_key(ENGINE) {
+                return Err(format!("The engine is being updated. Download {} once it is done.", entry.name));
+            }
             state.failed.remove(id);
             let total = if brought { 0 } else { entry.size };
             state.downloads.insert(id.to_owned(), Download::new(Progress { done: 0, total, step: Some(LocalStep::Model) }));
@@ -1024,6 +1146,229 @@ impl Local {
             download.task = Some(task.abort_handle());
         }
         self.tell(false);
+        Ok(())
+    }
+
+    /// Takes up the release the person brought the engine up to (`engine.json`), until Umbratic comes with one as new:
+    /// then it is forgotten, with its folder.
+    fn keeps_chosen(&self) {
+        let (Some(catalog), Some(kept)) = (&self.catalog, kept_release(&self.root)) else { return };
+        let engine = |release: &Release| release.name.split('-').next().map(str::to_owned);
+        if engine(&kept) == engine(&catalog.release) && later(version(&kept), version(&catalog.release)) {
+            self.held().chosen = Some(kept);
+            return;
+        }
+        let _ = std::fs::remove_file(self.root.join(CHOSEN));
+        if kept.name != catalog.release.name {
+            let engines = self.root.join("engines");
+            crate::store::remove_own_folder(&engines, &engines.join(&kept.name));
+        }
+    }
+
+    /// Asks the engine's makers for their newest release, on a task of its own. What they say, or why they could not
+    /// be asked, is told.
+    pub fn check_engine(self: &Arc<Self>) {
+        let Some(catalog) = &self.catalog else { return };
+        let engine = catalog.engine;
+        let from = {
+            let mut state = self.held();
+            if state.checking {
+                return;
+            }
+            state.checking = true;
+            state.failed.remove(ENGINE);
+            state.published.clone().unwrap_or_else(|| GITHUB.to_owned())
+        };
+        self.tell(false);
+        let local = self.clone();
+        tokio::spawn(async move {
+            let newest = local.newest_release(engine, &from).await;
+            {
+                let mut state = local.held();
+                state.checking = false;
+                match newest {
+                    Ok(release) => state.newest = Some(release),
+                    Err(why) => {
+                        crate::log_warn!("local", "the engine's newest release was not found: {why}");
+                        state.failed.insert(ENGINE.to_owned(), why);
+                    }
+                }
+            }
+            local.tell(false);
+        });
+    }
+
+    /// The newest release an engine's makers publish, with the archive for this computer. Splash's newest release has
+    /// it. llama.cpp's archives are in its builds, "b13361", and a numbered release names the build it is in a file.
+    async fn newest_release(&self, engine: LocalEngine, from: &str) -> Result<Release, String> {
+        match engine {
+            LocalEngine::Splash => {
+                let said = self.asked(&format!("{from}/repos/incoai/splash/releases/latest")).await?;
+                let tag = tag_of(&said)?;
+                let macos = macos_version().and_then(|version| version.split('.').next()?.parse::<u64>().ok()).unwrap_or(0);
+                let names = said["assets"].as_array().into_iter().flatten().filter_map(|asset| asset["name"].as_str());
+                let asset = splash_asset(names, tag, macos).ok_or("The newest Splash has no download for this Mac's macOS.")?;
+                published(&said, format!("splash-{tag}"), from, |name| name == asset)
+            }
+            LocalEngine::Llamacpp => {
+                let mut said = self.asked(&format!("{from}/repos/ggml-org/llama.cpp/releases/latest")).await?;
+                if !is_build(tag_of(&said)?) {
+                    let named = said["assets"].as_array().into_iter().flatten().find(|asset| asset["name"] == "nightly-tag.txt");
+                    let url = named.and_then(|asset| asset["browser_download_url"].as_str()).filter(|url| downloads_from(url, from));
+                    let build = self.fetched(url.ok_or("The newest llama.cpp does not name its build.")?).await?;
+                    let build = build.trim();
+                    if !is_build(build) {
+                        return Err("The newest llama.cpp does not name its build.".to_owned());
+                    }
+                    said = self.asked(&format!("{from}/repos/ggml-org/llama.cpp/releases/tags/{build}")).await?;
+                }
+                let tag = tag_of(&said)?;
+                let asset = llama_asset(tag, std::env::consts::OS, std::env::consts::ARCH).ok_or("llama.cpp has no build for this computer.")?;
+                published(&said, format!("llama-{tag}"), from, |name| name == asset)
+            }
+        }
+    }
+
+    /// What an address answers, as JSON.
+    async fn asked(&self, url: &str) -> Result<Value, String> {
+        serde_json::from_str(&self.fetched(url).await?).map_err(|_| "The newest release could not be read.".to_owned())
+    }
+
+    /// What an address answers, with `curl`: a small text.
+    async fn fetched(&self, url: &str) -> Result<String, String> {
+        let failed = |why: String| format!("The newest release could not be looked up: {why}");
+        let arguments: Vec<OsString> = [
+            "-q",
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https,file",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "60",
+            "--max-filesize",
+            "4000000",
+            "--header",
+            "Accept: application/vnd.github+json",
+            url,
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let mut curl = providers::start_process(&curl_program(), &arguments, &self.environment(None, true), None, Stdio::piped(), Stdio::piped())
+            .map_err(|error| failed(format!("{error}.")))?;
+        let complaints = read_tail(curl.child.stderr.take());
+        let mut said = Vec::new();
+        if let Some(mut output) = curl.child.stdout.take() {
+            let _ = output.read_to_end(&mut said).await;
+        }
+        let status = curl.child.wait().await.map_err(|error| failed(format!("{error}.")))?;
+        curl.ended();
+        if !status.success() {
+            let why = complaints.await.unwrap_or_default();
+            return Err(failed(if why.is_empty() { format!("curl ended with {status}.") } else { why }));
+        }
+        Ok(String::from_utf8_lossy(&said).into_owned())
+    }
+
+    /// Brings the engine up to the newest release its makers publish (`check_engine`): fetched, checked against the
+    /// SHA-256 they say of it, and unpacked beside the one in use, which stays in use until the new one is there.
+    /// Told as it goes like a download. Refused while a model downloads, which may be using the engine, or answers.
+    pub fn update_engine(self: &Arc<Self>) -> Result<(), String> {
+        let engine = self.catalog.as_ref().map(|catalog| catalog.engine).ok_or("This computer has no engine for local models.")?;
+        let now = self.release().ok_or("This computer has no engine for local models.")?;
+        let newest = {
+            let mut state = self.held();
+            let Some(newest) = state.newest.clone().filter(|newest| later(version(newest), version(&now))) else { return Ok(()) };
+            if state.downloads.contains_key(ENGINE) {
+                return Ok(());
+            }
+            if !state.downloads.is_empty() {
+                return Err("A model is downloading. Update the engine once it is done.".to_owned());
+            }
+            if state.serving.as_ref().is_some_and(|serving| serving.users > 0) {
+                return Err("A local model is answering in a chat. Update the engine once it is done.".to_owned());
+            }
+            state.failed.remove(ENGINE);
+            state.downloads.insert(ENGINE.to_owned(), Download::new(Progress { done: 0, total: newest.size, step: Some(LocalStep::Engine) }));
+            newest
+        };
+        let local = self.clone();
+        let task = tokio::spawn(async move {
+            let done = local.bring_engine(engine, &newest).await;
+            local.finished(ENGINE, done);
+        });
+        if let Some(download) = self.held().downloads.get_mut(ENGINE) {
+            download.task = Some(task.abort_handle());
+        }
+        self.tell(false);
+        Ok(())
+    }
+
+    async fn bring_engine(&self, engine: LocalEngine, release: &Release) -> Result<(), String> {
+        let engines = self.root.join("engines");
+        let dir = engines.join(&release.name);
+        {
+            let _one = self.fetching_engine.lock().await;
+            if !dir.join(READY).is_file() {
+                self.fetch_engine(ENGINE, release, release.size).await?;
+            }
+        }
+        if !runs(engine, &dir) {
+            crate::store::remove_own_folder(&engines, &dir);
+            return Err(format!("{} is not made as Umbratic expects, so it is not used.", release.name));
+        }
+        self.use_engine(Some(release)).await
+    }
+
+    /// Goes back to the release Umbratic comes with.
+    pub async fn reset_engine(&self) -> Result<(), String> {
+        if !self.held().downloads.is_empty() {
+            return Err("A download is running. Go back once it is done.".to_owned());
+        }
+        self.use_engine(None).await?;
+        self.held().failed.remove(ENGINE);
+        self.tell(true);
+        Ok(())
+    }
+
+    /// Changes the release in use to one that is here, or back to the one Umbratic comes with: the server is stopped,
+    /// as the next is started by the other release, and the release left is removed unless Umbratic comes with it.
+    /// Refused while a turn uses the server.
+    async fn use_engine(&self, release: Option<&Release>) -> Result<(), String> {
+        let _deciding = self.starting.lock().await;
+        let (process, before) = {
+            let mut state = self.held();
+            if state.serving.as_ref().is_some_and(|serving| serving.users > 0) {
+                return Err("A local model is answering in a chat. Try again once it is done.".to_owned());
+            }
+            (state.serving.take().and_then(|mut serving| serving.process.take()), state.chosen.clone())
+        };
+        if let Some(process) = process {
+            crate::log_info!("local", "stopping the model server to change the engine");
+            self.stopped(process).await;
+        }
+        let kept = self.root.join(CHOSEN);
+        match release {
+            Some(release) => {
+                let said = json!({"name": release.name, "url": release.url, "size": release.size, "sha256": release.sha256});
+                std::fs::write(&kept, said.to_string()).map_err(|error| format!("The engine could not be kept: {error}."))?;
+            }
+            None => {
+                let _ = std::fs::remove_file(&kept);
+            }
+        }
+        self.held().chosen = release.cloned();
+        let tested = self.catalog.as_ref().map(|catalog| catalog.release.name.as_str());
+        if let Some(before) = before.filter(|before| Some(before.name.as_str()) != tested && Some(&before.name) != release.map(|release| &release.name)) {
+            let engines = self.root.join("engines");
+            crate::store::remove_own_folder(&engines, &engines.join(&before.name));
+        }
         Ok(())
     }
 
@@ -1227,7 +1572,8 @@ impl Local {
         {
             let _one = self.fetching_engine.lock().await;
             if !self.engine_ready() {
-                self.fetch_engine(&entry.id, &catalog.release, catalog.release.size).await?;
+                let release = self.release().ok_or("This computer has no engine for local models.")?;
+                self.fetch_engine(&entry.id, &release, release.size).await?;
             }
         }
         if catalog.engine != LocalEngine::Splash {
@@ -1436,8 +1782,7 @@ impl Local {
     }
 
     async fn fetch(&self, entry: &Entry) -> Result<(), String> {
-        let catalog = self.catalog.as_ref().ok_or("This computer has no engine for local models.")?;
-        let release = &catalog.release;
+        let release = &self.release().ok_or("This computer has no engine for local models.")?;
         let engine_total = if self.engine_ready() { 0 } else { release.size };
         let total = engine_total + entry.size;
         let model_dir = self.model_dir(&entry.id);
@@ -2780,6 +3125,117 @@ mod tests {
         assert!(!root.join("models/good").exists() && root.join("engines/llama-b1").is_dir());
         assert!(local.ready_models().is_empty());
         assert!(local.download("nothing").is_err());
+    }
+
+    /// The engine is brought up to the newest release its makers publish, which for llama.cpp a numbered release names
+    /// by its build: asked, fetched, checked, used from then on and on the next start, and left again for the one
+    /// Umbratic comes with. A release whose archive is not what its makers say of it is not used.
+    #[tokio::test]
+    async fn the_engine_is_brought_up_to_date_and_back() {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let pack = |build: &str| {
+            script(&source.join(format!("pack/llama-{build}/llama-server")), "#!/bin/sh\n");
+            let archive = source.join(format!("llama-{build}-bin-macos-arm64.tar.gz"));
+            let packed = std::process::Command::new("/usr/bin/tar").arg("-czf").arg(&archive).arg("-C").arg(source.join("pack")).arg(format!("llama-{build}")).status().unwrap();
+            assert!(packed.success());
+            let bytes = std::fs::read(&archive).unwrap();
+            (archive, bytes.len() as u64, sha(&bytes))
+        };
+        let (old, old_size, old_sha) = pack("b1");
+        let (new, new_size, new_sha) = pack("b3");
+        let catalog = || Catalog { engine: LocalEngine::Llamacpp, release: Release { name: "llama-b1".into(), url: url(&old), size: old_size, sha256: old_sha.clone() }, models: Vec::new() };
+        let root = dir.path().join("local");
+        let local = Local::new(root.clone(), Some(catalog()));
+        let engine = |local: &Local| local.list().engine.unwrap();
+        assert_eq!((engine(&local).version.as_str(), engine(&local).tested.as_str(), engine(&local).latest), ("b1", "b1", None));
+
+        // Its makers cannot be asked: that is said, and nothing changes.
+        let releases = source.join("api/repos/ggml-org/llama.cpp/releases");
+        std::fs::create_dir_all(releases.join("tags")).unwrap();
+        local.held().published = Some(url(&source.join("api")));
+        local.check_engine();
+        until("the check", || !engine(&local).checking).await;
+        assert!(engine(&local).error.unwrap().contains("could not be looked up"));
+        assert!(local.update_engine().is_ok() && !engine(&local).updating);
+
+        // The newest release names its build in a file; the build has the archive, of a size and a SHA-256.
+        std::fs::write(source.join("nightly-tag.txt"), "b3\n").unwrap();
+        let asset = |name: &str, at: &Path, size: u64, sum: &str| json!({"name": name, "browser_download_url": url(at), "size": size, "digest": format!("sha256:{sum}")});
+        std::fs::write(releases.join("latest"), json!({"tag_name": "v1.2.0", "assets": [asset("nightly-tag.txt", &source.join("nightly-tag.txt"), 3, &"0".repeat(64))]}).to_string()).unwrap();
+        let build = |sum: &str| json!({"tag_name": "b3", "assets": [asset("llama-b3-bin-win-vulkan-x64.zip", &old, old_size, &old_sha), asset("llama-b3-bin-macos-arm64.tar.gz", &new, new_size, sum)]}).to_string();
+        std::fs::write(releases.join("tags/b3"), build(&"0".repeat(64))).unwrap();
+        local.check_engine();
+        until("the check", || !engine(&local).checking).await;
+        let found = engine(&local);
+        assert_eq!((found.latest.as_deref(), found.newer, found.error), (Some("b3"), true, None));
+
+        // An archive that is not the one its makers say is not kept, and the engine in use stays.
+        local.update_engine().unwrap();
+        until("the update", || !engine(&local).updating).await;
+        assert!(engine(&local).error.unwrap().contains("checksum"));
+        assert!(engine(&local).version == "b1" && !root.join("engines/llama-b3").exists() && !root.join(CHOSEN).exists());
+
+        std::fs::write(releases.join("tags/b3"), build(&new_sha)).unwrap();
+        local.check_engine();
+        until("the check", || !engine(&local).checking).await;
+        local.update_engine().unwrap();
+        until("the update", || !engine(&local).updating).await;
+        let updated = engine(&local);
+        assert_eq!((updated.version.as_str(), updated.tested.as_str(), updated.newer, updated.error), ("b3", "b1", false, None));
+        assert!(local.list().engine_ready && root.join("engines/llama-b3/llama-server").is_file());
+        assert_eq!(local.engine_dir(), Some(root.join("engines/llama-b3")));
+
+        // The next start uses it too, until Umbratic comes with one as new.
+        drop(local);
+        let local = Local::new(root.clone(), Some(catalog()));
+        assert_eq!(engine(&local).version, "b3");
+        drop(local);
+        let newer = Catalog { release: Release { name: "llama-b3".into(), ..catalog().release }, ..catalog() };
+        let local = Local::new(root.clone(), Some(newer));
+        assert!(engine(&local).version == "b3" && !root.join(CHOSEN).exists() && root.join("engines/llama-b3").is_dir());
+        drop(local);
+
+        // Going back leaves the newer one's folder for the one Umbratic comes with.
+        std::fs::write(root.join(CHOSEN), json!({"name": "llama-b3", "url": url(&new), "size": new_size, "sha256": new_sha}).to_string()).unwrap();
+        let local = Local::new(root.clone(), Some(catalog()));
+        assert_eq!(engine(&local).version, "b3");
+        local.reset_engine().await.unwrap();
+        assert!(engine(&local).version == "b1" && !root.join(CHOSEN).exists() && !root.join("engines/llama-b3").exists());
+        // A record that names no engine's folder is not taken.
+        std::fs::write(root.join(CHOSEN), json!({"name": "../../x", "url": "u", "size": 1, "sha256": "s"}).to_string()).unwrap();
+        assert!(kept_release(&root).is_none());
+    }
+
+    /// The archive of a release is picked by this computer, and taken only with a size and a SHA-256 from GitHub.
+    #[test]
+    fn a_published_release_is_read() {
+        let names = ["SHA256SUMS", "splash-1.9.0-arm64-macos26.tar.gz", "splash-1.9.0-arm64-macos27.tar.gz", "splash-1.9.0-arm64-macos26.tar.gz.sha256", "Splash.dmg"];
+        assert_eq!(splash_asset(names.into_iter(), "1.9.0", 27), Some("splash-1.9.0-arm64-macos27.tar.gz"));
+        assert_eq!(splash_asset(names.into_iter(), "1.9.0", 26), Some("splash-1.9.0-arm64-macos26.tar.gz"));
+        assert_eq!(splash_asset(names.into_iter(), "1.9.0", 15), None);
+        assert_eq!(llama_asset("b9", "windows", "x86_64").as_deref(), Some("llama-b9-bin-win-vulkan-x64.zip"));
+        assert_eq!(llama_asset("b9", "windows", "aarch64").as_deref(), Some("llama-b9-bin-win-cpu-arm64.zip"));
+        assert_eq!(llama_asset("b9", "linux", "x86_64"), None);
+        assert!(later("b13368", "b13361") && !later("b13361", "b13361") && later("1.10.0", "1.8.2") && !later("1.8.2", "1.8.2"));
+        assert!(is_build("b13368") && !is_build("v1.2.0") && !is_build("b") && !is_build("b1x"));
+
+        let sum = "8C".repeat(32);
+        let said = |url: &str, digest: Value| json!({"tag_name": "1.9.0", "assets": [{"name": "a.tar.gz", "browser_download_url": url, "size": 9, "digest": digest}]});
+        let read = |said: &Value, from: &str| published(said, "splash-1.9.0".into(), from, |name| name == "a.tar.gz");
+        let release = read(&said("https://github.com/incoai/splash/releases/download/1.9.0/a.tar.gz", json!(format!("sha256:{sum}"))), GITHUB).unwrap();
+        assert_eq!((release.name.as_str(), release.size, release.sha256), ("splash-1.9.0", 9, sum.to_lowercase()));
+        // Not from elsewhere, not a file of this computer, and not without the SHA-256 to check it against.
+        assert!(read(&said("https://example.com/a.tar.gz", json!(format!("sha256:{sum}"))), GITHUB).is_err());
+        assert!(read(&said("file:///etc/a.tar.gz", json!(format!("sha256:{sum}"))), GITHUB).is_err());
+        assert!(read(&said("https://github.com/a.tar.gz", Value::Null), GITHUB).is_err());
+        assert!(read(&said("https://github.com/a.tar.gz", json!("sha256:abc")), GITHUB).is_err());
+        assert!(read(&json!({"assets": []}), GITHUB).unwrap_err().contains("no download for this computer"));
+        assert_eq!(tag_of(&json!({"tag_name": "1.9.0"})), Ok("1.9.0"));
+        assert!(tag_of(&json!({"tag_name": "../x"})).is_err() && tag_of(&json!({"tag_name": "a/b"})).is_err() && tag_of(&json!({})).is_err());
     }
 
     /// A stand-in for llama-server and Splash's server: it answers once loaded, and writes down how it was started.

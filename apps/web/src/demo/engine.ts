@@ -656,6 +656,39 @@ export class Engine {
         this.emit('local', structuredClone(this.local));
         return structuredClone(this.local);
       }
+      case 'local.checkEngine': {
+        // The made-up makers have one release more.
+        const engine = this.local.engine;
+        if (engine && !engine.checking) {
+          engine.checking = true;
+          setTimeout(() => {
+            Object.assign(engine, {checking: false, latest: '1.8.3', newer: engine.version !== '1.8.3'});
+            this.emit('local', structuredClone(this.local));
+          }, 700);
+        }
+        return structuredClone(this.local);
+      }
+      case 'local.updateEngine': {
+        const engine = this.local.engine;
+        if (engine?.newer && engine.latest && !engine.updating) {
+          Object.assign(engine, {updating: true, done: 0, total: this.local.engineSize});
+          const going = setInterval(() => {
+            engine.done = Math.min(engine.total, engine.done + Math.round(engine.total * 0.12));
+            if (engine.done >= engine.total) {
+              clearInterval(going);
+              Object.assign(engine, {updating: false, version: engine.latest, newer: false, done: 0, total: 0});
+            }
+            this.emit('local', structuredClone(this.local));
+          }, 400);
+        }
+        return structuredClone(this.local);
+      }
+      case 'local.resetEngine': {
+        const engine = this.local.engine;
+        if (engine) Object.assign(engine, {version: engine.tested, newer: engine.latest !== null && engine.latest !== engine.tested});
+        this.emit('local', structuredClone(this.local));
+        return structuredClone(this.local);
+      }
       case 'local.remove': {
         const id = (params as Methods['local.remove']['params']).id;
         const model = this.local.models.find(item => item.id === id);
