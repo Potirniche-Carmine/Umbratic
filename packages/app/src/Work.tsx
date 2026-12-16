@@ -263,7 +263,7 @@ const Did = memo(function Did({step, output, inner, inline, nested, onOpenFile}:
   const node = inline && !nested ? styles.nodeInline : styles.node;
   const dot = inline ? styles.nodeDotInline : styles.nodeDot;
   const [shown, setShown] = useState<Shown>('none');
-  if (step.kind === 'text') return <Markdown body={step.body} style={inline ? styles.saidInline : styles.said} onFilePress={onOpenFile} />;
+  if (step.kind === 'text') return <Markdown body={step.body} style={inline ? styles.saidInline : styles.said} surface={inline ? colors.bg : colors.panel} onFilePress={onOpenFile} />;
   if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
   const detailLines = step.detail ? step.detail.split('\n').map(line => line.trim()).filter(Boolean) : [];
   const detailFiles = onOpenFile && detailLines.length > 0 && detailLines.length <= 20 && detailLines.every(namesFile) ? detailLines : null;

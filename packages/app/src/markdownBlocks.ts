@@ -73,6 +73,29 @@ export function columnWeights(table: {header: string[]; rows: string[][]}): {wei
   return {weight: weight.map(w => Math.min(Math.max(w, 4), 36)), word};
 }
 
+// A word of letters and digits, which a line breaks only when it is longer than the line; or one character with its marks.
+const CODE_RUN = /(?:(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}])[\p{L}\p{M}\p{N}])+|[^]\p{M}*(?:‍[^]\p{M}*)*/gu;
+
+/**
+ * Inline code cut where a line can break inside it, after a `/`, a `-`, a space and the like. On the Mac a ground that
+ * runs on past the end of a line is filled to the edge of the text, so each run gets its own and ends where its letters do.
+ */
+export function codeRuns(code: string): string[] {
+  return code.match(CODE_RUN) ?? [];
+}
+
+/** A `#rrggbb` or `#rrggbbaa` colour laid over an opaque ground, as the opaque colour it looks. */
+export function opaqueOver(color: string, ground: string): string {
+  if (!/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(color) || !/^#[0-9a-f]{6}$/i.test(ground)) return color;
+  const alpha = color.length === 9 ? parseInt(color.slice(7), 16) / 255 : 1;
+  let out = '#';
+  for (let i = 1; i < 7; i += 2) {
+    const mixed = Math.round(parseInt(color.slice(i, i + 2), 16) * alpha + parseInt(ground.slice(i, i + 2), 16) * (1 - alpha));
+    out += mixed.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
 export function parseBlocks(source: string): Block[] {
   const text = source.indexOf('\r') >= 0 ? source.replace(/\r\n?/g, '\n') : source;
   const total = text.length;

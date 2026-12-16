@@ -447,7 +447,7 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
       )}
       {showCopy ? <EntryCopyButton body={body} label={said.text} onKeepVisible={setKeepCopy} /> : null}
     </View>
-    {shown ? <Markdown body={shown} style={failed ? styles.bodyFailed : styles.body} onFilePress={onOpenFile} /> : null}
+    {shown ? <Markdown body={shown} style={failed ? styles.bodyFailed : styles.body} surface={colors.raised} onFilePress={onOpenFile} /> : null}
     {first !== null ? (
       <Hoverable accessibilityRole="button" onPress={() => setWhole(now => !now)}
         style={({hovered: over, pressed}) => [styles.logToggle, over && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>

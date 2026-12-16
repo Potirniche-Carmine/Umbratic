@@ -1,9 +1,9 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
-import {mono, sans} from './colors';
-import {copyText, cursorStyle, hoverProps, noFocusRing, openLink, useHoverCursor, web} from './host';
+import {mono, sans, type Colors} from './colors';
+import {copyText, cursorStyle, hoverProps, macos, noFocusRing, openLink, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
-import {columnWeights, parseBlocks, type Block, type ListItem} from './markdownBlocks';
+import {codeRuns, columnWeights, opaqueOver, parseBlocks, type Block, type ListItem} from './markdownBlocks';
 import {detectLanguage, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
 
@@ -29,7 +29,7 @@ const LEVEL_INDENT = 18;
 const RULE = '─'.repeat(8);
 
 type InlineStyles = {
-  code: TextStyle; codeEdge: TextStyle; file: TextStyle; fileCursor: TextStyle; fileHovered: TextStyle; filePressed: TextStyle;
+  code: TextStyle; codeTurn: TextStyle; groundTurn: TextStyle; codeEdge: TextStyle; file: TextStyle; fileCursor: TextStyle; fileHovered: TextStyle; filePressed: TextStyle;
   bold: TextStyle; italic: TextStyle; boldItalic: TextStyle; struck: TextStyle; link: TextStyle; linkHovered: TextStyle;
   mention: TextStyle; mentionCursor: TextStyle; mentionHovered: TextStyle;
 };
@@ -129,9 +129,49 @@ const MentionLink = memo(function MentionLink({label, handle, onPress, styles}: 
   return <Text {...props} onPress={() => { if (!hasWebSelection()) onPress(handle); }}
     accessibilityRole="button" accessibilityLabel={`Inspect ${handle}`}
     style={textStyle}>
-    {label}
+    {turns(label, styles.groundTurn)}
   </Text>;
 });
+
+/**
+ * Text on a ground of its own (code, a teammate's handle), cut where a line can break inside it. On the Mac
+ * a ground that goes on past the end of a line is filled out to the edge of the text, so there the runs take turns
+ * between two grounds no eye tells apart (one the same would join them), and none goes on past a line.
+ */
+function turns(text: string, turn: TextStyle): ReactNode {
+  return macos ? codeRuns(text).map((run, i) => (i % 2 ? run : <Text key={i} style={turn}>{run}</Text>)) : text;
+}
+
+/** Code on its gray ground, with a narrow space of that ground at each end, since a ground ends where its letters do. */
+function codeSpan(id: string, code: string, styles: InlineStyles): ReactNode {
+  return <Text key={id} style={styles.code}>{CODE_EDGE}{turns(code, styles.codeTurn)}{CODE_EDGE}</Text>;
+}
+
+type Styles = ReturnType<typeof useStyles>;
+const ON_SURFACE = new WeakMap<Styles, Map<string, Styles>>();
+
+/**
+ * The styles with their grounds made solid for the surface the text sits on. Two grounds side by side leave a seam
+ * where they meet unless neither shows through, so on the Mac a ground is the colour it would look on that surface.
+ */
+function onSurface(styles: Styles, colors: Colors, surface: string): Styles {
+  if (!macos) return styles;
+  let made = ON_SURFACE.get(styles);
+  if (!made) { made = new Map(); ON_SURFACE.set(styles, made); }
+  let out = made.get(surface);
+  if (!out) {
+    const code = opaqueOver(colors.code, surface);
+    const mention = opaqueOver(colors.mention, surface);
+    out = {
+      ...styles,
+      code: {...styles.code, backgroundColor: code}, codeTurn: {backgroundColor: `${code}fe`},
+      mention: {...styles.mention, backgroundColor: mention}, mentionCursor: {...styles.mentionCursor, backgroundColor: mention},
+      groundTurn: {backgroundColor: `${mention}fe`},
+    };
+    made.set(surface, out);
+  }
+  return out;
+}
 
 function entity(token: string): string {
   const name = token.slice(1, -1);
@@ -183,12 +223,11 @@ export function inline(
     } else if (match[2]) {
       let code = token.charCodeAt(1) === 96 ? token.slice(2, -2) : token.slice(1, -1);
       if (code.length > 2 && code[0] === ' ' && code[code.length - 1] === ' ') code = code.slice(1, -1);
-      // A background ends where its letters do, so code gets a narrow space of its own ground at each end.
       out.push(namesFile(code)
         ? (onFilePress
           ? <FileLinkInner key={id} code={code} onPress={onFilePress} styles={styles} />
           : <Text key={id} style={styles.file}>{code}</Text>)
-        : <Text key={id} style={styles.code}>{CODE_EDGE}{code}{CODE_EDGE}</Text>);
+        : codeSpan(id, code, styles));
     } else if (match[3]) {
       out.push(<Text key={id} style={styles.boldItalic}>{nested(token.slice(3, -3), id, next)}</Text>);
     } else if (match[4]) {
@@ -219,7 +258,7 @@ export function inline(
       const tag = match[12];
       const body = token.slice(tag.length + 2, -tag.length - 3);
       if (tag === 'kbd' || tag === 'code') {
-        out.push(<Text key={id} style={styles.code}>{CODE_EDGE}{body}{CODE_EDGE}</Text>);
+        out.push(codeSpan(id, body, styles));
       } else {
         const look = tag === 'b' || tag === 'strong' ? styles.bold : tag === 's' || tag === 'del' ? styles.struck : styles.italic;
         out.push(<Text key={id} style={look}>{nested(body, id, next)}</Text>);
@@ -231,9 +270,9 @@ export function inline(
     } else if (isTeamHandle) {
       out.push(onMentionPress
         ? <MentionLink key={id} label={mentioned(token)} handle={mentionName} onPress={onMentionPress} styles={styles} />
-        : <Text key={id} style={styles.mention}>{mentioned(token)}</Text>);
+        : <Text key={id} style={styles.mention}>{turns(mentioned(token), styles.groundTurn)}</Text>);
     } else {
-      out.push(<Text key={id} style={styles.mention}>{mentioned(token)}</Text>);
+      out.push(<Text key={id} style={styles.mention}>{turns(mentioned(token), styles.groundTurn)}</Text>);
     }
     at = end;
   }
@@ -323,10 +362,10 @@ type Press = {person: string; onMentionPress?: (handle: string) => void; onFileP
  * A pipe table, in a View because its columns need one: each cell wraps within its column, whose share of the width
  * follows the longest text in it. No horizontal ScrollView, for the reason CodeBlock gives.
  */
-const Table = memo(function Table({section, marginTop, metrics, press, sectionIndex}: {
+const Table = memo(function Table({section, marginTop, metrics, press, sectionIndex, styles, headStyles}: {
   section: Extract<Section, {type: 'table'}>; marginTop: number; metrics: Metrics; press: Press; sectionIndex: number;
+  styles: Styles; headStyles: Styles;
 }) {
-  const styles = useStyles();
   const {table, weight, word} = section;
   const size = metrics.fontSize ?? 14;
   const cellText = [styles.cellText, metrics];
@@ -335,7 +374,7 @@ const Table = memo(function Table({section, marginTop, metrics, press, sectionIn
     {rows.map((row, r) => <View key={r} style={r === 0 ? styles.tableHead : styles.tableRow}>
       {row.map((cell, c) => <View key={c} style={[styles.tableCell, {flexGrow: weight[c], minWidth: Math.min(word[c] * size * 0.6 + 16, 96)}]}>
         <Text selectable {...noFocusRing} style={[cellText, r === 0 && styles.bold, table.align[c] ? {textAlign: table.align[c]!} : null]}>
-          {inline(cell, styles, `${sectionIndex}.${r}.${c}.`, press.onMentionPress, press.person, press.onFilePress)}
+          {inline(cell, r === 0 ? headStyles : styles, `${sectionIndex}.${r}.${c}.`, press.onMentionPress, press.person, press.onFilePress)}
         </Text>
       </View>)}
     </View>)}
@@ -347,10 +386,9 @@ const Table = memo(function Table({section, marginTop, metrics, press, sectionIn
  * goes on under its own first word and not under its mark, and the items stand a little apart. A Text alone can do
  * neither, and a reply with lists in it then reads as one block.
  */
-const List = memo(function List({items, marginTop, style, metrics, press, sectionIndex}: {
-  items: ListItem[]; marginTop: number; style: StyleProp<TextStyle>; metrics: Metrics; press: Press; sectionIndex: number;
+const List = memo(function List({items, marginTop, style, metrics, press, sectionIndex, styles}: {
+  items: ListItem[]; marginTop: number; style: StyleProp<TextStyle>; metrics: Metrics; press: Press; sectionIndex: number; styles: Styles;
 }) {
-  const styles = useStyles();
   // Of the caller's style a list takes how its words look, not where the whole text sits: its margins are the first
   // section's, and would otherwise come round again on every item.
   const text = useMemo(() => {
@@ -463,10 +501,14 @@ function renderProseBlocks(
   return children;
 }
 
-export const Markdown = memo(function Markdown({body, style, userName, onMentionPress, onFilePress}: {
-  body: string; style?: StyleProp<TextStyle>; userName?: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
+/** `surface` is the colour the text sits on, laid on the window: the window's own unless it says otherwise. */
+export const Markdown = memo(function Markdown({body, style, surface, userName, onMentionPress, onFilePress}: {
+  body: string; style?: StyleProp<TextStyle>; surface?: string; userName?: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
 }) {
-  const styles = useStyles();
+  const {colors} = useTheme();
+  const base = useStyles();
+  const ground = opaqueOver(surface ?? colors.bg, colors.bg);
+  const styles = onSurface(base, colors, ground);
   const sections = sectionsOf(body);
   const person = userHandle(userName);
   const press = useMemo<Press>(() => ({person, onMentionPress, onFilePress}), [person, onMentionPress, onFilePress]);
@@ -489,13 +531,15 @@ export const Markdown = memo(function Markdown({body, style, userName, onMention
       const underHeading = before?.type === 'prose' && before.blocks[before.blocks.length - 1].type === 'heading';
       const gap = !before ? 0 : section.type === 'list' || underHeading ? 6 : 10;
       if (section.type === 'list') {
-        return <List key={sectionIndex} items={section.items} marginTop={gap} style={style} metrics={metrics} press={press} sectionIndex={sectionIndex} />;
+        return <List key={sectionIndex} items={section.items} marginTop={gap} style={style} metrics={metrics} press={press} sectionIndex={sectionIndex} styles={styles} />;
       }
       if (section.type === 'code') {
         return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap} />;
       }
       if (section.type === 'table') {
-        return <Table key={sectionIndex} section={section} marginTop={gap} metrics={metrics} press={press} sectionIndex={sectionIndex} />;
+        // A table's head row has the code's gray ground, which the code in it is laid over.
+        return <Table key={sectionIndex} section={section} marginTop={gap} metrics={metrics} press={press} sectionIndex={sectionIndex}
+          styles={styles} headStyles={onSurface(base, colors, opaqueOver(colors.code, ground))} />;
       }
       const children = renderProseBlocks(section.blocks, sectionIndex, styles, style, metrics, press);
       return <Text key={sectionIndex} selectable {...noFocusRing} style={[styles.proseText, style, gap ? {marginTop: gap} : null]}>{children}</Text>;
@@ -511,6 +555,9 @@ const useStyles = themed(colors => StyleSheet.create({
   boldItalic: {fontWeight: '600', fontStyle: 'italic'},
   struck: {textDecorationLine: 'line-through'},
   code: {fontFamily: mono, fontSize: 13, backgroundColor: colors.code, color: colors.text, borderRadius: 4},
+  // What a ground takes turns with on the Mac, set for the surface by `onSurface`.
+  codeTurn: {},
+  groundTurn: {},
   // A space in the font of the words around the code, which is narrower than one of the code's own.
   codeEdge: {fontFamily: sans},
   file: {fontFamily: mono, fontSize: 13, color: colors.link},

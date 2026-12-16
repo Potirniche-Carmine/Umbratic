@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {columnWeights, parseBlocks, tableCells} from '../../packages/app/src/markdownBlocks.ts';
+import {codeRuns, columnWeights, opaqueOver, parseBlocks, tableCells} from '../../packages/app/src/markdownBlocks.ts';
 
 test('a pipe table becomes a table block with its header, alignments and cells', () => {
   const blocks = parseBlocks([
@@ -96,4 +96,25 @@ test('the shapes that parsed before still parse the same way', () => {
     {type: 'list', ordered: true, items: [{marker: '1.', text: 'one', depth: 0}, {marker: '2.', text: 'two', depth: 0}]},
   ]);
   assert.deepEqual(parseBlocks('\\# not a heading\n\\- not an item'), [{type: 'paragraph', text: '\\# not a heading\n\\- not an item'}]);
+});
+
+test('inline code is cut where a line can break inside it, and its runs put back are the code exactly', () => {
+  assert.deepEqual(codeRuns('AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF'),
+    ['AtomicChat', '/', 'Qwen4', '-', '35B', '-', 'A3B', '-', 'Uncensored', '-', 'GGUF']);
+  assert.deepEqual(codeRuns('npm run build:macos'), ['npm', ' ', 'run', ' ', 'build', ':', 'macos']);
+  assert.deepEqual(codeRuns('9f86d081884c7d65'), ['9f86d081884c7d65']);
+  assert.deepEqual(codeRuns(' @worker-2 '), [' ', '@', 'worker', '-', '2', ' ']);
+  assert.deepEqual(codeRuns('日本語'), ['日', '本', '語']);
+  assert.deepEqual(codeRuns('a 👩‍💻 é'), ['a', ' ', '👩‍💻', ' ', 'é']);
+  for (const code of ['x', 'a  b', 'path/to/file.ts:12', 'été_x', '\u{1F600}-\uD800']) assert.equal(codeRuns(code).join(''), code);
+  assert.deepEqual(codeRuns(''), []);
+});
+
+test('a ground that shows through is given as the solid colour it looks on the window', () => {
+  assert.equal(opaqueOver('#ffffff0f', '#1c1c1e'), '#29292b');
+  assert.equal(opaqueOver('#ffffff0f', '#2c2c2e'), '#38383a');
+  assert.equal(opaqueOver('#7db9f233', '#1c1c1e'), '#2f3b48');
+  assert.equal(opaqueOver('#f4f4f1', '#ffffff'), '#f4f4f1');
+  assert.equal(opaqueOver('#000000ff', '#ffffff'), '#000000');
+  assert.equal(opaqueOver('rgba(0,0,0,0.1)', '#ffffff'), 'rgba(0,0,0,0.1)');
 });

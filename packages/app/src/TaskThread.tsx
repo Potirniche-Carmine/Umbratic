@@ -63,7 +63,7 @@ const ThreadMessage = memo(function ThreadMessage({message, name, provider, user
           <Text selectable={false} style={[styles.verdictText, {color: passed ? colors.pass : colors.fail}]}>{passed ? 'Passed' : 'Sent back'}</Text>
         </View> : null}
       </View>
-      {shown ? <Markdown body={shown} style={failed ? styles.bodyFailed : styles.body} userName={userName} onFilePress={onOpenFile} /> : null}
+      {shown ? <Markdown body={shown} style={failed ? styles.bodyFailed : styles.body} surface={colors.panel} userName={userName} onFilePress={onOpenFile} /> : null}
       {first !== null ? <Hoverable accessibilityRole="button" onPress={() => setWhole(now => !now)}
         style={({hovered, pressed}) => [styles.more, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
         <Text selectable={false} style={styles.logText}>{whole ? 'Show less' : 'Show all'}</Text>

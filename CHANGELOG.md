@@ -10,6 +10,7 @@
 - **Browser access** works on a computer without Google Chrome: it uses Google Chrome or Microsoft Edge if you have one, and otherwise asks before downloading Chromium, a headless browser of about 110 MB. Turning **Browser access** on shows **Download Chromium?**, and **Download** starts it. Pick the browser agents use under **Browser** in Settings; while Chromium is not downloaded, that row has a **Download** button that shows its progress, and agents get no browser until it is ready. Before, every page an agent tried to open failed on a computer without Google Chrome. An agent with **Browser access** on is also told it has the browser, so it uses it to open and check web pages, including a dev server it starts itself.
 - A small card at the top right of a chat shows what is running right now, one row each with how long it has been going: subagents, a channel's workers and reviewer and a CLI's own sub-agents with one icon, and with another the tasks being worked on and the to-dos a CLI has started. Click a subagent to open its log, or a task to open its thread. The card is not there while nothing runs or when the chat is narrow.
 - **Queued**, **Sent** and **Read** now show under your message, at its right edge, instead of over it.
+- On the Mac, code and a teammate's @handle in a message that wrap onto the next line keep their background to their own letters instead of running on to the edge of the line.
 
 ## [0.2.2](docs/releases/0.2.2.md)
 

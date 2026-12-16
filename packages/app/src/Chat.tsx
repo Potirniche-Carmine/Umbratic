@@ -466,7 +466,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         <Markdown body={asked.ask} style={asked.before ? styles.askAfter : styles.ask} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />
         <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
       </> : (message.kind === 'error'
-        ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
+        ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} surface={colors.dangerTint} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
         : <>
           {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         </>)}

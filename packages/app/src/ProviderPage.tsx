@@ -452,7 +452,7 @@ function PluginDetailDialog(props: Parameters<typeof PluginDetailDialogBody>[0])
 function SkillDetailDialogBody({skill, onReadSkill, onOpenFile, onClose}: {
   skill: Skill; onReadSkill?: (path: string) => Promise<string>; onOpenFile?: (file: FileView) => void; onClose: () => void;
 }) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   const [content, setContent] = useState<string | null>(skill.content ?? null);
   const [loading, setLoading] = useState(() => !skill.content && !!skill.path && !!onReadSkill);
   useEffect(() => {
@@ -485,7 +485,7 @@ function SkillDetailDialogBody({skill, onReadSkill, onOpenFile, onClose}: {
     <ScrollView {...noFocusRing} style={styles.skillScroll} contentContainerStyle={styles.detailScrollContent}>
       {skill.description ? <Text selectable {...noFocusRing} style={styles.detailLead}>{skill.description}</Text> : null}
       {loading && !content ? <Text style={styles.detailEmpty}>Loading…</Text> : null}
-      {content ? <Markdown body={content} /> : null}
+      {content ? <Markdown body={content} surface={colors.raised} /> : null}
       {!loading && !skill.description && !content ? <Text style={styles.detailEmpty}>No details available.</Text> : null}
     </ScrollView>
   </DialogSheet>;
