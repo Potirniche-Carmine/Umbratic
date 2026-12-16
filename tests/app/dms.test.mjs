@@ -15,6 +15,9 @@ test('Direct Messages lists the kept models, or else each signed-in CLI\'s first
   assert.deepEqual(dmModels([], providers), [seat('claude', 'opus'), seat('antigravity', 'gemini-4-neon')]);
   assert.deepEqual(dmModels([seat('codex', 'gpt-6.2-sol')], providers), [seat('codex', 'gpt-6.2-sol')]);
   assert.deepEqual(dmModels([], []), []);
+  // OpenCode on its maker's free models alone is ready too, and offers its first model, not all of them.
+  const free = {...provider('opencode', true, ['opencode/big-pickle', 'opencode/deepseek-v4.1-flash-free']), freeOnly: true};
+  assert.deepEqual(dmModels([], [free]), [seat('opencode', 'opencode/big-pickle')]);
 });
 
 test('a model\'s row opens its newest chat, and shows the dot of its most recent chat with one', () => {

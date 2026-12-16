@@ -235,7 +235,7 @@ function sameProviders(a: Provider[], b: Provider[]): boolean {
   for (let i = 0; i < a.length; i++) {
     const left = a[i], right = b[i];
     if (left.id !== right.id || left.installed !== right.installed || left.signedIn !== right.signedIn
-      || left.wasConnected !== right.wasConnected || left.busy !== right.busy
+      || left.freeOnly !== right.freeOnly || left.wasConnected !== right.wasConnected || left.busy !== right.busy
       || left.version !== right.version || left.newer !== right.newer
       || left.limitedUntil !== right.limitedUntil || left.tellsLimits !== right.tellsLimits || left.goal !== right.goal
       || left.link !== right.link || left.needsCode !== right.needsCode

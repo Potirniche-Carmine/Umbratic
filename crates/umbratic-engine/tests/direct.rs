@@ -404,7 +404,10 @@ async fn a_channel_lead_starts_fresh_with_its_brief(engine: &Arc<Engine>, repo: 
 async fn a_dm_with_opencode(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     let snapshot = ask(engine, "snapshot", json!({})).await;
     let opencode = snapshot["providers"].as_array().unwrap().iter().find(|provider| provider["id"] == "opencode").unwrap().clone();
-    assert_eq!((&opencode["name"], &opencode["version"], &opencode["signedIn"]), (&json!("OpenCode"), &json!("2.9.9"), &json!(true)));
+    assert_eq!(
+        (&opencode["name"], &opencode["version"], &opencode["signedIn"], &opencode["freeOnly"]),
+        (&json!("OpenCode"), &json!("2.9.9"), &json!(true), &json!(false))
+    );
     assert_eq!((&opencode["canSignIn"], &opencode["canSignOut"], &opencode["tellsLimits"]), (&json!(false), &json!(false), &json!(false)));
     assert_eq!(opencode["signIn"], "opencode auth login");
     assert_eq!(

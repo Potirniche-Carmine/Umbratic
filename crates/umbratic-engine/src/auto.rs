@@ -5,9 +5,9 @@
 //! is chosen by how much room each has under its usage limits: the lead on the first CLI with room, the workers
 //! spread across the CLIs with the most, and the reviewer on another CLI than theirs. No model is named here.
 //!
-//! Auto never seats OpenCode: its models are whatever the person set up in it, so it has no default of its own to
-//! sit on, and it reports no usage limits to weigh room by. It is in none of the orders below; a seat the person
-//! pins to it, and a direct message with it, run on it as any other.
+//! Auto never seats OpenCode: its models are its maker's free hosted ones and whatever the person set up in it, so it
+//! has no default of its own to sit on, and it reports no usage limits to weigh room by. It is in none of the orders
+//! below; a seat the person pins to it, and a direct message with it, run on it as any other.
 
 use crate::model::ProviderId::{Antigravity, Claude, Codex, Grok};
 use crate::model::{Limit, Model, ProviderId, Seat, Seating, TeamSetup, DEFAULT};

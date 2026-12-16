@@ -54,6 +54,10 @@ test('a setup shows at once as the team it makes, Auto seats on the agent that s
   assert.deepEqual(added.agents.filter(item => item.role === 'worker').map(item => [item.handle, item.model]),
     [['worker-1', 'haiku'], ['worker-2', 'gemini-4-neon'], ['worker-3', 'gemini-4-neon']]);
   assert.equal(added.agents[added.agents.length - 1].handle, 'reviewer');
+  // A seat on Auto with no agent before it is not shown on a CLI with free models alone.
+  const free = {...provider('opencode', [{id: 'opencode/big-pickle', label: 'opencode/big-pickle', efforts: []}]), freeOnly: true};
+  const fresh = teamPreview({lead: null, workers: [null], reviewer: null, review: false, access: 'auto'}, {access: 'auto', agents: []}, [free, providers[0]]);
+  assert.deepEqual(fresh.agents.map(item => item.provider), ['claude', 'claude']);
 });
 
 test('picking a model keeps the effort and fast mode where the model takes them', () => {

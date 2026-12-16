@@ -62,7 +62,10 @@ export type Provider = {
   version: string | null;
   /** A newer version than the installed one, when the last look for updates found one. */
   newer: string | null;
+  /** Ready to run: signed in, or for OpenCode, listing any model. */
   signedIn: boolean;
+  /** Ready to run on its maker's free hosted models alone: none of the person's own providers is connected in it, which they may still do. */
+  freeOnly: boolean;
   /** True once this CLI has ever been connected on this computer, so a disconnected CLI stays easy to spot and reconnect. */
   wasConnected: boolean;
   /** What it can run, the one it marks `default` first. Empty until it is installed. */

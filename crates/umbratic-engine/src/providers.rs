@@ -103,8 +103,9 @@ fn facts(id: ProviderId) -> Facts {
             plan: Some("https://grok.com/?_s=billing"),
             newest: "https://x.ai/cli/stable".to_owned(),
         },
-        // OpenCode runs the models of whichever providers the person connected in it. Connecting one asks for a key
-        // or a browser sign-in on a terminal, and signing out names the credential, so both stay in its own terminal.
+        // OpenCode runs its maker's free hosted models, and those of whichever providers the person connected in it.
+        // It needs no sign-in to run. Connecting a provider asks for a key or a browser sign-in on a terminal, and
+        // signing out names the credential, so both stay in its own terminal.
         // Windows has no installer script of its maker's: its npm package is the one route there with no download.
         ProviderId::OpenCode => Facts {
             name: "OpenCode",
@@ -371,6 +372,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         version: None,
         newer: None,
         signed_in: false,
+        free_only: false,
         was_connected: false,
         models: Vec::new(),
         install: facts.install.to_owned(),
@@ -394,7 +396,13 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     // Run version, model catalog, and auth-status probes concurrently so startup waits for one CLI round-trip, not two.
     let (version, listed, authed) = tokio::join!(
         paths.output(&program, &["--version"], QUICK),
-        models(id, paths, &program),
+        async {
+            if id == ProviderId::OpenCode {
+                opencode_models(paths, &program).await.map(|(models, own)| (models, !own))
+            } else {
+                models(id, paths, &program).await.map(|models| (models, false))
+            }
+        },
         async {
             if matches!(id, ProviderId::Antigravity | ProviderId::Grok | ProviderId::OpenCode) {
                 None
@@ -407,9 +415,11 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
     provider.version = said.map(|line| version_in(&line).unwrap_or(line));
     // Antigravity and Grok Build have no command that says whether they are signed in. Antigravity lists its models
-    // only when it is, and Grok Build says so above its list. OpenCode's models say which providers it has.
+    // only when it is, and Grok Build says so above its list. OpenCode is ready once it lists any model.
     provider.signed_in = authed.unwrap_or_else(|| listed.is_some());
-    provider.models = listed.unwrap_or_default();
+    let (models, free_only) = listed.unwrap_or_default();
+    provider.models = models;
+    provider.free_only = free_only;
     provider
 }
 
@@ -560,7 +570,7 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
             }
             Some(listed)
         }
-        ProviderId::OpenCode => opencode_models(paths, program).await,
+        ProviderId::OpenCode => opencode_models(paths, program).await.map(|(models, _)| models),
     }
 }
 
@@ -3319,15 +3329,17 @@ async fn opencode_version(paths: &Paths, program: &Path) -> bool {
     OPENCODE_V1.load(Ordering::Relaxed)
 }
 
-/// The models OpenCode lists, when the person has connected a provider in it. Without `--standalone`, OpenCode 2
-/// starts a background service for a command and leaves it running; OpenCode 1 has no such service and no such flag.
-/// `opencode models` gives the ids alone: OpenCode 2 tells the efforts each takes (its variants) and its context to a
-/// program asking its server, OpenCode 1 under each id with `--verbose`.
-async fn opencode_models(paths: &Paths, program: &Path) -> Option<Vec<Model>> {
+/// The models OpenCode lists, when it lists any, and whether a provider of the person's is connected in it: without
+/// one it still runs its maker's free hosted models. Without `--standalone`, OpenCode 2 starts a background service
+/// for a command and leaves it running; OpenCode 1 has no such service and no such flag. `opencode models` gives the
+/// ids alone: OpenCode 2 tells the efforts each takes (its variants) and its context to a program asking its server,
+/// OpenCode 1 under each id with `--verbose`.
+async fn opencode_models(paths: &Paths, program: &Path) -> Option<(Vec<Model>, bool)> {
     if opencode_version(paths, program).await {
         let (succeeded, text) = paths.output(program, &["models", "--verbose"], QUICK).await?;
         let models: Vec<Model> = opencode_listed(&text).iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();
-        return (succeeded && opencode_signed_in(&models, &[])).then_some(models);
+        let own = opencode_own(&models, &[]);
+        return (succeeded && !models.is_empty()).then_some((models, own));
     }
     let (listed, connected, told) = tokio::join!(
         paths.output(program, &["models", "--standalone"], QUICK),
@@ -3340,7 +3352,8 @@ async fn opencode_models(paths: &Paths, program: &Path) -> Option<Vec<Model>> {
     let said = |id: &str| told.iter().find(|model| model["providerID"].as_str().zip(model["id"].as_str()).is_some_and(|(provider, model)| id.strip_prefix(provider).and_then(|rest| rest.strip_prefix('/')) == Some(model)));
     let models: Vec<Model> = opencode_listed(&text).iter().map(|(id, _)| opencode_model(id, said(id))).collect();
     let connected = connected.map(|(_, text)| opencode_connections(&text)).unwrap_or_default();
-    (succeeded && opencode_signed_in(&models, &connected)).then_some(models)
+    let own = opencode_own(&models, &connected);
+    (succeeded && !models.is_empty()).then_some((models, own))
 }
 
 /// The `provider/model` lines of `opencode models`, each with the JSON OpenCode 1's `--verbose` prints under it.
@@ -3413,14 +3426,16 @@ fn opencode_connections(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The models OpenCode offers for free whether or not anything is connected: no sign the person set it up.
+/// The models OpenCode's maker hosts for free whether or not anything is connected: no sign the person connected a
+/// provider.
 fn opencode_free(id: &str) -> bool {
     id.starts_with("opencode/") || id.starts_with("opencode-go/")
 }
 
-/// Whether the person has set OpenCode up: a model of a provider other than its free ones, or one of a provider
-/// `auth list` says is connected. A connection that runs no model listed, such as a connector's sign-in, is not one.
-fn opencode_signed_in(models: &[Model], connected: &[String]) -> bool {
+/// Whether the person has connected a provider of their own in OpenCode: a model of a provider other than its free
+/// ones, or one of a provider `auth list` says is connected. A connection that runs no model listed, such as a
+/// connector's sign-in, is not one.
+fn opencode_own(models: &[Model], connected: &[String]) -> bool {
     let of = |model: &Model, provider: &str| model.id.strip_prefix(provider).is_some_and(|rest| rest.starts_with('/'));
     models.iter().any(|model| !opencode_free(&model.id) || connected.iter().any(|provider| of(model, provider)))
 }
@@ -5286,14 +5301,14 @@ mod tests {
         let told = json!({"id": "qwen3-coder", "providerID": "ollama", "variants": [{"id": "high"}, {"id": "low"}], "limit": {"context": 262144, "output": 8192}});
         assert_eq!(opencode_model("ollama/qwen3-coder", Some(&told)).efforts, ["low", "high"]);
 
-        // The free models alone are no sign the person set OpenCode up; another provider's model, or a connected
-        // provider's own, is.
+        // The free models alone are no sign the person connected a provider of their own; another provider's model,
+        // or a connected provider's own, is.
         let model = |id: &str| opencode_model(id, None);
         let free = [model("opencode/big-pickle"), model("opencode-go/kimi-k3")];
-        assert!(!opencode_signed_in(&free, &[]));
-        assert!(!opencode_signed_in(&free, &["github".to_owned()]));
-        assert!(opencode_signed_in(&free, &["opencode".to_owned()]));
-        assert!(opencode_signed_in(&[free[0].clone(), model("ollama/qwen3-coder")], &[]));
-        assert!(!opencode_signed_in(&[], &["anthropic".to_owned()]));
+        assert!(!opencode_own(&free, &[]));
+        assert!(!opencode_own(&free, &["github".to_owned()]));
+        assert!(opencode_own(&free, &["opencode".to_owned()]));
+        assert!(opencode_own(&[free[0].clone(), model("ollama/qwen3-coder")], &[]));
+        assert!(!opencode_own(&[], &["anthropic".to_owned()]));
     }
 }

@@ -21,10 +21,10 @@ const BUSY = {installing: 'Installing…', updating: 'Updating…', signingIn: '
 /** Minimum wait after a manual refresh completes before another can be started. */
 export const REFRESH_COOLDOWN_MS = 8000;
 
-/** The command that does in a terminal what the row could not do from here. */
+/** The command that does in a terminal what the row could not do from here, or adds a provider to a CLI on free models alone. */
 function terminalCommand(provider: Provider): string {
   if (!provider.installed) return provider.install;
-  return provider.signedIn ? `${provider.cli} ${provider.id === 'opencode' ? 'upgrade' : 'update'}` : provider.signIn;
+  return provider.signedIn && (provider.error || !provider.freeOnly) ? `${provider.cli} ${provider.id === 'opencode' ? 'upgrade' : 'update'}` : provider.signIn;
 }
 
 /**
@@ -149,7 +149,11 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
   } else {
     const details = error ? <Button label="Details" quiet onPress={() => onDetails(provider.id)} accessibilityLabel={`What went wrong with ${provider.name}`} /> : null;
     const next = provider.signedIn
-      ? provider.newer ? <Button label={`Update to ${provider.newer}`} onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name} to ${provider.newer}`} /> : null
+      ? <>
+        {/* Signing in to a provider is optional for a CLI that runs free models without one: the dialog has its command. */}
+        {provider.freeOnly && !error ? <Button label="Add a provider" quiet onPress={() => onDetails(provider.id)} accessibilityLabel={`Add a provider to ${provider.name}`} /> : null}
+        {provider.newer ? <Button label={`Update to ${provider.newer}`} onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name} to ${provider.newer}`} /> : null}
+      </>
       : !provider.installed ? <Button label="Install" primary style={styles.next} onPress={() => onInstall(provider.id)} accessibilityLabel={`Install ${provider.name}`} />
       : provider.canSignIn ? <Button label="Sign in" primary style={styles.next} onPress={() => onSignIn(provider.id)} accessibilityLabel={`Sign in to ${provider.name}`} />
       // A CLI that signs in only in a terminal: the dialog has its command.
@@ -204,7 +208,10 @@ function ProviderDetailsBody({provider, onClose}: {provider: Provider; onClose: 
   </DialogSheet>;
 }
 
-/** What went wrong with a CLI in full, or how to sign in to one that does so only in a terminal, with the command. */
+/**
+ * What went wrong with a CLI in full, or how to sign in to one that does so only in a terminal, or to add a provider
+ * to one on free models alone, with the command.
+ */
 function ProviderDetails({provider, onClose}: {provider: Provider; onClose: () => void}) {
   return <Portal><ProviderDetailsBody provider={provider} onClose={onClose} /></Portal>;
 }
@@ -231,8 +238,8 @@ export function ProviderList({providers, onRefresh: _onRefresh, onOpen, ...actio
   const styles = useStyles();
   const [details, setDetails] = useState<ProviderId | null>(null);
   const closeDetails = useCallback(() => setDetails(null), []);
-  // The dialog goes away with what it was about: an error that cleared, or a sign-in that took.
-  const explained = providers.find(provider => provider.id === details && !provider.busy && (provider.error || !provider.signedIn));
+  // The dialog goes away with what it was about: an error that cleared, or a sign-in or a provider that took.
+  const explained = providers.find(provider => provider.id === details && !provider.busy && (provider.error || !provider.signedIn || provider.freeOnly));
   return <View style={styles.list}>
     {providers.map((provider, index) => <ProviderRow key={provider.id} provider={provider} last={index === providers.length - 1}
       onDetails={setDetails} onOpen={onOpen} {...actions} />)}

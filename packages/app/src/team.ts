@@ -359,7 +359,7 @@ export function teamPreview(setup: TeamSetup, team: Team, providers: Provider[])
   const workers = team.agents.filter(agent => agent.role === 'worker');
   const lead = before('lead');
   const fallback = (): Agent => {
-    const provider = providers.find(item => item.signedIn) ?? providers[0];
+    const provider = providers.find(item => item.signedIn && !item.freeOnly) ?? providers[0];
     const id = provider?.id ?? 'claude';
     return {provider: id, model: provider?.models.find(model => model.default)?.id ?? DEFAULT, effort: DEFAULT, fast: false, handle: '', role: 'worker', name: provider?.agent ?? id, auto: true};
   };

@@ -11,7 +11,7 @@ const model = (id: string, label: string, takes: string[], fast = false, marked 
 const hours = (count: number) => Math.round(Date.now() / 1000) + count * 3600;
 
 function provider(id: ProviderId, name: string, agent: string, cli: string, models: Model[], limits: Provider['limits']): Provider {
-  return {id, name, agent, cli, installed: true, version: null, newer: null, signedIn: true, wasConnected: true, models, install: '', signIn: '', canSignIn: true,
+  return {id, name, agent, cli, installed: true, version: null, newer: null, signedIn: true, freeOnly: false, wasConnected: true, models, install: '', signIn: '', canSignIn: true,
     canSignOut: true, account: null, planLink: null, busy: null, link: null, needsCode: false, signInCode: null, error: null, limits, tellsLimits: true,
     goal: id === 'claude' || id === 'grok' ? '/goal' : null, limitedUntil: null};
 }
@@ -36,12 +36,12 @@ export const PROVIDERS: Provider[] = [
     model('grok-4.7', 'grok-4.7', efforts('low', 'medium', 'high'), false, true),
     model('grok-4.7-fast', 'grok-4.7-fast', efforts('low', 'medium', 'high')),
   ], [{minutes: 10080, used: 12, resetsAt: hours(130)}]),
-  // OpenCode runs the models of the providers the person set up in it, connects them in its own terminal, and tells
-  // no limits.
+  // OpenCode runs its maker's free hosted models with nothing connected, connects a provider of the person's in its
+  // own terminal, and tells no limits.
   {...provider('opencode', 'OpenCode', 'OpenCode', 'opencode', [
-    model('ollama/qwen3-coder', 'ollama/qwen3-coder', efforts()),
-    model('openrouter/kimi-k3', 'openrouter/kimi-k3', efforts('low', 'high')),
-  ], []), signIn: 'opencode auth login', canSignIn: false, canSignOut: false, tellsLimits: false},
+    model('opencode/big-pickle', 'opencode/big-pickle', efforts()),
+    model('opencode/deepseek-v4.1-flash-free', 'opencode/deepseek-v4.1-flash-free', efforts()),
+  ], []), freeOnly: true, signIn: 'opencode auth login', canSignIn: false, canSignOut: false, tellsLimits: false},
 ];
 
 /** The folders the folder browser shows, and the files in them that a chat names. */
@@ -749,7 +749,7 @@ export const weeklyUpdate: Script = {
 
 const opus: Seat = {provider: 'claude', model: 'opus', effort: 'high', fast: false};
 const sol: Seat = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'default', fast: false};
-const qwen: Seat = {provider: 'opencode', model: 'ollama/qwen3-coder', effort: 'default', fast: false};
+const pickle: Seat = {provider: 'opencode', model: 'opencode/big-pickle', effort: 'default', fast: false};
 
 /** The channels and DM chats the demo opens with, oldest first. */
 export const CHANNELS: Start[] = [
@@ -773,7 +773,7 @@ export const CHANNELS: Start[] = [
     past: [{body: 'Add late fees to overdue invoices.', script: lateFees, at: ago(20)}]},
   {id: 'dm-skus', name: 'Regex for SKUs', folder: null, model: opus,
     past: [{body: 'A regex for our SKUs: three capitals, a dash, four digits, and maybe a dash and two more.', script: skuAnswer, at: ago(60 * 24 * 5)}]},
-  {id: 'dm-retry', name: 'Retrying trail loads', folder: 'trail-app', model: qwen,
+  {id: 'dm-retry', name: 'Retrying trail loads', folder: 'trail-app', model: pickle,
     past: [{body: 'What happens when loading a trail fails?', script: retryAnswer, at: ago(60 * 24 * 4)}]},
   {id: 'dm-tiles', name: 'Tile cache size', folder: 'trail-app', model: opus,
     past: [{body: 'How much space do saved trails take?', script: tilesAnswer, at: ago(60 * 24 * 3)}]},

@@ -109,7 +109,11 @@ pub struct Provider {
     pub version: Option<String>,
     /// A newer version than the installed one, when the last look for updates found one.
     pub newer: Option<String>,
+    /// Ready to run: signed in, or for OpenCode, listing any model.
     pub signed_in: bool,
+    /// Ready to run on its maker's free hosted models alone: none of the person's own providers is connected in it,
+    /// which they may still do.
+    pub free_only: bool,
     /// True once this CLI has ever been connected on this computer, so a disconnected CLI stays easy to spot and reconnect.
     pub was_connected: bool,
     pub models: Vec<Model>,
