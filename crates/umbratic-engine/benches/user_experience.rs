@@ -84,6 +84,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
         role: Role::Lead,
         provider: ProviderId::Claude,
         model: "opus".into(),
+        speed: None,
     })
     .unwrap();
     let worker_author = serde_json::to_string(&Author {
@@ -91,6 +92,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
         role: Role::Worker,
         provider: ProviderId::Antigravity,
         model: "gemini-4-hydrogen".into(),
+        speed: None,
     })
     .unwrap();
     let reviewer_author = serde_json::to_string(&Author {
@@ -98,6 +100,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
         role: Role::Reviewer,
         provider: ProviderId::Codex,
         model: "gpt-6.2-astra".into(),
+        speed: None,
     })
     .unwrap();
 
@@ -396,7 +399,7 @@ fn bench_database() {
     );
 
     // 1d. Lead replies + sidebar snapshot refresh
-    let lead_author = Author { name: "Claude".into(), role: Role::Lead, provider: ProviderId::Claude, model: "opus".into() };
+    let lead_author = Author { name: "Claude".into(), role: Role::Lead, provider: ProviderId::Claude, model: "opus".into(), speed: None };
     let mut reply_refresh = Vec::with_capacity(50);
     for i in 0..50 {
         let ws = &ws_ids[i % ws_ids.len()];
@@ -942,16 +945,19 @@ fn bench_cli_stream() {
                 fast: false,
                 access: Access::Auto,
                 folder: &work_dir,
+                extra_folders: &[],
                 session: None,
                 prompt: "Benchmark prompt",
                 images: &[],
-                browser: false,
+                browser: None,
                 browser_mcp_config: None,
                 bridge: None,
                 live: None,
                 teammates: false,
                 system: None,
                 apart: false,
+                asks: false,
+                sandbox: None,
             };
             let reply = providers::run(&paths, turn, |heard| {
                 if let Heard::Did(batch) = heard {
