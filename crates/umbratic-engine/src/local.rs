@@ -33,7 +33,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 
-use crate::model::{LocalEngine, LocalModel, LocalModels, LocalState, LocalStep, LocalSupport, Model, Provider, ProviderId};
+use crate::gguf;
+use crate::model::{LocalEngine, LocalFit, LocalModel, LocalModelSettings, LocalModels, LocalState, LocalStep, LocalSupport, Model, Provider, ProviderId};
 use crate::providers::{self, Process};
 
 /// The provider OpenCode is told the local models are of: a model is `umbratic/<id>` among OpenCode's.
@@ -78,19 +79,33 @@ pub enum Source {
     Splash { model: String, revision: Option<String> },
     /// The GGUF files llama.cpp is given, the first of a split model first.
     Gguf { files: Vec<File> },
+    /// A GGUF the person brought into the models folder: its files, the first of a split model first.
+    Brought { files: Vec<PathBuf>, detail: Option<String> },
 }
 
-/// A model as offered.
+/// A model as offered, or as the person brought it.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: String,
     pub name: String,
     /// What it downloads, in bytes.
     pub size: u64,
-    /// The memory it needs, in bytes.
+    /// The least memory a computer needs for it, in bytes, as its engine's makers say: a floor under the estimate
+    /// (`needs`). 0 when they do not say.
     pub memory: u64,
+    /// The most context it takes, in tokens: what the model was made for.
     pub context: u64,
     pub output: u64,
+    /// What it holds in memory while it runs, in bytes: its weights, and for Splash its draft, but not the part
+    /// Splash reads from the disk as it goes.
+    pub weights: u64,
+    /// What a token of context takes in its KV cache at 16 bits, in bytes.
+    pub kv_token: u64,
+    /// Its engine can keep its KV cache in 4 bits: llama.cpp for any model, Splash for Qwen4 35B A3B alone.
+    pub four_bit: bool,
+    /// Splash reads the experts it has no room for from the disk as it goes, so it runs, slowly, on a Mac of less
+    /// memory than it holds.
+    pub streams: bool,
     pub source: Source,
 }
 
@@ -120,6 +135,10 @@ const UNCENSORED_AT: &str = "4facfd43a2c7e86ceca5197a7a20f86cee0939b5";
 /// `incoai/Qwen3.8-27B-DFlash2` for Qwen3.6 27B, which Splash serves as its Qwen3.8 27B family.
 const QWEN4_DRAFT: u64 = 790_326_328;
 const QWEN27B_DRAFT: u64 = 3_848_817_896;
+/// The KV a token takes at 16 bits: Qwen4 35B A3B, of Qwen3.6 35B A3B's sizes, attends in 10 of its 40 layers with 2
+/// KV heads of 256; Qwen3.6 27B in 16 of 64 with 4.
+const QWEN4_KV: u64 = 10 * 2 * 512 * 2;
+const QWEN27B_KV: u64 = 16 * 4 * 512 * 2;
 
 /// Splash 1.8.2, for macOS 26 on Apple silicon.
 pub fn splash_release() -> Release {
@@ -149,6 +168,8 @@ pub fn llama_release(os: &str, arch: &str) -> Option<Release> {
 }
 
 /// What Splash offers: the three models, in the GGUF form Splash lists first for each, with the draft each needs.
+/// Qwen4's second file is the table Splash reads from the disk as it goes; Splash serves Qwen3.6 27B as its Qwen3.8
+/// 27B family, of 16 attending layers.
 pub fn splash_models() -> Vec<Entry> {
     let splash = |model: &str, at: &str| Source::Splash { model: model.into(), revision: Some(at.into()) };
     vec![
@@ -157,8 +178,12 @@ pub fn splash_models() -> Vec<Entry> {
             name: "Qwen4 35B A3B".into(),
             size: 23_664_328_800 + 11_520_258_240 + QWEN4_DRAFT,
             memory: 24 * GIB,
-            context: 131_072,
+            context: 1_048_576,
             output: 16_384,
+            weights: 23_664_328_800 + QWEN4_DRAFT,
+            kv_token: QWEN4_KV,
+            four_bit: true,
+            streams: true,
             source: splash(&format!("{QWEN4}:UD-Q4_K_M"), QWEN4_AT),
         },
         Entry {
@@ -166,8 +191,12 @@ pub fn splash_models() -> Vec<Entry> {
             name: "Qwen3.6 27B".into(),
             size: 16_817_244_384 + QWEN27B_DRAFT,
             memory: 36 * GIB,
-            context: 131_072,
+            context: 262_144,
             output: 16_384,
+            weights: 16_817_244_384 + QWEN27B_DRAFT,
+            kv_token: QWEN27B_KV,
+            four_bit: false,
+            streams: false,
             source: splash(&format!("{QWEN36_27B}:Q4_K_M"), QWEN36_27B_AT),
         },
         Entry {
@@ -175,8 +204,12 @@ pub fn splash_models() -> Vec<Entry> {
             name: "Qwen4 35B A3B Uncensored".into(),
             size: 24_496_398_624 + 14_080_315_584 + QWEN4_DRAFT,
             memory: 24 * GIB,
-            context: 131_072,
+            context: 1_048_576,
             output: 16_384,
+            weights: 24_496_398_624 + QWEN4_DRAFT,
+            kv_token: QWEN4_KV,
+            four_bit: true,
+            streams: true,
             source: splash(&format!("{UNCENSORED}:AD-Q4_K_M"), UNCENSORED_AT),
         },
     ]
@@ -218,19 +251,23 @@ pub fn llama_models() -> Vec<Entry> {
             "4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651",
         ),
     ];
-    let entry = |id: &str, name: &str, memory: u64, files: Vec<File>| Entry {
+    let entry = |id: &str, name: &str, memory: u64, kv_token: u64, files: Vec<File>| Entry {
         id: id.into(),
         name: name.into(),
         size: files.iter().map(|file| file.size).sum(),
         memory: memory * GIB,
-        context: 65_536,
+        context: 262_144,
         output: 16_384,
+        weights: files.iter().map(|file| file.size).sum(),
+        kv_token,
+        four_bit: true,
+        streams: false,
         source: Source::Gguf { files },
     };
     vec![
-        entry("qwen4-35b-a3b", "Qwen4 35B A3B", 48, qwen4),
-        entry("qwen3.6-27b", "Qwen3.6 27B", 32, qwen27b),
-        entry("qwen4-35b-a3b-uncensored", "Qwen4 35B A3B Uncensored", 48, uncensored),
+        entry("qwen4-35b-a3b", "Qwen4 35B A3B", 48, QWEN4_KV, qwen4),
+        entry("qwen3.6-27b", "Qwen3.6 27B", 32, QWEN27B_KV, qwen27b),
+        entry("qwen4-35b-a3b-uncensored", "Qwen4 35B A3B Uncensored", 48, QWEN4_KV, uncensored),
     ]
 }
 
@@ -264,7 +301,100 @@ pub fn support(catalog: Option<&Catalog>) -> LocalSupport {
         }
         _ => None,
     });
-    LocalSupport { engine, supported: reason.is_none(), reason, memory }
+    LocalSupport { engine, supported: reason.is_none(), reason, memory, room: room(memory), graphics: 0 }
+}
+
+/// What of a computer's memory a model may take: what Metal lets a Mac's graphics use of it, two thirds of up to 36
+/// GB and three quarters of more, the rest being the system's. Windows is held to the same share of main memory.
+pub fn room(memory: u64) -> u64 {
+    if memory <= 36 * GIB {
+        memory / 3 * 2
+    } else {
+        memory / 4 * 3
+    }
+}
+
+/// What a model needs beside its weights and its KV cache: the engine's own buffers and the state of the layers that do
+/// not attend; for Splash also its Python server and its draft's cache. Measured on a 48 GB Mac with each engine
+/// running a turn: about 1.1 GB for llama.cpp, 1.2 to 2.4 GB for Splash, with a little more kept in hand.
+fn margin(engine: LocalEngine) -> u64 {
+    match engine {
+        LocalEngine::Splash => 5 * GIB / 2,
+        LocalEngine::Llamacpp => 5 * GIB / 4,
+    }
+}
+/// The context a model is given unless the person chose another.
+pub const DEFAULT_CONTEXT: u64 = 65_536;
+/// The bits of a KV cache entry unless the person chose others.
+pub const DEFAULT_KV: u8 = 8;
+/// What a token's KV is taken to take at 16 bits when a model's header does not say: a 7B model's, 32 layers of 8
+/// KV heads of 128.
+const UNKNOWN_KV: u64 = 32 * 8 * 256 * 2;
+/// The context lengths offered, up to what a model takes.
+const CONTEXTS: [u64; 7] = [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576];
+
+/// What a token's KV takes with `kv` bits, of what it takes at 16. llama.cpp's q8_0 and q4_0 keep 32 values in 34 and
+/// 18 bytes; Splash's int8 keeps a scale beside its bytes too, and its nvfp4 takes 0.58 of that.
+fn kv_share(engine: LocalEngine, kv: u8) -> f64 {
+    match (engine, kv) {
+        (_, 16) => 1.0,
+        (LocalEngine::Llamacpp, 4) => 18.0 / 64.0,
+        (LocalEngine::Splash, 4) => 0.58 * 34.0 / 64.0,
+        _ => 34.0 / 64.0,
+    }
+}
+
+/// The memory a model needs with `context` and `kv`: its weights, its KV cache, and `margin`; never less than what
+/// its engine's makers say a computer needs for it, counted as the share of such a computer's memory a model gets.
+pub fn needs(entry: &Entry, engine: LocalEngine, context: u64, kv: u8) -> u64 {
+    let cache = (entry.kv_token as f64 * context as f64 * kv_share(engine, kv)) as u64;
+    let estimate = entry.weights + cache + margin(engine);
+    estimate.max(room(entry.memory))
+}
+
+/// Whether this computer runs a model that needs `needed` (`needs`). A Mac runs it in its memory, and Splash a model it
+/// streams also when its weights do not fit, as long as its makers say this Mac has the memory and its cache fits. On
+/// Windows llama.cpp runs it on the graphics card when it fits there, else from main memory, slowly.
+pub fn fit(entry: &Entry, engine: LocalEngine, support: &LocalSupport, needed: u64) -> LocalFit {
+    if support.memory == 0 {
+        return LocalFit::Good;
+    }
+    match engine {
+        LocalEngine::Splash if needed <= support.room => LocalFit::Good,
+        LocalEngine::Splash if entry.streams && support.memory >= entry.memory && needed.saturating_sub(entry.weights) <= support.room => LocalFit::Slow,
+        LocalEngine::Llamacpp if support.graphics > 0 && needed <= support.graphics => LocalFit::Good,
+        LocalEngine::Llamacpp if needed <= support.room => LocalFit::Slow,
+        _ => LocalFit::None,
+    }
+}
+
+/// The context lengths offered for a model that takes at most `most`.
+pub fn contexts(most: u64) -> Vec<u64> {
+    let offered: Vec<u64> = CONTEXTS.iter().copied().filter(|&context| context <= most).collect();
+    if offered.is_empty() {
+        vec![most]
+    } else {
+        offered
+    }
+}
+
+/// The bits of KV cache an engine offers for a model, fewest first.
+pub fn kvs(entry: &Entry) -> Vec<u8> {
+    if entry.four_bit {
+        vec![4, 8, 16]
+    } else {
+        vec![8, 16]
+    }
+}
+
+/// How a model runs with what the person chose for it: its context, at most its own and one of those offered, and
+/// its KV cache's bits, one its engine offers for it.
+pub fn chosen(entry: &Entry, settings: Option<&LocalModelSettings>) -> (u64, u8) {
+    let offered = contexts(entry.context);
+    let wanted = settings.and_then(|settings| settings.context).unwrap_or(DEFAULT_CONTEXT);
+    let context = if offered.contains(&wanted) { wanted } else { offered.iter().copied().filter(|&context| context <= wanted).max().unwrap_or(offered[0]) };
+    let kv = settings.and_then(|settings| settings.kv).filter(|kv| kvs(entry).contains(kv)).unwrap_or(DEFAULT_KV);
+    (context, kv)
 }
 
 /// The version of macOS, as its own SystemVersion.plist says it.
@@ -343,12 +473,24 @@ struct Download {
     task: Option<tokio::task::AbortHandle>,
     /// When the interface was last told how it goes.
     told: Option<Instant>,
+    /// A file being brought into the models folder: its name and size, listed until it is there.
+    import: Option<(String, u64)>,
+    /// Stops a copy, which runs on a thread of its own.
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Download {
+    fn new(progress: Progress) -> Download {
+        Download { progress, task: None, told: None, import: None, stop: Arc::default() }
+    }
 }
 
 /// The server running now, and the turns that use it.
 struct Serving {
     id: String,
     port: u16,
+    /// What it was started with: the context asked for and the KV cache's bits. Another choice starts it again.
+    asked: (u64, u8),
     context: u64,
     output: u64,
     users: usize,
@@ -356,11 +498,48 @@ struct Serving {
     process: Option<Process>,
 }
 
+/// What Splash said of a brought model when it prepared it, without loading it.
+#[derive(Clone, Debug, PartialEq)]
+enum Prepared {
+    /// It runs; with the draft found in a model Umbratic downloaded, or the one in its own cache. `family` is the
+    /// family Splash took it for: "Qwen4-35B-A3B"; `drafts` what the draft's files take, which Splash holds in memory
+    /// beside the model.
+    Runs { draft: Option<PathBuf>, family: Option<String>, drafts: u64 },
+    /// It runs with its family's draft model, this repository, which is not on this computer: Download fetches it.
+    Wants(String),
+    /// Splash does not run it, and says why.
+    Refused(String),
+}
+
+/// A GGUF the person brought into the models folder: one file, or every part of a split one.
+#[derive(Clone, Debug)]
+struct Brought {
+    id: String,
+    name: String,
+    /// Its files, the first part first, and their bytes.
+    files: Vec<PathBuf>,
+    size: u64,
+    /// What its header says, or why it is not a model that runs.
+    header: Result<gguf::Header, String>,
+    /// What Splash said of it, once asked; kept while its files stay as they were.
+    prepared: Option<Prepared>,
+    /// Its files' sizes and times, which tell when it changed.
+    stamp: Vec<(u64, Option<std::time::SystemTime>)>,
+}
+
 #[derive(Default)]
 struct State {
     downloads: HashMap<String, Download>,
     failed: HashMap<String, String>,
     serving: Option<Serving>,
+    /// The models brought into the models folder, as last looked at (`scan`).
+    brought: Vec<Brought>,
+    /// The memory of the graphics card llama.cpp runs on, once it listed the devices (`--list-devices`).
+    graphics: Option<u64>,
+    /// How each model runs, as set in Settings.
+    settings: std::collections::BTreeMap<String, LocalModelSettings>,
+    /// Files that did not come into the models folder, by the id they were to have: their name and size.
+    lost: HashMap<String, (String, u64)>,
 }
 
 /// What a turn holds while it runs on a local model: the server it talks to, kept running until the turn ends.
@@ -437,6 +616,29 @@ pub fn named(model: &str) -> Option<&str> {
     model.strip_prefix(PROVIDER)?.strip_prefix('/').filter(|id| !id.is_empty())
 }
 
+/// Whether OpenCode has `session` among those it keeps in Umbratic's data folder for local models (the `data` folder
+/// of `sandbox::private_folders`). OpenCode takes a session it does not have as a new one, empty, so a chat whose
+/// session is elsewhere (begun before these folders were) would go on without its brief. Its store is read as it is
+/// today; one that cannot be read that way is taken to have it.
+pub fn opencode_keeps(data: &Path, session: &str) -> bool {
+    let store = data.join("opencode").join("data").join("opencode").join("opencode.db");
+    if !store.is_file() {
+        return false;
+    }
+    let Ok(db) = rusqlite::Connection::open_with_flags(&store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX) else {
+        return true;
+    };
+    let mut known = false;
+    for table in ["session_v2", "session"] {
+        match db.query_row(&format!("SELECT 1 FROM {table} WHERE id = ?1"), [session], |_| Ok(())) {
+            Ok(()) => return true,
+            Err(rusqlite::Error::QueryReturnedNoRows) => known = true,
+            Err(_) => {}
+        }
+    }
+    !known
+}
+
 /// Lists the local models that are ready among OpenCode's, in place of those listed before, once OpenCode is
 /// installed: it runs them. OpenCode is ready to run, signed in, while it lists any model (`providers::detect`): with
 /// one ready, without any provider of the person's, and no longer once the last is removed and it lists none of its own.
@@ -483,6 +685,8 @@ impl Local {
         });
         // Before any server of this run starts, so that its record is not taken for one left behind.
         local.tidy();
+        local.rescan();
+        local.lists_devices();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(Self::keep_stopping_idle(Arc::downgrade(&local)));
         }
@@ -504,8 +708,13 @@ impl Local {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn entry(&self, id: &str) -> Option<&Entry> {
-        self.catalog.as_ref()?.models.iter().find(|entry| entry.id == id)
+    /// The model of this id: one Umbratic offers, or one brought into the models folder.
+    fn entry(&self, id: &str) -> Option<Entry> {
+        let engine = self.catalog.as_ref().map(|catalog| catalog.engine);
+        self.catalog.as_ref()?.models.iter().find(|entry| entry.id == id).cloned().or_else(|| {
+            let state = self.held();
+            state.brought.iter().find(|brought| brought.id == id).map(|brought| brought.entry(engine))
+        })
     }
 
     fn engine_dir(&self) -> Option<PathBuf> {
@@ -516,12 +725,56 @@ impl Local {
         self.engine_dir().is_some_and(|dir| dir.join(READY).is_file())
     }
 
-    fn model_dir(&self, id: &str) -> PathBuf {
-        self.root.join("models").join(id)
+    /// The folder all models are in.
+    pub fn models_dir(&self) -> PathBuf {
+        self.root.join("models")
     }
 
+    fn model_dir(&self, id: &str) -> PathBuf {
+        self.models_dir().join(id)
+    }
+
+    /// Whether a model is here to run: one Umbratic offers once downloaded, one brought once Splash did not refuse it.
     fn model_ready(&self, id: &str) -> bool {
-        self.model_dir(id).join(READY).is_file()
+        if self.catalog.as_ref().is_some_and(|catalog| catalog.models.iter().any(|entry| entry.id == id)) {
+            return self.model_dir(id).join(READY).is_file();
+        }
+        let state = self.held();
+        // One still coming in, or being made ready, is not yet.
+        !state.downloads.contains_key(id)
+            && state.brought.iter().find(|brought| brought.id == id).is_some_and(|brought| {
+                brought.header.is_ok() && !matches!(brought.prepared, Some(Prepared::Refused(_) | Prepared::Wants(_)))
+            })
+    }
+
+    /// The HOME Splash runs the brought models with, inside the models folder: it keeps what Splash prepares of them,
+    /// and their draft models.
+    fn brought_home(&self) -> PathBuf {
+        self.models_dir().join(".splash")
+    }
+
+    /// Takes how each model runs, as set in Settings. Says whether that changed.
+    pub fn configure(&self, settings: &std::collections::BTreeMap<String, LocalModelSettings>) -> bool {
+        let mut state = self.held();
+        let changed = &state.settings != settings;
+        state.settings = settings.clone();
+        changed
+    }
+
+    fn settings_of(&self, id: &str) -> Option<LocalModelSettings> {
+        self.held().settings.get(id).copied()
+    }
+
+    /// Looks at the models folder again, for files the person put there or took away. Tells what changed.
+    pub fn rescan(&self) {
+        let taken: Vec<String> = self.catalog.as_ref().map(|catalog| catalog.models.iter().map(|entry| entry.id.clone()).collect()).unwrap_or_default();
+        let before = self.held().brought.clone();
+        let now = scan(&self.models_dir(), &taken, &before);
+        let changed = now.iter().map(|brought| (&brought.id, &brought.files, &brought.stamp)).ne(before.iter().map(|brought| (&brought.id, &brought.files, &brought.stamp)));
+        self.held().brought = now;
+        if changed {
+            self.tell(true);
+        }
     }
 
     /// The models that are ready, as OpenCode lists them.
@@ -530,15 +783,17 @@ impl Local {
         if !self.engine_ready() {
             return Vec::new();
         }
+        let brought: Vec<Entry> = self.held().brought.iter().map(|brought| brought.entry(Some(catalog.engine))).collect();
         catalog
             .models
             .iter()
+            .chain(&brought)
             .filter(|entry| self.model_ready(&entry.id))
             .map(|entry| Model {
                 id: format!("{PROVIDER}/{}", entry.id),
                 label: entry.name.clone(),
                 efforts: Vec::new(),
-                context_window: Some(entry.context),
+                context_window: Some(chosen(entry, self.settings_of(&entry.id).as_ref()).0),
                 fast: false,
                 default: false,
                 local: true,
@@ -546,21 +801,59 @@ impl Local {
             .collect()
     }
 
-    /// The local models and where each stands.
+    /// Whether this computer can run local models, with what it has for them now.
+    fn support_now(&self) -> LocalSupport {
+        let mut support = self.support.clone();
+        support.graphics = self.held().graphics.unwrap_or(0);
+        support
+    }
+
+    /// The local models and where each stands: those Umbratic offers, then those brought into the models folder.
     pub fn list(&self) -> LocalModels {
         let engine_ready = self.engine_ready();
+        let support = self.support_now();
+        let folder = self.models_dir().to_string_lossy().into_owned();
         let Some(catalog) = &self.catalog else {
-            return LocalModels { support: self.support.clone(), engine_ready: false, engine_size: 0, models: Vec::new() };
+            return LocalModels { support, folder, engine_ready: false, engine_size: 0, models: Vec::new() };
         };
+        let engine = catalog.engine;
         let state = self.held();
-        let models = catalog
+        let row = |entry: &Entry, state_now: LocalState, progress: Progress, error: Option<String>, imported: bool| {
+            let (context, kv) = chosen(entry, state.settings.get(&entry.id));
+            let needed = needs(entry, engine, context, kv);
+            LocalModel {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                model: format!("{PROVIDER}/{}", entry.id),
+                size: entry.size,
+                imported,
+                detail: match &entry.source {
+                    Source::Brought { detail, .. } => detail.clone(),
+                    _ => None,
+                },
+                needs: needed,
+                fit: fit(entry, engine, &support, needed),
+                context,
+                max_context: entry.context,
+                contexts: contexts(entry.context),
+                kv,
+                kvs: kvs(entry),
+                output: entry.output.min(context / 4),
+                state: state_now,
+                done: progress.done,
+                total: progress.total,
+                step: progress.step,
+                error: if state_now == LocalState::Failed { error } else { None },
+            }
+        };
+        let mut models: Vec<LocalModel> = catalog
             .models
             .iter()
             .map(|entry| {
-                let ready = engine_ready && self.model_ready(&entry.id);
+                let ready = engine_ready && self.model_dir(&entry.id).join(READY).is_file();
                 let downloading = state.downloads.get(&entry.id).map(|download| download.progress);
                 let error = state.failed.get(&entry.id).cloned();
-                let (state, progress) = match (ready, downloading, &error) {
+                let (now, progress) = match (ready, downloading, &error) {
                     (_, Some(progress), _) => (LocalState::Downloading, progress),
                     (true, None, _) => (LocalState::Ready, Progress { done: entry.size, total: entry.size, step: None }),
                     (false, None, error) => {
@@ -568,34 +861,56 @@ impl Local {
                         (if error.is_some() { LocalState::Failed } else { LocalState::Absent }, Progress { done, total: entry.size, step: None })
                     }
                 };
-                LocalModel {
-                    id: entry.id.clone(),
-                    name: entry.name.clone(),
-                    model: format!("{PROVIDER}/{}", entry.id),
-                    size: entry.size,
-                    memory: entry.memory,
-                    fits: self.support.memory == 0 || self.support.memory >= entry.memory,
-                    context: entry.context,
-                    output: entry.output,
-                    state,
-                    done: progress.done,
-                    total: progress.total,
-                    step: progress.step,
-                    error: if state == LocalState::Failed { error } else { None },
-                }
+                row(entry, now, progress, error, false)
             })
             .collect();
-        LocalModels { support: self.support.clone(), engine_ready, engine_size: catalog.release.size, models }
+        for brought in &state.brought {
+            let entry = brought.entry(Some(engine));
+            let whole = Progress { done: entry.size, total: entry.size, step: None };
+            let refused = match (&brought.header, &brought.prepared) {
+                (Err(why), _) | (_, Some(Prepared::Refused(why))) => Some(why.clone()),
+                _ => state.failed.get(&entry.id).cloned(),
+            };
+            let (now, progress, error) = match (state.downloads.get(&entry.id), refused) {
+                (Some(download), _) => (LocalState::Downloading, download.progress, None),
+                (None, Some(why)) => (LocalState::Failed, whole, Some(why)),
+                // Wanting the engine or its draft, Download fetches it.
+                (None, None) if !engine_ready || matches!(brought.prepared, Some(Prepared::Wants(_))) => {
+                    (LocalState::Absent, Progress { done: 0, ..whole }, None)
+                }
+                (None, None) => (LocalState::Ready, whole, None),
+            };
+            models.push(row(&entry, now, progress, error, true));
+        }
+        for (id, (name, size)) in &state.lost {
+            let entry = Brought { id: id.clone(), name: name.clone(), files: Vec::new(), size: *size, header: Err(String::new()), prepared: None, stamp: Vec::new() }
+                .entry(Some(engine));
+            models.push(row(&entry, LocalState::Failed, Progress { done: 0, total: *size, step: None }, state.failed.get(id).cloned(), true));
+        }
+        // A file still on its way into the folder.
+        for (id, download) in &state.downloads {
+            if let (Some((name, size)), false) = (&download.import, models.iter().any(|model| &model.id == id)) {
+                let entry = Brought { id: id.clone(), name: name.clone(), files: Vec::new(), size: *size, header: Err(String::new()), prepared: None, stamp: Vec::new() }
+                    .entry(Some(engine));
+                models.push(row(&entry, LocalState::Downloading, download.progress, None, true));
+            }
+        }
+        LocalModels { support, folder, engine_ready, engine_size: catalog.release.size, models }
     }
 
-    /// Starts downloading a model, and the engine first if it is not here yet. How it goes is told as it goes.
+    /// Starts downloading a model, and the engine first if it is not here yet; for a brought one, the engine and the
+    /// draft Splash runs it with when they are not here. How it goes is told as it goes.
     pub fn download(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let entry = self.entry(id).cloned().ok_or("Umbratic does not offer that model.")?;
+        let entry = self.entry(id).ok_or("Umbratic does not offer that model.")?;
         if let Some(reason) = &self.support.reason {
             return Err(reason.clone());
         }
-        if self.support.memory > 0 && self.support.memory < entry.memory {
-            return Err(format!("{} needs {} GB of memory; this computer has {} GB.", entry.name, entry.memory / GIB, self.support.memory.div_ceil(GIB)));
+        let engine = self.catalog.as_ref().map(|catalog| catalog.engine).ok_or("This computer has no engine for local models.")?;
+        let brought = matches!(entry.source, Source::Brought { .. });
+        let (context, kv) = chosen(&entry, self.settings_of(id).as_ref());
+        let needed = needs(&entry, engine, context, kv);
+        if !brought && fit(&entry, engine, &self.support_now(), needed) == LocalFit::None {
+            return Err(format!("{} needs {} GB of memory; this computer has {} GB for models.", entry.name, needed.div_ceil(GIB), self.support.room / GIB));
         }
         if self.engine_ready() && self.model_ready(id) {
             return Ok(());
@@ -606,13 +921,13 @@ impl Local {
                 return Ok(());
             }
             state.failed.remove(id);
-            state
-                .downloads
-                .insert(id.to_owned(), Download { progress: Progress { done: 0, total: entry.size, step: Some(LocalStep::Model) }, task: None, told: None });
+            let total = if brought { 0 } else { entry.size };
+            state.downloads.insert(id.to_owned(), Download::new(Progress { done: 0, total, step: Some(LocalStep::Model) }));
         }
         let local = self.clone();
         let task = tokio::spawn(async move {
-            let done = local.fetch(&entry).await;
+            let done = if brought { local.fetch_for_brought(&entry).await } else { local.fetch(&entry).await };
+            local.lists_devices();
             local.finished(&entry.id, done);
         });
         if let Some(download) = self.held().downloads.get_mut(id) {
@@ -622,18 +937,28 @@ impl Local {
         Ok(())
     }
 
-    /// Stops a download. What it fetched stays, and the next download goes on from it.
+    /// Stops a download, or a file being brought in. What a download fetched stays, and the next goes on from it; a
+    /// file's copy is thrown away.
     pub fn cancel(&self, id: &str) {
         let download = self.held().downloads.remove(id);
-        if let Some(task) = download.and_then(|download| download.task) {
-            // The programs it ran stop as it is dropped.
-            task.abort();
+        if let Some(download) = download {
+            download.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(task) = download.task {
+                // The programs it ran stop as it is dropped.
+                task.abort();
+            }
         }
         self.tell(false);
     }
 
-    /// Removes a model from this computer, stopping its download or its server. Refused while a turn uses it.
+    /// Removes a model from this computer, stopping its download or its server: one Umbratic offers with its folder,
+    /// one brought with its files. Refused while a turn uses it.
     pub async fn remove(&self, id: &str) -> Result<(), String> {
+        if self.held().lost.remove(id).is_some() {
+            self.held().failed.remove(id);
+            self.tell(false);
+            return Ok(());
+        }
         let entry = self.entry(id).ok_or("Umbratic does not offer that model.")?;
         let name = entry.name.clone();
         self.cancel(id);
@@ -649,19 +974,324 @@ impl Local {
         if let Some(process) = process {
             self.stopped(process).await;
         }
-        let models = self.root.join("models");
-        crate::store::remove_own_folder(&models, &self.model_dir(id));
+        let models = self.models_dir();
+        match &entry.source {
+            Source::Brought { files, .. } => {
+                for file in files {
+                    // Only a file of the models folder itself.
+                    if file.parent() == Some(models.as_path()) {
+                        std::fs::remove_file(file).map_err(|error| format!("{} could not be deleted: {error}.", file.display()))?;
+                    }
+                }
+                self.rescan();
+            }
+            _ => crate::store::remove_own_folder(&models, &self.model_dir(id)),
+        }
         self.held().failed.remove(id);
         self.tell(true);
         Ok(())
     }
 
+    /// Brings the GGUF file at `from` into the models folder, with the other parts of a split model beside it: a
+    /// clone where both are on one APFS volume, which takes no time and no room, else a copy, told as it goes like a
+    /// download and stopped with `cancel`. On a Mac Splash then says whether it runs it. Says the id it has; refuses a
+    /// file that is no model at once.
+    pub fn import(self: &Arc<Self>, from: &Path) -> Result<String, String> {
+        if let Some(reason) = &self.support.reason {
+            return Err(reason.clone());
+        }
+        let engine = self.catalog.as_ref().map(|catalog| catalog.engine).ok_or("This computer has no engine for local models.")?;
+        let name = from.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        if !name.to_ascii_lowercase().ends_with(".gguf") {
+            return Err("Choose a model's GGUF file: its name ends in .gguf.".to_owned());
+        }
+        let header = gguf::read(from)?;
+        if header.kind.as_deref() == Some("mmproj") || header.architecture == "clip" {
+            return Err("It is a vision projector, a part of a model, not a model.".to_owned());
+        }
+        let folder = from.parent().unwrap_or(Path::new(""));
+        let (key, files) = match split_part(&name) {
+            Some((prefix, _, count)) => {
+                let extension = &name[name.len() - ".gguf".len()..];
+                (prefix.to_owned(), (1..=count).map(|index| folder.join(format!("{prefix}-{index:05}-of-{count:05}{extension}"))).collect::<Vec<_>>())
+            }
+            None => (name[..name.len() - ".gguf".len()].to_owned(), vec![from.to_owned()]),
+        };
+        if let Some(index) = files.iter().position(|file| !file.is_file()) {
+            return Err(format!("Part {} of {} is not beside it.", index + 1, files.len()));
+        }
+        let models = self.models_dir();
+        std::fs::create_dir_all(&models).map_err(|error| format!("The models folder could not be made: {error}."))?;
+        let same_folder = std::fs::canonicalize(folder).ok().zip(std::fs::canonicalize(&models).ok()).is_some_and(|(a, b)| a == b);
+        if same_folder {
+            return Err("It is in the models folder already.".to_owned());
+        }
+        if files.iter().any(|file| file.file_name().is_some_and(|name| models.join(name).exists())) {
+            return Err("A model of that name is in the models folder already.".to_owned());
+        }
+        let size: u64 = files.iter().map(|file| size_of(file)).sum();
+        let id = {
+            let mut state = self.held();
+            let mut taken: Vec<String> = self.catalog.as_ref().map(|catalog| catalog.models.iter().map(|entry| entry.id.clone()).collect()).unwrap_or_default();
+            taken.extend(state.brought.iter().map(|brought| brought.id.clone()));
+            taken.extend(state.downloads.keys().cloned());
+            let id = unique(id_from(&key), &taken);
+            let mut download = Download::new(Progress { done: 0, total: size, step: Some(LocalStep::Importing) });
+            download.import = Some((header.name.clone().filter(|name| !name.trim().is_empty()).unwrap_or(key), size));
+            state.failed.remove(&id);
+            state.downloads.insert(id.clone(), download);
+            id
+        };
+        let stop = self.held().downloads.get(&id).map(|download| download.stop.clone()).unwrap_or_default();
+        let local = self.clone();
+        let task_id = id.clone();
+        let task = tokio::spawn(async move {
+            let mut done = local.bring(&task_id, &files, &models, stop, size).await;
+            if done.is_ok() {
+                local.rescan();
+                if engine == LocalEngine::Splash && local.engine_ready() {
+                    local.progress(&task_id, Progress { done: size, total: size, step: Some(LocalStep::Checking) });
+                    done = local.prepare_brought(&task_id).await.map(|_| ());
+                }
+            }
+            local.finished(&task_id, done);
+        });
+        if let Some(download) = self.held().downloads.get_mut(&id) {
+            download.task = Some(task.abort_handle());
+        }
+        self.tell(false);
+        Ok(id)
+    }
+
+    /// Clones or copies `files` into `models`, each first as a hidden part that becomes the file once all are whole.
+    /// What it made is gone again when it fails or is cancelled.
+    async fn bring(&self, id: &str, files: &[PathBuf], models: &Path, stop: Arc<std::sync::atomic::AtomicBool>, total: u64) -> Result<(), String> {
+        let mut made = Leftovers(Vec::new());
+        let mut before = 0;
+        let mut moves = Vec::new();
+        for file in files {
+            let name = file.file_name().ok_or("A part has no name.")?.to_string_lossy().into_owned();
+            let part = models.join(format!(".{name}.part"));
+            let _ = std::fs::remove_file(&part);
+            made.0.push(part.clone());
+            moves.push((part.clone(), models.join(&name)));
+            if !clone_file(file, &part) {
+                let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let copying = tokio::task::spawn_blocking({
+                    let (file, part, done, stop) = (file.clone(), part.clone(), done.clone(), stop.clone());
+                    move || copy_counted(&file, &part, &done, &stop)
+                });
+                tokio::pin!(copying);
+                loop {
+                    tokio::select! {
+                        copied = &mut copying => {
+                            copied.map_err(|error| format!("The copy stopped: {error}."))??;
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                            let done = done.load(std::sync::atomic::Ordering::Relaxed);
+                            self.progress(id, Progress { done: before + done, total, step: Some(LocalStep::Importing) });
+                        }
+                    }
+                }
+            }
+            before += size_of(file);
+            self.progress(id, Progress { done: before, total, step: Some(LocalStep::Importing) });
+        }
+        for (part, target) in &moves {
+            if target.exists() {
+                return Err("A model of that name is in the models folder already.".to_owned());
+            }
+            std::fs::rename(part, target).map_err(|error| format!("It could not be kept: {error}."))?;
+        }
+        made.0.clear();
+        Ok(())
+    }
+
+    /// What a brought model wants before it runs: the engine, and on a Mac the draft model Splash runs it with.
+    async fn fetch_for_brought(&self, entry: &Entry) -> Result<(), String> {
+        let catalog = self.catalog.as_ref().ok_or("This computer has no engine for local models.")?;
+        {
+            let _one = self.fetching_engine.lock().await;
+            if !self.engine_ready() {
+                self.fetch_engine(&entry.id, &catalog.release, catalog.release.size).await?;
+            }
+        }
+        if catalog.engine != LocalEngine::Splash {
+            return Ok(());
+        }
+        self.progress(&entry.id, Progress { done: 0, total: 0, step: Some(LocalStep::Checking) });
+        if let Prepared::Wants(repo) = self.prepare_brought(&entry.id).await? {
+            self.fetch_draft(&entry.id, &repo).await?;
+            self.progress(&entry.id, Progress { done: 0, total: 0, step: Some(LocalStep::Checking) });
+            self.forget_prepared(&entry.id);
+            if let Prepared::Wants(repo) = self.prepare_brought(&entry.id).await? {
+                return Err(format!("Splash did not find its draft model, {repo}, after downloading it."));
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_prepared(&self, id: &str) {
+        if let Some(brought) = self.held().brought.iter_mut().find(|brought| brought.id == id) {
+            brought.prepared = None;
+        }
+    }
+
+    /// Has Splash prepare a brought model as it does before it serves one, which reads its files' headers and finds
+    /// its family's draft, without loading it, and keeps what it said. A draft Splash's own cache lacks is looked for
+    /// in the models Umbratic downloaded. Errs on Splash's refusal, with its words.
+    async fn prepare_brought(&self, id: &str) -> Result<Prepared, String> {
+        let (files, known) = {
+            let state = self.held();
+            let brought = state.brought.iter().find(|brought| brought.id == id).ok_or("That model is not in the models folder.")?;
+            (brought.files.clone(), brought.prepared.clone())
+        };
+        if let Some(Prepared::Runs { .. }) = known {
+            return Ok(known.unwrap_or(Prepared::Runs { draft: None, family: None, drafts: 0 }));
+        }
+        let mut said = self.splash_prepare(&files, None).await?;
+        if let Prepared::Wants(repo) = &said {
+            if let Some(draft) = self.draft_beside(repo) {
+                said = self.splash_prepare(&files, Some(&draft)).await?;
+            }
+        }
+        if let Some(brought) = self.held().brought.iter_mut().find(|brought| brought.id == id) {
+            brought.prepared = Some(said.clone());
+        }
+        match &said {
+            Prepared::Refused(why) => Err(why.clone()),
+            _ => Ok(said),
+        }
+    }
+
+    /// Splash's own helper that prepares a local model (`install.local`), offline, with the brought models' HOME.
+    async fn splash_prepare(&self, files: &[PathBuf], draft: Option<&Path>) -> Result<Prepared, String> {
+        let engine = self.engine_dir().ok_or("This computer has no engine for local models.")?;
+        let home = self.brought_home();
+        std::fs::create_dir_all(&home).map_err(|error| format!("Splash's folder could not be made: {error}."))?;
+        let first = files.first().ok_or("The model has no files.")?;
+        let mut arguments: Vec<OsString> = ["-P", "-m", "install.local", "--models"].iter().map(OsString::from).collect();
+        arguments.push(splash_models_dir(&home).into());
+        arguments.push("--language-only".into());
+        if let Some(draft) = draft {
+            arguments.extend(["--draft-model".into(), draft.as_os_str().to_owned()]);
+        }
+        arguments.extend(["--".into(), first.as_os_str().to_owned()]);
+        let mut environment = self.environment(Some(&home), false);
+        environment.push(("PYTHONPATH".into(), engine.clone().into()));
+        let mut helper = providers::start_process(&engine.join("python/bin/python3"), &arguments, &environment, Some(&engine), Stdio::piped(), Stdio::null())
+            .map_err(|error| format!("Splash could not be started: {error}."))?;
+        let mut out = String::new();
+        if let Some(mut stdout) = helper.child.stdout.take() {
+            let _ = (&mut stdout).take(1 << 20).read_to_string(&mut out).await;
+        }
+        let status = helper.child.wait().await.map_err(|error| format!("Splash stopped: {error}."))?;
+        helper.ended();
+        let out = out.trim();
+        if status.success() {
+            let prepared = PathBuf::from(out.lines().last().unwrap_or_default());
+            let record = std::fs::read_to_string(prepared.join("model.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or_default();
+            let family = record["family"].as_str().map(str::to_owned);
+            let drafts = record["files"]
+                .as_object()
+                .map(|files| files.iter().filter(|(name, _)| name.starts_with("draft/")).filter_map(|(_, file)| file["bytes"].as_u64()).sum())
+                .unwrap_or(0);
+            return Ok(Prepared::Runs { draft: draft.map(Path::to_owned), family, drafts });
+        }
+        let message = out.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find_map(|said| said["message"].as_str().map(str::to_owned));
+        Ok(match message {
+            Some(message) => match wanted_draft(&message) {
+                Some(repo) => Prepared::Wants(repo),
+                None => Prepared::Refused(format!("Splash cannot run it: {message}.")),
+            },
+            None => Prepared::Refused(format!("Splash cannot run it ({status}).")),
+        })
+    }
+
+    /// A draft model `repo` that a model Umbratic downloaded holds in its own HOME's cache: its snapshot's folder.
+    fn draft_beside(&self, repo: &str) -> Option<PathBuf> {
+        let folder = format!("models--{}", repo.replace('/', "--"));
+        let catalog = self.catalog.as_ref()?;
+        catalog.models.iter().find_map(|entry| {
+            let cached = self.model_dir(&entry.id).join("home/.cache/huggingface/hub").join(&folder);
+            let commit = std::fs::read_to_string(cached.join("refs/main")).ok()?;
+            let snapshot = cached.join("snapshots").join(commit.trim());
+            snapshot.join("config.json").is_file().then_some(snapshot)
+        })
+    }
+
+    /// Has Splash fetch a draft model into the brought models' HOME (`install.models component`), online: the one
+    /// download a brought model may need. It goes on from what it fetched.
+    async fn fetch_draft(&self, id: &str, repo: &str) -> Result<(), String> {
+        let engine = self.engine_dir().ok_or("This computer has no engine for local models.")?;
+        let home = self.brought_home();
+        let arguments: Vec<OsString> = vec![
+            "-P".into(),
+            "-m".into(),
+            "install.models".into(),
+            "--models".into(),
+            splash_models_dir(&home).into(),
+            "component".into(),
+            "--kind".into(),
+            "draft".into(),
+            "--repo".into(),
+            repo.into(),
+        ];
+        let mut environment = self.environment(Some(&home), true);
+        environment.push(("PYTHONPATH".into(), engine.clone().into()));
+        let mut fetcher = providers::start_process(&engine.join("python/bin/python3"), &arguments, &environment, Some(&engine), Stdio::null(), Stdio::piped())
+            .map_err(|error| format!("Splash could not be started: {error}."))?;
+        let complaints = read_tail(fetcher.child.stderr.take());
+        let hub = home.join(".cache/huggingface/hub");
+        let had = on_disk(&hub);
+        let status = loop {
+            tokio::select! {
+                status = fetcher.child.wait() => break status,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    self.progress(id, Progress { done: on_disk(&hub).saturating_sub(had), total: 0, step: Some(LocalStep::Model) });
+                }
+            }
+        };
+        fetcher.ended();
+        match status {
+            Ok(status) if status.success() => Ok(()),
+            Ok(_) => Err(format!("Splash could not download {repo}: {}", complaints.await.unwrap_or_default())),
+            Err(error) => Err(format!("Splash could not download {repo}: {error}.")),
+        }
+    }
+
+    /// Asks llama.cpp for the graphics cards it runs on and their memory, once its engine is here, on a thread of its
+    /// own; what it finds is told.
+    fn lists_devices(self: &Arc<Self>) {
+        let Some(catalog) = &self.catalog else { return };
+        if catalog.engine != LocalEngine::Llamacpp || !self.engine_ready() || self.held().graphics.is_some() {
+            return;
+        }
+        let Some(server) = self.engine_dir().and_then(|dir| llama_server(&dir)) else { return };
+        let environment = self.environment(None, false);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let local = self.clone();
+        runtime.spawn(async move {
+            let graphics = list_devices(&server, &environment).await;
+            local.held().graphics = Some(graphics);
+            local.tell(false);
+        });
+    }
+
     fn finished(&self, id: &str, done: Result<(), String>) {
         let ours = {
             let mut state = self.held();
-            let ours = state.downloads.remove(id).is_some();
+            let download = state.downloads.remove(id);
+            let ours = download.is_some();
             if let (true, Err(why)) = (ours, &done) {
                 state.failed.insert(id.to_owned(), why.clone());
+                // A file that did not come into the folder is listed with why, until it is taken away.
+                if let Some(Some(import)) = download.map(|download| download.import) {
+                    if !state.brought.iter().any(|brought| brought.id == id) {
+                        state.lost.insert(id.to_owned(), import);
+                    }
+                }
             }
             ours
         };
@@ -727,6 +1357,7 @@ impl Local {
             Source::Splash { model, revision } => {
                 self.splash_install(&entry.id, &engine, model, revision.as_deref(), &model_dir, |done, step| at(done.min(entry.size), step)).await?;
             }
+            Source::Brought { .. } => return Err("A model brought into the models folder is not downloaded.".to_owned()),
         }
         std::fs::write(model_dir.join(READY), b"").map_err(|error| format!("{} could not be kept: {error}.", entry.name))?;
         Ok(())
@@ -1019,16 +1650,31 @@ impl Local {
         environment
     }
 
-    /// The server of `id`, started if it is not running, for one turn. While the server loads, or waits for the
-    /// turns of another model to end, `note` says so.
+    /// The server of `id`, started if it is not running, for one turn, with the settings chosen for the model now.
+    /// While the server loads, or waits for the turns of another model or of other settings to end, `note` says so.
     pub async fn lease(self: &Arc<Self>, id: &str, mut note: impl FnMut(&str)) -> Result<Lease, String> {
-        let entry = self.entry(id).cloned().ok_or_else(|| format!("{PROVIDER}/{id} is not a model Umbratic offers on this computer."))?;
+        let entry = self.entry(id).ok_or_else(|| format!("{PROVIDER}/{id} is not a model Umbratic offers on this computer."))?;
+        let brought = matches!(entry.source, Source::Brought { .. });
+        let arriving = self.held().downloads.contains_key(id);
+        if brought && !arriving && self.engine_ready() && self.catalog.as_ref().is_some_and(|catalog| catalog.engine == LocalEngine::Splash) {
+            let known = self.held().brought.iter().find(|brought| brought.id == id).and_then(|brought| brought.prepared.clone());
+            if known.is_none() {
+                note("Loading the model");
+                self.prepare_brought(id).await?;
+            }
+        }
         if !self.engine_ready() || !self.model_ready(id) {
-            return Err(format!("{} is not downloaded. Download it in Settings first.", entry.name));
+            let state = self.held();
+            let why = state.brought.iter().find(|known| known.id == id).and_then(|known| match (&known.header, &known.prepared) {
+                (Err(why), _) | (_, Some(Prepared::Refused(why))) => Some(why.clone()),
+                _ => None,
+            });
+            return Err(why.unwrap_or_else(|| format!("{} is not downloaded. Download it in Settings first.", entry.name)));
         }
         let _deciding = self.starting.lock().await;
         let mut said_waiting = false;
         loop {
+            let asked = chosen(&entry, self.settings_of(id).as_ref());
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
@@ -1037,11 +1683,12 @@ impl Local {
                 let alive =
                     state.serving.as_mut().and_then(|serving| serving.process.as_mut()).is_some_and(|process| matches!(process.child.try_wait(), Ok(None)));
                 match state.serving.as_mut() {
-                    Some(serving) if serving.id == id && alive => {
+                    Some(serving) if serving.id == id && serving.asked == asked && alive => {
                         serving.users += 1;
                         return Ok(self.leased(&entry, serving));
                     }
-                    Some(serving) if serving.users > 0 && serving.id != id => (true, None),
+                    // Another model, or this one with other settings, waits for its turns to end.
+                    Some(serving) if serving.users > 0 && (serving.id != id || serving.asked != asked) => (true, None),
                     Some(_) => (false, state.serving.take().and_then(|mut serving| serving.process.take())),
                     None => (false, None),
                 }
@@ -1058,7 +1705,7 @@ impl Local {
                 self.stopped(process).await;
             }
             note("Loading the model");
-            let serving = self.start(&entry).await?;
+            let serving = self.start(&entry, asked).await?;
             let mut state = self.held();
             let serving = state.serving.insert(serving);
             return Ok(self.leased(&entry, serving));
@@ -1069,40 +1716,49 @@ impl Local {
         Lease { local: self.clone(), id: entry.id.clone(), name: entry.name.clone(), port: serving.port, context: serving.context, output: serving.output }
     }
 
-    /// Starts the server of a model and waits until it answers. A server that does not start is stopped.
-    async fn start(&self, entry: &Entry) -> Result<Serving, String> {
+    /// What starts the server of a model with `asked`, its context and its KV cache's bits, on `port`: the program,
+    /// its arguments, its folder, its environment, and the address that answers once it has loaded.
+    fn server_command(&self, entry: &Entry, asked: (u64, u8), port: u16) -> Result<ServerCommand, String> {
         let engine = self.engine_dir().ok_or("This computer has no engine for local models.")?;
-        let port = free_port()?;
-        let log_path = self.root.join("server.log");
-        let log = std::fs::File::create(&log_path).map_err(|error| format!("{} could not be started: {error}.", entry.name))?;
-        let errors = log.try_clone().map_err(|error| format!("{} could not be started: {error}.", entry.name))?;
-        let (program, arguments, folder, environment, ready) = match &entry.source {
+        let (context, kv) = asked;
+        let splash = self.catalog.as_ref().is_some_and(|catalog| catalog.engine == LocalEngine::Splash);
+        Ok(match &entry.source {
             Source::Splash { model, revision } => {
                 let home = self.model_dir(&entry.id).join("home");
                 let mut arguments = splash_arguments(model, revision.as_deref(), port);
                 arguments.extend(["--served-model-name".into(), entry.id.clone().into()]);
+                arguments.extend(splash_settings(context, kv));
                 (engine.join("python/bin/python3"), arguments, Some(engine.clone()), self.environment(Some(&home), false), "/ready")
             }
-            Source::Gguf { files } => {
+            Source::Brought { files, .. } if splash => {
                 let first = files.first().ok_or("The model has no files.")?;
-                let arguments: Vec<OsString> = vec![
-                    "-m".into(),
-                    self.model_dir(&entry.id).join(&first.name).into(),
-                    "--alias".into(),
-                    entry.id.clone().into(),
-                    "--jinja".into(),
-                    "--host".into(),
-                    "127.0.0.1".into(),
-                    "--port".into(),
-                    port.to_string().into(),
-                    "-c".into(),
-                    entry.context.to_string().into(),
-                    "--offline".into(),
-                ];
-                let home = self.model_dir(&entry.id);
+                let draft = self.held().brought.iter().find(|brought| brought.id == entry.id).and_then(|brought| match &brought.prepared {
+                    Some(Prepared::Runs { draft, .. }) => draft.clone(),
+                    _ => None,
+                });
+                let arguments = splash_brought_arguments(first, &entry.id, draft.as_deref(), port, context, kv);
+                (engine.join("python/bin/python3"), arguments, Some(engine.clone()), self.environment(Some(&self.brought_home()), false), "/ready")
+            }
+            Source::Gguf { .. } | Source::Brought { .. } => {
+                let first = match &entry.source {
+                    Source::Gguf { files } => self.model_dir(&entry.id).join(&files.first().ok_or("The model has no files.")?.name),
+                    Source::Brought { files, .. } => files.first().ok_or("The model has no files.")?.clone(),
+                    Source::Splash { .. } => unreachable!(),
+                };
+                let arguments = llama_arguments(&first, &entry.id, port, context, kv);
+                let home = if matches!(entry.source, Source::Gguf { .. }) { self.model_dir(&entry.id) } else { self.root.join("tmp") };
                 (llama_server(&engine).ok_or("llama-server is not in the engine's folder.")?, arguments, None, self.environment(Some(&home), false), "/health")
             }
-        };
+        })
+    }
+
+    /// Starts the server of a model and waits until it answers. A server that does not start is stopped.
+    async fn start(&self, entry: &Entry, asked: (u64, u8)) -> Result<Serving, String> {
+        let port = free_port()?;
+        let log_path = self.root.join("server.log");
+        let log = std::fs::File::create(&log_path).map_err(|error| format!("{} could not be started: {error}.", entry.name))?;
+        let errors = log.try_clone().map_err(|error| format!("{} could not be started: {error}.", entry.name))?;
+        let (program, arguments, folder, environment, ready) = self.server_command(entry, asked, port)?;
         let mut process = providers::start_process(&program, &arguments, &environment, folder.as_deref(), Stdio::from(log), Stdio::from(errors))
             .map_err(|error| format!("{} could not be started: {error}.", entry.name))?;
         if let Some(pid) = process.id() {
@@ -1126,17 +1782,19 @@ impl Local {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        // Splash serves as much context as this Mac's memory holds, which may be less than is offered.
-        let served = match &entry.source {
-            Source::Splash { .. } => get(port, "/status")
-                .await
-                .and_then(|(_, body)| serde_json::from_str::<Value>(&body).ok())
-                .and_then(|status| status["capabilities"]["max_context_tokens"].as_u64())
-                .filter(|&tokens| tokens > 0),
-            Source::Gguf { .. } => None,
-        };
-        let context = served.map_or(entry.context, |served| served.min(entry.context));
-        Ok(Serving { id: entry.id.clone(), port, context, output: entry.output.min(context / 4), users: 1, last: Instant::now(), process: Some(process) })
+        // The context the server says it serves, which may be less than was asked: Splash's, as this Mac's memory holds.
+        let served = served_context(port, ready == "/ready").await;
+        let context = served.map_or(asked.0, |served| served.min(asked.0));
+        Ok(Serving {
+            id: entry.id.clone(),
+            port,
+            asked,
+            context,
+            output: entry.output.min(context / 4),
+            users: 1,
+            last: Instant::now(),
+            process: Some(process),
+        })
     }
 
     async fn stopped(&self, process: Process) {
@@ -1185,6 +1843,12 @@ impl Local {
         self.stop_left(&self.root.join(SERVER), "a model server");
         if let Ok(models) = std::fs::read_dir(self.root.join("models")) {
             for model in models.flatten() {
+                let name = model.file_name().to_string_lossy().into_owned();
+                // A file whose bringing in was cut short.
+                if name.starts_with('.') && name.ends_with(".part") && model.path().is_file() {
+                    let _ = std::fs::remove_file(model.path());
+                    continue;
+                }
                 self.stop_left(&model.path().join(INSTALLER), "a model's installer");
             }
         }
@@ -1203,6 +1867,9 @@ impl Local {
         let _ = std::fs::remove_file(record);
     }
 }
+
+/// A server's program, its arguments, its folder, its environment, and the address that answers once it has loaded.
+type ServerCommand = (PathBuf, Vec<OsString>, Option<PathBuf>, Vec<(String, OsString)>, &'static str);
 
 const READY: &str = ".ready";
 const SERVER: &str = "server.json";
@@ -1275,6 +1942,73 @@ fn splash_arguments(model: &str, revision: Option<&str>, port: u16) -> Vec<OsStr
     arguments
 }
 
+/// What Splash is told of the context and the KV cache: `--max-context` in tokens, `--kv-format` int8, bf16 or nvfp4.
+fn splash_settings(context: u64, kv: u8) -> Vec<OsString> {
+    let format = match kv {
+        16 => "bf16",
+        4 => "nvfp4",
+        _ => "int8",
+    };
+    ["--max-context".into(), context.to_string().into(), "--kv-format".into(), format.into()].into()
+}
+
+/// What `splash serve` is given for a GGUF the person brought: the file, an id of Umbratic's own in the form Splash
+/// takes (`umbratic/<id>`), the draft found for it, and the same loopback, offline start as the models it offers.
+fn splash_brought_arguments(file: &Path, id: &str, draft: Option<&Path>, port: u16, context: u64, kv: u8) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["-s", "-u", "install/launcher.py", "serve", "--model-dir"].iter().map(OsString::from).collect();
+    arguments.push(file.as_os_str().to_owned());
+    arguments.extend(["--model".into(), format!("{PROVIDER}/{id}").into()]);
+    if let Some(draft) = draft {
+        arguments.extend(["--draft-model".into(), draft.as_os_str().to_owned()]);
+    }
+    arguments.extend(["--language-only", "--host", "127.0.0.1", "--port"].iter().map(OsString::from));
+    arguments.push(port.to_string().into());
+    arguments.push("--offline".into());
+    arguments.extend(["--served-model-name".into(), id.into()]);
+    arguments.extend(splash_settings(context, kv));
+    arguments
+}
+
+/// What llama-server is given: the model's first file, its id, loopback, offline, the context, and the KV cache's
+/// type for K and V, f16, q8_0 or q4_0. A quantized V cache needs flash attention, which is named on then rather than
+/// left for llama.cpp to decide.
+fn llama_arguments(file: &Path, id: &str, port: u16, context: u64, kv: u8) -> Vec<OsString> {
+    let cache = match kv {
+        16 => "f16",
+        4 => "q4_0",
+        _ => "q8_0",
+    };
+    let mut arguments: Vec<OsString> = vec![
+        "-m".into(),
+        file.as_os_str().to_owned(),
+        "--alias".into(),
+        id.into(),
+        "--jinja".into(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string().into(),
+        "-c".into(),
+        context.to_string().into(),
+        "--cache-type-k".into(),
+        cache.into(),
+        "--cache-type-v".into(),
+        cache.into(),
+    ];
+    if kv != 16 {
+        arguments.extend(["--flash-attn".into(), "on".into()]);
+    }
+    arguments.push("--offline".into());
+    arguments
+}
+
+/// The context a server says it serves: Splash's `/status` says what this Mac's memory holds, llama.cpp's `/props`
+/// what it made.
+async fn served_context(port: u16, splash: bool) -> Option<u64> {
+    let (path, pointer) = if splash { ("/status", "/capabilities/max_context_tokens") } else { ("/props", "/default_generation_settings/n_ctx") };
+    get(port, path).await.and_then(|(_, body)| serde_json::from_str::<Value>(&body).ok()).and_then(|said| said.pointer(pointer)?.as_u64()).filter(|&tokens| tokens > 0)
+}
+
 /// Where Splash records how its start on `port` goes, under the HOME it runs with.
 fn splash_record(home: &Path, port: u16) -> PathBuf {
     home.join("Library/Application Support/Splash/runtime").join(format!("serve-{port}.json"))
@@ -1294,6 +2028,237 @@ fn splash_downloading(line: &str) -> Option<(String, u64)> {
     let (repo, rest) = rest.split_once(": ")?;
     let done: f64 = rest.split_whitespace().next()?.parse().ok()?;
     Some((repo.to_owned(), (done * GB as f64) as u64))
+}
+
+/// Files to take away unless what made them got to its end.
+struct Leftovers(Vec<PathBuf>);
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Clones a file where the file system can (APFS): at once, and taking no room until one of them changes.
+#[cfg(target_os = "macos")]
+fn clone_file(from: &Path, to: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(from), Ok(to)) = (std::ffi::CString::new(from.as_os_str().as_bytes()), std::ffi::CString::new(to.as_os_str().as_bytes())) else { return false };
+    // SAFETY: both are paths ended by a NUL; clonefile writes nothing of this process's.
+    unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_file(_from: &Path, _to: &Path) -> bool {
+    false
+}
+
+/// Copies a file, counting the bytes copied into `done`; stops, and takes its copy away, once `stop` is set.
+fn copy_counted(from: &Path, to: &Path, done: &std::sync::atomic::AtomicU64, stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let failed = |error: std::io::Error| format!("It could not be copied: {error}.");
+    let mut source = std::fs::File::open(from).map_err(failed)?;
+    let mut copy = std::fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(failed)?;
+    let mut buffer = vec![0u8; 8 << 20];
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(copy);
+            let _ = std::fs::remove_file(to);
+            return Err("Cancelled.".to_owned());
+        }
+        let read = source.read(&mut buffer).map_err(failed)?;
+        if read == 0 {
+            break;
+        }
+        copy.write_all(&buffer[..read]).map_err(failed)?;
+        done.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    copy.sync_all().map_err(failed)
+}
+
+/// Where Splash keeps what it prepares, under the HOME it runs with.
+fn splash_models_dir(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Splash/models")
+}
+
+/// The draft model Splash's refusal says it wants: "… run 'hf download incoai/Qwen3.6-35B-A3B-DFlash2' …".
+fn wanted_draft(message: &str) -> Option<String> {
+    let after = message.split("hf download ").nth(1)?;
+    let repo: String = after.trim_start_matches(['\'', '"']).chars().take_while(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '/' | '-' | '_' | '.')).collect();
+    (repo.split('/').count() == 2 && !repo.starts_with('/') && !repo.ends_with('/') && !repo.contains("..")).then_some(repo)
+}
+
+/// The memory of the largest graphics card `llama-server --list-devices` lists, in bytes; 0 without one. Its lines
+/// are llama.cpp's `"  %s: %s (%zu MiB, %zu MiB free)"`, of each device's name, description, and memory in all and
+/// free (`common/arg.cpp`). The processor and Apple's BLAS are no graphics card.
+pub fn graphics_memory(listing: &str) -> u64 {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.trim().split_once(": ")?;
+            let open = rest.rfind(" (")?;
+            let numbers = rest[open + 2..].strip_suffix(" MiB free)")?;
+            let (total, _free) = numbers.split_once(" MiB, ")?;
+            let total: u64 = total.trim().parse().ok()?;
+            let name = name.trim();
+            let not_graphics = name.is_empty() || name.eq_ignore_ascii_case("cpu") || name.eq_ignore_ascii_case("blas");
+            (!not_graphics && total > 0).then_some(total << 20)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Runs `llama-server --list-devices`, which loads its backends, lists them and ends; 0 if it says nothing in time.
+async fn list_devices(server: &Path, environment: &[(String, OsString)]) -> u64 {
+    let Ok(mut listing) = providers::start_process(server, &[OsString::from("--list-devices")], environment, server.parent(), Stdio::piped(), Stdio::null()) else {
+        return 0;
+    };
+    let mut out = String::new();
+    if let Some(mut stdout) = listing.child.stdout.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(30), (&mut stdout).take(1 << 16).read_to_string(&mut out)).await;
+    }
+    listing.stop(Duration::from_secs(2)).await;
+    graphics_memory(&out)
+}
+
+/// A split GGUF's part, "Model-00002-of-00003.gguf": its name before the part, its number and how many there are.
+fn split_part(name: &str) -> Option<(&str, u32, u32)> {
+    let stem = name.strip_suffix(".gguf").or_else(|| name.strip_suffix(".GGUF"))?;
+    let (rest, count) = stem.rsplit_once("-of-")?;
+    let (prefix, index) = rest.rsplit_once('-')?;
+    let digits = |text: &str| text.len() == 5 && text.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(index) || !digits(count) || prefix.is_empty() {
+        return None;
+    }
+    let (index, count) = (index.parse().ok()?, count.parse().ok()?);
+    (1..=count).contains(&index).then_some((prefix, index, count))
+}
+
+/// A model file of the models folder: a GGUF, but not a vision projector, and nothing hidden, which is Umbratic's.
+fn model_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".gguf") && !lower.starts_with('.') && !lower.starts_with("mmproj")
+}
+
+/// An id for a model from its file's name, safe in a path, a URL and Splash's `--model`: lower-case letters, digits,
+/// dots and dashes, none at either end, no two dashes or dots in a row, at most 64.
+pub fn id_from(name: &str) -> String {
+    let mut id = String::new();
+    for letter in name.chars().flat_map(char::to_lowercase) {
+        let kept = if letter.is_ascii_alphanumeric() { letter } else if letter == '.' { '.' } else { '-' };
+        let last = id.chars().last();
+        if matches!(kept, '-' | '.') && (last.is_none() || matches!(last, Some('-' | '.'))) {
+            continue;
+        }
+        id.push(kept);
+        if id.len() >= 64 {
+            break;
+        }
+    }
+    let id = id.trim_end_matches(['-', '.']).to_owned();
+    if id.is_empty() {
+        "model".to_owned()
+    } else {
+        id
+    }
+}
+
+/// `id`, or with "-2", "-3"… after it where `taken` has it.
+fn unique(id: String, taken: &[String]) -> String {
+    if !taken.contains(&id) {
+        return id;
+    }
+    (2..).map(|n| format!("{id}-{n}")).find(|candidate| !taken.contains(candidate)).unwrap_or(id)
+}
+
+fn stamp(path: &Path) -> (u64, Option<std::time::SystemTime>) {
+    std::fs::metadata(path).map(|metadata| (metadata.len(), metadata.modified().ok())).unwrap_or((0, None))
+}
+
+/// The models brought into `models`: its GGUF files, those of a split model taken together, in the order of their
+/// names. Their ids are their names' (`id_from`), with a number after one `taken` has, or another brought one has. A
+/// header is read only of a file that changed since `before` read it; what Splash said of one that did not change
+/// is kept.
+fn scan(models: &Path, taken: &[String], before: &[Brought]) -> Vec<Brought> {
+    let Ok(entries) = std::fs::read_dir(models) else { return Vec::new() };
+    let mut groups: std::collections::BTreeMap<String, (u32, Vec<(u32, PathBuf)>)> = Default::default();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !model_file(&name) || !entry.path().is_file() {
+            continue;
+        }
+        match split_part(&name) {
+            Some((prefix, index, count)) => {
+                let group = groups.entry(prefix.to_owned()).or_insert((count, Vec::new()));
+                group.0 = group.0.max(count);
+                group.1.push((index, entry.path()));
+            }
+            None => {
+                let stem = name[..name.len() - ".gguf".len()].to_owned();
+                groups.entry(stem).or_insert((1, Vec::new())).1.push((1, entry.path()));
+            }
+        }
+    }
+    let mut taken = taken.to_vec();
+    let mut brought = Vec::new();
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|(key, _)| key.to_lowercase());
+    for (key, (count, mut parts)) in groups {
+        parts.sort();
+        let files: Vec<PathBuf> = parts.iter().map(|(_, path)| path.clone()).collect();
+        let stamps: Vec<_> = files.iter().map(|path| stamp(path)).collect();
+        let size = stamps.iter().map(|(size, _)| size).sum();
+        let missing = (1..=count).find(|index| !parts.iter().any(|(part, _)| part == index));
+        let same = before.iter().find(|known| known.files == files && known.stamp == stamps);
+        let header = match (missing, same) {
+            (Some(index), _) => Err(format!("Part {index} of {count} is not in the models folder.")),
+            (None, Some(known)) => known.header.clone(),
+            (None, None) => gguf::read(&files[0]).and_then(|header| match header.split_count {
+                split if split as usize != files.len() => Err(format!("It is in {split} parts, and {} are in the models folder.", files.len())),
+                _ => Ok(header),
+            }),
+        };
+        // A vision projector is a part of a model, not one.
+        if header.as_ref().is_ok_and(|header| header.kind.as_deref() == Some("mmproj") || header.architecture == "clip") {
+            continue;
+        }
+        let id = unique(id_from(&key), &taken);
+        taken.push(id.clone());
+        let name = header.as_ref().ok().and_then(|header| header.name.clone()).filter(|name| !name.trim().is_empty()).unwrap_or(key);
+        brought.push(Brought { id, name, files, size, header, prepared: same.and_then(|known| known.prepared.clone()), stamp: stamps });
+    }
+    brought
+}
+
+impl Brought {
+    /// As an entry the engine runs: its weights are its files, its context what its header says.
+    fn entry(&self, engine: Option<LocalEngine>) -> Entry {
+        let header = self.header.as_ref().ok();
+        // Qwen4 35B A3B is the one family Splash keeps a 4-bit cache of, as Splash's own report of its families says.
+        let qwen4 = matches!(&self.prepared, Some(Prepared::Runs { family: Some(family), .. }) if family == "Qwen4-35B-A3B");
+        let drafts = match &self.prepared {
+            Some(Prepared::Runs { drafts, .. }) => *drafts,
+            _ => 0,
+        };
+        Entry {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            size: self.size,
+            memory: 0,
+            context: header.and_then(|header| header.context).filter(|&context| context > 0).unwrap_or(DEFAULT_CONTEXT),
+            output: 16_384,
+            weights: self.size + drafts,
+            kv_token: header.and_then(gguf::Header::kv_bytes_per_token).unwrap_or(UNKNOWN_KV),
+            four_bit: engine != Some(LocalEngine::Splash) || qwen4,
+            streams: false,
+            source: Source::Brought {
+                files: self.files.clone(),
+                detail: header.and_then(|header| header.quantization.clone().or_else(|| header.size_label.clone())),
+            },
+        }
+    }
 }
 
 /// The engine's llama-server: beside its libraries, at the top of its folder or one folder down.
@@ -1525,6 +2490,10 @@ mod tests {
             memory: 0,
             context: 4096,
             output: 1024,
+            weights: 0,
+            kv_token: 0,
+            four_bit: true,
+            streams: false,
             source: Source::Gguf { files: vec![file(sha256)] },
         };
         let catalog = Catalog { engine: LocalEngine::Llamacpp, release, models: vec![entry("good", sha(&model)), entry("bad", "0".repeat(64))] };
@@ -1614,6 +2583,10 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
             memory: 0,
             context: 4096,
             output: 1024,
+            weights: 0,
+            kv_token: 0,
+            four_bit: true,
+            streams: false,
             source: Source::Gguf { files: vec![File { url: String::new(), name: format!("{id}.gguf"), size: 1, sha256: String::new() }] },
         };
         for id in ["a", "b"] {
@@ -1712,6 +2685,10 @@ else:
             memory: 0,
             context: 4096,
             output: 1024,
+            weights: 0,
+            kv_token: 0,
+            four_bit: true,
+            streams: false,
             source: Source::Splash { model: "org/model:Q4".into(), revision: None },
         };
         let release = Release { name: "splash-1".into(), url: String::new(), size: 1, sha256: String::new() };
@@ -1863,6 +2840,10 @@ time.sleep(60)
             memory: 0,
             context: 4096,
             output: 1024,
+            weights: 0,
+            kv_token: 0,
+            four_bit: true,
+            streams: false,
             source: Source::Splash { model: format!("org/{id}:Q4"), revision: None },
         };
         let release = Release { name: "splash-1".into(), url: String::new(), size: 1, sha256: String::new() };
@@ -1931,6 +2912,10 @@ time.sleep(60)
             memory: 0,
             context: 4096,
             output: 1024,
+            weights: 0,
+            kv_token: 0,
+            four_bit: true,
+            streams: false,
             source: Source::Splash { model: "org/m:Q4".into(), revision: None },
         };
         let release = Release { name: "splash-1".into(), url: String::new(), size: 1, sha256: String::new() };
@@ -2023,5 +3008,337 @@ time.sleep(60)
         opencode.signed_in = false;
         list_ready(&mut opencode, vec![model("umbratic/m", true)]);
         assert!(!opencode.signed_in);
+    }
+
+    fn support(memory: u64, graphics: u64) -> LocalSupport {
+        LocalSupport { engine: None, supported: true, reason: None, memory, room: room(memory), graphics }
+    }
+
+    /// What a model needs: its weights, its cache for the context and bits chosen, and the margin; never less than
+    /// the share of its makers' figure a model gets. Splash's Qwen4 runs well on this 48 GB Mac, slowly (streamed)
+    /// on a 24 GB one, not at all on 16 GB.
+    #[test]
+    fn memory_follows_the_settings() {
+        assert_eq!(room(48 * GIB), 36 * GIB);
+        assert_eq!(room(36 * GIB), 24 * GIB);
+        assert_eq!(room(16 * GIB), 16 * GIB / 3 * 2);
+        let qwen4 = splash_models().into_iter().next().unwrap();
+        let at = |context, kv| needs(&qwen4, LocalEngine::Splash, context, kv);
+        let cache = |context: u64, share: f64| (QWEN4_KV as f64 * context as f64 * share) as u64;
+        assert_eq!(at(65_536, 8), qwen4.weights + cache(65_536, 34.0 / 64.0) + margin(LocalEngine::Splash));
+        assert_eq!(at(65_536, 16) - at(65_536, 8), cache(65_536, 1.0) - cache(65_536, 34.0 / 64.0));
+        assert!(at(131_072, 8) > at(65_536, 8) && at(65_536, 4) < at(65_536, 8));
+        assert_eq!(fit(&qwen4, LocalEngine::Splash, &support(48 * GIB, 0), at(65_536, 8)), LocalFit::Good);
+        assert_eq!(fit(&qwen4, LocalEngine::Splash, &support(24 * GIB, 0), at(65_536, 8)), LocalFit::Slow);
+        assert_eq!(fit(&qwen4, LocalEngine::Splash, &support(16 * GIB, 0), at(65_536, 8)), LocalFit::None);
+        // A million tokens of 16 bits do not fit this Mac, streamed or not.
+        assert_eq!(fit(&qwen4, LocalEngine::Splash, &support(24 * GIB, 0), at(1_048_576, 16)), LocalFit::None);
+        // The makers' figure is a floor: Qwen3.6 27B needs at least a 36 GB Mac's share.
+        let dense = splash_models().into_iter().nth(1).unwrap();
+        assert_eq!(needs(&dense, LocalEngine::Splash, 16_384, 8), 24 * GIB);
+        assert_eq!(fit(&dense, LocalEngine::Splash, &support(32 * GIB, 0), 24 * GIB), LocalFit::None);
+        // On Windows: the graphics card when it fits there, main memory slowly, else not at all.
+        let llama = llama_models().into_iter().nth(1).unwrap();
+        let needed = needs(&llama, LocalEngine::Llamacpp, 65_536, 8);
+        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(64 * GIB, needed + GIB), needed), LocalFit::Good);
+        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(64 * GIB, 12 * GIB), needed), LocalFit::Slow);
+        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(64 * GIB, 0), needed), LocalFit::Slow);
+        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(24 * GIB, 12 * GIB), needed), LocalFit::None);
+        // Memory that could not be told stops nothing.
+        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(0, 0), needed), LocalFit::Good);
+    }
+
+    /// The context is 64K unless chosen, one of those offered and never more than the model takes; the cache 8 bits
+    /// unless chosen, and 4 only where the engine keeps that for the model.
+    #[test]
+    fn settings_are_chosen_within_what_the_model_takes() {
+        let qwen4 = splash_models().into_iter().next().unwrap();
+        let dense = splash_models().into_iter().nth(1).unwrap();
+        let set = |context: Option<u64>, kv: Option<u8>| LocalModelSettings { context, kv };
+        assert_eq!(chosen(&qwen4, None), (65_536, 8));
+        assert_eq!(chosen(&qwen4, Some(&set(Some(131_072), Some(4)))), (131_072, 4));
+        assert_eq!(chosen(&dense, Some(&set(Some(1_048_576), Some(4)))), (262_144, 8));
+        assert_eq!(chosen(&dense, Some(&set(Some(100_000), Some(16)))), (65_536, 16));
+        assert_eq!(contexts(262_144), [16_384, 32_768, 65_536, 131_072, 262_144]);
+        assert_eq!(contexts(1_048_576).last(), Some(&1_048_576));
+        assert_eq!(contexts(8192), [8192]);
+        let small = Entry { context: 32_768, ..dense.clone() };
+        assert_eq!(chosen(&small, None), (32_768, 8));
+        assert_eq!(kvs(&qwen4), [4, 8, 16]);
+        assert_eq!(kvs(&dense), [8, 16]);
+        assert!(llama_models().iter().all(|entry| kvs(entry) == [4, 8, 16]));
+    }
+
+    /// Settings keep each model's choices by its id, and refuse what no model takes.
+    #[test]
+    fn model_settings_round_trip() {
+        let mut settings = crate::model::Settings::default();
+        settings.local_models.insert("qwen4-35b-a3b".into(), LocalModelSettings { context: Some(131_072), kv: Some(16) });
+        settings.local_models.insert("mine".into(), LocalModelSettings { context: None, kv: Some(4) });
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains(r#""localModels":{"mine":{"context":null,"kv":4},"qwen4-35b-a3b":{"context":131072,"kv":16}}"#), "{text}");
+        let back: crate::model::Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, settings);
+        assert!(back.check().is_ok());
+        // Settings kept before there were any.
+        let old: crate::model::Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(old.local_models.is_empty());
+        for wrong in [LocalModelSettings { context: Some(10), kv: None }, LocalModelSettings { context: None, kv: Some(2) }] {
+            let mut bad = settings.clone();
+            bad.local_models.insert("x".into(), wrong);
+            assert_eq!(bad.check().unwrap_err(), "Those model settings cannot be kept.");
+        }
+    }
+
+    fn words(arguments: &[OsString]) -> String {
+        arguments.iter().map(|argument| argument.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// What each engine is started with for each setting.
+    #[test]
+    fn command_lines_carry_the_settings() {
+        assert_eq!(words(&splash_settings(65_536, 8)), "--max-context 65536 --kv-format int8");
+        assert_eq!(words(&splash_settings(131_072, 16)), "--max-context 131072 --kv-format bf16");
+        assert_eq!(words(&splash_settings(16_384, 4)), "--max-context 16384 --kv-format nvfp4");
+        assert_eq!(
+            words(&splash_brought_arguments(Path::new("/m/Q.gguf"), "q", Some(Path::new("/d")), 7, 32_768, 8)),
+            "-s -u install/launcher.py serve --model-dir /m/Q.gguf --model umbratic/q --draft-model /d --language-only --host 127.0.0.1 --port 7 --offline --served-model-name q --max-context 32768 --kv-format int8"
+        );
+        assert_eq!(
+            words(&llama_arguments(Path::new("/m/Q-00001-of-00002.gguf"), "q", 7, 65_536, 8)),
+            "-m /m/Q-00001-of-00002.gguf --alias q --jinja --host 127.0.0.1 --port 7 -c 65536 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --offline"
+        );
+        assert!(words(&llama_arguments(Path::new("/m/Q.gguf"), "q", 7, 16_384, 4)).contains("-c 16384 --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on"));
+        let wide = words(&llama_arguments(Path::new("/m/Q.gguf"), "q", 7, 131_072, 16));
+        assert!(wide.contains("-c 131072 --cache-type-k f16 --cache-type-v f16 --offline") && !wide.contains("flash-attn"));
+    }
+
+    /// `llama-server --list-devices` as this Mac's build prints it, and as the Windows Vulkan build prints it (the
+    /// same line of llama.cpp's, untested on Windows): the largest graphics card, never the processor or BLAS.
+    #[test]
+    fn graphics_cards_are_read_from_the_device_listing() {
+        let mac = "Available devices:\n  MTL0: Apple M5 Max (36864 MiB, 36863 MiB free)\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n";
+        assert_eq!(graphics_memory(mac), 36_864 << 20);
+        let windows = "load_backend: loaded Vulkan backend from C:\\x\\ggml-vulkan.dll\nAvailable devices:\n  Vulkan0: AMD Radeon(TM) Graphics (2048 MiB, 1900 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4070 (12282 MiB, 11520 MiB free)\n";
+        assert_eq!(graphics_memory(windows), 12_282 << 20);
+        assert_eq!(graphics_memory("Available devices:\n  :  (0 MiB, 0 MiB free)\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n"), 0);
+        assert_eq!(graphics_memory("CPU: x (64000 MiB, 1 MiB free)\ngarbage (12 MiB"), 0);
+    }
+
+    #[test]
+    fn splash_says_which_draft_it_wants() {
+        let said = "cannot resolve incoai/Qwen3.6-35B-A3B-DFlash2: HF_HUB_OFFLINE is set; the Hub cache records no commit for the default branch; run 'hf download incoai/Qwen3.6-35B-A3B-DFlash2' (hf comes with 'pip install -U huggingface_hub'), or pass a local Qwen3.6-35B-A3B DFlash2 draft directory";
+        assert_eq!(wanted_draft(said).as_deref(), Some("incoai/Qwen3.6-35B-A3B-DFlash2"));
+        assert_eq!(wanted_draft("it is not a GGUF file"), None);
+        assert_eq!(wanted_draft("run 'hf download ../etc'"), None);
+    }
+
+    #[test]
+    fn ids_and_parts_come_from_file_names() {
+        assert_eq!(id_from("Qwen3.5-9B-Q4_K_M"), "qwen3.5-9b-q4-k-m");
+        assert_eq!(id_from("..My  Model!!.v2.."), "my-model-.v2".replace("-.", "-"));
+        assert_eq!(id_from("…"), "model");
+        assert_eq!(id_from(&"a".repeat(200)).len(), 64);
+        assert!(!id_from("a--b..c").contains("--") && !id_from("a--b..c").contains(".."));
+        assert_eq!(split_part("Big-UD-Q4-00002-of-00003.gguf"), Some(("Big-UD-Q4", 2, 3)));
+        assert_eq!(split_part("Big-00004-of-00003.gguf"), None);
+        assert_eq!(split_part("Big-2-of-3.gguf"), None);
+        assert_eq!(unique("a".into(), &["a".into(), "a-2".into()]), "a-3");
+    }
+
+    fn gguf_bytes(name: &str) -> Vec<u8> {
+        gguf::tests::qwen().text("general.name", name).bytes()
+    }
+
+    /// The models folder as the person left it: one file, a split model whole and one missing a part, a vision
+    /// projector, a file that is no model, and a name a model Umbratic offers has. Each is listed once, with an id of
+    /// its own, and a header read only again when its file changed.
+    #[test]
+    fn the_models_folder_is_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path();
+        std::fs::write(models.join("Qwen3.5-9B-Q4_K_M.gguf"), gguf_bytes("Qwen3.5-9B")).unwrap();
+        let mut first = gguf::tests::qwen().number("split.count", 2).bytes();
+        first.extend([0u8; 64]);
+        std::fs::write(models.join("Big-00001-of-00002.gguf"), &first).unwrap();
+        std::fs::write(models.join("Big-00002-of-00002.gguf"), [0u8; 64]).unwrap();
+        std::fs::write(models.join("Half-00002-of-00002.gguf"), [0u8; 64]).unwrap();
+        std::fs::write(models.join("mmproj-BF16.gguf"), b"GGUF").unwrap();
+        std::fs::write(models.join("notes.gguf"), b"hello").unwrap();
+        std::fs::write(models.join("qwen4-35b-a3b.gguf"), gguf_bytes("Mine")).unwrap();
+        std::fs::write(models.join(".hidden.gguf.part"), b"x").unwrap();
+        std::fs::create_dir(models.join("qwen3.6-27b")).unwrap();
+        let taken = vec!["qwen4-35b-a3b".to_owned(), "qwen3.6-27b".to_owned()];
+        let found = scan(models, &taken, &[]);
+        let listed: Vec<(&str, &str, usize, bool)> =
+            found.iter().map(|brought| (brought.id.as_str(), brought.name.as_str(), brought.files.len(), brought.header.is_ok())).collect();
+        assert_eq!(
+            listed,
+            [
+                ("big", "Qwen3.5-9B", 2, true),
+                ("half", "Half", 1, false),
+                ("notes", "notes", 1, false),
+                ("qwen3.5-9b-q4-k-m", "Qwen3.5-9B", 1, true),
+                ("qwen4-35b-a3b-2", "Mine", 1, true),
+            ]
+        );
+        assert_eq!(found[1].header.as_ref().unwrap_err(), "Part 1 of 2 is not in the models folder.");
+        assert!(found[2].header.as_ref().unwrap_err().starts_with("It is not a model"));
+        assert_eq!(found[0].size, first.len() as u64 + 64);
+        // What Splash said is kept while the files stay as they were.
+        let mut before = found.clone();
+        before[3].prepared = Some(Prepared::Runs { draft: None, family: Some("Qwen3.6-35B-A3B".into()), drafts: 0 });
+        let again = scan(models, &taken, &before);
+        assert_eq!(again[3].prepared, before[3].prepared);
+        assert!(again[3].entry(Some(LocalEngine::Splash)).kv_token > 0 && !again[3].entry(Some(LocalEngine::Splash)).four_bit);
+        std::fs::write(models.join("Qwen3.5-9B-Q4_K_M.gguf"), gguf_bytes("Renamed inside")).unwrap();
+        let changed = scan(models, &taken, &before);
+        assert_eq!((changed[3].name.as_str(), &changed[3].prepared), ("Renamed inside", &None));
+    }
+
+    fn catalog_of(dir: &Path, engine: LocalEngine) -> (PathBuf, Catalog) {
+        let root = dir.join("local");
+        let name = if engine == LocalEngine::Splash { "splash-1" } else { "llama-b1" };
+        let release = Release { name: name.into(), url: String::new(), size: 1, sha256: String::new() };
+        (root, Catalog { engine, release, models: Vec::new() })
+    }
+
+    /// A session OpenCode keeps in the data folder is known; one it never had, or with no store at all, is not; a
+    /// store laid out in a way not known is taken to have it.
+    #[test]
+    fn opencode_sessions_are_looked_for_where_turns_keep_them() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!opencode_keeps(dir.path(), "ses_a"));
+        let folder = dir.path().join("opencode/data/opencode");
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = rusqlite::Connection::open(folder.join("opencode.db")).unwrap();
+        db.execute_batch("CREATE TABLE other (id TEXT)").unwrap();
+        assert!(opencode_keeps(dir.path(), "ses_a"));
+        db.execute_batch("CREATE TABLE session_v2 (id TEXT PRIMARY KEY); INSERT INTO session_v2 VALUES ('ses_a')").unwrap();
+        assert!(opencode_keeps(dir.path(), "ses_a"));
+        assert!(!opencode_keeps(dir.path(), "ses_b"));
+    }
+
+    /// A file brought in from another folder: refused at once when it is no model, else copied (or cloned) into
+    /// the models folder as a hidden part told as it goes, listed and ready once whole, and deleted with its file.
+    #[tokio::test]
+    async fn import_scan_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, catalog) = catalog_of(dir.path(), LocalEngine::Llamacpp);
+        std::fs::create_dir_all(root.join("engines/llama-b1")).unwrap();
+        std::fs::write(root.join("engines/llama-b1").join(READY), b"").unwrap();
+        let local = Local::new(root.clone(), Some(catalog));
+        let elsewhere = dir.path().join("Downloads");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        std::fs::write(elsewhere.join("notes.txt"), b"x").unwrap();
+        assert!(local.import(&elsewhere.join("notes.txt")).unwrap_err().contains(".gguf"));
+        std::fs::write(elsewhere.join("fake.gguf"), b"not a model at all").unwrap();
+        assert_eq!(local.import(&elsewhere.join("fake.gguf")).unwrap_err(), "It is not a model: it is not a GGUF file.");
+        std::fs::write(elsewhere.join("Two-00001-of-00002.gguf"), gguf_bytes("Two")).unwrap();
+        assert_eq!(local.import(&elsewhere.join("Two-00001-of-00002.gguf")).unwrap_err(), "Part 2 of 2 is not beside it.");
+
+        let mut model = gguf_bytes("Qwen3.5-9B");
+        model.extend(vec![7u8; 24 << 20]);
+        std::fs::write(elsewhere.join("Qwen3.5-9B-Q4_K_M.gguf"), &model).unwrap();
+        let id = local.import(&elsewhere.join("Qwen3.5-9B-Q4_K_M.gguf")).unwrap();
+        assert_eq!(id, "qwen3.5-9b-q4-k-m");
+        let row = state(&local, &id);
+        assert_eq!((row.state, row.step, row.imported, row.name.as_str()), (LocalState::Downloading, Some(LocalStep::Importing), true, "Qwen3.5-9B"));
+        until("the import", || state(&local, &id).state != LocalState::Downloading).await;
+        let row = state(&local, &id);
+        assert_eq!((row.state, row.error.clone(), row.size), (LocalState::Ready, None, model.len() as u64));
+        assert_eq!(row.detail.as_deref(), Some("Q4_K_M"));
+        assert_eq!((row.context, row.max_context, row.kv, row.kvs.clone()), (65_536, 262_144, 8, vec![4, 8, 16]));
+        assert_eq!(std::fs::read(root.join("models/Qwen3.5-9B-Q4_K_M.gguf")).unwrap(), model);
+        assert!(std::fs::read_dir(root.join("models")).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().ends_with(".part")));
+        assert!(local.ready_models().iter().any(|model| model.id == format!("umbratic/{id}") && model.local && model.context_window == Some(65_536)));
+        // The same file again is refused.
+        assert!(local.import(&elsewhere.join("Qwen3.5-9B-Q4_K_M.gguf")).unwrap_err().contains("already"));
+
+        // A file put there by hand is found when the folder is looked at again.
+        std::fs::write(root.join("models/byhand.gguf"), gguf_bytes("By hand")).unwrap();
+        assert!(local.list().models.iter().all(|model| model.id != "byhand"));
+        local.rescan();
+        assert_eq!(state(&local, "byhand").state, LocalState::Ready);
+
+        local.remove(&id).await.unwrap();
+        assert!(!root.join("models/Qwen3.5-9B-Q4_K_M.gguf").exists() && elsewhere.join("Qwen3.5-9B-Q4_K_M.gguf").exists());
+        assert!(local.list().models.iter().all(|model| model.id != id));
+    }
+
+    /// A copy is cancelled part way: nothing of it stays in the models folder.
+    #[tokio::test]
+    async fn a_cancelled_copy_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("local");
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        let local = Local::new(root.clone(), None);
+        let from = dir.path().join("big.gguf");
+        std::fs::write(&from, vec![1u8; 64 << 20]).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let part = root.join("models/.big.gguf.part");
+        assert_eq!(copy_counted(&from, &part, &done, &stop), Err("Cancelled.".to_owned()));
+        assert!(!part.exists());
+        stop.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(copy_counted(&from, &part, &done, &stop), Ok(()));
+        assert_eq!(done.load(std::sync::atomic::Ordering::Relaxed), 64 << 20);
+        drop(local);
+    }
+
+    /// A change of settings starts the server again before the next turn, never under one: a turn while another runs
+    /// with the old settings waits for it.
+    #[tokio::test]
+    async fn a_settings_change_restarts_the_server_between_turns() {
+        if !Path::new("/usr/bin/python3").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("local");
+        let engine = root.join("engines/llama-b1");
+        script(&engine.join("llama-server"), FAKE_SERVER);
+        std::fs::write(engine.join(READY), b"").unwrap();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(root.join("models/Mine.gguf"), gguf_bytes("Mine")).unwrap();
+        let release = Release { name: "llama-b1".into(), url: String::new(), size: 1, sha256: String::new() };
+        let local = Local::new(root.clone(), Some(Catalog { engine: LocalEngine::Llamacpp, release, models: Vec::new() }));
+        let log = engine.join("started.log");
+        let args = |run: usize| -> String {
+            started(&log)[run]["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ")
+        };
+
+        let first = local.lease("mine", |_: &str| {}).await.unwrap();
+        assert!(args(0).contains("-c 65536 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on"), "{}", args(0));
+        assert_eq!(first.context, 65_536);
+
+        let mut chosen = std::collections::BTreeMap::new();
+        chosen.insert("mine".to_owned(), LocalModelSettings { context: Some(131_072), kv: Some(16) });
+        assert!(local.configure(&chosen));
+        assert!(!local.configure(&chosen));
+        assert_eq!(state(&local, "mine").context, 131_072);
+        let waiting = local.clone();
+        let next = tokio::spawn(async move {
+            let mut notes = Vec::new();
+            let lease = waiting.lease("mine", |note: &str| notes.push(note.to_owned())).await.unwrap();
+            (notes, lease)
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!next.is_finished(), "the turn with the old settings still runs");
+        assert_eq!(started(&log).len(), 1);
+        drop(first);
+        let (notes, lease) = next.await.unwrap();
+        assert_eq!(notes, ["Waiting for the model", "Loading the model"]);
+        assert_eq!(started(&log).len(), 2);
+        assert!(args(1).contains("-c 131072 --cache-type-k f16 --cache-type-v f16 --offline"), "{}", args(1));
+        assert_eq!(lease.context, 131_072);
+        let pid = started(&log)[0]["pid"].as_u64().unwrap() as u32;
+        assert!(!alive(pid), "the server with the old settings stopped");
+        drop(lease);
+        // The same settings share the server.
+        let again = local.lease("mine", |_: &str| {}).await.unwrap();
+        assert_eq!(started(&log).len(), 2);
+        drop(again);
+        local.remove("mine").await.unwrap();
     }
 }

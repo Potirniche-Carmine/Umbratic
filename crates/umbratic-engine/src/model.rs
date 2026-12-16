@@ -89,6 +89,21 @@ pub enum LocalStep {
     Model,
     /// Checking what was fetched against its checksum, unpacking it, or setting the model up.
     Checking,
+    /// Bringing a GGUF file the person chose into the models folder.
+    Importing,
+}
+
+/// Whether this computer runs a model with the settings chosen for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalFit {
+    /// All of it fits where it runs fast: this Mac's memory, or the graphics card's.
+    Good,
+    /// It runs, slowly: on Windows from main memory, not the graphics card's; on a Mac with Splash streaming what
+    /// does not fit from the disk.
+    Slow,
+    /// This computer has too little memory for it.
+    None,
 }
 
 /// Whether this computer can run local models at all.
@@ -102,6 +117,12 @@ pub struct LocalSupport {
     pub reason: Option<String>,
     /// The memory of this computer, in bytes. 0 when it could not be told.
     pub memory: u64,
+    /// What of it a model may take: on a Mac what Metal lets the graphics use (two thirds of up to 36 GB, three
+    /// quarters of more), the rest being the system's; on Windows the same share of main memory.
+    pub room: u64,
+    /// The memory of the graphics card llama.cpp runs on, in bytes: 0 without one, or until the engine is here to
+    /// list them.
+    pub graphics: u64,
 }
 
 /// One model this computer can run, as offered: the same few on every computer, each served by its engine.
@@ -114,14 +135,25 @@ pub struct LocalModel {
     pub name: String,
     /// Its id among OpenCode's models, which a seat or a direct message names: "umbratic/qwen4-35b-a3b".
     pub model: String,
-    /// What it downloads, in bytes: its files, and for Splash its draft model, but not the engine.
+    /// What it downloads, in bytes: its files, and for Splash its draft model, but not the engine. For a model the
+    /// person brought, its files.
     pub size: u64,
-    /// The memory a computer needs for it, in bytes.
-    pub memory: u64,
-    /// Whether this computer has that memory.
-    pub fits: bool,
-    /// The context it is given, in tokens, and the most it writes in one answer.
+    /// A file the person brought into the models folder, not one Umbratic offers.
+    pub imported: bool,
+    /// What its file says of it, beside its size: "Q4_K_M".
+    pub detail: Option<String>,
+    /// The memory it needs with its settings, in bytes, and whether this computer has it. A download is refused
+    /// when it does not fit.
+    pub needs: u64,
+    pub fit: LocalFit,
+    /// The context it is given, in tokens (`LocalModelSettings`), the most it takes, and the lengths offered.
     pub context: u64,
+    pub max_context: u64,
+    pub contexts: Vec<u64>,
+    /// The bits each entry of its KV cache takes, and the ones its engine offers for it.
+    pub kv: u8,
+    pub kvs: Vec<u8>,
+    /// The most it writes in one answer.
     pub output: u64,
     pub state: LocalState,
     /// Bytes on this computer, of `total`: while downloading, the engine's and the model's together; otherwise what a
@@ -139,6 +171,8 @@ pub struct LocalModel {
 #[serde(rename_all = "camelCase")]
 pub struct LocalModels {
     pub support: LocalSupport,
+    /// The folder all of them are in: those Umbratic downloads, and the GGUF files the person brings.
+    pub folder: String,
     /// Whether the engine is on this computer already; until it is, the first download fetches it first.
     pub engine_ready: bool,
     /// What the engine downloads, in bytes.
@@ -656,12 +690,25 @@ pub struct Settings {
     /// Agents on local models may use the internet. Without it their sandbox lets them reach only their model and
     /// Umbratic's tools (`sandbox.rs`).
     pub local_internet: bool,
+    /// How each local model runs, by its id: what is not set is its default.
+    pub local_models: BTreeMap<String, LocalModelSettings>,
+}
+
+/// How a local model runs, set in Settings › Local models. A change applies the next time it starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalModelSettings {
+    /// The context it is given, in tokens: 64K when not set, or the model's own when that is less.
+    pub context: Option<u64>,
+    /// The bits each entry of its KV cache takes, 4, 8 or 16: 8 when not set.
+    pub kv: Option<u8>,
 }
 
 impl Settings {
     const MOST_SHORTCUTS: usize = 64;
     const MOST_EFFORTS: usize = 256;
     const MOST_DM_MODELS: usize = 64;
+    const MOST_LOCAL_MODELS: usize = 256;
     const LONGEST_MODEL: usize = 160;
     const LONGEST_CHORD: usize = 40;
     const LONGEST_NAME: usize = 80;
@@ -705,6 +752,15 @@ impl Settings {
         {
             return Err("Those models cannot be kept.".to_owned());
         }
+        if self.local_models.len() > Self::MOST_LOCAL_MODELS
+            || !self.local_models.iter().all(|(id, chosen)| {
+                named(id, Self::LONGEST_MODEL)
+                    && chosen.context.is_none_or(|context| (1024..=1_048_576).contains(&context))
+                    && chosen.kv.is_none_or(|kv| matches!(kv, 4 | 8 | 16))
+            })
+        {
+            return Err("Those model settings cannot be kept.".to_owned());
+        }
         if self.copy_ignored.len() > 32
             || self.copy_ignored.iter().any(|entry| {
                 entry.trim().is_empty()
@@ -738,6 +794,7 @@ impl Default for Settings {
             efforts: BTreeMap::new(),
             dm_models: Vec::new(),
             local_internet: false,
+            local_models: BTreeMap::new(),
         }
     }
 }

@@ -39,9 +39,14 @@ export type LocalEngine = 'splash' | 'llamacpp';
  */
 export type LocalState = 'absent' | 'downloading' | 'ready' | 'failed';
 
-/** What a download is doing now: fetching the engine (once, for all models), the model's files, or checking and
- * setting up what it fetched. */
-export type LocalStep = 'engine' | 'model' | 'checking';
+/** What a download is doing now: fetching the engine (once, for all models), the model's files, checking and
+ * setting up what it fetched, or bringing a GGUF file the person chose into the models folder. */
+export type LocalStep = 'engine' | 'model' | 'checking' | 'importing';
+
+/** Whether this computer runs a model with its settings: `good` all of it where it runs fast (a Mac's memory, or the
+ * graphics card's); `slow` it runs, on Windows from main memory, on a Mac with Splash streaming what does not fit from
+ * the disk; `none` too little memory. */
+export type LocalFit = 'good' | 'slow' | 'none';
 
 /** Whether this computer can run local models at all, and if not why, in words for the person. */
 export type LocalSupport = {
@@ -52,6 +57,11 @@ export type LocalSupport = {
   reason: string | null;
   /** This computer's memory, in bytes; 0 when it could not be told. */
   memory: number;
+  /** What of it a model may take: on a Mac what Metal lets the graphics use (two thirds of up to 36 GB, three
+   * quarters of more); on Windows the same share of main memory. */
+  room: number;
+  /** The memory of the graphics card llama.cpp runs on, in bytes: 0 without one, or until the engine is here. */
+  graphics: number;
 };
 
 /** One model this computer can run: the same few on every computer, each served by its engine. */
@@ -62,13 +72,25 @@ export type LocalModel = {
   name: string;
   /** Its id among OpenCode's models, which a seat or a direct message names: "umbratic/qwen4-35b-a3b". */
   model: string;
-  /** What it downloads, in bytes: its files, and for Splash its draft model, but not the engine. */
+  /** What it downloads, in bytes: its files, and for Splash its draft model, but not the engine. For a model the
+   * person brought, its files. */
   size: number;
-  /** The memory a computer needs for it, in bytes, and whether this one has it. A download is refused without. */
-  memory: number;
-  fits: boolean;
-  /** The context it is given, in tokens, and the most it writes in one answer. */
+  /** A file the person brought into the models folder, not one Umbratic offers. */
+  imported: boolean;
+  /** What its file says of it, beside its size: "Q4_K_M". */
+  detail: string | null;
+  /** The memory it needs with its settings, in bytes, and whether this computer has it. A download is refused when
+   * it does not fit. */
+  needs: number;
+  fit: LocalFit;
+  /** The context it is given, in tokens, the most it takes, and the lengths offered. */
   context: number;
+  maxContext: number;
+  contexts: number[];
+  /** The bits each entry of its KV cache takes, and those its engine offers for it. */
+  kv: number;
+  kvs: number[];
+  /** The most it writes in one answer. */
   output: number;
   state: LocalState;
   /** Bytes of `total` on this computer: while downloading, the engine's and the model's together. */
@@ -83,6 +105,8 @@ export type LocalModel = {
 /** The local models and whether this computer can run them. The `local` event sends it whenever it changes. */
 export type LocalModels = {
   support: LocalSupport;
+  /** The folder all of them are in: those Umbratic downloads, and the GGUF files the person brings. */
+  folder: string;
   /** Whether the engine is on this computer already; until it is, the first download fetches it first. */
   engineReady: boolean;
   /** What the engine downloads, in bytes. */
@@ -448,6 +472,16 @@ export type Settings = {
   dmModels: Seat[];
   /** Agents on local models may use the internet. Without it their sandbox (macOS only) lets them reach only their model and Umbratic's tools. */
   localInternet: boolean;
+  /** How each local model runs, by its id: what is not set is its default. */
+  localModels: Record<string, LocalModelSettings>;
+};
+
+/** How a local model runs, set in Settings › Local models. A change applies the next time it starts. */
+export type LocalModelSettings = {
+  /** The context it is given, in tokens: 64K when not set, or the model's own when that is less. */
+  context?: number | null;
+  /** The bits each entry of its KV cache takes, 4, 8 or 16: 8 when not set. */
+  kv?: number | null;
 };
 
 export type Snapshot = {
@@ -679,15 +713,20 @@ export type Methods = {
   'providers.limits': {params: {provider: ProviderId}; result: null};
   /** Stops what the engine is doing with a CLI: an install, an update, a sign-in or a sign-out. */
   'providers.cancel': {params: {provider: ProviderId}; result: null};
-  /** The local models and where each stands. */
+  /** The local models and where each stands. The models folder is looked at again: a GGUF put there is listed. */
   'local.list': {params: {}; result: LocalModels};
+  /** Brings a GGUF file into the models folder, with the other parts of a split one beside it: a clone on the same
+   * APFS volume, else a copy that arrives as `local` events and `local.cancel` stops. Refused at once for a file that
+   * is no model. */
+  'local.import': {params: {path: string}; result: LocalModels};
   /** Downloads a model, and the engine first if it is not here yet; the only time local models use the network. How
    * it goes arrives as `local` events. Refused on a computer that cannot run it. Goes on from what an earlier
    * download left. */
   'local.download': {params: {id: string}; result: LocalModels};
   /** Stops a download. What it fetched stays, and the next download goes on from it. */
   'local.cancel': {params: {id: string}; result: LocalModels};
-  /** Removes a model from this computer, stopping its download or its server. Refused while a turn uses it. */
+  /** Removes a model from this computer, stopping its download or its server; one brought, with its file. Refused
+   * while a turn uses it. */
   'local.remove': {params: {id: string}; result: LocalModels};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts

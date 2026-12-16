@@ -6,6 +6,7 @@ pub mod auto;
 pub mod automations;
 pub mod engine;
 pub mod finder;
+pub mod gguf;
 pub mod handoff;
 pub mod link;
 pub mod local;

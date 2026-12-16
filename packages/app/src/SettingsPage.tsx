@@ -12,18 +12,19 @@ import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
 import type {BrowserSettings, BrowserState, Extensions, FileView, Provider, ProviderId, Seat, Settings, Theme} from './protocol';
-import {ProviderPage, type ExtensionActions, type LocalActions} from './ProviderPage';
+import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
+import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {anyBrowser, browserChoices, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 import {UpdateSettings} from './UpdateSettings';
 
-export type SettingsSection = 'general' | 'dms' | 'connections' | 'keyboard' | 'updates' | 'about';
+export type SettingsSection = 'general' | 'dms' | 'connections' | 'local' | 'keyboard' | 'updates' | 'about';
 
 const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
   {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'connections', label: 'Connections'},
-  {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
+  {id: 'local', label: 'Local models'}, {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
 ];
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
@@ -51,7 +52,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   /** What Connections does with the CLIs. Its refresh ends when the engine has looked. */
   providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
   extensions: ExtensionActions;
-  /** The models that run on this computer, on OpenCode's page. */
+  /** The models that run on this computer, in Local models. */
   local?: LocalActions;
   extensionsByProvider?: Partial<Record<ProviderId, Extensions>>;
   onAskLimits: (id: ProviderId) => void;
@@ -209,8 +210,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   } else if (section === 'dms') {
     body = <DirectMessages settings={settings} providers={providerList} onSet={onSet} />;
   } else if (opened) {
-    body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions} local={local}
-      localInternet={settings.localInternet} onLocalInternet={localInternet => onSet({localInternet})}
+    body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
       browserEnabled={settings.browser[opened.id]} onToggleBrowser={on => setBrowser({...settings.browser, [opened.id]: on})}
       onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />;
   } else if (section === 'connections') {
@@ -221,6 +221,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <RefreshButton onRefresh={() => providers.onRefresh(true)} accessibilityLabel="Refresh coding agents and their updates" style={styles.look} />
       </View>
     </>;
+  } else if (section === 'local') {
+    body = local ? <LocalModelsPage actions={local} internet={settings.localInternet} onInternet={localInternet => onSet({localInternet})}
+      chosen={settings.localModels} onChoose={localModels => onSet({localModels})} onError={setRefused} /> : null;
   } else if (section === 'keyboard') {
     body = <Keyboard settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} />;
   } else if (section === 'updates') {
@@ -273,7 +276,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
             <Icon name="chevronRight" color={colors.muted} size={18} stroke={2} />
             <Text accessibilityRole="header" numberOfLines={1} style={[styles.title, styles.here]}>{opened.name}</Text>
           </View> : <Text accessibilityRole="header" style={styles.title}>{title}</Text>}
-          {!!(error ?? (section === 'general' && generalError) ?? (opened && refused)) && (
+          {!!(error ?? (section === 'general' && generalError) ?? ((opened || section === 'local') && refused)) && (
             <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>
               {error ?? (section === 'general' ? generalError : null) ?? refused}
             </Text>

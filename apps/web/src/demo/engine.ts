@@ -6,7 +6,7 @@ import type {Activity, Agent, Automation, Browser, BrowserState, Channel, Events
 import {baseName, rank} from '../../../../packages/app/src/lookup';
 import {question} from '../../../../packages/app/src/runs';
 import {beats, followUp, type Beat, type Changes, type Script} from './script';
-import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, LOCAL, place, PROVIDERS, receipt, type Start, weeklyUpdate} from './world';
+import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, KV_TOKEN, LOCAL, place, PROVIDERS, receipt, type Start, weeklyUpdate} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -92,7 +92,7 @@ export class Engine {
   private draftImages: Record<string, ImageAttachment[]> = {};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
     panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
-    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, ...shown};
+    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {}, ...shown};
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
   private browsers: Browser[] = ['chrome'];
   private chromium: Pick<BrowserState, 'downloaded' | 'download'> = {downloaded: false, download: {progress: null, error: null}};
@@ -550,7 +550,7 @@ export class Engine {
   private downloadLocal(id: string) {
     const model = this.local.models.find(item => item.id === id);
     if (!model || model.state === 'ready' || this.downloads.has(id)) return;
-    if (!model.fits) throw new Error(`${model.name} needs ${Math.round(model.memory / 2 ** 30)} GB of memory; this computer has ${Math.round(this.local.support.memory / 2 ** 30)} GB.`);
+    if (model.fit === 'none') throw new Error(`${model.name} needs ${Math.ceil(model.needs / 2 ** 30)} GB of memory; this computer has ${Math.floor(this.local.support.room / 2 ** 30)} GB for models.`);
     Object.assign(model, {state: 'downloading', step: 'model', error: null, total: model.size});
     this.downloads.set(id, setInterval(() => {
       model.done = Math.min(model.total, model.done + Math.round(model.total * 0.04));
@@ -563,6 +563,45 @@ export class Engine {
       }
       this.emit('local', structuredClone(this.local));
     }, 500));
+  }
+
+  /** A GGUF brought in: listed at once, copied in a few half seconds. A file that does not end in .gguf is refused. */
+  private importLocal(path: string) {
+    const name = path.split('/').pop() ?? path;
+    if (!name.toLowerCase().endsWith('.gguf')) throw new Error("Choose a model's GGUF file: its name ends in .gguf.");
+    const stem = name.slice(0, -'.gguf'.length);
+    const id = stem.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '') || 'model';
+    if (this.local.models.some(item => item.id === id)) throw new Error('A model of that name is in the models folder already.');
+    const size = 4_920_000_000;
+    const model = {...structuredClone(this.local.models[this.local.models.length - 1]), id, name: stem, model: `umbratic/${id}`, size, needs: 6 * 2 ** 30,
+      state: 'downloading' as const, step: 'importing' as const, done: 0, total: size, detail: null};
+    this.local.models.push(model);
+    this.downloads.set(id, setInterval(() => {
+      model.done = Math.min(model.total, model.done + Math.round(model.total * 0.2));
+      if (model.done >= model.total) {
+        clearInterval(this.downloads.get(id));
+        this.downloads.delete(id);
+        Object.assign(model, {state: 'ready', step: null});
+        this.listLocal();
+      }
+      this.emit('local', structuredClone(this.local));
+    }, 500));
+  }
+
+  /** What each model needs follows its settings: its cache for the context and bits chosen. */
+  private settleLocal() {
+    const chosen = this.settings.localModels;
+    for (const model of this.local.models) {
+      const set = chosen[model.id] ?? {};
+      const context = set.context && model.contexts.includes(set.context) ? set.context : 65_536;
+      const kv = set.kv && model.kvs.includes(set.kv) ? set.kv : 8;
+      const share = (bits: number) => (bits === 16 ? 1 : bits === 4 ? 0.31 : 0.53);
+      const token = KV_TOKEN[model.id] ?? 32_768;
+      model.needs += token * (context * share(kv) - model.context * share(model.kv));
+      Object.assign(model, {context, kv, output: Math.min(16_384, context / 4)});
+      model.fit = model.needs <= this.local.support.room ? 'good' : model.fit === 'slow' ? 'slow' : 'none';
+    }
+    this.emit('local', structuredClone(this.local));
   }
 
   private stopDownload(id: string) {
@@ -595,11 +634,17 @@ export class Engine {
         this.emit('local', structuredClone(this.local));
         return structuredClone(this.local);
       }
+      case 'local.import': {
+        this.importLocal((params as Methods['local.import']['params']).path);
+        this.emit('local', structuredClone(this.local));
+        return structuredClone(this.local);
+      }
       case 'local.cancel': {
         const id = (params as Methods['local.cancel']['params']).id;
         const model = this.local.models.find(item => item.id === id);
         this.stopDownload(id);
-        if (model?.state === 'downloading') Object.assign(model, {state: 'absent', step: null});
+        if (model?.step === 'importing') this.local.models = this.local.models.filter(item => item !== model);
+        else if (model?.state === 'downloading') Object.assign(model, {state: 'absent', step: null});
         this.emit('local', structuredClone(this.local));
         return structuredClone(this.local);
       }
@@ -607,15 +652,18 @@ export class Engine {
         const id = (params as Methods['local.remove']['params']).id;
         const model = this.local.models.find(item => item.id === id);
         this.stopDownload(id);
-        if (model) Object.assign(model, {state: 'absent', step: null, done: 0, error: null});
+        if (model?.imported) this.local.models = this.local.models.filter(item => item !== model);
+        else if (model) Object.assign(model, {state: 'absent', step: null, done: 0, error: null});
         this.listLocal();
         this.emit('local', structuredClone(this.local));
         return structuredClone(this.local);
       }
       case 'settings.set': {
         const chosen = this.settings.browser.chosen;
+        const before = this.settings.localModels;
         this.settings = {...this.settings, ...(params as Partial<Settings>)};
         this.emit('settings', {...this.settings});
+        if (this.settings.localModels !== before) this.settleLocal();
         if (this.settings.browser.chosen !== chosen) this.changed();
         return {...this.settings};
       }

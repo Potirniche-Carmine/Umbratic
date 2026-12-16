@@ -46,29 +46,40 @@ export const PROVIDERS: Provider[] = [
 ];
 
 const GIB = 2 ** 30;
-/** The made-up Mac's memory. */
+/** The made-up Mac's memory, and what of it a model may take: two thirds of up to 36 GB. */
 const MEMORY = 32 * GIB;
-/** A model `done` bytes of which are on the made-up Mac: all of it is a model that is ready. */
-const local = (id: string, name: string, size: number, memory: number, done: number): LocalModel => ({id, name, model: `umbratic/${id}`, size, memory: memory * GIB,
-  fits: memory * GIB <= MEMORY, context: 131_072, output: 16_384, state: done >= size ? 'ready' : 'absent', done, total: size, step: null, error: null});
+const ROOM = MEMORY / 3 * 2;
+/** What a model needs at 64K and 8 bits, in GiB, as the engine reckons it. */
+const local = (id: string, name: string, size: number, needs: number, done: number, change: Partial<LocalModel> = {}): LocalModel => ({id, name,
+  model: `umbratic/${id}`, size, imported: false, detail: null, needs: needs * GIB, fit: needs * GIB <= ROOM ? 'good' : 'none', context: 65_536,
+  maxContext: 262_144, contexts: [16_384, 32_768, 65_536, 131_072, 262_144], kv: 8, kvs: [8, 16], output: 16_384,
+  state: done >= size ? 'ready' : 'absent', done, total: size, step: null, error: null, ...change});
 
 /** The models that run on the made-up Mac: Splash is there, one model is downloaded, one has too little memory for it,
- * and one was stopped part of the way down. */
+ * one was stopped part of the way down, and one GGUF was brought into the models folder. */
 export const LOCAL: LocalModels = {
-  support: {engine: 'splash', supported: true, reason: null, memory: MEMORY},
+  support: {engine: 'splash', supported: true, reason: null, memory: MEMORY, room: ROOM, graphics: 0},
+  folder: `${HOME}/Library/Application Support/Umbratic/local/models`,
   engineReady: true,
   engineSize: 142_486_895,
   models: [
-    local('qwen4-35b-a3b', 'Qwen4 35B A3B', 35_974_913_368, 24, 35_974_913_368),
-    local('qwen3.6-27b', 'Qwen3.6 27B', 20_666_062_280, 36, 0),
-    local('qwen4-35b-a3b-uncensored', 'Qwen4 35B A3B Uncensored', 39_367_040_536, 24, 15_746_816_214),
+    local('qwen4-35b-a3b', 'Qwen4 35B A3B', 35_974_913_368, 21, 35_974_913_368, {maxContext: 1_048_576, kvs: [4, 8, 16],
+      contexts: [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]}),
+    local('qwen3.6-27b', 'Qwen3.6 27B', 20_666_062_280, 24, 0),
+    local('qwen4-35b-a3b-uncensored', 'Qwen4 35B A3B Uncensored', 39_367_040_536, 22, 15_746_816_214, {fit: 'slow', maxContext: 1_048_576, kvs: [4, 8, 16],
+      contexts: [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]}),
+    local('qwen3.5-9b-q4-k-m', 'Qwen3.5-9B', 5_680_522_464, 7, 5_680_522_464, {imported: true, detail: 'Q4_K_M'}),
   ],
 };
 
+/** What a token of each model's context takes at 16 bits, which the demo's estimate follows a change of settings with. */
+export const KV_TOKEN: Record<string, number> = {'qwen4-35b-a3b': 20_480, 'qwen4-35b-a3b-uncensored': 20_480, 'qwen3.6-27b': 65_536, 'qwen3.5-9b-q4-k-m': 32_768};
+
 /** The folders the folder browser shows, and the files in them that a chat names. */
 export const DISK: Record<string, string[]> = {
-  [HOME]: ['Desktop/', 'Documents/', 'Projects/'],
+  [HOME]: ['Desktop/', 'Documents/', 'Downloads/', 'Projects/'],
   [`${HOME}/Desktop`]: [],
+  [`${HOME}/Downloads`]: ['Qwen3.5-4B-Q4_K_M.gguf'],
   [`${HOME}/Documents`]: [],
   [`${HOME}/Projects`]: ['umbratic/', 'storefront/', 'trail-app/', 'portfolio/', 'recipe-box/', 'invoice-api/'],
   [`${HOME}/Projects/umbratic`]: ['crates/', 'packages/', 'docs/', 'package.json', 'README.md'],

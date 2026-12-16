@@ -1,4 +1,4 @@
-import type {LocalEngine, LocalModel, LocalModels} from './protocol';
+import type {LocalEngine, LocalModel, LocalModels, LocalSupport} from './protocol';
 
 /** Sizes on disk and downloads count in thousands, as the computer's own file browser does; memory in 1024s. */
 const GB = 1e9;
@@ -21,21 +21,64 @@ export function percent(model: Pick<LocalModel, 'done' | 'total'>): number {
   return Math.max(0, Math.min(99, Math.floor((model.done / model.total) * 100)));
 }
 
+/** A context length as it is offered: "64K", "1M"; K is 1024 tokens. */
+export function contextLabel(tokens: number): string {
+  if (tokens >= 1_048_576 && tokens % 1_048_576 === 0) return `${tokens / 1_048_576}M`;
+  if (tokens % 1024 === 0) return `${tokens / 1024}K`;
+  return `${Math.round(tokens / 1024)}K`;
+}
+
+/** A KV cache precision as it is offered: "8-bit". */
+export function kvLabel(bits: number): string {
+  return `${bits}-bit`;
+}
+
+/**
+ * Whether this computer runs a model with its settings, in a few words: what it needs against what there is. Memory
+ * counts in 1024s, what it needs rounded up and what there is down. On Windows the graphics card's memory is what
+ * there is while it fits there; else main memory, slowly.
+ */
+export function fitWords(model: Pick<LocalModel, 'needs' | 'fit'>, support: Pick<LocalSupport, 'engine' | 'room' | 'graphics' | 'memory'>): string | null {
+  if (!support.memory) return null;
+  const needs = Math.ceil(model.needs / GIB);
+  const room = Math.floor(support.room / GIB);
+  const card = support.engine === 'llamacpp' && support.graphics > 0 ? Math.floor(support.graphics / GIB) : null;
+  if (model.fit === 'good') return card !== null ? `Needs ${needs} of ${card} GB on the graphics card` : `Needs ${needs} of ${room} GB`;
+  if (model.fit === 'slow') {
+    if (card !== null) return `Runs slowly: needs ${needs} GB, the graphics card has ${card} GB`;
+    if (support.engine === 'llamacpp') return `Runs slowly on the processor: needs ${needs} of ${room} GB`;
+    return `Runs slowly: needs ${needs} GB, ${room} GB here`;
+  }
+  return `Too large: needs ${needs} GB, ${room} GB here`;
+}
+
 /** What a model's row offers at its right. */
 export type LocalAction = 'download' | 'resume' | 'cancel' | 'delete' | null;
 
+/** What a download, or a file being brought in, says at the right of its row. */
+function doing(model: LocalModel): string {
+  if (model.step === 'checking') return 'Checking…';
+  if (model.step === 'importing') return `Importing… ${percent(model)}%`;
+  return model.total > 0 ? `Downloading… ${percent(model)}%` : 'Downloading…';
+}
+
 /**
  * A model's row in words: what it says at the right while it downloads, the line under its name (a failure in the
- * danger colour, or why this computer cannot run it), and its button.
+ * danger colour, else whether this computer runs it), and its button. One that does not fit is not downloaded; a
+ * file brought in that failed can be deleted.
  */
-export function localRow(model: LocalModel): {status: string | null; reason: string | null; danger: boolean; action: LocalAction} {
-  if (model.state === 'downloading') {
-    return {status: model.step === 'checking' ? 'Checking…' : `Downloading… ${percent(model)}%`, reason: null, danger: false, action: 'cancel'};
+export function localRow(model: LocalModel, support: LocalSupport): {status: string | null; reason: string | null; danger: boolean; action: LocalAction} {
+  const fit = fitWords(model, support);
+  if (model.state === 'downloading') return {status: doing(model), reason: fit, danger: false, action: 'cancel'};
+  if (model.state === 'ready') return {status: null, reason: fit, danger: false, action: 'delete'};
+  if (model.state === 'failed') {
+    const reason = model.error ?? (model.imported ? 'It could not be brought in.' : 'The download failed.');
+    if (model.imported) return {status: null, reason, danger: true, action: 'delete'};
+    if (model.fit === 'none') return {status: null, reason: fit, danger: false, action: null};
+    return {status: null, reason, danger: true, action: 'download'};
   }
-  if (model.state === 'ready') return {status: null, reason: null, danger: false, action: 'delete'};
-  if (!model.fits) return {status: null, reason: `Needs ${Math.round(model.memory / GIB)} GB of memory`, danger: false, action: null};
-  if (model.state === 'failed') return {status: null, reason: model.error ?? 'The download failed.', danger: true, action: 'download'};
-  return {status: null, reason: null, danger: false, action: model.done > 0 ? 'resume' : 'download'};
+  if (model.fit === 'none' && !model.imported) return {status: null, reason: fit, danger: false, action: null};
+  return {status: null, reason: fit, danger: false, action: model.done > 0 ? 'resume' : 'download'};
 }
 
 /** Whether pressing Download asks first: only when nothing of the model is here yet. Resume, or trying again after a
@@ -44,16 +87,32 @@ export function asksFirst(model: LocalModel): boolean {
   return model.state === 'absent' && model.done === 0;
 }
 
-/** What the dialog before a download says: its size, and the engine's when the engine comes with it. */
+/** What the dialog before a download says: its size, and the engine's when the engine comes with it. A model brought
+ * in downloads only what runs it: the engine, or on a Mac its draft model. */
 export function downloadConfirm(model: LocalModel, local: Pick<LocalModels, 'support' | 'engineReady' | 'engineSize'>): {title: string; body: string} {
   const engine = local.support.engine ? ENGINE_NAMES[local.support.engine] : null;
+  if (model.imported) {
+    const body = !local.engineReady && engine
+      ? `OpenCode runs it on this computer with ${engine}, a ${sizeLabel(local.engineSize)} download.`
+      : 'Splash runs it with a small draft model of its family, a download from Hugging Face.';
+    return {title: `Download what ${model.name} needs?`, body};
+  }
   const body = !local.engineReady && engine
     ? `OpenCode runs it on this computer with ${engine}. It is a ${sizeLabel(model.size)} download, and ${sizeLabel(local.engineSize)} for ${engine}.`
     : `OpenCode runs it on this computer. It is a ${sizeLabel(model.size)} download.`;
   return {title: `Download ${model.name}?`, body};
 }
 
-/** What the dialog before deleting a model says: how much room it gives back. */
+/** Whether Delete asks first: always, but for a file that never came into the folder, which only leaves the list. */
+export function deleteAsksFirst(model: LocalModel): boolean {
+  return !(model.imported && model.state === 'failed' && model.done === 0);
+}
+
+/** What the dialog before deleting a model says: how much room it gives back, and for a file brought in, that the
+ * file goes. */
 export function deleteConfirm(model: LocalModel): {title: string; body: string} {
-  return {title: `Delete ${model.name}?`, body: `This frees ${sizeLabel(model.size)} on this computer.`};
+  return {
+    title: `Delete ${model.name}?`,
+    body: model.imported ? `Its file leaves the models folder, which frees ${sizeLabel(model.size)}.` : `This frees ${sizeLabel(model.size)} on this computer.`,
+  };
 }

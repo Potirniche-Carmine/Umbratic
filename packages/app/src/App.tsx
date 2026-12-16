@@ -477,10 +477,12 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     () => ({load: actions.extensions, listen: actions.onExtensions, search: actions.plugins, change: actions.extend, readSkill: actions.readSkill}),
     [actions],
   );
-  const local = useMemo(
-    () => ({list: actions.localModels, listen: actions.onLocal, download: actions.downloadLocal, cancel: actions.cancelLocal, remove: actions.removeLocal}),
-    [actions],
-  );
+  const local = useMemo(() => ({
+    list: actions.localModels, listen: actions.onLocal, download: actions.downloadLocal, cancel: actions.cancelLocal, remove: actions.removeLocal,
+    import: actions.importLocal,
+    // A GGUF file is chosen with the folder browser every host has, from the home folder.
+    pick: (choose: (path: string) => void) => setDialog({kind: 'browse', files: true, start: homePath, choose}),
+  }), [actions, homePath]);
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
   // Access at the foot of the composer: the one the whole team and every DM work with.
   const accessTeam = snapshot?.team;

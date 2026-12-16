@@ -15,7 +15,7 @@ export type EngineProps = {url: string; key: string; theme?: Theme};
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
   sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
-  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false,
+  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
 };
 
 const MAX_MESSAGE_CACHE = 24;
@@ -195,6 +195,9 @@ function sameSettings(a: Settings, b: Settings): boolean {
     || ab.antigravity !== bb.antigravity || ab.grok !== bb.grok || ab.opencode !== bb.opencode || ab.chosen !== bb.chosen) {
     return false;
   }
+  const al = Object.keys(a.localModels), bl = Object.keys(b.localModels);
+  if (al.length !== bl.length || al.some(key => a.localModels[key]?.context !== b.localModels[key]?.context
+    || a.localModels[key]?.kv !== b.localModels[key]?.kv)) return false;
   const ae = Object.keys(a.efforts), be = Object.keys(b.efforts);
   if (ae.length !== be.length || ae.some(key => a.efforts[key] !== b.efforts[key])) return false;
   const ak = Object.keys(a.shortcuts), bk = Object.keys(b.shortcuts);
@@ -812,12 +815,14 @@ export function useEngine(props: EngineProps | undefined) {
     /** The models that run on this computer, and whether it can run them. */
     localModels(): Promise<LocalModels> { return call('local.list', {}); },
     /** Downloads a local model (and the engine, the first time). How it goes arrives through `onLocal`. Whoever asks
-     * says what went wrong: OpenCode's page in Settings. */
+     * says what went wrong: Local models in Settings. */
     downloadLocal(id: string): Promise<LocalModels> { return call('local.download', {id}); },
     /** Stops a local model's download; the next goes on from what it fetched. */
     cancelLocal(id: string): Promise<LocalModels> { return call('local.cancel', {id}); },
     /** Removes a local model from this computer. Refused while a turn uses it. */
     removeLocal(id: string): Promise<LocalModels> { return call('local.remove', {id}); },
+    /** Brings a GGUF file into the models folder. */
+    importLocal(path: string): Promise<LocalModels> { return call('local.import', {path}); },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
     extensions(provider: ProviderId, refresh?: boolean) {
       return call('providers.extensions', refresh === undefined ? {provider} : {provider, refresh}).then(listed => {

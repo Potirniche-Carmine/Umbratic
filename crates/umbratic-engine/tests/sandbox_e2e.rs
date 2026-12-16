@@ -44,6 +44,10 @@ fn catalog() -> Catalog {
             memory: 0,
             context: 131_072,
             output: 16_384,
+            weights: 0,
+            kv_token: 0,
+            four_bit: true,
+            streams: false,
             source: Source::Splash {
                 model: "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL".into(),
                 revision: Some("a483e9e6cbd595906af30beda3187c2663a1118c".into()),

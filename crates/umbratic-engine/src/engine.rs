@@ -636,6 +636,9 @@ impl Engine {
                 engine.local_changed(ready_changed);
             }
         });
+        if let Ok(settings) = engine.settings() {
+            engine.local.configure(&settings.local_models);
+        }
         crate::local::share(engine.local.clone());
         // What was paused at a usage limit when Umbratic closed goes on at its time.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -1265,6 +1268,10 @@ impl Engine {
             self.changed();
         }
         self.sync_browsers((&prev.browser, before), &settings.browser);
+        if self.local.configure(&settings.local_models) {
+            // What each model needs follows its settings at once; its server takes them as it next starts.
+            self.local_changed(true);
+        }
         Ok(settings)
     }
 
@@ -1520,7 +1527,15 @@ impl Engine {
                 self.found(providers::detect(provider, paths).await);
                 Ok(Value::Null)
             }
-            "local.list" => answer(self.local.list()),
+            "local.list" => {
+                // The folder is looked at again: a model put there by hand is listed.
+                self.local.rescan();
+                answer(self.local.list())
+            }
+            "local.import" => {
+                self.local.import(Path::new(&given::<String>(params, "path")?))?;
+                answer(self.local.list())
+            }
             "local.download" => {
                 self.local.download(&given::<String>(params, "id")?)?;
                 answer(self.local.list())
@@ -3909,6 +3924,7 @@ impl Engine {
         let one_at_a_time = held(&self.turns).entry((context.channel_id.clone(), agent.handle.clone())).or_default().clone();
         let _turn = one_at_a_time.lock().await;
         let _working = Working::start(self, &context.channel_id, &agent.handle);
+        let session = session.filter(|session| self.kept(agent, session));
         let (effort, fast) = self.takes(agent);
         let browser = context.browser_for(agent.provider, access);
         let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude { providers::ensure_claude_mcp_config(&self.data_dir, browser, false)? } else { None };
@@ -4479,6 +4495,12 @@ impl Engine {
         (effort, agent.fast && listed.is_some_and(|model| model.fast))
     }
 
+    /// Whether `agent`'s CLI still has `session`. An OpenCode session on a local model, on a Mac, lives in Umbratic's
+    /// data folder: one begun before it did is not there, and is started afresh, with its brief, as any session lost.
+    fn kept(&self, agent: &Agent, session: &str) -> bool {
+        !crate::sandbox::private(agent.provider, &agent.model) || crate::local::opencode_keeps(&self.data_dir, session)
+    }
+
     /// What the sandbox of a turn of `context`'s, and the folders OpenCode keeps for local models, are made from.
     fn bounds<'a>(&'a self, context: &Context) -> crate::sandbox::Bounds<'a> {
         crate::sandbox::Bounds { data: &self.data_dir, internet: context.internet }
@@ -4496,6 +4518,10 @@ impl Engine {
         let steering = live.as_ref().map(|live| live.steering.as_ref());
         let (session, told) =
             self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
+        let (session, told) = match session {
+            Some(session) if !self.kept(agent, &session) => (None, None),
+            session => (session, told),
+        };
         // If a prior compaction produced a handoff summary for the lead, fold it into the first turn of the fresh session.
         let pending_handoff = if session.is_none() { held(&self.handoffs).remove(&context.channel_id) } else { None };
         // A prompt that opens with a command of the CLI's (`/goal …`) keeps it first, where the CLI takes it: what would
