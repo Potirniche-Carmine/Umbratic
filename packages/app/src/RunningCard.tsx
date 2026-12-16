@@ -70,8 +70,8 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
 }
 
 /**
- * A small card at the middle of the chat's right edge with what is running in it now: the subagents at work and the
- * tasks being worked on, one row each with how long it has been going. It is not there while nothing runs. Its
+ * A small card at the middle of the chat's right edge with what is running in it now: the subagents at work, the
+ * commands left running in the background and the tasks being worked on, one row each with how long it has been going. It is not there while nothing runs. Its
  * wrapper fills the chat, above the message box, and lets everything outside the card through to the messages; the
  * card stays inside it, as a view outside its parent gets no hover or click on the Mac.
  */
@@ -122,15 +122,19 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
   </View>;
 });
 
+/** Each kind of thing running: its icon, and the word that says what it is. */
+const KINDS = {subagent: ['bot', 'subagent'], command: ['terminal', 'command'], task: ['listTodo', 'task']} as const;
+
 /** One thing running: its kind's icon, its name, cut short, and how long it has been going, with the whole of its name
  * and model in its tip. It opens its log or thread, if it has one. */
 const RunningRow = memo(function RunningRow({item, now, onOpen}: {item: Running; now: number; onOpen?: (item: Running) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const time = since(item.at, now);
   const named = `${item.name}${item.model ? `, ${item.model}` : ''}`;
-  const label = `${named}, ${item.kind === 'subagent' ? 'subagent' : 'task'}, ${time}`;
+  const [icon, kind] = KINDS[item.kind];
+  const label = `${named}, ${kind}, ${time}`;
   const row = (hovered: boolean) => <>
-    <Icon name={item.kind === 'subagent' ? 'bot' : 'listTodo'} color={hovered ? colors.text : colors.muted} size={13} />
+    <Icon name={icon} color={hovered ? colors.text : colors.muted} size={13} />
     <Text selectable={false} numberOfLines={1} style={[styles.name, hovered && {color: colors.text}]}>{item.name}</Text>
     <Text selectable={false} numberOfLines={1} style={styles.time}>{time}</Text>
   </>;

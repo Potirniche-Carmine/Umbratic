@@ -389,8 +389,9 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
 });
 
 /**
- * What a sub-agent of a CLI's own did, out of the log of the agent that started it, as an agent's log shows it: what it
- * was asked, then its steps, live while it goes on.
+ * What a sub-agent of a CLI's own or a command in the background did, out of the log of the agent that started it, as
+ * an agent's log shows it: what it was asked or the command, then its steps or what the command printed, live while it
+ * goes on.
  */
 const SubAgentView = memo(function SubAgentView({runId, handle, call, working, steps: source, paused, onBack, onOpenFile, onDismiss}: {
   runId: string; handle: string; call: string; working: boolean; steps: StepsSource; paused?: boolean;
@@ -404,7 +405,7 @@ const SubAgentView = memo(function SubAgentView({runId, handle, call, working, s
     <View style={styles.top}>
       <View style={styles.backTitle}>
         <PanelHeaderButton icon="chevronLeft" label="Back" size={19} onPress={onBack} />
-        <View style={styles.subAgentIcon}><Icon name="bot" color={colors.secondary} size={17} /></View>
+        <View style={styles.subAgentIcon}><Icon name={mine.started?.act === 'run' ? 'terminal' : 'bot'} color={colors.secondary} size={17} /></View>
         <Text selectable={false} numberOfLines={1} style={styles.title}>{mine.started ? subAgentName(mine.started) : 'Sub-agent'}</Text>
       </View>
       <View style={styles.topActions}>

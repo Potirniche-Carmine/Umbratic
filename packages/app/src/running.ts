@@ -1,16 +1,18 @@
-// What is running in the open chat right now, for the small card over its messages: the subagents at work and the
-// tasks being worked on, each with when it started.
+// What is running in the open chat right now, for the small card over its messages: the subagents at work, the
+// commands left running in the background and the tasks being worked on, each with when it started.
 import type {Activity, Agent, Provider, Step, Task} from './protocol';
 import {actOf} from './stretches';
 import {agentModelName, authorModelName, roleLabel} from './team';
 
 /** A subagent: one the engine runs (a DM's subagent, a channel's worker or reviewer), or a sub-agent of a CLI's own.
- * A task: one of the lead's tasks being worked on, or a to-do a CLI has started and not finished. */
-export type RunningKind = 'subagent' | 'task';
+ * A command: one a CLI left running in the background. A task: one of the lead's tasks being worked on, or a to-do a
+ * CLI has started and not finished. */
+export type RunningKind = 'subagent' | 'command' | 'task';
 
 /** One thing running: what it is called, the model it runs on when there is one, when it started, and what opens it,
- * when there is a place for it: an agent's log (by handle), what a sub-agent of a CLI's own did (by the run and agent
- * whose log has its steps and the `call` that started it), or a task's thread (by id). */
+ * when there is a place for it: an agent's log (by handle), what a sub-agent of a CLI's own or a command in the
+ * background did (by the run and agent whose log has its steps and the `call` that started it), or a task's thread
+ * (by id). */
 export type Running = {
   key: string;
   kind: RunningKind;
@@ -33,17 +35,24 @@ function firstLine(text: string, most = 80): string {
 }
 
 /** What a sub-agent of a CLI's own is called: the few words its CLI described it with, else the start of what it was
- * asked. */
+ * asked. A command left in the background: what the agent called it, else the start of the command. */
 export function subAgentName(call: Step): string {
   const body = call.body.trim();
+  if (call.act === 'run') {
+    // With no words of the agent's, the step reads "Running " and the start of the command.
+    const start = body.replace(/^Running /, '').replace(/…$/, '');
+    const unnamed = body.startsWith('Running ') && (!call.detail || call.detail.startsWith(start));
+    return firstLine(unnamed ? call.detail ?? start : body) || 'Command';
+  }
   return firstLine(body && body !== SUB_AGENT ? body : call.detail ?? '') || 'Sub-agent';
 }
 
 /**
- * The sub-agents of a CLI's own and the to-dos still going in the steps of one agent's turn under way, oldest first.
- * A sub-agent is going from the call that started it until the step under that call that says it ended, and one
- * started inside it ends with it. A to-do is going from its "Started task" until its "Completed task", and a
- * sub-agent's to-dos end with that sub-agent. `key` tells the agent's log apart from others'.
+ * The sub-agents of a CLI's own, the commands it left in the background and the to-dos still going in the steps of
+ * one agent's turn under way, oldest first. A sub-agent or a command is going from the call that started it until the
+ * step under that call that says it ended, and one started inside a sub-agent ends with it. A to-do is going from its
+ * "Started task" until its "Completed task", and a sub-agent's to-dos end with that sub-agent. `key` tells the
+ * agent's log apart from others'.
  */
 export function cliRunning(steps: Step[], key = ''): Running[] {
   /** The sub-agent calls still going, by call. */
@@ -59,7 +68,7 @@ export function cliRunning(steps: Step[], key = ''): Running[] {
     const scope = step.within ?? '';
     if (step.kind !== 'tool' || done.has(scope)) continue;
     const act = actOf({step});
-    if (act === 'agent' && step.call) open.set(step.call, step);
+    if ((act === 'agent' || act === 'run') && step.call) open.set(step.call, step);
     else if (act === 'agentDone') { if (scope) end(scope); }
     else if (act === 'taskStarted' || act === 'taskCompleted') {
       const title = step.body.replace(/^(Started|Completed) task\s*/, '').trim();
@@ -71,7 +80,7 @@ export function cliRunning(steps: Step[], key = ''): Running[] {
   }
   const out: Running[] = [];
   for (const [call, step] of open) {
-    out.push({key: `${key}agent:${step.id}`, kind: 'subagent', name: subAgentName(step), at: step.at,
+    out.push({key: `${key}agent:${step.id}`, kind: step.act === 'run' ? 'command' : 'subagent', name: subAgentName(step), at: step.at,
       open: {handle: step.handle, runId: step.runId, call}});
   }
   for (const todo of todos.values()) {
@@ -82,9 +91,9 @@ export function cliRunning(steps: Step[], key = ''): Running[] {
 }
 
 /**
- * What a sub-agent of a CLI's own did, out of the steps of the agent that started it, for a log of its own: the step
- * that started it, which holds what it was asked, then its steps, with those of a sub-agent it started under that
- * one's call. `started` is that step, once it is among `steps` (a page of a long log may not reach back to it); the
+ * What a sub-agent of a CLI's own or a command in the background did, out of the steps of the agent that started it,
+ * for a log of its own: the step that started it, which holds what it was asked or the command, then its steps (a
+ * command's output), with those of a sub-agent it started under that one's call. `started` is that step, once it is among `steps` (a page of a long log may not reach back to it); the
  * sub-agent is `going` until a step under its call says it ended.
  */
 export function subAgentSteps(steps: Step[], call: string): {steps: Step[]; started: Step | null; going: boolean} {
@@ -119,16 +128,17 @@ export function noteSeen(seen: Map<string, number>, activity: Record<string, Act
 }
 
 /**
- * Everything running in a chat, subagents first, then tasks, each oldest first. The agents at work other than the lead
- * (a DM's subagents; a channel's workers and reviewer), which open their log; a channel's tasks being worked on, which
- * open their thread; and the sub-agents and to-dos in `logs`, the steps of the turns under way: a sub-agent opens
- * what it did, a to-do nothing.
+ * Everything running in a chat, subagents first, then commands, then tasks, each oldest first. The agents at work
+ * other than the lead (a DM's subagents; a channel's workers and reviewer), which open their log; a channel's tasks
+ * being worked on, which open their thread; and the sub-agents, commands and to-dos in `logs`, the steps of the turns
+ * under way: a sub-agent or a command opens what it did, a to-do nothing.
  */
 export function running({activity, tasks, logs, seen, agents, providers, now}: {
   activity: Record<string, Activity>; tasks: Task[]; logs: Step[][]; seen: Map<string, number>;
   agents: Agent[]; providers: Provider[]; now: number;
 }): Running[] {
   const subagents: Running[] = [];
+  const commands: Running[] = [];
   const todo: Running[] = [];
   for (const item of Object.values(activity)) {
     if (!item.working || item.handle === 'lead') continue;
@@ -142,10 +152,10 @@ export function running({activity, tasks, logs, seen, agents, providers, now}: {
     if (task.status === 'working') todo.push({key: `task:${task.id}`, kind: 'task', name: task.title, at: task.createdAt, open: {task: task.id}});
   }
   logs.forEach((steps, index) => {
-    for (const item of cliRunning(steps, `${index}:`)) (item.kind === 'subagent' ? subagents : todo).push(item);
+    for (const item of cliRunning(steps, `${index}:`)) (item.kind === 'subagent' ? subagents : item.kind === 'command' ? commands : todo).push(item);
   });
   const oldest = (a: Running, b: Running) => a.at - b.at || a.name.localeCompare(b.name, undefined, {numeric: true});
-  return [...subagents.sort(oldest), ...todo.sort(oldest)];
+  return [...subagents.sort(oldest), ...commands.sort(oldest), ...todo.sort(oldest)];
 }
 
 /** The rows the card shows, `most` lines in all, and how many more there are past them. No room for a line, none. */

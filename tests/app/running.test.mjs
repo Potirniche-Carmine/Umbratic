@@ -91,6 +91,38 @@ test('a to-do is going from its start until it is completed, and a sub-agent’s
   assert.equal(actOf({step: step('tool', 'Completed task Old one')}), 'taskCompleted');
 });
 
+test('a command left in the background runs until a step under its call says it ended, and opens what it printed', () => {
+  const started = tool('run', 'Watch GitHub until the release is published', {call: 'b1', detail: 'gh run watch 123 --exit-status'});
+  const foreground = tool('run', 'Running npm test');
+  const steps = [started, said('I will wait for it.'), foreground, step('output', 'ok')];
+  const going = cliRunning(steps);
+  assert.deepEqual(names(going), ['command Watch GitHub until the release is published']);
+  assert.equal(going[0].at, started.at);
+  assert.deepEqual(going[0].open, {handle: 'lead', runId: 'r', call: 'b1'});
+  // It ends with the step its CLI tells when it does, whether it finished, failed or was stopped.
+  const done = [...steps, step('output', 'release published', {within: 'b1'}), tool('agentDone', 'Command finished', {within: 'b1'})];
+  assert.deepEqual(cliRunning(done), []);
+  assert.deepEqual(cliRunning([...steps, tool('agentDone', 'Command stopped', {within: 'b1'})]), []);
+  // What a click opens: the command, what it printed, and that it ended.
+  const mine = subAgentSteps(done, 'b1');
+  assert.deepEqual(mine.steps.map(item => item.body), ['Watch GitHub until the release is published', 'release published', 'Command finished']);
+  assert.equal(mine.going, false);
+  // One started by a sub-agent ends with that sub-agent.
+  const call = agentCall('s', 'Look around');
+  const inner = tool('run', 'Serve the docs', {call: 'b2', within: 's', detail: 'npm run docs'});
+  assert.deepEqual(names(cliRunning([call, inner])), ['subagent Look around', 'command Serve the docs']);
+  assert.deepEqual(cliRunning([call, inner, ended('s')]), []);
+});
+
+test('a command is named by what the agent called it, else by the start of the command', () => {
+  assert.equal(subAgentName(tool('run', 'Sleep then say done', {call: 'a', detail: 'sleep 20; echo done'})), 'Sleep then say done');
+  assert.equal(subAgentName(tool('run', 'Running sleep 20; echo done', {call: 'b'})), 'sleep 20; echo done');
+  // A long command the step cut short is named by the start of the whole of it.
+  const long = `npm run build && ${'x'.repeat(80)}`;
+  assert.equal(subAgentName(tool('run', `Running ${long.slice(0, 60)}…`, {call: 'c', detail: long})), `${long.slice(0, 79)}…`);
+  assert.equal(subAgentName(tool('run', '', {call: 'd'})), 'Command');
+});
+
 test('first seen at work is kept while an agent works and forgotten once it stops', () => {
   const seen = new Map();
   noteSeen(seen, activity(['subagent-1', true], ['lead', false]), 100);
@@ -101,21 +133,24 @@ test('first seen at work is kept while an agent works and forgotten once it stop
   assert.deepEqual([...seen], [['subagent-2', 200]]);
 });
 
-test('what runs in a chat: agents at work but the lead, tasks being worked on, and the CLIs’ own, subagents first and oldest first', () => {
+test('what runs in a chat: agents at work but the lead, tasks being worked on, and the CLIs’ own, subagents first, then commands, each oldest first', () => {
   const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt-6'};
   const now = 5000;
   const items = running({
     activity: activity(['lead', true], ['subagent-2', true, author], ['subagent-1', true], ['worker-3', false]),
     tasks: [task('2', 'working'), task('1', 'working'), task('3', 'done'), task('4', 'waiting')],
-    logs: [[tool('taskStarted', 'Started task Fix it', {at: 5}), agentCall('t', 'Explore', {at: 50})]],
+    logs: [[tool('taskStarted', 'Started task Fix it', {at: 5}), agentCall('t', 'Explore', {at: 50}),
+      tool('run', 'Poll the release', {at: 7, call: 'b', detail: 'gh release view'})]],
     seen: new Map([['subagent-2', 40]]), agents: [], providers, now,
   });
-  assert.deepEqual(names(items), ['subagent Subagent 2', 'subagent Explore', 'subagent Subagent 1', 'task Fix it', 'task Task 1', 'task Task 2']);
+  assert.deepEqual(names(items),
+    ['subagent Subagent 2', 'subagent Explore', 'subagent Subagent 1', 'command Poll the release', 'task Fix it', 'task Task 1', 'task Task 2']);
   assert.match(items[0].model, /6/);
   assert.equal(items[2].model, undefined);
   assert.deepEqual(items[0].open, {handle: 'subagent-2'});
   assert.equal(items[2].at, now);
-  assert.deepEqual(items[4].open, {task: '1'});
+  assert.deepEqual(items[5].open, {task: '1'});
+  assert.deepEqual(items[3].open, {handle: 'lead', runId: 'r', call: 'b'});
   assert.deepEqual(items[1].open, {handle: 'lead', runId: 'r', call: 't'});
   assert.deepEqual(running({activity: {}, tasks: [], logs: [], seen: new Map(), agents: [], providers, now}), []);
 });

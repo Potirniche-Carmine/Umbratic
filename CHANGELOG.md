@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.5](docs/releases/0.2.5.md)
+
+- When an agent has finished writing and only waits for a command or sub-agent it left running in the background, the line under its reply says so, for example "Waiting for: Watch GitHub until the release is published", instead of staying on "Writing". "Writing" now shows only while words arrive. This works with Claude Code, Grok Build and OpenCode.
+- A command an agent left running in the background appears on the card of what is running, with a terminal icon and how long it has run, and leaves when it ends. Click it to see the command and what it printed. This works with Claude Code and Grok Build.
+- In 0.2.4, each ordinary command Claude Code ran added a "Sub-agent finished" line to its steps. That line is gone: it now ends only a sub-agent or a background command.
+
 ## [0.2.4](docs/releases/0.2.4.md)
 
 - On a Mac, an OpenCode agent on **Read** or **Auto** now works inside a sandbox, and so does everything it runs in its shell. It can change only the channel's folders (on **Read**, nothing in them) and a scratch folder of its own. It cannot read your SSH keys, cloud and GitHub sign-ins, keychains, browser profiles, Mail, Messages, shell history, other apps' data or the other agents' sign-ins. **Full access** runs without the sandbox, as before. If the sandbox cannot start, the turn does not run and the chat says why. A sandboxed OpenCode agent does not get the **Browser access** tools, which cannot start inside the sandbox. Windows has no such sandbox: there OpenCode's file tools stay in the folder, and the commands it runs in its shell are not held to it.

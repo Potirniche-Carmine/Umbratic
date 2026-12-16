@@ -4,8 +4,8 @@
 import type {Author, MessageImage, ProviderId, StepAct} from '../../../../packages/app/src/protocol';
 
 /** One thing an agent does in a turn, as a CLI says it: a tool it used, what a command printed, or words on the way.
- * `call` names a tool call that started a sub-agent of the CLI's own; `within`, the call a step of that sub-agent is
- * under; `act`, what kind of thing a tool did, where its words do not say; `images`, the pictures a tool looked at,
+ * `call` names a tool call that started a sub-agent of the CLI's own or a command left in the background; `within`,
+ * the call a step of that sub-agent or what that command printed is under; `act`, what kind of thing a tool did, where its words do not say; `images`, the pictures a tool looked at,
  * each a `data:` URL as its path. */
 export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: string; call?: string; within?: string; act?: StepAct; images?: MessageImage[]};
 
@@ -60,6 +60,10 @@ export const under = (call: string, did: Did): Did => ({...did, within: call});
 export const subAgent = (call: string, description: string, prompt: string): Did => ({kind: 'tool', body: description, detail: prompt, call, act: 'agent'});
 /** The last step under a sub-agent's call: it has ended. */
 export const ended = (call: string): Did => ({kind: 'tool', body: 'Sub-agent finished', within: call, act: 'agentDone'});
+/** The call that starts a command left running in the background, named by its description, with the command. */
+export const background = (call: string, description: string, command: string): Did => ({kind: 'tool', body: description, detail: command, call, act: 'run'});
+/** The last step under a background command's call: it has finished. */
+export const finished = (call: string): Did => ({kind: 'tool', body: 'Command finished', within: call, act: 'agentDone'});
 
 /** One step the demo engine takes, `at` milliseconds into the run. `task` is the key of the task it is in, if any. */
 export type Beat =

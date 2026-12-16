@@ -1,7 +1,7 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
 import type {Automation, LocalModel, LocalModels, Model, Provider, ProviderId, Seat} from '../../../../packages/app/src/protocol';
-import {ended, looked, output, subAgent, text, tool, under, type Changes, type Script} from './script';
+import {background, ended, finished, looked, output, subAgent, text, tool, under, type Changes, type Script} from './script';
 
 export const HOME = '/Users/you';
 
@@ -687,12 +687,15 @@ const lateFees: Script = {
 
 const said = (says: string, ...does: ReturnType<typeof tool>[]): Script => ({lead: {does, says}});
 
-/** Claude Code's own sub-agent, started by the call `EXPLORE`, and a subagent handed work through Umbratic. */
+/** Claude Code's own sub-agent, started by the call `EXPLORE`, a command it leaves running in the background, started
+ * by `TESTS`, and a subagent handed work through Umbratic. */
 const EXPLORE = 'toolu_demo_explore';
+const TESTS = 'toolu_demo_tests';
 const receiptsAnswer: Script = {
   lead: {
     does: [
       tool('Reading src/server/payments/webhook.ts'),
+      background(TESTS, 'Run the payment tests', 'npm test -- payments'),
       subAgent(EXPLORE, 'Find customer emails', 'Find every place that emails a customer, and say what sets each one off.'),
       under(EXPLORE, tool('Searching the folder', 'sendEmail\\(')),
       under(EXPLORE, tool('Reading src/server/email.ts')),
@@ -701,6 +704,8 @@ const receiptsAnswer: Script = {
       under(EXPLORE, text('Only the password reset sends an email. Nothing emails the customer when an order is paid.')),
       ended(EXPLORE),
       tool('Searching for "sendEmail"', 'rg -n "sendEmail" src'),
+      under(TESTS, output(' ✓ tests/payments.test.ts (11)\n      Tests  11 passed (11)')),
+      finished(TESTS),
     ],
     says: 'When the payment provider calls `src/server/payments/webhook.ts`, the order is marked paid. No email goes out yet: there is a `sendEmail` helper in `src/server/email.ts`, but nothing calls it for receipts. The provider can send the same payment twice, and `markPaid` already ignores the second, so a receipt sent from there would go out once.',
   },

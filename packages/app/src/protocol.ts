@@ -636,7 +636,8 @@ export type Step = {
   /** The whole of what a tool was given, when the few words leave some out: the command, the path, the search. */
   detail: string | null;
   at: number;
-  /** The id its CLI gave a tool call that started a sub-agent of the CLI's own, on the step for that call. */
+  /** The id its CLI gave a tool call that started a sub-agent of the CLI's own or a command in the background, on the
+   * step for that call. */
   call: string | null;
   /** On a step a CLI's own sub-agent did: the `call` that started it. */
   within: string | null;
@@ -647,7 +648,8 @@ export type Step = {
 };
 
 /** What kind of thing a tool step did, for the line that sums up a stretch of them: "Read 9 files, ran 3 commands".
- * `agentDone` is the last step under the call that started a sub-agent of a CLI's own: that sub-agent has ended. */
+ * `agentDone` is the last step under the call that started a sub-agent of a CLI's own or a command in the background:
+ * that sub-agent or command has ended. */
 export type StepAct = 'read' | 'edit' | 'run' | 'search' | 'web' | 'agent' | 'agentDone' | 'taskAdded' | 'taskStarted' | 'taskCompleted' | 'other';
 
 /** What an agent is doing right now. Not kept: it is sent as it changes and with "channels.open". */
@@ -655,7 +657,8 @@ export type Activity = {
   channelId: string;
   handle: string;
   working: boolean;
-  /** A few words: "Thinking", "Writing", "Working". Empty when idle. */
+  /** A few words: "Thinking", "Writing", "Working", or what a turn that only waits for what it left in the background
+   * waits for: "Waiting for: Watch the release". Empty when idle. */
   note: string;
   /** Who is at work, for an agent with no seat on the team: a subagent, which no message names until it reports. */
   author?: Author | null;

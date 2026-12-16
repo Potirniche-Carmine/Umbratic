@@ -5,7 +5,7 @@
 //! reused.
 //! Installing is the maker's own installer and updating the CLI's own `update`: Umbratic downloads nothing itself.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1170,7 +1170,7 @@ pub struct Did {
     pub kind: StepKind,
     pub body: String,
     pub detail: Option<String>,
-    /// The id its CLI gave a tool call that started a sub-agent of the CLI's own.
+    /// The id its CLI gave a tool call that started a sub-agent of the CLI's own or a command in the background.
     pub call: Option<String>,
     /// The `call` that started the CLI's own sub-agent this was done by.
     pub within: Option<String>,
@@ -2021,6 +2021,15 @@ struct Progress {
     model: String,
     /// The agent's to-do list as its session last told it, for what a change to it added, started or completed.
     tasks: Tasks,
+    /// The tool calls whose work goes on apart from the call, until their CLI says it ended: a sub-agent of the CLI's
+    /// own, or a command left in the background (`true`).
+    apart: HashMap<String, bool>,
+    /// What runs in the background now, as the CLI says: each one's id, kind (`local_bash`, `local_agent`) and
+    /// description.
+    background: Vec<Background>,
+    /// The agent's own last word was what it wrote, or its answer: until it does something more, it only waits for
+    /// what runs in the background.
+    idle: bool,
 }
 
 /// An agent's to-do list as its CLI's session has told it so far.
@@ -2320,6 +2329,70 @@ impl Progress {
         let answer = self.text.as_deref().filter(|_| self.error.is_none()).unwrap_or_default();
         std::mem::take(&mut self.did).into_iter().filter(|did| !did.said_in(answer)).collect()
     }
+
+    /// What the agent waits for, in a few words, while all it does is wait for what runs in the background.
+    fn waiting(&self) -> Option<String> {
+        (self.idle && !self.background.is_empty()).then(|| waiting_for(&self.background))
+    }
+
+    /// The CLI says the work of the call `call` has ended (`completed`, `failed`, `stopped`). A sub-agent's report
+    /// goes in the log unless it was told as its last words already; what a command printed, when the CLI gives it.
+    /// Then a step that says it ended, all under the call. A call that started neither ended with its call.
+    fn ended(&mut self, call: String, status: &str, summary: Option<&str>, printed: Option<String>) {
+        let Some(command) = self.apart.remove(&call) else { return };
+        let from = self.did.len();
+        if command {
+            if let Some(printed) = printed {
+                self.printed(&printed);
+            }
+        } else if let Some(summary) = summary {
+            self.wrote(summary);
+        }
+        let ended = match (command, status) {
+            (true, "completed") => "Command finished",
+            (true, "failed") => "Command failed",
+            (true, _) => "Command stopped",
+            (false, "completed") => "Sub-agent finished",
+            (false, "failed") => "Sub-agent failed",
+            (false, _) => "Sub-agent stopped",
+        };
+        self.tool(ended, "", StepAct::AgentDone);
+        self.within(from, Some(call));
+    }
+}
+
+/// Something a CLI runs in the background: its id, its kind (`local_bash` for a command, `local_agent` for a sub-agent),
+/// and what it was called.
+type Background = (String, String, String);
+
+/// What a turn waits for, from what runs in the background (`Progress::background`): one command by what it was
+/// called, else how many commands, sub-agents or other things.
+fn waiting_for(background: &[Background]) -> String {
+    let commands = background.iter().filter(|(_, kind, _)| kind == "local_bash").count();
+    let agents = background.iter().filter(|(_, kind, _)| kind == "local_agent").count();
+    let counted = |count: usize, one: &str| if count == 1 { format!("a {one}") } else { format!("{count} {one}s") };
+    match (commands, agents, background.len() - commands - agents) {
+        (1, 0, 0) => match background[0].2.trim() {
+            "" => "Waiting for a background command".to_owned(),
+            called => format!("Waiting for: {}", clip(called, 80)),
+        },
+        (_, 0, 0) => format!("Waiting for {}", counted(commands, "background command")),
+        (0, _, 0) => format!("Waiting for {}", counted(agents, "sub-agent")),
+        (_, _, 0) => format!("Waiting for {} and {}", counted(commands, "background command"), counted(agents, "sub-agent")),
+        _ => format!("Waiting for {}", counted(background.len(), "background task")),
+    }
+}
+
+/// The end of a file a CLI wrote a command's output to, as much as a step keeps of it (`OUTPUT`). None when there is
+/// no such file.
+fn read_end(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(4 * OUTPUT as u64))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl Did {
@@ -2449,22 +2522,39 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         progress.record_usage(tokens, 0, None);
                     }
                 }
-                // A sub-agent of its own has ended: what it handed back, unless it was told as its last words already,
-                // and that it is over, under the call that started it.
-                if event["subtype"].as_str() == Some("task_notification") {
-                    if let Some(call) = text_of(&event["tool_use_id"]) {
-                        let from = progress.did.len();
-                        if event["summary_is_report"].as_bool() != Some(true) {
-                            progress.wrote(event["summary"].as_str().unwrap_or_default());
+                match event["subtype"].as_str() {
+                    // A sub-agent of its own or a command it left in the background has ended. A foreground command is
+                    // told this way too, and is over with its call.
+                    Some("task_notification") => {
+                        if let Some(call) = text_of(&event["tool_use_id"]) {
+                            let summary = event["summary"].as_str().filter(|_| event["summary_is_report"].as_bool() != Some(true));
+                            // A command's output is in the file it names.
+                            let printed = event["output_file"].as_str().filter(|path| !path.is_empty()).and_then(|path| read_end(Path::new(path)));
+                            progress.ended(call, event["status"].as_str().unwrap_or_default(), summary, printed);
                         }
-                        let ended = match event["status"].as_str() {
-                            Some("completed") => "Sub-agent finished",
-                            Some("failed") => "Sub-agent failed",
-                            _ => "Sub-agent stopped",
-                        };
-                        progress.tool(ended, "", StepAct::AgentDone);
-                        progress.within(from, Some(call));
                     }
+                    // What runs in the background now, the whole of it. Once the agent only waits, it waits for that.
+                    Some("background_tasks_changed") => {
+                        let tasks = event["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+                        progress.background = tasks
+                            .iter()
+                            .map(|task| {
+                                let field = |key: &str| task[key].as_str().unwrap_or_default().to_owned();
+                                (field("task_id"), field("task_type"), field("description"))
+                            })
+                            .collect();
+                        if progress.idle {
+                            return Some(progress.waiting().unwrap_or_else(|| "Working".to_owned()));
+                        }
+                    }
+                    // A turn of its own starts: for what ended in the background, or what the person wrote meanwhile.
+                    Some("init") => progress.idle = false,
+                    // The agent thinks: it is at work again.
+                    Some("thinking_tokens") => {
+                        progress.idle = false;
+                        return Some("Thinking".to_owned());
+                    }
+                    _ => {}
                 }
                 None
             }
@@ -2486,14 +2576,24 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                             let tool = claude_tool(name, input);
                             if matches!(name, "Bash" | "PowerShell") {
                                 progress.ran(&tool, input["command"].as_str().unwrap_or_default());
-                                progress.commands.extend(block["id"].as_str().map(str::to_owned));
+                                // A command left in the background answers at once that it was started; what it
+                                // printed comes when it ends, under its call.
+                                if input["run_in_background"].as_bool() == Some(true) {
+                                    if let (Some(started), Some(id)) = (progress.did.last_mut(), text_of(&block["id"])) {
+                                        started.call = Some(id.clone());
+                                        progress.apart.insert(id, true);
+                                    }
+                                } else {
+                                    progress.commands.extend(block["id"].as_str().map(str::to_owned));
+                                }
                             } else if matches!(name, "TodoWrite" | "TaskCreate" | "TaskUpdate") {
                                 progress.claude_task(name, input, block["id"].as_str().unwrap_or_default(), within.as_deref().unwrap_or_default());
                             } else {
                                 progress.used(&tool, claude_given(name, input), named_act(name).unwrap_or(StepAct::Other));
                                 if matches!(name, "Task" | "Agent") {
-                                    if let Some(started) = progress.did.last_mut() {
-                                        started.call = text_of(&block["id"]);
+                                    if let (Some(started), Some(id)) = (progress.did.last_mut(), text_of(&block["id"])) {
+                                        started.call = Some(id.clone());
+                                        progress.apart.insert(id, false);
                                     }
                                 } else if let Some(id) = block["id"].as_str().filter(|_| may_show(name, input["file_path"].as_str(), name == "Read")) {
                                     progress.look(id);
@@ -2509,8 +2609,16 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         _ => {}
                     }
                 }
-                progress.within(from, within);
-                doing
+                progress.within(from, within.clone());
+                // Once the agent only waits, what a sub-agent of its own does is that sub-agent's. Its own words are
+                // whole when they come: after them, it waits for what it left in the background, if anything.
+                if within.is_some() {
+                    return doing.filter(|_| progress.waiting().is_none());
+                }
+                if let Some(doing) = &doing {
+                    progress.idle = doing == "Writing";
+                }
+                progress.waiting().or(doing)
             }
             // What its tools gave back. A command's output is kept, the number a task added was given, and the
             // pictures a tool looked at; the text of a file read or a search is not.
@@ -2565,7 +2673,9 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         None => said.to_owned(),
                     });
                 }
-                None
+                // It has answered: it goes on only for what it left in the background.
+                progress.idle = true;
+                progress.waiting()
             }
             _ => None,
         },
@@ -2769,10 +2879,15 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     (progress.text, progress.paused) = (None, false);
                 }
                 progress.text.get_or_insert_default().push_str(piece);
+                progress.idle = false;
                 Some("Writing".to_owned())
             }
-            "thought" => Some("Thinking".to_owned()),
+            "thought" => {
+                progress.idle = false;
+                Some("Thinking".to_owned())
+            }
             "tool_call" => {
+                progress.idle = false;
                 let doing = grok_tool(event);
                 let id = event["toolCallId"].as_str();
                 if id.is_none_or(|id| progress.logged.insert(id.to_owned())) {
@@ -2786,6 +2901,15 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     if event["kind"] == "execute" {
                         progress.ran(&doing, input["command"].as_str().unwrap_or_default());
                         progress.commands.extend(id.map(str::to_owned));
+                        // A command it does not wait for at all runs in the background: it ends with an update of its own.
+                        if let (Some(id), Some(0)) = (id, input["block_until_ms"].as_u64()) {
+                            if let Some(started) = progress.did.last_mut() {
+                                started.call = Some(id.to_owned());
+                            }
+                            progress.apart.insert(id.to_owned(), true);
+                            let called = text_of(&input["description"]).or_else(|| text_of(&input["command"])).unwrap_or_default();
+                            progress.background.push((id.to_owned(), "local_bash".to_owned(), called));
+                        }
                     } else if let Some(list) = todos(input) {
                         progress.listed("", list);
                     } else {
@@ -2807,7 +2931,27 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             // A command's output comes whole with each update: the one that ends the call is kept.
             // A tool that may have looked at a picture goes in the log once it has ended, with the pictures it holds.
             "tool_call_update" => {
+                let output = &event["rawOutput"];
+                // A command in the background has ended: what it printed and how it ended go under its call.
+                if let Some(call) = text_of(&event["toolCallId"]).filter(|call| output["type"] == "Bash" && progress.apart.contains_key(call)) {
+                    let before = progress.did.len();
+                    let status = match output["exit_code"].as_i64() {
+                        _ if output["timed_out"] == true || !output["signal"].is_null() => "stopped",
+                        Some(0) => "completed",
+                        _ => "failed",
+                    };
+                    progress.background.retain(|(id, _, _)| *id != call);
+                    progress.ended(call, status, None, text_of(&output["output_for_prompt"]));
+                    if let Some((_, pending)) = &mut progress.grok_pending {
+                        pending.extend(progress.did.drain(before..));
+                    }
+                    return progress.idle.then(|| progress.waiting().unwrap_or_else(|| "Working".to_owned()));
+                }
                 let id = event["toolCallId"].as_str().filter(|_| matches!(event["status"].as_str(), Some("completed" | "failed")))?;
+                // One that did not start leaves nothing in the background.
+                if event["status"] == "failed" && progress.apart.remove(id).is_some() {
+                    progress.background.retain(|(call, _, _)| call != id);
+                }
                 let before = progress.did.len();
                 if progress.commands.remove(id) {
                     progress.printed(event["rawOutput"]["output_for_prompt"].as_str().unwrap_or_default());
@@ -2819,12 +2963,14 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 }
                 None
             }
+            // A model call is over: what it wrote is whole, and if that was all, it waits for what runs in the background.
             "usage" => {
                 let usage = event.get("usage").filter(|v| v.is_object()).unwrap_or(event);
                 if let Some((total, cached)) = additive_usage(usage) {
                     progress.record_usage(total, cached, None);
                 }
-                None
+                progress.idle = !progress.paused;
+                progress.waiting()
             }
             "end" => {
                 progress.session = text_of(&event["sessionId"]).or(progress.session.take());
@@ -2851,7 +2997,24 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             progress.session = text_of(&event["sessionID"]).or(progress.session.take());
             let part = &event["part"];
             match event["type"].as_str()? {
-                "step_start" | "reasoning" => Some("Thinking".to_owned()),
+                "step_start" | "reasoning" => {
+                    progress.idle = false;
+                    Some("Thinking".to_owned())
+                }
+                // It has answered, and waits for what it left in the background before it goes on.
+                "background_wait" => {
+                    let jobs = event["jobs"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    progress.background = jobs
+                        .iter()
+                        .map(|job| {
+                            let field = |key: &str| job[key].as_str().unwrap_or_default().to_owned();
+                            let kind = if job["kind"] == "shell" { "local_bash".to_owned() } else { field("kind") };
+                            (field("id"), kind, field("title"))
+                        })
+                        .collect();
+                    progress.idle = true;
+                    progress.waiting()
+                }
                 "text" => {
                     let text = part["text"].as_str().filter(|text| !text.trim().is_empty())?;
                     if progress.paused {
@@ -3343,11 +3506,12 @@ fn is_skippable_claude_user_bytes(trimmed: &[u8], commands_empty: bool, check_re
     true
 }
 
-/// What an agent is doing, said only as the kind of work: thinking, writing, or working with its tools. Which
-/// tool and on what is in its log.
+/// What an agent is doing, said only as the kind of work: thinking, writing, working with its tools, or waiting for
+/// what it left in the background. Which tool and on what is in its log.
 fn gist(doing: String) -> String {
     match doing.as_str() {
         "Thinking" | "Writing" => doing,
+        _ if doing.starts_with("Waiting for") => doing,
         _ => "Working".to_owned(),
     }
 }
@@ -4402,6 +4566,268 @@ pub(crate) mod tests {
                 (StepKind::Tool, "Sub-agent finished".to_owned(), Some(StepAct::AgentDone), None, on("toolu_0176")),
             ]
         );
+    }
+
+    /// What a stream says the agent is doing, as `run` tells it: in a few words, once each time it changes.
+    fn told_notes(progress: &mut Progress, lines: &[Value]) -> Vec<String> {
+        told_notes_of(ProviderId::Claude, progress, lines)
+    }
+
+    fn told_notes_of(provider: ProviderId, progress: &mut Progress, lines: &[Value]) -> Vec<String> {
+        let mut notes: Vec<String> = Vec::new();
+        for line in lines {
+            if let Some(note) = read(provider, line, progress).map(gist) {
+                if notes.last() != Some(&note) {
+                    notes.push(note);
+                }
+            }
+        }
+        notes
+    }
+
+    /// The steps a stream tells, as `run` tells them: kind, body, detail, act, call, within.
+    #[allow(clippy::type_complexity)]
+    fn told_steps(progress: &mut Progress, lines: &[Value]) -> Vec<(StepKind, String, Option<String>, Option<StepAct>, Option<String>, Option<String>)> {
+        told_steps_of(ProviderId::Claude, progress, lines)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn told_steps_of(provider: ProviderId, progress: &mut Progress, lines: &[Value]) -> Vec<(StepKind, String, Option<String>, Option<StepAct>, Option<String>, Option<String>)> {
+        let mut told = Vec::new();
+        for line in lines {
+            read(provider, line, progress);
+            told.extend(progress.ready());
+        }
+        told.extend(progress.rest());
+        told.into_iter().map(|did| (did.kind, did.body, did.detail, did.act, did.call, did.within)).collect()
+    }
+
+    /// Claude Code 2.1.339 as it wrote a short turn, trimmed: it starts a command in the background, says it waits,
+    /// answers, and stays at work; when the command ends, it reads the output and answers again. While it only
+    /// waits it says what for, and the command's output and end go under the call that started it.
+    #[test]
+    fn claude_background_command_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("b1.output");
+        std::fs::write(&output, "done\n\n[exited with code 0]\n").unwrap();
+        let output = output.display().to_string();
+        let lines = [
+            json!({"type": "system", "subtype": "init", "session_id": "s-1"}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_016g", "name": "Bash",
+                "input": {"command": "sleep 20; echo done", "description": "Sleep then say done", "run_in_background": true}}]}}),
+            json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+                {"task_id": "b1", "task_type": "local_bash", "description": "Sleep then say done", "start_time": 1797449697542_u64}]}),
+            json!({"type": "system", "subtype": "task_started", "task_id": "b1", "tool_use_id": "toolu_016g", "description": "Sleep then say done",
+                "is_backgrounded": true, "task_type": "local_bash"}),
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [{"tool_use_id": "toolu_016g", "type": "tool_result",
+                "content": format!("Command running in background with ID: b1. Output is being written to: {output}. You will be notified when it completes."),
+                "is_error": false}]}, "tool_use_result": {"backgroundTaskId": "b1", "backgroundOutputPath": output}}),
+            json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "thinking", "thinking": ""}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text",
+                "text": "The background command is running. I'm waiting for its completion notification before reporting the output."}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "session_id": "s-1",
+                "result": "The background command is running. I'm waiting for its completion notification before reporting the output."}),
+            json!({"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "completed"}}),
+            json!({"type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_016g", "status": "completed",
+                "output_file": output, "summary": "Background command \"Sleep then say done\" completed (exit code 0)", "duration_ms": 20059}),
+            json!({"type": "system", "subtype": "background_tasks_changed", "tasks": []}),
+            json!({"type": "system", "subtype": "init", "session_id": "s-1"}),
+            json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_01Dx", "name": "Read",
+                "input": {"file_path": output}}]}}),
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [{"tool_use_id": "toolu_01Dx", "type": "tool_result",
+                "content": "1\tdone\n2\t\n3\t[exited with code 0]\n4\t"}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text",
+                "text": "The background command finished with exit code 0 and printed \"done\"."}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "session_id": "s-1",
+                "result": "The background command finished with exit code 0 and printed \"done\"."}),
+        ];
+        assert_eq!(
+            told_notes(&mut Progress::default(), &lines),
+            ["Working", "Thinking", "Waiting for: Sleep then say done", "Working", "Thinking", "Working", "Writing"]
+        );
+        let call = Some("toolu_016g".to_owned());
+        let steps = told_steps(&mut Progress { folder: PathBuf::from("/work"), ..Progress::default() }, &lines);
+        assert_eq!(
+            steps[..3],
+            [
+                // What it answered at once is no output of the command's: that comes when it ends.
+                (StepKind::Tool, "Sleep then say done".to_owned(), Some("sleep 20; echo done".to_owned()), Some(StepAct::Run), call.clone(), None),
+                (StepKind::Output, "done\n\n[exited with code 0]".to_owned(), None, None, None, call.clone()),
+                (StepKind::Tool, "Command finished".to_owned(), None, Some(StepAct::AgentDone), None, call),
+            ]
+        );
+        assert_eq!(steps[3].1, "Reading b1.output");
+        assert_eq!(steps.len(), 4);
+    }
+
+    /// Claude Code 2.1.339, trimmed: two commands in the background, one that fails and one it stops, beside a command
+    /// it waits for, which is told as started and ended too. Each command in the background ends under its call, as
+    /// its status says; the one it waited for ends with its call.
+    #[test]
+    fn claude_background_command_fails_or_is_stopped() {
+        let lines = [
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_asqP", "name": "Bash",
+                "input": {"command": "sleep 3; echo oops; exit 3", "description": "Fail after a moment", "run_in_background": true}}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_F5hq", "name": "Bash",
+                "input": {"command": "sleep 120", "description": "Long sleep", "run_in_background": true}}]}}),
+            json!({"type": "system", "subtype": "task_started", "task_id": "b8", "tool_use_id": "toolu_asqP", "is_backgrounded": true, "task_type": "local_bash"}),
+            json!({"type": "system", "subtype": "task_started", "task_id": "bh", "tool_use_id": "toolu_F5hq", "is_backgrounded": true, "task_type": "local_bash"}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_HdV4", "name": "Bash",
+                "input": {"command": "sleep 6", "description": "Wait about six seconds"}}]}}),
+            json!({"type": "system", "subtype": "task_notification", "task_id": "b8", "tool_use_id": "toolu_asqP", "status": "failed",
+                "output_file": "/nowhere/b8.output", "summary": "Background command \"Fail after a moment\" failed with exit code 3"}),
+            json!({"type": "system", "subtype": "task_started", "task_id": "bo", "tool_use_id": "toolu_HdV4", "description": "Wait about six seconds",
+                "is_backgrounded": false, "task_type": "local_bash"}),
+            json!({"type": "system", "subtype": "task_notification", "task_id": "bo", "tool_use_id": "toolu_HdV4", "status": "completed",
+                "output_file": "", "summary": "Wait about six seconds"}),
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [{"tool_use_id": "toolu_HdV4", "type": "tool_result",
+                "content": "(Bash completed with no output)"}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_6rh4", "name": "TaskStop",
+                "input": {"task_id": "bh"}}]}}),
+            json!({"type": "system", "subtype": "task_notification", "task_id": "bh", "tool_use_id": "toolu_F5hq", "status": "stopped",
+                "output_file": "/nowhere/bh.output", "summary": "Long sleep"}),
+        ];
+        let (failed, stopped) = (Some("toolu_asqP".to_owned()), Some("toolu_F5hq".to_owned()));
+        let steps = told_steps(&mut Progress { folder: PathBuf::from("/work"), ..Progress::default() }, &lines);
+        let ends: Vec<_> = steps.iter().filter(|step| step.3 == Some(StepAct::AgentDone)).map(|step| (step.1.as_str(), step.5.clone())).collect();
+        assert_eq!(ends, [("Command failed", failed), ("Command stopped", stopped)]);
+        // The command it waited for printed what its result says, and nothing more.
+        assert!(steps.iter().all(|step| step.1 != "Wait about six seconds" || step.4.is_none()));
+        assert_eq!(steps.iter().filter(|step| step.0 == StepKind::Text).count(), 0);
+    }
+
+    /// Claude Code 2.1.339, trimmed: a sub-agent in the background, which it does not wait for. Its answer comes only
+    /// once the sub-agent has ended, so what it wrote says it waits; what the sub-agent does meanwhile does not change
+    /// that.
+    #[test]
+    fn claude_waits_for_a_sub_agent() {
+        let lines = [
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_uR5h", "name": "Agent",
+                "input": {"description": "Wait then say hi", "prompt": "Run `sleep 10; echo hi` and report what it printed.", "run_in_background": true}}]}}),
+            json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+                {"task_id": "a1", "task_type": "local_agent", "subagent_type": "general-purpose", "description": "Wait then say hi"}]}),
+            json!({"type": "system", "subtype": "task_started", "task_id": "a1", "tool_use_id": "toolu_uR5h", "is_backgrounded": true, "task_type": "local_agent"}),
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [{"tool_use_id": "toolu_uR5h", "type": "tool_result",
+                "content": [{"type": "text", "text": "Async agent launched successfully."}]}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "I started the background agent."}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_uR5h", "message": {"content": [{"type": "tool_use", "id": "toolu_s1", "name": "Bash",
+                "input": {"command": "sleep 10; echo hi", "description": "Sleep then say hi"}}]}}),
+            json!({"type": "system", "subtype": "task_progress", "task_id": "a1", "tool_use_id": "toolu_uR5h", "description": "Running Sleep then say hi"}),
+            json!({"type": "user", "parent_tool_use_id": "toolu_uR5h", "message": {"content": [{"tool_use_id": "toolu_s1", "type": "tool_result", "content": "hi"}]}}),
+            json!({"type": "assistant", "parent_tool_use_id": "toolu_uR5h", "message": {"content": [{"type": "text", "text": "It printed hi."}]}}),
+            json!({"type": "system", "subtype": "task_notification", "task_id": "a1", "tool_use_id": "toolu_uR5h", "status": "completed",
+                "summary": "It printed hi.", "summary_is_report": true}),
+            json!({"type": "system", "subtype": "background_tasks_changed", "tasks": []}),
+            json!({"type": "system", "subtype": "init", "session_id": "s-1"}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "The background agent finished: it printed hi."}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "I started the background agent.", "session_id": "s-1"}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "The background agent finished: it printed hi.", "session_id": "s-1"}),
+        ];
+        assert_eq!(told_notes(&mut Progress::default(), &lines), ["Working", "Waiting for a sub-agent", "Working", "Writing"]);
+    }
+
+    /// Grok Build 1.0.112 as it wrote a short turn, trimmed: a command it does not wait for at all is started in the
+    /// background; it answers, and goes on when the command has ended, which an update of the call says with what it
+    /// printed.
+    #[test]
+    fn grok_background_command_is_waited_for() {
+        let call = "call-c11b-0";
+        let lines = [
+            json!({"type": "tool_call", "toolCallId": call, "title": "run_terminal_command", "kind": "execute", "status": "pending", "toolName": "run_terminal_command",
+                "rawInput": {"command": "sleep 15; echo done", "description": "Run sleep then echo done in background", "block_until_ms": 0}}),
+            json!({"type": "tool_call_update", "toolCallId": call, "status": null, "rawOutput": null}),
+            json!({"type": "tool_call_update", "toolCallId": call, "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "Background task 6713 started"}}],
+                "rawOutput": {"type": "BackgroundTaskStarted", "task_id": "6713", "task_type": "bash", "output_file": "/x/terminal/call-c11b-0.log", "status": "running",
+                    "command": "sleep 15; echo done", "pid": 7290}}),
+            json!({"type": "thought", "data": "Started."}),
+            json!({"type": "text", "data": "I'll"}),
+            json!({"type": "text", "data": " let it run in the background."}),
+            json!({"type": "usage", "usage": {"input_tokens": 798, "output_tokens": 44}}),
+            json!({"type": "tool_call_update", "toolCallId": call, "status": null, "content": [{"type": "content", "content": {"type": "text", "text": "done\n"}}],
+                "rawOutput": {"type": "Bash", "output_for_prompt": "done\n", "exit_code": 0, "command": "sleep 15; echo done", "signal": null, "timed_out": false}}),
+            json!({"type": "thought", "data": "It finished."}),
+            json!({"type": "text", "data": "It printed done."}),
+            json!({"type": "usage", "usage": {"input_tokens": 193, "output_tokens": 151}}),
+            json!({"type": "end", "stopReason": "end_turn", "sessionId": "s-1"}),
+        ];
+        assert_eq!(
+            told_notes_of(ProviderId::Grok, &mut Progress::default(), &lines),
+            ["Working", "Thinking", "Writing", "Waiting for: Run sleep then echo done in background", "Working", "Thinking", "Writing"]
+        );
+        let steps = told_steps_of(ProviderId::Grok, &mut Progress { folder: PathBuf::from("/work"), ..Progress::default() }, &lines);
+        let on = Some(call.to_owned());
+        assert_eq!(
+            steps[..3],
+            [
+                (StepKind::Tool, "Run sleep then echo done in background".to_owned(), Some("sleep 15; echo done".to_owned()), Some(StepAct::Run), on.clone(), None),
+                (StepKind::Output, "done".to_owned(), None, None, None, on.clone()),
+                (StepKind::Tool, "Command finished".to_owned(), None, Some(StepAct::AgentDone), None, on),
+            ]
+        );
+    }
+
+    /// OpenCode 2.5.1, trimmed: once it has answered with a command still in the background, it says it waits for it,
+    /// and goes on, with a step of its own, when the command has ended. It says nothing of that end itself.
+    #[test]
+    fn opencode_waits_for_a_background_command() {
+        let lines = [
+            json!({"type": "step_start", "sessionID": "ses_1", "part": {"type": "step-start"}}),
+            json!({"type": "tool_use", "sessionID": "ses_1", "part": {"id": "prt_1", "tool": "shell", "state": {"status": "completed",
+                "input": {"command": "sleep 15; echo done", "background": true},
+                "output": "Command moved to the background (shell ID: sh_2806).\nPID: 8241",
+                "metadata": {"metadata": {"status": "running", "shellID": "sh_2806", "pid": 8241}}}}}),
+            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"reason": "tool-calls"}}),
+            json!({"type": "step_start", "sessionID": "ses_1", "part": {"type": "step-start"}}),
+            json!({"type": "text", "sessionID": "ses_1", "part": {"text": "Started it in the background."}}),
+            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"reason": "stop"}}),
+            json!({"type": "background_wait", "sessionID": "ses_1", "jobs": [{"id": "sh_2806", "kind": "shell", "title": "sleep 15; echo done"}]}),
+            json!({"type": "step_start", "sessionID": "ses_1", "part": {"type": "step-start"}}),
+            json!({"type": "text", "sessionID": "ses_1", "part": {"text": "It printed done."}}),
+            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"reason": "stop"}}),
+        ];
+        assert_eq!(
+            told_notes_of(ProviderId::OpenCode, &mut Progress::default(), &lines),
+            ["Thinking", "Working", "Thinking", "Writing", "Waiting for: sleep 15; echo done", "Thinking", "Writing"]
+        );
+    }
+
+    /// What the agent waits for, by what runs in the background: one command by what it was called, else how many of
+    /// each kind.
+    #[test]
+    fn waiting_for_what_runs_in_the_background() {
+        let running = |kinds: &[(&str, &str)]| {
+            waiting_for(&kinds.iter().map(|(kind, called)| (String::new(), (*kind).to_owned(), (*called).to_owned())).collect::<Vec<_>>())
+        };
+        let command = ("local_bash", "Watch GitHub until the release is published");
+        let agent = ("local_agent", "Count words");
+        assert_eq!(running(&[command]), "Waiting for: Watch GitHub until the release is published");
+        assert_eq!(running(&[("local_bash", "")]), "Waiting for a background command");
+        assert_eq!(running(&[command, command]), "Waiting for 2 background commands");
+        assert_eq!(running(&[agent]), "Waiting for a sub-agent");
+        assert_eq!(running(&[agent, agent, agent]), "Waiting for 3 sub-agents");
+        assert_eq!(running(&[command, agent]), "Waiting for a background command and a sub-agent");
+        assert_eq!(running(&[command, command, agent]), "Waiting for 2 background commands and a sub-agent");
+        assert_eq!(running(&[("monitor", "Watch the log")]), "Waiting for a background task");
+        assert_eq!(running(&[command, ("monitor", "Watch the log")]), "Waiting for 2 background tasks");
+    }
+
+    /// "Writing" is said while words come, and no longer: thinking after them is thinking, and once the agent has
+    /// answered with something in the background, it waits for that.
+    #[test]
+    fn claude_writing_ends_with_the_words() {
+        let wrote = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "Checking."}]}});
+        let thinks = json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50});
+        let answered = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Checking.", "session_id": "s-1"});
+        let running = json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_type": "local_bash", "description": "Poll the release"}]});
+        assert_eq!(told_notes(&mut Progress::default(), &[wrote.clone(), thinks.clone()]), ["Writing", "Thinking"]);
+        // Something starts in the background after its words: it waits once it has answered.
+        assert_eq!(told_notes(&mut Progress::default(), &[wrote.clone(), running.clone(), answered]), ["Writing", "Waiting for: Poll the release"]);
+        // With something in the background already, its words are whole when they come: it waits after them, until
+        // it thinks again.
+        assert_eq!(told_notes(&mut Progress::default(), &[running, wrote, thinks]), ["Waiting for: Poll the release", "Thinking"]);
     }
 
     /// Claude Code's lines are the ones version 2.1.337 writes; the others are the shapes in their makers' documentation

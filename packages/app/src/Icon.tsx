@@ -37,6 +37,7 @@ import ResetIcon from 'lucide-react-native/icons/rotate-ccw';
 import SettingsIcon from 'lucide-react-native/icons/settings';
 import ShieldCheckIcon from 'lucide-react-native/icons/shield-check';
 import SlashIcon from 'lucide-react-native/icons/square-slash';
+import TerminalIcon from 'lucide-react-native/icons/square-terminal';
 import PlusIcon from 'lucide-react-native/icons/plus';
 import TrashIcon from 'lucide-react-native/icons/trash-2';
 import UsersIcon from 'lucide-react-native/icons/users';
@@ -126,7 +127,7 @@ const icons = {
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, plus: PlusIcon, refresh: RefreshIcon, reset: ResetIcon, settings: SettingsIcon,
-  shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon,
+  shieldCheck: ShieldCheckIcon, search: SearchGlyph, slash: SlashIcon, terminal: TerminalIcon,
   trash: TrashIcon, users: UsersIcon, close: CloseIcon, branch: BranchIcon, zap: ZapIcon,
 };
 
