@@ -986,5 +986,5 @@ fn main() {
 
 /// One step of an agent's own, as a CLI tells it.
 fn did(kind: StepKind, body: &str, detail: Option<&str>) -> Did {
-    Did { kind, body: body.to_owned(), detail: detail.map(str::to_owned), call: None, within: None, act: None }
+    Did { kind, body: body.to_owned(), detail: detail.map(str::to_owned), call: None, within: None, act: None, seen: Vec::new() }
 }

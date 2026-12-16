@@ -13,10 +13,10 @@ use crate::model::{
     Automation, Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Seat, Settings, Step, StepAct, StepKind, Task, TaskLanding,
     TaskStatus, TeamSetup, Verdict, Waiting, LEAD,
 };
-use crate::providers::Did;
+use crate::providers::{Did, Seen, STEP_PICTURE_BYTES};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 25;
+const SCHEMA_VERSION: i64 = 26;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 const MAX_READERS: usize = 4;
 
@@ -48,7 +48,7 @@ create table sessions (channel_id text not null references channels(id) on delet
 create index sessions_lead on sessions (channel_id, provider) where handle = 'lead';
 create table steps (id integer primary key, channel_id text not null references channels(id) on delete cascade,
   run_id text not null, handle text not null, after_seq integer not null, kind text not null, body text not null,
-  detail text, at integer not null, call_id text, within_call text, act text);
+  detail text, at integer not null, call_id text, within_call text, act text, images text);
 create index steps_by_agent on steps (channel_id, run_id, handle, id);
 create index steps_by_channel_id on steps (channel_id, id);
 create index steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';
@@ -103,6 +103,11 @@ const MIGRATE_24_TO_25: &str = "
 alter table channels add column extra_folders text not null default '[]';
 ";
 
+/// Brings a v25 database to v26 in place: a tool step keeps the pictures it looked at, as a JSON list like a message's.
+const MIGRATE_25_TO_26: &str = "
+alter table steps add column images text;
+";
+
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
 const FIRST_CHANNEL: &str = "first_channel";
 
@@ -141,6 +146,7 @@ struct PendingStep {
     after: i64,
     at: i64,
     did: Did,
+    images: Vec<MessageImage>,
     slot: Arc<(Mutex<Option<Result<Step>>>, Condvar)>,
 }
 
@@ -612,10 +618,11 @@ fn parse_author_cached(raw: Option<&str>, cache: &mut Vec<(String, Author)>) -> 
     Some(parsed)
 }
 
-const INSERT_STEP: &str = "insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act)
-     values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
+const INSERT_STEP: &str = "insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act, images)
+     values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
 
-fn step_of(id: i64, channel_id: &str, run_id: &str, handle: &str, after: i64, at: i64, did: Did) -> Step {
+#[allow(clippy::too_many_arguments)]
+fn step_of(id: i64, channel_id: &str, run_id: &str, handle: &str, after: i64, at: i64, did: Did, images: Vec<MessageImage>) -> Step {
     Step {
         id,
         channel_id: channel_id.to_owned(),
@@ -629,7 +636,13 @@ fn step_of(id: i64, channel_id: &str, run_id: &str, handle: &str, after: i64, at
         call: did.call,
         within: did.within,
         act: did.act,
+        images,
     }
+}
+
+/// A step's pictures as its row keeps them: a JSON list, or nothing for none.
+fn images_json(images: &[MessageImage]) -> Option<String> {
+    (!images.is_empty()).then(|| serde_json::to_string(images).ok()).flatten()
 }
 
 fn map_step_row(channel_id: &str, row: &Row) -> rusqlite::Result<Step> {
@@ -647,6 +660,7 @@ fn map_step_row(channel_id: &str, row: &Row) -> rusqlite::Result<Step> {
         call: row.get(8)?,
         within: row.get(9)?,
         act: row.get::<_, Option<String>>(10)?.as_deref().and_then(step_act_from_str),
+        images: col_opt_str(row, 11)?.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
     })
 }
 
@@ -807,7 +821,7 @@ impl Store {
         let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         if version < SCHEMA_VERSION {
             let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0)).map_err(failed)?;
-            if (19..=24).contains(&version) && tables > 0 {
+            if (19..=25).contains(&version) && tables > 0 {
                 let tx = db.unchecked_transaction().map_err(failed)?;
                 if version == 19 {
                     tx.execute_batch(MIGRATE_19_TO_20).map_err(failed)?;
@@ -825,7 +839,10 @@ impl Store {
                 if version <= 23 {
                     tx.execute_batch(MIGRATE_23_TO_24).map_err(failed)?;
                 }
-                tx.execute_batch(MIGRATE_24_TO_25).map_err(failed)?;
+                if version <= 24 {
+                    tx.execute_batch(MIGRATE_24_TO_25).map_err(failed)?;
+                }
+                tx.execute_batch(MIGRATE_25_TO_26).map_err(failed)?;
                 tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
                 tx.commit().map_err(failed)?;
                 crate::log_info!("store", "brought the schema v{version} database to v{SCHEMA_VERSION}");
@@ -2039,11 +2056,21 @@ impl Store {
                                             item.at,
                                             item.did.call,
                                             item.did.within,
-                                            item.did.act.map(step_act_str)
+                                            item.did.act.map(step_act_str),
+                                            images_json(&item.images)
                                         ])
                                         .map_err(failed)
                                     {
-                                        Ok(_) => produced.push(step_of(tx.last_insert_rowid(), &item.channel_id, &item.run_id, &item.handle, item.after, item.at, item.did)),
+                                        Ok(_) => produced.push(step_of(
+                                            tx.last_insert_rowid(),
+                                            &item.channel_id,
+                                            &item.run_id,
+                                            &item.handle,
+                                            item.after,
+                                            item.at,
+                                            item.did,
+                                            item.images,
+                                        )),
                                         Err(err) => {
                                             failed_err = Some(err);
                                             break;
@@ -2079,14 +2106,15 @@ impl Store {
 
     /// Keeps one thing an agent did in a turn that began after the message with the `seq` `after`.
     /// Uses synchronous group-commit batching when multiple workers write concurrently, with zero overhead when uncontended.
-    pub fn add_step(&self, channel_id: &str, run_id: &str, handle: &str, after: i64, did: Did) -> Result<Step> {
+    pub fn add_step(&self, channel_id: &str, run_id: &str, handle: &str, after: i64, mut did: Did) -> Result<Step> {
+        let images = self.keep_pictures(channel_id, std::mem::take(&mut did.seen));
         let at = now();
         let (lock, _) = &self.step_batcher;
         let role = {
             let mut batcher = lock.lock().unwrap_or_else(|p| p.into_inner());
             if !batcher.committing && batcher.queue.is_empty() {
                 batcher.committing = true;
-                Ok(did)
+                Ok((did, images))
             } else {
                 let slot = Arc::new((Mutex::new(None), Condvar::new()));
                 batcher.queue.push_back(PendingStep {
@@ -2096,14 +2124,15 @@ impl Store {
                     after,
                     at,
                     did,
+                    images,
                     slot: Arc::clone(&slot),
                 });
                 Err(slot)
             }
         };
 
-        let did = match role {
-            Ok(did) => did,
+        let (did, images) = match role {
+            Ok(own) => own,
             Err(slot) => {
                 let (res_lock, cvar) = &*slot;
                 let mut guard = res_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -2122,10 +2151,23 @@ impl Store {
             db.prepare_cached(INSERT_STEP)
                 .map_err(failed)
                 .and_then(|mut stmt| {
-                    stmt.execute(params![channel_id, run_id, handle, after, step_kind_str(did.kind), did.body, did.detail, at, did.call, did.within, did.act.map(step_act_str)])
-                        .map_err(failed)
+                    stmt.execute(params![
+                        channel_id,
+                        run_id,
+                        handle,
+                        after,
+                        step_kind_str(did.kind),
+                        did.body,
+                        did.detail,
+                        at,
+                        did.call,
+                        did.within,
+                        did.act.map(step_act_str),
+                        images_json(&images)
+                    ])
+                    .map_err(failed)
                 })
-                .map(|_| step_of(db.last_insert_rowid(), channel_id, run_id, handle, after, at, did))
+                .map(|_| step_of(db.last_insert_rowid(), channel_id, run_id, handle, after, at, did, images))
         };
 
         loop {
@@ -2152,16 +2194,36 @@ impl Store {
             let did = items.into_iter().next().unwrap();
             return Ok(vec![self.add_step(channel_id, run_id, handle, after, did)?]);
         }
+        let items: Vec<(Did, Vec<MessageImage>)> = items
+            .into_iter()
+            .map(|mut did| {
+                let images = self.keep_pictures(channel_id, std::mem::take(&mut did.seen));
+                (did, images)
+            })
+            .collect();
         let db = self.lock();
         let at = now();
         let tx = db.unchecked_transaction().map_err(failed)?;
         let mut out = Vec::with_capacity(items.len());
         {
             let mut stmt = tx.prepare_cached(INSERT_STEP).map_err(failed)?;
-            for did in items {
-                stmt.execute(params![channel_id, run_id, handle, after, step_kind_str(did.kind), did.body, did.detail, at, did.call, did.within, did.act.map(step_act_str)])
-                    .map_err(failed)?;
-                out.push(step_of(tx.last_insert_rowid(), channel_id, run_id, handle, after, at, did));
+            for (did, images) in items {
+                stmt.execute(params![
+                    channel_id,
+                    run_id,
+                    handle,
+                    after,
+                    step_kind_str(did.kind),
+                    did.body,
+                    did.detail,
+                    at,
+                    did.call,
+                    did.within,
+                    did.act.map(step_act_str),
+                    images_json(&images)
+                ])
+                .map_err(failed)?;
+                out.push(step_of(tx.last_insert_rowid(), channel_id, run_id, handle, after, at, did, images));
             }
         }
         tx.commit().map_err(failed)?;
@@ -2189,18 +2251,29 @@ impl Store {
             .optional()
             .map_err(failed)?;
         let Some(cutoff_id) = cutoff else { return Ok(0) };
-        let deleted = match keep_run_id {
+        // Each deleted step's pictures, so their copies go with it.
+        let pictures: Vec<Option<String>> = match keep_run_id {
             Some(keep) => db
-                .prepare_cached("delete from steps where channel_id = ?1 and id <= ?2 and run_id <> ?3")
+                .prepare_cached("delete from steps where channel_id = ?1 and id <= ?2 and run_id <> ?3 returning images")
                 .map_err(failed)?
-                .execute(params![channel_id, cutoff_id, keep])
+                .query_map(params![channel_id, cutoff_id, keep], |row| row.get(0))
+                .map_err(failed)?
+                .collect::<rusqlite::Result<_>>()
                 .map_err(failed)?,
             None => db
-                .prepare_cached("delete from steps where channel_id = ?1 and id <= ?2")
+                .prepare_cached("delete from steps where channel_id = ?1 and id <= ?2 returning images")
                 .map_err(failed)?
-                .execute(params![channel_id, cutoff_id])
+                .query_map(params![channel_id, cutoff_id], |row| row.get(0))
+                .map_err(failed)?
+                .collect::<rusqlite::Result<_>>()
                 .map_err(failed)?,
         };
+        let deleted = pictures.len();
+        for raw in pictures.into_iter().flatten() {
+            for image in serde_json::from_str::<Vec<MessageImage>>(&raw).unwrap_or_default() {
+                let _ = std::fs::remove_file(&image.path);
+            }
+        }
         if deleted > 0 {
             Self::reclaim_freelist(&db, Some(256));
             crate::log_debug!("store", "pruned {deleted} old step(s) from channel {channel_id}");
@@ -2219,7 +2292,7 @@ impl Store {
         let db = self.read_lock();
         let Some(limit) = limit else {
             let mut query = db
-                .prepare_cached("select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps where channel_id = ?1 and run_id = ?2 and handle = ?3 order by id")
+                .prepare_cached("select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act, images from steps where channel_id = ?1 and run_id = ?2 and handle = ?3 order by id")
                 .map_err(failed)?;
             let rows = query.query_map(params![channel_id, run_id, handle], |row| map_step_row(channel_id, row)).map_err(failed)?;
             return rows.collect::<rusqlite::Result<_>>().map_err(failed);
@@ -2228,7 +2301,7 @@ impl Store {
         let mut out: Vec<Step> = if let Some(before) = before_id {
             let mut query = db
                 .prepare_cached(
-                    "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps
+                    "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act, images from steps
                      where channel_id = ?1 and run_id = ?2 and handle = ?3 and id < ?4
                      order by id desc limit ?5",
                 )
@@ -2238,7 +2311,7 @@ impl Store {
         } else {
             let mut query = db
                 .prepare_cached(
-                    "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps
+                    "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act, images from steps
                      where channel_id = ?1 and run_id = ?2 and handle = ?3
                      order by id desc limit ?4",
                 )
@@ -2253,7 +2326,7 @@ impl Store {
     fn last_steps_in(db: &Connection, channel_id: &str) -> Result<Vec<Step>> {
         let mut query = db
             .prepare_cached(
-                "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps
+                "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act, images from steps
                  where id in (select max(id) from steps where channel_id = ?1 and kind = 'tool' group by handle)
                  order by id",
             )
@@ -2641,6 +2714,36 @@ impl Store {
         Ok(saved)
     }
 
+    /// Keeps a copy of each picture a step looked at in `images/<channel_id>/`, as a message's images are kept: the
+    /// bytes its tool's result held, or the file it read as it is now. One that is not a PNG, JPEG, GIF or WebP, is
+    /// larger than `STEP_PICTURE_BYTES`, or cannot be read or written is left out, and the step reads as it would
+    /// without it.
+    fn keep_pictures(&self, channel_id: &str, seen: Vec<Seen>) -> Vec<MessageImage> {
+        let mut kept = Vec::new();
+        for picture in seen {
+            let bytes = match picture {
+                Seen::Bytes { data, .. } => data,
+                Seen::File(path) => match std::fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() && meta.len() <= STEP_PICTURE_BYTES as u64 => std::fs::read(&path).unwrap_or_default(),
+                    _ => continue,
+                },
+            };
+            let Some(media_type) = media_type_from_bytes(&bytes).filter(|kind| matches!(*kind, "image/png" | "image/jpeg" | "image/gif" | "image/webp")) else {
+                continue;
+            };
+            if bytes.len() > STEP_PICTURE_BYTES {
+                continue;
+            }
+            let dir = self.images_dir.join(channel_id);
+            let target = dir.join(format!("{}.{}", random_id(8), extension_for_media_type(media_type)));
+            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, &bytes)) {
+                Ok(()) => kept.push(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned() }),
+                Err(error) => crate::log_debug!("store", "could not keep a step's picture: {error}"),
+            }
+        }
+        kept
+    }
+
     /// Reads a stored image inside Umbratic's `images/` folder and returns a `data:` URL.
     pub fn read_image(&self, path: &str) -> Result<String> {
         let root = std::fs::canonicalize(&self.images_dir).map_err(|error| format!("Could not open image: {error}."))?;
@@ -2848,6 +2951,74 @@ mod tests {
     use super::*;
     use crate::model::{ChannelKind, LEAD};
 
+    /// The schema as it was at v25, before steps kept the pictures they looked at.
+    fn v25() -> String {
+        let v25 = SCHEMA.replace(", act text, images text);", ", act text);");
+        assert_ne!(v25, SCHEMA);
+        v25
+    }
+
+    /// A v25 database is kept and brought to v26 in place; a step keeps a copy of each picture it looked at that can
+    /// be shown, a missing or unreadable one is left out, and a pruned step's copies go with it.
+    #[test]
+    fn steps_keep_copies_of_the_pictures_they_looked_at() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(&v25()).unwrap();
+            db.execute_batch(
+                "insert into channels (id, kind, name, folder, created_at) values ('c1', 'channel', 'general', '/tmp/repo', 1);
+                 pragma user_version = 25;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let png = decode_base64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==").unwrap();
+        let file = data.path().join("shot.png");
+        std::fs::write(&file, &png).unwrap();
+        let looked = |seen: Vec<Seen>| Did {
+            kind: StepKind::Tool,
+            body: "Reading shot.png".to_owned(),
+            detail: None,
+            call: None,
+            within: None,
+            act: Some(StepAct::Read),
+            seen,
+        };
+        let steps = store
+            .add_steps_batch(
+                "c1",
+                "r1",
+                "lead",
+                0,
+                vec![
+                    looked(vec![Seen::Bytes { data: png.clone(), media_type: "image/png".to_owned() }, Seen::File(file.clone())]),
+                    looked(vec![Seen::File(data.path().join("gone.png")), Seen::Bytes { data: b"not a picture".to_vec(), media_type: "image/png".to_owned() }]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(steps[0].images.len(), 2);
+        assert!(steps[1].images.is_empty());
+        // The copy is what was looked at, whatever becomes of the file.
+        std::fs::remove_file(&file).unwrap();
+        let kept = store.steps("c1", "r1", "lead").unwrap();
+        assert_eq!(kept[0].images, steps[0].images);
+        assert!(kept[0].images.iter().all(|image| image.media_type == "image/png" && store.read_image(&image.path).unwrap().starts_with("data:image/png;base64,")));
+        assert!(serde_json::to_value(&kept[1]).unwrap().get("images").is_none());
+
+        let one = store.add_step("c1", "r1", "lead", 0, looked(vec![Seen::Bytes { data: png, media_type: "image/png".to_owned() }])).unwrap();
+        assert_eq!(one.images.len(), 1);
+        let filler: Vec<Did> = (0..600).map(|i| Did { body: format!("step {i}"), seen: Vec::new(), ..looked(Vec::new()) }).collect();
+        store.add_steps_batch("c1", "r2", "lead", 0, filler).unwrap();
+        store.prune_steps("c1", None, 100).unwrap();
+        assert!(store.steps("c1", "r1", "lead").unwrap().is_empty());
+        assert!(kept[0].images.iter().chain(&one.images).all(|image| !Path::new(&image.path).exists()));
+    }
+
     fn seat() -> Seat {
         Seat { provider: ProviderId::Claude, model: "m".into(), effort: "default".into(), fast: false }
     }
@@ -2946,7 +3117,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v19 = SCHEMA
+            let v19 = v25()
                 .replace(" draft_images text,", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "").replace(", act text", "")
                 .replace(", call_id text, within_call text", "")
                 .replace(", question text", "")
@@ -2982,6 +3153,7 @@ mod tests {
             call: call.map(str::to_owned),
             within: within.map(str::to_owned),
             act: None,
+            seen: Vec::new(),
         };
         let added = store
             .add_steps_batch("c1", "r1", "lead", 2, vec![did("Working with a sub-agent", Some("toolu_1"), None), did("Running ls", None, Some("toolu_1"))])
@@ -3011,7 +3183,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v20 = SCHEMA
+            let v20 = v25()
                 .replace(" draft_images text,", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "").replace(", act text", "")
                 .replace(", question text", "")
                 .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
@@ -3239,7 +3411,7 @@ mod tests {
         let ws = store.add_channel(ChannelKind::Channel, "general", Some("/tmp/repo"), None, false).unwrap().id;
         let mut ids = Vec::new();
         for i in 1..=12 {
-            let step = store.add_step(&ws, "r1", "worker-1", 1, Did { kind: StepKind::Tool, body: format!("step {i}"), detail: None, call: None, within: None, act: None }).unwrap();
+            let step = store.add_step(&ws, "r1", "worker-1", 1, Did { kind: StepKind::Tool, body: format!("step {i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() }).unwrap();
             ids.push(step.id);
         }
         // Reader connection sees WAL writes immediately and returns pages oldest-first.
@@ -3261,7 +3433,7 @@ mod tests {
             let mut stmt = reader.prepare(&format!("explain query plan {sql}")).unwrap();
             stmt.query_map([], |row| row.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect()
         };
-        let step_plan = plan("select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps where channel_id = 'w' and run_id = 'r' and handle = 'h' and id < 99 order by id desc limit 40");
+        let step_plan = plan("select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act, images from steps where channel_id = 'w' and run_id = 'r' and handle = 'h' and id < 99 order by id desc limit 40");
         assert!(step_plan.iter().any(|line| line.contains("steps_by_agent")), "{step_plan:?}");
         let msg_plan = plan("select coalesce(max(seq), 0) from messages where channel_id = 'w' and main = 1 and sender <> 'user' and seq <= 99");
         assert!(msg_plan.iter().any(|line| line.contains("messages_main")), "{msg_plan:?}");
@@ -3454,7 +3626,7 @@ mod tests {
 
         // A database of an earlier version that is kept is not due one; one that is replaced starts afresh, and is.
         for (version, schema, due) in [
-            (21, SCHEMA.replace(" draft_images text,", "").replace(", act text", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", ""), false),
+            (21, v25().replace(" draft_images text,", "").replace(", act text", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", ""), false),
             (13, "create table folders (id text primary key);".to_owned(), true),
         ] {
             let older = tempfile::tempdir().unwrap();
@@ -3477,7 +3649,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v21 = SCHEMA.replace(" draft_images text,", "").replace(", act text", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "");
+            let v21 = v25().replace(" draft_images text,", "").replace(", act text", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "");
             assert_ne!(v21, SCHEMA);
             db.execute_batch(&v21).unwrap();
             db.execute_batch(
@@ -3508,7 +3680,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v22 = SCHEMA.replace(", act text", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "");
+            let v22 = v25().replace(", act text", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "");
             assert_ne!(v22, SCHEMA);
             db.execute_batch(&v22).unwrap();
             db.execute_batch(
@@ -3522,7 +3694,7 @@ mod tests {
         let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(store.steps("c1", "r1", "lead").unwrap()[0].act, None);
-        let did = |act| Did { kind: StepKind::Tool, body: "Added task Ship it".to_owned(), detail: None, call: None, within: None, act };
+        let did = |act| Did { kind: StepKind::Tool, body: "Added task Ship it".to_owned(), detail: None, call: None, within: None, act, seen: Vec::new() };
         store.add_steps_batch("c1", "r1", "lead", 2, vec![did(Some(StepAct::TaskAdded)), did(Some(StepAct::TaskStarted))]).unwrap();
         store.add_step("c1", "r1", "lead", 2, did(Some(StepAct::Run))).unwrap();
         drop(store);
@@ -3539,7 +3711,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v23 = SCHEMA.replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "");
+            let v23 = v25().replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "");
             assert_ne!(v23, SCHEMA);
             db.execute_batch(&v23).unwrap();
             db.execute_batch(
@@ -3589,7 +3761,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v24 = SCHEMA.replace(" extra_folders text not null default '[]',\n ", "");
+            let v24 = v25().replace(" extra_folders text not null default '[]',\n ", "");
             assert_ne!(v24, SCHEMA);
             db.execute_batch(&v24).unwrap();
             db.execute_batch(
@@ -3655,10 +3827,10 @@ mod tests {
         let ws = store.add_channel(ChannelKind::Channel, "general", Some("/tmp/repo"), None, false).unwrap().id;
         let dm = store.add_channel(ChannelKind::Dm, "New chat", None, Some(&seat()), false).unwrap().id;
 
-        let old_batch: Vec<Did> = (0..600).map(|i| Did { kind: StepKind::Tool, body: format!("old {i}"), detail: None, call: None, within: None, act: None }).collect();
+        let old_batch: Vec<Did> = (0..600).map(|i| Did { kind: StepKind::Tool, body: format!("old {i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() }).collect();
         let kept_old = store.add_steps_batch(&ws, "old-run", LEAD, 1, old_batch).unwrap();
         assert_eq!(kept_old.len(), 600);
-        let new_batch: Vec<Did> = (0..100).map(|i| Did { kind: StepKind::Tool, body: format!("new {i}"), detail: None, call: None, within: None, act: None }).collect();
+        let new_batch: Vec<Did> = (0..100).map(|i| Did { kind: StepKind::Tool, body: format!("new {i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() }).collect();
         store.add_steps_batch(&ws, "active-run", LEAD, 2, new_batch).unwrap();
 
         // 700 > max(100) + 500 -> prunes oldest steps from `old-run` while preserving `active-run`.
@@ -3694,7 +3866,7 @@ mod tests {
         let w2 = store.add_channel(ChannelKind::Channel, "W2", Some("/tmp/f2"), None, false).unwrap().id;
         let big = "x".repeat(4000);
         for ws in [&w1, &w2] {
-            let batch: Vec<Did> = (0..300).map(|_| Did { kind: StepKind::Output, body: big.clone(), detail: None, call: None, within: None, act: None }).collect();
+            let batch: Vec<Did> = (0..300).map(|_| Did { kind: StepKind::Output, body: big.clone(), detail: None, call: None, within: None, act: None, seen: Vec::new() }).collect();
             store.add_steps_batch(ws, "r1", LEAD, 1, batch).unwrap();
         }
         store.close_cleanly();

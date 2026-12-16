@@ -5,6 +5,7 @@ import {Engine, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur} from './host';
 import {createNotifier} from './notify';
 import {keepNotes, tellNote} from './notes';
+import {readKeptPicturesWith} from './Thumb';
 import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
@@ -532,6 +533,7 @@ export function useEngine(props: EngineProps | undefined) {
       save: (id, images) => engine.call('channels.setDraftImages', {id, images}),
       load: id => engine.call('channels.draftImages', {id}),
     });
+    readKeptPicturesWith(path => engine.call('images.read', {path}));
     const offQuit = onWillTerminate(() => flushDrafts());
     // Nothing is told about the channel the person is looking at.
     let focused = true;
@@ -639,6 +641,7 @@ export function useEngine(props: EngineProps | undefined) {
       void flushDrafts();
       configureDraftSaver(null);
       configureDraftImageStore(null);
+      readKeptPicturesWith(null);
       offs.forEach(off => off());
       engine.close();
     };
@@ -691,7 +694,6 @@ export function useEngine(props: EngineProps | undefined) {
       const id = channelId ?? openRef.current;
       if (id) call('send.now', {channelId: id}).catch(fail);
     },
-    readImage(path: string): Promise<string> { return call('images.read', {path}); },
     /** Stops a channel's lead and every task, or with `taskId` only that task. */
     stop(channelId?: string, taskId?: string) {
       const id = channelId ?? openRef.current;

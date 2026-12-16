@@ -4,12 +4,14 @@ import {mono} from './colors';
 import {Hoverable} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
+import {ImageLightbox} from './ImageLightbox';
 import {FileLink, Markdown, namesFile} from './Markdown';
 import {listenNote, noteOf} from './notes';
-import type {Step} from './protocol';
-import {outputEnd, stepRows, type StepRow} from './runs';
+import type {MessageImage, Step} from './protocol';
+import {outputEnd, stepPictures, stepRows, type StepRow} from './runs';
 import {stretches, summary} from './stretches';
 import {themed, useTheme} from './theme';
+import {KeptThumb, STEP_PICTURE, type ImagePreview} from './Thumb';
 
 /** The lines of a command, and of what it printed, that show before the rest is asked for. */
 const GIVEN_LINES = 4;
@@ -265,6 +267,7 @@ const Did = memo(function Did({step, output, inner, inline, nested, onOpenFile}:
   const [shown, setShown] = useState<Shown>('none');
   if (step.kind === 'text') return <Markdown body={step.body} style={inline ? styles.saidInline : styles.said} surface={inline ? colors.bg : colors.panel} onFilePress={onOpenFile} />;
   if (step.kind === 'output') return <Mono text={step.body} most={OUTPUT_LINES} end boxed />;
+  const pictures = stepPictures(step);
   const detailLines = step.detail ? step.detail.split('\n').map(line => line.trim()).filter(Boolean) : [];
   const detailFiles = onOpenFile && detailLines.length > 0 && detailLines.length <= 20 && detailLines.every(namesFile) ? detailLines : null;
   const command = detailFiles ? null : step.detail;
@@ -285,6 +288,7 @@ const Did = memo(function Did({step, output, inner, inline, nested, onOpenFile}:
             : <Icon name={shown === 'none' ? 'chevronRight' : 'chevronDown'} color={colors.faint} size={11} />}
         </>}
       </Hoverable>
+      {pictures.length ? <Pictures images={pictures} /> : null}
       {shown !== 'none' && command
         ? <Text selectable {...noFocusRing} numberOfLines={shown === 'some' ? GIVEN_LINES : undefined} style={styles.mono}>{command}</Text>
         : null}
@@ -308,6 +312,7 @@ const Did = memo(function Did({step, output, inner, inline, nested, onOpenFile}:
         <FileLink code={bodyFile.path} onPress={onOpenFile} style={styles.toolFile} />
       </Text>
       : <Text selectable {...noFocusRing} style={[styles.toolText, inline && styles.toolTextInline]}>{step.body}</Text>}
+    {pictures.length ? <Pictures images={pictures} /> : null}
     {detailFiles && onOpenFile ? <View style={styles.detailFiles}>
       {detailFiles.map((file, index) => (
         <Hoverable key={index} accessibilityRole="link" accessibilityLabel={`Open ${file}`}
@@ -321,6 +326,17 @@ const Did = memo(function Did({step, output, inner, inline, nested, onOpenFile}:
   </View>;
 }, (a: DidProps, b: DidProps) => a.step === b.step && a.output === b.output && a.inline === b.inline && a.nested === b.nested
   && a.onOpenFile === b.onOpenFile && sameRows(a.inner, b.inner));
+
+/** The pictures a tool looked at, small under its line in a row that wraps: one pressed opens larger. */
+const Pictures = memo(function Pictures({images}: {images: MessageImage[]}) {
+  const styles = useStyles();
+  const [preview, setPreview] = useState<ImagePreview | null>(null);
+  const close = useCallback(() => setPreview(null), []);
+  return <View style={styles.pictures}>
+    {images.map((image, index) => <KeptThumb key={`${image.path}-${index}`} image={image} bounds={STEP_PICTURE} label="View the picture" onPreview={setPreview} />)}
+    {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} onClose={close} /> : null}
+  </View>;
+});
 
 /** Slices the first `most` lines of `text` and counts total lines without allocating a full split array. */
 function outputStart(text: string, most: number): {text: string; lines: number; cut: boolean} {
@@ -367,6 +383,7 @@ const useStyles = themed(colors => StyleSheet.create({
   toolFile: {lineHeight: 19},
   // The line of a command, which opens it: as wide as its words, on a ground of its own when pointed at.
   fold: {flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start', maxWidth: '100%', paddingHorizontal: 6, marginLeft: -6, borderRadius: 6},
+  pictures: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 6, marginTop: 3, marginBottom: 2},
   detailFiles: {gap: 2, alignItems: 'flex-start', minWidth: 0, maxWidth: '100%'},
   detailFileRow: {flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%', paddingHorizontal: 6, paddingVertical: 2, marginLeft: -6, borderRadius: 6},
   detailFileText: {fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.link, flexShrink: 1},

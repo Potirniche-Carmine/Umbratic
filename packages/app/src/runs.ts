@@ -1,4 +1,4 @@
-import type {Agent, Message, Provider, Step} from './protocol';
+import type {Agent, Message, MessageImage, Provider, Step} from './protocol';
 import {namesFile} from './syntax';
 import {SUBAGENT, agentModelName, authorModelName, roleLabel} from './team';
 
@@ -613,6 +613,14 @@ function pairRows(steps: Step[]): StepRow[] {
     while (at < end) rows.push({step: steps[at++]});
   }
   return rows;
+}
+
+const NO_PICTURES: MessageImage[] = [];
+
+/** The pictures a step shows under its line: those a tool looked at, as the engine kept them, and none for any other
+ * step. */
+export function stepPictures(step: Step): MessageImage[] {
+  return step.kind === 'tool' && step.images?.length ? step.images : NO_PICTURES;
 }
 
 /**

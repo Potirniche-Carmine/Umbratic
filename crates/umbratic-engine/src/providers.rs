@@ -1176,6 +1176,71 @@ pub struct Did {
     pub within: Option<String>,
     /// On a tool: what kind of thing it did.
     pub act: Option<StepAct>,
+    /// On a tool: the pictures it looked at, which the store keeps a copy of with the step.
+    pub seen: Vec<Seen>,
+}
+
+/// A picture a tool looked at, as its CLI told it: the bytes its result held, or the file it read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Seen {
+    Bytes { data: Vec<u8>, media_type: String },
+    File(PathBuf),
+}
+
+/// At most this many pictures of one turn's steps are kept.
+pub const STEP_PICTURES: usize = 8;
+/// A picture larger than this is not kept with its step.
+pub const STEP_PICTURE_BYTES: usize = 4 << 20;
+
+/// Whether a path names a picture, by its extension.
+fn picture_path(path: &str) -> bool {
+    let extension = Path::new(path).extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase();
+    matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+}
+
+/// The pictures in what a tool gave back, in each shape the CLIs write one: Claude Code's (`source.data`), MCP's
+/// (`data` and `mimeType`), Grok Build's (that, inside a `content` block) and OpenCode's (a `data:` URL as `uri` or
+/// `url`). One larger than `STEP_PICTURE_BYTES` is left out unread.
+fn pictures_in(result: &Value) -> Vec<Seen> {
+    let mut found = Vec::new();
+    let blocks = match result {
+        Value::Array(blocks) => blocks.iter().collect(),
+        Value::Object(_) => vec![result],
+        _ => Vec::new(),
+    };
+    for block in blocks {
+        let block = if block["type"] == "content" { &block["content"] } else { block };
+        let (data, media_type) = match block["type"].as_str() {
+            Some("image") => (
+                block["source"]["data"].as_str().or(block["data"].as_str()),
+                block["source"]["media_type"].as_str().or(block["mimeType"].as_str()).or(block["media_type"].as_str()),
+            ),
+            Some("file") => match block["uri"].as_str().or(block["url"].as_str()).and_then(|uri| uri.strip_prefix("data:")) {
+                Some(rest) => match rest.split_once(";base64,") {
+                    Some((media_type, data)) => (Some(data), Some(media_type)),
+                    None => (None, None),
+                },
+                None => (None, None),
+            },
+            _ => (None, None),
+        };
+        let (Some(data), Some(media_type)) = (data, media_type) else { continue };
+        if !media_type.starts_with("image/") || data.len() > STEP_PICTURE_BYTES / 3 * 4 + 4 {
+            continue;
+        }
+        if let Ok(data) = crate::store::decode_base64(data) {
+            found.push(Seen::Bytes { data, media_type: media_type.to_owned() });
+        }
+    }
+    found
+}
+
+/// Whether what a Claude Code or Grok Build tool gives back may hold a picture, so its step waits for it: a file read
+/// of a picture, or a tool of an MCP server ("mcp__server__tool", "server__tool") other than Umbratic's own, whose
+/// tools can take a long while.
+fn may_show(name: &str, path: Option<&str>, read: bool) -> bool {
+    let server = name.strip_prefix("mcp__").unwrap_or(name).split_once("__").map(|(server, _)| server);
+    (read && path.is_some_and(picture_path)) || server.is_some_and(|server| !server.is_empty() && server != UMBRATIC_MCP_NAME)
 }
 
 /// The MCP server name Umbratic uses for managed Playwright browser access so it never collides with a user's own
@@ -1939,6 +2004,11 @@ struct Progress {
     commands: HashSet<String>,
     /// The tool calls already in `did`, for a CLI that says a call more than once.
     logged: HashSet<String>,
+    /// The steps of tool calls whose result may hold a picture (`may_show`), by the id their CLI gave the call: each
+    /// goes in `did` once its result has come.
+    looking: Vec<(String, Did)>,
+    /// How many pictures this turn's steps have kept, up to `STEP_PICTURES`.
+    pictures: usize,
     /// The step a CLI is still telling, with its number: it goes in `did` as it was last told, when another starts.
     telling: Option<(Value, Vec<Did>)>,
     /// Text a CLI is streaming in pieces for one step (`step_index`), written into `did` once that step ends.
@@ -2031,7 +2101,7 @@ impl Progress {
             Some((end, _)) => format!("{}…", &trimmed[..end]),
             None => trimmed.to_owned(),
         };
-        self.did.push(Did { kind: StepKind::Text, body, detail: None, call: None, within: None, act: None });
+        self.did.push(Did { kind: StepKind::Text, body, detail: None, call: None, within: None, act: None, seen: Vec::new() });
     }
 
     /// A tool the agent used: `doing` is the few words shown as it works, `given` the whole of what the tool got, with
@@ -2056,7 +2126,7 @@ impl Progress {
             Some((end, _)) => format!("{}…", &given[..end]),
             None => given.to_owned(),
         });
-        self.did.push(Did { kind: StepKind::Tool, body: doing.to_owned(), detail, call: None, within: None, act: Some(act) });
+        self.did.push(Did { kind: StepKind::Tool, body: doing.to_owned(), detail, call: None, within: None, act: Some(act), seen: Vec::new() });
     }
 
     fn printed(&mut self, output: &str) {
@@ -2068,7 +2138,7 @@ impl Progress {
             Some((before, letter)) => format!("…{}", &output[before + letter.len_utf8()..]),
             None => output.to_owned(),
         };
-        self.did.push(Did { kind: StepKind::Output, body, detail: None, call: None, within: None, act: None });
+        self.did.push(Did { kind: StepKind::Output, body, detail: None, call: None, within: None, act: None, seen: Vec::new() });
     }
 
     /// A task the agent added to its to-do list, started or completed, as a line of its own: "Added task Fix the login".
@@ -2078,7 +2148,7 @@ impl Progress {
             StepAct::TaskStarted => "Started task",
             _ => "Completed task",
         };
-        self.did.push(Did { kind: StepKind::Tool, body: format!("{verb} {title}"), detail: None, call: None, within: None, act: Some(act) });
+        self.did.push(Did { kind: StepKind::Tool, body: format!("{verb} {title}"), detail: None, call: None, within: None, act: Some(act), seen: Vec::new() });
     }
 
     /// A to-do list told whole, for the agent or for the sub-agent call `of` ("" for the agent's own): against the list
@@ -2165,6 +2235,32 @@ impl Progress {
         }
     }
 
+    /// The pictures the step `at` in `did` looked at, as many as the turn has room for.
+    fn saw(&mut self, at: usize, pictures: Vec<Seen>) {
+        let room = STEP_PICTURES.saturating_sub(self.pictures);
+        let Some(step) = self.did.get_mut(at) else { return };
+        let before = step.seen.len();
+        step.seen.extend(pictures.into_iter().take(room));
+        self.pictures += step.seen.len() - before;
+    }
+
+    /// The last tool step goes in `looking` until the result of the call `id` comes.
+    fn look(&mut self, id: &str) {
+        if let Some(step) = self.did.pop() {
+            self.looking.push((id.to_owned(), step));
+        }
+    }
+
+    /// The result of the call `id` came: its step goes in `did` with the pictures it holds. False for a call whose
+    /// step is not waiting.
+    fn looked(&mut self, id: &str, result: &Value) -> bool {
+        let Some(at) = self.looking.iter().position(|(call, _)| call == id) else { return false };
+        let (_, step) = self.looking.remove(at);
+        self.did.push(step);
+        self.saw(self.did.len() - 1, pictures_in(result));
+        true
+    }
+
     /// What went in the log from `from` on was done by the CLI's own sub-agent that the call `within` started.
     fn within(&mut self, from: usize, within: Option<String>) {
         if within.is_some() {
@@ -2219,6 +2315,8 @@ impl Progress {
     fn rest(&mut self) -> Vec<Did> {
         self.told();
         self.flush_grok_pending(self.error.is_some());
+        let looking: Vec<Did> = self.looking.drain(..).map(|(_, step)| step).collect();
+        self.did.extend(looking);
         let answer = self.text.as_deref().filter(|_| self.error.is_none()).unwrap_or_default();
         std::mem::take(&mut self.did).into_iter().filter(|did| !did.said_in(answer)).collect()
     }
@@ -2397,6 +2495,8 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                                     if let Some(started) = progress.did.last_mut() {
                                         started.call = text_of(&block["id"]);
                                     }
+                                } else if let Some(id) = block["id"].as_str().filter(|_| may_show(name, input["file_path"].as_str(), name == "Read")) {
+                                    progress.look(id);
                                 }
                             }
                             doing = Some(tool);
@@ -2412,14 +2512,17 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 progress.within(from, within);
                 doing
             }
-            // What its tools gave back. A command's output is kept, and the number a task added was given; a file read
-            // or a search is not.
+            // What its tools gave back. A command's output is kept, the number a task added was given, and the
+            // pictures a tool looked at; the text of a file read or a search is not.
             "user" => {
                 let from = progress.did.len();
                 for block in event["message"]["content"].as_array()? {
                     let Some(id) = block["tool_use_id"].as_str().filter(|_| block["type"] == "tool_result") else { continue };
                     let said = &block["content"];
                     let parts = || said.as_array().map(|parts| parts.iter().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n"));
+                    if progress.looked(id, said) {
+                        continue;
+                    }
                     if progress.commands.remove(id) {
                         progress.printed(parts().as_deref().or(said.as_str()).unwrap_or_default());
                     } else if !progress.tasks.adding.is_empty() {
@@ -2526,6 +2629,8 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 };
                 if done {
                     progress.used(&doing, given, act);
+                    // An MCP tool's result can hold pictures, as a browser's screenshot does.
+                    progress.saw(progress.did.len() - 1, pictures_in(&item["result"]["content"]));
                 }
                 Some(doing)
             }
@@ -2586,7 +2691,14 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                                 progress.printed(output);
                             }
                             None => {
-                                progress.used(&doing, given(&info["parameters"]), act_of(step["tool_name"].as_str().unwrap_or_default()));
+                                let act = act_of(step["tool_name"].as_str().unwrap_or_default());
+                                progress.used(&doing, given(&info["parameters"]), act);
+                                // Its stream holds no picture: one it read is the file, as it is once read.
+                                if act == StepAct::Read && step["state"].as_str() == Some("DONE") {
+                                    let read = info["parameters"].as_object().into_iter().flat_map(|given| given.values()).filter_map(Value::as_str);
+                                    let pictures = read.filter(|path| picture_path(path)).map(|path| Seen::File(progress.folder.join(path))).collect();
+                                    progress.saw(progress.did.len() - 1, pictures);
+                                }
                                 progress.printed(error);
                             }
                         }
@@ -2678,7 +2790,12 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         progress.listed("", list);
                     } else {
                         let given = ["path", "file_path", "target_file", "query", "pattern", "url"].iter().find_map(|key| text_of(&input[*key]));
+                        let read = event["kind"] == "read";
+                        let shows = may_show(event["toolName"].as_str().unwrap_or_default(), given.as_deref(), read);
                         progress.used(&doing, given, grok_act(event));
+                        if let Some(id) = id.filter(|_| shows) {
+                            progress.look(id);
+                        }
                     }
                     if let Some((_, pending)) = &mut progress.grok_pending {
                         pending.extend(progress.did.drain(before..));
@@ -2688,15 +2805,17 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 Some(doing)
             }
             // A command's output comes whole with each update: the one that ends the call is kept.
+            // A tool that may have looked at a picture goes in the log once it has ended, with the pictures it holds.
             "tool_call_update" => {
-                if matches!(event["status"].as_str(), Some("completed" | "failed"))
-                    && event["toolCallId"].as_str().is_some_and(|id| progress.commands.remove(id))
-                {
-                    let before = progress.did.len();
+                let id = event["toolCallId"].as_str().filter(|_| matches!(event["status"].as_str(), Some("completed" | "failed")))?;
+                let before = progress.did.len();
+                if progress.commands.remove(id) {
                     progress.printed(event["rawOutput"]["output_for_prompt"].as_str().unwrap_or_default());
-                    if let Some((_, pending)) = &mut progress.grok_pending {
-                        pending.extend(progress.did.drain(before..));
-                    }
+                } else {
+                    progress.looked(id, &event["content"]);
+                }
+                if let Some((_, pending)) = &mut progress.grok_pending {
+                    pending.extend(progress.did.drain(before..));
                 }
                 None
             }
@@ -2760,6 +2879,10 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                             progress.listed("", list);
                         } else {
                             progress.used(&doing, opencode_given(name, input), named_act(name).unwrap_or(StepAct::Other));
+                            // A picture read is in OpenCode 2's metadata; a tool's attachments carry them too.
+                            let mut pictures = pictures_in(&state["metadata"]["content"]);
+                            pictures.extend(pictures_in(&state["attachments"]));
+                            progress.saw(progress.did.len() - 1, pictures);
                             progress.printed(&failed);
                         }
                     }
@@ -3190,8 +3313,8 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Fast-skips Claude Code `user` lines (often 20–500 KiB file-read `tool_result` JSON) directly on raw bytes before
-/// UTF-8 validation or `serde_json::Value` DOM construction when no Bash/PowerShell command output, and no number of
-/// a task just added, is pending.
+/// UTF-8 validation or `serde_json::Value` DOM construction when no Bash/PowerShell command output, no number of
+/// a task just added, and no picture a tool may have looked at (`Progress::looking`) is pending.
 /// Handles both `"type":"user"` at the start of the object and at the end (e.g. alphabetically sorted JSON).
 #[inline]
 fn is_skippable_claude_user_bytes(trimmed: &[u8], commands_empty: bool, check_replay: bool) -> bool {
@@ -3353,7 +3476,11 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         if trimmed.first() != Some(&b'{') {
             continue;
         }
-        if turn.provider == ProviderId::Claude && is_skippable_claude_user_bytes(trimmed, progress.commands.is_empty() && progress.tasks.adding.is_empty(), live.is_some()) {
+        if turn.provider == ProviderId::Claude && is_skippable_claude_user_bytes(
+            trimmed,
+            progress.commands.is_empty() && progress.tasks.adding.is_empty() && progress.looking.is_empty(),
+            live.is_some(),
+        ) {
             continue;
         }
         let Ok(event) = serde_json::from_slice::<Value>(trimmed) else { continue };
@@ -3962,6 +4089,160 @@ pub(crate) mod tests {
         }
         told.extend(progress.rest());
         told.into_iter().map(|did| (did.kind, did.body, did.detail)).collect()
+    }
+
+    /// The steps a stream tells as `run` does, in a turn in `/work`, each with the pictures it keeps.
+    fn looked(provider: ProviderId, lines: &[Value]) -> Vec<(StepKind, String, Vec<Seen>)> {
+        let mut progress = Progress { folder: PathBuf::from("/work"), ..Progress::default() };
+        let mut told = Vec::new();
+        for line in lines {
+            read(provider, line, &mut progress);
+            told.extend(progress.ready());
+        }
+        told.extend(progress.rest());
+        told.into_iter().map(|did| (did.kind, did.body, did.seen)).collect()
+    }
+
+    /// The 64×48 PNG, red on the left and blue on the right, the captured turns below were asked to look at.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAIAAAAuKetIAAAARElEQVR4nO3PsQkAAAzDsPz/dHpFliLwbFCaTBvvu94DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAIcsQ30poJQpA8AAAAASUVORK5CYII=";
+
+    fn png() -> Seen {
+        Seen::Bytes { data: crate::store::decode_base64(PNG).unwrap(), media_type: "image/png".to_owned() }
+    }
+
+    /// Claude Code 2.1.339 (`-p --output-format stream-json --verbose`, Haiku) reading a picture with Read, and taking
+    /// a screenshot with the Playwright MCP server Umbratic gives agents, trimmed.
+    #[test]
+    fn claude_steps_keep_the_pictures_they_looked_at() {
+        let told = looked(
+            ProviderId::Claude,
+            &[
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_01M57", "name": "Read", "input": {"file_path": "/work/red-blue.png"}}]}}),
+                json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+                    {"tool_use_id": "toolu_01M57", "type": "tool_result", "content": [
+                        {"type": "image", "source": {"type": "base64", "data": PNG, "media_type": "image/png"}}]}]},
+                    "tool_use_result": {"type": "image", "file": {"base64": PNG, "type": "image/png", "originalSize": 125}}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_01VVd", "name": "mcp__umbratic_browser__browser_take_screenshot", "input": {"scale": "css"}}]}}),
+                json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+                    {"tool_use_id": "toolu_01VVd", "type": "tool_result", "content": [
+                        {"type": "text", "text": "### Result\n- [Screenshot of viewport](.playwright-mcp/page-2026-12-16T19-12-16-217Z.png)"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}]}]}}),
+                json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_3", "name": "Read", "input": {"file_path": "/work/a.rs"}}]}}),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": "Red on the left, blue on the right."}),
+            ],
+        );
+        assert_eq!(
+            told,
+            [
+                (StepKind::Tool, "Reading red-blue.png".to_owned(), vec![png()]),
+                (StepKind::Tool, "Using mcp__umbratic_browser__browser_take_screenshot".to_owned(), vec![png()]),
+                (StepKind::Tool, "Reading a.rs".to_owned(), vec![]),
+            ]
+        );
+    }
+
+    /// A step that waits for its result is told when the result comes, and one whose result never came when the turn
+    /// ends. Only a read of a picture and another server's MCP tool wait: Umbratic's own may take a long while.
+    #[test]
+    fn only_a_step_that_may_show_a_picture_waits_for_its_result() {
+        let call = |id: &str, name: &str, input: Value| {
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}})
+        };
+        let mut progress = Progress { folder: PathBuf::from("/work"), ..Progress::default() };
+        read(ProviderId::Claude, &call("t1", "Read", json!({"file_path": "/work/a.rs"})), &mut progress);
+        read(ProviderId::Claude, &call("t2", "mcp__umbratic__umbratic_send", json!({})), &mut progress);
+        assert_eq!(progress.ready().len(), 2);
+        read(ProviderId::Claude, &call("t3", "Read", json!({"file_path": "/work/shot.JPG"})), &mut progress);
+        read(ProviderId::Claude, &call("t4", "mcp__playwright__browser_snapshot", json!({})), &mut progress);
+        assert!(progress.ready().is_empty());
+        assert_eq!(progress.rest().len(), 2);
+    }
+
+    /// Codex 0.178.0 (`exec --json`) taking a screenshot with the Playwright MCP server, trimmed. Its `view_image`
+    /// is a `tool_call` item that names neither the file nor holds the picture, so there is nothing to show of it.
+    #[test]
+    fn codex_mcp_pictures_are_kept() {
+        let told = looked(
+            ProviderId::Codex,
+            &[
+                json!({"type": "item.started", "item": {"id": "item_2", "type": "tool_call", "tool": "view_image"}}),
+                json!({"type": "item.completed", "item": {"id": "item_2", "type": "tool_call", "tool": "view_image"}}),
+                json!({"type": "item.completed", "item": {"id": "item_4", "type": "mcp_tool_call", "server": "umbratic_browser",
+                    "tool": "browser_take_screenshot", "arguments": {"scale": "css"}, "result": {"content": [
+                        {"type": "text", "text": "### Result\n- [Screenshot of viewport](.playwright-mcp/page.png)"},
+                        {"type": "image", "data": PNG, "mimeType": "image/png"}], "structured_content": null}, "error": null, "status": "completed"}}),
+            ],
+        );
+        assert_eq!(told, [(StepKind::Tool, "Using browser_take_screenshot".to_owned(), vec![png()])]);
+    }
+
+    /// Grok Build 1.0.112 (`--output-format streaming-json`) reading a picture with `read_file`, trimmed.
+    #[test]
+    fn grok_reads_of_pictures_keep_them() {
+        let told = looked(
+            ProviderId::Grok,
+            &[
+                json!({"type": "tool_call", "toolCallId": "call-cb08-0", "title": "read_file", "kind": "read", "status": "pending", "toolName": "read_file",
+                    "rawInput": {"target_file": "/work/red-blue.png"}, "content": [], "locations": []}),
+                json!({"type": "tool_call_update", "toolCallId": "call-cb08-0", "status": null, "content": [], "rawOutput": null,
+                    "locations": [{"path": "/work/red-blue.png"}]}),
+                json!({"type": "tool_call_update", "toolCallId": "call-cb08-0", "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "image", "data": PNG, "mimeType": "image/png"}}],
+                    "rawOutput": {"type": "ReadFile", "ImageContent": {"data": PNG, "mime_type": "image/png"}}, "locations": []}),
+                json!({"type": "text", "data": "Red on the left, blue on the right."}),
+                json!({"type": "end", "stopReason": "end_turn", "sessionId": "s1"}),
+            ],
+        );
+        assert_eq!(told, [(StepKind::Tool, "Reading red-blue.png".to_owned(), vec![png()])]);
+    }
+
+    /// OpenCode 2.5.1 (`run --format json`) reading a picture with `read`, trimmed: the picture is in the tool's
+    /// metadata as a `data:` URL.
+    #[test]
+    fn opencode_reads_of_pictures_keep_them() {
+        let told = looked(
+            ProviderId::OpenCode,
+            &[json!({"type": "tool_use", "sessionID": "ses_1", "part": {"type": "tool", "id": "1f46aaad", "tool": "read", "state": {
+                "status": "completed", "input": {"path": "/work/red-blue.png"}, "output": "Image read successfully", "title": "read",
+                "metadata": {"metadata": {"truncated": false}, "content": [
+                    {"type": "text", "text": "Image read successfully"},
+                    {"type": "file", "uri": format!("data:image/png;base64,{PNG}"), "mime": "image/png", "name": "/work/red-blue.png"}]}}}})],
+        );
+        assert_eq!(told, [(StepKind::Tool, "Reading red-blue.png".to_owned(), vec![png()])]);
+    }
+
+    /// Antigravity 1.5.32 (`-p --output-format stream-json`) reading a picture with `read_file`, trimmed: its stream
+    /// names the file and holds no picture, so the step keeps the file it read.
+    #[test]
+    fn antigravity_reads_of_pictures_keep_the_file() {
+        let step = |state: &str| {
+            json!({"event": "step_update", "step_update": {"conversation_id": "d0d3", "step_index": 2, "state": state, "step_type": "tool",
+                "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": "/elsewhere/red-blue.png"}}}})
+        };
+        let told = looked(ProviderId::Antigravity, &[step("ACTIVE"), step("DONE")]);
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].2, [Seen::File(PathBuf::from("/elsewhere/red-blue.png"))]);
+    }
+
+    /// A turn keeps at most `STEP_PICTURES` pictures, and none too large to keep.
+    #[test]
+    fn a_turn_keeps_a_few_pictures_of_modest_size() {
+        let big = "A".repeat(STEP_PICTURE_BYTES / 3 * 4 + 8);
+        let shot = |id: usize, data: &str| {
+            json!({"type": "item.completed", "item": {"id": format!("item_{id}"), "type": "mcp_tool_call", "server": "s", "tool": "shot",
+                "arguments": {}, "result": {"content": [{"type": "image", "data": data, "mimeType": "image/png"}]}, "status": "completed"}})
+        };
+        let mut lines = vec![shot(0, &big)];
+        lines.extend((1..=STEP_PICTURES + 2).map(|id| shot(id, PNG)));
+        let told = looked(ProviderId::Codex, &lines);
+        assert!(told[0].2.is_empty());
+        assert_eq!(told.iter().map(|(_, _, seen)| seen.len()).sum::<usize>(), STEP_PICTURES);
+        assert!(told.last().unwrap().2.is_empty());
+        // Something that only says it is a picture is none.
+        assert!(pictures_in(&json!([{"type": "image", "data": PNG, "mimeType": "text/plain"}, {"type": "file", "url": "https://x/y.png"}])).is_empty());
     }
 
     #[test]

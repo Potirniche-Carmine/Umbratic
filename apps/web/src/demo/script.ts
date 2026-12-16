@@ -1,12 +1,13 @@
 // What a team says and does in the demo: one request's run, written out. The demo engine (`engine.ts`) plays it
 // beat by beat, the way the engine's turns arrive from the CLIs, so the interface draws it as it draws a real one.
 
-import type {Author, ProviderId, StepAct} from '../../../../packages/app/src/protocol';
+import type {Author, MessageImage, ProviderId, StepAct} from '../../../../packages/app/src/protocol';
 
 /** One thing an agent does in a turn, as a CLI says it: a tool it used, what a command printed, or words on the way.
  * `call` names a tool call that started a sub-agent of the CLI's own; `within`, the call a step of that sub-agent is
- * under; `act`, what kind of thing a tool did, where its words do not say. */
-export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: string; call?: string; within?: string; act?: StepAct};
+ * under; `act`, what kind of thing a tool did, where its words do not say; `images`, the pictures a tool looked at,
+ * each a `data:` URL as its path. */
+export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: string; call?: string; within?: string; act?: StepAct; images?: MessageImage[]};
 
 /** A subagent a DM's agent hands work to while it works, through Umbratic: who it is, what it is asked, what it does
  * and what it reports. */
@@ -51,6 +52,8 @@ export type Script = {
 export const tool = (body: string, detail?: string): Did => ({kind: 'tool', body, detail});
 export const output = (body: string): Did => ({kind: 'output', body});
 export const text = (body: string): Did => ({kind: 'text', body});
+/** A tool that looked at a picture, given as a `data:` URL. */
+export const looked = (did: Did, uri: string): Did => ({...did, images: [{path: uri, mediaType: uri.slice(5, uri.indexOf(';'))}]});
 /** What a sub-agent of the CLI's own did, under the call that started it. */
 export const under = (call: string, did: Did): Did => ({...did, within: call});
 /** The call that starts a sub-agent of the CLI's own, named by its description, with what it is asked. */

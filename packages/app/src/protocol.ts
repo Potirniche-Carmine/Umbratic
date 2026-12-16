@@ -642,6 +642,8 @@ export type Step = {
   within: string | null;
   /** On a tool step: what kind of thing the tool did. Null on a step kept before steps said it. */
   act: StepAct | null;
+  /** On a tool step: the pictures it looked at, as copies the engine keeps. Left out when there are none. */
+  images?: MessageImage[];
 };
 
 /** What kind of thing a tool step did, for the line that sums up a stretch of them: "Read 9 files, ran 3 commands".

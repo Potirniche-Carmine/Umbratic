@@ -4,13 +4,12 @@ import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
 import {SingleLineInput} from './Dialog';
-import {copyText, cursorStyle, fileUri, hoverProps, noFocusRing, secondaryProps, useHoverCursor, web} from './host';
+import {copyText, cursorStyle, hoverProps, noFocusRing, useHoverCursor} from './host';
 import {Icon} from './Icon';
-import {ImageContextMenu, ImageLightbox, openImageContextMenu, suggestedImageName} from './ImageLightbox';
+import {ImageLightbox} from './ImageLightbox';
 import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
-import {isControlClick, measure, type Rect} from './Menu';
 import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
 import type {Activity, Agent, Author, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
@@ -21,7 +20,7 @@ import {since} from './attention';
 import {SUBAGENT, agentModelName, authorModelName, roleLabel} from './team';
 import {Steps, useNote, useSteps, type StepsSource} from './Work';
 import {TITLE_HEIGHT} from './TitleBar';
-import {MESSAGE_PICTURE, Picture, PicturePlaceholder} from './Thumb';
+import {KeptThumb, MESSAGE_PICTURE, type ImagePreview} from './Thumb';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
 export const CHAT_WIDTH = 960;
@@ -265,84 +264,6 @@ function MessageCopyButton({body, onKeepVisible, floating}: {
  * `last` say where the thread's line begins and ends. `answer` is what the person wrote back next, or null when they
  * have not yet.
  */
-const webImageCache = new Map<string, string>();
-let webImageCacheChars = 0;
-const MAX_WEB_IMAGE_CACHE = 48;
-const MAX_WEB_IMAGE_CHARS = 16 * 1024 * 1024;
-
-function getWebImage(path: string): string | undefined {
-  const hit = webImageCache.get(path);
-  if (hit !== undefined) {
-    webImageCache.delete(path);
-    webImageCache.set(path, hit);
-  }
-  return hit;
-}
-
-function setWebImage(path: string, dataUrl: string) {
-  const prev = webImageCache.get(path);
-  if (prev !== undefined) {
-    webImageCacheChars -= prev.length;
-    webImageCache.delete(path);
-  }
-  if (dataUrl.length > MAX_WEB_IMAGE_CHARS) return;
-  while (webImageCache.size >= MAX_WEB_IMAGE_CACHE || webImageCacheChars + dataUrl.length > MAX_WEB_IMAGE_CHARS) {
-    const oldest = webImageCache.keys().next().value;
-    if (oldest === undefined) break;
-    const evicted = webImageCache.get(oldest);
-    if (evicted) webImageCacheChars -= evicted.length;
-    webImageCache.delete(oldest);
-  }
-  webImageCache.set(path, dataUrl);
-  webImageCacheChars += dataUrl.length;
-}
-
-type ImagePreview = {uri: string; suggestedName: string};
-
-const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}: {
-  image: MessageImage; onReadImage?: (path: string) => Promise<string>; onPreview?: (preview: ImagePreview) => void;
-}) {
-  const styles = useStyles();
-  const [uri, setUri] = useState<string | null>(() => (web ? (getWebImage(image.path) ?? null) : fileUri(image.path)));
-  const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
-  const thumbRef = useRef<View>(null);
-  useEffect(() => {
-    if (!web) { setUri(fileUri(image.path)); return; }
-    const cached = getWebImage(image.path);
-    if (cached) { setUri(cached); return; }
-    if (!onReadImage) return;
-    let cancelled = false;
-    onReadImage(image.path).then(dataUrl => {
-      setWebImage(image.path, dataUrl);
-      if (!cancelled) setUri(dataUrl);
-    }, () => {});
-    return () => { cancelled = true; };
-  }, [image.path, onReadImage]);
-  const suggestedName = suggestedImageName(image.path);
-  const openPreview = useCallback(() => { if (uri) onPreview?.({uri, suggestedName}); }, [uri, suggestedName, onPreview]);
-  const openMenu = useCallback(() => {
-    if (!uri) return;
-    openImageContextMenu({
-      uri,
-      suggestedName,
-      onOpen: openPreview,
-      onFallback: () => { measure(thumbRef).then(setMenuAnchor); },
-    });
-  }, [uri, suggestedName, openPreview]);
-  if (!uri) return <PicturePlaceholder bounds={MESSAGE_PICTURE} />;
-  return <View ref={thumbRef} collapsable={false}>
-    <Hoverable accessibilityRole="button" accessibilityLabel="View attached image"
-      onPress={event => (isControlClick(event) ? openMenu() : openPreview())}
-      {...secondaryProps(openMenu)}
-      style={({pressed}) => [styles.thumbPress, pressed && {opacity: 0.8}]}>
-      <Picture uri={uri} bounds={MESSAGE_PICTURE} />
-    </Hoverable>
-    {menuAnchor ? (
-      <ImageContextMenu anchor={menuAnchor} uri={uri} suggestedName={suggestedName} onOpen={openPreview} onClose={() => setMenuAnchor(null)} />
-    ) : null}
-  </View>;
-});
-
 // Single shared 30s clock for relative timestamps across all mounted TaskRows (instead of 1 timer per TaskRows).
 let sharedNow = Date.now();
 let sharedNowTimer: ReturnType<typeof setInterval> | null = null;
@@ -424,11 +345,11 @@ const TaskRows = memo(function TaskRows({tasks, agents, providers, paused, chang
 type Receipt = 'Queued' | 'Sent' | 'Read';
 
 /** `mark` sits under the message, at its right edge. */
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, mark, tasks, agents, providers, paused, changes, onChoose, onOpenAgent, onOpenTask, onOpenFile, onReadImage, onPreviewImage}: {
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, mark, tasks, agents, providers, paused, changes, onChoose, onOpenAgent, onOpenTask, onOpenFile, onPreviewImage}: {
   message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
   mark?: Receipt; tasks?: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void;
-  onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (preview: ImagePreview) => void;
+  onPreviewImage?: (preview: ImagePreview) => void;
 }) {
   const styles = useStyles();
   const [hovered, setHovered] = useState(false);
@@ -458,7 +379,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
       </View> : (showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} floating /> : null)}
       {message.images?.length ? (
         <View style={[styles.thumbs, !!message.body && styles.thumbsBefore]}>
-          {message.images.map((image, index) => <MessageThumb key={`${image.path}-${index}`} image={image} onReadImage={onReadImage} onPreview={onPreviewImage} />)}
+          {message.images.map((image, index) => <KeptThumb key={`${image.path}-${index}`} image={image} bounds={MESSAGE_PICTURE} label="View attached image" onPreview={onPreviewImage} />)}
         </View>
       ) : null}
       {asked ? <>
@@ -682,7 +603,7 @@ const NO_TASKS: Task[] = [];
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, automations, onOpenAutomation, onReadImage, queued, sent, read}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, automations, onOpenAutomation, queued, sent, read}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -694,7 +615,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   /** Where a DM's agent's steps come from, for its work in the chat. */
   steps?: StepsSource;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
-  onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void; onReadImage?: (path: string) => Promise<string>;
+  onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void;
   /** The automations there are, for the line saying the lead made one, which opens it. */
   automations?: Automation[];
   onOpenAutomation?: (automation: Automation) => void;
@@ -886,7 +807,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
               userName={userName} sender={sender} asked={block.asked} answer={block.answer} mark={marks.get(block.message.id)} onChoose={block === newest && !working ? onSend : undefined}
               tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused} changes={changes}
-              onOpenAgent={onOpenAgent} onOpenTask={onOpenTask} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
+              onOpenAgent={onOpenAgent} onOpenTask={onOpenTask} onOpenFile={onOpenFile} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
           }
           if (block.type === 'skill') {
@@ -953,7 +874,6 @@ const useStyles = themed(colors => StyleSheet.create({
   errorText: {color: colors.danger},
   thumbs: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 8},
   thumbsBefore: {marginBottom: 8},
-  thumbPress: {borderRadius: 8},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
   askAfter: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text, marginTop: 14},
   choices: {width: '100%', maxWidth: 620, marginTop: 10, borderRadius: 12, overflow: 'hidden',

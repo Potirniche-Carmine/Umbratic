@@ -1066,6 +1066,9 @@ pub struct Step {
     pub within: Option<String>,
     /// On a tool step: what kind of thing the tool did.
     pub act: Option<StepAct>,
+    /// On a tool step: the pictures it looked at, kept as copies in Umbratic's `images/` folder.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<MessageImage>,
 }
 
 #[derive(Clone, Debug, Serialize)]

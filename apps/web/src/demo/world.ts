@@ -1,7 +1,7 @@
 // The demo's sample world: the CLIs, the folders on a made-up computer, what was said in them before the visitor came,
 // and what the team does with what they write. None of it is real: no model runs and nothing leaves the page.
 import type {Automation, LocalModel, LocalModels, Model, Provider, ProviderId, Seat} from '../../../../packages/app/src/protocol';
-import {ended, output, subAgent, text, tool, under, type Changes, type Script} from './script';
+import {ended, looked, output, subAgent, text, tool, under, type Changes, type Script} from './script';
 
 export const HOME = '/Users/you';
 
@@ -314,6 +314,18 @@ export type Start = {id: string; name: string; folder: string | null; past: Past
   /** A run that is under way as the page opens, started this many milliseconds before. */
   live?: {body: string; script: Script; started: number}};
 
+/** The checkout page with its new discount field, as a browser's screenshot of it. */
+const CHECKOUT_SHOT = `data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300">
+<rect width="480" height="300" fill="#f6f6f4"/><rect x="40" y="28" width="400" height="244" rx="12" fill="#fff" stroke="#e2e2de"/>
+<text x="64" y="68" font-family="Helvetica,Arial" font-size="18" font-weight="600" fill="#1d1d1b">Order summary</text>
+<text x="64" y="102" font-family="Helvetica,Arial" font-size="14" fill="#55554f">Linen shirt</text><text x="416" y="102" font-family="Helvetica,Arial" font-size="14" fill="#55554f" text-anchor="end">$68.00</text>
+<text x="64" y="128" font-family="Helvetica,Arial" font-size="14" fill="#55554f">Canvas tote</text><text x="416" y="128" font-family="Helvetica,Arial" font-size="14" fill="#55554f" text-anchor="end">$24.00</text>
+<rect x="64" y="150" width="256" height="38" rx="8" fill="#fff" stroke="#c9c9c3"/><text x="78" y="174" font-family="Helvetica,Arial" font-size="14" fill="#1d1d1b">SPRING20</text>
+<rect x="332" y="150" width="84" height="38" rx="8" fill="#1d1d1b"/><text x="374" y="174" font-family="Helvetica,Arial" font-size="14" fill="#fff" text-anchor="middle">Apply</text>
+<text x="64" y="214" font-family="Helvetica,Arial" font-size="13" fill="#2e7d4f">20% off applied</text>
+<line x1="64" y1="230" x2="416" y2="230" stroke="#ecece8"/><text x="64" y="256" font-family="Helvetica,Arial" font-size="16" font-weight="600" fill="#1d1d1b">Total</text>
+<text x="416" y="256" font-family="Helvetica,Arial" font-size="16" font-weight="600" fill="#1d1d1b" text-anchor="end">$73.60</text></svg>`)}`;
+
 const discountCode: Script = {
   lead: {
     does: [tool('Reading src/checkout/Checkout.tsx'), tool('Searching for "discount"', 'rg -n "discount" src'), output('src/server/orders.ts:42:  // TODO: discounts')],
@@ -328,7 +340,8 @@ const discountCode: Script = {
   workers: {
     'worker-1': [{
       does: [tool('Reading src/checkout/Checkout.tsx'), tool('Writing src/checkout/DiscountField.tsx'), tool('Editing src/checkout/Checkout.tsx'),
-        tool('Running npm run typecheck', 'npm run typecheck'), output('> tsc --noEmit\n\nNo errors.')],
+        tool('Running npm run typecheck', 'npm run typecheck'), output('> tsc --noEmit\n\nNo errors.'),
+        looked(tool('Using browser_take_screenshot'), CHECKOUT_SHOT)],
       says: 'Added `src/checkout/DiscountField.tsx` under the order summary in `src/checkout/Checkout.tsx`. Apply calls `POST /api/discounts/check`, the new total shows at once, and a code that does not work says **That code didn\'t work.** Typecheck passes.',
     }],
     'worker-2': [{

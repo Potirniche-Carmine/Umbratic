@@ -649,7 +649,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
             landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
             steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile}
-            automations={automations} onOpenAutomation={setEditingAutomation} onReadImage={actions.readImage}
+            automations={automations} onOpenAutomation={setEditingAutomation}
             queued={channel.queued} sent={channel.sent} read={channel.read} />
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} runId={runs[runs.length - 1]?.id ?? null} activity={activity}
             tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} onOpenAgent={openAgent} onOpenTask={openTask} />

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {stepRows} from '../../packages/app/src/runs.ts';
+import {stepPictures, stepRows} from '../../packages/app/src/runs.ts';
 import {actOf, stretches, summary} from '../../packages/app/src/stretches.ts';
 
 let id = 0;
@@ -60,4 +60,16 @@ test('a step kept before steps said what they did is read by its words', () => {
   assert.deepEqual(rows.map(actOf), ['read', 'edit', 'run', 'web', 'search', 'agent', 'other']);
   // What nothing in sight printed, as on the first page of a long log, was a command's.
   assert.equal(line([printed('done')]), 'Ran a command');
+});
+
+test('a tool step that looked at pictures shows them, and the line that sums up its stretch reads as before', () => {
+  const shot = {path: '/data/images/c/a1b2c3d4.png', mediaType: 'image/png'};
+  const looked = step('tool', 'Reading screen.png', {act: 'read', images: [shot]});
+  const steps = [looked, tool('read', 'Reading b.ts'), tool('run', 'Running ls', 'ls')];
+  assert.deepEqual(stepPictures(looked), [shot]);
+  assert.deepEqual(stepPictures(steps[1]), []);
+  assert.deepEqual(stepPictures(step('tool', 'Reading old.png', {act: 'read', images: []})), []);
+  // Only a tool's: words written on the way show none, whatever they carry.
+  assert.deepEqual(stepPictures(step('text', 'Looked.', {images: [shot]})), []);
+  assert.equal(line(steps), line(steps.map(({images, ...rest}) => rest)));
 });
