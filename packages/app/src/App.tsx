@@ -7,7 +7,7 @@ import {Composer, type ComposerHandle} from './Composer';
 import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
-import {dmModels, latestDm} from './dms';
+import {dmModels, latestDm, nextChat} from './dms';
 import {pressEscape, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
@@ -166,6 +166,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const [connecting, setConnecting] = useState(false);
   /** A channel's menu is open. */
   const [menuOpen, setMenuOpen] = useState(false);
+  const [chatsMenuOpen, setChatsMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   // The automation opened from the line in a channel saying the lead made it.
   const [editingAutomation, setEditingAutomation] = useState<Automation | null>(null);
@@ -451,7 +452,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
 
   // Which chords the host takes now. While a dialog or a menu is open only Settings does; while recording, every key.
   // Escape is also taken while any overlay can be dismissed, so it works on macOS even when no view holds focus.
-  const held = !!dialog || menuOpen || composerHeld || !!fileRef || !!skillFile;
+  const held = !!dialog || menuOpen || chatsMenuOpen || composerHeld || !!fileRef || !!skillFile;
   const wanted = useMemo(() => {
     const base = held ? activeChords(overrides, ALWAYS)
       : settingsAt ? activeChords(overrides, [...ALWAYS, ...MOVE])
@@ -581,6 +582,14 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onWorkspace = useCallback((worktree: boolean) => { if (channelId) actions.setWorkspace(channelId, worktree); }, [channelId, actions]);
   const onCompact = useCallback(() => { if (channelId) actions.compact(channelId); }, [channelId, actions]);
   const onNewChat = useCallback(() => { if (channelId) actions.newChat(channelId); }, [channelId, actions]);
+  // Deleting the open chat goes first to the newest other chat with its model, or to a new one in its folder.
+  const onDeleteChats = useCallback((ids: string[]) => {
+    const gone = new Set(ids);
+    const remove = () => actions.removeChats(ids);
+    if (!dm || !gone.has(dm.id)) { remove(); return; }
+    const next = nextChat(channels ?? [], dm, gone);
+    if (next) { actions.open(next.id); remove(); } else actions.newChat(dm.id).then(remove);
+  }, [dm, channels, actions]);
 
   const openedTask = !dm && (panelView.kind === 'task' || panelView.kind === 'diff')
     ? tasks.find(item => item.id === panelView.taskId) ?? null
@@ -602,7 +611,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
     const panelHome = dm
-      ? <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel} />
+      ? <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel}
+        onRename={actions.renameChannel} onArchive={actions.archiveChats} onDelete={onDeleteChats} onMenu={setChatsMenuOpen} />
       : <Members channelId={channel.id} team={snapshot.team} userName={settings.userName} providers={snapshot.providers}
         latestRun={runs[runs.length - 1] ?? null} activity={activity} working={channel.working} paused={!!settingsAt}
         onSelectAgent={onSelectAgent} onSetTeam={actions.setTeam} onClose={onClosePanel} />;

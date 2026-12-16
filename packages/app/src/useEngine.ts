@@ -166,6 +166,7 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.createdAt === b.createdAt
     && a.notes === b.notes
     && a.pausedUntil === b.pausedUntil
+    && a.archived === b.archived
     && a.pausedBy.length === b.pausedBy.length
     && a.pausedBy.every((p, i) => p === b.pausedBy[i])
     && sameContext(a.context, b.context)
@@ -757,6 +758,12 @@ export function useEngine(props: EngineProps | undefined) {
     },
     renameChannel(id: string, name: string) { call('channels.rename', {id, name}).catch(fail); },
     removeChannel(id: string) { call('channels.remove', {id}).then(refresh, fail); },
+    /** Removes chats one after another, each with everything kept for it, then asks for the snapshot once. */
+    removeChats(ids: string[]) {
+      ids.reduce<Promise<unknown>>((before, id) => before.then(() => call('channels.remove', {id})), Promise.resolve()).then(refresh, fail);
+    },
+    /** Archives chats, or with `archived` false brings them back. */
+    archiveChats(ids: string[], archived: boolean) { call(archived ? 'dms.archive' : 'dms.unarchive', {ids}).catch(fail); },
     setFolder(id: string, folder: string | null) { call('channels.setFolder', {id, folder}).then(acceptChannel, fail); },
     /** Keeps the team every channel has, shown at once and taken back if the engine refuses it. */
     setTeam(setup: TeamSetup) {
@@ -781,7 +788,7 @@ export function useEngine(props: EngineProps | undefined) {
       call('dms.open', folder === undefined ? params : {...params, folder}).then(openChannel, fail);
     },
     /** A new chat with a DM's model, in its folder and workspace. */
-    newChat(id: string) { call('dms.newSession', {id}).then(openChannel, fail); },
+    newChat(id: string) { return call('dms.newSession', {id}).then(openChannel, fail); },
     /** Every chat with a model, newest first. */
     pastChats(seat: Pick<Seat, 'provider' | 'model'>) { return call('dms.past', {provider: seat.provider, model: seat.model}); },
     setWorkspace(id: string, worktree: boolean) { call('dms.setWorkspace', {id, worktree}).then(acceptChannel, fail); },

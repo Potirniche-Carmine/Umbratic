@@ -313,6 +313,9 @@ export type Channel = {
   pausedUntil: number | null;
   /** The CLIs whose limits paused it. */
   pausedBy: ProviderId[];
+  /** A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and the
+   * Board. Writing in it brings it back. Always false on a channel. */
+  archived: boolean;
   /** Milliseconds since 1970. */
   createdAt: number;
 };
@@ -666,13 +669,18 @@ export type Methods = {
   };
   /** Marks it read, for replies that arrive while it is on screen. */
   'channels.read': {params: {id: string}; result: null};
-  /** The latest chat with a model in a folder (none: scratch), or a new one there named "New chat" until its first
+  /** The latest chat with a model in a folder (none: scratch) that is not archived, or a new one there named "New chat" until its first
    * message names it. `effort` and `fast` also change an existing chat's. */
   'dms.open': {params: {provider: ProviderId; model: string; effort?: string; fast?: boolean; folder?: string | null}; result: Channel};
   /** A new chat with a DM's model, in its folder and workspace. */
   'dms.newSession': {params: {id: string}; result: Channel};
-  /** Every chat with a model, newest first. */
+  /** Every chat with a model, newest first, the archived ones with them. */
   'dms.past': {params: {provider: ProviderId; model: string}; result: Channel[]};
+  /** Archives the chats named: each is kept with everything in it, off the lists, the dots and the Board. Ids that are
+   * not DMs are left as they are. */
+  'dms.archive': {params: {ids: string[]}; result: null};
+  /** Brings archived chats back. */
+  'dms.unarchive': {params: {ids: string[]}; result: null};
   /** Works in the folder itself or in a worktree of its own. Only before the chat's first message. */
   'dms.setWorkspace': {params: {id: string; worktree: boolean}; result: Channel};
   /** Changes a DM's effort or fast mode; the chat goes on in the same session. */

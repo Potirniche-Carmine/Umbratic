@@ -16,20 +16,22 @@ export function chatsWith(channel: Channel, seat: Pick<Seat, 'provider' | 'model
 /** When a chat was last at: its last reply, else when it began. */
 export const lastAt = (channel: Channel) => channel.repliedAt ?? channel.createdAt;
 
-/** The chat a model's row opens: the newest of its DMs, or none yet. */
+/** The chat a model's row opens: the newest of its DMs that is not archived, or none. */
 export function latestDm(channels: Channel[], seat: Pick<Seat, 'provider' | 'model'>): Channel | null {
   let latest: Channel | null = null;
-  for (const channel of channels) if (chatsWith(channel, seat) && (!latest || lastAt(channel) > lastAt(latest))) latest = channel;
+  for (const channel of channels) {
+    if (chatsWith(channel, seat) && !channel.archived && (!latest || lastAt(channel) > lastAt(latest))) latest = channel;
+  }
   return latest;
 }
 
-/** The dot of a model's row: that of its most recent chat with one, by when each was last at. */
+/** The dot of a model's row: that of its most recent chat with one that is not archived, by when each was last at. */
 export function modelDot(channels: Channel[], seat: Pick<Seat, 'provider' | 'model'>): Dot | null {
   let best: Dot | null = null;
   let bestAt = -Infinity;
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i];
-    if (!chatsWith(channel, seat)) continue;
+    if (!chatsWith(channel, seat) || channel.archived) continue;
     const state = dot(channel);
     if (state && lastAt(channel) > bestAt) {
       best = state;
@@ -44,7 +46,7 @@ export function modelDots(channels: Channel[]): Map<string, Dot> {
   const best = new Map<string, {state: Dot; at: number}>();
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i];
-    if (channel.kind !== 'dm' || !channel.model) continue;
+    if (channel.kind !== 'dm' || !channel.model || channel.archived) continue;
     const state = dot(channel);
     if (!state) continue;
     const key = `${channel.model.provider}/${channel.model.model}`;
@@ -65,7 +67,8 @@ export function folderName(path: string): string {
 
 export type ChatGroup = {folder: string | null; name: string; chats: Channel[]};
 
-/** Past chats with a model, by folder: each folder's newest first, the folder with the newest chat first. */
+/** Past chats with a model, by folder: each folder's newest first, the folder with the newest chat first. Give it
+ * those that are not archived. */
 export function chatGroups(chats: Channel[]): ChatGroup[] {
   const byFolder = new Map<string | null, Channel[]>();
   for (const chat of chats) {
@@ -76,4 +79,19 @@ export function chatGroups(chats: Channel[]): ChatGroup[] {
     folder, name: folder ? folderName(folder) : 'No folder', chats: list.sort((a, b) => lastAt(b) - lastAt(a)),
   }));
   return groups.sort((a, b) => lastAt(b.chats[0]) - lastAt(a.chats[0]));
+}
+
+/** A model's chats as its panel lists them: those in use by folder, and the archived ones, newest first. */
+export function pastChats(chats: Channel[]): {groups: ChatGroup[]; archived: Channel[]} {
+  const live: Channel[] = [];
+  const archived: Channel[] = [];
+  for (const chat of chats) (chat.archived ? archived : live).push(chat);
+  return {groups: chatGroups(live), archived: archived.sort((a, b) => lastAt(b) - lastAt(a))};
+}
+
+/** The chat to go to when the open one is deleted along with `gone`: the newest other chat with its model that is
+ * not archived, or null for a new one. */
+export function nextChat(chats: Channel[], open: Channel, gone: ReadonlySet<string>): Channel | null {
+  if (!open.model) return null;
+  return latestDm(chats.filter(chat => chat.id !== open.id && !gone.has(chat.id)), open.model);
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {chatGroups, dmModels, latestDm, modelDot, modelDots} from '../../packages/app/src/dms.ts';
+import {chatGroups, dmModels, latestDm, modelDot, modelDots, nextChat, pastChats} from '../../packages/app/src/dms.ts';
 
 const provider = (id, signedIn, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn,
   models: models.map(model => ({id: model, label: model, efforts: [], fast: false})),
@@ -60,4 +60,36 @@ test('past chats group by folder, newest folder and newest chat first', () => {
   ]);
   assert.equal(groups[0].folder, '/Users/me/Projects/storefront');
   assert.deepEqual(chatGroups([]), []);
+});
+
+test('an archived chat is never the latest, raises no dot, and is listed apart, newest first', () => {
+  const opus = seat('claude', 'opus');
+  const chats = [
+    dm('old', opus, {createdAt: 1}),
+    dm('put-away', opus, {createdAt: 9, unread: 2, archived: true}),
+    dm('asking', opus, {createdAt: 5, waiting: 'question', archived: true}),
+    dm('haiku', seat('claude', 'haiku'), {createdAt: 3, working: true, archived: true}),
+  ];
+  assert.equal(latestDm(chats, opus).id, 'old');
+  assert.equal(latestDm(chats, seat('claude', 'haiku')), null);
+  assert.equal(modelDot(chats, opus), null);
+  assert.deepEqual([...modelDots(chats)], []);
+  const listed = pastChats(chats.filter(chat => chat.model.model === 'opus'));
+  assert.deepEqual(listed.groups.map(group => group.chats.map(chat => chat.id)), [['old']]);
+  assert.deepEqual(listed.archived.map(chat => chat.id), ['put-away', 'asking']);
+  assert.deepEqual(pastChats([]), {groups: [], archived: []});
+});
+
+test('deleting the open chat goes to the newest other one that stays and is not archived, or to none', () => {
+  const opus = seat('claude', 'opus');
+  const chats = [
+    dm('open', opus, {createdAt: 9}),
+    dm('older', opus, {createdAt: 2}),
+    dm('newer', opus, {createdAt: 6}),
+    dm('archived', opus, {createdAt: 8, archived: true}),
+    dm('other-model', seat('claude', 'haiku'), {createdAt: 7}),
+  ];
+  assert.equal(nextChat(chats, chats[0], new Set(['open'])).id, 'newer');
+  assert.equal(nextChat(chats, chats[0], new Set(['open', 'newer'])).id, 'older');
+  assert.equal(nextChat(chats, chats[0], new Set(['open', 'newer', 'older'])), null);
 });

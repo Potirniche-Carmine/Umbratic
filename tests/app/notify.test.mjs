@@ -87,3 +87,9 @@ test('a long body is clipped to one line', () => {
   assert.equal(sent[0].body.length, 200);
   assert.ok(sent[0].body.endsWith('…'));
 });
+
+test("an archived chat's question is not told", () => {
+  const {sent, notifier} = setup();
+  notifier.channel(channel('web', {kind: 'dm', archived: true, waiting: 'question', question: 'Which one?', repliedAt: 5}));
+  assert.deepEqual(sent, []);
+});

@@ -128,3 +128,13 @@ test('DM chats share Done’s thirty with tasks', () => {
   assert.equal(done.cards[0].key, 'newest/chat');
   assert.equal(done.cards[DONE_MOST - 1].key, `a/${DONE_MOST - 2}`);
 });
+
+test('an archived chat is no card, whatever it is doing', () => {
+  const columns = boardColumns({}, [
+    chat('asks', {waiting: 'question', archived: true}),
+    chat('works', {working: true, archived: true}),
+    chat('replied', {repliedAt: NOW - 1000, archived: true}),
+    chat('shown', {repliedAt: NOW - 1000}),
+  ], NOW);
+  assert.deepEqual(ids(columns), [['needs', []], ['working', []], ['scheduled', []], ['done', ['shown/chat']]]);
+});

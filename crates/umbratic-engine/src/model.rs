@@ -481,6 +481,9 @@ pub struct Channel {
     pub paused_until: Option<i64>,
     /// The CLIs whose limits paused it.
     pub paused_by: Vec<ProviderId>,
+    /// A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and
+    /// the Board. Writing in it brings it back. Always false on a channel.
+    pub archived: bool,
     pub created_at: i64,
 }
 

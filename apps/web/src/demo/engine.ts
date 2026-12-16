@@ -153,7 +153,7 @@ export class Engine {
     return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, model: item.model, worktree: item.worktree,
       working: item.working, queued: item.queue.flatMap(waiting => (waiting.id ? [waiting.id] : [])), sent: [], read: [],
       sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
-      notes: item.notes, pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, createdAt: item.createdAt};
+      notes: item.notes, pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, archived: item.archived, createdAt: item.createdAt};
   }
 
   private snapshot(): Snapshot {
@@ -172,7 +172,7 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], createdAt,
+    const kept: Kept = {...fields, working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], archived: false, createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
@@ -734,7 +734,7 @@ export class Engine {
       case 'dms.open': {
         const {provider, model, effort, fast, folder} = params as Methods['dms.open']['params'];
         const at = folder ?? null;
-        const latest = this.channels.filter(item => item.kind === 'dm' && item.model?.provider === provider && item.model.model === model && item.folder === at)
+        const latest = this.channels.filter(item => item.kind === 'dm' && item.model?.provider === provider && item.model.model === model && item.folder === at && !item.archived)
           .sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt))[0];
         const seat: Seat = {provider, model, effort: effort ?? this.settings.efforts[`${provider}/${model}`] ?? 'default', fast: !!fast};
         const kept = latest ?? this.chat(seat, at, false);
@@ -748,6 +748,16 @@ export class Engine {
         const {provider, model} = params as Methods['dms.past']['params'];
         return this.channels.filter(item => item.kind === 'dm' && item.model?.provider === provider && item.model.model === model)
           .sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt)).map(item => this.view(item));
+      }
+      case 'dms.archive': case 'dms.unarchive': {
+        const archived = method === 'dms.archive';
+        for (const id of (params as Methods['dms.archive']['params']).ids) {
+          const kept = this.channels.find(item => item.id === id);
+          if (!kept || kept.kind !== 'dm' || kept.archived === archived) continue;
+          kept.archived = archived;
+          this.emit('channel', this.view(kept));
+        }
+        return null;
       }
       case 'dms.setWorkspace': {
         const {id, worktree} = params as Methods['dms.setWorkspace']['params'];
@@ -784,6 +794,8 @@ export class Engine {
         delete this.draftImages[channelId];
         const runId = this.id('run');
         if (kept.waiting) { kept.waiting = null; kept.question = null; }
+        // Writing in an archived chat brings it back.
+        if (kept.archived) { kept.archived = false; this.emit('channel', this.view(kept)); }
         if (kept.pausedUntil) this.unpause(kept, 'working');
         // A DM is named by its first message.
         if (kept.kind === 'dm' && !kept.messages.length) kept.name = body.trim().split(/\s+/).slice(0, 5).join(' ') || kept.name;

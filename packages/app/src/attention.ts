@@ -12,10 +12,10 @@ export function dot(channel: Channel): Dot | null {
   return channel.working ? 'working' : null;
 }
 
-/** The dot of the Board for every channel and DM: yellow before blue. Agents at work show none. */
+/** The dot of the Board for every channel and DM that is not archived: yellow before blue. Agents at work show none. */
 export function summary(channels: Channel[]): 'waiting' | 'unread' | null {
-  if (channels.some(channel => channel.waiting)) return 'waiting';
-  return channels.some(channel => channel.unread > 0) ? 'unread' : null;
+  if (channels.some(channel => channel.waiting && !channel.archived)) return 'waiting';
+  return channels.some(channel => channel.unread > 0 && !channel.archived) ? 'unread' : null;
 }
 
 /** Yellow or blue: what waits to be looked at. */
@@ -28,9 +28,10 @@ export function readable(channel: Channel): boolean {
   return !channel.waiting && channel.unread > 0;
 }
 
-/** Channels and DMs in the sidebar's order: the channels as they were made, then the DM chats, newest first. */
+/** Channels and DMs in the sidebar's order: the channels as they were made, then the DM chats that are not archived,
+ * newest first. */
 export function sidebarOrder(channels: Channel[]): Channel[] {
-  const dms = channels.filter(channel => channel.kind === 'dm');
+  const dms = channels.filter(channel => channel.kind === 'dm' && !channel.archived);
   dms.sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt));
   return [...channels.filter(channel => channel.kind === 'channel'), ...dms];
 }

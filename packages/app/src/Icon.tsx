@@ -1,6 +1,8 @@
 import React from 'react';
 import Svg, {Circle, Path, Rect} from 'react-native-svg';
 import ArrowUpIcon from 'lucide-react-native/icons/arrow-up';
+import ArchiveIcon from 'lucide-react-native/icons/archive';
+import UnarchiveIcon from 'lucide-react-native/icons/archive-restore';
 import SwapIcon from 'lucide-react-native/icons/arrow-left-right';
 import BookOpenIcon from 'lucide-react-native/icons/book-open';
 import CheckIcon from 'lucide-react-native/icons/check';
@@ -113,7 +115,7 @@ function ChatDotsGlyph({size = 16, color = 'currentColor', strokeWidth, accessib
 
 // One import per icon keeps the rest of Lucide out of the bundle.
 const icons = {
-  arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon,
+  archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon,
   chatDots: ChatDotsGlyph, chevronDown: ChevronDownIcon,
   chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, goal: GoalIcon,

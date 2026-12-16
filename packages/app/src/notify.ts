@@ -17,7 +17,7 @@ function clip(text: string): string {
 
 /**
  * Turns what the engine says into system notifications, each one once: a lead's question to the person, a task that
- * waits, is done or failed, and what an automation posts. What a snapshot or the Board already shows is taken as
+ * waits, is done or failed, and what an automation posts. An archived chat's question says nothing. What a snapshot or the Board already shows is taken as
  * known and says nothing. `quiet(channelId)` is true while the person is looking at that channel.
  */
 export function createNotifier(send: (notice: Notice) => void, quiet: (channelId: string) => boolean) {
@@ -46,7 +46,7 @@ export function createNotifier(send: (notice: Notice) => void, quiet: (channelId
     channel(next: Channel) {
       const before = channels.get(next.id);
       channels.set(next.id, next);
-      if (!before || next.waiting !== 'question' || before.waiting === 'question') return;
+      if (!before || next.archived || next.waiting !== 'question' || before.waiting === 'question') return;
       tell(`question/${next.id}/${next.repliedAt ?? ''}`, {title: next.name, body: clip(next.question ?? ''), channelId: next.id});
     },
     task(next: Task) {

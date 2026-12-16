@@ -908,6 +908,7 @@ impl Engine {
             notes: stored.notes.clone(),
             paused_until: stored.paused_until,
             paused_by: stored.paused_by.clone(),
+            archived: stored.archived,
             created_at: stored.created_at,
         }
     }
@@ -1463,6 +1464,8 @@ impl Engine {
                 answer(channel)
             }
             "dms.open" => answer(self.open_dm(params)?),
+            "dms.archive" => self.archive(params, true),
+            "dms.unarchive" => self.archive(params, false),
             "dms.newSession" => answer(self.new_chat(&given::<String>(params, "id")?)?),
             "dms.past" => {
                 let provider: ProviderId = given(params, "provider")?;
@@ -1856,7 +1859,16 @@ impl Engine {
         worktrees::cleanup_channel(paths, &self.data_dir, &folder, &stored.id, stored.branch.as_deref(), stored.base_branch.as_deref()).await;
     }
 
-    /// The latest chat with a model in a folder (`None` for scratch), or a new one there.
+    /// Archives the chats `ids` names, or brings them back, and tells each window of each one that changed.
+    fn archive(&self, params: &Value, archived: bool) -> Answer<Value> {
+        let ids: Vec<String> = given(params, "ids")?;
+        for id in self.store.set_archived(&ids, archived)? {
+            self.changed_channel(&id);
+        }
+        Ok(Value::Null)
+    }
+
+    /// The latest chat with a model in a folder (`None` for scratch) that is not archived, or a new one there.
     fn open_dm(&self, params: &Value) -> Answer<Channel> {
         let provider: ProviderId = given(params, "provider")?;
         let model: String = given(params, "model")?;
@@ -1866,7 +1878,7 @@ impl Engine {
             .snapshot_data(SETTINGS, CURRENT)?
             .channels
             .iter()
-            .filter(|stored| Self::chats_with(stored, provider, &model) && stored.folder == folder)
+            .filter(|stored| Self::chats_with(stored, provider, &model) && stored.folder == folder && !stored.archived)
             .max_by_key(|stored| (stored.replied_at.unwrap_or(0).max(stored.created_at), stored.created_at))
             .cloned();
         let id = match latest {
@@ -2441,6 +2453,11 @@ impl Engine {
         }
         let settings = self.settings()?;
         let images = self.store.save_images(channel_id, attachments)?;
+        // Writing in an archived chat brings it back.
+        if stored.archived {
+            self.store.set_archived(std::slice::from_ref(&stored.id), false)?;
+            self.changed_channel(channel_id);
+        }
         // A DM is named by its first message.
         if stored.kind == ChannelKind::Dm && stored.name == NEW_CHAT && self.store.newest(channel_id)? == 0 {
             if let Some(name) = chat_name(body) {
@@ -6021,6 +6038,51 @@ mod tests {
         assert!(ids.contains(&id.as_str()) && ids.contains(&fresh["id"].as_str().unwrap()));
         assert!(!ids.contains(&other["id"].as_str().unwrap()));
         assert!(engine.call("dms.newSession", &json!({"id": channel})).await.is_err());
+    }
+
+    /// An archived chat stays in past chats, marked, is never the latest chat a model opens, and is back once written
+    /// in. A removed chat goes with its messages and its scratch folder.
+    #[tokio::test]
+    async fn chats_are_archived_brought_back_and_removed() {
+        let (scratch, project, engine) = started().await;
+        let first = engine.call("dms.open", &json!({"provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let second = engine.call("dms.newSession", &json!({"id": first})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let channel = channel_in(&engine, &project).await;
+
+        let mut events = engine.events();
+        engine.call("dms.archive", &json!({"ids": [second, channel]})).await.unwrap();
+        let heard: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!((heard["event"].as_str(), heard["data"]["id"].as_str(), heard["data"]["archived"].as_bool()), (Some("channel"), Some(second.as_str()), Some(true)));
+        // A channel is not archived, so nothing else is told.
+        assert!(events.try_recv().is_err());
+        let past = engine.call("dms.past", &json!({"provider": "claude", "model": "opus"})).await.unwrap();
+        let marked: std::collections::HashSet<(&str, bool)> = past.as_array().unwrap().iter().map(|chat| (chat["id"].as_str().unwrap(), chat["archived"].as_bool().unwrap())).collect();
+        assert_eq!(marked, std::collections::HashSet::from([(second.as_str(), true), (first.as_str(), false)]));
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        assert!(snap["channels"].as_array().unwrap().iter().any(|item| item["id"] == channel.as_str() && item["archived"] == false));
+
+        // The model opens the chat that is not archived, and a new one once every chat in that place is.
+        let opened = engine.call("dms.open", &json!({"provider": "claude", "model": "opus"})).await.unwrap();
+        assert_eq!(opened["id"], first.as_str());
+        engine.call("dms.archive", &json!({"ids": [first]})).await.unwrap();
+        let third = engine.call("dms.open", &json!({"provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        assert!(third != first && third != second);
+
+        // Unarchived it is back; writing in an archived chat brings it back too.
+        engine.call("dms.unarchive", &json!({"ids": [first]})).await.unwrap();
+        assert!(!engine.store.channel(&first).unwrap().archived);
+        held(&engine.runs).insert(second.clone(), run());
+        engine.call("send", &json!({"channelId": second, "body": "one more thing", "queue": true})).await.unwrap();
+        assert!(!engine.store.channel(&second).unwrap().archived);
+        held(&engine.runs).remove(&second);
+
+        // Removed, a chat goes with what it had.
+        assert_eq!(engine.store.messages(&second).unwrap().len(), 1);
+        engine.call("channels.remove", &json!({"id": second})).await.unwrap();
+        assert!(engine.store.channel(&second).is_err());
+        assert!(engine.store.messages(&second).unwrap().is_empty());
+        assert!(!scratch.path().join("data/scratch").join(&second).exists());
+        assert!(engine.call("dms.archive", &json!({})).await.is_err());
     }
 
     #[test]

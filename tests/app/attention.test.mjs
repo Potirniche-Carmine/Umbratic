@@ -132,3 +132,12 @@ test('draft persistence coalesces edits, skips unchanged writes, and preserves u
     configureDraftSaver(null);
   }
 });
+
+test('an archived chat raises no dot on the Board, and is left out of the sidebar\'s order and ⌘K', () => {
+  assert.equal(summary([dm('a', {unread: 1, archived: true}), dm('b', {waiting: 'question', archived: true})]), null);
+  assert.equal(summary([dm('a', {waiting: 'question', archived: true}), dm('b', {unread: 1})]), 'unread');
+  const list = [channel('c'), dm('kept', {createdAt: 1}), dm('away', {createdAt: 2, waiting: 'question', archived: true})];
+  assert.deepEqual(sidebarOrder(list).map(item => item.id), ['c', 'kept']);
+  assert.deepEqual(jumpList(list, 'away').map(item => item.id), []);
+  assert.equal(nextWaiting(sidebarOrder(list), null, 1), null);
+});

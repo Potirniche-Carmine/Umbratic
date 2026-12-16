@@ -35,7 +35,7 @@ const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
  * automations (Scheduled, after Working, empty or not: the soonest first, the paused ones last), and what is over in
  * the last `DONE_DAYS` days (newest first, at most `DONE_MOST`). A DM chat is a card of its own: in Needs you while it
  * waits on the person, in Working while it works or is paused at a limit, else in Done once its model has replied in
- * those days. Tasks of a channel that is gone, and of DMs, are left out.
+ * those days; an archived one is left out. Tasks of a channel that is gone, and of DMs, are left out.
  */
 
 export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = []): BoardColumn[] {
@@ -47,6 +47,7 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i];
     if (channel.kind === 'dm') {
+      if (channel.archived) continue;
       const key = `${channel.id}/chat`;
       if (channel.waiting) needs.push({kind: 'chat', key, channel, at: lastAt(channel)});
       else if (channel.working || channel.pausedUntil) working.push({kind: 'chat', key, channel, at: lastAt(channel)});

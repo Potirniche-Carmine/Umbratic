@@ -16,7 +16,7 @@ use crate::model::{
 use crate::providers::Did;
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 24;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 const MAX_READERS: usize = 4;
 
@@ -26,7 +26,7 @@ create table channels (id text primary key, kind text not null, name text not nu
   worktree integer not null default 0, draft text, draft_images text, read_seq integer not null default 0, last_seq integer not null default 0,
   unread_count integer not null default 0, replied_at integer, waiting text, question text, branch text, base_branch text, base_commit text,
   landing text, session_boundary_seq integer not null default 0, notes text not null default '', paused_until integer,
-  paused_by text, paused_items text, created_at integer not null);
+  paused_by text, paused_items text, archived integer not null default 0, created_at integer not null);
 create table messages (id text primary key, channel_id text not null references channels(id) on delete cascade,
   run_id text not null, seq integer not null, sender text not null, recipients text not null, kind text not null,
   main integer not null, body text not null, verdict text, author text, at integer not null, images text, thread text);
@@ -90,6 +90,11 @@ alter table channels add column draft_images text;
 /// Brings a v22 database to v23 in place: a tool step says what kind of thing it did.
 const MIGRATE_22_TO_23: &str = "
 alter table steps add column act text;
+";
+
+/// Brings a v23 database to v24 in place: a DM chat can be archived.
+const MIGRATE_23_TO_24: &str = "
+alter table channels add column archived integer not null default 0;
 ";
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
@@ -330,6 +335,8 @@ pub struct StoredChannel {
     pub paused_by: Vec<ProviderId>,
     /// What the paused lead reads when it goes on: each item's text, and whether the person wrote it.
     pub paused_items: Vec<(String, bool)>,
+    /// A DM chat put away: kept with everything in it, but off the lists, the dots and the Board.
+    pub archived: bool,
     pub created_at: i64,
 }
 
@@ -393,7 +400,7 @@ macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, notes, created_at,
-           paused_until, paused_by, paused_items, question, draft_images is not null
+           paused_until, paused_by, paused_items, question, draft_images is not null, archived
          from channels"
     };
 }
@@ -773,7 +780,7 @@ impl Store {
         Ok(db)
     }
 
-    /// Opens the database in `file`. One of v19, v20 or v21 is brought to v22 in place. One of an earlier schema is
+    /// Opens the database in `file`. One of v19 to v23 is brought to v24 in place. One of an earlier schema is
     /// backed up to `backups/` and replaced by a fresh one: nothing of it carries over, and the worktrees its channels
     /// had are left to the background `cleanup_orphans`. A fresh database, brand-new or in place of an earlier one, is
     /// marked as due its first channel, which the app's engine makes with `add_first_channel`. A database of a newer
@@ -790,7 +797,7 @@ impl Store {
         let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         if version < SCHEMA_VERSION {
             let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0)).map_err(failed)?;
-            if (19..=22).contains(&version) && tables > 0 {
+            if (19..=23).contains(&version) && tables > 0 {
                 let tx = db.unchecked_transaction().map_err(failed)?;
                 if version == 19 {
                     tx.execute_batch(MIGRATE_19_TO_20).map_err(failed)?;
@@ -802,7 +809,10 @@ impl Store {
                 if version <= 21 {
                     tx.execute_batch(MIGRATE_21_TO_22).map_err(failed)?;
                 }
-                tx.execute_batch(MIGRATE_22_TO_23).map_err(failed)?;
+                if version <= 22 {
+                    tx.execute_batch(MIGRATE_22_TO_23).map_err(failed)?;
+                }
+                tx.execute_batch(MIGRATE_23_TO_24).map_err(failed)?;
                 tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
                 tx.commit().map_err(failed)?;
                 crate::log_info!("store", "brought the schema v{version} database to v{SCHEMA_VERSION}");
@@ -981,6 +991,7 @@ impl Store {
             paused_until: row.get(17)?,
             paused_by: paused_by.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
             paused_items: paused_items.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
+            archived: row.get(22)?,
         })
     }
 
@@ -1247,6 +1258,7 @@ impl Store {
             paused_until: None,
             paused_by: Vec::new(),
             paused_items: Vec::new(),
+            archived: false,
             created_at,
         })
     }
@@ -1314,6 +1326,29 @@ impl Store {
         db.prepare_cached("update channels set worktree = ?2 where id = ?1").map_err(failed)?.execute(params![id, worktree]).map_err(failed)?;
         self.patch_channel(id, |channel| channel.worktree = worktree);
         Ok(())
+    }
+
+    /// Archives the given chats, or with `archived` false brings them back. Ids that are not DMs are left as they are.
+    /// Returns the ids that changed.
+    pub fn set_archived(&self, ids: &[String], archived: bool) -> Result<Vec<String>> {
+        let db = self.lock();
+        let tx = db.unchecked_transaction().map_err(failed)?;
+        let mut changed = Vec::new();
+        {
+            let mut update = tx
+                .prepare_cached("update channels set archived = ?2 where id = ?1 and kind = 'dm' and archived != ?2")
+                .map_err(failed)?;
+            for id in ids {
+                if update.execute(params![id, archived]).map_err(failed)? > 0 {
+                    changed.push(id.clone());
+                }
+            }
+        }
+        tx.commit().map_err(failed)?;
+        for id in &changed {
+            self.patch_channel(id, |channel| channel.archived = archived);
+        }
+        Ok(changed)
     }
 
     /// Removes a channel with everything kept for it: its messages, steps and sessions, its images and its scratch
@@ -2875,7 +2910,7 @@ mod tests {
         {
             let db = Connection::open(&db_path).unwrap();
             let v19 = SCHEMA
-                .replace(" draft_images text,", "").replace(", act text", "")
+                .replace(" draft_images text,", "").replace(" archived integer not null default 0,", "").replace(", act text", "")
                 .replace(", call_id text, within_call text", "")
                 .replace(", question text", "")
                 .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
@@ -2940,7 +2975,7 @@ mod tests {
         {
             let db = Connection::open(&db_path).unwrap();
             let v20 = SCHEMA
-                .replace(" draft_images text,", "").replace(", act text", "")
+                .replace(" draft_images text,", "").replace(" archived integer not null default 0,", "").replace(", act text", "")
                 .replace(", question text", "")
                 .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
                 .replace("create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');\n", "")
@@ -3382,7 +3417,7 @@ mod tests {
 
         // A database of an earlier version that is kept is not due one; one that is replaced starts afresh, and is.
         for (version, schema, due) in [
-            (21, SCHEMA.replace(" draft_images text,", "").replace(", act text", ""), false),
+            (21, SCHEMA.replace(" draft_images text,", "").replace(", act text", "").replace(" archived integer not null default 0,", ""), false),
             (13, "create table folders (id text primary key);".to_owned(), true),
         ] {
             let older = tempfile::tempdir().unwrap();
@@ -3405,7 +3440,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v21 = SCHEMA.replace(" draft_images text,", "").replace(", act text", "");
+            let v21 = SCHEMA.replace(" draft_images text,", "").replace(", act text", "").replace(" archived integer not null default 0,", "");
             assert_ne!(v21, SCHEMA);
             db.execute_batch(&v21).unwrap();
             db.execute_batch(
@@ -3436,7 +3471,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v22 = SCHEMA.replace(", act text", "");
+            let v22 = SCHEMA.replace(", act text", "").replace(" archived integer not null default 0,", "");
             assert_ne!(v22, SCHEMA);
             db.execute_batch(&v22).unwrap();
             db.execute_batch(
@@ -3457,6 +3492,56 @@ mod tests {
         let store = Store::open(&db_path).unwrap();
         let acts: Vec<Option<StepAct>> = store.steps("c1", "r1", "lead").unwrap().into_iter().map(|step| step.act).collect();
         assert_eq!(acts, [None, Some(StepAct::TaskAdded), Some(StepAct::TaskStarted), Some(StepAct::Run)]);
+    }
+
+    /// A v23 database is kept and brought to v24 in place: its chats are not archived, and one can be archived and
+    /// brought back, which outlasts a restart. A channel cannot be archived.
+    #[test]
+    fn a_v23_database_is_kept_and_chats_can_be_archived() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            let v23 = SCHEMA.replace(" archived integer not null default 0,", "");
+            assert_ne!(v23, SCHEMA);
+            db.execute_batch(&v23).unwrap();
+            db.execute_batch(
+                "insert into channels (id, kind, name, created_at) values ('d1', 'dm', 'Fix the build', 1);
+                 insert into channels (id, kind, name, created_at) values ('d2', 'dm', 'Write the docs', 2);
+                 insert into channels (id, kind, name, created_at) values ('c1', 'channel', 'general', 3);
+                 insert into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, at)
+                   values ('m1', 'd1', 'r1', 1, 'user', '[\"lead\"]', 'message', 1, 'Fix it', 2);
+                 pragma user_version = 23;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(!data.path().join("backups").exists());
+        assert!(store.channels().unwrap().iter().all(|kept| !kept.archived));
+        let warm = store.snapshot_data("settings", "current").unwrap();
+        assert!(warm.channels.iter().all(|kept| !kept.archived));
+
+        let ids = ["d1".to_owned(), "c1".to_owned(), "gone".to_owned()];
+        assert_eq!(store.set_archived(&ids, true).unwrap(), ["d1"]);
+        // Again changes nothing.
+        assert_eq!(store.set_archived(&ids, true).unwrap(), Vec::<String>::new());
+        let cached = store.snapshot_data("settings", "current").unwrap();
+        let archived = |channels: &[Arc<StoredChannel>]| channels.iter().filter(|kept| kept.archived).map(|kept| kept.id.clone()).collect::<Vec<_>>();
+        assert_eq!(archived(&cached.channels), ["d1"]);
+        assert!(store.channel("d1").unwrap().archived);
+        assert!(!store.channel("c1").unwrap().archived);
+        // What it had is kept.
+        assert_eq!(store.messages("d1").unwrap().len(), 1);
+        drop(cached);
+        drop(store);
+
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.channel("d1").unwrap().archived);
+        assert_eq!(store.set_archived(&["d1".to_owned()], false).unwrap(), ["d1"]);
+        assert!(!store.channel("d1").unwrap().archived);
+        assert!(!store.snapshot_data("settings", "current").unwrap().channels.iter().any(|kept| kept.archived));
     }
 
     #[test]
