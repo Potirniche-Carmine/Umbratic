@@ -11,6 +11,7 @@ import {ModelPicker, SwapBadge} from './ModelPicker';
 import type {Channel, ContextUsage, Provider, Seat} from './protocol';
 import {agentModelName, DEFAULT, effortLabel, resolvedModel} from './team';
 import {themed, useTheme} from './theme';
+import {useLiveContext} from './useEngine';
 
 export const HEADER_HEIGHT = 52;
 
@@ -88,13 +89,20 @@ function EffortMenu({seat, efforts, onPick}: {seat: Seat; efforts: string[]; onP
   </View>;
 }
 
+const DmContextRing = memo(function DmContextRing({channelId, initial, leadName, working, onCompact, onNewSession}: {
+  channelId: string; initial: ContextUsage | null; leadName: string; working: boolean; onCompact: () => void; onNewSession: () => void;
+}) {
+  const context = useLiveContext(channelId, initial);
+  return context ? <ContextRing context={context} leadName={leadName} working={working} onCompact={onCompact} onNewSession={onNewSession} /> : null;
+});
+
 /**
  * Above a DM: the model, which ⇄ changes; its folder and workspace, chosen before the first message; its effort and
  * Fast; how full its context is, with Compact and New session; and the past chats' switch.
  */
-export const DmHeader = memo(function DmHeader({channel, fresh, context, providers, working, panelOpen, panelTip,
+export const DmHeader = memo(function DmHeader({channel, fresh, providers, working, panelOpen, panelTip,
   onPickModel, onBrowseFolder, onWorkspace, onEffort, onCompact, onNewSession, onTogglePanel}: {
-  channel: Channel & {model: Seat}; fresh: boolean; context: ContextUsage | null; providers: Provider[]; working: boolean;
+  channel: Channel & {model: Seat}; fresh: boolean; providers: Provider[]; working: boolean;
   panelOpen: boolean; panelTip: string;
   onPickModel: (seat: Seat) => void; onBrowseFolder: () => void; onWorkspace: (worktree: boolean) => void;
   onEffort: (change: {effort?: string; fast?: boolean}) => void; onCompact: () => void; onNewSession: () => void; onTogglePanel: () => void;
@@ -125,7 +133,7 @@ export const DmHeader = memo(function DmHeader({channel, fresh, context, provide
       <Text selectable={false} style={[styles.chipText, seat.fast && {color: colors.text}]}>Fast</Text>
     </Hoverable> : null}
     <View style={styles.space} />
-    {context ? <ContextRing context={context} leadName={name} working={working} onCompact={onCompact} onNewSession={onNewSession} /> : null}
+    <DmContextRing channelId={channel.id} initial={channel.context ?? null} leadName={name} working={working} onCompact={onCompact} onNewSession={onNewSession} />
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
     {picker ? <ModelPicker anchor={picker} label="Model" providers={providers} value={seat} onPick={next => { if (next) onPickModel(next); }}
       onClose={() => setPicker(null)} /> : null}

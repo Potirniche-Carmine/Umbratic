@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {dot, jumpList, outstanding} from './attention';
@@ -19,6 +19,7 @@ import {themed, useTheme} from './theme';
 const ROW = 38;
 const GAP = 2;
 const LIST = 340;
+const JUMP_KEYS = ['ArrowDown', 'ArrowUp', 'Enter', 'Escape'] as const;
 
 type JumpProps = {channels: Channel[]; providers: Provider[]; onOpen: (id: string) => void; onClose: () => void};
 
@@ -27,8 +28,15 @@ function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
   useEscape(onClose);
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
-  const model = (channel: Channel) => (channel.model ? agentModelName({...channel.model, name: channel.model.provider}, providers) : '');
-  const shown = jumpList(channels, query, model);
+  const shown = useMemo(() => {
+    const model = (channel: Channel) => (channel.model ? agentModelName({...channel.model, name: channel.model.provider}, providers) : '');
+    return jumpList(channels, query, model).map(item => {
+      const m = model(item);
+      const f = item.folder ? folderName(item.folder) : '';
+      const place = m && f ? `${m} · ${f}` : (m || f);
+      return {item, place, state: dot(item)};
+    });
+  }, [channels, query, providers]);
   const at = Math.min(index, Math.max(0, shown.length - 1));
   const list = useRef<ScrollView>(null);
   const offset = useRef(0);
@@ -38,7 +46,7 @@ function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
     if (top < offset.current) list.current?.scrollTo({y: top, animated: false});
     else if (top + ROW > offset.current + LIST) list.current?.scrollTo({y: top + ROW - LIST, animated: false});
   }, [at]);
-  const pick = (id: string) => { onClose(); onOpen(id); };
+  const pick = useCallback((id: string) => { onClose(); onOpen(id); }, [onClose, onOpen]);
   const onKey = ({key}: KeyInfo): boolean => {
     if (key === 'Escape') return pressEscape();
     if (!shown.length) return false;
@@ -47,12 +55,13 @@ function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
       setIndex((at + step + shown.length) % shown.length);
       return true;
     }
-    if (key === 'Enter') { pick(shown[at].id); return true; }
+    if (key === 'Enter') { pick(shown[at].item.id); return true; }
     return false;
   };
-  const desktopKeys = desktop ? keyProps(['ArrowDown', 'ArrowUp', 'Enter', 'Escape'], onKey) : {};
+  const onKeyRef = useRef(onKey);
+  onKeyRef.current = onKey;
+  const desktopKeys = useMemo(() => (desktop ? keyProps([...JUMP_KEYS], info => onKeyRef.current(info)) : {}), []);
   const field = useCursorOver('field');
-  const where = (channel: Channel) => [model(channel), channel.folder ? folderName(channel.folder) : ''].filter(Boolean).join(' · ');
 
   return <>
     <FadeBackdrop style={StyleSheet.absoluteFill}>
@@ -65,14 +74,13 @@ function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
           <TextInput autoFocus {...noFocusRing} spellCheck={false} value={query} onChangeText={text => { setQuery(text); setIndex(0); }}
             placeholder="Jump to a channel or DM…" placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
             accessibilityLabel="Jump to a channel" style={styles.input}
-            onSubmitEditing={() => { if (shown[at]) pick(shown[at].id); }}
-            onKeyPress={event => { if (!desktop && onKey(pressedKey(event))) event.preventDefault(); }} {...desktopKeys} />
+            onSubmitEditing={() => { if (shown[at]) pick(shown[at].item.id); }}
+            onKeyPress={event => { if (!desktop && onKeyRef.current(pressedKey(event))) event.preventDefault(); }} {...desktopKeys} />
         </View>
         <ScrollView ref={list} {...noFocusRing} style={styles.list} contentContainerStyle={styles.rows} keyboardShouldPersistTaps="handled"
           scrollEventThrottle={16} onScroll={event => { offset.current = event.nativeEvent.contentOffset.y; }}>
-          {shown.map((item, row) => {
-            const state = dot(item);
-            return <Hoverable key={item.id} accessibilityRole="button" accessibilityLabel={`${describe(item, hasDraft(item.id))}${where(item) ? `, ${where(item)}` : ''}`}
+          {shown.map(({item, place, state}, row) => (
+            <Hoverable key={item.id} accessibilityRole="button" accessibilityLabel={`${describe(item, hasDraft(item.id))}${place ? `, ${place}` : ''}`}
               onPress={() => pick(item.id)}
               style={({hovered, pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, row === at && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.85}]}>
               {item.model ? <Avatar provider={item.model.provider} size={22} />
@@ -80,10 +88,10 @@ function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
               <View style={styles.nameWrap}>
                 <Text selectable={false} numberOfLines={1} style={[styles.name, outstanding(item) && styles.bold]}>{item.name}</Text>
               </View>
-              <Text selectable={false} numberOfLines={1} style={styles.folder}>{where(item)}</Text>
+              <Text selectable={false} numberOfLines={1} style={styles.folder}>{place}</Text>
               <View style={styles.dot}>{state ? <StatusDot state={state} /> : null}</View>
-            </Hoverable>;
-          })}
+            </Hoverable>
+          ))}
           {!shown.length ? <Text selectable={false} style={styles.none}>Nothing matches.</Text> : null}
         </ScrollView>
       </Appear>

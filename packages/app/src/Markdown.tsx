@@ -4,7 +4,7 @@ import {mono, sans} from './colors';
 import {copyText, cursorStyle, hoverProps, noFocusRing, openLink, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
 import {columnWeights, parseBlocks, type Block} from './markdownBlocks';
-import {detectLanguage, namesFile, tokenColor, tokenizeCode} from './syntax';
+import {detectLanguage, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
 
 /**
@@ -242,27 +242,58 @@ export function inline(
   return out;
 }
 
+const tokenStyleFor = (kind: TokenKind, styles: ReturnType<typeof useStyles>): TextStyle | undefined => {
+  switch (kind) {
+    case 'keyword': return styles.tokKeyword;
+    case 'string': return styles.tokString;
+    case 'comment': return styles.tokComment;
+    case 'number': return styles.tokNumber;
+    case 'type': return styles.tokType;
+    case 'function': return styles.tokFunction;
+    case 'property': return styles.tokProperty;
+    case 'operator': return styles.tokOperator;
+    case 'tag': return styles.tokTag;
+    default: return undefined;
+  }
+};
+
+const CodeLines = memo(function CodeLines({text, highlighted, styles}: {
+  text: string; highlighted: Token[][] | null; styles: ReturnType<typeof useStyles>;
+}) {
+  return <View style={styles.codeInner}>
+    {highlighted
+      ? <Text selectable {...noFocusRing} style={styles.codeText}>
+        {highlighted.map((lineTokens, row) => <React.Fragment key={row}>
+          {row > 0 ? '\n' : null}
+          {lineTokens.map((token, idx) => (token.kind === 'plain' ? token.text : <Text key={idx} style={tokenStyleFor(token.kind, styles)}>{token.text}</Text>))}
+        </React.Fragment>)}
+      </Text>
+      : <Text selectable {...noFocusRing} style={styles.codeText}>{text}</Text>}
+  </View>;
+});
+
 /**
  * Fenced code block rendered without a nested ScrollView so vertical wheel scrolling over code always scrolls the
  * enclosing chat or sidebar cleanly on macOS, Windows, and web. Long lines wrap and can be copied with one click.
  */
-function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; marginTop: number}) {
+const CodeBlock = memo(function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; marginTop: number}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const [copyHovered, setCopyHovered] = useState(false);
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const hover = useMemo(() => hoverProps(setHovered), []);
   useHoverCursor('pointer', copyHovered);
   useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
   const detected = useMemo(() => detectLanguage(lang), [lang]);
   const highlighted = useMemo(() => (detected === 'plain' ? null : tokenizeCode(text, detected)), [text, detected]);
-  const onCopy = () => {
+  const onCopy = useCallback(() => {
     copyText(text);
     setCopied(true);
     if (timer.current !== undefined) clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), 1600);
-  };
-  return <View {...hoverProps(setHovered)} style={[styles.codeBlock, {marginTop}]}>
+  }, [text]);
+  return <View {...hover} style={[styles.codeBlock, {marginTop}]}>
     <View style={styles.codeBar}>
       <Text selectable={false} style={styles.codeLang}>{lang ?? ''}</Text>
       <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy code" onPress={onCopy} hitSlop={4}
@@ -273,18 +304,9 @@ function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; margin
         <Text selectable={false} style={[styles.copyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
       </Pressable>
     </View>
-    <View style={styles.codeInner}>
-      {highlighted
-        ? <Text selectable {...noFocusRing} style={styles.codeText}>
-          {highlighted.map((lineTokens, row) => <React.Fragment key={row}>
-            {row > 0 ? '\n' : null}
-            {lineTokens.map((token, idx) => (token.kind === 'plain' ? token.text : <Text key={idx} style={{color: tokenColor(token.kind, colors)}}>{token.text}</Text>))}
-          </React.Fragment>)}
-        </Text>
-        : <Text selectable {...noFocusRing} style={styles.codeText}>{text}</Text>}
-    </View>
+    <CodeLines text={text} highlighted={highlighted} styles={styles} />
   </View>;
-}
+});
 
 type TableBlock = Extract<Block, {type: 'table'}>;
 type ProseBlock = Exclude<Block, {type: 'code'} | TableBlock>;
@@ -300,7 +322,7 @@ type Press = {person: string; onMentionPress?: (handle: string) => void; onFileP
  * A pipe table, in a View because its columns need one: each cell wraps within its column, whose share of the width
  * follows the longest text in it. No horizontal ScrollView, for the reason CodeBlock gives.
  */
-function Table({section, marginTop, metrics, press, sectionIndex}: {
+const Table = memo(function Table({section, marginTop, metrics, press, sectionIndex}: {
   section: Extract<Section, {type: 'table'}>; marginTop: number; metrics: Metrics; press: Press; sectionIndex: number;
 }) {
   const styles = useStyles();
@@ -317,7 +339,7 @@ function Table({section, marginTop, metrics, press, sectionIndex}: {
       </View>)}
     </View>)}
   </View>;
-}
+});
 
 /** Groups contiguous prose blocks (paragraphs, headings, lists, quotes) so native text selection spans across them in one drag. */
 function groupSections(blocks: Block[]): Section[] {
@@ -421,7 +443,7 @@ export const Markdown = memo(function Markdown({body, style, userName, onMention
   const styles = useStyles();
   const sections = sectionsOf(body);
   const person = userHandle(userName);
-  const press: Press = {person, onMentionPress, onFilePress};
+  const press = useMemo<Press>(() => ({person, onMentionPress, onFilePress}), [person, onMentionPress, onFilePress]);
   const metrics = useMemo<Metrics>(() => {
     const flat = StyleSheet.flatten(style) as TextStyle | undefined;
     const picked: Metrics = {};
@@ -488,4 +510,13 @@ const useStyles = themed(colors => StyleSheet.create({
   tableRow: {flexDirection: 'row', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
   tableCell: {flexBasis: 0, flexShrink: 1, paddingHorizontal: 8, paddingVertical: 5},
   cellText: {fontSize: 14, lineHeight: 20, color: colors.text},
+  tokKeyword: {color: colors.synKeyword},
+  tokString: {color: colors.synString},
+  tokComment: {color: colors.synComment},
+  tokNumber: {color: colors.synNumber},
+  tokType: {color: colors.synType},
+  tokFunction: {color: colors.synFunction},
+  tokProperty: {color: colors.synProperty},
+  tokOperator: {color: colors.synOperator},
+  tokTag: {color: colors.synTag},
 }));

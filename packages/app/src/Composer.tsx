@@ -12,7 +12,7 @@ import {continueMarkdownList} from './listEdit';
 import {MenuRow, MenuRule, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
-import type {Channel, ImageAttachment, ProviderId, Skill} from './protocol';
+import type {ImageAttachment, ProviderId, Skill} from './protocol';
 import {mentionsFor, type Mention} from './team';
 
 export const COMPOSER_WIDTH = 860;
@@ -27,7 +27,7 @@ const MAX_HEIGHT = LINE * MAX_LINES + 4;
 export type ComposerHandle = {focus: () => void};
 
 export type ComposerProps = {
-  channel: Channel; sendWithEnter: boolean;
+  channelId: string; working: boolean; sendWithEnter: boolean;
   /** Who a DM's messages go to: its model's name. Absent in a channel, where they go to the lead. */
   agentName?: string;
   /** Focus the message field when this channel opens. */
@@ -277,7 +277,7 @@ function OfferMenu({anchor, offers, picked, onPick, onClose}: {
  * exactly their modifiers, so the others stay the field's own.
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
-  channel, agentName, sendWithEnter, autoFocus, tips, onSend, onStop,
+  channelId, working, agentName, sendWithEnter, autoFocus, tips, onSend, onStop,
   onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -286,7 +286,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const boxWidthRef = useRef(COMPOSER_WIDTH);
   const [webBoxWidth, setWebBoxWidth] = useState(0);
   const [wideEnoughToResizeX, setWideEnoughToResizeX] = useState(true);
-  const [draft, setDraft] = useState(() => draftOf(channel.id));
+  const [draft, setDraft] = useState(() => draftOf(channelId));
   const [height, setHeight] = useState(MIN_HEIGHT);
   const [selection, setSelection] = useState<{start: number; end: number} | undefined>(undefined);
   const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
@@ -310,8 +310,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const input = useRef<TextInput>(null);
   const box = useRef<View>(null);
   const plus = useRef<View>(null);
+  const activeChannelRef = useRef(channelId);
+  const autoFocusRef = useRef(autoFocus);
+  autoFocusRef.current = autoFocus;
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const heightRef = useRef(height);
+  heightRef.current = height;
   const caretRef = useRef(draft.length);
   const selectionRef = useRef({start: draft.length, end: draft.length});
   const pendingWebCursorRef = useRef<number | null>(null);
@@ -342,6 +347,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       selectionStart?: number; selectionEnd?: number; setSelectionRange?: (start: number, end: number) => void;
     } | null;
     if (!node || typeof node.scrollHeight !== 'number' || !node.style) return;
+    // Fast path: empty or short single-line text already at MIN_HEIGHT cannot wrap, skipping a forced layout reflow.
+    if (pendingWebCursorRef.current === null && draft.indexOf('\n') === -1) {
+      const safeChars = Math.max(20, Math.floor((Math.min(boxWidthRef.current, preferredWidth) - 32) / 11));
+      if (draft.length === 0 || (draft.length <= safeChars && heightRef.current === MIN_HEIGHT)) {
+        if (node.style.height !== `${MIN_HEIGHT}px`) node.style.height = `${MIN_HEIGHT}px`;
+        if (node.style.overflowY !== 'hidden') node.style.overflowY = 'hidden';
+        setHeight(prev => (prev === MIN_HEIGHT ? prev : MIN_HEIGHT));
+        return;
+      }
+    }
     const prevScroll = node.scrollTop ?? 0;
     node.style.height = '0px';
     const measured = node.scrollHeight;
@@ -463,9 +478,41 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const panLeft = useMemo(() => makeSidePan('left'), []);
   const panRight = useMemo(() => makeSidePan('right'), []);
 
-  // The composer is drawn afresh for each channel (its `key`) and starts from that channel's draft.
-  useEffect(() => { keepDraft(channel.id, draft); }, [channel.id, draft]);
-  useEffect(() => () => { void flushDrafts(channel.id); }, [channel.id]);
+  // Keep the composer mounted across channel switches: save the active draft, flush the previous channel on switch,
+  // and hydrate the newly opened channel's draft without tearing down native TextInput or PanResponder instances.
+  useEffect(() => {
+    if (activeChannelRef.current === channelId) keepDraft(channelId, draft);
+  }, [channelId, draft]);
+  useEffect(() => {
+    if (activeChannelRef.current === channelId) return;
+    const prevId = activeChannelRef.current;
+    activeChannelRef.current = channelId;
+    void flushDrafts(prevId);
+    dictationSessionRef.current++;
+    stopDictationRef.current?.();
+    stopDictationRef.current = null;
+    setDictating(false);
+    const nextDraft = draftOf(channelId);
+    draftRef.current = nextDraft;
+    caretRef.current = nextDraft.length;
+    selectionRef.current = {start: nextDraft.length, end: nextDraft.length};
+    pendingWebCursorRef.current = null;
+    imagesRef.current = [];
+    sent.current = false;
+    setDraft(nextDraft);
+    setImages([]);
+    setSelection(undefined);
+    setHeight(MIN_HEIGHT);
+    setPlusAnchor(null);
+    setMentionAnchor(null);
+    setMentionPicked(0);
+    setMentionsClosed(false);
+    setPreviewImageUri(null);
+    if (!autoFocusRef.current) return;
+    const frame = requestAnimationFrame(() => input.current?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [channelId]);
+  useEffect(() => () => { void flushDrafts(activeChannelRef.current); }, []);
   useEffect(() => { onHeld?.(!!plusAnchor || !!previewImageUri); }, [plusAnchor, previewImageUri, onHeld]);
   useEffect(() => () => onHeld?.(false), [onHeld]);
   useImperativeHandle(ref, () => ({
@@ -645,7 +692,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     pendingWebCursorRef.current = null;
     imagesRef.current = [];
     setSelection(undefined);
-    markDraftCleared(channel.id);
+    markDraftCleared(channelId);
     setDraft('');
     setImages([]);
     setHeight(MIN_HEIGHT);
@@ -770,15 +817,20 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (key === 'Escape') return pressEscape();
     return false;
   };
-  const onKeyPress = (event: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+  const onKeyRef = useRef(onKey);
+  onKeyRef.current = onKey;
+  const onKeyPress = useCallback((event: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
     if (desktop) return;
-    if (onKey(pressedKey(event as unknown as {nativeEvent: {key: string; shiftKey?: boolean}}))) event.preventDefault();
-  };
-  const wantedKeys: WantedKey[] = sendWithEnter
-    ? ['Escape', 'Enter', {key: 'Enter', shift: true}]
-    : ['Escape', {key: 'Enter', mod: true}, 'Enter', {key: 'Enter', shift: true}];
+    if (onKeyRef.current(pressedKey(event as unknown as {nativeEvent: {key: string; shiftKey?: boolean}}))) event.preventDefault();
+  }, []);
   // The keys that choose what is offered are the field's own again once nothing is.
-  const desktopKeys = desktop ? keyProps(offering ? [...wantedKeys, 'ArrowUp', 'ArrowDown', 'Tab'] : wantedKeys, onKey) : {};
+  const desktopKeys = useMemo(() => {
+    if (!desktop) return {};
+    const wanted: WantedKey[] = sendWithEnter
+      ? ['Escape', 'Enter', {key: 'Enter', shift: true}]
+      : ['Escape', {key: 'Enter', mod: true}, 'Enter', {key: 'Enter', shift: true}];
+    return keyProps(offering ? [...wanted, 'ArrowUp', 'ArrowDown', 'Tab'] : wanted, info => onKeyRef.current(info));
+  }, [sendWithEnter, offering]);
 
   const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
   const openPlus = () => {
@@ -796,8 +848,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const leadName = agentName ?? 'Lead';
   const dictateAvailable = canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
-  // A lead paused at a usage limit is still at work: Stop ends the wait.
-  const working = channel.working || !!channel.pausedUntil;
   const empty = !draft.trim() && images.length === 0;
 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>

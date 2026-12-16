@@ -155,7 +155,7 @@ function dmAgent(seat: Seat, name: string): Agent {
 function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSettings: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
   const {
-    status, snapshot, home: homeChosen, channel, liveContexts,
+    status, snapshot, home: homeChosen, channel,
     messagesById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, skills, automations, actions,
   } = api;
   const [connecting, setConnecting] = useState(false);
@@ -505,8 +505,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     if (leadProvider && !extensionsByProviderRef.current[leadProvider]) actions.extensions(leadProvider).catch(() => undefined);
   }, [leadProvider, actions]);
   // The subagents at work, the same list for as long as they are the same ones: what each is doing changes all the time.
-  const atWork = providers ? subagentsAtWork(activity, providers) : [];
-  const atWorkKey = atWork.map(item => `${item.handle} ${item.provider} ${item.name}`).join('\n');
+  const atWork = useMemo(() => (providers ? subagentsAtWork(activity, providers) : []), [activity, providers]);
+  const atWorkKey = useMemo(() => atWork.map(item => `${item.handle} ${item.provider} ${item.name}`).join('\n'), [atWork]);
   const mentions = useMemo(() => atWork, [atWorkKey]);
   const anyWorking = useMemo(() => !!channels?.some(item => item.working), [channels]);
   const onHome = useCallback(() => { onCloseSettings(); actions.goHome(); }, [onCloseSettings, actions]);
@@ -558,6 +558,16 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onCompact = useCallback(() => { if (channelId) actions.compact(channelId); }, [channelId, actions]);
   const onNewChat = useCallback(() => { if (channelId) actions.newChat(channelId); }, [channelId, actions]);
 
+  const openedTask = !dm && (panelView.kind === 'task' || panelView.kind === 'diff')
+    ? tasks.find(item => item.id === panelView.taskId) ?? null
+    : null;
+  const openedTaskId = openedTask?.id ?? null;
+  const openedTaskMessages = useMemo(
+    () => (openedTaskId ? taskThread(messages, openedTaskId) : EMPTY_MESSAGES),
+    [messages, openedTaskId],
+  );
+  const onBackToOpenedTask = useCallback(() => { if (openedTaskId) openTask(openedTaskId); }, [openedTaskId, openTask]);
+
   let body: React.ReactNode;
   if (!snapshot) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
   else if (connect) {
@@ -573,11 +583,10 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         latestRun={runs[runs.length - 1] ?? null} activity={activity} working={channel.working} paused={!!settingsAt}
         onSelectAgent={onSelectAgent} onSetTeam={actions.setTeam} onClose={onClosePanel} />;
     const shownError = error ?? teamError;
-    const openedTask = !dm && (panelView.kind === 'task' || panelView.kind === 'diff') ? tasks.find(item => item.id === panelView.taskId) ?? null : null;
     const panelSide = openedTask && panelView.kind === 'diff'
-      ? <DiffView channelId={channel.id} task={openedTask} load={actions.taskDiff} onBack={() => openTask(openedTask.id)} onClose={onClosePanel} />
+      ? <DiffView channelId={channel.id} task={openedTask} load={actions.taskDiff} onBack={onBackToOpenedTask} onClose={onClosePanel} />
       : openedTask
-      ? <TaskThread channelId={channel.id} task={openedTask} messages={taskThread(messages, openedTask.id)} agents={agents} providers={snapshot.providers}
+      ? <TaskThread channelId={channel.id} task={openedTask} messages={openedTaskMessages} agents={agents} providers={snapshot.providers}
         activity={activity} steps={stepsSource} userName={settings.userName} paused={!!settingsAt} changes={changes}
         onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={openFile} />
       : !dm && panelView.kind === 'notes'
@@ -585,7 +594,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         : null;
     body = <View style={styles.workspace}>
       <View style={styles.chatColumn}>
-        {dm ? <DmHeader channel={dm} fresh={!loading && messages.length === 0} context={liveContexts[dm.id] ?? dm.context ?? null}
+        {dm ? <DmHeader channel={dm} fresh={!loading && messages.length === 0}
           providers={snapshot.providers} working={dm.working} panelOpen={panelOpen} panelTip={panelTip}
           onPickModel={onPickModel} onBrowseFolder={onBrowseFolder} onWorkspace={onWorkspace} onEffort={onDmEffort}
           onCompact={onCompact} onNewSession={onNewChat} onTogglePanel={onTogglePanel} />
@@ -599,7 +608,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
           <Text accessibilityRole="alert" style={styles.error} onPress={error ? actions.dismissError : actions.dismissTeamError}>{shownError}</Text>
         </View></View> : null}
-        <Composer ref={composer} key={channel.id} channel={channel} agentName={dmName ?? undefined}
+        <Composer ref={composer} channelId={channel.id} working={channel.working || !!channel.pausedUntil} agentName={dmName ?? undefined}
           sendWithEnter={settings.sendWithEnter} autoFocus={!held && !settingsAt}
           savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
           tips={composerTips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={onEnsureLeadActions}

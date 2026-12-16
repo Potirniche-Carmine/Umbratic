@@ -17,6 +17,8 @@ export class Engine {
   private socket: WebSocket | null = null;
   private seal: Link | null = null;
   private ready = false;
+  private sendChain: Promise<void> = Promise.resolve();
+  private recvChain: Promise<void> = Promise.resolve();
   private next = 1;
   private pending = new Map<number, Pending>();
   private listeners = new Map<keyof Events, Set<(data: never) => void>>();
@@ -39,25 +41,60 @@ export class Engine {
 
   private connect() {
     let seal: Link;
-    try { seal = link(this.key); } catch { this.drop(null); return; }
+    try { seal = link(this.key, {binary: true}); } catch { this.drop(null); return; }
     const socket = new WebSocket(this.url);
+    socket.binaryType = 'arraybuffer';
     this.socket = socket;
     this.seal = seal;
     this.ready = false;
+    this.sendChain = Promise.resolve();
+    this.recvChain = Promise.resolve();
+    let handshook = false;
     socket.onopen = () => { if (this.socket === socket) socket.send(seal.opening); };
     socket.onmessage = event => {
       if (this.socket !== socket) return;
-      const text = String(event.data);
-      if (!this.ready) {
+      if (!handshook) {
         // The engine's answer to the opening. Anything else: this socket is of no use, try again as after a drop.
+        const text = String(event.data);
         if (!seal.begin(text)) { socket.close(); this.drop(socket); return; }
-        this.ready = true;
-        this.delay = 500;
-        this.setStatus('open');
+        handshook = true;
+        if (seal.hasSubtle) {
+          this.recvChain = this.recvChain.then(() => seal.ready()).then(() => {
+            if (this.socket !== socket) return;
+            this.ready = true;
+            this.delay = 500;
+            this.setStatus('open');
+          });
+        } else {
+          this.ready = true;
+          this.delay = 500;
+          this.setStatus('open');
+        }
+        return;
+      }
+      const raw = event.data instanceof ArrayBuffer
+        ? new Uint8Array(event.data)
+        : ArrayBuffer.isView(event.data)
+          ? new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength)
+          : String(event.data);
+      if (seal.hasSubtle) {
+        const opened = seal.openAsync(raw);
+        this.recvChain = this.recvChain.then(async () => {
+          if (this.socket !== socket) return;
+          let frame: Frame;
+          try { frame = await opened as Frame; } catch { socket.close(); this.drop(socket); return; }
+          this.receive(frame);
+        });
         return;
       }
       let frame: Frame;
-      try { frame = seal.open(text) as Frame; } catch { socket.close(); this.drop(socket); return; }
+      try {
+        frame = (typeof raw === 'string' ? seal.open(raw) : seal.openBytes(raw)) as Frame;
+      } catch {
+        socket.close();
+        this.drop(socket);
+        return;
+      }
       this.receive(frame);
     };
     socket.onclose = () => this.drop(socket);
@@ -97,7 +134,20 @@ export class Engine {
     const id = this.next++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, {resolve: resolve as (value: unknown) => void, reject});
-      socket.send(seal.seal({id, method, params}));
+      if (seal.hasSubtle) {
+        const sealed = seal.sealAsync({id, method, params});
+        this.sendChain = this.sendChain.then(async () => {
+          if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+          try {
+            socket.send(await sealed);
+          } catch {
+            socket.close();
+            this.drop(socket);
+          }
+        });
+      } else {
+        socket.send(seal.binary ? seal.sealBytes({id, method, params}) : seal.seal({id, method, params}));
+      }
     });
   }
 

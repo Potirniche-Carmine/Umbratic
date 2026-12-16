@@ -31,33 +31,51 @@ export function taskNeedsPerson(task: Pick<Task, 'status' | 'landing'>): boolean
  * what is over in the last `DONE_DAYS` days (newest first, at most `DONE_MOST`). Tasks of a channel that is gone, and
  * DMs, are left out. With automations, they are Scheduled, after Working: the soonest first, the paused ones last.
  */
+const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
+
 export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = []): BoardColumn[] {
-  const live = new Set(channels.filter(channel => channel.kind === 'channel').map(channel => channel.id));
-  const needs: BoardCard[] = [], working: BoardCard[] = [], done: BoardCard[] = [];
-  const since = now - DONE_DAYS * 24 * 60 * 60 * 1000;
-  for (const [channelId, tasks] of Object.entries(tasksById)) {
-    if (!live.has(channelId) || !tasks) continue;
-    for (const task of tasks) {
-      const card = (at: number): BoardCard => ({kind: 'task', key: `${task.channelId}/${task.id}`, task, at});
-      if (taskNeedsPerson(task)) needs.push(card(task.updatedAt));
-      else if (task.status === 'working' || task.status === 'paused') working.push(card(task.createdAt));
-      else if (task.updatedAt >= since) done.push(card(task.updatedAt));
-    }
-  }
-  for (const channel of channels) {
-    if (channel.kind === 'channel' && channel.waiting === 'question') {
+  const live = new Set<string>();
+  const needs: BoardCard[] = [];
+  const working: BoardCard[] = [];
+  const done: BoardCard[] = [];
+  for (let i = 0; i < channels.length; i++) {
+    const channel = channels[i];
+    if (channel.kind !== 'channel') continue;
+    live.add(channel.id);
+    if (channel.waiting === 'question') {
       needs.push({kind: 'question', key: `${channel.id}/question`, channel, at: channel.repliedAt ?? channel.createdAt});
     }
   }
-  const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
-  const scheduled: BoardCard[] = byNextRun(automations.filter(automation => live.has(automation.channelId)))
-    .map(automation => ({kind: 'automation', key: `automation/${automation.id}`, automation, at: automation.nextRun}));
-  return [
-    {id: 'needs', title: TITLES.needs, cards: needs.sort(newest)},
-    {id: 'working', title: TITLES.working, cards: working.sort(newest)},
-    ...(scheduled.length ? [{id: 'scheduled' as const, title: TITLES.scheduled, cards: scheduled}] : []),
-    {id: 'done', title: TITLES.done, cards: done.sort(newest).slice(0, DONE_MOST)},
+  const since = now - DONE_DAYS * 24 * 60 * 60 * 1000;
+  for (const channelId in tasksById) {
+    if (!live.has(channelId)) continue;
+    const tasks = tasksById[channelId];
+    if (!tasks || !tasks.length) continue;
+    for (let i = 0; i < tasks.length; i++) {
+      const task = tasks[i];
+      if (task.status === 'waiting' || task.landing?.status === 'blocked') {
+        needs.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});
+      } else if (task.status === 'working' || task.status === 'paused') {
+        working.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.createdAt});
+      } else if (task.updatedAt >= since) {
+        done.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});
+      }
+    }
+  }
+  const liveAutos = automations.length ? automations.filter(automation => live.has(automation.channelId)) : [];
+  const scheduled: BoardCard[] = liveAutos.length
+    ? byNextRun(liveAutos).map(automation => ({kind: 'automation', key: `automation/${automation.id}`, automation, at: automation.nextRun}))
+    : [];
+  needs.sort(newest);
+  working.sort(newest);
+  done.sort(newest);
+  const cols: BoardColumn[] = [
+    {id: 'needs', title: TITLES.needs, cards: needs},
+    {id: 'working', title: TITLES.working, cards: working},
   ];
+  if (scheduled.length) cols.push({id: 'scheduled', title: TITLES.scheduled, cards: scheduled});
+  cols.push({id: 'done', title: TITLES.done, cards: done.length > DONE_MOST ? done.slice(0, DONE_MOST) : done});
+  return cols;
 }
 
 /** A column's header: "Needs you · 2", or its title alone while it is empty. */
@@ -86,12 +104,34 @@ export function cardChanges(landing: TaskLanding | null): string | null {
 
 /** Tasks the Board was sent, put in with those the interface knows of each channel. */
 export function mergeTasks(known: Record<string, Task[]>, heard: Task[]): Record<string, Task[]> {
-  let out = known;
-  for (const task of heard) {
-    const list = out[task.channelId] ?? [];
-    const at = list.findIndex(item => item.id === task.id);
-    if (out === known) out = {...known};
-    out[task.channelId] = at >= 0 ? list.map(item => (item.id === task.id ? task : item)) : [...list, task];
+  if (!heard.length) return known;
+  const byChannel = new Map<string, Task[]>();
+  for (let i = 0; i < heard.length; i++) {
+    const task = heard[i];
+    let group = byChannel.get(task.channelId);
+    if (!group) { group = []; byChannel.set(task.channelId, group); }
+    group.push(task);
+  }
+  const out: Record<string, Task[]> = {...known};
+  for (const [channelId, incoming] of byChannel) {
+    const prev = known[channelId];
+    if (!prev || !prev.length) {
+      out[channelId] = incoming;
+      continue;
+    }
+    const next = prev.slice();
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < next.length; i++) indexById.set(next[i].id, i);
+    for (let i = 0; i < incoming.length; i++) {
+      const task = incoming[i];
+      const at = indexById.get(task.id);
+      if (at !== undefined) next[at] = task;
+      else {
+        indexById.set(task.id, next.length);
+        next.push(task);
+      }
+    }
+    out[channelId] = next;
   }
   return out;
 }

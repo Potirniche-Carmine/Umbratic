@@ -14,13 +14,34 @@ function byNumber(a: Task, b: Task): number {
 export function placeTasks(main: Message[], tasks: Task[]): Record<string, Task[]> {
   const out: Record<string, Task[]> = {};
   if (!tasks.length || !main.length) return out;
-  const leads = main.filter(message => message.from === 'lead');
+  const leads: Message[] = [];
+  for (let i = 0; i < main.length; i++) {
+    if (main[i].from === 'lead') leads.push(main[i]);
+  }
   const newest = main[main.length - 1];
-  for (const task of [...tasks].sort(byNumber)) {
+  let sorted = true;
+  for (let i = 1; i < tasks.length; i++) {
+    if (byNumber(tasks[i - 1], tasks[i]) > 0) { sorted = false; break; }
+  }
+  const ordered = sorted ? tasks : [...tasks].sort(byNumber);
+  const leadCount = leads.length;
+  for (let i = 0; i < ordered.length; i++) {
+    const task = ordered[i];
     let anchor: Message | undefined;
-    for (const message of leads) {
-      if (message.seq > task.rootSeq) break;
-      anchor = message;
+    if (leadCount > 0) {
+      let lo = 0;
+      let hi = leadCount - 1;
+      let best = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (leads[mid].seq <= task.rootSeq) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (best >= 0) anchor = leads[best];
     }
     const id = (anchor ?? newest).id;
     (out[id] ??= []).push(task);
@@ -127,8 +148,12 @@ export function withWaitingTasks(channels: Channel[], tasksById: Record<string, 
 /** The task a worker is on now, if any: its newest one that is working, waiting or paused. */
 export function openTaskOf(tasks: Task[] | undefined, handle: string): Task | null {
   let found: Task | null = null;
-  for (const task of tasks ?? []) {
-    if (task.handle !== handle || !['working', 'waiting', 'paused'].includes(task.status)) continue;
+  if (!tasks) return null;
+  for (let i = 0; i < tasks.length; i++) {
+    const task = tasks[i];
+    if (task.handle !== handle) continue;
+    const s = task.status;
+    if (s !== 'working' && s !== 'waiting' && s !== 'paused') continue;
     if (!found || byNumber(task, found) > 0) found = task;
   }
   return found;
@@ -144,13 +169,37 @@ export function taskRun(taskId: string): string {
  * wrote after the turn it was in began. `rest` is what it has done since its last message: the turn it is in now.
  */
 export function stepsByMessage(thread: Message[], handle: string, steps: Step[]): {byMessage: Record<string, Step[]>; rest: Step[]} {
-  const own = thread.filter(message => message.from === handle);
+  const own: Message[] = [];
+  for (let i = 0; i < thread.length; i++) {
+    if (thread[i].from === handle) own.push(thread[i]);
+  }
   const byMessage: Record<string, Step[]> = {};
   const rest: Step[] = [];
-  for (const step of steps) {
+  const ownLen = own.length;
+  let ownIdx = 0;
+  let prevAfter = -Infinity;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
     if (step.handle !== handle) continue;
-    const message = own.find(item => item.seq > step.after);
-    if (message) (byMessage[message.id] ??= []).push(step);
+    if (ownLen === 0) {
+      rest.push(step);
+      continue;
+    }
+    if (step.after < prevAfter) {
+      // Non-monotonic fallback: binary search first own message with seq > step.after.
+      let lo = 0;
+      let hi = ownLen;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (own[mid].seq > step.after) hi = mid;
+        else lo = mid + 1;
+      }
+      ownIdx = lo;
+    } else {
+      while (ownIdx < ownLen && own[ownIdx].seq <= step.after) ownIdx++;
+    }
+    prevAfter = step.after;
+    if (ownIdx < ownLen) (byMessage[own[ownIdx].id] ??= []).push(step);
     else rest.push(step);
   }
   return {byMessage, rest};

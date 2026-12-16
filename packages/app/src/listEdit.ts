@@ -11,17 +11,27 @@ function isNewline(ch: string | undefined): boolean {
  * (macOS/web) and `\r` (WinUI TextBox) while preserving the newline character present in `next`.
  */
 export function continueMarkdownList(prev: string, next: string, caret?: number): {text: string; cursor: number} | null {
-  if (next.length !== prev.length + 1) return null;
+  const prevLen = prev.length;
+  if (next.length !== prevLen + 1) return null;
   let pos = -1;
-  if (caret !== undefined && caret >= 0 && caret <= prev.length
-    && isNewline(next[caret])
-    && next.slice(0, caret) === prev.slice(0, caret)
-    && next.slice(caret + 1) === prev.slice(caret)) {
-    pos = caret;
+  if (caret !== undefined && caret >= 0 && caret <= prevLen) {
+    if (!isNewline(next[caret])) return null;
+    if (next.slice(0, caret) === prev.slice(0, caret) && next.slice(caret + 1) === prev.slice(caret)) {
+      pos = caret;
+    }
   } else {
-    let i = 0;
-    while (i < prev.length && prev.charCodeAt(i) === next.charCodeAt(i)) i++;
-    if (isNewline(next[i]) && next.slice(i + 1) === prev.slice(i)) pos = i;
+    // Fast path: 99% of typing appends at the end of the draft.
+    const lastNext = next.charCodeAt(prevLen);
+    if (prevLen === 0 || lastNext !== prev.charCodeAt(prevLen - 1)) {
+      if (lastNext !== 10 && lastNext !== 13) return null;
+      if (next.startsWith(prev)) pos = prevLen;
+    } else {
+      // Find first differing position using a quick scan; bail immediately if inserted char is not a newline.
+      let i = 0;
+      while (i < prevLen && prev.charCodeAt(i) === next.charCodeAt(i)) i++;
+      const ch = next.charCodeAt(i);
+      if ((ch === 10 || ch === 13) && next.slice(i + 1) === prev.slice(i)) pos = i;
+    }
   }
   if (pos < 0) return null;
 

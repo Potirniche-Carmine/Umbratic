@@ -144,25 +144,49 @@ function choiceOf(text: string, more: string): Choice {
  * written. The engine reads the same, for the channel's yellow dot.
  */
 export function question(body: string): {before: string; ask: string; choices: Choice[]} | null {
-  if (body.length < 10) return null;
-  const lines = (body.indexOf('\r') >= 0 ? body.replace(/\r\n?/g, '\n') : body).split('\n');
-  // Up from the end, over the choices and what is set in under each, to the line that leads into them.
+  const len = body.length;
+  if (len < 10) return null;
+  // Walk backwards line by line without splitting the whole body into an array.
   const choices: Choice[] = [];
   let more: string[] = [];
-  let at = lines.length - 1;
-  for (; at >= 0; at--) {
-    const line = lines[at];
-    if (!line.trim()) continue;
-    if (SET_IN.test(line)) { more.unshift(line.trim()); continue; }
+  let end = len;
+  let askLine: string | null = null;
+  let askStart = -1;
+  while (end > 0) {
+    const nl = body.lastIndexOf('\n', end - 1);
+    const start = nl + 1;
+    let lineEnd = end;
+    if (lineEnd > start && body.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+    const line = body.slice(start, lineEnd);
+    end = nl;
+    if (!line.trim()) {
+      if (nl < 0) break;
+      continue;
+    }
+    if (SET_IN.test(line)) {
+      more.unshift(line.trim());
+      if (nl < 0) break;
+      continue;
+    }
     const choice = CHOICE.exec(line);
-    if (!choice) break;
+    if (!choice) {
+      askLine = line;
+      askStart = start;
+      break;
+    }
     choices.unshift(choiceOf(choice[1], more.join(' ')));
     more = [];
+    if (nl < 0) break;
   }
-  if (at < 0 || choices.length < 2 || more.length) return null;
-  const ask = (QUESTION.exec(lines[at]) ?? ASKS.exec(lines[at]))?.[1];
+  if (askLine === null || choices.length < 2 || more.length) return null;
+  const ask = (QUESTION.exec(askLine) ?? ASKS.exec(askLine))?.[1];
   if (!ask) return null;
-  return {before: lines.slice(0, at).join('\n').trim(), ask, choices};
+  let beforeEnd = askStart;
+  if (beforeEnd > 0 && body.charCodeAt(beforeEnd - 1) === 10) beforeEnd--;
+  if (beforeEnd > 0 && body.charCodeAt(beforeEnd - 1) === 13) beforeEnd--;
+  const rawBefore = beforeEnd > 0 ? body.slice(0, beforeEnd) : '';
+  const before = (rawBefore.indexOf('\r') >= 0 ? rawBefore.replace(/\r\n?/g, '\n') : rawBefore).trim();
+  return {before, ask, choices};
 }
 
 const RECOMMENDED = /\s*\((?:recommended|default)\)\s*$/i;
@@ -208,15 +232,31 @@ const TRIM_VERDICT = /^[*`_# ]+|[*`_# ]+$/g;
 /** A review as the threads show it: without its `VERDICT:` line, the last one, which the line over it already says.
  * A verdict line that says more than the verdict stays. */
 export function reviewBody(body: string): string {
-  const lines = body.split('\n');
-  for (let at = lines.length - 1; at >= 0; at--) {
-    const bare = lines[at].trim().replace(TRIM_VERDICT, '');
-    if (!VERDICT_PREFIX.test(bare)) continue;
-    if (VERDICT_BARE.test(bare)) {
-      lines.splice(at, 1);
-      return lines.join('\n').trim();
+  // Scan backwards line by line without splitting the full body into an array.
+  let end = body.length;
+  while (end > 0) {
+    const nl = body.lastIndexOf('\n', end - 1);
+    const start = nl + 1;
+    // Quick skip: a verdict line starts (after optional whitespace/*`_#) with 'V' or 'v'.
+    let p = start;
+    while (p < end) {
+      const ch = body.charCodeAt(p);
+      if (ch === 32 || ch === 9 || ch === 13 || ch === 42 || ch === 96 || ch === 95 || ch === 35) p++;
+      else break;
     }
-    break;
+    if (p < end && (body.charCodeAt(p) === 86 || body.charCodeAt(p) === 118)) {
+      const bare = body.slice(start, end).trim().replace(TRIM_VERDICT, '');
+      if (VERDICT_PREFIX.test(bare)) {
+        if (VERDICT_BARE.test(bare)) {
+          const before = nl >= 0 ? body.slice(0, nl) : '';
+          const after = end < body.length ? body.slice(end + 1) : '';
+          return (before && after ? `${before}\n${after}` : before || after).trim();
+        }
+        break;
+      }
+    }
+    if (nl < 0) break;
+    end = nl;
   }
   return body.trim();
 }
@@ -262,9 +302,19 @@ const FIRST_CHARS = 1200;
  * show whole. A report can run to thousands of words, and a log draws every message in it when it opens.
  */
 export function firstLines(body: string): string | null {
-  const lines = body.split('\n');
-  if (lines.length <= WHOLE_LINES && body.length <= WHOLE_CHARS) return null;
-  let cut = lines.slice(0, FIRST_LINES).join('\n');
+  let newlines = 0;
+  let cutPos = body.length;
+  let pos = 0;
+  const checkLines = body.length <= WHOLE_CHARS ? WHOLE_LINES : FIRST_LINES;
+  while (newlines < checkLines) {
+    const nl = body.indexOf('\n', pos);
+    if (nl < 0) break;
+    newlines++;
+    if (newlines === FIRST_LINES) cutPos = nl;
+    pos = nl + 1;
+  }
+  if (body.length <= WHOLE_CHARS && newlines < WHOLE_LINES) return null;
+  let cut = body.slice(0, cutPos);
   if (cut.length > FIRST_CHARS) {
     const line = cut.lastIndexOf('\n', FIRST_CHARS);
     const word = cut.lastIndexOf(' ', FIRST_CHARS);
@@ -283,9 +333,15 @@ export type LogItem =
 
 /** The first line of what a message says that has words in it. */
 function opening(body: string): string {
-  for (const line of body.split('\n')) {
-    const words = line.replace(/^[\s#>*_`-]+|[\s*_`]+$/g, '');
+  let start = 0;
+  const len = body.length;
+  while (start <= len) {
+    const nl = body.indexOf('\n', start);
+    const end = nl < 0 ? len : nl;
+    const words = body.slice(start, end).replace(/^[\s#>*_`-]+|[\s*_`]+$/g, '');
     if (words) return words;
+    if (nl < 0) break;
+    start = nl + 1;
   }
   return '';
 }
@@ -294,7 +350,17 @@ function opening(body: string): string {
  * subagent where it first handed it work. It leaves out what the person wrote and what the lead wrote them, which the
  * chat shows, and tasks and reviewer handoffs, which are in those agents' own logs. */
 export function leadLog(run: Run, steps: Step[]): LogItem[] {
-  const did = steps.filter(step => step.runId === run.id && step.handle === 'lead').sort((a, b) => a.id - b.id);
+  const did: Step[] = [];
+  let sorted = true;
+  let prevId = -Infinity;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (step.runId !== run.id || step.handle !== 'lead') continue;
+    if (step.id < prevId) sorted = false;
+    prevId = step.id;
+    did.push(step);
+  }
+  if (!sorted) did.sort((a, b) => a.id - b.id);
   const items: LogItem[] = [];
   const handed = new Set<string>();
   let next = 0;
@@ -398,7 +464,19 @@ export type StepRow = {step: Step; output?: Step; inner?: StepRow[]};
 /** Whether a tool step ran a command: it says so, or was given something that is not a list of files. */
 function ranCommand(step: Step): boolean {
   if (step.body.startsWith('Running ')) return true;
-  return !!step.detail && !step.detail.split('\n').every(line => !line.trim() || namesFile(line.trim()));
+  const detail = step.detail;
+  if (!detail) return false;
+  let start = 0;
+  const len = detail.length;
+  while (start <= len) {
+    const nl = detail.indexOf('\n', start);
+    const end = nl < 0 ? len : nl;
+    const line = detail.slice(start, end).trim();
+    if (line && !namesFile(line)) return true;
+    if (nl < 0) break;
+    start = nl + 1;
+  }
+  return false;
 }
 
 /**
@@ -408,26 +486,38 @@ function ranCommand(step: Step): boolean {
 function pairRows(steps: Step[]): StepRow[] {
   const rows: StepRow[] = [];
   let at = 0;
-  while (at < steps.length) {
+  const len = steps.length;
+  while (at < len) {
     if (steps[at].kind !== 'output') {
       rows.push({step: steps[at++]});
       continue;
     }
     let end = at;
-    while (end < steps.length && steps[end].kind === 'output') end++;
+    while (end < len && steps[end].kind === 'output') end++;
     // The tools told just before, which have nothing printed yet.
     let from = rows.length;
     while (from > 0 && rows[from - 1].step.kind === 'tool' && !rows[from - 1].output) from--;
-    const tools = rows.slice(from);
-    const commands = tools.filter(row => ranCommand(row.step));
-    const takers = (commands.length >= end - at ? commands : tools).slice(at - end);
-    for (const row of takers) row.output = steps[at++];
+    const count = end - at;
+    const toolCount = rows.length - from;
+    if (toolCount > 0) {
+      const commands: StepRow[] = [];
+      for (let i = from; i < rows.length; i++) {
+        if (ranCommand(rows[i].step)) commands.push(rows[i]);
+      }
+      if (commands.length >= count) {
+        const startIdx = commands.length - count;
+        for (let i = startIdx; i < commands.length; i++) commands[i].output = steps[at++];
+      } else {
+        const take = Math.min(toolCount, count);
+        const startIdx = rows.length - take;
+        for (let i = startIdx; i < rows.length; i++) rows[i].output = steps[at++];
+      }
+    }
     // What nothing in sight printed, as the first of a page of a long log, stands alone.
     while (at < end) rows.push({step: steps[at++]});
   }
   return rows;
 }
-
 
 /**
  * An agent's steps as its log draws them: what a command printed goes with the command, and what a sub-agent of its
@@ -435,12 +525,16 @@ function pairRows(steps: Step[]): StepRow[] {
  * of a long log, stands with the agent's own.
  */
 export function stepRows(steps: Step[]): StepRow[] {
-  const calls = new Set<string>();
-  for (const step of steps) if (step.call) calls.add(step.call);
-  if (!calls.size) return pairRows(steps);
+  let calls: Set<string> | null = null;
+  for (let i = 0; i < steps.length; i++) {
+    const call = steps[i].call;
+    if (call) (calls ??= new Set()).add(call);
+  }
+  if (!calls) return pairRows(steps);
   const own: Step[] = [];
   const within = new Map<string, Step[]>();
-  for (const step of steps) {
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
     const parent = step.within;
     if (!parent || !calls.has(parent) || parent === step.call) {
       own.push(step);
@@ -452,11 +546,13 @@ export function stepRows(steps: Step[]): StepRow[] {
   }
   const nest = (list: Step[]): StepRow[] => {
     const rows = pairRows(list);
-    for (const row of rows) {
-      const inner = row.step.call ? within.get(row.step.call) : undefined;
+    for (let i = 0; i < rows.length; i++) {
+      const call = rows[i].step.call;
+      if (!call) continue;
+      const inner = within.get(call);
       if (inner) {
-        within.delete(row.step.call!);
-        row.inner = nest(inner);
+        within.delete(call);
+        rows[i].inner = nest(inner);
       }
     }
     return rows;

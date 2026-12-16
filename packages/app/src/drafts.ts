@@ -95,7 +95,8 @@ export function keepDraft(id: string, text: string) {
   if (text) drafts.set(id, text);
   else drafts.delete(id);
 
-  const normalized = normalizedDraft(text);
+  const has = text.trim().length > 0;
+  const normalized = has ? text : '';
   if (normalized === (persisted.get(id) ?? '')) {
     dirty.delete(id);
     if (dirty.size === 0) clearSaveTimer();
@@ -104,7 +105,7 @@ export function keepDraft(id: string, text: string) {
     scheduleFlush();
   }
 
-  if (had === hasDraft(id)) return;
+  if (had === has) return;
   notify();
 }
 

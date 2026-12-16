@@ -610,7 +610,7 @@ export type Methods = {
    * tool each of them used. Marks it read, and makes it `current` unless `setCurrent` is false (e.g. a secondary split
    * pane). */
   'channels.open': {
-    params: {id: string; includeLast?: boolean; setCurrent?: boolean};
+    params: {id: string; includeLast?: boolean; setCurrent?: boolean; afterSeq?: number};
     result: {messages: Message[]; activity: Activity[]; last: Step[]; tasks: Task[]};
   };
   /** Marks it read, for replies that arrive while it is on screen. */

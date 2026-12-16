@@ -916,28 +916,72 @@ function tokenizeCodeLine(line: string, lang: Language, state: LexState): Token[
 
 const MAX_HIGHLIGHT_LINES = 2500;
 const MAX_TOKENIZE_LINE = 2000;
+const MAX_TOKENIZE_CACHE = 48;
+const TOKENIZE_CACHE = new Map<string, Token[][]>();
+
+function tokenizeOneLine(line: string, lang: Language, state: LexState): Token[] {
+  if (!line) return [];
+  if (line.length > MAX_TOKENIZE_LINE) return [{text: line, kind: 'plain'}];
+  switch (lang) {
+    case 'plain': return [{text: line, kind: 'plain'}];
+    case 'json': return tokenizeJson(line);
+    case 'markdown': return tokenizeMarkdown(line, state);
+    case 'html': return tokenizeHtml(line, state);
+    case 'css': return tokenizeCss(line, state);
+    case 'yaml':
+    case 'toml': return tokenizeYamlToml(line, lang);
+    default: return tokenizeCodeLine(line, lang, state);
+  }
+}
+
+/** Fast single-line syntax tokenizer (avoids array/newline split overhead when highlighting diff lines). */
+export function tokenizeLine(line: string, lang: Language): Token[] {
+  if (!line) return [];
+  if (lang === 'plain' || line.length > MAX_TOKENIZE_LINE) return [{text: line, kind: 'plain'}];
+  const state: LexState = {blockComment: false, htmlComment: false, tripleQuote: null, mdFence: false};
+  return tokenizeOneLine(line, lang, state);
+}
 
 /** Tokenizes a full text buffer into per-line syntax token arrays, preserving multi-line comments and blocks. */
 export function tokenizeCode(source: string, lang: Language): Token[][] {
+  if (lang === 'plain') {
+    const normalized = source.indexOf('\r') >= 0 ? source.replace(/\r\n?/g, '\n') : source;
+    const lines = normalized.split('\n');
+    const out = new Array<Token[]>(lines.length);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      out[i] = line ? [{text: line, kind: 'plain'}] : [];
+    }
+    return out;
+  }
+  const cacheable = source.length <= 200_000;
+  const cacheKey = cacheable ? `${lang}\0${source}` : '';
+  if (cacheable) {
+    const hit = TOKENIZE_CACHE.get(cacheKey);
+    if (hit) {
+      TOKENIZE_CACHE.delete(cacheKey);
+      TOKENIZE_CACHE.set(cacheKey, hit);
+      return hit;
+    }
+  }
   const normalized = source.indexOf('\r') >= 0 ? source.replace(/\r\n?/g, '\n') : source;
   const lines = normalized.split('\n');
-  if (lang === 'plain') return lines.map(line => (line ? [{text: line, kind: 'plain'}] : []));
   const state: LexState = {blockComment: false, htmlComment: false, tripleQuote: null, mdFence: false};
-  const out = new Array<Token[]>(lines.length);
-  for (let index = 0; index < lines.length; index++) {
+  const len = lines.length;
+  const out = new Array<Token[]>(len);
+  for (let index = 0; index < len; index++) {
     const line = lines[index];
     if (!line) { out[index] = []; continue; }
     // Skip tokenizing minified ultra-long lines or lines deep into massive files so rendering never stalls.
     if (index >= MAX_HIGHLIGHT_LINES || line.length > MAX_TOKENIZE_LINE) { out[index] = [{text: line, kind: 'plain'}]; continue; }
-    switch (lang) {
-      case 'json': out[index] = tokenizeJson(line); break;
-      case 'markdown': out[index] = tokenizeMarkdown(line, state); break;
-      case 'html': out[index] = tokenizeHtml(line, state); break;
-      case 'css': out[index] = tokenizeCss(line, state); break;
-      case 'yaml':
-      case 'toml': out[index] = tokenizeYamlToml(line, lang); break;
-      default: out[index] = tokenizeCodeLine(line, lang, state); break;
+    out[index] = tokenizeOneLine(line, lang, state);
+  }
+  if (cacheable) {
+    if (TOKENIZE_CACHE.size >= MAX_TOKENIZE_CACHE) {
+      const oldest = TOKENIZE_CACHE.keys().next().value;
+      if (oldest !== undefined) TOKENIZE_CACHE.delete(oldest);
     }
+    TOKENIZE_CACHE.set(cacheKey, out);
   }
   return out;
 }

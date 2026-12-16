@@ -1,10 +1,10 @@
-import React, {memo, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot} from './Avatar';
 import {dot, outstanding, readable, summary, type Dot} from './attention';
 import {Pulse} from './Chat';
 import {Hoverable, IconButton, Tip} from './controls';
-import {chatsWith, modelDot} from './dms';
+import {chatsWith, modelDots} from './dms';
 import {draftsVersion, hasDraft, subscribeDrafts} from './drafts';
 import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, secondaryProps, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
@@ -21,9 +21,9 @@ export const MAX_SIDEBAR_WIDTH = 400;
 const WORDS: Record<Dot, string> = {waiting: 'needs you', unread: 'unread', working: 'working'};
 
 /** A channel's dot: yellow, blue, or grey and breathing while its agents work. */
-export function StatusDot({state, size = 8}: {state: Dot; size?: number}) {
+export function StatusDot({state, size = 8, paused = false}: {state: Dot; size?: number; paused?: boolean}) {
   const {colors} = useTheme();
-  if (state === 'working') return <Pulse size={size} />;
+  if (state === 'working') return <Pulse size={size} paused={paused} />;
   return <CircleDot size={size} color={state === 'waiting' ? colors.waiting : colors.unread} />;
 }
 
@@ -39,9 +39,11 @@ export function useDrafts() {
 }
 
 /** One row of the sidebar: an icon or a face, a name in bold while it waits on the person, a draft's pencil, a dot. */
-const Row = memo(function Row({label, icon, provider, state, bold, draft, selected, open, onPress, onMenu}: {
-  label: string; icon?: IconName; provider?: ProviderId; state: Dot | null; bold: boolean; draft?: boolean; selected: boolean; open?: boolean;
-  onPress: () => void; onMenu?: (anchor: Rect) => void;
+const Row = memo(function Row({label, icon, provider, state, bold, draft, selected, open, paused, onPress, channelId, onOpenChannel, onOpenMenu, seat, onOpenDm}: {
+  label: string; icon?: IconName; provider?: ProviderId; state: Dot | null; bold: boolean; draft?: boolean; selected: boolean; open?: boolean; paused?: boolean;
+  onPress?: () => void;
+  channelId?: string; onOpenChannel?: (id: string) => void; onOpenMenu?: (id: string, anchor: Rect) => void;
+  seat?: Seat; onOpenDm?: (seat: Seat) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -49,11 +51,17 @@ const Row = memo(function Row({label, icon, provider, state, bold, draft, select
   const [overMore, setOverMore] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
   useHoverCursor('pointer', overMore);
-  const menu = onMenu ? () => { measure(ref).then(onMenu); } : undefined;
-  const menuShown = !!onMenu && (hovered || !!open);
+  const handlePress = useCallback(() => {
+    if (onPress) onPress();
+    else if (channelId && onOpenChannel) onOpenChannel(channelId);
+    else if (seat && onOpenDm) onOpenDm(seat);
+  }, [onPress, channelId, onOpenChannel, seat, onOpenDm]);
+  const hasMenu = !!(channelId && onOpenMenu);
+  const menu = useMemo(() => (hasMenu ? () => { measure(ref).then(anchor => onOpenMenu!(channelId!, anchor)); } : undefined), [hasMenu, channelId, onOpenMenu]);
+  const menuShown = hasMenu && (hovered || !!open);
   return <View ref={ref} collapsable={false} {...hover}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${draft ? ', draft' : ''}`}
-      accessibilityState={{selected}} onPress={onPress} {...secondaryProps(menu)}
+      accessibilityState={{selected}} onPress={handlePress} {...secondaryProps(menu)}
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
       <View style={styles.icon}>
         {provider ? <Avatar provider={provider} size={18} />
@@ -62,7 +70,7 @@ const Row = memo(function Row({label, icon, provider, state, bold, draft, select
       <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{label}</Text>
       <View style={[styles.status, menuShown && styles.hidden]}>
         {draft ? <Icon name="pencil" color={colors.muted} size={13} /> : null}
-        {state ? <StatusDot state={state} /> : null}
+        {state ? <StatusDot state={state} paused={paused} /> : null}
       </View>
     </Pressable>
     {menu ? <View style={[styles.more, !menuShown && styles.hidden]} pointerEvents={menuShown ? 'auto' : 'none'}>
@@ -104,7 +112,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   useDrafts();
-  const [menu, setMenu] = useState<{channel: Channel; anchor: Rect} | null>(null);
+  const [menu, setMenu] = useState<{channelId: string; anchor: Rect} | null>(null);
+  const openChannelMenu = useCallback((channelId: string, anchor: Rect) => setMenu({channelId, anchor}), []);
   useEffect(() => { onMenu(!!menu); }, [menu, onMenu]);
   useEffect(() => () => onMenu(false), [onMenu]);
 
@@ -201,30 +210,34 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
     });
   }, [widthAnim]);
 
-  const listed = channels.filter(item => item.kind === 'channel');
-  const current = channels.find(item => item.id === currentId) ?? null;
-  const homeDot = summary(channels);
-  const shown = menu && listed.find(item => item.id === menu.channel.id);
+  const listed = useMemo(() => channels.filter(item => item.kind === 'channel'), [channels]);
+  const current = useMemo(() => (currentId ? channels.find(item => item.id === currentId) ?? null : null), [channels, currentId]);
+  const homeDot = useMemo(() => summary(channels), [channels]);
+  const dmDotMap = useMemo(() => modelDots(channels), [channels]);
+  const dmLabels = useMemo(() => dms.map(seat =>
+    agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers),
+  ), [dms, providers]);
+  const shown = menu && listed.find(item => item.id === menu.channelId);
   const run = (action: () => void) => () => { setMenu(null); action(); };
   const person = userName.trim() || 'You';
 
   return <Animated.View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: widthAnim}]}>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
       <Tip text={homeTip}>
-        <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} onPress={onHome} />
+        <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} paused={settingsOpen} onPress={onHome} />
       </Tip>
       <SectionHeader title="Channels">
         <Tip text={newTip}><IconButton icon="plus" label="New channel" size={15} onPress={onCreate} style={styles.sectionButton} /></Tip>
       </SectionHeader>
-      {listed.map(item => <Row key={item.id} label={item.name} icon="hash" state={dot(item)} bold={outstanding(item)}
-        draft={item.id !== currentId && hasDraft(item.id)} selected={!homeOpen && item.id === currentId} open={menu?.channel.id === item.id}
-        onPress={() => onOpen(item.id)} onMenu={anchor => setMenu({channel: item, anchor})} />)}
+      {listed.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="hash" state={dot(item)} bold={outstanding(item)}
+        draft={item.id !== currentId && hasDraft(item.id)} selected={!homeOpen && item.id === currentId} open={menu?.channelId === item.id}
+        paused={settingsOpen} onOpenChannel={onOpen} onOpenMenu={openChannelMenu} />)}
       <SectionHeader title="Direct Messages" />
-      {dms.map(seat => {
-        const label = agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers);
-        const state = modelDot(channels, seat);
-        return <Row key={`${seat.provider}/${seat.model}`} label={label} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
-          selected={!homeOpen && !!current && chatsWith(current, seat)} onPress={() => onOpenDm(seat)} />;
+      {dms.map((seat, index) => {
+        const key = `${seat.provider}/${seat.model}`;
+        const state = dmDotMap.get(key) ?? null;
+        return <Row key={key} seat={seat} label={dmLabels[index]} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
+          selected={!homeOpen && !!current && chatsWith(current, seat)} paused={settingsOpen} onOpenDm={onOpenDm} />;
       })}
     </ScrollView>
     <View style={styles.foot}>

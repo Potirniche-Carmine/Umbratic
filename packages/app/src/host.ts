@@ -1,4 +1,4 @@
-import {useEffect, useLayoutEffect, useState} from 'react';
+import {useEffect, useLayoutEffect, useMemo, useState} from 'react';
 import {AppState, Clipboard, Linking, NativeEventEmitter, NativeModules, Platform, type ViewStyle} from 'react-native';
 
 export type ContextMenuItem =
@@ -28,6 +28,10 @@ type UmbraticWindow = {
   removeListeners?(count: number): void;
 };
 const window_ = NativeModules.UmbraticWindow as UmbraticWindow | undefined;
+let sharedWindowEmitter: NativeEventEmitter | null = null;
+function windowEmitter(): NativeEventEmitter {
+  return sharedWindowEmitter ?? (sharedWindowEmitter = new NativeEventEmitter(NativeModules.UmbraticWindow));
+}
 
 export const macos = Platform.OS === 'macos';
 export const windows = Platform.OS === 'windows';
@@ -136,7 +140,7 @@ export function useHoverCursor(kind: Hovered, active: boolean) {
 export function useCursorOver(kind: 'panel' | 'field'): object {
   const [over, setOver] = useState(false);
   useHoverCursor(kind, over);
-  return hoverProps(setOver);
+  return useMemo(() => hoverProps(setOver), []);
 }
 
 /** Tracks whether the native Windows window is maximized so the title bar draws the right restore/maximize glyph. */
@@ -144,7 +148,7 @@ export function useWindowMaximized(): boolean {
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
     if (!windows || !window_) return;
-    const subscription = new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
+    const subscription = windowEmitter().addListener(
       'UmbraticWindowState',
       (event: {maximized?: boolean}) => {
         if (typeof event?.maximized === 'boolean') setMaximized(event.maximized);
@@ -254,7 +258,7 @@ export async function saveImage(uriOrPath: string, suggestedName = ''): Promise<
  */
 export function onPastedImages(pasted: (images: {uri: string; mediaType?: string}[]) => void): () => void {
   if (!windows || !window_) return () => undefined;
-  const listening = new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
+  const listening = windowEmitter().addListener(
     'UmbraticPaste',
     (event: {images?: {uri: string; mediaType?: string}[]}) => { if (event?.images?.length) pasted(event.images); },
   );
@@ -275,7 +279,7 @@ export function openFolder(path: string) {
 export function onReturn(back: () => void): () => void {
   const listening = AppState.addEventListener('change', state => { if (state === 'active') back(); });
   const win = desktop && window_
-    ? new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
+    ? windowEmitter().addListener(
       'UmbraticWindowState',
       (event: {active?: boolean}) => { if (event?.active) back(); },
     )
@@ -287,7 +291,7 @@ export function onReturn(back: () => void): () => void {
 export function onWindowBlur(blur: () => void): () => void {
   const listening = AppState.addEventListener('change', state => { if (state !== 'active') blur(); });
   const win = desktop && window_
-    ? new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
+    ? windowEmitter().addListener(
       'UmbraticWindowState',
       (event: {active?: boolean}) => { if (event?.active === false) blur(); },
     )
@@ -317,7 +321,7 @@ export function onWindowBlur(blur: () => void): () => void {
 /** Runs `flush` before the native host terminates the app, acknowledging once flushed so quit waits only as needed. */
 export function onWillTerminate(flush: () => Promise<void> | void): () => void {
   if (!desktop || !window_) return () => undefined;
-  const sub = new NativeEventEmitter(NativeModules.UmbraticWindow).addListener('UmbraticWillTerminate', () => {
+  const sub = windowEmitter().addListener('UmbraticWillTerminate', () => {
     Promise.resolve()
       .then(() => flush())
       .catch(() => undefined)
@@ -466,7 +470,7 @@ export function notify(notice: SystemNotice) {
 /** Calls `open` with the channel or task of each notification the person clicks. Returns what stops it. */
 export function onNotificationClick(open: (target: {channelId?: string; taskId?: string}) => void): () => void {
   if (!desktop || !window_) return () => undefined;
-  const listening = new NativeEventEmitter(NativeModules.UmbraticWindow).addListener(
+  const listening = windowEmitter().addListener(
     'UmbraticNotificationClick',
     (event: {channelId?: string; taskId?: string}) => { if (event) open(event); },
   );

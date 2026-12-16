@@ -5,11 +5,14 @@
  */
 const notes = new Map<string, string>();
 const listeners = new Set<() => void>();
+const keyListeners = new Map<string, Set<() => void>>();
 const key = (channelId: string, handle: string) => `${channelId}\n${handle}`;
 
 type Doing = {handle: string; working: boolean; note: string};
 
-function told() {
+function toldKey(at: string) {
+  const scoped = keyListeners.get(at);
+  if (scoped) for (const listener of scoped) listener();
   for (const listener of listeners) listener();
 }
 
@@ -20,14 +23,40 @@ export function tellNote(channelId: string, doing: Doing) {
   if ((notes.get(at) ?? '') === note) return;
   if (note) notes.set(at, note);
   else notes.delete(at);
-  told();
+  toldKey(at);
 }
 
 /** Keeps what every agent of a channel is doing, as the engine says it when the channel is opened. */
 export function keepNotes(channelId: string, all: Doing[]) {
-  for (const at of [...notes.keys()]) if (at.startsWith(`${channelId}\n`)) notes.delete(at);
-  for (const doing of all) if (doing.working && doing.note) notes.set(key(channelId, doing.handle), doing.note);
-  told();
+  const prefix = `${channelId}\n`;
+  const next = new Map<string, string>();
+  for (let i = 0; i < all.length; i++) {
+    const doing = all[i];
+    if (doing.working && doing.note) next.set(key(channelId, doing.handle), doing.note);
+  }
+  const changed: string[] = [];
+  for (const [at, prev] of notes) {
+    if (!at.startsWith(prefix)) continue;
+    if (!next.has(at)) {
+      notes.delete(at);
+      changed.push(at);
+    } else if (next.get(at) !== prev) {
+      notes.set(at, next.get(at)!);
+      changed.push(at);
+    }
+  }
+  for (const [at, val] of next) {
+    if (!notes.has(at)) {
+      notes.set(at, val);
+      changed.push(at);
+    }
+  }
+  if (!changed.length) return;
+  for (let i = 0; i < changed.length; i++) {
+    const scoped = keyListeners.get(changed[i]);
+    if (scoped) for (const listener of scoped) listener();
+  }
+  for (const listener of listeners) listener();
 }
 
 /** What an agent is doing now, in its own words: empty while it is not at work, or has not said. */
@@ -39,4 +68,17 @@ export function noteOf(channelId: string | null | undefined, handle: string): st
 export function listenNotes(heard: () => void): () => void {
   listeners.add(heard);
   return () => { listeners.delete(heard); };
+}
+
+/** Calls `heard` only when one specific `(channelId, handle)` agent's note changes. */
+export function listenNote(channelId: string | null | undefined, handle: string, heard: () => void): () => void {
+  if (!channelId || !handle) return () => {};
+  const at = key(channelId, handle);
+  let set = keyListeners.get(at);
+  if (!set) { set = new Set(); keyListeners.set(at, set); }
+  set.add(heard);
+  return () => {
+    set.delete(heard);
+    if (set.size === 0) keyListeners.delete(at);
+  };
 }

@@ -5,7 +5,7 @@ import {Hoverable} from './controls';
 import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {FileLink, Markdown, namesFile} from './Markdown';
-import {listenNotes, noteOf} from './notes';
+import {listenNote, noteOf} from './notes';
 import type {Step} from './protocol';
 import {outputEnd, stepRows, type StepRow} from './runs';
 import {themed, useTheme} from './theme';
@@ -33,12 +33,30 @@ export type StepsSource = {
 
 /** What an agent is doing right now, in its own words: empty while it is not at work, or has not said. */
 export function useNote(channelId: string | null | undefined, handle: string): string {
-  return useSyncExternalStore(listenNotes, () => noteOf(channelId, handle), () => '');
+  const subscribe = useCallback((listener: () => void) => listenNote(channelId, handle, listener), [channelId, handle]);
+  return useSyncExternalStore(subscribe, () => noteOf(channelId, handle), () => '');
 }
 
 function mergeSteps(existing: Step[], incoming: Step[]): Step[] {
   if (!incoming.length) return existing;
   if (!existing.length) return incoming;
+  // Fast path: incoming live batch is strictly newer than existing tail (O(k) append without Map/sort).
+  const lastId = existing[existing.length - 1].id;
+  let allAfter = true;
+  let prev = lastId;
+  for (let i = 0; i < incoming.length; i++) {
+    if (incoming[i].id <= prev) { allAfter = false; break; }
+    prev = incoming[i].id;
+  }
+  if (allAfter) return existing.concat(incoming);
+  // Fast path: incoming older page is strictly older than existing head.
+  if (incoming[incoming.length - 1].id < existing[0].id) {
+    let sorted = true;
+    for (let i = 1; i < incoming.length; i++) {
+      if (incoming[i].id <= incoming[i - 1].id) { sorted = false; break; }
+    }
+    if (sorted) return incoming.concat(existing);
+  }
   const byId = new Map<number, Step>();
   for (let i = 0; i < existing.length; i++) byId.set(existing[i].id, existing[i]);
   let changed = false;

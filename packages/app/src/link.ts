@@ -95,13 +95,24 @@ function plain(value: unknown): string {
   return NON_ASCII_TEST.test(json) ? json.replace(NON_ASCII_ALL, escapeNonAscii) : json;
 }
 
-function nonce(counter: number): Uint8Array {
+function writeNonce(bytes: Uint8Array, view: DataView, counter: number): Uint8Array {
+  view.setUint32(4, Math.floor(counter / 0x100000000));
+  view.setUint32(8, counter >>> 0);
+  return bytes;
+}
+
+function makeNonce(counter: number): Uint8Array {
   const bytes = new Uint8Array(12);
   const view = new DataView(bytes.buffer);
   view.setUint32(4, Math.floor(counter / 0x100000000));
   view.setUint32(8, counter >>> 0);
   return bytes;
 }
+
+const subtleCrypto = (() => {
+  const c = (globalThis as {crypto?: {subtle?: SubtleCrypto}}).crypto;
+  return c?.subtle && typeof c.subtle.importKey === 'function' ? c.subtle : null;
+})();
 
 let openings = 0;
 
@@ -115,50 +126,144 @@ function fresh(key: Uint8Array): Uint8Array {
   return hmac(sha256, key, bytesOf(`umbratic opening ${Date.now()} ${openings++} ${Math.random()}`));
 }
 
+export type LinkOptions = {
+  /** Request raw binary WebSocket frames (no hex encoding) during handshake when supported by the engine. */
+  binary?: boolean;
+};
+
 export type Link = {
   /** The first frame to send when the socket opens. */
   opening: string;
+  /** Whether the engine accepted raw binary WebSocket framing for this connection. */
+  readonly binary: boolean;
+  /** Whether hardware-accelerated WebCrypto AES-GCM is available on this runtime. */
+  readonly hasSubtle: boolean;
   /** Takes the engine's first frame. False when it is not the answer to `opening`: the socket is then of no use. */
   begin(reply: string): boolean;
-  /** Seals a request. Only after `begin` took the engine's answer. */
+  /** Imports WebCrypto keys after `begin` succeeds (resolves immediately when SubtleCrypto is unavailable). */
+  ready(): Promise<void>;
+  /** Seals a request as hex text. Only after `begin` took the engine's answer. */
   seal(value: unknown): string;
-  /** Opens the engine's next frame. Throws when the engine did not seal it as that: the socket is then of no use. */
+  /** Seals a request as raw ciphertext+tag bytes for binary WebSocket frames. */
+  sealBytes(value: unknown): Uint8Array;
+  /** Seals a request using hardware WebCrypto AES-GCM when available (falls back to sync JS AES-GCM). */
+  sealAsync(value: unknown): Promise<Uint8Array | string>;
+  /** Opens the engine's next hex text frame. Throws when the engine did not seal it as that. */
   open(frame: string): unknown;
+  /** Opens the engine's next raw binary frame. Throws when the engine did not seal it as that. */
+  openBytes(frame: Uint8Array): unknown;
+  /** Opens the engine's next frame using hardware WebCrypto AES-GCM when available (falls back to sync JS AES-GCM). */
+  openAsync(frame: Uint8Array | string): Promise<unknown>;
 };
 
 /** One connection's seal. `key` is the 64 hex digits the host got from the engine. */
-export function link(key: string): Link {
+export function link(key: string, options?: LinkOptions): Link {
   const secret = unhex(key);
   if (!secret || secret.length !== 32) throw new Error('The engine gave no key.');
   const salt = fresh(secret);
+  const wantBinary = options?.binary === true;
+  let useBinary = false;
   let toEngine: Uint8Array | null = null;
   let toInterface: Uint8Array | null = null;
+  let toEngineKey: CryptoKey | null = null;
+  let toInterfaceKey: CryptoKey | null = null;
+  let keysReady: Promise<void> = Promise.resolve();
   let sent = 0;
   let opened = 0;
+  const sendNonceBuf = new Uint8Array(12);
+  const sendNonceView = new DataView(sendNonceBuf.buffer);
+  const openNonceBuf = new Uint8Array(12);
+  const openNonceView = new DataView(openNonceBuf.buffer);
+  const openingPayload = wantBinary
+    ? JSON.stringify({umbratic: VERSION, salt: hex(salt), binary: true})
+    : JSON.stringify({umbratic: VERSION, salt: hex(salt)});
+
   return {
-    opening: JSON.stringify({umbratic: VERSION, salt: hex(salt)}),
+    opening: openingPayload,
+    get binary() { return useBinary; },
+    get hasSubtle() { return subtleCrypto !== null; },
     begin(reply) {
       let theirs: Uint8Array | null = null;
+      let peerBinary = false;
       try {
-        const answer = JSON.parse(reply) as {umbratic?: unknown; salt?: unknown};
-        if (answer.umbratic === VERSION && typeof answer.salt === 'string') theirs = unhex(answer.salt);
+        const answer = JSON.parse(reply) as {umbratic?: unknown; salt?: unknown; binary?: unknown};
+        if (answer.umbratic === VERSION && typeof answer.salt === 'string') {
+          theirs = unhex(answer.salt);
+          peerBinary = wantBinary && answer.binary === true;
+        }
       } catch { /* Not the engine's answer. */ }
       if (!theirs || theirs.length !== 32) return false;
+      useBinary = peerBinary;
       const both = new Uint8Array(64);
       both.set(salt);
       both.set(theirs, 32);
       toEngine = hkdf(sha256, secret, both, bytesOf('umbratic interface'), 32);
       toInterface = hkdf(sha256, secret, both, bytesOf('umbratic engine'), 32);
+      if (subtleCrypto) {
+        const engRaw = toEngine;
+        const uiRaw = toInterface;
+        keysReady = Promise.all([
+          subtleCrypto.importKey('raw', engRaw as BufferSource, 'AES-GCM', false, ['encrypt']),
+          subtleCrypto.importKey('raw', uiRaw as BufferSource, 'AES-GCM', false, ['decrypt']),
+        ]).then(([ek, ik]) => {
+          toEngineKey = ek;
+          toInterfaceKey = ik;
+        }).catch(() => {
+          toEngineKey = null;
+          toInterfaceKey = null;
+        });
+      }
       return true;
+    },
+    ready() {
+      return keysReady;
     },
     seal(value) {
       if (!toEngine) throw new Error('The engine is not reachable.');
-      return hex(gcm(toEngine, nonce(sent++)).encrypt(bytesOf(plain(value))));
+      return hex(gcm(toEngine, writeNonce(sendNonceBuf, sendNonceView, sent++)).encrypt(bytesOf(plain(value))));
+    },
+    sealBytes(value) {
+      if (!toEngine) throw new Error('The engine is not reachable.');
+      return gcm(toEngine, writeNonce(sendNonceBuf, sendNonceView, sent++)).encrypt(bytesOf(plain(value)));
+    },
+    async sealAsync(value) {
+      if (!toEngine) throw new Error('The engine is not reachable.');
+      const counter = sent++;
+      const payload = bytesOf(plain(value));
+      if (subtleCrypto) {
+        if (!toEngineKey) await keysReady;
+        if (toEngineKey) {
+          const iv = makeNonce(counter);
+          const cipher = new Uint8Array(await subtleCrypto.encrypt({name: 'AES-GCM', iv: iv as BufferSource}, toEngineKey, payload as BufferSource));
+          return useBinary ? cipher : hex(cipher);
+        }
+      }
+      const cipher = gcm(toEngine, makeNonce(counter)).encrypt(payload);
+      return useBinary ? cipher : hex(cipher);
     },
     open(frame) {
       const sealed = unhex(frame);
       if (!toInterface || !sealed) throw new Error('The engine sent something unreadable.');
-      return JSON.parse(textOf(gcm(toInterface, nonce(opened++)).decrypt(sealed)));
+      return JSON.parse(textOf(gcm(toInterface, writeNonce(openNonceBuf, openNonceView, opened++)).decrypt(sealed)));
+    },
+    openBytes(frame) {
+      if (!toInterface) throw new Error('The engine sent something unreadable.');
+      return JSON.parse(textOf(gcm(toInterface, writeNonce(openNonceBuf, openNonceView, opened++)).decrypt(frame)));
+    },
+    async openAsync(frame) {
+      if (!toInterface) throw new Error('The engine sent something unreadable.');
+      const sealed = typeof frame === 'string' ? unhex(frame) : frame;
+      if (!sealed) throw new Error('The engine sent something unreadable.');
+      const counter = opened++;
+      if (subtleCrypto) {
+        if (!toInterfaceKey) await keysReady;
+        if (toInterfaceKey) {
+          const iv = makeNonce(counter);
+          const plainBytes = new Uint8Array(await subtleCrypto.decrypt({name: 'AES-GCM', iv: iv as BufferSource}, toInterfaceKey, sealed as BufferSource));
+          return JSON.parse(textOf(plainBytes));
+        }
+      }
+      return JSON.parse(textOf(gcm(toInterface, makeNonce(counter)).decrypt(sealed)));
     },
   };
 }

@@ -29,13 +29,12 @@ function useNow(): number {
   return now;
 }
 
-const Card = memo(function Card({card, channel, agents, providers, now, paused, onOpen, onOpenTask}: {
-  card: Exclude<BoardCard, {kind: 'automation'}>; channel: Channel; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
+const Card = memo(function Card({card, channel, lead, agents, providers, now, paused, onOpen, onOpenTask}: {
+  card: Exclude<BoardCard, {kind: 'automation'}>; channel: Channel; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
   onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const title = cardTitle(card);
-  const lead = agents.find(agent => agent.role === 'lead');
   const face = card.kind === 'task' ? card.task.author.provider : lead?.provider ?? null;
   const who = card.kind === 'task'
     ? `${roleLabel(card.task.handle)} · ${authorModelName(card.task.author, card.task.handle, agents, providers)}`
@@ -110,15 +109,22 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
 }) {
   const styles = useStyles();
   const now = useNow();
-  const [width, setWidth] = useState(0);
+  const [stacked, setStacked] = useState(false);
   const [menu, setMenu] = useState<{automation: Automation; anchor: Rect} | null>(null);
   const [editing, setEditing] = useState<Automation | null>(null);
   const [removing, setRemoving] = useState<Automation | null>(null);
-  const columns = useMemo(() => boardColumns(tasksById, channels, now, automations), [tasksById, channels, now, automations]);
+  // Bucket the 7-day "Done" cutoff to 10-minute intervals so the 30s relative clock never rebuilds all columns.
+  const cutoffBucket = Math.floor(now / 600_000) * 600_000;
+  const columns = useMemo(() => boardColumns(tasksById, channels, cutoffBucket, automations), [tasksById, channels, cutoffBucket, automations]);
+  const lead = useMemo(() => agents.find(agent => agent.role === 'lead'), [agents]);
   const onMenu = useMemo(() => (automation: Automation, anchor: Rect) => setMenu({automation, anchor}), []);
   const run = (act: (automation: Automation) => void) => () => { const shown = menu?.automation; setMenu(null); if (shown) act(shown); };
   const byId = useMemo(() => new Map(channels.map(channel => [channel.id, channel])), [channels]);
-  const stacked = width > 0 && width < STACK_BELOW;
+  const onPageLayout = useMemo(() => (event: LayoutChangeEvent) => {
+    const w = event.nativeEvent.layout.width;
+    const next = w > 0 && w < STACK_BELOW;
+    setStacked(prev => (prev === next ? prev : next));
+  }, []);
 
   if (!channels.some(channel => channel.kind === 'channel')) {
     return <View style={[styles.page, styles.empty]}>
@@ -127,7 +133,7 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
     </View>;
   }
   return <ScrollView {...noFocusRing} style={styles.page} contentContainerStyle={styles.content}
-    onLayout={(event: LayoutChangeEvent) => setWidth(event.nativeEvent.layout.width)}>
+    onLayout={onPageLayout}>
     <View style={[styles.columns, stacked && styles.stacked]}>
       {columns.map(column => <View key={column.id} style={[styles.column, stacked && styles.columnStacked]}>
         <Text selectable={false} accessibilityRole="header" style={styles.header}>{columnHeader(column)}</Text>
@@ -136,7 +142,7 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
           if (!channel) return null;
           return card.kind === 'automation'
             ? <AutomationCard key={card.key} automation={card.automation} channel={channel} now={now} onOpen={onOpen} onMenu={onMenu} />
-            : <Card key={card.key} card={card} channel={channel} agents={agents} providers={providers} now={now} paused={paused}
+            : <Card key={card.key} card={card} channel={channel} lead={lead} agents={agents} providers={providers} now={now} paused={paused}
               onOpen={onOpen} onOpenTask={onOpenTask} />;
         }) : <Text selectable={false} style={styles.nothing}>Nothing here</Text>}
       </View>)}

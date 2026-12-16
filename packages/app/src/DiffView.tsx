@@ -4,29 +4,45 @@ import {changesSummary, diffLines, type DiffLine} from './changes';
 import {mono} from './colors';
 import {noFocusRing, web} from './host';
 import type {Task} from './protocol';
-import {detectLanguage, tokenColor, tokenizeCode, type Language} from './syntax';
+import {detectLanguage, tokenizeLine, type Language, type Token, type TokenKind} from './syntax';
 import {taskName} from './tasks';
 import {themed, useTheme} from './theme';
 import {PanelHeaderButton} from './ThreadsPanel';
 
 const LINE_HEIGHT = 19;
 
+type DiffStyles = ReturnType<typeof useStyles>;
+
+function tokenStyleFor(kind: TokenKind, styles: DiffStyles): TextStyle | undefined {
+  switch (kind) {
+    case 'keyword': return styles.tokKeyword;
+    case 'string': return styles.tokString;
+    case 'comment': return styles.tokComment;
+    case 'number': return styles.tokNumber;
+    case 'type': return styles.tokType;
+    case 'function': return styles.tokFunction;
+    case 'property': return styles.tokProperty;
+    case 'operator': return styles.tokOperator;
+    case 'tag': return styles.tokTag;
+    default: return undefined;
+  }
+}
+
 /** One line of the diff: a file's name over its changes, a hunk's place, or a line kept, added or taken out, coloured as
  * the file's language. */
-const DiffRow = memo(function DiffRow({line, lang}: {line: DiffLine; lang: Language}) {
-  const {colors} = useTheme(); const styles = useStyles();
+const DiffRow = memo(function DiffRow({line, tokens, styles}: {line: DiffLine; tokens: Token[] | null; styles: DiffStyles}) {
+  const {colors} = useTheme();
   if (line.kind === 'file') return <Text selectable numberOfLines={1} style={styles.file}>{line.text}</Text>;
   if (line.kind === 'meta') return <Text selectable style={[styles.code, styles.meta]}>{line.text}</Text>;
   if (line.kind === 'hunk') return <Text selectable style={[styles.code, styles.hunk]}>{line.text}</Text>;
   const mark = line.text.slice(0, 1) || ' ';
-  const tokens = tokenizeCode(line.text.slice(1), lang)[0] ?? [];
   const tint = line.kind === 'add' ? styles.added : line.kind === 'remove' ? styles.removed : null;
   const markColor = line.kind === 'add' ? colors.pass : line.kind === 'remove' ? colors.danger : colors.faint;
   return <View style={[styles.row, tint]}>
     <Text selectable={false} style={[styles.code, styles.mark, {color: markColor}]}>{mark}</Text>
     <Text selectable style={[styles.code, styles.noWrap]}>
-      {tokens.length ? tokens.map((token, index) => (token.kind === 'plain' ? token.text
-        : <Text key={index} style={{color: tokenColor(token.kind, colors)}}>{token.text}</Text>)) : ' '}
+      {tokens && tokens.length ? tokens.map((token, index) => (token.kind === 'plain' ? token.text
+        : <Text key={index} style={tokenStyleFor(token.kind, styles)}>{token.text}</Text>)) : ' '}
     </Text>
   </View>;
 });
@@ -48,14 +64,18 @@ export const DiffView = memo(function DiffView({channelId, task, load, onBack, o
       cause => { if (live) setDiff({error: cause instanceof Error ? cause.message : String(cause)}); });
     return () => { live = false; };
   }, [channelId, task.id, commit, load]);
-  // Each line with the language of the file it is in.
+  // Pre-tokenize each code line once per diff load using the single-line tokenizer (no cache thrashing or re-lexing).
   const lines = useMemo(() => {
     if (!diff || !('text' in diff)) return [];
-    if (!commit) return diff.text.split('\n').filter(Boolean).map(text => ({line: {kind: 'file' as const, text}, lang: 'plain' as const}));
+    if (!commit) return diff.text.split('\n').filter(Boolean).map(text => ({line: {kind: 'file' as const, text}, tokens: null as Token[] | null}));
     let lang: Language = 'plain';
     return diffLines(diff.text).map(line => {
-      if (line.kind === 'file') lang = detectLanguage(line.path ?? line.text);
-      return {line, lang};
+      if (line.kind === 'file') {
+        lang = detectLanguage(line.path ?? line.text);
+        return {line, tokens: null as Token[] | null};
+      }
+      if (line.kind === 'meta' || line.kind === 'hunk') return {line, tokens: null as Token[] | null};
+      return {line, tokens: tokenizeLine(line.text.slice(1), lang)};
     });
   }, [diff, commit]);
 
@@ -74,7 +94,7 @@ export const DiffView = memo(function DiffView({channelId, task, load, onBack, o
       {diff && 'error' in diff ? <Text style={styles.error}>{diff.error}</Text> : null}
       <ScrollView horizontal {...noFocusRing} contentContainerStyle={styles.sheet}>
         <View style={styles.lines}>
-          {lines.map(({line, lang}, index) => <DiffRow key={index} line={line} lang={lang} />)}
+          {lines.map(({line, tokens}, index) => <DiffRow key={index} line={line} tokens={tokens} styles={styles} />)}
         </View>
       </ScrollView>
     </ScrollView>
@@ -102,4 +122,13 @@ const useStyles = themed(colors => StyleSheet.create({
   hunk: {color: colors.muted, backgroundColor: colors.code, paddingHorizontal: 14},
   meta: {color: colors.muted, paddingHorizontal: 14},
   error: {fontSize: 12.5, lineHeight: 18, color: colors.danger, paddingHorizontal: 14, paddingTop: 10},
+  tokKeyword: {color: colors.synKeyword},
+  tokString: {color: colors.synString},
+  tokComment: {color: colors.synComment},
+  tokNumber: {color: colors.synNumber},
+  tokType: {color: colors.synType},
+  tokFunction: {color: colors.synFunction},
+  tokProperty: {color: colors.synProperty},
+  tokOperator: {color: colors.synOperator},
+  tokTag: {color: colors.synTag},
 }));

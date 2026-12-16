@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
@@ -156,7 +156,7 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
  * End-of-task landing choice card rendered directly below the run that produced branch changes. While it asks, what
  * the person writes under Other goes to the lead as their message.
  */
-function LandingCard({landing, onLand, onSend}: {
+const LandingCard = memo(function LandingCard({landing, onLand, onSend}: {
   landing: Landing; onLand?: (action: LandingAction) => Promise<unknown> | void; onSend?: (body: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -217,7 +217,7 @@ function LandingCard({landing, onLand, onSend}: {
       {view.other && onSend && !busy ? <OtherChoice onSend={onSend} /> : null}
     </View>
   </View>;
-}
+});
 
 /** Hover-revealed button that copies an entire chat message (all paragraphs and code blocks) in one click. */
 function MessageCopyButton({body, onKeepVisible, floating}: {
@@ -333,14 +333,34 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
   </View>;
 });
 
+// Single shared 30s clock for relative timestamps across all mounted TaskRows (instead of 1 timer per TaskRows).
+let sharedNow = Date.now();
+let sharedNowTimer: ReturnType<typeof setInterval> | null = null;
+const sharedNowListeners = new Set<() => void>();
+
+function subscribeHalfMinute(listener: () => void): () => void {
+  sharedNowListeners.add(listener);
+  if (sharedNowTimer === null) {
+    sharedNow = Date.now();
+    sharedNowTimer = setInterval(() => {
+      sharedNow = Date.now();
+      for (const fn of sharedNowListeners) fn();
+    }, 30000);
+  }
+  return () => {
+    sharedNowListeners.delete(listener);
+    if (sharedNowListeners.size === 0 && sharedNowTimer !== null) {
+      clearInterval(sharedNowTimer);
+      sharedNowTimer = null;
+    }
+  };
+}
+
+function getSharedNow(): number { return sharedNow; }
+
 /** Now, to the half minute: the times on the task rows. */
 function useNow(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(tick);
-  }, []);
-  return now;
+  return useSyncExternalStore(subscribeHalfMinute, getSharedNow, getSharedNow);
 }
 
 /** Where a task stands: a pulse while it works, the yellow dot while it waits on the person, else a word or two. */
@@ -362,8 +382,9 @@ const TaskRow = memo(function TaskRow({task, name, now, paused, onOpen}: {
   task: Task; name: string; now: number; paused?: boolean; onOpen: (taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const handleOpen = useCallback(() => onOpen(task.id), [onOpen, task.id]);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`Task ${task.id}: ${task.title}. ${taskStatusLabel(task)}. Open the thread`}
-    onPress={() => onOpen(task.id)}
+    onPress={handleOpen}
     style={({hovered, pressed}) => [styles.taskRow, hovered && styles.taskRowHovered, pressed && {opacity: 0.72}]}>
     <Avatar provider={task.author.provider} size={16} />
     <Text selectable={false} numberOfLines={1} style={styles.taskWho}>{name}</Text>
@@ -473,23 +494,26 @@ const LiveLine = memo(function LiveLine({channelId, runId, activity, agents, pro
   channelId: string | null; runId: string; activity: Record<string, Activity>; agents: Agent[]; providers?: Provider[]; direct?: boolean; paused?: boolean;
   onOpenAgent: (handle: string, runId?: string) => void; onOpenThreads: (runId: string) => void;
 }) {
-  const known = new Set(agents.map(agent => agent.handle));
-  const extraBusy = Object.values(activity)
-    .filter(item => item.working && !known.has(item.handle))
-    .map(item => item.handle)
-    .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
-  const busy = [...agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle), ...extraBusy];
-  const showSubagents = Boolean(direct && extraBusy.length > 0);
-  const busyFirst = showSubagents ? extraBusy[0] : (busy[0] ?? 'lead');
-  const many = showSubagents ? extraBusy.length > 1 : busy.length > 1;
+  const {busyFirst, many, who} = useMemo(() => {
+    const known = new Set(agents.map(agent => agent.handle));
+    const extraBusy = Object.values(activity)
+      .filter(item => item.working && !known.has(item.handle))
+      .map(item => item.handle)
+      .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+    const busy = [...agents.filter(agent => activity[agent.handle]?.working).map(agent => agent.handle), ...extraBusy];
+    const showSubagents = Boolean(direct && extraBusy.length > 0);
+    const first = showSubagents ? extraBusy[0] : (busy[0] ?? 'lead');
+    const isMany = showSubagents ? extraBusy.length > 1 : busy.length > 1;
+    const label = showSubagents ? names(extraBusy)
+      : isMany ? names(busy)
+        : direct && agents[0] ? agentModelName(agents[0], providers ?? [])
+          : roleLabel(first);
+    return {busyFirst: first, many: isMany, who: label, showSubagents};
+  }, [activity, agents, providers, direct]);
   // One agent at work says what it is doing in its own words; several are only named.
   const note = useNote(channelId, many ? '' : busyFirst);
-  const who = showSubagents ? names(extraBusy)
-    : many ? names(busy)
-      : direct && agents[0] ? agentModelName(agents[0], providers ?? [])
-        : roleLabel(busyFirst);
   const text = note ? `${who} · ${note}`
-    : `${who} ${many ? 'are' : 'is'} ${!showSubagents && !direct && busyFirst === 'reviewer' ? 'reviewing' : 'working'}…`;
+    : `${who} ${many ? 'are' : 'is'} ${!direct && busyFirst === 'reviewer' ? 'reviewing' : 'working'}…`;
   const onPress = useCallback(() => (many ? onOpenThreads(runId) : onOpenAgent(busyFirst, runId)), [many, busyFirst, runId, onOpenThreads, onOpenAgent]);
   return <Line live paused={paused} text={text} onPress={onPress} />;
 });
@@ -499,9 +523,11 @@ const ChannelLive = memo(function ChannelLive({channelId, runId, activity, pause
   channelId: string | null; runId: string; activity: Record<string, Activity>; paused?: boolean;
   onOpenAgent: (handle: string, runId?: string) => void;
 }) {
-  const busy = Object.values(activity).filter(item => item.working).map(item => item.handle)
-    .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
-  const who = workingWho(busy);
+  const who = useMemo(() => {
+    const busy = Object.values(activity).filter(item => item.working).map(item => item.handle)
+      .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+    return workingWho(busy);
+  }, [activity]);
   const note = useNote(channelId, who.handle ?? '');
   const handle = who.handle;
   const onPress = useCallback(() => { if (handle) onOpenAgent(handle, runId); }, [handle, runId, onOpenAgent]);
@@ -523,6 +549,16 @@ const Work = memo(function Work({channelId, runId, ms, live, activity, agents, p
       ? <LiveLine channelId={channelId} runId={runId} activity={activity} agents={agents} providers={providers} direct paused={paused}
         onOpenAgent={onOpenAgent} onOpenThreads={onOpenThreads} />
       : <Line text={`Worked for ${took(ms)}`} onPress={open} />}
+  </View>;
+});
+
+/** Isolated empty-chat placeholder so window resizes only re-render when the chat is actually empty. */
+const EmptyChat = memo(function EmptyChat({direct}: {direct?: boolean}) {
+  const styles = useStyles();
+  const viewport = useViewport();
+  // Placed from the window's height, not centred in what the composer leaves: it stays put as the composer grows.
+  return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((viewport.height - TITLE_HEIGHT) / 2) - 80)}]}>
+    <Text style={styles.emptyText}>{direct ? 'What would you like to work on?' : 'Tell the team what to do.'}</Text>
   </View>;
 });
 
@@ -565,7 +601,6 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   onOpenAutomation?: (automation: Automation) => void;
 }) {
   const styles = useStyles();
-  const viewport = useViewport();
   const scroll = useRef<ScrollView>(null);
   const atBottom = useRef(true);
   const [preview, setPreview] = useState<ImagePreview | null>(null);
@@ -585,9 +620,16 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   // A channel's main chat is its main messages: what is said in a task's thread stays in the thread.
   const main = useMemo(() => (direct ? null : messages.filter(message => message.main)), [direct, messages]);
   const placed = useMemo(() => (main ? placeTasks(main, tasks) : null), [main, tasks]);
+  const automationsById = useMemo(() => {
+    if (!automations?.length) return null;
+    const map = new Map<string, Automation>();
+    for (let i = 0; i < automations.length; i++) map.set(automations[i].id, automations[i]);
+    return map;
+  }, [automations]);
 
   const lead = agents[0];
-  const {threads, nextModel} = useMemo(() => {
+  // Build historical threads without depending on `working`, so starting/stopping a run never reparses the chat.
+  const {baseThreads, nextModel, lastRunId} = useMemo(() => {
     const runs = main ? groupRuns(main) : (precomputedRuns ?? groupRuns(messages));
     // In a DM the model that starts with a run is named over it, in a thread of its own.
     const starts = direct ? modelStarts(runs, lead, providers) : null;
@@ -645,14 +687,19 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
         asked = !!parsedQuestion;
         if (at === blocks.length - 1) since = message.at;
       }
-      if (working && index === runs.length - 1) {
-        const steps = open();
-        if (steps) steps.live = true;
-        else blocks.push({...work(), key: direct ? `work-${run.id}-${blocks.length}` : `live-${run.id}`, live: true});
-      }
     }
-    return {threads: out, nextModel: starts?.next ?? null};
-  }, [main, precomputedRuns, messages, working, direct, lead?.provider, lead?.model, providers]);
+    return {baseThreads: out, nextModel: starts?.next ?? null, lastRunId: runs.length ? runs[runs.length - 1].id : null};
+  }, [main, precomputedRuns, messages, direct, lead?.provider, lead?.model, providers]);
+
+  const threads = useMemo(() => {
+    if (!working || !baseThreads.length || !lastRunId) return baseThreads;
+    const tail = baseThreads[baseThreads.length - 1];
+    const lastBlock = tail.blocks[tail.blocks.length - 1];
+    const nextBlocks = lastBlock?.type === 'steps' && lastBlock.runId === lastRunId
+      ? [...tail.blocks.slice(0, -1), {...lastBlock, live: true}]
+      : [...tail.blocks, {type: 'steps' as const, key: direct ? `work-${lastRunId}-${tail.blocks.length}` : `live-${lastRunId}`, runId: lastRunId, live: true, ms: 0}];
+    return [...baseThreads.slice(0, -1), {...tail, blocks: nextBlocks}];
+  }, [baseThreads, working, lastRunId, direct]);
 
   // What was here when the channel opened is drawn in place with zero animation wrapper overhead; what comes
   // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
@@ -677,20 +724,20 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   useEffect(() => { atBottom.current = true; lastY.current = 0; }, [channelId]);
   // Only scrolling up lets go of the end. The scroll that follows a message arrives after the scroll to the end and
   // can find the next message already there, a little short of the end it measures by then: that is still the end.
-  const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const {contentOffset, layoutMeasurement, contentSize} = event.nativeEvent;
     const y = contentOffset.y;
     if (y + layoutMeasurement.height >= contentSize.height - 40) atBottom.current = true;
     else if (y < lastY.current) atBottom.current = false;
     lastY.current = y;
-  };
+  }, []);
+  const onContentSizeChange = useCallback(() => {
+    if (atBottom.current) scroll.current?.scrollToEnd({animated: false});
+  }, []);
 
   if (!threads.length) {
     if (loading) return <View style={styles.scroll} />;
-    // Placed from the window's height, not centred in what the composer leaves: it stays put as the composer grows.
-    return <View style={[styles.empty, {paddingTop: Math.max(24, Math.round((viewport.height - TITLE_HEIGHT) / 2) - 80)}]}>
-      <Text style={styles.emptyText}>{direct ? 'What would you like to work on?' : 'Tell the team what to do.'}</Text>
-    </View>;
+    return <EmptyChat direct={direct} />;
   }
   const hiddenCount = Math.max(0, threads.length - shownThreads);
   const visibleThreads = hiddenCount > 0 ? threads.slice(hiddenCount) : threads;
@@ -704,7 +751,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
       })();
   return <ScrollView ref={scroll} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled"
     onScroll={onScroll} scrollEventThrottle={32}
-    onContentSizeChange={() => { if (atBottom.current) scroll.current?.scrollToEnd({animated: false}); }}>
+    onContentSizeChange={onContentSizeChange}>
     <View style={styles.column}>
       {hiddenCount > 0 ? (
         <View style={styles.earlier}>
@@ -729,7 +776,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
             </View>;
           }
           if (block.type === 'scheduled') {
-            const automation = automations?.find(item => item.id === block.id);
+            const automation = automationsById?.get(block.id);
             return <View key={block.key} style={styles.steps}>
               <Line text={scheduledLine(block.title, automation)} onPress={automation && onOpenAutomation ? () => onOpenAutomation(automation) : undefined} />
             </View>;

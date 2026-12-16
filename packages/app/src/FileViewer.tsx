@@ -35,11 +35,23 @@ function isWide(code: number): boolean {
 // the height and width worked out from it are not short.
 function lineCells(tokens: Token[]): number {
   let cells = 0;
-  for (const token of tokens) for (const char of token.text) {
-    const code = char.codePointAt(0) ?? 0;
-    if (code === 9) cells += TAB_CELLS - (cells % TAB_CELLS);
-    else if ((code >= 0x300 && code < 0x370) || code === 0x200d || (code >= 0xfe00 && code <= 0xfe0f)) continue;
-    else cells += code >= 0x1100 && isWide(code) ? 2 : 1;
+  for (let t = 0; t < tokens.length; t++) {
+    const text = tokens[t].text;
+    const len = text.length;
+    for (let i = 0; i < len; i++) {
+      let code = text.charCodeAt(i);
+      if (code >= 32 && code < 127) { cells++; continue; }
+      if (code === 9) { cells += TAB_CELLS - (cells % TAB_CELLS); continue; }
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+          i++;
+        }
+      }
+      if ((code >= 0x300 && code < 0x370) || code === 0x200d || (code >= 0xfe00 && code <= 0xfe0f)) continue;
+      cells += code >= 0x1100 && isWide(code) ? 2 : 1;
+    }
   }
   return cells;
 }
@@ -71,24 +83,25 @@ type FileViewerProps = {
 
 type FileViewerStyles = ReturnType<typeof useStyles>;
 
+function styleForToken(kind: TokenKind, styles: FileViewerStyles): TextStyle | undefined {
+  switch (kind) {
+    case 'keyword': return styles.tokKeyword;
+    case 'string': return styles.tokString;
+    case 'comment': return styles.tokComment;
+    case 'number': return styles.tokNumber;
+    case 'type': return styles.tokType;
+    case 'function': return styles.tokFunction;
+    case 'property': return styles.tokProperty;
+    case 'operator': return styles.tokOperator;
+    case 'tag': return styles.tokTag;
+    default: return undefined;
+  }
+}
+
 const CodeRow = memo(function CodeRow({lineNo, tokens, highlighted, gutterWidth, wrap, styles, onMeasure}: {
   lineNo: number; tokens: Token[]; highlighted: boolean; gutterWidth: number; wrap: boolean; styles: FileViewerStyles;
   onMeasure?: (lineNo: number, event: LayoutChangeEvent) => void;
 }) {
-  const styleFor = (kind: TokenKind) => {
-    switch (kind) {
-      case 'keyword': return styles.tokKeyword;
-      case 'string': return styles.tokString;
-      case 'comment': return styles.tokComment;
-      case 'number': return styles.tokNumber;
-      case 'type': return styles.tokType;
-      case 'function': return styles.tokFunction;
-      case 'property': return styles.tokProperty;
-      case 'operator': return styles.tokOperator;
-      case 'tag': return styles.tokTag;
-      default: return undefined;
-    }
-  };
   return <View style={[styles.row, highlighted && styles.rowHighlighted]} onLayout={onMeasure && (event => onMeasure(lineNo, event))}>
     {highlighted ? <View style={styles.highlightBar} /> : null}
     <View style={[styles.gutter, {width: gutterWidth}]}>
@@ -98,7 +111,7 @@ const CodeRow = memo(function CodeRow({lineNo, tokens, highlighted, gutterWidth,
       {tokens.length ? tokens.map((token, idx) => (
         token.kind === 'plain'
           ? token.text
-          : <Text key={idx} style={styleFor(token.kind)}>{token.text}</Text>
+          : <Text key={idx} style={styleForToken(token.kind, styles)}>{token.text}</Text>
       )) : ' '}
     </Text>
   </View>;

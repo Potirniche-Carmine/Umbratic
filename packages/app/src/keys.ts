@@ -33,6 +33,11 @@ export function listenShortcuts(listener: (event: ShortcutEvent) => void): () =>
 /** True when the Mac host watches the keyboard, so a browser's own handler stays out of it. */
 export const nativeShortcuts = !!module_?.configureShortcuts;
 
+/** True while Settings is recording a new shortcut chord. */
+export function isRecordingShortcuts(): boolean {
+  return wanted.recording;
+}
+
 /**
  * A browser's key press, as a chord. Taken (true) when the interface wants it: while recording, any chord; otherwise
  * one it asked for, and from a text field only a typing chord, as the Mac host decides.

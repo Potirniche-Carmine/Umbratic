@@ -1,11 +1,11 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {mergeTasks} from './boardColumns';
 import {configureDraftSaver, flushDrafts, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur} from './host';
 import {createNotifier} from './notify';
 import {keepNotes, tellNote} from './notes';
-import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, SkillText, Theme, UmbraticSkill} from './protocol';
+import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, SkillText, Theme, UmbraticSkill} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -18,18 +18,72 @@ export const DEFAULT_SETTINGS: Settings = {
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [],
 };
 
-const MAX_MESSAGE_CACHE = 8;
+const MAX_MESSAGE_CACHE = 24;
 const MAX_STEP_CACHE = 48;
 
 export type CachedSteps = {steps: Step[]; hasMore: boolean};
 export type StepWatchTarget = {runId: string; handle: string};
 
+// External store for live context-window ticks so streaming token updates only re-render the header displaying that
+// channel instead of re-rendering the entire root <App> tree on every tick.
+const liveContextMap = new Map<string, ContextUsage>();
+const liveContextListeners = new Map<string, Set<() => void>>();
+
+function notifyLiveContext(channelId: string) {
+  const set = liveContextListeners.get(channelId);
+  if (set) for (const listener of set) listener();
+}
+
+function setLiveContext(channelId: string, context: ContextUsage) {
+  if (sameContext(liveContextMap.get(channelId), context)) return;
+  liveContextMap.set(channelId, context);
+  notifyLiveContext(channelId);
+}
+
+function clearLiveContexts() {
+  if (liveContextMap.size === 0) return;
+  const ids = Array.from(liveContextMap.keys());
+  liveContextMap.clear();
+  for (let i = 0; i < ids.length; i++) notifyLiveContext(ids[i]);
+}
+
+/** Subscribes to live context-window usage for one channel, falling back to `initial` from the snapshot. */
+export function useLiveContext(channelId: string | null | undefined, initial: ContextUsage | null | undefined): ContextUsage | null {
+  const subscribe = useCallback((listener: () => void) => {
+    if (!channelId) return () => {};
+    let set = liveContextListeners.get(channelId);
+    if (!set) { set = new Set(); liveContextListeners.set(channelId, set); }
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) liveContextListeners.delete(channelId);
+    };
+  }, [channelId]);
+  const live = useSyncExternalStore(
+    subscribe,
+    () => (channelId ? liveContextMap.get(channelId) ?? null : null),
+    () => null,
+  );
+  return live ?? initial ?? null;
+}
+
 function mergeMessages(base: Message[], extras: Message[]): Message[] {
   if (!extras.length) return base;
+  if (!base.length) return extras;
+  // Fast path: every extra message is strictly newer than the tail of base (common delta sync path).
+  const lastSeq = base[base.length - 1].seq;
+  let allNewer = true;
+  let prevSeq = lastSeq;
+  for (let i = 0; i < extras.length; i++) {
+    if (extras[i].seq <= prevSeq) { allNewer = false; break; }
+    prevSeq = extras[i].seq;
+  }
+  if (allNewer) return base.concat(extras);
   const byId = new Map<string, Message>();
-  for (const item of base) byId.set(item.id, item);
+  for (let i = 0; i < base.length; i++) byId.set(base[i].id, base[i]);
   let added = false;
-  for (const item of extras) {
+  for (let i = 0; i < extras.length; i++) {
+    const item = extras[i];
     if (!byId.has(item.id)) {
       byId.set(item.id, item);
       added = true;
@@ -40,8 +94,14 @@ function mergeMessages(base: Message[], extras: Message[]): Message[] {
 }
 
 function appendMessage(list: Message[], message: Message): Message[] {
+  const len = list.length;
+  if (len > 0) {
+    const last = list[len - 1];
+    if (last.id === message.id) return list;
+    if (message.seq > last.seq) return [...list, message];
+  }
   if (list.some(item => item.id === message.id)) return list;
-  const last = list[list.length - 1];
+  const last = list[len - 1];
   if (!last || message.seq >= last.seq) return [...list, message];
   return [...list, message].sort((a, b) => a.seq - b.seq);
 }
@@ -105,6 +165,9 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.repliedAt === b.repliedAt
     && a.createdAt === b.createdAt
     && a.notes === b.notes
+    && a.pausedUntil === b.pausedUntil
+    && a.pausedBy.length === b.pausedBy.length
+    && a.pausedBy.every((p, i) => p === b.pausedBy[i])
     && sameContext(a.context, b.context)
     && sameLanding(a.landing, b.landing);
 }
@@ -150,6 +213,54 @@ function sameMessageList(a: Message[], b: Message[]): boolean {
   return true;
 }
 
+function sameTaskList(a: Task[] | undefined, b: Task[]): boolean {
+  if (a === b) return true;
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i], right = b[i];
+    if (left.id !== right.id || left.status !== right.status || left.updatedAt !== right.updatedAt
+      || left.replies !== right.replies || left.resumesAt !== right.resumesAt || left.rootSeq !== right.rootSeq
+      || left.title !== right.title || left.landing?.status !== right.landing?.status
+      || left.landing?.filesChanged !== right.landing?.filesChanged
+      || left.landing?.error !== right.landing?.error) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameProviders(a: Provider[], b: Provider[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i], right = b[i];
+    if (left.id !== right.id || left.installed !== right.installed || left.signedIn !== right.signedIn
+      || left.wasConnected !== right.wasConnected || left.busy !== right.busy
+      || left.version !== right.version || left.newer !== right.newer
+      || left.limitedUntil !== right.limitedUntil || left.tellsLimits !== right.tellsLimits
+      || left.link !== right.link || left.needsCode !== right.needsCode
+      || left.signInCode !== right.signInCode || left.error !== right.error
+      || left.account?.name !== right.account?.name || left.account?.plan !== right.account?.plan
+      || left.models.length !== right.models.length || left.limits.length !== right.limits.length) {
+      return false;
+    }
+    for (let j = 0; j < left.models.length; j++) {
+      const lm = left.models[j], rm = right.models[j];
+      if (lm.id !== rm.id || lm.label !== rm.label || lm.fast !== rm.fast || lm.default !== rm.default
+        || lm.contextWindow !== rm.contextWindow || lm.efforts.length !== rm.efforts.length) {
+        return false;
+      }
+    }
+    for (let j = 0; j < left.limits.length; j++) {
+      const ll = left.limits[j], rl = right.limits[j];
+      if (ll.minutes !== rl.minutes || ll.used !== rl.used || ll.resetsAt !== rl.resetsAt || ll.label !== rl.label) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function sameActivityMap(a: Record<string, Activity>, b: Record<string, Activity>): boolean {
   const ak = Object.keys(a), bk = Object.keys(b);
   if (ak.length !== bk.length) return false;
@@ -176,7 +287,8 @@ function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
   });
   const settings = sameSettings(prev.settings, next.settings) ? prev.settings : next.settings;
   const team = sameTeam(prev.team, next.team) ? prev.team : next.team;
-  return {...next, channels: sameList ? prev.channels : channels, settings, team};
+  const providers = sameProviders(prev.providers, next.providers) ? prev.providers : next.providers;
+  return {...next, channels: sameList ? prev.channels : channels, settings, team, providers};
 }
 
 const EMPTY_MESSAGES: Message[] = [];
@@ -204,8 +316,6 @@ export function useEngine(props: EngineProps | undefined) {
   const [skills, setSkills] = useState<UmbraticSkill[]>([]);
   /** Every channel's automations, kept current by `automations` events. */
   const [automations, setAutomations] = useState<Automation[]>([]);
-  /** Live context-window updates per channel, kept separate from `snapshot` so token ticks do not re-render the app. */
-  const [liveContexts, setLiveContexts] = useState<Record<string, ContextUsage>>({});
   const [error, setError] = useState<string | null>(null);
   /** Settings changed on screen that the engine has not confirmed yet, each with the change that set it. */
   const [pending, setPending] = useState<{values: Partial<Settings>; tickets: Partial<Record<keyof Settings, number>>}>({values: {}, tickets: {}});
@@ -223,7 +333,8 @@ export function useEngine(props: EngineProps | undefined) {
   const snapshotRef = useRef<Snapshot | null>(null);
   const openTicketSeq = useRef(0);
   const openTicketByIdRef = useRef<Map<string, number>>(new Map());
-  /** Recently opened channels kept in memory for instant switching while `channels.open` refreshes in the background. */
+  const hasLoadedOnceRef = useRef(false);
+  /** Recently opened channels kept in memory for instant switching while `channels.open` delta-syncs in the background. */
   const messagesCacheRef = useRef<Map<string, Message[]>>(new Map());
   /** Messages received over WebSocket while `channels.open` is in flight so the open response never drops live arrivals. */
   const inFlightByIdRef = useRef<Map<string, Message[]>>(new Map());
@@ -295,18 +406,20 @@ export function useEngine(props: EngineProps | undefined) {
       setMessagesById(prev => (prev[id] ? prev : {...prev, [id]: EMPTY_MESSAGES}));
     }
     setLoadingById(prev => (prev[id] === !cached ? prev : {...prev, [id]: !cached}));
-    call('channels.open', {id, includeLast: false}).then(result => {
+    const afterSeq = cached && cached.length > 0 ? cached[cached.length - 1].seq : undefined;
+    call('channels.open', afterSeq !== undefined ? {id, includeLast: false, afterSeq} : {id, includeLast: false}).then(result => {
       if (openTicketByIdRef.current.get(id) !== ticket || id !== openRef.current) return;
       const inFlight = inFlightByIdRef.current.get(id) ?? [];
       inFlightByIdRef.current.set(id, []);
-      const merged = mergeMessages(result.messages, inFlight);
+      const base = afterSeq !== undefined && cached ? mergeMessages(cached, result.messages) : result.messages;
+      const merged = mergeMessages(base, inFlight);
       setMessagesById(prev => {
         const currentList = prev[id] ?? EMPTY_MESSAGES;
         if (sameMessageList(currentList, merged)) return prev;
         rememberMessages(id, merged);
         return {...prev, [id]: merged};
       });
-      setTasksById(prev => ({...prev, [id]: result.tasks}));
+      setTasksById(prev => (sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks}));
       keepNotes(id, result.activity);
       const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
       setActivityById(prev => {
@@ -342,7 +455,7 @@ export function useEngine(props: EngineProps | undefined) {
     hydrateDrafts(next.drafts, liveIds);
     snapshotRef.current = next;
     setSnapshot(next);
-    setLiveContexts(prev => (Object.keys(prev).length ? {} : prev));
+    clearLiveContexts();
     for (const cachedId of Array.from(messagesCacheRef.current.keys())) {
       if (!liveIds.has(cachedId)) messagesCacheRef.current.delete(cachedId);
     }
@@ -410,20 +523,24 @@ export function useEngine(props: EngineProps | undefined) {
   useEffect(() => {
     if (!engine) return;
     configureDraftSaver((id, body) => engine.call('channels.setDraft', {id, body}));
-    const offBlur = onWindowBlur(() => { void flushDrafts(); });
     const offQuit = onWillTerminate(() => flushDrafts());
     // Nothing is told about the channel the person is looking at.
     let focused = true;
     const notices = createNotifier(notify, id => focused && id === openRef.current);
-    const offFocus = [onWindowBlur(() => { focused = false; }), onReturn(() => { focused = true; })];
+    const offBlur = onWindowBlur(() => { focused = false; void flushDrafts(); });
+    const offReturn = onReturn(() => { focused = true; });
     extensionsRef.current = {};
     setExtensionsByProvider({});
     setPendingTeam(null);
+    hasLoadedOnceRef.current = false;
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
       const shown = openRef.current;
       stepsCacheRef.current.clear();
-      setReloads(count => count + 1);
+      // Drop message cache on reconnect/behind resync so the next open fetches a full consistent view.
+      messagesCacheRef.current.clear();
+      if (hasLoadedOnceRef.current) setReloads(count => count + 1);
+      hasLoadedOnceRef.current = true;
       // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
       engine.call('steps.watch', {targets: Array.from(watchedStepsRef.current.values(), entry => entry.target)}).catch(() => undefined);
       engine.call('snapshot', {}).then(result => {
@@ -431,12 +548,16 @@ export function useEngine(props: EngineProps | undefined) {
         accept(result);
         if (shown && shown === openRef.current) loadChannel(shown);
       }, fail);
-      engine.call('board', {}).then(result => {
-        notices.seedTasks(result.tasks);
-        setTasksById(prev => mergeTasks(prev, result.tasks));
+      Promise.all([
+        engine.call('board', {}),
+        engine.call('skills.list', {}),
+        engine.call('automations.list', {}),
+      ]).then(([board, skillList, autoList]) => {
+        notices.seedTasks(board.tasks);
+        setTasksById(prev => mergeTasks(prev, board.tasks));
+        setSkills(skillList);
+        setAutomations(autoList);
       }, fail);
-      engine.call('skills.list', {}).then(setSkills, fail);
-      engine.call('automations.list', {}).then(setAutomations, fail);
     };
     const offs = [
       engine.onStatus(next => {
@@ -470,7 +591,10 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('step', step => {
         const key = stepCacheKey(step.channelId, step.runId, step.handle);
         const entry = stepsCacheRef.current.get(key);
-        if (!entry || entry.steps.some(item => item.id === step.id)) return;
+        if (!entry) return;
+        const len = entry.steps.length;
+        const last = len > 0 ? entry.steps[len - 1] : null;
+        if (last && (step.id === last.id || (step.id < last.id && entry.steps.some(item => item.id === step.id)))) return;
         stepsCacheRef.current.set(key, {steps: [...entry.steps, step], hasMore: entry.hasMore});
       }),
       engine.on('activity', item => {
@@ -499,13 +623,13 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('task', notices.task),
       engine.on('message', notices.message),
       engine.on('context', ({channelId, context}) => {
-        setLiveContexts(map => (sameContext(map[channelId], context) ? map : {...map, [channelId]: context}));
+        setLiveContext(channelId, context);
       }),
     ];
     return () => {
       offBlur();
+      offReturn();
       offQuit();
-      offFocus.forEach(off => off());
       void flushDrafts();
       configureDraftSaver(null);
       offs.forEach(off => off());
@@ -752,7 +876,6 @@ export function useEngine(props: EngineProps | undefined) {
     snapshot: effectiveSnapshot,
     home,
     channel,
-    liveContexts,
     messagesById,
     loadingById,
     activityById,

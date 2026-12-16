@@ -23,14 +23,39 @@ export function latestDm(channels: Channel[], seat: Pick<Seat, 'provider' | 'mod
   return latest;
 }
 
+const DOT_RANK: Record<Dot, number> = {waiting: 3, unread: 2, working: 1};
+
 /** The dot of a model's row: the most pressing of its chats', yellow before blue before grey. */
 export function modelDot(channels: Channel[], seat: Pick<Seat, 'provider' | 'model'>): Dot | null {
-  const rank: Record<Dot, number> = {waiting: 3, unread: 2, working: 1};
   let best: Dot | null = null;
-  for (const channel of channels) {
+  let bestRank = 0;
+  for (let i = 0; i < channels.length; i++) {
+    const channel = channels[i];
     if (!chatsWith(channel, seat)) continue;
     const state = dot(channel);
-    if (state && (!best || rank[state] > rank[best])) best = state;
+    if (state) {
+      const rank = DOT_RANK[state];
+      if (rank > bestRank) {
+        best = state;
+        bestRank = rank;
+        if (rank === 3) return best;
+      }
+    }
+  }
+  return best;
+}
+
+/** Single-pass dot summary for every DM model (`provider/model`), avoiding O(D * C) scans in the sidebar. */
+export function modelDots(channels: Channel[]): Map<string, Dot> {
+  const best = new Map<string, Dot>();
+  for (let i = 0; i < channels.length; i++) {
+    const channel = channels[i];
+    if (channel.kind !== 'dm' || !channel.model) continue;
+    const state = dot(channel);
+    if (!state) continue;
+    const key = `${channel.model.provider}/${channel.model.model}`;
+    const prev = best.get(key);
+    if (!prev || DOT_RANK[state] > DOT_RANK[prev]) best.set(key, state);
   }
   return best;
 }
