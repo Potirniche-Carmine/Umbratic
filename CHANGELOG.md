@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.3](docs/releases/0.2.3.md)
+
+- **Keep computer awake** in **Settings › General** now keeps the screen on as well, for as long as Umbratic is open, whether or not an agent is working. Before, it only kept the computer from sleeping, and the screen still turned off.
+
 ## [0.2.2](docs/releases/0.2.2.md)
 
 - In the model picker, pointing at a model or clicking it opens its efforts, **Default** and the others, and **Fast**, in a menu beside the list instead of pushing the list down. The model changes only when you click an effort, and clicking the model and effort that are already on changes nothing. You can move the pointer straight across to that menu without another model's menu taking its place, and a click on any model opens its menu at once.

@@ -98,12 +98,14 @@ static NSString *UmbraticShellQuote(NSString *value)
   return [NSString stringWithFormat:@"'%@'", [value stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
 }
 
+// Keeps the Mac and its screen on for as long as Umbratic is open, agents at work or not: an assertion against the
+// display's idle sleep holds off the system's idle sleep with it.
 static void UmbraticApplyKeepAwake(BOOL awake)
 {
   if (awake) {
     if (UmbraticSleepAssertion == kIOPMNullAssertionID) {
       IOPMAssertionCreateWithName(
-        kIOPMAssertionTypePreventUserIdleSystemSleep,
+        kIOPMAssertionTypePreventUserIdleDisplaySleep,
         kIOPMAssertionLevelOn,
         CFSTR("Umbratic is open"),
         &UmbraticSleepAssertion
@@ -111,7 +113,7 @@ static void UmbraticApplyKeepAwake(BOOL awake)
     }
     if (!UmbraticSleepActivity) {
       UmbraticSleepActivity = [NSProcessInfo.processInfo
-        beginActivityWithOptions:(NSActivityIdleSystemSleepDisabled | NSActivityAutomaticTerminationDisabled | NSActivitySuddenTerminationDisabled)
+        beginActivityWithOptions:(NSActivityIdleDisplaySleepDisabled | NSActivityIdleSystemSleepDisabled | NSActivityAutomaticTerminationDisabled | NSActivitySuddenTerminationDisabled)
         reason:@"Umbratic keep awake"];
     }
   } else {

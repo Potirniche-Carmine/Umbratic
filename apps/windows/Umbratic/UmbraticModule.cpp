@@ -241,8 +241,9 @@ void UmbraticWindowModule::StopDictation() noexcept {
 }
 
 void UmbraticWindowModule::SetKeepAwake(bool awake) noexcept {
+  // The computer and its screen stay on for as long as Umbratic is open, agents at work or not.
   context.UIDispatcher().Post([awake]() {
-    SetThreadExecutionState(awake ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) : ES_CONTINUOUS);
+    SetThreadExecutionState(awake ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) : ES_CONTINUOUS);
   });
 }
 

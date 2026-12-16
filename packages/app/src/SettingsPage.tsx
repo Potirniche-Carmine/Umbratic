@@ -147,7 +147,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
           <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
         </Row>
-        {desktop ? <Row label="Keep computer awake" caption="Prevents idle sleep while Umbratic is open.">
+        {desktop ? <Row label="Keep computer awake" caption="Keeps the computer and its screen on while Umbratic is open.">
           <Switch label="Keep computer awake" value={settings.keepAwake} onChange={keepAwake => {
             onSet({keepAwake});
             if (!keepAwake && lidAwake) {

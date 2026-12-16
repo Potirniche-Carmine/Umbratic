@@ -495,7 +495,7 @@ export function startDictation(handlers: DictationHandlers): ((ask?: boolean) =>
   };
 }
 
-/** Prevents or restores idle system sleep while Umbratic is open (macOS IOPMAssertion + NSProcessInfo, Windows SetThreadExecutionState). */
+/** Keeps the computer and its screen on while Umbratic is open, or lets them sleep again (macOS IOPMAssertion + NSProcessInfo, Windows SetThreadExecutionState). */
 export function setKeepAwake(awake: boolean) {
   if (!desktop) return;
   window_?.setKeepAwake?.(awake);

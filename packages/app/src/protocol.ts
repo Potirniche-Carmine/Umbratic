@@ -342,7 +342,7 @@ export type Settings = {
   panelWidth: number | null;
   /** Saved width of the sidebar, 200 to 400; null uses the default. */
   sidebarWidth: number | null;
-  /** Prevent idle system sleep while Umbratic is open. */
+  /** Keep the computer and its screen on while Umbratic is open. */
   keepAwake: boolean;
   /** Browser access through Playwright MCP, globally and per CLI. */
   browser: BrowserSettings;

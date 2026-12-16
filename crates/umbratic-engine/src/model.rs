@@ -529,7 +529,7 @@ pub struct Settings {
     pub panel_width: Option<u32>,
     /// Saved width of the sidebar in logical pixels; None uses the default width.
     pub sidebar_width: Option<u32>,
-    /// Prevent idle system sleep while Umbratic is open.
+    /// Keep the computer and its screen on while Umbratic is open.
     pub keep_awake: bool,
     /// Browser access through Playwright MCP, globally and per CLI.
     pub browser: BrowserSettings,
