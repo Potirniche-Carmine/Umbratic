@@ -44,6 +44,11 @@ pub const IDLE: Duration = Duration::from_secs(10 * 60);
 const LOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How long a server is given to stop by itself before it is made to.
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long a download may get no further before it is stopped and started again: a request the network left
+/// hanging otherwise holds it for half an hour.
+const STALL: Duration = Duration::from_secs(3 * 60);
+/// How many times in a row a download may be started again without getting any further before it fails.
+const STALL_RESTARTS: u32 = 3;
 const GB: u64 = 1_000_000_000;
 const GIB: u64 = 1 << 30;
 
@@ -401,6 +406,8 @@ pub struct Local {
     catalog: Option<Catalog>,
     support: LocalSupport,
     idle: Duration,
+    /// How long a download may get no further (`STALL`).
+    stall: Duration,
     state: Mutex<State>,
     /// One turn at a time decides which server runs, and starts it.
     starting: tokio::sync::Mutex<()>,
@@ -431,20 +438,22 @@ pub fn named(model: &str) -> Option<&str> {
 }
 
 /// Lists the local models that are ready among OpenCode's, in place of those listed before, once OpenCode is
-/// installed: it runs them. With one ready, OpenCode is ready to run without any provider of the person's.
+/// installed: it runs them. OpenCode is ready to run, signed in, while it lists any model (`providers::detect`): with
+/// one ready, without any provider of the person's, and no longer once the last is removed and it lists none of its own.
 pub fn list_in(provider: &mut Provider) {
     if provider.id != ProviderId::OpenCode {
         return;
     }
+    let ready = if provider.installed { shared().map(|local| local.ready_models()).unwrap_or_default() } else { Vec::new() };
+    list_ready(provider, ready);
+}
+
+fn list_ready(provider: &mut Provider, ready: Vec<Model>) {
     provider.models.retain(|model| !model.local);
-    if !provider.installed {
-        return;
-    }
-    let ready = shared().map(|local| local.ready_models()).unwrap_or_default();
-    if !ready.is_empty() {
-        provider.signed_in = true;
-    }
     provider.models.extend(ready);
+    if provider.installed {
+        provider.signed_in = !provider.models.is_empty();
+    }
 }
 
 impl Local {
@@ -455,12 +464,17 @@ impl Local {
     }
 
     pub fn with_idle(root: PathBuf, catalog: Option<Catalog>, idle: Duration) -> Arc<Local> {
+        Self::with_limits(root, catalog, idle, STALL)
+    }
+
+    fn with_limits(root: PathBuf, catalog: Option<Catalog>, idle: Duration, stall: Duration) -> Arc<Local> {
         let support = support(catalog.as_ref());
         let local = Arc::new(Local {
             root,
             catalog,
             support,
             idle,
+            stall,
             state: Mutex::default(),
             starting: tokio::sync::Mutex::new(()),
             freed: Notify::new(),
@@ -762,11 +776,17 @@ impl Local {
         Ok(())
     }
 
-    /// Downloads `url` into `part` with `curl`, going on from what `part` holds, and tells how far it got.
+    /// Downloads `url` into `part` with `curl`, going on from what `part` holds, and tells how far it got. Started again
+    /// when it gets no further (`restarting`).
     async fn curl(&self, id: &str, url: &str, part: &Path, size: u64, at: impl Fn(u64) -> Progress) -> Result<(), String> {
+        let at = &at;
+        restarting(move || self.curl_once(id, url, part, size, at)).await
+    }
+
+    async fn curl_once(&self, id: &str, url: &str, part: &Path, size: u64, at: &impl Fn(u64) -> Progress) -> Try {
         let had = size_of(part);
         if had == size {
-            return Ok(());
+            return Try::Done(Ok(()));
         }
         if had > size {
             let _ = std::fs::remove_file(part);
@@ -796,42 +816,79 @@ impl Local {
         .map(OsString::from)
         .chain([part.as_os_str().to_owned(), OsString::from(url)])
         .collect();
-        let mut curl = providers::start_process(&curl_program(), &arguments, &self.environment(None, true), None, Stdio::null(), Stdio::piped())
-            .map_err(|error| format!("The download could not be started: {error}."))?;
+        let mut curl = match providers::start_process(&curl_program(), &arguments, &self.environment(None, true), None, Stdio::null(), Stdio::piped()) {
+            Ok(curl) => curl,
+            Err(error) => return Try::Done(Err(format!("The download could not be started: {error}."))),
+        };
         let complaints = read_tail(curl.child.stderr.take());
+        let mut watch = Watch::new(size_of(part));
         let status = loop {
             tokio::select! {
-                status = curl.child.wait() => break status,
-                _ = tokio::time::sleep(Duration::from_millis(500)) => self.progress(id, at(size_of(part).min(size))),
+                status = curl.child.wait() => break Some(status),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    let done = size_of(part).min(size);
+                    self.progress(id, at(done));
+                    if watch.stalled(done, self.stall) {
+                        break None;
+                    }
+                }
             }
         };
-        let status = status.map_err(|error| format!("The download stopped: {error}."))?;
+        let Some(status) = status else {
+            curl.stop(STOP_GRACE).await;
+            return Try::Stalled { got_further: watch.got_further };
+        };
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => return Try::Done(Err(format!("The download stopped: {error}."))),
+        };
         curl.ended();
         if !status.success() {
             let said = complaints.await.unwrap_or_default();
-            return Err(format!("The download stopped: {}", if said.is_empty() { format!("curl ended with {status}.") } else { said }));
+            return Try::Done(Err(format!("The download stopped: {}", if said.is_empty() { format!("curl ended with {status}.") } else { said })));
         }
-        match size_of(part) {
+        Try::Done(match size_of(part) {
             got if got == size => Ok(()),
             got => {
                 let _ = std::fs::remove_file(part);
                 Err(format!("The download was {got} bytes where {size} were expected. Try again."))
             }
-        }
+        })
     }
 
     /// Has Splash download a model and its draft into the model's own HOME and install them, as its own first start
     /// does: it is started online, and stopped as it starts to load the model, by which point it has installed it.
+    /// Started again when it gets no further (`restarting`): it goes on from what it fetched.
     async fn splash_install(
         &self,
         id: &str,
         engine: &Path,
         model: &str,
         revision: Option<&str>,
-        home: &Path,
+        model_dir: &Path,
         at: impl Fn(u64, LocalStep) -> Progress,
     ) -> Result<(), String> {
-        let home = home.join("home");
+        let at = &at;
+        restarting(move || async move {
+            match self.splash_once(id, engine, model, revision, model_dir, at).await {
+                Ok(done) => done,
+                Err(why) => Try::Done(Err(why)),
+            }
+        })
+        .await
+        .map_err(|why| format!("Splash could not install the model: {why}"))
+    }
+
+    async fn splash_once(
+        &self,
+        id: &str,
+        engine: &Path,
+        model: &str,
+        revision: Option<&str>,
+        model_dir: &Path,
+        at: &impl Fn(u64, LocalStep) -> Progress,
+    ) -> Result<Try, String> {
+        let home = model_dir.join("home");
         std::fs::create_dir_all(&home).map_err(|error| format!("The model's folder could not be made: {error}."))?;
         let port = free_port()?;
         let record = splash_record(&home, port);
@@ -841,6 +898,11 @@ impl Local {
         let environment = self.environment(Some(&home), true);
         let mut splash = providers::start_process(&engine.join("python/bin/python3"), &arguments, &environment, Some(engine), Stdio::piped(), Stdio::piped())
             .map_err(|error| format!("Splash could not be started: {error}."))?;
+        // So that a run of the engine that ends without stopping it leaves it to the next to stop (`tidy`).
+        let installer = model_dir.join(INSTALLER);
+        if let Some(pid) = splash.id() {
+            let _ = std::fs::write(&installer, json!({"pid": pid}).to_string());
+        }
         let (lines_tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
         for stream in [
             splash.child.stdout.take().map(|out| Box::new(out) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
@@ -862,6 +924,8 @@ impl Local {
         drop(lines_tx);
         let hub = home.join(".cache/huggingface/hub");
         let had = on_disk(&hub);
+        // Whatever Splash writes, the model's files or its own, is getting further.
+        let mut watch = Watch::new(on_disk(&home));
         let mut fetched: HashMap<String, u64> = HashMap::new();
         let mut said: Vec<String> = Vec::new();
         let mut lines_open = true;
@@ -885,28 +949,34 @@ impl Local {
                         said.push(line);
                     }
                     let phase = splash_phase(&record);
-                    break match phase {
+                    break Try::Done(match phase {
                         Some((phase, _)) if phase == "loading" || phase == "warming" || phase == "ready" => Ok(()),
                         Some((_, Some(why))) => Err(why),
                         _ => Err(format!("Splash stopped ({}): {}", status.map(|status| status.to_string()).unwrap_or_default(), tail(&said))),
-                    };
+                    });
                 }
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {
                     match splash_phase(&record) {
-                        Some((phase, _)) if phase == "loading" || phase == "warming" || phase == "ready" => break Ok(()),
-                        Some((phase, why)) if phase == "failed" => break Err(why.unwrap_or_else(|| tail(&said))),
+                        Some((phase, _)) if phase == "loading" || phase == "warming" || phase == "ready" => break Try::Done(Ok(())),
+                        Some((phase, why)) if phase == "failed" => break Try::Done(Err(why.unwrap_or_else(|| tail(&said)))),
                         _ => {}
                     }
                     let measured = on_disk(&hub).saturating_sub(had);
                     let told: u64 = fetched.values().sum();
                     self.progress(id, at(told.max(measured), LocalStep::Model));
+                    if watch.stalled(told.max(on_disk(&home)), self.stall) {
+                        break Try::Stalled { got_further: watch.got_further };
+                    }
                 }
             }
         };
-        self.progress(id, at(u64::MAX, LocalStep::Checking));
+        if matches!(outcome, Try::Done(Ok(()))) {
+            self.progress(id, at(u64::MAX, LocalStep::Checking));
+        }
         splash.stop(STOP_GRACE).await;
+        let _ = std::fs::remove_file(&installer);
         let _ = std::fs::remove_file(&record);
-        outcome.map_err(|why| format!("Splash could not install the model: {why}"))
+        Ok(outcome)
     }
 
     /// The environment of an engine's program: none of the person's, but where the system keeps its temporary files
@@ -1112,21 +1182,86 @@ impl Local {
                 }
             }
         }
-        let record = self.root.join(SERVER);
-        let left = std::fs::read_to_string(&record).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|said| said["pid"].as_u64());
+        self.stop_left(&self.root.join(SERVER), "a model server");
+        if let Ok(models) = std::fs::read_dir(self.root.join("models")) {
+            for model in models.flatten() {
+                self.stop_left(&model.path().join(INSTALLER), "a model's installer");
+            }
+        }
+    }
+
+    /// Stops the process a record names, when it runs one of this folder's engines, and removes the record.
+    fn stop_left(&self, record: &Path, what: &str) {
+        let left = std::fs::read_to_string(record).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|said| said["pid"].as_u64());
         if let Some(pid) = left.and_then(|pid| u32::try_from(pid).ok()) {
             let ours = self.root.join("engines").to_string_lossy().into_owned();
             if providers::command_line(pid).is_some_and(|line| line.contains(&ours)) {
-                crate::log_info!("local", "stopping a model server an earlier run left");
+                crate::log_info!("local", "stopping {what} an earlier run left");
                 providers::stop_left(pid);
             }
-            let _ = std::fs::remove_file(&record);
         }
+        let _ = std::fs::remove_file(record);
     }
 }
 
 const READY: &str = ".ready";
 const SERVER: &str = "server.json";
+/// In a model's folder while Splash installs it: the installer's process.
+const INSTALLER: &str = "installer.json";
+
+/// What one try of a download came to: done, or stopped for getting no further.
+enum Try {
+    Done(Result<(), String>),
+    Stalled { got_further: bool },
+}
+
+/// Whether a download gets further.
+struct Watch {
+    most: u64,
+    since: Instant,
+    got_further: bool,
+}
+
+impl Watch {
+    fn new(done: u64) -> Watch {
+        Watch { most: done, since: Instant::now(), got_further: false }
+    }
+
+    /// Told how far it is, whether it has got no further for `limit`.
+    fn stalled(&mut self, done: u64, limit: Duration) -> bool {
+        if done > self.most {
+            self.most = done;
+            self.since = Instant::now();
+            self.got_further = true;
+        }
+        self.since.elapsed() >= limit
+    }
+}
+
+/// Runs a download until it is done, starting it again each time it stalls; it fails once it has stalled
+/// `STALL_RESTARTS` times in a row without getting any further.
+async fn restarting<F, Fut>(mut attempt: F) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Try>,
+{
+    let mut in_a_row = 0;
+    loop {
+        match attempt().await {
+            Try::Done(done) => return done,
+            Try::Stalled { got_further } => {
+                in_a_row = if got_further { 0 } else { in_a_row + 1 };
+                crate::log_warn!("local", "a download got no further; starting it again ({in_a_row} in a row without progress)");
+                if in_a_row >= STALL_RESTARTS {
+                    return Err(
+                        "The download stopped getting further. Check the internet connection, then download it again: it goes on from where it stopped."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
+}
 
 /// What `splash serve` is given for a model: always on loopback, without vision, offline.
 fn splash_arguments(model: &str, revision: Option<&str>, port: u16) -> Vec<OsString> {
@@ -1620,5 +1755,273 @@ else:
         local.remove("m").await.unwrap();
         until("the server to end", || !alive(pid)).await;
         assert!(!root.join("models/m").exists());
+    }
+
+    /// A download that stalls is started again; one that got further starts its count anew, and one that stalls
+    /// `STALL_RESTARTS` times in a row without getting further fails.
+    #[tokio::test]
+    async fn stalled_downloads_start_again_until_they_give_up() {
+        let tries = |script: Vec<Try>| {
+            let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (left, counted) = (script.clone(), count.clone());
+            let attempt = move || {
+                let next = left.lock().unwrap().pop_front().expect("no more tries");
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move { next }
+            };
+            (attempt, count)
+        };
+        let stalled = |got_further| Try::Stalled { got_further };
+        let (attempt, count) = tries(vec![stalled(false), stalled(true), stalled(false), stalled(false), Try::Done(Ok(()))]);
+        assert_eq!(restarting(attempt).await, Ok(()));
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 5);
+        let (attempt, count) = tries(vec![stalled(false), stalled(false), stalled(false), Try::Done(Ok(()))]);
+        assert!(restarting(attempt).await.unwrap_err().contains("stopped getting further"));
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), STALL_RESTARTS as usize);
+        let (attempt, _) = tries(vec![stalled(true), Try::Done(Err("damaged".into()))]);
+        assert_eq!(restarting(attempt).await, Err("damaged".to_owned()));
+    }
+
+    /// A file whose download hangs part way, as a request the network left hanging does, is fetched again from where
+    /// its part ends, and kept whole. The stand-in source is a pipe that sends a part and then nothing; the whole file
+    /// takes its place while the first try hangs on it.
+    #[tokio::test]
+    async fn a_hanging_file_download_starts_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("m.gguf");
+        let data: Vec<u8> = (0..800).flat_map(|_| 0..=255u8).collect();
+        let whole = dir.path().join("whole");
+        std::fs::write(&whole, &data).unwrap();
+        let fifo = std::ffi::CString::new(source.to_str().unwrap()).unwrap();
+        // SAFETY: makes a named pipe at a path of this test's own folder.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (pipe, part_of) = (source.clone(), data[..50_000].to_vec());
+        let feeder = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+            writer.write_all(&part_of).unwrap();
+            writer.flush().unwrap();
+            std::fs::rename(&whole, &pipe).unwrap();
+            // Held open and silent: the reader waits for more that does not come.
+            std::thread::sleep(Duration::from_secs(8));
+        });
+        let root = dir.path().join("local");
+        let local = Local::with_limits(root.clone(), None, IDLE, Duration::from_millis(1500));
+        let part = root.join("m.gguf.part");
+        std::fs::create_dir_all(&root).unwrap();
+        let size = data.len() as u64;
+        let fetched = tokio::time::timeout(
+            Duration::from_secs(30),
+            local.curl("m", &url(&source), &part, size, |done| Progress { done, total: size, step: Some(LocalStep::Model) }),
+        )
+        .await
+        .expect("a hanging download was not started again");
+        assert_eq!(fetched, Ok(()));
+        assert_eq!(std::fs::read(&part).unwrap(), data);
+        feeder.join().unwrap();
+    }
+
+    /// Splash getting no further is stopped and started again, and goes on from what it fetched; one that never gets
+    /// further fails after `STALL_RESTARTS` tries, with a plain reason, and leaves no installer running.
+    #[tokio::test]
+    async fn a_stalled_splash_install_starts_again() {
+        if !Path::new("/usr/bin/python3").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("local");
+        let engine = root.join("engines/splash-1");
+        script(&engine.join("python/bin/python3"), "#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n");
+        // Each start writes its pid down beside the HOME it runs with, where it is not taken for progress; the first two
+        // of model "slow" fetch a little then hang, the third finishes. Model "stuck" never fetches anything.
+        let launcher = r#"
+import json, os, sys, time
+args = sys.argv[1:]
+port = int(args[args.index('--port') + 1])
+model = args[args.index('--model') + 1]
+home = os.environ['HOME']
+log = os.path.join(os.path.dirname(home), 'starts.log')
+open(log, 'a').write(f'{os.getpid()}\n')
+starts = len(open(log).read().split())
+if model.startswith('org/slow'):
+    hub = os.path.join(home, '.cache/huggingface/hub')
+    os.makedirs(hub, exist_ok=True)
+    open(os.path.join(hub, f'part{starts}'), 'w').write('x' * 1000)
+    if starts >= 3:
+        runtime = os.path.join(home, 'Library/Application Support/Splash/runtime')
+        os.makedirs(runtime, exist_ok=True)
+        json.dump({'pid': os.getpid(), 'phase': 'loading'}, open(os.path.join(runtime, f'serve-{port}.json'), 'w'))
+time.sleep(60)
+"#;
+        script(&engine.join("install/launcher.py"), launcher);
+        std::fs::write(engine.join(READY), b"").unwrap();
+        let entry = |id: &str| Entry {
+            id: id.into(),
+            name: id.to_uppercase(),
+            size: 10_000,
+            memory: 0,
+            context: 4096,
+            output: 1024,
+            source: Source::Splash { model: format!("org/{id}:Q4"), revision: None },
+        };
+        let release = Release { name: "splash-1".into(), url: String::new(), size: 1, sha256: String::new() };
+        let local = Local::with_limits(
+            root.clone(),
+            Some(Catalog { engine: LocalEngine::Splash, release, models: vec![entry("slow"), entry("stuck")] }),
+            IDLE,
+            Duration::from_millis(1500),
+        );
+        let starts = |id: &str| -> Vec<u32> {
+            std::fs::read_to_string(root.join("models").join(id).join("starts.log"))
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(|pid| pid.parse().unwrap())
+                .collect()
+        };
+
+        local.download("slow").unwrap();
+        let mut recorded = false;
+        until("the install", || {
+            recorded |= root.join("models/slow").join(INSTALLER).is_file();
+            state(&local, "slow").state != LocalState::Downloading
+        })
+        .await;
+        let slow = state(&local, "slow");
+        assert_eq!((slow.state, slow.error), (LocalState::Ready, None));
+        assert!(recorded, "the running installer was recorded");
+        assert!(!root.join("models/slow").join(INSTALLER).exists());
+        assert_eq!(starts("slow").len(), 3);
+        assert!(starts("slow").iter().all(|&pid| !alive(pid)));
+
+        local.download("stuck").unwrap();
+        until("the failure", || state(&local, "stuck").state != LocalState::Downloading).await;
+        let stuck = state(&local, "stuck");
+        assert_eq!(stuck.state, LocalState::Failed);
+        assert!(stuck.error.unwrap().contains("stopped getting further"));
+        assert_eq!(starts("stuck").len(), STALL_RESTARTS as usize);
+        until("the installers to end", || starts("stuck").iter().all(|&pid| !alive(pid))).await;
+    }
+
+    /// A cancelled install stops the installer with what it started; one a run of the engine left running is stopped
+    /// by the next, when it runs one of this folder's engines, and only then.
+    #[tokio::test]
+    async fn installers_are_stopped_on_cancel_and_after_a_crash() {
+        if !Path::new("/usr/bin/python3").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("local");
+        let engine = root.join("engines/splash-1");
+        script(&engine.join("python/bin/python3"), "#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n");
+        // It starts a child, as Splash's installer does, and both write their pids down.
+        let launcher = r#"
+import os, subprocess, sys, time
+home = os.environ['HOME']
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+open(os.path.join(home, 'pids'), 'w').write(f'{os.getpid()} {child.pid}')
+time.sleep(60)
+"#;
+        script(&engine.join("install/launcher.py"), launcher);
+        std::fs::write(engine.join(READY), b"").unwrap();
+        let entry = Entry {
+            id: "m".into(),
+            name: "M".into(),
+            size: 10_000,
+            memory: 0,
+            context: 4096,
+            output: 1024,
+            source: Source::Splash { model: "org/m:Q4".into(), revision: None },
+        };
+        let release = Release { name: "splash-1".into(), url: String::new(), size: 1, sha256: String::new() };
+        let catalog = Catalog { engine: LocalEngine::Splash, release, models: vec![entry] };
+        let pids = |file: &Path| -> Vec<u32> { std::fs::read_to_string(file).unwrap_or_default().split_whitespace().map(|pid| pid.parse().unwrap()).collect() };
+
+        // Cancelled: the installer and its child stop.
+        let local = Local::new(root.clone(), Some(catalog.clone()));
+        local.download("m").unwrap();
+        let file = root.join("models/m/home/pids");
+        until("the installer and its child", || pids(&file).len() == 2).await;
+        let started = pids(&file);
+        assert!(root.join("models/m").join(INSTALLER).is_file());
+        local.cancel("m");
+        until("the installer and its child to stop", || started.iter().all(|&pid| !alive(pid))).await;
+        drop(local);
+
+        // Left running by a run that ended without stopping it: the next run stops it, child too, and not a process
+        // that is not one of this folder's engines.
+        std::fs::remove_file(&file).unwrap();
+        let mut left = std::process::Command::new(engine.join("python/bin/python3"));
+        left.arg("-s").arg("-u").arg(engine.join("install/launcher.py")).env("HOME", root.join("models/m/home"));
+        std::os::unix::process::CommandExt::process_group(&mut left, 0);
+        let mut left = left.spawn().unwrap();
+        until("the left installer and its child", || pids(&file).len() == 2).await;
+        let orphaned = pids(&file);
+        std::fs::write(root.join("models/m").join(INSTALLER), json!({"pid": orphaned[0]}).to_string()).unwrap();
+        let mut stranger = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        std::fs::create_dir_all(root.join("models/other")).unwrap();
+        std::fs::write(root.join("models/other").join(INSTALLER), json!({"pid": stranger.id()}).to_string()).unwrap();
+
+        let _next = Local::new(root.clone(), Some(catalog));
+        let _ = left.wait();
+        until("the left installer and its child to stop", || orphaned.iter().all(|&pid| !alive(pid))).await;
+        assert!(alive(stranger.id()), "a process not of this folder's engines is left alone");
+        assert!(!root.join("models/m").join(INSTALLER).exists() && !root.join("models/other").join(INSTALLER).exists());
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+    }
+
+    /// OpenCode is signed in while it lists a model: its own or a local one, ready. Once the last local one is
+    /// removed and it lists none of its own, it is not.
+    #[test]
+    fn opencode_is_signed_in_only_while_it_lists_a_model() {
+        let model =
+            |id: &str, local: bool| Model { id: id.into(), label: id.into(), efforts: Vec::new(), context_window: None, fast: false, default: false, local };
+        let mut opencode = Provider {
+            id: ProviderId::OpenCode,
+            name: "OpenCode".into(),
+            agent: String::new(),
+            cli: "opencode".into(),
+            installed: true,
+            version: None,
+            newer: None,
+            signed_in: false,
+            free_only: false,
+            was_connected: false,
+            models: Vec::new(),
+            install: String::new(),
+            sign_in: String::new(),
+            can_sign_in: false,
+            can_sign_out: false,
+            account: None,
+            plan_link: None,
+            busy: None,
+            link: None,
+            needs_code: false,
+            sign_in_code: None,
+            error: None,
+            limits: Vec::new(),
+            tells_limits: false,
+            goal: None,
+            limited_until: None,
+        };
+        list_ready(&mut opencode, vec![model("umbratic/m", true)]);
+        assert!(opencode.signed_in);
+        list_ready(&mut opencode, Vec::new());
+        assert!(!opencode.signed_in && opencode.models.is_empty());
+
+        opencode.models = vec![model("openai/gpt", false)];
+        opencode.signed_in = true;
+        list_ready(&mut opencode, vec![model("umbratic/m", true)]);
+        list_ready(&mut opencode, Vec::new());
+        assert!(opencode.signed_in);
+        assert_eq!(opencode.models, vec![model("openai/gpt", false)]);
+
+        // Not installed, it is not told it is signed in.
+        opencode.installed = false;
+        opencode.models.clear();
+        opencode.signed_in = false;
+        list_ready(&mut opencode, vec![model("umbratic/m", true)]);
+        assert!(!opencode.signed_in);
     }
 }
