@@ -81,7 +81,7 @@ const SAID: Record<Exclude<StepAct, 'read' | 'edit'>, [string, (count: number) =
 
 /**
  * The line that sums up a stretch of tool steps, in the order each kind of action first comes: "Read app.ts, ran 3
- * commands", "Edited 6 files", "Added task 3 times". A file read or changed again counts once.
+ * commands", "Edited a.ts and b.ts", "Edited 6 files", "Added task 3 times". A file read or changed again counts once.
  */
 export function summary(rows: StepRow[]): string {
   const order: StepAct[] = [];
@@ -105,8 +105,10 @@ export function summary(rows: StepRow[]): string {
     const count = counts.get(act) ?? 0;
     if (act === 'read' || act === 'edit') {
       const verb = act === 'read' ? 'read' : 'edited';
-      const only = count === 1 ? [...(files.get(act) ?? [])][0] : null;
-      return only && !only.startsWith('\0') ? `${verb} ${only}` : count === 1 ? `${verb} a file` : `${verb} ${count} files`;
+      // One file or two are named; more are counted.
+      const named = count <= 2 ? [...(files.get(act) ?? [])] : [];
+      if (named.length && named.every(name => !name.startsWith('\0'))) return `${verb} ${named.join(' and ')}`;
+      return count === 1 ? `${verb} a file` : `${verb} ${count} files`;
     }
     const [once, more] = SAID[act];
     return count === 1 ? once : more(count);

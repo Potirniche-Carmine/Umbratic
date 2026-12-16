@@ -45,7 +45,8 @@ test('a file read or changed again counts once, and several files are counted', 
   assert.equal(line(reads), 'Read 3 files');
   assert.equal(line([tool('edit', 'Editing a.ts', 'src/a.ts'), tool('edit', 'Editing a.ts', 'src/a.ts')]), 'Edited a.ts');
   // One step can change several files; one that names none counts as one.
-  assert.equal(line([tool('edit', 'Editing files', 'src/a.ts\nsrc/b.ts')]), 'Edited 2 files');
+  assert.equal(line([tool('edit', 'Editing files', 'src/a.ts\nsrc/b.ts')]), 'Edited a.ts and b.ts');
+  assert.equal(line([tool('edit', 'Editing files', 'src/a.ts\nsrc/b.ts\nsrc/c.ts')]), 'Edited 3 files');
   assert.equal(line([tool('read', 'Using view_file', '{"AbsolutePath":"x"}')]), 'Read a file');
   // A path the words already end with is not given again.
   assert.equal(line([tool('read', 'Reading a.md')]), 'Read a.md');
