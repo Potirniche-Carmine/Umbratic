@@ -1014,6 +1014,21 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const sendTip = working && tips.alternate ? `${tips.send} · ${tips.alternate} to ${queueMessages ? 'steer' : 'queue'}` : tips.send;
 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
+    {/* The line over the box, as wide as it: the git buttons at its left, what is queued at its right. It keeps its
+        room whether or not anything is on it, so neither the box nor the chat moves as they come and go, and it is
+        inside this view's bounds, where a Mac gives a view its clicks, its hover and its tooltip. */}
+    <View pointerEvents="box-none" style={[styles.over, {width: '100%', maxWidth: preferredWidth}]}>
+      {above}
+      <View pointerEvents="none" style={styles.overSpace} />
+      {queued > 0 ? <View accessibilityLiveRegion="polite" style={styles.queued}>
+        <Icon name="clock" color={colors.secondary} size={13} stroke={1.8} />
+        <Text selectable={false} numberOfLines={1} style={styles.queuedText}>{queued === 1 ? '1 message queued' : `${queued} messages queued`}</Text>
+        {onSendNow ? <Hoverable accessibilityRole="button" accessibilityLabel="Send now" hitSlop={4} onPress={onSendNow}
+          style={({hovered, pressed}) => [styles.sendNow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          {({hovered}) => <Text selectable={false} numberOfLines={1} style={[styles.sendNowText, hovered && {color: colors.text}]}>Send now</Text>}
+        </Hoverable> : null}
+      </View> : null}
+    </View>
     <View ref={box} onLayout={onBoxLayout} style={[styles.box, {width: '100%', maxWidth: preferredWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
       {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>
@@ -1028,16 +1043,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onPreview={setPreviewImageUri} onRemove={() => removeImage(item.id)} />)}
         </View>
       )}
-      {above}
-      {/* Over the box rather than in the chat's flow: it comes and goes without moving either. */}
-      {queued > 0 ? <View pointerEvents="box-none" accessibilityLiveRegion="polite" style={styles.queued}>
-        <Icon name="clock" color={colors.secondary} size={13} stroke={1.8} />
-        <Text selectable={false} numberOfLines={1} style={styles.queuedText}>{queued === 1 ? '1 message queued' : `${queued} messages queued`}</Text>
-        {onSendNow ? <Hoverable accessibilityRole="button" accessibilityLabel="Send now" hitSlop={4} onPress={onSendNow}
-          style={({hovered, pressed}) => [styles.sendNow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-          {({hovered}) => <Text selectable={false} numberOfLines={1} style={[styles.sendNowText, hovered && {color: colors.text}]}>Send now</Text>}
-        </Hoverable> : null}
-      </View> : null}
       <View style={styles.inputRow}>
         <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder={isDirect ? `Message ${leadName}…` : 'Message the lead…'}
           placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
@@ -1124,7 +1129,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 }));
 
 const useStyles = themed(colors => StyleSheet.create({
-  wrap: {paddingTop: 6, paddingBottom: 14, backgroundColor: 'transparent'},
+  wrap: {paddingTop: 2, paddingBottom: 14, backgroundColor: 'transparent'},
+  over: {alignSelf: 'center', height: 32, marginBottom: 6, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6},
+  overSpace: {flex: 1, minWidth: 8},
   box: {alignSelf: 'center', backgroundColor: colors.composer, borderRadius: 16,
     paddingTop: 12, borderWidth: 1, borderColor: colors.inputBorder,
     shadowColor: colors.shadow, shadowOpacity: 0.08, shadowRadius: 10, shadowOffset: {width: 0, height: 3}},
@@ -1144,7 +1151,7 @@ const useStyles = themed(colors => StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 28, marginTop: 10, marginBottom: 8, paddingLeft: 8, paddingRight: 10},
   // + and Access sit together at the left of the foot.
   rowLeft: {flexDirection: 'row', alignItems: 'center', gap: 2},
-  queued: {position: 'absolute', right: 6, top: -30, height: 24, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, borderRadius: 12,
+  queued: {height: 24, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, borderRadius: 12,
     backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   queuedText: {fontSize: 12.5, color: colors.secondary, fontVariant: ['tabular-nums']},
   sendNow: {height: 20, justifyContent: 'center', paddingHorizontal: 7, marginRight: -6, borderRadius: 10},

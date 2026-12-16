@@ -928,7 +928,8 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
 
 const useStyles = themed(colors => StyleSheet.create({
   scroll: {flex: 1},
-  scrollContent: {flexGrow: 1, justifyContent: 'flex-end', paddingTop: 20, paddingBottom: 26},
+  // The message box keeps a line of its own over itself, which is most of the room under the last message.
+  scrollContent: {flexGrow: 1, justifyContent: 'flex-end', paddingTop: 20, paddingBottom: 12},
   column: {width: '100%', maxWidth: CHAT_WIDTH, paddingHorizontal: 28, alignSelf: 'center'},
   earlier: {alignItems: 'center', marginBottom: 20},
   thread: {marginTop: THREAD},

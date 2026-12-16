@@ -10,9 +10,9 @@ import {themed, useTheme} from './theme';
  * the model their words as the person's message. The branch is asked about as the chat opens and each time its model
  * stops; an answer for a chat no longer open is dropped.
  *
- * Placed like the queued-messages line at the right, over the box rather than in the chat's flow, so neither moves as
- * they come and go. The two never show together, so they cannot overlap however narrow the box: that line shows only
- * while the model works, these only while it does not.
+ * They sit at the left of the line the message box keeps over itself, with the queued-messages line at its right. The
+ * two never show together, so they cannot crowd each other however narrow the box: that line shows only while the
+ * model works, these only while it does not.
  */
 export const GitActions = memo(function GitActions({channel, load, onSend}: {
   channel: Channel; load: (channelId: string) => Promise<GitState | null>; onSend: (body: string) => void;
@@ -30,7 +30,7 @@ export const GitActions = memo(function GitActions({channel, load, onSend}: {
   }, [id, folder, worktree, ready, load]);
   const actions = known?.id === id ? gitActions(known.git, channel) : [];
   if (!actions.length) return null;
-  return <View pointerEvents="box-none" style={styles.row}>
+  return <View style={styles.row}>
     {actions.map(action => <Tip key={action.label} text={action.tip}>
       <View style={styles.chip}>
         <Hoverable accessibilityRole="button" accessibilityLabel={action.label} onPress={() => onSend(action.message)}
@@ -43,8 +43,8 @@ export const GitActions = memo(function GitActions({channel, load, onSend}: {
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  row: {position: 'absolute', left: 6, top: -32, flexDirection: 'row', alignItems: 'center', gap: 6},
-  // Header chips' size and hairline, on the raised surface the queued line has: they sit over the chat's text.
+  row: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1},
+  // Header chips' size and hairline, on the raised surface the queued line has.
   chip: {borderRadius: 7, backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   press: {height: 26, justifyContent: 'center', paddingHorizontal: 8, borderRadius: 7},
   label: {fontSize: 12.5, color: colors.secondary},

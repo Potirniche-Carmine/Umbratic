@@ -4,6 +4,7 @@
 
 - **Keep computer awake** in **Settings › General** now keeps the screen on as well, for as long as Umbratic is open, whether or not an agent is working. Before, it only kept the computer from sleeping, and the screen still turned off.
 - OpenCode works as soon as it is installed: its free models can be picked for a team member or a direct message without signing in. To use your own provider's models in OpenCode, click **Add a provider** on OpenCode's row in **Settings › Connections**.
+- **Commit and push**, **Create PR**, **Merge and push** and the line that says how many messages are queued, with **Send now**, sit on a line of their own over the message box, with room between them and the last message. On a Mac they did not light up under the pointer, did not say what they do on hover, and could miss a click.
 
 ## [0.2.2](docs/releases/0.2.2.md)
 
