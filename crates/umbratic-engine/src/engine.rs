@@ -6554,8 +6554,11 @@ mod tests {
         let state = engine.call("channels.git", &json!({"id": dm})).await.unwrap();
         assert_eq!(state, json!({"branch": "feature/x", "base": "main", "dirty": true, "ahead": 1, "unmerged": 1, "remote": true}));
 
-        // Pushed, it has nothing more to push; the default branch still lacks its commit.
+        // Pushed, it has nothing more to push; the default branch still lacks its commit. A checkout an agent keeps
+        // inside the folder is no change to commit.
         std::fs::remove_file(project.join("draft.txt")).unwrap();
+        std::fs::create_dir_all(project.join(".claude/worktrees/agent-1")).unwrap();
+        std::fs::write(project.join(".claude/worktrees/agent-1/notes.txt"), "Notes\n").unwrap();
         git(project.clone(), &["push", "-u", "origin", "feature/x"]).await;
         let state = engine.call("channels.git", &json!({"id": dm})).await.unwrap();
         assert_eq!(state, json!({"branch": "feature/x", "base": "main", "dirty": false, "ahead": 0, "unmerged": 1, "remote": true}));

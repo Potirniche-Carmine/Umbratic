@@ -7,8 +7,9 @@ import {themed, useTheme} from './theme';
 
 /**
  * Commit and push, Create PR and Merge and push, at the left over the message box where they apply: a click sends
- * the model their words as the person's message. The branch is asked about as the chat opens and each time its model
- * stops; an answer for a chat no longer open is dropped.
+ * the model their words as the person's message, once: the buttons go as they are clicked, and come back when the
+ * model has stopped. The branch is asked about as the chat opens and each time its model stops; an answer for a chat
+ * no longer open is dropped.
  *
  * They sit at the left of the line the message box keeps over itself, with the queued-messages line at its right. The
  * two never show together, so they cannot crowd each other however narrow the box: that line shows only while the
@@ -33,7 +34,7 @@ export const GitActions = memo(function GitActions({channel, load, onSend}: {
   return <View style={styles.row}>
     {actions.map(action => <Tip key={action.label} text={action.tip}>
       <View style={styles.chip}>
-        <Hoverable accessibilityRole="button" accessibilityLabel={action.label} onPress={() => onSend(action.message)}
+        <Hoverable accessibilityRole="button" accessibilityLabel={action.label} onPress={() => { setKnown(null); onSend(action.message); }}
           style={({hovered, pressed}) => [styles.press, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
           {({hovered}) => <Text selectable={false} numberOfLines={1} style={[styles.label, hovered && {color: colors.text}]}>{action.label}</Text>}
         </Hoverable>

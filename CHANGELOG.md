@@ -11,6 +11,7 @@
 - Click a model in **Settings › Local models** to choose its **Context length**, 64K unless you change it, and its **KV cache**: **8-bit** unless you change it, **16-bit** for about twice the cache memory, or **4-bit** where the model allows it. What the model needs is counted again as you choose, and the change takes effect at the agent's next turn.
 - On a Mac, a chat that was started on a local model in 0.2.3 goes on in a fresh session that is told its team and task again, because OpenCode now keeps these chats in Umbratic's own folder.
 - **Update available** and **Update ready** now sit at the bottom of the sidebar, above the usage rings, instead of at the top right of the window. Click it to open the update in Settings. While the sidebar is hidden it is not shown.
+- **Commit and push**, **Create PR** and **Merge and push** send their message once: they go away as you click one, and come back when the agent has stopped. Before, each further click sent the message again. **Commit and push** also no longer stays there after everything is committed and pushed just because one of Claude Code's agents keeps a checkout of its own inside the folder.
 - **Settings** no longer has a **Skills** section. The lead still saves skills and follows them, and each coding agent's own **Skills** tab under **Settings › Connections** is unchanged. A skill the lead saved is a file in the `skills` folder of Umbratic's data folder, which **Open folder** in **Settings › About** shows.
 
 ## [0.2.3](docs/releases/0.2.3.md)

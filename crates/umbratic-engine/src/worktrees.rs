@@ -412,7 +412,8 @@ pub async fn git_state(paths: &Paths, dir: &Path, landing_base: Option<String>) 
     }
     let branch = quick(paths, dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await.filter(|branch| !branch.is_empty())?;
     quick(paths, dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
-    let dirty = !quick(paths, dir, &["status", "--porcelain"]).await?.is_empty();
+    // Checkouts that Claude Code's agents keep inside the folder are theirs, not changes of the person's to commit.
+    let dirty = !quick(paths, dir, &["status", "--porcelain", "--", ":/", ":(exclude,top).claude/worktrees"]).await?.is_empty();
     let remote_name = detect_remote_name(paths, dir, Some(&branch)).await.ok()?;
     let ahead = if remote_name.is_some() { count(paths, dir, &["rev-list", "--count", "HEAD", "--not", "--remotes"]).await } else { 0 };
     let base = match landing_base {
