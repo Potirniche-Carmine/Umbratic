@@ -114,6 +114,14 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
     out
 }
 
+/// What an agent with Browser access on is told of it, in its brief.
+pub const BROWSER: &str = "You have Playwright browser tools, under the MCP server `umbratic_browser`: use them to open, click through and screenshot web pages, a local dev server you start yourself among them.";
+
+/// `brief` with the line on the browser tools after it when `browser` is on.
+pub fn with_browser(brief: String, browser: bool) -> String {
+    if browser { format!("{brief}\n\n{BROWSER}") } else { brief }
+}
+
 /// What a lead's session that goes on after its team changed is told, once: its brief named the team as it was.
 /// Empty for any other agent, and for a lead alone with nobody to hand work to.
 pub fn roster(agent: &Agent, team: &[Agent]) -> String {
@@ -710,6 +718,23 @@ mod tests {
         assert_eq!(question_line("Done.\n\n**QUESTION:** Which date?\n1. Monday\n2) Friday\n"), "Which date?");
         assert_eq!(question_line("I read it.\n\n**Should the export be CSV or JSON?**\n\n1. CSV\n2. JSON"), "Should the export be CSV or JSON?");
         assert_eq!(question_line("Which database?\n- **SQLite**\n  One file.\n- **Postgres**\n  Several machines."), "Which database?");
+    }
+
+    #[test]
+    fn briefs_tell_of_the_browser_only_when_it_is_on() {
+        assert!(BROWSER.contains(crate::providers::BROWSER_MCP_NAME));
+        for brief in [
+            direct_brief("/work", "Carmine", &[]),
+            subagent_brief("subagent-1", "/work", false),
+            worker_brief("worker-1", "/work", &[], true, true, "", "Fix it.", &[]),
+            reviewer_brief("/work", &[]),
+            lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], notes: "", open_tasks: &[], recent: "", skills: &[] }),
+        ] {
+            assert!(!brief.contains("umbratic_browser"));
+            let on = with_browser(brief.clone(), true);
+            assert_eq!(on, format!("{brief}\n\n{BROWSER}"));
+            assert_eq!(with_browser(brief.clone(), false), brief);
+        }
     }
 
     #[test]

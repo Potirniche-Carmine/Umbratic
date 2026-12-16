@@ -1179,16 +1179,100 @@ pub struct Did {
 /// manually-configured `playwright` connector.
 pub const BROWSER_MCP_NAME: &str = "umbratic_browser";
 
-/// The command and arguments that start Microsoft's Playwright MCP server in headless isolated mode so parallel
-/// workers do not collide on a shared browser profile or steal desktop focus.
-pub fn playwright_mcp_command() -> (&'static str, &'static [&'static str]) {
-    #[cfg(windows)]
-    {
-        ("cmd", &["/c", "npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated"])
+/// The browser the Playwright MCP server drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Browser {
+    /// Google Chrome, the server's own choice when it is told none.
+    Chrome,
+    /// Microsoft Edge, which Windows ships.
+    Edge,
+    /// Playwright's own Chromium, downloaded to its shared cache.
+    Playwright,
+}
+
+/// Which browser there is, looked for where Playwright looks (`_createChromiumChannel` in playwright-core's
+/// `coreBundle.js`): `os` is `std::env::consts::OS`, `env` reads a variable and `exists` says whether a file is there.
+fn browser_on(os: &str, env: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -> bool) -> Browser {
+    let (chrome, edge) = match os {
+        "macos" => ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        "windows" => ("\\Google\\Chrome\\Application\\chrome.exe", "\\Microsoft\\Edge\\Application\\msedge.exe"),
+        _ => ("/opt/google/chrome/chrome", "/opt/microsoft/msedge/msedge"),
+    };
+    let prefixes: Vec<String> = if os == "windows" {
+        let drive = env("HOMEDRIVE");
+        ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"]
+            .into_iter()
+            .filter_map(&env)
+            .chain(drive.iter().flat_map(|drive| [format!("{drive}\\Program Files"), format!("{drive}\\Program Files (x86)")]))
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    let found = |suffix: &str| prefixes.iter().any(|prefix| exists(&format!("{prefix}{suffix}")));
+    if found(chrome) {
+        Browser::Chrome
+    } else if found(edge) {
+        Browser::Edge
+    } else {
+        Browser::Playwright
     }
-    #[cfg(not(windows))]
-    {
-        ("npx", &["-y", "@playwright/mcp@latest", "--headless", "--isolated"])
+}
+
+/// The browser this computer has for the Playwright MCP server.
+pub fn installed_browser() -> Browser {
+    browser_on(std::env::consts::OS, |name| std::env::var(name).ok(), |path| Path::new(path).is_file())
+}
+
+const PLAYWRIGHT_MCP: &str = "@playwright/mcp@latest";
+
+/// The command and arguments that start Microsoft's Playwright MCP server with `browser`, in headless isolated mode
+/// so parallel workers do not collide on a shared browser profile or steal desktop focus. With Playwright's own
+/// browser it is one shell line that first installs the browser this very version of the server needs, saying
+/// nothing, so only the server speaks on stdout.
+fn browser_command(browser: Browser, windows: bool) -> (String, Vec<String>) {
+    let mut server = vec!["-y", PLAYWRIGHT_MCP, "--headless", "--isolated"];
+    match browser {
+        Browser::Chrome => {}
+        Browser::Edge => server.extend(["--browser", "msedge"]),
+        Browser::Playwright => {
+            server.extend(["--browser", "chromium"]);
+            let server = server.join(" ");
+            return if windows {
+                ("cmd".to_owned(), vec!["/c".to_owned(), format!("npx -y {PLAYWRIGHT_MCP} install-browser chromium <NUL >NUL 2>&1 & npx {server}")])
+            } else {
+                ("sh".to_owned(), vec!["-c".to_owned(), format!("npx -y {PLAYWRIGHT_MCP} install-browser chromium </dev/null >/dev/null 2>&1; exec npx {server}")])
+            };
+        }
+    }
+    let server = server.into_iter().map(str::to_owned);
+    if windows {
+        ("cmd".to_owned(), ["/c", "npx"].map(str::to_owned).into_iter().chain(server).collect())
+    } else {
+        ("npx".to_owned(), server.collect())
+    }
+}
+
+/// The command and arguments that start the Playwright MCP server with the browser this computer has.
+pub fn playwright_mcp_command() -> (String, Vec<String>) {
+    browser_command(installed_browser(), cfg!(windows))
+}
+
+/// Downloads Playwright's own browser ahead of a first browser call when there is no Chrome or Edge, so that call
+/// is not left waiting on the download inside a CLI's MCP start-up time. Fails only into the log.
+pub async fn warm_playwright_browser(paths: &Paths) {
+    if cfg!(test) || installed_browser() != Browser::Playwright {
+        return;
+    }
+    let Some(npx) = paths.find("npx") else {
+        crate::log_warn!("browser", "npx was not found, so Playwright's browser was not installed ahead of use");
+        return;
+    };
+    let install = paths.command(&npx).args(["-y", PLAYWRIGHT_MCP, "install-browser", "chromium"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    match tokio::time::timeout(Duration::from_secs(900), install).await {
+        Ok(Ok(status)) if status.success() => crate::log_info!("browser", "Playwright's browser is installed"),
+        Ok(Ok(status)) => crate::log_warn!("browser", "installing Playwright's browser ended with {status}"),
+        Ok(Err(error)) => crate::log_warn!("browser", "installing Playwright's browser could not start: {error}"),
+        Err(_) => crate::log_warn!("browser", "installing Playwright's browser took too long"),
     }
 }
 
@@ -1561,8 +1645,8 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             }
             if turn.browser {
                 let (command, args) = playwright_mcp_command();
-                let args_toml = args.iter().map(|arg| format!("\"{arg}\"")).collect::<Vec<_>>().join(",");
-                let cmd_override = format!("mcp_servers.{BROWSER_MCP_NAME}.command=\"{command}\"");
+                let args_toml = args.iter().map(|arg| format!("\"{}\"", toml_escape(arg))).collect::<Vec<_>>().join(",");
+                let cmd_override = format!("mcp_servers.{BROWSER_MCP_NAME}.command=\"{}\"", toml_escape(&command));
                 let args_override = format!("mcp_servers.{BROWSER_MCP_NAME}.args=[{args_toml}]");
                 add(&["-c", &cmd_override, "-c", &args_override]);
             }
@@ -3505,7 +3589,7 @@ fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>) -> Result<Option<St
     let mut servers: Vec<(&str, Vec<String>, serde_json::Map<String, Value>)> = Vec::new();
     if turn.browser {
         let (command, args) = playwright_mcp_command();
-        servers.push((BROWSER_MCP_NAME, std::iter::once(command).chain(args.iter().copied()).map(str::to_owned).collect(), serde_json::Map::new()));
+        servers.push((BROWSER_MCP_NAME, std::iter::once(command).chain(args).collect(), serde_json::Map::new()));
     }
     let tools = format!("{UMBRATIC_MCP_NAME}_*");
     if let Some(bridge) = turn.bridge {
@@ -4758,6 +4842,58 @@ mod tests {
     }
 
     #[test]
+    fn browser_is_chosen_by_what_is_installed() {
+        let mac_chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        let mac_edge = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
+        let none = |_: &str| None;
+        let on_mac = |files: &[&str]| browser_on("macos", none, |path| files.contains(&path));
+        assert_eq!(on_mac(&[mac_chrome, mac_edge]), Browser::Chrome);
+        assert_eq!(on_mac(&[mac_edge]), Browser::Edge);
+        assert_eq!(on_mac(&[]), Browser::Playwright);
+        assert_eq!(browser_on("linux", none, |path| path == "/opt/microsoft/msedge/msedge"), Browser::Edge);
+        assert_eq!(browser_on("linux", none, |path| path == "/opt/google/chrome/chrome"), Browser::Chrome);
+
+        let env = |name: &str| match name {
+            "LOCALAPPDATA" => Some("C:\\Users\\a\\AppData\\Local".to_owned()),
+            "PROGRAMFILES" => Some("C:\\Program Files".to_owned()),
+            "PROGRAMFILES(X86)" => Some("C:\\Program Files (x86)".to_owned()),
+            "HOMEDRIVE" => Some("D:".to_owned()),
+            _ => None,
+        };
+        let on_windows = |files: &[&str]| browser_on("windows", env, |path| files.contains(&path));
+        assert_eq!(on_windows(&["C:\\Users\\a\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe"]), Browser::Chrome);
+        assert_eq!(on_windows(&["D:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe"]), Browser::Chrome);
+        assert_eq!(on_windows(&["C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"]), Browser::Edge);
+        assert_eq!(on_windows(&[mac_chrome]), Browser::Playwright);
+    }
+
+    #[test]
+    fn browser_command_for_each_browser() {
+        let line = |browser, windows| {
+            let (command, args) = browser_command(browser, windows);
+            std::iter::once(command).chain(args).collect::<Vec<_>>()
+        };
+        assert_eq!(line(Browser::Chrome, false), ["npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated"]);
+        assert_eq!(line(Browser::Edge, false), ["npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated", "--browser", "msedge"]);
+        assert_eq!(line(Browser::Playwright, false), [
+            "sh",
+            "-c",
+            "npx -y @playwright/mcp@latest install-browser chromium </dev/null >/dev/null 2>&1; exec npx -y @playwright/mcp@latest --headless --isolated --browser chromium"
+        ]);
+        assert_eq!(line(Browser::Chrome, true), ["cmd", "/c", "npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated"]);
+        assert_eq!(line(Browser::Edge, true), ["cmd", "/c", "npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated", "--browser", "msedge"]);
+        assert_eq!(line(Browser::Playwright, true), [
+            "cmd",
+            "/c",
+            "npx -y @playwright/mcp@latest install-browser chromium <NUL >NUL 2>&1 & npx -y @playwright/mcp@latest --headless --isolated --browser chromium"
+        ]);
+        // The shell line is one argument with no quote or backslash, so it goes through JSON, TOML and argv whole.
+        let (_, args) = browser_command(Browser::Playwright, false);
+        assert!(!args[1].contains(['"', '\'', '\\']));
+        assert_eq!(toml_escape(&args[1]), args[1]);
+    }
+
+    #[test]
     fn browser_mcp_arguments_and_config() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = ensure_playwright_mcp_config(dir.path()).unwrap();
@@ -4813,10 +4949,8 @@ mod tests {
         .0;
         let codex_joined = codex.join(" ");
         assert!(codex_joined.contains(&format!("-c mcp_servers.{BROWSER_MCP_NAME}.command=\"{expected_cmd}\"")));
-        assert!(codex_joined.contains(&format!("-c mcp_servers.{BROWSER_MCP_NAME}.args=[")));
-        assert!(codex_joined.contains("@playwright/mcp@latest"));
-        assert!(codex_joined.contains("--headless"));
-        assert!(codex_joined.contains("--isolated"));
+        let args_toml = expected_args.iter().map(|arg| format!("\"{arg}\"")).collect::<Vec<_>>().join(",");
+        assert!(codex.contains(&format!("mcp_servers.{BROWSER_MCP_NAME}.args=[{args_toml}]")));
         assert!(codex_joined.find("mcp_servers.").unwrap() < codex_joined.find("resume t-1").unwrap());
     }
 
@@ -5265,7 +5399,7 @@ mod tests {
             }})
         );
         let (command, args) = playwright_mcp_command();
-        let browser: Vec<&str> = std::iter::once(command).chain(args.iter().copied()).collect();
+        let browser: Vec<String> = std::iter::once(command.clone()).chain(args).collect();
         assert_eq!(servers[BROWSER_MCP_NAME], json!({"type": "local", "command": browser, "environment": {}, "codemode": false}));
         let v1 = config(&lead, true, None).unwrap();
         assert_eq!(v1["permission"], json!({"edit": "deny", "bash": "deny", "task": "deny", format!("{UMBRATIC_MCP_NAME}_*"): "allow"}));

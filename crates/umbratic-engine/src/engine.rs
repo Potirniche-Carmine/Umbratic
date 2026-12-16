@@ -611,8 +611,11 @@ impl Engine {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let paused = engine.clone();
             runtime.spawn(async move {
-                paused.ready().await;
+                let paths = paused.ready().await;
                 paused.wake_paused();
+                if paused.settings().is_ok_and(|settings| ProviderId::ALL.into_iter().any(|id| settings.browser.active_for(id))) {
+                    providers::warm_playwright_browser(paths).await;
+                }
             });
             runtime.spawn(Self::keep_time(Arc::downgrade(&engine)));
         }
@@ -1162,6 +1165,10 @@ impl Engine {
         self.emit("settings", &settings);
         if settings.browser.active_for(ProviderId::Claude) {
             let _ = providers::ensure_playwright_mcp_config(&self.data_dir);
+        }
+        if ProviderId::ALL.into_iter().any(|id| settings.browser.active_for(id) && !prev.browser.active_for(id)) {
+            let engine = self.clone();
+            tokio::spawn(async move { providers::warm_playwright_browser(engine.ready().await).await });
         }
         for id in [ProviderId::Antigravity, ProviderId::Grok] {
             let want = settings.browser.active_for(id);
@@ -3827,6 +3834,9 @@ impl Engine {
         if matches!(agent.provider, ProviderId::Antigravity | ProviderId::Grok) && held(&self.browser_synced).get(&agent.provider).copied().unwrap_or(false) != browser {
             self.sync_browser_provider(agent.provider, browser).await;
         }
+        // A fresh session opens with a worker's or the reviewer's brief: it hears of the browser tools after it.
+        let briefed = session.is_none().then(|| team::with_browser(prompt.to_owned(), browser));
+        let prompt = briefed.as_deref().unwrap_or(prompt);
         let turn = Turn {
             provider: agent.provider,
             model: &agent.model,
@@ -4452,6 +4462,7 @@ impl Engine {
             Some(handoff) => format!("{brief}\n\n{handoff}"),
             None => brief,
         };
+        let brief = team::with_browser(brief, browser);
         let brief = brief.as_str();
         // A channel's lead reads only: its workers write.
         let access = if context.direct { context.access } else { Access::Read };
@@ -5104,6 +5115,7 @@ impl Engine {
         // It works where the agent that started it does: in the folder itself.
         let cwd = &context.team_cwd;
         let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), spec.read_only);
+        let brief = team::with_browser(brief, context.browser.active_for(agent.provider));
         let full_prompt = format!("{brief}\n\n{}", spec.prompt);
         let browser = context.browser.active_for(agent.provider);
         let claude_mcp = if browser && agent.provider == ProviderId::Claude {

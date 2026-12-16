@@ -2216,9 +2216,15 @@ fn browser_add_arguments(id: ProviderId) -> Vec<String> {
         ProviderId::Grok => vec!["mcp".into(), "add".into(), super::BROWSER_MCP_NAME.into(), "--".into()],
         ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => return Vec::new(),
     };
-    out.push(command.to_owned());
-    out.extend(args.iter().map(|arg| (*arg).to_owned()));
+    out.push(command);
+    out.extend(args);
     out
+}
+
+/// The command a registered browser connector shows in the CLI's list when it is the one `add` registers.
+fn browser_target(add: &[String]) -> String {
+    let at = add.iter().position(|arg| arg == "--").map_or(add.len(), |at| at + 1);
+    target(&add[at..].join(" "))
 }
 
 /// Synchronizes Umbratic's managed Playwright MCP connector (`umbratic_browser`) for CLIs that lack per-turn MCP flags
@@ -2233,18 +2239,23 @@ pub async fn sync_browser(id: ProviderId, paths: &Paths, enabled: bool) -> Resul
     let (list, _) = connectors(id, paths, &program).await;
     let existing = list.iter().find(|connector| connector.name == super::BROWSER_MCP_NAME);
     if enabled {
+        let add = browser_add_arguments(id);
         if let Some(connector) = existing {
-            if connector.enabled {
+            // One registered with another command, as before Umbratic chose the browser, is registered again.
+            if connector.target != browser_target(&add) {
+                let said = say(paths, &program, &["mcp", "remove", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+                    .await
+                    .map_err(|why| format!("{} could not update browser access: {why}", facts.name))?;
+                outcome(&said).map_err(|why| format!("{} could not update browser access: {why}", facts.name))?;
+            } else if connector.enabled {
                 return Ok(false);
-            }
-            if say(paths, &program, &["mcp", "enable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
+            } else if say(paths, &program, &["mcp", "enable", super::BROWSER_MCP_NAME], Some(CONNECTORS_TIMEOUT))
                 .await
                 .is_ok_and(|said| outcome(&said).is_ok())
             {
                 return Ok(true);
             }
         }
-        let add = browser_add_arguments(id);
         let args: Vec<&str> = add.iter().map(String::as_str).collect();
         let said = say(paths, &program, &args, Some(CONNECTORS_TIMEOUT))
             .await
@@ -2841,15 +2852,23 @@ mod tests {
 
     #[test]
     fn browser_add_arguments_for_antigravity_and_grok() {
+        let (command, args) = super::super::playwright_mcp_command();
+        let wanted: Vec<String> = std::iter::once(command).chain(args).collect();
         let agy = browser_add_arguments(ProviderId::Antigravity);
         assert_eq!(&agy[..6], ["mcp", "add", "-t", "stdio", super::super::BROWSER_MCP_NAME, "--"]);
-        assert!(agy.iter().any(|arg| arg == "@playwright/mcp@latest"));
-        assert!(agy.iter().any(|arg| arg == "--headless"));
-        assert!(agy.iter().any(|arg| arg == "--isolated"));
+        assert_eq!(agy[6..], wanted);
 
         let grok = browser_add_arguments(ProviderId::Grok);
         assert_eq!(&grok[..4], ["mcp", "add", super::super::BROWSER_MCP_NAME, "--"]);
-        assert!(grok.iter().any(|arg| arg == "@playwright/mcp@latest"));
+        assert_eq!(grok[4..], wanted);
+
+        // What the CLIs list for a registration is its command and arguments joined; an old one differs from it.
+        let listed = |command: &str, args: Value| connectors_in(&json!({"mcpServers": {super::super::BROWSER_MCP_NAME: {"command": command, "args": args}}}))[0].target.clone();
+        assert_eq!(listed(&wanted[0], json!(wanted[1..])), browser_target(&grok));
+        assert_eq!(listed(&wanted[0], json!(wanted[1..])), browser_target(&agy));
+        let (chrome, chrome_args) = super::super::browser_command(super::super::Browser::Chrome, cfg!(windows));
+        let old = listed(&chrome, json!(chrome_args));
+        assert_eq!(old == browser_target(&grok), super::super::installed_browser() == super::super::Browser::Chrome);
 
         assert!(browser_add_arguments(ProviderId::Claude).is_empty());
         assert!(browser_add_arguments(ProviderId::Codex).is_empty());
