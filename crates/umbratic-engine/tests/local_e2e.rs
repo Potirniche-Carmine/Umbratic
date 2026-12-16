@@ -6,6 +6,7 @@
 //! UMBRATIC_E2E_PROJECT  a scratch project folder the turns work in
 //! UMBRATIC_E2E_ENGINE   `splash` or `llama`
 //! UMBRATIC_E2E_STEPS    which of `download,turn,outside,idle,exit` to run, in that order
+//! UMBRATIC_E2E_MODEL    optional: the id of an offered model (`qwen4-35b-a3b`, ...) to run in place of the test one
 //!
 //! Run the test binary with HOME and the XDG folders set to scratch folders, under a sandbox that refuses writes
 //! anywhere else, so that a write outside the scratch folders fails loudly.
@@ -130,7 +131,14 @@ async fn local_e2e() {
     let project = PathBuf::from(std::env::var("UMBRATIC_E2E_PROJECT").expect("UMBRATIC_E2E_PROJECT"));
     let engine = std::env::var("UMBRATIC_E2E_ENGINE").unwrap_or_else(|_| "splash".into());
     let steps = std::env::var("UMBRATIC_E2E_STEPS").unwrap_or_else(|_| "download,turn,outside,idle,exit".into());
-    let (catalog, id) = catalog(&engine);
+    let (mut catalog, mut id) = catalog(&engine);
+    // One of the models Umbratic offers, in place of the test entry.
+    if let Ok(offered) = std::env::var("UMBRATIC_E2E_MODEL") {
+        let models = if engine == "splash" { local::splash_models() } else { local::llama_models() };
+        catalog.models = models.into_iter().filter(|entry| entry.id == offered).collect();
+        assert!(!catalog.models.is_empty(), "no offered model {offered}");
+        id = offered;
+    }
     let idle = Duration::from_secs(20);
     let local = Local::with_idle(root.clone(), Some(catalog), idle);
     local::share(local.clone());
