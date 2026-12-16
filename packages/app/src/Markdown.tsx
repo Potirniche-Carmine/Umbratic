@@ -385,6 +385,9 @@ const Table = memo(function Table({section, marginTop, metrics, press, sectionIn
  * A list, in a View because its lines need one: each item's mark stands in a column of its own, so an item that wraps
  * goes on under its own first word and not under its mark, and the items stand a little apart. A Text alone can do
  * neither, and a reply with lists in it then reads as one block.
+ *
+ * On the Mac a selection goes on from one text into the next (native/macos/UMTextSelection.mm), so the mark can be
+ * selected there: a list copied with what is around it keeps its numbers.
  */
 const List = memo(function List({items, marginTop, style, metrics, press, sectionIndex, styles}: {
   items: ListItem[]; marginTop: number; style: StyleProp<TextStyle>; metrics: Metrics; press: Press; sectionIndex: number; styles: Styles;
@@ -407,7 +410,7 @@ const List = memo(function List({items, marginTop, style, metrics, press, sectio
   items.forEach((item, row) => widest.set(item.depth, Math.max(widest.get(item.depth) ?? 0, marks[row].length)));
   return <View style={[styles.list, {marginTop}]}>
     {items.map((item, row) => <View key={row} style={[styles.listItem, item.depth ? {paddingLeft: item.depth * LEVEL_INDENT} : null]}>
-      <Text selectable={false} style={[text, styles.listMark, {minWidth: Math.ceil((widest.get(item.depth) ?? 1) * size * 0.62)}]}>{marks[row]}</Text>
+      <Text selectable={macos} {...noFocusRing} style={[text, styles.listMark, {minWidth: Math.ceil((widest.get(item.depth) ?? 1) * size * 0.62)}]}>{marks[row]}</Text>
       <Text selectable {...noFocusRing} style={[text, styles.listBody]}>
         {inline(item.text, styles, `${sectionIndex}.${row}.`, press.onMentionPress, press.person, press.onFilePress)}
       </Text>
