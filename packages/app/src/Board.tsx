@@ -8,6 +8,7 @@ import {Pulse, TaskStatusMark} from './Chat';
 import {Logo} from './Connect';
 import {Button, Hoverable} from './controls';
 import {ConfirmDialog} from './Dialog';
+import {folderName} from './dms';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
 import {Icon} from './Icon';
 import {measure, MenuRow, MenuRule, Popover, type Rect} from './Menu';
@@ -33,7 +34,7 @@ function useNow(): number {
 }
 
 const Card = memo(function Card({card, channel, lead, agents, providers, now, paused, onOpen, onOpenTask}: {
-  card: Exclude<BoardCard, {kind: 'automation'}>; channel: Channel; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
+  card: Extract<BoardCard, {kind: 'task' | 'question'}>; channel: Channel; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
   onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -57,6 +58,34 @@ const Card = memo(function Card({card, channel, lead, agents, providers, now, pa
       </Text>
       {card.kind === 'task' ? <TaskStatusMark task={card.task} paused={paused} />
         : <View style={styles.asked}><CircleDot size={7} color={colors.waiting} /><Text selectable={false} style={styles.askedText}>Question</Text></View>}
+      <Text selectable={false} style={styles.time}>{since(card.at, now)}</Text>
+    </View>
+  </Hoverable>;
+});
+
+/** A direct message chat's card: its name, or the line its model asks, over the model and where it works, with whether
+ * it waits on the person or works. A click opens the chat. */
+const ChatCard = memo(function ChatCard({card, providers, now, paused, onOpen}: {
+  card: Extract<BoardCard, {kind: 'chat'}>; providers: Provider[]; now: number; paused?: boolean; onOpen: (channelId: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const {channel} = card;
+  const seat = channel.model;
+  const title = cardTitle(card);
+  const who = seat ? agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers) : 'Direct message';
+  const status = cardStatus(card, now);
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`${title}, ${who}${status ? `, ${status}` : ''}`} onPress={() => onOpen(channel.id)}
+    style={({hovered, pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
+    <Text selectable={false} numberOfLines={2} style={styles.title}>{title}</Text>
+    <View style={styles.line}>
+      <Avatar provider={seat?.provider ?? null} size={18} />
+      <Text selectable={false} numberOfLines={1} style={styles.who}>{who}</Text>
+    </View>
+    <View style={[styles.line, styles.foot]}>
+      <Text selectable={false} numberOfLines={1} style={styles.where}>{channel.folder ? folderName(channel.folder) : 'Direct message'}</Text>
+      {channel.waiting ? <View style={styles.asked}><CircleDot size={7} color={colors.waiting} /><Text selectable={false} style={styles.askedText}>{status}</Text></View>
+        : channel.working ? <View style={styles.asked}><Pulse size={6} paused={paused} /><Text selectable={false} style={styles.stateText}>{status}</Text></View>
+        : status ? <Text selectable={false} numberOfLines={1} style={styles.stateText}>{status}</Text> : null}
       <Text selectable={false} style={styles.time}>{since(card.at, now)}</Text>
     </View>
   </Hoverable>;
@@ -128,6 +157,7 @@ const Lane = memo(function Lane({column, byId, lead, agents, providers, now, pau
       {count ? column.cards.map(card => {
         const channel = byId.get(card.kind === 'task' ? card.task.channelId : card.kind === 'automation' ? card.automation.channelId : card.channel.id);
         if (!channel) return null;
+        if (card.kind === 'chat') return <ChatCard key={card.key} card={card} providers={providers} now={now} paused={paused} onOpen={onOpen} />;
         return card.kind === 'automation'
           ? <AutomationCard key={card.key} automation={card.automation} channel={channel} now={now} onOpen={onOpen} onMenu={onMenu} />
           : <Card key={card.key} card={card} channel={channel} lead={lead} agents={agents} providers={providers} now={now} paused={paused}
@@ -138,8 +168,9 @@ const Lane = memo(function Lane({column, byId, lead, agents, providers, now, pau
 });
 
 /**
- * The Board, at the top of the sidebar: every channel's tasks in columns, what needs the person, what is at work and
- * what is done this week. A card opens its channel, and a task's thread beside it.
+ * The Board, at the top of the sidebar: every channel's tasks and every direct message chat in columns, what needs the
+ * person, what is at work, what is scheduled and what is done this week. A card opens its channel or chat, and a task's
+ * thread beside it. Each lane is as tall as its cards.
  */
 export const Board = memo(function Board({channels, tasksById, automations, agents, providers, paused, onOpen, onOpenTask, onNewChannel, automationActions}: {
   channels: Channel[]; tasksById: Record<string, Task[]>; automations: Automation[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
@@ -165,7 +196,8 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
     setStacked(prev => (prev === next ? prev : next));
   }, []);
 
-  if (!channels.some(channel => channel.kind === 'channel')) {
+  // With no channel yet and nothing on a card, the way to make the first channel. Chats alone still get their lanes.
+  if (!channels.some(channel => channel.kind === 'channel') && !columns.some(column => column.cards.length)) {
     return <View style={[styles.page, styles.empty]}>
       <View style={styles.welcome}>
         <Logo style={styles.logo} />
@@ -210,10 +242,10 @@ const useStyles = themed(colors => StyleSheet.create({
     borderColor: colors.hairline, backgroundColor: colors.panel},
   logo: {width: 34, height: 43, opacity: 0.85},
   button: {height: 34, paddingHorizontal: 16},
-  columns: {flexGrow: 1, width: '100%', flexDirection: 'row', alignItems: 'stretch', gap: LANE_GAP},
-  stacked: {flexGrow: 0, flexDirection: 'column', gap: 14},
-  lane: {flex: 1, minWidth: 0, minHeight: 280, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.hairline, borderRadius: 14},
-  laneStacked: {flex: 0, minHeight: 0},
+  columns: {width: '100%', flexDirection: 'row', alignItems: 'flex-start', gap: LANE_GAP},
+  stacked: {flexDirection: 'column', alignItems: 'stretch', gap: 14},
+  lane: {flex: 1, minWidth: 0, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.hairline, borderRadius: 14},
+  laneStacked: {flex: 0},
   laneHead: {height: 44, flexDirection: 'row', alignItems: 'center', gap: 9, paddingLeft: 16, paddingRight: 12,
     borderBottomWidth: 1, borderColor: colors.hairline},
   laneTitle: {flexShrink: 1, fontSize: 13.5, fontWeight: '600', color: colors.text},
@@ -236,6 +268,7 @@ const useStyles = themed(colors => StyleSheet.create({
   changes: {fontVariant: ['tabular-nums']},
   asked: {flexDirection: 'row', alignItems: 'center', gap: 6},
   askedText: {fontSize: 12.5, color: colors.text},
+  stateText: {fontSize: 12.5, color: colors.muted},
   time: {fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums']},
   automationTitle: {paddingRight: 22},
   more: {position: 'absolute', top: 7, right: 8},

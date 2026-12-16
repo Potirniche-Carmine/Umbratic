@@ -1,5 +1,5 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
-import {Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
@@ -21,6 +21,7 @@ import {since} from './attention';
 import {SUBAGENT, agentModelName, authorModelName, roleLabel} from './team';
 import {Steps, useNote, useSteps, type StepsSource} from './Work';
 import {TITLE_HEIGHT} from './TitleBar';
+import {MESSAGE_PICTURE, Picture, PicturePlaceholder} from './Thumb';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
 export const CHAT_WIDTH = 960;
@@ -118,34 +119,43 @@ function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string
       const isRecommended = recommended(choice.label);
       const taken = answer !== null && label === answer.trim();
       const dim = !open && !taken;
-      return <Hoverable key={index} accessibilityRole="radio" accessibilityLabel={[choice.label, choice.detail].filter(Boolean).join('. ')}
-        accessibilityState={{checked: taken, disabled: !open}} disabled={!open} onPress={() => onChoose?.(label)}
+      const row = (hovered: boolean) => <>
+        <View style={styles.choiceMark}>
+          <CircleFill size={16} fill={taken ? colors.ink : 'transparent'}
+            stroke={taken ? colors.ink : open && hovered ? colors.text : dim ? colors.hairline : colors.faint} strokeWidth={1.5}>
+            {taken ? <Icon name="check" color={colors.onInk} size={10} stroke={2.6} /> : null}
+          </CircleFill>
+        </View>
+        <View style={styles.choiceWords}>
+          <View style={styles.choiceHead}>
+            <Text selectable={false} style={[styles.choiceText, taken && styles.choiceTextTaken, dim && {color: colors.muted}]}>
+              {label}
+            </Text>
+            {isRecommended ? <View style={[styles.choiceBadge, dim && styles.choiceBadgeDim]}>
+              <Text selectable={false} style={[styles.choiceBadgeText, dim && {color: colors.muted}]}>Recommended</Text>
+            </View> : null}
+          </View>
+          {choice.detail ? <Text selectable={false} style={[styles.choiceDetail, dim && {color: colors.faint}]}>{choice.detail}</Text> : null}
+        </View>
+      </>;
+      const accessibilityLabel = [choice.label, choice.detail].filter(Boolean).join('. ');
+      // Choices already answered are plain views: no pointer to follow while the chat scrolls under them.
+      if (!open) {
+        return <View key={index} accessibilityRole="radio" accessibilityLabel={accessibilityLabel} accessibilityState={{checked: taken, disabled: true}}
+          style={[styles.choice, index > 0 && styles.choiceRule, taken && styles.choiceTaken]}>
+          {row(false)}
+        </View>;
+      }
+      return <Hoverable key={index} accessibilityRole="radio" accessibilityLabel={accessibilityLabel}
+        accessibilityState={{checked: taken, disabled: false}} onPress={() => onChoose?.(label)}
         style={({hovered, pressed}) => [
           styles.choice,
           index > 0 && styles.choiceRule,
           taken && styles.choiceTaken,
-          open && hovered && {backgroundColor: colors.fill},
+          hovered && {backgroundColor: colors.fill},
           pressed && {opacity: 0.72},
         ]}>
-        {({hovered}) => <>
-          <View style={styles.choiceMark}>
-            <CircleFill size={16} fill={taken ? colors.ink : 'transparent'}
-              stroke={taken ? colors.ink : open && hovered ? colors.text : dim ? colors.hairline : colors.faint} strokeWidth={1.5}>
-              {taken ? <Icon name="check" color={colors.onInk} size={10} stroke={2.6} /> : null}
-            </CircleFill>
-          </View>
-          <View style={styles.choiceWords}>
-            <View style={styles.choiceHead}>
-              <Text selectable={false} style={[styles.choiceText, taken && styles.choiceTextTaken, dim && {color: colors.muted}]}>
-                {label}
-              </Text>
-              {isRecommended ? <View style={[styles.choiceBadge, dim && styles.choiceBadgeDim]}>
-                <Text selectable={false} style={[styles.choiceBadgeText, dim && {color: colors.muted}]}>Recommended</Text>
-              </View> : null}
-            </View>
-            {choice.detail ? <Text selectable={false} style={[styles.choiceDetail, dim && {color: colors.faint}]}>{choice.detail}</Text> : null}
-          </View>
-        </>}
+        {({hovered}) => row(hovered)}
       </Hoverable>;
     })}
     {open && onChoose ? <OtherChoice onSend={onChoose} /> : null}
@@ -319,13 +329,13 @@ const MessageThumb = memo(function MessageThumb({image, onReadImage, onPreview}:
       onFallback: () => { measure(thumbRef).then(setMenuAnchor); },
     });
   }, [uri, suggestedName, openPreview]);
-  if (!uri) return <View style={styles.thumb} />;
+  if (!uri) return <PicturePlaceholder bounds={MESSAGE_PICTURE} />;
   return <View ref={thumbRef} collapsable={false}>
     <Hoverable accessibilityRole="button" accessibilityLabel="View attached image"
       onPress={event => (isControlClick(event) ? openMenu() : openPreview())}
       {...secondaryProps(openMenu)}
       style={({pressed}) => [styles.thumbPress, pressed && {opacity: 0.8}]}>
-      <Image source={{uri}} style={styles.thumb} resizeMode="cover" />
+      <Picture uri={uri} bounds={MESSAGE_PICTURE} />
     </Hoverable>
     {menuAnchor ? (
       <ImageContextMenu anchor={menuAnchor} uri={uri} suggestedName={suggestedName} onOpen={openPreview} onClose={() => setMenuAnchor(null)} />
@@ -410,9 +420,14 @@ const TaskRows = memo(function TaskRows({tasks, agents, providers, paused, chang
   </View>;
 });
 
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, tasks, agents, providers, paused, changes, onChoose, onOpenAgent, onOpenTask, onOpenFile, onReadImage, onPreviewImage}: {
+/** What became of a message the person wrote while the lead worked, in the run under way. */
+type Receipt = 'Queued' | 'Sent' | 'Read';
+
+/** `mark` sits where Copy does, at the right of the message's first line, and gives way to it on hover: it comes and
+ * goes without moving anything. */
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, mark, tasks, agents, providers, paused, changes, onChoose, onOpenAgent, onOpenTask, onOpenFile, onReadImage, onPreviewImage}: {
   message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
-  tasks?: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions;
+  mark?: Receipt; tasks?: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void;
   onReadImage?: (path: string) => Promise<string>; onPreviewImage?: (preview: ImagePreview) => void;
 }) {
@@ -428,6 +443,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const body = run ? run.prompt : message.body;
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!body && (hovered || keepCopy);
+  const shownMark = mark ? <Text selectable={false} accessibilityLiveRegion="polite" style={styles.mark}>{mark}</Text> : null;
   return <View {...hover} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
     {head && !first ? <View style={[styles.rail, {top: 0, height: above - 3}]} /> : null}
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}
@@ -440,8 +456,8 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         <Text selectable={false} numberOfLines={1} style={styles.header}>
           <Text style={styles.name}>{sender}</Text>
         </Text>
-        {showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} /> : null}
-      </View> : (showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} floating /> : null)}
+        {showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} /> : shownMark}
+      </View> : (showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} floating /> : shownMark && <View style={styles.floatingCopy}>{shownMark}</View>)}
       {message.images?.length ? (
         <View style={[styles.thumbs, !!message.body && styles.thumbsBefore]}>
           {message.images.map((image, index) => <MessageThumb key={`${image.path}-${index}`} image={image} onReadImage={onReadImage} onPreview={onPreviewImage} />)}
@@ -465,16 +481,24 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
  * opens what it is about; its chevron, shown on hover, always keeps its room so the words never reflow. */
 const Line = memo(function Line({text, live, paused, onPress}: {text: string; live?: boolean; paused?: boolean; onPress?: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
-  return <Hoverable accessibilityRole={onPress ? 'button' : 'text'} accessibilityLabel={onPress ? `${text}. Open the details` : text} disabled={!onPress} onPress={onPress}
+  const node = live
+    ? <View style={styles.nodeLive}>
+      <CircleFill size={11} fill={colors.bg}><Pulse paused={paused} /></CircleFill>
+    </View>
+    : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>;
+  // A line that opens nothing is a plain view, with no pointer to follow while the chat scrolls under it.
+  if (!onPress) {
+    return <View accessibilityRole="text" accessibilityLabel={text} style={styles.step}>
+      {node}
+      <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText]}>{text}</Text>
+    </View>;
+  }
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`${text}. Open the details`} onPress={onPress}
     style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
     {({hovered}) => <>
-      {live
-        ? <View style={styles.nodeLive}>
-          <CircleFill size={11} fill={colors.bg}><Pulse paused={paused} /></CircleFill>
-        </View>
-        : <View style={styles.node}><CircleFill size={8} fill={colors.bg} stroke={colors.faint} strokeWidth={1.5} /></View>}
-      <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && !!onPress && {color: colors.text}]}>{text}</Text>
-      {onPress ? <View style={!hovered && styles.unseen}><Icon name="chevronRight" color={colors.muted} size={13} /></View> : null}
+      {node}
+      <Text selectable={false} numberOfLines={1} style={[styles.stepText, live && styles.liveText, hovered && {color: colors.text}]}>{text}</Text>
+      <View style={!hovered && styles.unseen}><Icon name="chevronRight" color={colors.muted} size={13} /></View>
     </>}
   </Hoverable>;
 });
@@ -659,7 +683,7 @@ const NO_TASKS: Task[] = [];
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenSkill, automations, onOpenAutomation, onReadImage}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenSkill, automations, onOpenAutomation, onReadImage, queued, sent, read}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -677,9 +701,19 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   /** The automations there are, for the line saying the lead made one, which opens it. */
   automations?: Automation[];
   onOpenAutomation?: (automation: Automation) => void;
+  /** The person's messages written while the lead works, by id: those that wait for its next turn, those written to
+   * it that it has not read yet, and those it has read. */
+  queued?: string[]; sent?: string[]; read?: string[];
 }) {
   const styles = useStyles();
   const scroll = useRef<ScrollView>(null);
+  const marks = useMemo(() => {
+    const byId = new Map<string, Receipt>();
+    for (const id of read ?? []) byId.set(id, 'Read');
+    for (const id of sent ?? []) byId.set(id, 'Sent');
+    for (const id of queued ?? []) byId.set(id, 'Queued');
+    return byId;
+  }, [queued, sent, read]);
   const atBottom = useRef(true);
   const [preview, setPreview] = useState<ImagePreview | null>(null);
   const closePreview = useCallback(() => setPreview(null), []);
@@ -796,13 +830,16 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
 
   const lastY = useRef(0);
   useEffect(() => { atBottom.current = true; lastY.current = 0; }, [channelId]);
-  // Only scrolling up lets go of the end. The scroll that follows a message arrives after the scroll to the end and
-  // can find the next message already there, a little short of the end it measures by then: that is still the end.
+  // Only scrolling up lets go of the end, and the first step up does, so new work coming in never pulls the person
+  // back down while they start to read up. Moving up while held at the very end is the chat shrinking under it, not
+  // the person. The scroll that follows a message arrives after the scroll to the end and can find the next message
+  // already there, a little short of the end it measures by then: that is still the end.
   const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const {contentOffset, layoutMeasurement, contentSize} = event.nativeEvent;
     const y = contentOffset.y;
-    if (y + layoutMeasurement.height >= contentSize.height - 40) atBottom.current = true;
-    else if (y < lastY.current) atBottom.current = false;
+    const end = contentSize.height - layoutMeasurement.height;
+    if (y < lastY.current && y < end - 2) atBottom.current = false;
+    else if (y >= end - 40) atBottom.current = true;
     lastY.current = y;
   }, []);
   const onContentSizeChange = useCallback(() => {
@@ -850,7 +887,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
             const sender = automationRun(block.message)?.title
               ?? (block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person);
             const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-              userName={userName} sender={sender} asked={block.asked} answer={block.answer} onChoose={block === newest && !working ? onSend : undefined}
+              userName={userName} sender={sender} asked={block.asked} answer={block.answer} mark={marks.get(block.message.id)} onChoose={block === newest && !working ? onSend : undefined}
               tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused} changes={changes}
               onOpenAgent={onOpenAgent} onOpenTask={onOpenTask} onOpenFile={onOpenFile} onReadImage={onReadImage} onPreviewImage={setPreview} />;
             return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
@@ -906,6 +943,8 @@ const useStyles = themed(colors => StyleSheet.create({
   copyBtn: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 22, borderRadius: 6, flexShrink: 0},
   copyBtnText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
   floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
+  // As Copy's words, where Copy shows on hover.
+  mark: {fontSize: 11.5, lineHeight: 22, fontWeight: '500', color: colors.muted, paddingHorizontal: 7, flexShrink: 0},
   // A command the person opened a message with: a mention's colours, on a line of its own over their words.
   // The model that starts here: its name between two hairlines, across the column.
   model: {flexDirection: 'row', alignItems: 'center', gap: 12, maxWidth: TEXT_WIDTH, marginBottom: 20},
@@ -914,10 +953,9 @@ const useStyles = themed(colors => StyleSheet.create({
   modelText: {fontSize: 12.5, lineHeight: 18, color: colors.muted},
   error: {backgroundColor: colors.dangerTint, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 2},
   errorText: {color: colors.danger},
-  thumbs: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
+  thumbs: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 8},
   thumbsBefore: {marginBottom: 8},
   thumbPress: {borderRadius: 8},
-  thumb: {width: 80, height: 80, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
   ask: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text},
   askAfter: {fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.text, marginTop: 14},
   choices: {width: '100%', maxWidth: 620, marginTop: 10, borderRadius: 12, overflow: 'hidden',

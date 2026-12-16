@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::model::{Access, Account, Limit, MessageImage, Model, Provider, ProviderId, StepKind, DEFAULT};
+use crate::model::{Access, Account, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
 
 pub mod extensions;
 
@@ -386,6 +386,7 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         error: None,
         limits: Vec::new(),
         tells_limits: tells_limits(id),
+        goal: goal(id).map(str::to_owned),
         limited_until: None,
     };
     let Some(program) = paths.find(facts.cli) else { return provider };
@@ -811,6 +812,19 @@ pub fn tells_limits(id: ProviderId) -> bool {
     id != ProviderId::OpenCode
 }
 
+/// Whether a CLI takes `Turn::system`: Claude Code adds it with `--append-system-prompt`, Grok Build with `--rules`.
+pub fn takes_system(id: ProviderId) -> bool {
+    matches!(id, ProviderId::Claude | ProviderId::Grok)
+}
+
+/// The command that keeps a CLI working until a condition is met, where it works headless as Umbratic runs the CLI:
+/// Claude Code answers `-p "/goal …"` itself, and Grok Build's headless run waits on its goal until it ends. Both take
+/// it only first in what they read, which `Turn::system` lets a first turn do. Codex sets a goal only from its own
+/// app, Antigravity was not seen to take one headless, and OpenCode has none.
+pub fn goal(id: ProviderId) -> Option<&'static str> {
+    takes_system(id).then_some("/goal")
+}
+
 /// Asks a CLI about the account it is signed in with: who that is and on which plan, and how much of its usage
 /// limits is used. The CLI says it with its own commands and over the protocol it has for programs that embed it,
 /// asking its maker with its own sign-in. Each is None when the CLI cannot say.
@@ -1147,6 +1161,8 @@ pub struct Did {
     pub call: Option<String>,
     /// The `call` that started the CLI's own sub-agent this was done by.
     pub within: Option<String>,
+    /// On a tool: what kind of thing it did.
+    pub act: Option<StepAct>,
 }
 
 /// The MCP server name Umbratic uses for managed Playwright browser access so it never collides with a user's own
@@ -1257,6 +1273,10 @@ pub struct Turn<'a> {
     /// The CLI session to continue, or none to start one.
     pub session: Option<&'a str>,
     pub prompt: &'a str,
+    /// What the agent is told before all else, added to the CLI's own system prompt instead of going before the
+    /// prompt: for a prompt that opens with one of the CLI's commands, which it takes only first. Claude Code and Grok
+    /// Build take it.
+    pub system: Option<&'a str>,
     pub images: &'a [MessageImage],
     /// Whether Playwright browser access is enabled for this turn's CLI.
     pub browser: bool,
@@ -1277,8 +1297,17 @@ pub struct Turn<'a> {
 
 /// What the person writes to a turn while it runs. Claude Code reads it at the next step of its turn, or as a turn
 /// of its own when this one was already ending or waits for a command it left in the background, and says when it has.
+/// The second field is told each time it says so.
 #[derive(Default)]
-pub struct Steering(Mutex<Steered>);
+pub struct Steering(Mutex<Steered>, Option<Box<dyn Fn() + Send + Sync>>);
+
+/// A message of the person's written to a running turn: the id of the message it came from, and what the CLI read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written {
+    pub id: String,
+    pub body: String,
+    pub images: Vec<MessageImage>,
+}
 
 #[derive(Default)]
 struct Steered {
@@ -1289,10 +1318,10 @@ struct Steered {
     /// Whether a command the running CLI left in the background is still at it.
     background: bool,
     /// What was written and the CLI has not said it read, oldest first.
-    unread: VecDeque<(String, Vec<MessageImage>)>,
+    unread: VecDeque<Written>,
     /// What was written to a CLI that ended without reading it.
-    lost: Vec<(String, Vec<MessageImage>)>,
-    /// What the CLI read.
+    lost: Vec<Written>,
+    /// The ids of what the CLI read.
     read: Vec<String>,
     /// How many messages the running CLI said it read. The first is the prompt it was started with.
     heard: usize,
@@ -1304,21 +1333,33 @@ impl Steering {
         provider == ProviderId::Claude
     }
 
+    /// Steering that calls `told` each time the running CLI says it read a message written to it.
+    pub fn told(told: impl Fn() + Send + Sync + 'static) -> Self {
+        Steering(Mutex::default(), Some(Box::new(told)))
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, Steered> {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Writes `said` to the running turn, for what the person wrote in `body`. False when no CLI is reading: the
-    /// message is for the next turn.
-    pub fn write(&self, said: &str, body: &str, images: &[MessageImage]) -> bool {
+    /// Writes `said` to the running turn, for the person's message `id` that the lead reads as `body`. False when no
+    /// CLI is reading: the message is for the next turn.
+    pub fn write(&self, id: &str, said: &str, body: &str, images: &[MessageImage]) -> bool {
         let mut state = self.state();
         let Some(to) = &state.to else { return false };
         let Ok(line) = claude_message(said, images) else { return false };
         if to.send(line).is_err() {
             return false;
         }
-        state.unread.push_back((body.to_owned(), images.to_vec()));
+        state.unread.push_back(Written { id: id.to_owned(), body: body.to_owned(), images: images.to_vec() });
         true
+    }
+
+    /// The ids of what was written to the turn so far: what no CLI has read yet, and what one read, each oldest first.
+    pub fn written(&self) -> (Vec<String>, Vec<String>) {
+        let state = self.state();
+        let unread = state.lost.iter().chain(&state.unread).map(|written| written.id.clone()).collect();
+        (unread, state.read.clone())
     }
 
     /// A CLI starts reading. What one before it never read is not this one's to read.
@@ -1335,14 +1376,17 @@ impl Steering {
     /// Once it has answered with nothing of its own still running it is written to no more: what it was written
     /// too late for that answer it answers next, and then ends. One that waits for a command it left in the
     /// background reads on, and answers what it is written at once.
-    fn hears(&self, event: &Value) -> bool {
+    pub(crate) fn hears(&self, event: &Value) -> bool {
         let mut state = self.state();
         match event["type"].as_str() {
             Some("user") if event["isReplay"] == true => {
                 state.heard += 1;
-                if state.heard > 1 {
-                    if let Some((body, _)) = state.unread.pop_front() {
-                        state.read.push(body);
+                let read = (state.heard > 1).then(|| state.unread.pop_front()).flatten();
+                if let Some(written) = read {
+                    state.read.push(written.id);
+                    drop(state);
+                    if let Some(told) = &self.1 {
+                        told();
                     }
                 }
                 return true;
@@ -1370,8 +1414,8 @@ impl Steering {
         self.state().to = None;
     }
 
-    /// The turn is over. What the person wrote that no CLI read, and what one did read.
-    pub fn end(&self) -> (Vec<(String, Vec<MessageImage>)>, Vec<String>) {
+    /// The turn is over. What the person wrote that no CLI read, and the ids of what one did read.
+    pub fn end(&self) -> (Vec<Written>, Vec<String>) {
         let mut state = self.state();
         state.to = None;
         let mut unread = std::mem::take(&mut state.lost);
@@ -1452,6 +1496,9 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 if let Some(config) = turn.browser_mcp_config.and_then(|path| path.to_str()) {
                     add(&["--mcp-config", config]);
                 }
+            }
+            if let Some(system) = turn.system {
+                add(&["--append-system-prompt", system]);
             }
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
@@ -1611,6 +1658,9 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if let Some(effort) = effort {
                 add(&["--effort", effort]);
             }
+            if let Some(system) = turn.system {
+                add(&["--rules", system]);
+            }
             if let Some(session) = turn.session {
                 add(&["--resume", session]);
             }
@@ -1725,6 +1775,69 @@ struct Progress {
     folder: PathBuf,
     /// Requested model alias or id for this turn, used to match the main seat inside multi-model `modelUsage` maps.
     model: String,
+    /// The agent's to-do list as its session last told it, for what a change to it added, started or completed.
+    tasks: Tasks,
+}
+
+/// An agent's to-do list as its CLI's session has told it so far.
+#[derive(Clone, Default)]
+struct Tasks {
+    /// Each list told whole (Claude Code's `TodoWrite`, Codex's plan, OpenCode's `todowrite`), by the sub-agent call it
+    /// is of ("" for the agent's own): each task's title and where it is.
+    lists: Vec<(String, Vec<(String, Doing)>)>,
+    /// The titles of tasks added one by one (Claude Code's `TaskCreate`), by the number its CLI gave each.
+    titled: Vec<(String, String)>,
+    /// The tasks being added, by the id of the call adding them, until the CLI says the number it gave each.
+    adding: Vec<(String, String)>,
+}
+
+/// Where a task of a to-do list is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doing {
+    Pending,
+    Started,
+    Done,
+}
+
+impl Doing {
+    fn of(status: &str) -> Doing {
+        match status {
+            "in_progress" | "in-progress" | "inProgress" | "active" => Doing::Started,
+            "completed" | "done" | "complete" | "cancelled" => Doing::Done,
+            _ => Doing::Pending,
+        }
+    }
+}
+
+/// The to-do lists of the sessions run lately, by session, so a turn that continues one knows its list.
+static TASK_LISTS: Mutex<VecDeque<(String, Tasks)>> = Mutex::new(VecDeque::new());
+/// How many sessions' to-do lists are kept.
+const TASK_SESSIONS: usize = 64;
+/// How many tasks added one by one keep their title, the newest.
+const TASKS_KEPT: usize = 200;
+
+fn remembered_tasks(session: Option<&str>) -> Tasks {
+    let Some(session) = session else { return Tasks::default() };
+    let kept = TASK_LISTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    kept.iter().find(|(id, _)| id == session).map(|(_, tasks)| tasks.clone()).unwrap_or_default()
+}
+
+fn remember_tasks(session: Option<&str>, tasks: Tasks) {
+    let Some(session) = session else { return };
+    if tasks.lists.is_empty() && tasks.titled.is_empty() {
+        return;
+    }
+    let mut kept = TASK_LISTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    kept.retain(|(id, _)| id != session);
+    kept.push_back((session.to_owned(), tasks));
+    while kept.len() > TASK_SESSIONS {
+        kept.pop_front();
+    }
+}
+
+/// A task's title as a list or a call gives it: its first line, a few words long at most.
+fn task_title(item: &Value) -> Option<String> {
+    ["content", "subject", "text", "title", "step", "description"].iter().find_map(|key| text_of(&item[*key])).map(|title| clip(&title, 80))
 }
 
 /// The most of a command's output that is kept: its end, where the result is.
@@ -1744,32 +1857,32 @@ impl Progress {
             Some((end, _)) => format!("{}…", &trimmed[..end]),
             None => trimmed.to_owned(),
         };
-        self.did.push(Did { kind: StepKind::Text, body, detail: None, call: None, within: None });
+        self.did.push(Did { kind: StepKind::Text, body, detail: None, call: None, within: None, act: None });
     }
 
     /// A tool the agent used: `doing` is the few words shown as it works, `given` the whole of what the tool got, with
-    /// a path in the turn's folder told from the folder.
-    fn used(&mut self, doing: &str, given: Option<String>) {
+    /// a path in the turn's folder told from the folder, and `act` what kind of thing it did.
+    fn used(&mut self, doing: &str, given: Option<String>, act: StepAct) {
         let inside = |line: &str| match Path::new(line).strip_prefix(&self.folder) {
             Ok(inside) if !inside.as_os_str().is_empty() => inside.display().to_string(),
             _ => line.to_owned(),
         };
         let given = given.map(|given| given.lines().map(inside).collect::<Vec<_>>().join("\n"));
-        self.tool(doing, given.as_deref().unwrap_or_default());
+        self.tool(doing, given.as_deref().unwrap_or_default(), act);
     }
 
     /// A command the agent ran, as it was run.
     fn ran(&mut self, doing: &str, command: &str) {
-        self.tool(doing, command);
+        self.tool(doing, command, StepAct::Run);
     }
 
     /// A tool goes in the log with what it was given, unless the words for it already end with that.
-    fn tool(&mut self, doing: &str, given: &str) {
+    fn tool(&mut self, doing: &str, given: &str, act: StepAct) {
         let detail = (!given.is_empty() && !doing.ends_with(given)).then(|| match given.char_indices().nth(DETAIL) {
             Some((end, _)) => format!("{}…", &given[..end]),
             None => given.to_owned(),
         });
-        self.did.push(Did { kind: StepKind::Tool, body: doing.to_owned(), detail, call: None, within: None });
+        self.did.push(Did { kind: StepKind::Tool, body: doing.to_owned(), detail, call: None, within: None, act: Some(act) });
     }
 
     fn printed(&mut self, output: &str) {
@@ -1781,7 +1894,101 @@ impl Progress {
             Some((before, letter)) => format!("…{}", &output[before + letter.len_utf8()..]),
             None => output.to_owned(),
         };
-        self.did.push(Did { kind: StepKind::Output, body, detail: None, call: None, within: None });
+        self.did.push(Did { kind: StepKind::Output, body, detail: None, call: None, within: None, act: None });
+    }
+
+    /// A task the agent added to its to-do list, started or completed, as a line of its own: "Added task Fix the login".
+    fn task(&mut self, act: StepAct, title: &str) {
+        let verb = match act {
+            StepAct::TaskAdded => "Added task",
+            StepAct::TaskStarted => "Started task",
+            _ => "Completed task",
+        };
+        self.did.push(Did { kind: StepKind::Tool, body: format!("{verb} {title}"), detail: None, call: None, within: None, act: Some(act) });
+    }
+
+    /// A to-do list told whole, for the agent or for the sub-agent call `of` ("" for the agent's own): against the list
+    /// as it was last told, the tasks it adds, then those it completes, then those it starts. A list that changes
+    /// nothing goes in no line.
+    fn listed(&mut self, of: &str, list: Vec<(String, Doing)>) {
+        let at = self.tasks.lists.iter().position(|(key, _)| key == of);
+        let before = at.map(|at| std::mem::take(&mut self.tasks.lists[at].1)).unwrap_or_default();
+        let (mut added, mut completed, mut started) = (Vec::new(), Vec::new(), Vec::new());
+        for (title, doing) in &list {
+            let then = before.iter().find(|(was, _)| was == title).map(|(_, doing)| *doing);
+            if then.is_none() {
+                added.push(title.clone());
+            }
+            if then.unwrap_or(Doing::Pending) != *doing {
+                match doing {
+                    Doing::Done => completed.push(title.clone()),
+                    Doing::Started => started.push(title.clone()),
+                    Doing::Pending => {}
+                }
+            }
+        }
+        for (act, titles) in [(StepAct::TaskAdded, added), (StepAct::TaskCompleted, completed), (StepAct::TaskStarted, started)] {
+            for title in titles {
+                self.task(act, &title);
+            }
+        }
+        match at {
+            Some(at) => self.tasks.lists[at].1 = list,
+            None => self.tasks.lists.push((of.to_owned(), list)),
+        }
+    }
+
+    /// One of Claude Code's to-do tools, called as `call` by the agent or by its sub-agent call `of`: the list told
+    /// whole (`TodoWrite`), a task added (`TaskCreate`), or one started or completed (`TaskUpdate`). Anything else a
+    /// change to a task does goes in no line.
+    fn claude_task(&mut self, name: &str, input: &Value, call: &str, of: &str) {
+        match name {
+            "TodoWrite" => {
+                let list = input["todos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| Some((task_title(item)?, Doing::of(item["status"].as_str().unwrap_or_default()))))
+                    .collect();
+                self.listed(of, list);
+            }
+            "TaskCreate" => {
+                if let Some(title) = task_title(input) {
+                    self.task(StepAct::TaskAdded, &title);
+                    if !call.is_empty() {
+                        self.tasks.adding.push((call.to_owned(), title));
+                    }
+                }
+            }
+            _ => {
+                let id = text_of(&input["taskId"]).or_else(|| input["taskId"].as_i64().map(|number| number.to_string())).unwrap_or_default();
+                if let Some(title) = text_of(&input["subject"]).filter(|_| !id.is_empty()) {
+                    self.tasks.titled.retain(|(number, _)| *number != id);
+                    self.tasks.titled.push((id.clone(), clip(&title, 80)));
+                }
+                let act = match input["status"].as_str() {
+                    Some("in_progress") => StepAct::TaskStarted,
+                    Some("completed") => StepAct::TaskCompleted,
+                    _ => return,
+                };
+                let title = self.tasks.titled.iter().find(|(number, _)| *number == id).map(|(_, title)| title.clone());
+                self.task(act, &title.unwrap_or_else(|| format!("#{id}")));
+            }
+        }
+    }
+
+    /// What Claude Code said back to the call that added a task: the number it gave the task, by which later changes
+    /// to it name it.
+    fn task_numbered(&mut self, call: &str, said: &str) {
+        let Some(at) = self.tasks.adding.iter().position(|(id, _)| id == call) else { return };
+        let (_, title) = self.tasks.adding.remove(at);
+        let number: String = said.split("Task #").nth(1).unwrap_or_default().chars().take_while(char::is_ascii_digit).collect();
+        if !number.is_empty() {
+            self.tasks.titled.retain(|(kept, _)| *kept != number);
+            self.tasks.titled.push((number, title));
+            let over = self.tasks.titled.len().saturating_sub(TASKS_KEPT);
+            self.tasks.titled.drain(..over);
+        }
     }
 
     /// What went in the log from `from` on was done by the CLI's own sub-agent that the call `within` started.
@@ -1991,8 +2198,10 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                             if matches!(name, "Bash" | "PowerShell") {
                                 progress.ran(&tool, input["command"].as_str().unwrap_or_default());
                                 progress.commands.extend(block["id"].as_str().map(str::to_owned));
+                            } else if matches!(name, "TodoWrite" | "TaskCreate" | "TaskUpdate") {
+                                progress.claude_task(name, input, block["id"].as_str().unwrap_or_default(), within.as_deref().unwrap_or_default());
                             } else {
-                                progress.used(&tool, claude_given(name, input));
+                                progress.used(&tool, claude_given(name, input), named_act(name).unwrap_or(StepAct::Other));
                                 if matches!(name, "Task" | "Agent") {
                                     if let Some(started) = progress.did.last_mut() {
                                         started.call = text_of(&block["id"]);
@@ -2012,14 +2221,18 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 progress.within(from, within);
                 doing
             }
-            // What its tools gave back. A command's output is kept; a file read or a search is not.
+            // What its tools gave back. A command's output is kept, and the number a task added was given; a file read
+            // or a search is not.
             "user" => {
                 let from = progress.did.len();
                 for block in event["message"]["content"].as_array()? {
-                    if block["type"] == "tool_result" && block["tool_use_id"].as_str().is_some_and(|id| progress.commands.remove(id)) {
-                        let said = &block["content"];
-                        let parts = said.as_array().map(|parts| parts.iter().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n"));
-                        progress.printed(parts.as_deref().or(said.as_str()).unwrap_or_default());
+                    let Some(id) = block["tool_use_id"].as_str().filter(|_| block["type"] == "tool_result") else { continue };
+                    let said = &block["content"];
+                    let parts = || said.as_array().map(|parts| parts.iter().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n"));
+                    if progress.commands.remove(id) {
+                        progress.printed(parts().as_deref().or(said.as_str()).unwrap_or_default());
+                    } else if !progress.tasks.adding.is_empty() {
+                        progress.task_numbered(id, parts().as_deref().or(said.as_str()).unwrap_or_default());
                     }
                 }
                 progress.within(from, text_of(&event["parent_tool_use_id"]));
@@ -2070,7 +2283,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
             // An item is said as it starts and again as it ends: it goes in the log once, when it has ended.
             kind @ ("item.started" | "item.updated" | "item.completed") => {
                 let (item, done) = (&event["item"], kind == "item.completed");
-                let (doing, given) = match item["type"].as_str()? {
+                let (doing, given, act) = match item["type"].as_str()? {
                     "agent_message" => {
                         progress.text = text_of(&item["text"]).or(progress.text.take());
                         if done {
@@ -2079,7 +2292,30 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         return Some("Writing".to_owned());
                     }
                     "reasoning" => return Some("Thinking".to_owned()),
-                    "todo_list" => return Some("Planning".to_owned()),
+                    // Its plan, told whole each time it changes, says only which tasks are done: the one it is on
+                    // is the first that is not, as it works through them in order.
+                    "todo_list" => {
+                        let mut on = false;
+                        let list = item["items"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|task| {
+                                let title = task_title(task)?;
+                                let doing = match task["completed"].as_bool() {
+                                    Some(true) => Doing::Done,
+                                    _ if !on => {
+                                        on = true;
+                                        Doing::Started
+                                    }
+                                    _ => Doing::Pending,
+                                };
+                                Some((title, doing))
+                            })
+                            .collect();
+                        progress.listed("", list);
+                        return Some("Planning".to_owned());
+                    }
                     "command_execution" => {
                         let command = item["command"].as_str().unwrap_or_default();
                         let doing = format!("Running {}", clip(command, 60));
@@ -2091,14 +2327,14 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     }
                     "file_change" => {
                         let paths: Vec<&str> = item["changes"].as_array().into_iter().flatten().filter_map(|change| change["path"].as_str()).collect();
-                        ("Editing files".to_owned(), (!paths.is_empty()).then(|| paths.join("\n")))
+                        ("Editing files".to_owned(), (!paths.is_empty()).then(|| paths.join("\n")), StepAct::Edit)
                     }
-                    "web_search" => ("Searching the web".to_owned(), text_of(&item["query"])),
-                    "mcp_tool_call" => (format!("Using {}", item["tool"].as_str().unwrap_or("a tool")), None),
+                    "web_search" => ("Searching the web".to_owned(), text_of(&item["query"]), StepAct::Web),
+                    "mcp_tool_call" => (format!("Using {}", item["tool"].as_str().unwrap_or("a tool")), None, StepAct::Other),
                     _ => return None,
                 };
                 if done {
-                    progress.used(&doing, given);
+                    progress.used(&doing, given, act);
                 }
                 Some(doing)
             }
@@ -2159,7 +2395,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                                 progress.printed(output);
                             }
                             None => {
-                                progress.used(&doing, given(&info["parameters"]));
+                                progress.used(&doing, given(&info["parameters"]), act_of(step["tool_name"].as_str().unwrap_or_default()));
                                 progress.printed(error);
                             }
                         }
@@ -2247,9 +2483,11 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     if event["kind"] == "execute" {
                         progress.ran(&doing, input["command"].as_str().unwrap_or_default());
                         progress.commands.extend(id.map(str::to_owned));
+                    } else if let Some(list) = todos(input) {
+                        progress.listed("", list);
                     } else {
                         let given = ["path", "file_path", "target_file", "query", "pattern", "url"].iter().find_map(|key| text_of(&input[*key]));
-                        progress.used(&doing, given);
+                        progress.used(&doing, given, grok_act(event));
                     }
                     if let Some((_, pending)) = &mut progress.grok_pending {
                         pending.extend(progress.did.drain(before..));
@@ -2327,8 +2565,10 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         if matches!(name, "shell" | "bash") {
                             progress.ran(&doing, input["command"].as_str().unwrap_or_default());
                             progress.printed(state["output"].as_str().filter(|output| !output.trim().is_empty()).unwrap_or(&failed));
+                        } else if let Some(list) = todos(input).filter(|_| name.starts_with("todo")) {
+                            progress.listed("", list);
                         } else {
-                            progress.used(&doing, opencode_given(name, input));
+                            progress.used(&doing, opencode_given(name, input), named_act(name).unwrap_or(StepAct::Other));
                             progress.printed(&failed);
                         }
                     }
@@ -2352,6 +2592,56 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 _ => None,
             }
         }
+    }
+}
+
+/// A to-do list a tool was given whole, as its `todos`: each task's title and where it is. None for a tool given none.
+fn todos(input: &Value) -> Option<Vec<(String, Doing)>> {
+    let list = input["todos"].as_array()?;
+    Some(list.iter().filter_map(|item| Some((task_title(item)?, Doing::of(item["status"].as_str().unwrap_or_default())))).collect())
+}
+
+/// What kind of thing a tool does, by the name Claude Code or OpenCode gives it. None for any other.
+fn named_act(name: &str) -> Option<StepAct> {
+    Some(match name {
+        "Bash" | "PowerShell" | "bash" | "shell" => StepAct::Run,
+        "Read" | "read" => StepAct::Read,
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit" | "write" | "multiedit" | "patch" | "apply_patch" => StepAct::Edit,
+        "Grep" | "Glob" | "grep" | "glob" | "list" => StepAct::Search,
+        "WebSearch" | "WebFetch" | "websearch" | "webfetch" => StepAct::Web,
+        "Task" | "Agent" | "task" | "subagent" => StepAct::Agent,
+        _ => return None,
+    })
+}
+
+/// What kind of thing a tool of a CLI whose tools have no names known here does, by the words its name is made of.
+fn act_of(name: &str) -> StepAct {
+    let name = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if has(&["web", "fetch", "url", "browse"]) {
+        StepAct::Web
+    } else if has(&["run_command", "terminal", "shell"]) {
+        StepAct::Run
+    } else if has(&["edit", "write", "replace", "patch", "create_file", "delete"]) {
+        StepAct::Edit
+    } else if has(&["read", "view"]) {
+        StepAct::Read
+    } else if has(&["grep", "search", "find", "glob", "list_dir"]) {
+        StepAct::Search
+    } else {
+        StepAct::Other
+    }
+}
+
+/// What kind of thing one of Grok Build's tool calls does, by the kind it says it is.
+fn grok_act(call: &Value) -> StepAct {
+    match call["kind"].as_str().unwrap_or_default() {
+        "execute" => StepAct::Run,
+        "read" => StepAct::Read,
+        "edit" | "delete" | "move" => StepAct::Edit,
+        "search" => StepAct::Search,
+        "fetch" => StepAct::Web,
+        _ => StepAct::Other,
     }
 }
 
@@ -2621,7 +2911,8 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Fast-skips Claude Code `user` lines (often 20–500 KiB file-read `tool_result` JSON) directly on raw bytes before
-/// UTF-8 validation or `serde_json::Value` DOM construction when no Bash/PowerShell command output is pending.
+/// UTF-8 validation or `serde_json::Value` DOM construction when no Bash/PowerShell command output, and no number of
+/// a task just added, is pending.
 /// Handles both `"type":"user"` at the start of the object and at the end (e.g. alphabetically sorted JSON).
 #[inline]
 fn is_skippable_claude_user_bytes(trimmed: &[u8], commands_empty: bool, check_replay: bool) -> bool {
@@ -2718,7 +3009,8 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     };
     let complaints = tokio::spawn(read_stderr_tail(child.stderr.take().expect("stderr is piped")));
 
-    let mut progress = Progress { folder: turn.folder.to_owned(), model: turn.model.to_owned(), ..Progress::default() };
+    let mut progress =
+        Progress { folder: turn.folder.to_owned(), model: turn.model.to_owned(), tasks: remembered_tasks(turn.session), ..Progress::default() };
     let mut reader = BufReader::with_capacity(STDOUT_BUF_BYTES, child.stdout.take().expect("stdout is piped"));
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut pending_did: Vec<Did> = Vec::new();
@@ -2737,7 +3029,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         if trimmed.first() != Some(&b'{') {
             continue;
         }
-        if turn.provider == ProviderId::Claude && is_skippable_claude_user_bytes(trimmed, progress.commands.is_empty(), live.is_some()) {
+        if turn.provider == ProviderId::Claude && is_skippable_claude_user_bytes(trimmed, progress.commands.is_empty() && progress.tasks.adding.is_empty(), live.is_some()) {
             continue;
         }
         let Ok(event) = serde_json::from_slice::<Value>(trimmed) else { continue };
@@ -2781,6 +3073,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         }
     }
     let rest = progress.rest();
+    remember_tasks(progress.session.as_deref().or(turn.session), std::mem::take(&mut progress.tasks));
     if !rest.is_empty() {
         pending_did.extend(rest);
     }
@@ -2835,7 +3128,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
     }
     match provider {
         ProviderId::Claude | ProviderId::Grok => {
-            let turn = Turn { provider, model, effort, fast: false, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, apart: false };
+            let turn = Turn { provider, model, effort, fast: false, access, folder, session: Some(session), prompt: "/compact", images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -2958,7 +3251,7 @@ pub async fn compact(paths: &Paths, provider: ProviderId, model: &str, effort: &
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, apart: false };
+            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, session: Some(session), prompt, images: &[], browser: false, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -3404,6 +3697,168 @@ mod tests {
 
     /// Claude Code's lines are the ones version 2.1.337 writes; the others are the shapes in their makers' documentation
     /// and source.
+    /// The tool steps a stream leaves in the log, as the line that sums them up reads them: body and act.
+    fn acts(provider: ProviderId, progress: &mut Progress, lines: &[Value]) -> Vec<(String, StepAct)> {
+        let mut told = Vec::new();
+        for line in lines {
+            read(provider, line, progress);
+            told.extend(progress.ready());
+        }
+        told.extend(progress.rest());
+        told.into_iter().filter_map(|did| Some((did.body, did.act?))).collect()
+    }
+
+    /// Each tool step says what kind of thing it did, from what its CLI calls the tool.
+    #[test]
+    fn tool_steps_say_what_they_did() {
+        use StepAct::{Agent, Edit, Other, Read, Run, Search, Web};
+        let call = |name: &str, input: Value| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": format!("toolu_{name}"), "name": name, "input": input}]}});
+        let claude = acts(
+            ProviderId::Claude,
+            &mut Progress::default(),
+            &[
+                call("Read", json!({"file_path": "/work/a.ts"})),
+                call("Edit", json!({"file_path": "/work/a.ts"})),
+                call("Bash", json!({"command": "ls", "description": "List the files"})),
+                call("Grep", json!({"pattern": "fn main"})),
+                call("WebFetch", json!({"url": "https://example.com"})),
+                call("Agent", json!({"prompt": "Find the tests."})),
+                call("ToolSearch", json!({"query": "select:Read"})),
+                call("mcp__umbratic_browser__browser_navigate", json!({"url": "https://example.com"})),
+            ],
+        );
+        assert_eq!(claude.iter().map(|(_, act)| *act).collect::<Vec<_>>(), [Read, Edit, Run, Search, Web, Agent, Other, Other]);
+
+        let codex = acts(
+            ProviderId::Codex,
+            &mut Progress::default(),
+            &[
+                json!({"type": "item.completed", "item": {"type": "command_execution", "command": "ls", "aggregated_output": ""}}),
+                json!({"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "/work/a.ts"}, {"path": "/work/b.ts"}]}}),
+                json!({"type": "item.completed", "item": {"type": "web_search", "query": "rust"}}),
+                json!({"type": "item.completed", "item": {"type": "mcp_tool_call", "tool": "lookup"}}),
+            ],
+        );
+        assert_eq!(codex.iter().map(|(_, act)| *act).collect::<Vec<_>>(), [Run, Edit, Web, Other]);
+
+        let tool = |name: &str| json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": name, "state": "DONE", "step_index": name, "tool_info": {"parameters": {}}}});
+        let antigravity = acts(ProviderId::Antigravity, &mut Progress::default(), &[tool("view_file"), tool("replace_file_content"), tool("grep_search"), tool("read_url_content"), tool("codebase_lookup")]);
+        assert_eq!(antigravity.iter().map(|(_, act)| *act).collect::<Vec<_>>(), [Read, Edit, Search, Web, Other]);
+
+        let grok = |kind: &str, id: &str| json!({"type": "tool_call", "kind": kind, "toolCallId": id, "toolName": "t", "rawInput": {"path": "/work/a.ts", "command": "ls"}});
+        let grok = acts(ProviderId::Grok, &mut Progress::default(), &[grok("read", "1"), grok("edit", "2"), grok("execute", "3"), grok("search", "4"), grok("fetch", "5"), grok("think", "6")]);
+        assert_eq!(grok.iter().map(|(_, act)| *act).collect::<Vec<_>>(), [Read, Edit, Run, Search, Web, Other]);
+    }
+
+    /// Claude Code's to-do list reads as the tasks it adds, starts and completes: a list told whole by what changed in
+    /// it since it was last told, in this turn or an earlier one of the session; a task added by itself by its title,
+    /// and a change to it by the title the number it was given stands for.
+    #[test]
+    fn claude_tasks_are_steps() {
+        use StepAct::{TaskAdded, TaskCompleted, TaskStarted};
+        let todo = |todos: Value| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_t", "name": "TodoWrite", "input": {"todos": todos}}]}});
+        let item = |content: &str, status: &str| json!({"content": content, "status": status, "activeForm": content});
+        let mut progress = Progress::default();
+        let first = acts(
+            ProviderId::Claude,
+            &mut progress,
+            &[
+                json!({"type": "system", "subtype": "init", "session_id": "s-tasks"}),
+                todo(json!([item("Read the parser", "in_progress"), item("Write the tests", "pending")])),
+                todo(json!([item("Read the parser", "in_progress"), item("Write the tests", "pending")])),
+                todo(json!([item("Read the parser", "completed"), item("Write the tests", "in_progress"), item("Run them", "pending")])),
+            ],
+        );
+        let step = |act, body: &str| (body.to_owned(), act);
+        assert_eq!(
+            first,
+            [
+                step(TaskAdded, "Added task Read the parser"),
+                step(TaskAdded, "Added task Write the tests"),
+                step(TaskStarted, "Started task Read the parser"),
+                step(TaskAdded, "Added task Run them"),
+                step(TaskCompleted, "Completed task Read the parser"),
+                step(TaskStarted, "Started task Write the tests"),
+            ]
+        );
+        // The next turn of the session goes on from the list as it was left.
+        remember_tasks(progress.session.as_deref(), std::mem::take(&mut progress.tasks));
+        let mut next = Progress { tasks: remembered_tasks(Some("s-tasks")), ..Progress::default() };
+        let second = acts(
+            ProviderId::Claude,
+            &mut next,
+            &[todo(json!([item("Read the parser", "completed"), item("Write the tests", "completed"), item("Run them", "in_progress")]))],
+        );
+        assert_eq!(second, [step(TaskCompleted, "Completed task Write the tests"), step(TaskStarted, "Started task Run them")]);
+
+        let call = |id: &str, name: &str, input: Value| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}});
+        let said = |id: &str, text: &str| json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": text}]}});
+        let one_by_one = acts(
+            ProviderId::Claude,
+            &mut Progress::default(),
+            &[
+                call("toolu_1", "TaskCreate", json!({"subject": "Fix the login", "description": "It fails on a long name.", "activeForm": "Fixing the login"})),
+                said("toolu_1", "Task #4 created successfully: Fix the login"),
+                call("toolu_2", "TaskUpdate", json!({"taskId": "4", "status": "in_progress"})),
+                call("toolu_3", "TaskUpdate", json!({"taskId": "4", "owner": "me"})),
+                call("toolu_4", "TaskUpdate", json!({"taskId": "4", "status": "completed"})),
+                call("toolu_5", "TaskUpdate", json!({"taskId": "9", "status": "completed"})),
+            ],
+        );
+        assert_eq!(
+            one_by_one,
+            [
+                step(TaskAdded, "Added task Fix the login"),
+                step(TaskStarted, "Started task Fix the login"),
+                step(TaskCompleted, "Completed task Fix the login"),
+                step(TaskCompleted, "Completed task #9"),
+            ]
+        );
+    }
+
+    /// Codex's plan says only which of its tasks are done: the one it is on is the first that is not. OpenCode's
+    /// `todowrite` gives its list whole, as Claude Code's `TodoWrite` does.
+    #[test]
+    fn codex_and_opencode_tasks_are_steps() {
+        use StepAct::{TaskAdded, TaskCompleted, TaskStarted};
+        let plan = |kind: &str, items: Value| json!({"type": kind, "item": {"id": "item_0", "type": "todo_list", "items": items}});
+        let codex = acts(
+            ProviderId::Codex,
+            &mut Progress::default(),
+            &[
+                plan("item.started", json!([{"text": "Look at the parser", "completed": false}, {"text": "Fix it", "completed": false}])),
+                plan("item.updated", json!([{"text": "Look at the parser", "completed": true}, {"text": "Fix it", "completed": false}])),
+                plan("item.completed", json!([{"text": "Look at the parser", "completed": true}, {"text": "Fix it", "completed": true}])),
+            ],
+        );
+        let step = |act, body: &str| (body.to_owned(), act);
+        assert_eq!(
+            codex,
+            [
+                step(TaskAdded, "Added task Look at the parser"),
+                step(TaskAdded, "Added task Fix it"),
+                step(TaskStarted, "Started task Look at the parser"),
+                step(TaskCompleted, "Completed task Look at the parser"),
+                step(TaskStarted, "Started task Fix it"),
+                step(TaskCompleted, "Completed task Fix it"),
+            ]
+        );
+
+        let todo = |id: &str, todos: Value| json!({"type": "tool_use", "part": {"tool": "todowrite", "callID": id, "state": {"status": "completed", "input": {"todos": todos}}}});
+        let opencode = acts(
+            ProviderId::OpenCode,
+            &mut Progress::default(),
+            &[
+                todo("c1", json!([{"content": "Read the docs", "status": "in_progress", "priority": "high", "id": "1"}])),
+                todo("c2", json!([{"content": "Read the docs", "status": "completed", "priority": "high", "id": "1"}])),
+            ],
+        );
+        assert_eq!(
+            opencode,
+            [step(TaskAdded, "Added task Read the docs"), step(TaskStarted, "Started task Read the docs"), step(TaskCompleted, "Completed task Read the docs")]
+        );
+    }
+
     #[test]
     fn steps_logged() {
         use StepKind::{Output, Text, Tool};
@@ -4045,6 +4500,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            system: None,
             apart: false,
         };
         let line = |turn: Turn| arguments(&turn).unwrap().0.join(" ");
@@ -4082,6 +4538,18 @@ mod tests {
         );
         let default = Turn { model: DEFAULT, ..turn(ProviderId::Claude, Access::Read, None) };
         assert_eq!(line(default), "-p --output-format stream-json --verbose --permission-prompts none --permission-mode plan");
+        // A command first in a new session: the brief goes to the system prompt.
+        let commanded = |provider| Turn { prompt: "/goal tests pass", system: Some("You are lead."), ..turn(provider, Access::Read, None) };
+        assert_eq!(
+            line(commanded(ProviderId::Claude)),
+            "-p --output-format stream-json --verbose --permission-prompts none --permission-mode plan --model m --append-system-prompt You are lead."
+        );
+        assert_eq!(
+            line(commanded(ProviderId::Grok)),
+            "--single=/goal tests pass --output-format streaming-json --permission-mode plan --sandbox read-only --model m --rules You are lead."
+        );
+        assert!(goal(ProviderId::Claude).is_some() && goal(ProviderId::Grok).is_some());
+        assert!(goal(ProviderId::Codex).is_none() && goal(ProviderId::Antigravity).is_none() && goal(ProviderId::OpenCode).is_none());
         // A lead with teammates runs without Claude Code's own sub-agents, and the other CLIs as they are.
         let leading = |provider| Turn { teammates: true, ..turn(provider, Access::Auto, None) };
         assert_eq!(
@@ -4113,7 +4581,7 @@ mod tests {
     fn written_to_as_it_runs() {
         let steering = Steering::default();
         // No CLI reads yet.
-        assert!(!steering.write("said early", "early", &[]));
+        assert!(!steering.write("early", "said early", "early", &[]));
         let turn = Turn {
             provider: ProviderId::Claude,
             model: "m",
@@ -4129,6 +4597,7 @@ mod tests {
             bridge: None,
             live: Some(&steering),
             teammates: false,
+            system: None,
             apart: false,
         };
         let (arguments, stdin) = arguments(&turn).unwrap();
@@ -4140,8 +4609,8 @@ mod tests {
         assert_eq!(prompt, json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "Do it."}]}}));
 
         let mut written = steering.open();
-        assert!(steering.write("said one", "one", &[]));
-        assert!(steering.write("said two", "two", &[]));
+        assert!(steering.write("one", "said one", "one", &[]));
+        assert!(steering.write("two", "said two", "two", &[]));
         let line: Value = serde_json::from_str(written.try_recv().unwrap().trim()).unwrap();
         assert_eq!(line["message"]["content"], json!([{"type": "text", "text": "said one"}]));
         // The first message it says it read is the prompt it was started with, the next the person's first.
@@ -4149,20 +4618,20 @@ mod tests {
         assert!(steering.hears(&read_one) && steering.hears(&read_one));
         // Once it has answered it is written to no more.
         assert!(!steering.hears(&json!({"type": "result", "result": "Done."})));
-        assert!(!steering.write("said three", "three", &[]));
+        assert!(!steering.write("three", "said three", "three", &[]));
         assert!(written.try_recv().is_ok() && written.try_recv().is_err());
         let (unread, read) = steering.end();
-        assert_eq!(unread.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["two"]);
+        assert_eq!(unread.iter().map(|written| written.body.as_str()).collect::<Vec<_>>(), ["two"]);
         assert_eq!(read, ["one"]);
 
         // A CLI that ended without reading what it was written leaves it unread, whatever the next one reads.
         let _first = steering.open();
-        assert!(steering.write("said four", "four", &[]));
+        assert!(steering.write("four", "said four", "four", &[]));
         let _second = steering.open();
-        assert!(steering.write("said five", "five", &[]));
+        assert!(steering.write("five", "said five", "five", &[]));
         assert!(steering.hears(&read_one) && steering.hears(&read_one));
         let (unread, read) = steering.end();
-        assert_eq!(unread.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["four"]);
+        assert_eq!(unread.iter().map(|written| written.body.as_str()).collect::<Vec<_>>(), ["four"]);
         assert_eq!(read, ["five"]);
 
         // One that answered while a command it left in the background still runs reads on, until that has ended
@@ -4171,18 +4640,18 @@ mod tests {
         let _waiting = steering.open();
         steering.hears(&background(json!([{"task_id": "b1"}])));
         steering.hears(&json!({"type": "result", "result": "It runs."}));
-        assert!(steering.write("said six", "six", &[]));
+        assert!(steering.write("six", "said six", "six", &[]));
         steering.hears(&json!({"type": "assistant"}));
         steering.hears(&background(json!([])));
-        assert!(steering.write("said seven", "seven", &[]));
+        assert!(steering.write("seven", "said seven", "seven", &[]));
         steering.hears(&json!({"type": "result", "result": "It ended."}));
-        assert!(!steering.write("said eight", "eight", &[]));
+        assert!(!steering.write("eight", "said eight", "eight", &[]));
         // One whose command ends after its answer is written to no more: it says so, and ends.
         let _waiting = steering.open();
         steering.hears(&background(json!([{"task_id": "b2"}])));
         steering.hears(&json!({"type": "result", "result": "It runs."}));
         steering.hears(&background(json!([])));
-        assert!(!steering.write("said nine", "nine", &[]));
+        assert!(!steering.write("nine", "said nine", "nine", &[]));
     }
 
     /// Antigravity's sandbox is told where a worktree's repository keeps its history, outside the folder.
@@ -4232,6 +4701,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            system: None,
             apart: false,
         })
         .unwrap()
@@ -4253,6 +4723,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            system: None,
             apart: false,
         })
         .unwrap()
@@ -4303,6 +4774,7 @@ mod tests {
             bridge,
             live: None,
             teammates: false,
+            system: None,
             apart: false,
         })
         .unwrap()
@@ -4326,6 +4798,7 @@ mod tests {
             bridge,
             live: None,
             teammates: false,
+            system: None,
             apart: false,
         })
         .unwrap()
@@ -4364,6 +4837,7 @@ mod tests {
                 bridge,
                 live: None,
                 teammates: true,
+                system: None,
                 apart: false,
             })
             .unwrap()
@@ -4413,6 +4887,7 @@ mod tests {
                 bridge: None,
                 live: None,
                 teammates: false,
+                system: None,
                 apart: false,
             })
             .unwrap()
@@ -4492,6 +4967,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            system: None,
             apart: false,
         };
 
@@ -4642,6 +5118,7 @@ mod tests {
             bridge: None,
             live: None,
             teammates: false,
+            system: None,
             apart: false,
         };
         let line = |turn: &Turn, v1| opencode_arguments(turn, v1).join(" ");

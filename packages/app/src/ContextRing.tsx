@@ -18,10 +18,9 @@ const STROKE = 2;
  * rate, Compact, and New session.
  */
 export const ContextRing = memo(function ContextRing({
-  context, leadName, working, onCompact, onNewSession, onOpenChange,
+  context, working, onCompact, onNewSession, onOpenChange,
 }: {
   context: ContextUsage;
-  leadName: string;
   working: boolean;
   onCompact: () => void;
   onNewSession: () => void;
@@ -78,10 +77,7 @@ export const ContextRing = memo(function ContextRing({
     </View>
     {anchor && <Popover anchor={{...anchor, x: anchor.x + anchor.width - CARD}} width={CARD} offset={8} instant label={title} onClose={() => setAnchor(null)}>
       <View style={styles.card}>
-        <View style={styles.head}>
-          <Text selectable={false} style={styles.title}>{title}</Text>
-          <Text selectable={false} numberOfLines={1} style={styles.agent}>{leadName}</Text>
-        </View>
+        <Text selectable={false} style={styles.title}>{title}</Text>
         <View style={styles.meter}>
           <View style={styles.meterHead}>
             <Text selectable={false} style={styles.tokens}>
@@ -120,9 +116,7 @@ const useStyles = themed(colors => StyleSheet.create({
   gauge: {width: RING, height: RING, alignItems: 'center', justifyContent: 'center'},
   spinCenter: {position: 'absolute', alignItems: 'center', justifyContent: 'center'},
   card: {paddingHorizontal: 14, paddingTop: 4, paddingBottom: 4, gap: 10},
-  head: {flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: 8},
-  title: {fontSize: 13, fontWeight: '600', color: colors.text, flexShrink: 0},
-  agent: {fontSize: 11.5, color: colors.muted, flexShrink: 1, textAlign: 'right'},
+  title: {fontSize: 13, fontWeight: '600', color: colors.text},
   meter: {gap: 5},
   meterHead: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline'},
   tokens: {fontSize: 12.5, color: colors.secondary, fontVariant: ['tabular-nums']},

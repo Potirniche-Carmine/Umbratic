@@ -1,11 +1,12 @@
 // The engine of the website's demo. The interface's `useEngine` takes this in place of `packages/app/src/engine.ts`
 // (`apps/web/build.mjs --demo` swaps it in): the same calls and events, answered in the page from the sample world in
 // `world.ts`, with each run played from a script. Nothing is stored and nothing goes over the network.
-import type {Activity, Agent, Automation, Channel, Events, Extensions, FileView, ImageAttachment, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
+import type {Activity, Agent, Automation, Channel, Events, Extensions, FileView, Found, ImageAttachment, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
   Snapshot, SkillText, Step, Task, Team, TeamSetup, UmbraticSkill} from '../../../../packages/app/src/protocol';
+import {baseName, rank} from '../../../../packages/app/src/lookup';
 import {question} from '../../../../packages/app/src/runs';
 import {beats, followUp, type Beat, type Changes, type Script} from './script';
-import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, PROVIDERS, receipt, SKILLS, type Start, weeklyUpdate} from './world';
+import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, place, PROVIDERS, receipt, SKILLS, type Start, weeklyUpdate} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -60,7 +61,9 @@ type Kept = Omit<Channel, 'context'> & {
   taskTimers: Map<string, ReturnType<typeof setTimeout>[]>;
   /** The tasks the run's lead started in its turn: they hang under what it says as the turn ends. */
   started: string[];
-  timers: ReturnType<typeof setTimeout>[]; run: string | null; queue: {body: string; runId: string}[];
+  timers: ReturnType<typeof setTimeout>[]; run: string | null;
+  /** What waits for the run to end; `id` is the person's message it is. */
+  queue: {body: string; runId: string; id?: string}[];
   /** The script for what the person writes next here, when there is one: the draft's, or the rest of a question's. */
   next: ((body: string) => Script | null) | null;
 };
@@ -148,7 +151,8 @@ export class Engine {
       ? {used: item.messages.length ? 18_400 + item.messages.length * 2_100 : 0, window: 200_000, cached: 0, compacting: false, hasSession: item.messages.length > 0}
       : null;
     return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, model: item.model, worktree: item.worktree,
-      working: item.working, unread: item.unread, waiting: item.waiting, question: item.question, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
+      working: item.working, queued: item.queue.flatMap(waiting => (waiting.id ? [waiting.id] : [])), sent: [], read: [],
+      sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
       notes: item.notes, pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, createdAt: item.createdAt};
   }
 
@@ -168,7 +172,7 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, working: false, unread: 0, waiting: null, question: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], createdAt,
+    const kept: Kept = {...fields, working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
@@ -353,7 +357,7 @@ export class Engine {
       case 'idle': this.doing(kept, beat.handle, false, ''); break;
       case 'step': {
         const step: Step = {id: ++this.stepId, channelId: kept.id, runId: taskId ? `task-${taskId}` : runId, handle: beat.handle, after: kept.seq,
-          kind: beat.did.kind, body: beat.did.body, detail: beat.did.detail ?? null, at, call: beat.did.call ?? null, within: beat.did.within ?? null};
+          kind: beat.did.kind, body: beat.did.body, detail: beat.did.detail ?? null, at, call: beat.did.call ?? null, within: beat.did.within ?? null, act: null};
         kept.steps.push(step);
         this.emit('step', step);
         break;
@@ -493,6 +497,18 @@ export class Engine {
       lines: content.split('\n').length - 1, truncated: false, binary: false, size: content.length};
   }
 
+  /** The demo folder's files and folders that `query` names: those its chats name and those at its top. */
+  private found(kept: Kept, query: string, most: number): Found[] {
+    if (!kept.folder || !query.trim()) return [];
+    const name = kept.folder.split('/').pop() ?? '';
+    const files = new Set([...Object.keys(FILES[name] ?? {}), place(name).code, place(name).tests,
+      ...(DISK[kept.folder] ?? []).filter(entry => !entry.endsWith('/'))]);
+    const folders = new Set((DISK[kept.folder] ?? []).filter(entry => entry.endsWith('/')).map(entry => entry.slice(0, -1)));
+    for (const file of files) for (let cut = file.lastIndexOf('/'); cut > 0; cut = file.lastIndexOf('/', cut - 1)) folders.add(file.slice(0, cut));
+    const listed: Found[] = [...[...files].map(path => ({path, folder: false})), ...[...folders].map(path => ({path, folder: true}))];
+    return rank(query.trim(), listed, item => ({name: baseName(item).replace(/\/$/, ''), more: [item.path]})).slice(0, most);
+  }
+
   /** A new DM chat with a model, named "New chat" until its first message names it. */
   private chat(seat: Seat, folder: string | null, worktree: boolean): Kept {
     return this.add({id: this.id('dm'), kind: 'dm', name: 'New chat', folder, model: seat, worktree});
@@ -533,6 +549,10 @@ export class Engine {
       case 'files.read': {
         const {channelId, path} = params as Methods['files.read']['params'];
         return this.file(this.find(channelId), path);
+      }
+      case 'files.find': {
+        const {channelId, query, most} = params as Methods['files.find']['params'];
+        return this.found(this.find(channelId), query, most);
       }
       case 'skills.read': return '';
       case 'skills.list': return this.skillList();
@@ -760,9 +780,18 @@ export class Engine {
         // A pasted or chosen image stays in the page: its `data:` address is its path, and `images.read` gives it back.
         const pictures = images?.map(image => ({path: image.uri, mediaType: image.mediaType ?? 'image/png'}));
         const message = this.say(kept, runId, 'user', ['lead'], 'message', true, body, null, Date.now(), pictures);
-        if (kept.working) kept.queue.push({body, runId});
+        if (kept.working) { kept.queue.push({body, runId, id: message.id}); this.changed(); }
         else this.start(kept, runId, body);
         return message;
+      }
+      case 'send.now': {
+        // The run under way ends where it is, and the next starts on what waits.
+        const kept = this.find((params as Methods['send.now']['params']).channelId);
+        if (!kept.working || !kept.queue.some(waiting => waiting.id)) return null;
+        kept.timers.forEach(clearTimeout);
+        for (const [handle, activity] of kept.activity) if (activity.working) this.doing(kept, handle, false, '');
+        this.finish(kept);
+        return null;
       }
       case 'stop': {
         const {channelId, taskId} = params as Methods['stop']['params'];

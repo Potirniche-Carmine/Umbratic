@@ -391,3 +391,15 @@ test('a DM agent that answers more than once in a run has each answer where it g
   assert.deepEqual(bodies(stepsBetween(steps, between.from, between.to)), ['step 3', 'step 4']);
   assert.equal(between.ms, 4000);
 });
+
+test('a DM\'s work keeps the same ends when the chat is built again, so work a new message does not touch is not drawn again', () => {
+  const request = message('k', 'user', ['lead'], 'message', true, {at: 1000});
+  const answer = message('k', 'lead', ['user'], 'message', true, {at: 5000});
+  const work = parts => parts.find(part => part.type === 'work');
+  const before = work(dmTurn(groupRuns([request, answer])[0]));
+  const later = message('k', 'lead', ['user'], 'message', true, {at: 9000});
+  const after = work(dmTurn(groupRuns([request, answer, later])[0]));
+  assert.equal(after.from, before.from);
+  assert.equal(after.to, before.to);
+  assert.equal(dmLive(groupRuns([request, answer])[0]).from, after.to);
+});

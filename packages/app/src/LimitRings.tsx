@@ -142,7 +142,7 @@ export const LimitRings = memo(function LimitRings({providers, small, onAsk, onO
 
 const useStyles = themed(colors => StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8},
-  rowSmall: {justifyContent: 'flex-start', gap: 6},
+  rowSmall: {gap: 6},
   ring: {width: SIZE, height: SIZE, borderRadius: SIZE / 2, alignItems: 'center', justifyContent: 'center'},
   markDisconnected: {opacity: 0.8},
   disconnectedBadge: {position: 'absolute', top: -2, right: -2},

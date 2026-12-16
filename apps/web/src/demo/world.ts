@@ -13,7 +13,7 @@ const hours = (count: number) => Math.round(Date.now() / 1000) + count * 3600;
 function provider(id: ProviderId, name: string, agent: string, cli: string, models: Model[], limits: Provider['limits']): Provider {
   return {id, name, agent, cli, installed: true, version: null, newer: null, signedIn: true, wasConnected: true, models, install: '', signIn: '', canSignIn: true,
     canSignOut: true, account: null, planLink: null, busy: null, link: null, needsCode: false, signInCode: null, error: null, limits, tellsLimits: true,
-    limitedUntil: null};
+    goal: id === 'claude' || id === 'grok' ? '/goal' : null, limitedUntil: null};
 }
 
 export const PROVIDERS: Provider[] = [

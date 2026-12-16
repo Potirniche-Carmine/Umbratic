@@ -1,11 +1,12 @@
-import React, {memo, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
+import React, {memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
 import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type StyleProp, type ViewStyle} from 'react-native';
+import {aimsAt, placeSubmenu, type Point, type Side, type Size} from './aim';
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
-import {hoverProps, onWindowBlur, secondaryProps, useCursorOver, useSuspendDragRegion, web} from './host';
+import {hoverProps, onWindowBlur, pointerAt, secondaryProps, useCursorOver, useSuspendDragRegion, web} from './host';
 import {Icon, type IconName} from './Icon';
-import {Portal, useViewport, type Rect} from './Portal';
+import {measure, Portal, useViewport, type Rect} from './Portal';
 
 export {measure, type Rect} from './Portal';
 
@@ -111,6 +112,96 @@ export const MenuRow = memo(function MenuRow({label, icon, selected, danger, rig
 export function MenuRule() {
   const styles = useStyles();
   return <View style={styles.rule} />;
+}
+
+/** How long the pointer stays on a row it crossed on its way to a submenu before that row takes over. */
+const AIM_DELAY = 250;
+
+/** The submenu that is open: whose row it belongs to, and where it is in the top layer. */
+export type OpenSubmenu = {id: string; side: Side; left: number; top: number; size: Size};
+
+/** A row's submenu: the row it opens beside, or null for a row that has none and closes the one open. */
+type SubmenuRow = RefObject<View | null> | null;
+
+/**
+ * The submenu that opens beside a menu's row: pointing at a row, or clicking it, opens that row's submenu level
+ * with it. While the pointer heads for the open submenu across other rows (`aimsAt`), a row it lands on takes over
+ * only if the pointer is still on it a moment later; a click on any row takes over at once. The pointer is sampled
+ * as it enters each row, which is all a desktop host tells. `sizeOf` tells how big a row's submenu is.
+ */
+export function useSubmenuAim(sizeOf: (id: string) => Size) {
+  const viewport = useViewport();
+  const [shown, setShown] = useState<{id: string; row: Rect} | null>(null);
+  const open: OpenSubmenu | null = shown ? {id: shown.id, size: sizeOf(shown.id), ...placeSubmenu(shown.row, sizeOf(shown.id), viewport)} : null;
+  const latest = useRef({open, height: viewport.height});
+  latest.current = {open, height: viewport.height};
+  const [aim] = useState(() => {
+    // The row whose submenu is open or being measured, the row under the pointer, and where the pointer entered a row last.
+    let wanted: string | null = null;
+    let under: string | null = null;
+    let last: Point | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let asked = 0;
+    let live = true;
+    const wait = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+    const close = () => {
+      wait();
+      wanted = null; asked += 1;
+      setShown(null);
+    };
+    const activate = (id: string, row: SubmenuRow) => {
+      wait();
+      if (!row) { if (wanted !== null) close(); return; }
+      if (wanted === id) return;
+      wanted = id;
+      const ask = ++asked;
+      // Only the latest row asked for opens, and nothing once the menu is gone; a row gone meanwhile closes it.
+      measure(row).then(rect => {
+        if (!live || ask !== asked) return;
+        if (rect.width > 0) setShown({id, row: rect});
+        else close();
+      });
+    };
+    const enter = (id: string, row: SubmenuRow, event: unknown) => {
+      const from = last; const to = pointerAt(event, latest.current.height);
+      last = to; under = id;
+      wait();
+      if (wanted === (row ? id : null)) return;
+      // Heading for the open submenu, or no telling where the pointer is: the row waits. Otherwise it takes over now.
+      const target = latest.current.open;
+      const aiming = !!target && (!to || (!!from
+        && aimsAt(from, to, {x: target.left, y: target.top, width: target.size.width, height: target.size.height}, target.side)));
+      if (!aiming) { activate(id, row); return; }
+      timer = setTimeout(() => { timer = null; if (under === id) activate(id, row); }, AIM_DELAY);
+    };
+    return {
+      close,
+      /** What a row's `hoverProps` call: `row` is the view its submenu opens beside, or null when it has none. */
+      pointer: (id: string, row: SubmenuRow) => (over: boolean, event?: unknown) => {
+        if (over) enter(id, row, event);
+        else if (under === id) under = null;
+      },
+      /** A click on a row, which opens its submenu at once whatever the pointer was doing. */
+      press: (id: string, row: SubmenuRow) => { under = id; activate(id, row); },
+      /** The pointer reached the submenu: what it crossed on the way stays shut, and a row it goes back to opens at once. */
+      reached: () => { wait(); last = null; under = null; },
+      mount: () => { live = true; return () => { live = false; wait(); }; },
+    };
+  });
+  useEffect(aim.mount, [aim]);
+  return {open, pointer: aim.pointer, press: aim.press, reached: aim.reached, close: aim.close};
+}
+
+export type SubmenuAim = ReturnType<typeof useSubmenuAim>;
+
+/** The panel of the open submenu, where `useSubmenuAim` put it: it grows in as it first opens, then moves at once from row to row. */
+export function SubmenuPanel({open, label, onReach, children}: {open: OpenSubmenu; label: string; onReach: () => void; children: ReactNode}) {
+  const styles = useStyles();
+  const hover = useMemo(() => hoverProps(over => { if (over) onReach(); }), [onReach]);
+  return <Appear {...hover} origin={open.side === 'right' ? '0% 0%' : '100% 0%'} accessibilityRole="menu" accessibilityLabel={label}
+    style={[styles.panel, {left: open.left, top: open.top, width: open.size.width}]}>
+    {children}
+  </Appear>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({

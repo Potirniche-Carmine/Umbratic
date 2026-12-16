@@ -23,41 +23,38 @@ export function latestDm(channels: Channel[], seat: Pick<Seat, 'provider' | 'mod
   return latest;
 }
 
-const DOT_RANK: Record<Dot, number> = {waiting: 3, unread: 2, working: 1};
-
-/** The dot of a model's row: the most pressing of its chats', yellow before blue before grey. */
+/** The dot of a model's row: that of its most recent chat with one, by when each was last at. */
 export function modelDot(channels: Channel[], seat: Pick<Seat, 'provider' | 'model'>): Dot | null {
   let best: Dot | null = null;
-  let bestRank = 0;
+  let bestAt = -Infinity;
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i];
     if (!chatsWith(channel, seat)) continue;
     const state = dot(channel);
-    if (state) {
-      const rank = DOT_RANK[state];
-      if (rank > bestRank) {
-        best = state;
-        bestRank = rank;
-        if (rank === 3) return best;
-      }
+    if (state && lastAt(channel) > bestAt) {
+      best = state;
+      bestAt = lastAt(channel);
     }
   }
   return best;
 }
 
-/** Single-pass dot summary for every DM model (`provider/model`), avoiding O(D * C) scans in the sidebar. */
+/** `modelDot` for every DM model (`provider/model`) in one pass over the chats. */
 export function modelDots(channels: Channel[]): Map<string, Dot> {
-  const best = new Map<string, Dot>();
+  const best = new Map<string, {state: Dot; at: number}>();
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i];
     if (channel.kind !== 'dm' || !channel.model) continue;
     const state = dot(channel);
     if (!state) continue;
     const key = `${channel.model.provider}/${channel.model.model}`;
+    const at = lastAt(channel);
     const prev = best.get(key);
-    if (!prev || DOT_RANK[state] > DOT_RANK[prev]) best.set(key, state);
+    if (!prev || at > prev.at) best.set(key, {state, at});
   }
-  return best;
+  const dots = new Map<string, Dot>();
+  for (const [key, {state}] of best) dots.set(key, state);
+  return dots;
 }
 
 /** A folder by the last part of its path. */

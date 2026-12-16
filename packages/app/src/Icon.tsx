@@ -10,6 +10,7 @@ import ChevronRightIcon from 'lucide-react-native/icons/chevron-right';
 import CircleAlertIcon from 'lucide-react-native/icons/circle-alert';
 import CircleCheckIcon from 'lucide-react-native/icons/circle-check';
 import ClockIcon from 'lucide-react-native/icons/clock';
+import GoalIcon from 'lucide-react-native/icons/goal';
 import CopyIcon from 'lucide-react-native/icons/copy';
 import UpIcon from 'lucide-react-native/icons/corner-left-up';
 import DownloadIcon from 'lucide-react-native/icons/download';
@@ -115,7 +116,7 @@ const icons = {
   arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, check: CheckIcon,
   chatDots: ChatDotsGlyph, chevronDown: ChevronDownIcon,
   chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
-  copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon,
+  copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, goal: GoalIcon,
   hash: HashIcon, board: BoardIcon, swap: SwapIcon,
   mic: MicIcon, micOff: MicOffIcon,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,

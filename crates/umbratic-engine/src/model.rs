@@ -133,6 +133,9 @@ pub struct Provider {
     pub limits: Vec<Limit>,
     /// Whether the CLI reports its limits to other programs at all.
     pub tells_limits: bool,
+    /// The command that keeps it working until a condition is met, written first in a message: "/goal". None for a CLI
+    /// with none that works the way Umbratic runs it.
+    pub goal: Option<String>,
     /// Until when it is at a usage limit, in milliseconds since 1970: a turn stopped at the limit, or a window of it
     /// reached 100. None while it has room.
     pub limited_until: Option<i64>,
@@ -447,6 +450,16 @@ pub struct Channel {
     /// A DM works in a git worktree of its own instead of in the folder itself. A channel's team always does.
     pub worktree: bool,
     pub working: bool,
+    /// The ids of the person's messages that wait for the lead's next turn, oldest first: written while it worked, and
+    /// not read as it went.
+    pub queued: Vec<String>,
+    /// The ids of the person's messages written to the lead's CLI as it works that it has not read yet.
+    pub sent: Vec<String>,
+    /// The ids of the person's messages written while the lead worked, in the run under way, that it has read.
+    pub read: Vec<String>,
+    /// Whether Send now can hand what is queued to the lead at once: its CLI reads as it works, or its turn under way
+    /// can end early and go on in the same session.
+    pub send_now: bool,
     pub unread: u32,
     /// What the person has to answer before the team goes on. The person writing back clears it.
     pub waiting: Option<Waiting>,
@@ -802,6 +815,32 @@ pub enum StepKind {
     Output,
 }
 
+/// What kind of thing a tool step did, for the line that sums up a stretch of them: "Read 9 files, ran 3 commands".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepAct {
+    /// It read a file.
+    Read,
+    /// It changed a file.
+    Edit,
+    /// It ran a command.
+    Run,
+    /// It searched the folder.
+    Search,
+    /// It searched or read the web.
+    Web,
+    /// It started a sub-agent of its CLI's own.
+    Agent,
+    /// It added a task to its to-do list.
+    TaskAdded,
+    /// It started a task of its to-do list.
+    TaskStarted,
+    /// It completed a task of its to-do list.
+    TaskCompleted,
+    /// Any other tool.
+    Other,
+}
+
 /// One thing an agent did in a turn, as its CLI said it: the detail behind its thread.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -823,6 +862,8 @@ pub struct Step {
     pub call: Option<String>,
     /// On a step a CLI's own sub-agent did: the `call` that started it.
     pub within: Option<String>,
+    /// On a tool step: what kind of thing the tool did.
+    pub act: Option<StepAct>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -863,6 +904,14 @@ pub struct FileView {
     pub truncated: bool,
     pub binary: bool,
     pub size: u64,
+}
+
+/// A file or folder in a channel's folder that `files.find` found, its path relative to the folder.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Found {
+    pub path: String,
+    pub folder: bool,
 }
 
 /// The person, as a message's `from` or `to`.

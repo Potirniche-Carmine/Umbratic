@@ -98,11 +98,11 @@ function EffortMenu({seat, efforts, onPick}: {seat: Seat; efforts: string[]; onP
   </View>;
 }
 
-const DmContextRing = memo(function DmContextRing({channelId, initial, leadName, working, onCompact, onNewSession}: {
-  channelId: string; initial: ContextUsage | null; leadName: string; working: boolean; onCompact: () => void; onNewSession: () => void;
+const DmContextRing = memo(function DmContextRing({channelId, initial, working, onCompact, onNewSession}: {
+  channelId: string; initial: ContextUsage | null; working: boolean; onCompact: () => void; onNewSession: () => void;
 }) {
   const context = useLiveContext(channelId, initial);
-  return context ? <ContextRing context={context} leadName={leadName} working={working} onCompact={onCompact} onNewSession={onNewSession} /> : null;
+  return context ? <ContextRing context={context} working={working} onCompact={onCompact} onNewSession={onNewSession} /> : null;
 });
 
 /**
@@ -144,7 +144,7 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
     {model?.efforts.length ? <EffortMenu seat={seat} efforts={model.efforts} onPick={effort => onEffort({effort})} /> : null}
     {model?.fast ? <Chip icon="zap" label="Fast" role="switch" on={seat.fast} onPress={() => onEffort({fast: !seat.fast})} /> : null}
     <View style={styles.space} />
-    <DmContextRing channelId={channel.id} initial={channel.context ?? null} leadName={name} working={working} onCompact={onCompact} onNewSession={onNewSession} />
+    <DmContextRing channelId={channel.id} initial={channel.context ?? null} working={working} onCompact={onCompact} onNewSession={onNewSession} />
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
     {picker ? <ModelPicker anchor={picker} label="Model" providers={providers} value={seat} onPick={next => { if (next) onPickModel(next); }}
       onClose={() => setPicker(null)} /> : null}

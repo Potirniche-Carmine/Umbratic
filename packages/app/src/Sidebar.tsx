@@ -1,5 +1,5 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
-import {Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {PanResponder, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot} from './Avatar';
 import {dot, outstanding, readable, summary, type Dot} from './attention';
 import {Pulse} from './Chat';
@@ -130,11 +130,11 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   useEffect(() => () => onMenu(false), [onMenu]);
 
   const clampedWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, width));
-  // Drive live drag width through an Animated.Value updated at most once per animation frame so dragging the edge
-  // never re-renders the sidebar or its rows.
-  const widthAnim = useRef(new Animated.Value(clampedWidth)).current;
+  // The width it is drawn at: the one it was given, and while its edge is dragged the pointer's, at most once a frame.
+  const [liveWidth, setLiveWidth] = useState(clampedWidth);
+  const liveRef = useRef(liveWidth);
+  liveRef.current = liveWidth;
   const resizingRef = useRef(false);
-  const currentWidth = useRef(clampedWidth);
   const startWidth = useRef(clampedWidth);
   const pendingWidth = useRef<number | null>(null);
   const dragRaf = useRef<number | null>(null);
@@ -143,11 +143,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   onResizeEndRef.current = onResizeEnd;
 
   useEffect(() => {
-    if (!resizingRef.current) {
-      currentWidth.current = clampedWidth;
-      widthAnim.setValue(clampedWidth);
-    }
-  }, [clampedWidth, widthAnim]);
+    if (!resizingRef.current) setLiveWidth(clampedWidth);
+  }, [clampedWidth]);
 
   const [resizing, setResizing] = useState(false);
   const [gripHovered, setGripHovered] = useState(false);
@@ -162,10 +159,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
     const flushWidth = () => {
       dragRaf.current = null;
       const target = pendingWidth.current;
-      if (target !== null && target !== currentWidth.current) {
-        currentWidth.current = target;
-        widthAnim.setValue(target);
-      }
+      if (target !== null) setLiveWidth(prev => (prev === target ? prev : target));
     };
     const finish = (moved: boolean) => {
       if (dragRaf.current !== null) {
@@ -175,36 +169,32 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       lockDragCursor(null);
       resizingRef.current = false;
       setResizing(false);
+      const dragged = pendingWidth.current ?? startWidth.current;
+      pendingWidth.current = null;
       if (moved) {
         clickedAt.current = 0;
-        const finalWidth = pendingWidth.current ?? currentWidth.current;
-        pendingWidth.current = null;
-        currentWidth.current = finalWidth;
-        widthAnim.setValue(finalWidth);
-        onResizeEndRef.current(finalWidth);
+        setLiveWidth(dragged);
+        onResizeEndRef.current(dragged);
         return;
       }
-      pendingWidth.current = null;
       // A double-click on the edge puts the width back.
       const now = Date.now();
       if (now - clickedAt.current < 400) {
         clickedAt.current = 0;
-        currentWidth.current = SIDEBAR_WIDTH;
-        widthAnim.setValue(SIDEBAR_WIDTH);
+        setLiveWidth(SIDEBAR_WIDTH);
         onResizeEndRef.current(SIDEBAR_WIDTH);
         return;
       }
       clickedAt.current = now;
-      currentWidth.current = startWidth.current;
-      widthAnim.setValue(startWidth.current);
+      setLiveWidth(startWidth.current);
     };
     return PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
-        startWidth.current = currentWidth.current;
-        pendingWidth.current = currentWidth.current;
+        startWidth.current = liveRef.current;
+        pendingWidth.current = liveRef.current;
         resizingRef.current = true;
         setResizing(true);
         lockDragCursor('col-resize');
@@ -213,14 +203,12 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         const next = clamp(startWidth.current + gesture.dx);
         if (next === pendingWidth.current) return;
         pendingWidth.current = next;
-        if (dragRaf.current === null) {
-          dragRaf.current = requestAnimationFrame(flushWidth);
-        }
+        if (dragRaf.current === null) dragRaf.current = requestAnimationFrame(flushWidth);
       },
       onPanResponderRelease: (_, gesture) => finish(Math.abs(gesture.dx) > 2),
       onPanResponderTerminate: (_, gesture) => finish(Math.abs(gesture.dx) > 2),
     });
-  }, [widthAnim]);
+  }, []);
 
   const listed = useMemo(() => channels.filter(item => item.kind === 'channel'), [channels]);
   const current = useMemo(() => (currentId ? channels.find(item => item.id === currentId) ?? null : null), [channels, currentId]);
@@ -234,7 +222,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   const person = userName.trim() || 'You';
   const ringed = useMemo(() => providers.some(hasRing), [providers]);
 
-  return <Animated.View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: widthAnim}]}>
+  return <View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: liveWidth}]}>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
       <Tip text={homeTip}>
         <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} paused={settingsOpen} onPress={onHome} />
@@ -274,7 +262,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       <MenuRule />
       <MenuRow label="Remove…" icon="trash" danger onPress={run(() => onRemove(shown))} />
     </Popover> : null}
-  </Animated.View>;
+  </View>;
 });
 
 const useStyles = themed(colors => StyleSheet.create({
@@ -292,10 +280,11 @@ const useStyles = themed(colors => StyleSheet.create({
   hidden: {opacity: 0},
   more: {position: 'absolute', top: 5, right: 5},
   moreButton: {width: 24, height: 22, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
-  // Under the list: the rings on a row of their own, then the person and Settings. Four rings take 4 × 28 + 3 × 6 =
-  // 130 points, and at the narrowest sidebar (200) the person's name keeps 94 points beside the 32-point gear.
+  // Under the list: the rings on a row of their own, centred across the sidebar, then the person and Settings. Four
+  // rings take 4 × 28 + 3 × 6 = 130 points, and at the narrowest sidebar (200) the person's name keeps 94 points beside
+  // the 32-point gear.
   foot: {gap: 4, paddingHorizontal: 8, paddingTop: 8, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
-  rings: {height: 34, flexDirection: 'row', alignItems: 'center', paddingLeft: 8},
+  rings: {height: 34, justifyContent: 'center'},
   personRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
   person: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10, height: 44, paddingHorizontal: 6, borderRadius: 9},
   personName: {flexShrink: 1, fontSize: 14, fontWeight: '500', color: colors.text},

@@ -7,8 +7,9 @@ const NOW = 100 * DAY;
 const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
 const task = (id, channelId, more = {}) => ({id, channelId, handle: 'worker-1', title: `Task ${id}`, status: 'working', writes: true, request: '',
   author, replies: 1, rootSeq: 0, landing: null, resumesAt: null, createdAt: NOW - 1000, updatedAt: NOW - 1000, ...more});
-const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
-  question: null, repliedAt: null, notes: '', createdAt: 0, ...more});
+const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, queued: 0, unread: 0,
+  waiting: null, question: null, repliedAt: null, notes: '', pausedUntil: null, pausedBy: [], createdAt: 0, ...more});
+const chat = (id, more = {}) => channel(id, {kind: 'dm', model: {provider: 'claude', model: 'opus', effort: 'default', fast: false}, worktree: false, ...more});
 const landing = (more = {}) => ({status: 'merged', filesChanged: 3, insertions: 17, deletions: 2, ...more});
 const ids = columns => columns.map(column => [column.id, column.cards.map(card => card.key)]);
 
@@ -34,14 +35,15 @@ test('the Board puts every channel’s tasks in the column they belong in, newes
     // A task git would not take waits on the person; a lead's question is a card of its own.
     ['needs', ['a/2', 'b/question', 'a/1']],
     ['working', ['b/1', 'a/3']],
-    // Over a week ago drops off; DMs and channels that are gone are left out.
+    ['scheduled', []],
+    // Over a week ago drops off; tasks of DMs and of channels that are gone are left out, and a DM nobody wrote in has no card.
     ['done', ['a/5', 'a/4']],
   ]);
 });
 
 test('Done keeps the newest of the week, at most thirty', () => {
   const tasks = Array.from({length: DONE_MOST + 5}, (_, at) => task(String(at), 'a', {status: 'done', updatedAt: NOW - at * 1000}));
-  const done = boardColumns({a: tasks}, [channel('a')], NOW)[2];
+  const done = boardColumns({a: tasks}, [channel('a')], NOW)[3];
   assert.equal(done.cards.length, DONE_MOST);
   assert.equal(done.cards[0].key, 'a/0');
 });
@@ -73,10 +75,10 @@ test('tasks the Board is sent join those the interface knows', () => {
   assert.equal(known.a[1].status, 'working');
 });
 
-test('automations are Scheduled, after Working, while there are some', () => {
+test('automations are Scheduled, after Working, and the column shows when there are none', () => {
   const automation = (id, channelId, more = {}) => ({id, channelId, title: `Automation ${id}`, prompt: '', schedule: {kind: 'daily', time: '09:00'},
     skills: [], nextRun: NOW + 1000, lastRun: null, paused: false, createdAt: 0, ...more});
-  assert.deepEqual(boardColumns({}, [channel('a')], NOW).map(column => column.id), ['needs', 'working', 'done']);
+  assert.deepEqual(ids(boardColumns({}, [channel('a')], NOW)), [['needs', []], ['working', []], ['scheduled', []], ['done', []]]);
   const columns = boardColumns({}, [channel('a')], NOW, [
     automation('1', 'a', {paused: true, nextRun: NOW + 10}), automation('2', 'a', {nextRun: NOW + 500}), automation('3', 'gone'), automation('4', 'a'),
   ]);
@@ -85,4 +87,44 @@ test('automations are Scheduled, after Working, while there are some', () => {
   assert.equal(cardTitle(columns[2].cards[0]), 'Automation 2');
   assert.equal(cardStatus(columns[2].cards[2], NOW), 'Paused');
   assert.match(cardStatus(columns[2].cards[0], NOW), /^Next: Today /);
+});
+
+test('a DM chat is a card: in Needs you while it waits, Working while it works or is paused, Done once replied this week', () => {
+  const channels = [
+    channel('a', {waiting: 'question', question: 'Which branch?', repliedAt: NOW - 40}),
+    chat('asks', {waiting: 'question', question: 'Keep the old API?', repliedAt: NOW - 30, unread: 1}),
+    chat('broke', {waiting: 'stopped', repliedAt: NOW - 20}),
+    chat('busy', {working: true, createdAt: NOW - 600, repliedAt: NOW - 500}),
+    chat('limit', {pausedUntil: NOW + 30 * 60000, createdAt: NOW - 700}),
+    chat('answered', {repliedAt: NOW - 5, unread: 1}),
+    chat('older', {repliedAt: NOW - DAY}),
+    chat('stale', {repliedAt: NOW - 8 * DAY}),
+    chat('fresh', {createdAt: NOW - 1}),
+  ];
+  const tasksById = {a: [task('1', 'a', {status: 'done', updatedAt: NOW - 10})]};
+  const columns = boardColumns(tasksById, channels, NOW);
+  assert.deepEqual(ids(columns), [
+    ['needs', ['broke/chat', 'asks/chat', 'a/question']],
+    ['working', ['busy/chat', 'limit/chat']],
+    ['scheduled', []],
+    ['done', ['answered/chat', 'a/1', 'older/chat']],
+  ]);
+  const card = key => columns.flatMap(column => column.cards).find(item => item.key === key);
+  assert.equal(cardTitle(card('asks/chat')), 'Keep the old API?');
+  assert.equal(cardStatus(card('asks/chat'), NOW), 'Question');
+  assert.equal(cardTitle(card('broke/chat')), 'broke');
+  assert.equal(cardStatus(card('broke/chat'), NOW), 'Stopped');
+  assert.equal(cardTitle({kind: 'chat', channel: chat('blank', {waiting: 'question'})}), 'blank');
+  assert.equal(cardStatus(card('busy/chat'), NOW), 'Working');
+  assert.match(cardStatus(card('limit/chat'), NOW), /^Paused until /);
+  assert.equal(cardStatus(card('answered/chat'), NOW), '');
+  assert.equal(card('answered/chat').at, NOW - 5);
+});
+
+test('DM chats share Done’s thirty with tasks', () => {
+  const tasks = Array.from({length: DONE_MOST}, (_, at) => task(String(at), 'a', {status: 'done', updatedAt: NOW - (at + 1) * 1000}));
+  const done = boardColumns({a: tasks}, [channel('a'), chat('newest', {repliedAt: NOW})], NOW)[3];
+  assert.equal(done.cards.length, DONE_MOST);
+  assert.equal(done.cards[0].key, 'newest/chat');
+  assert.equal(done.cards[DONE_MOST - 1].key, `a/${DONE_MOST - 2}`);
 });

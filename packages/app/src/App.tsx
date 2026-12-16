@@ -486,6 +486,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     if (channelId) actions.send(body, images, channelId, undefined, options?.queue);
   }, [actions, channelId]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
+  const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
   const folderPath = channel?.folder ?? null;
@@ -514,6 +515,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const leadActions = leadProvider ? extensionsByProvider[leadProvider]?.skills : undefined;
   const extensionsByProviderRef = useRef(extensionsByProvider);
   extensionsByProviderRef.current = extensionsByProvider;
+  // The lead CLI's goal command, where it has one that works as Umbratic runs it.
+  const leadGoal = leadProvider ? snapshot?.providers.find(item => item.id === leadProvider)?.goal ?? null : null;
+  // `@` finds files only in a folder of the person's: a chat without one works in a scratch folder.
+  const onFindFiles = useMemo(
+    () => (channelId && folderPath ? (query: string) => actions.findFiles(channelId, query, 8) : undefined),
+    [channelId, folderPath, actions],
+  );
   const onEnsureLeadActions = useCallback(() => {
     if (leadProvider && !extensionsByProviderRef.current[leadProvider]) actions.extensions(leadProvider).catch(() => undefined);
   }, [leadProvider, actions]);
@@ -616,7 +624,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
           landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={!!settingsAt} loading={loading}
           steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile} onOpenSkill={openSkill}
-          automations={automations} onOpenAutomation={setEditingAutomation} onReadImage={actions.readImage} />
+          automations={automations} onOpenAutomation={setEditingAutomation} onReadImage={actions.readImage}
+          queued={channel.queued} sent={channel.sent} read={channel.read} />
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
           <Text accessibilityRole="alert" style={styles.error} onPress={error ? actions.dismissError : actions.dismissTeamError}>{shownError}</Text>
@@ -625,9 +634,10 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           sendWithEnter={settings.sendWithEnter} queueMessages={settings.queueMessages} autoFocus={!held && !settingsAt}
           savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
           tips={composerTips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={onEnsureLeadActions}
-          connectors={leadProvider ? extensionsByProvider[leadProvider]?.connectors : undefined}
+          connectors={leadProvider ? extensionsByProvider[leadProvider]?.connectors : undefined} goal={leadGoal} onFindFiles={onFindFiles}
           access={snapshot.team.access} onAccess={onAccess}
           onSend={send} onStop={stop} onHeld={setComposerHeld}
+          queued={channel.queued.length} onSendNow={channel.sendNow ? sendNow : undefined}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}

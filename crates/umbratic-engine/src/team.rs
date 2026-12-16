@@ -239,6 +239,19 @@ pub fn named_task(id: &str, title: &str) -> String {
     format!("task {id} '{title}'")
 }
 
+/// Whether what the person wrote opens with a command of the lead's CLI, as `/goal …` or a skill's `/name …`: a first
+/// word of a slash and a name, which is not a path (`/tmp/x`). Such a message reaches the CLI as written, first.
+pub fn is_command(text: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix('/') else { return false };
+    let word = rest.split(char::is_whitespace).next().unwrap_or_default();
+    word.chars().next().is_some_and(|letter| letter.is_ascii_alphabetic())
+        && word.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_' | ':'))
+}
+
+/// Kept as the team a session was last told, for a session that opened with a command and so has yet to read its
+/// brief: no team reads like it.
+pub const UNBRIEFED: &str = "\u{0}unbriefed";
+
 /// What the person writes in the channel, as the lead reads it.
 pub fn from_person(person: &str, channel: &str, body: &str) -> String {
     format!("{person} (in #{channel}): {body}")
@@ -428,9 +441,13 @@ pub fn completion_rework_prompt(review: &str, handle: &str, task: &str) -> Strin
     )
 }
 
-/// What the person wrote while the team was at work, for the lead's next turn.
+/// What the person wrote while the team was at work, for the lead's next turn. A command of the CLI's on its own goes
+/// as written, as the CLI takes it only first.
 pub fn followup_prompt(messages: &[String]) -> String {
-    format!("While the team was working, the person wrote:\n\n{}", messages.join("\n\n"))
+    match messages {
+        [command] if is_command(command) => command.clone(),
+        _ => format!("While the team was working, the person wrote:\n\n{}", messages.join("\n\n")),
+    }
 }
 
 #[cfg(test)]
@@ -441,6 +458,19 @@ mod tests {
 
     /// A reply waits on the person when it ends with a question and its choices, or with a `QUESTION:` line; an
     /// error that ended the run does too, and the line the person's own Stop leaves does not.
+    #[test]
+    fn a_slash_and_a_name_first_is_a_command() {
+        assert!(is_command("/goal all tests pass"));
+        assert!(is_command("  /review"));
+        assert!(is_command("/git:commit tidy"));
+        assert!(!is_command("/tmp/build.log is empty"));
+        assert!(!is_command("/README.md"));
+        assert!(!is_command("look at /goal"));
+        assert!(!is_command("/ 2"));
+        assert_eq!(followup_prompt(&["/goal ship it".to_owned()]), "/goal ship it");
+        assert!(followup_prompt(&["/goal ship it".to_owned(), "and docs".to_owned()]).starts_with("While the team"));
+    }
+
     #[test]
     fn reads_what_waits_on_the_person() {
         // As a CLI writes one unasked: a question, in bold or not, and the choices under it.

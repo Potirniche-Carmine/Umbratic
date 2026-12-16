@@ -237,7 +237,7 @@ function sameProviders(a: Provider[], b: Provider[]): boolean {
     if (left.id !== right.id || left.installed !== right.installed || left.signedIn !== right.signedIn
       || left.wasConnected !== right.wasConnected || left.busy !== right.busy
       || left.version !== right.version || left.newer !== right.newer
-      || left.limitedUntil !== right.limitedUntil || left.tellsLimits !== right.tellsLimits
+      || left.limitedUntil !== right.limitedUntil || left.tellsLimits !== right.tellsLimits || left.goal !== right.goal
       || left.link !== right.link || left.needsCode !== right.needsCode
       || left.signInCode !== right.signInCode || left.error !== right.error
       || left.account?.name !== right.account?.name || left.account?.plan !== right.account?.plan
@@ -686,6 +686,11 @@ export function useEngine(props: EngineProps | undefined) {
         });
       }, fail);
     },
+    /** Hands the messages that wait for the lead's next turn to it now. */
+    sendNow(channelId?: string) {
+      const id = channelId ?? openRef.current;
+      if (id) call('send.now', {channelId: id}).catch(fail);
+    },
     readImage(path: string): Promise<string> { return call('images.read', {path}); },
     /** Stops a channel's lead and every task, or with `taskId` only that task. */
     stop(channelId?: string, taskId?: string) {
@@ -815,6 +820,8 @@ export function useEngine(props: EngineProps | undefined) {
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
     /** Reads a file in a channel's folder for the in-app file viewer. */
     readFile(channelId: string, path: string) { return call('files.read', {channelId, path}); },
+    /** The files and folders of a channel's folder that `query` names best, at most `most`, best first. */
+    findFiles(channelId: string, query: string, most: number) { return call('files.find', {channelId, query, most}); },
     /** Lands a held-up task's changes again, takes them off, pushes them or opens a pull request for them: the task as
      * it is after. What could not be done is in its landing's `error`, or the promise fails with why. */
     changeTask(channelId: string, taskId: string, action: 'apply' | 'undo' | 'push' | 'openPr') {

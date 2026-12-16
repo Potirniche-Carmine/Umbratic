@@ -92,6 +92,9 @@ export type Provider = {
   limits: Limit[];
   /** Whether the CLI reports its limits to other programs at all. */
   tellsLimits: boolean;
+  /** The command that keeps it working until a condition is met, written first in a message: "/goal". Null for a CLI
+   * with none that works the way Umbratic runs it. */
+  goal: string | null;
   /** Until when it is at a usage limit, in milliseconds since 1970: a turn stopped at the limit. Null while it has room. */
   limitedUntil: number | null;
 };
@@ -278,6 +281,14 @@ export type Channel = {
   worktree: boolean;
   /** Its agents are at work now. */
   working: boolean;
+  /** The ids of the person's messages that wait for the lead's next turn, oldest first: written while it worked, and not read as it went. */
+  queued: string[];
+  /** The ids of the person's messages written to the lead's CLI as it works that it has not read yet. */
+  sent: string[];
+  /** The ids of the person's messages written while the lead worked, in the run under way, that it has read. */
+  read: string[];
+  /** Whether Send now can hand what is queued to the lead at once: its CLI reads as it works, or its turn under way can end early and go on in the same session. */
+  sendNow: boolean;
   /** Replies to the person that have not been looked at. */
   unread: number;
   /**
@@ -499,7 +510,12 @@ export type Step = {
   call: string | null;
   /** On a step a CLI's own sub-agent did: the `call` that started it. */
   within: string | null;
+  /** On a tool step: what kind of thing the tool did. Null on a step kept before steps said it. */
+  act: StepAct | null;
 };
+
+/** What kind of thing a tool step did, for the line that sums up a stretch of them: "Read 9 files, ran 3 commands". */
+export type StepAct = 'read' | 'edit' | 'run' | 'search' | 'web' | 'agent' | 'taskAdded' | 'taskStarted' | 'taskCompleted' | 'other';
 
 /** What an agent is doing right now. Not kept: it is sent as it changes and with "channels.open". */
 export type Activity = {
@@ -516,6 +532,9 @@ export type BrowseEntry = {name: string; path: string; folder: boolean};
 export type Browse = {path: string; parent: string | null; entries: BrowseEntry[]};
 
 /** One file read from a channel's folder for the in-app file viewer. */
+/** A file or folder in a channel's folder that `files.find` found, its path relative to the folder. */
+export type Found = {path: string; folder: boolean};
+
 export type FileView = {
   path: string;
   relativePath: string;
@@ -570,6 +589,9 @@ export type Methods = {
   'browse': {params: {path?: string; files?: boolean}; result: Browse};
   /** Reads a file in a channel's folder, or in its team's worktree once it has one, for the in-app file viewer. */
   'files.read': {params: {channelId: string; path: string}; result: FileView};
+  /** The files and folders of a channel's folder that `query` names best, at most `most`, best first. None for a
+   * channel or DM without a folder of the person's. */
+  'files.find': {params: {channelId: string; query: string; most: number}; result: Found[]};
   /** Reads the markdown body of a single skill or command file of a CLI's own, on demand. */
   'skills.read': {params: {path: string}; result: string};
   /** Umbratic's own skills, by name. */
@@ -640,6 +662,8 @@ export type Methods = {
    * worker reads it, and the lead hears of it. `queue` decides for this one message what Queue messages decides
    * while the team works (true: it waits for the run's answer; false: it steers the run); absent, the setting does. */
   'send': {params: {channelId: string; body: string; images?: ImageAttachment[]; threadId?: string; queue?: boolean}; result: Message};
+  /** The person's messages that wait for the lead's next turn go to it now. */
+  'send.now': {params: {channelId: string}; result: null};
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
   'images.read': {params: {path: string}; result: string};
   'tasks.apply': {params: {channelId: string; taskId: string}; result: Task};

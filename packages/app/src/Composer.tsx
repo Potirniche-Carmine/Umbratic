@@ -1,19 +1,21 @@
 import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, Image, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
+import {Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {Avatar, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
+import {COMPOSER_PICTURE, Picture} from './Thumb';
 import {pressEscape, useEscape} from './escape';
 import {canDictate, cursorStyle, desktop, fileUri, hoverProps, keyProps, lockDragCursor, macos, noFocusRing, onPastedImages, onWindowBlur, pressedKey, scrollCaretIntoView, secondaryProps, startDictation, useCursorOver, useHoverCursor, web, windows, type KeyInfo, type WantedKey} from './host';
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
 import {draftImagesOf, draftOf, flushDrafts, keepDraft, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
-import {continueMarkdownList} from './listEdit';
+import {caretAfter, continueMarkdownList} from './listEdit';
 import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
-import type {Access, Connector, ImageAttachment, ProviderId, Skill} from './protocol';
-import {ACCESS, mentionsFor, type Mention} from './team';
+import {baseName, offersFor, offerText, rank, sectionOf, SECTIONS, type Offer} from './lookup';
+import type {Access, Connector, Found, ImageAttachment, ProviderId, Skill} from './protocol';
+import {ACCESS, type Mention} from './team';
 
 export const COMPOSER_WIDTH = 860;
 const MIN_COMPOSER_WIDTH = 440;
@@ -23,10 +25,6 @@ const LINE = 22;
 const MIN_HEIGHT = LINE * 2 + 4;
 const MAX_LINES = 8;
 const MAX_HEIGHT = LINE * MAX_LINES + 4;
-/** Between + and the text beside it. */
-const PLUS_GAP = 6;
-/** What + takes from the text's width: its box's left padding, itself and the gap after it. */
-const PLUS_ROOM = 10 + 28 + PLUS_GAP;
 
 /** What the shortcuts do to the composer from outside it. */
 export type ComposerHandle = {focus: () => void};
@@ -44,18 +42,26 @@ export type ComposerProps = {
   queueMessages: boolean;
   /** `queue`, only while the team works: this one message is queued (true) or steers the run (false). */
   onSend: (body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => void; onStop: () => void;
+  /** How many of the person's messages wait for the next turn: said in a line over the box while there are some. */
+  queued?: number;
+  /** Hands what is queued to the lead now: offered in that line where the lead can take it. */
+  onSendNow?: () => void;
   /** What agents may do unattended, shown and changed at the foot of the box. */
   access: Access;
   onAccess: (access: Access) => void;
   /** The lead CLI's MCP connectors, offered by `@` with its subagents and skills. */
   connectors?: Connector[];
+  /** The lead CLI's goal command ("/goal"), offered by `+` and `@` where it has one. */
+  goal?: string | null;
+  /** Finds the files and folders of the channel's folder that `@` names, best first. Absent without a folder. */
+  onFindFiles?: (query: string) => Promise<Found[]>;
   /** Opens the folder browser on files; `insert` puts the chosen path in the draft. */
   onPickFile: (insert: (relative: string) => void) => void;
   /** Opens the folder browser on folders; `insert` puts the chosen path in the draft. */
   onPickFolder?: (insert: (relative: string) => void) => void;
   /** The subagents at work: `@` offers them, and what opens with one's handle is written to it. */
   mentions?: Mention[];
-  /** Enabled skills and slash commands of the lead's provider, shown under `+ -> Actions`. */
+  /** Enabled skills and slash commands of the lead's provider, shown under `+ -> Skills`. */
   leadActions?: Skill[];
   /** Lazily loads lead actions if background preloading has not cached the lead CLI yet. */
   onEnsureLeadActions?: () => void;
@@ -101,7 +107,7 @@ const ComposerThumb = memo(function ComposerThumb({uri, onPreview, onRemove}: {
       onPress={event => (isControlClick(event) ? openMenu() : openPreview())}
       {...secondaryProps(openMenu)}
       style={({pressed}) => [styles.thumbPress, pressed && {opacity: 0.8}]}>
-      <Image source={{uri: resolved}} style={styles.thumb} resizeMode="cover" />
+      <Picture uri={resolved} bounds={COMPOSER_PICTURE} />
     </Hoverable>
     {hovered ? (
       <Hoverable accessibilityRole="button" accessibilityLabel="Remove image" hitSlop={4} onPress={onRemove}
@@ -172,29 +178,29 @@ function DictateGlyph({active, hovered, available}: {active: boolean; hovered: b
 }
 
 type PlusMenuProps = {
-  anchor: Rect; leadName: string; actions: Skill[];
-  onPickFiles: () => void; onPickFolder: () => void; onPickAction: (name: string) => void; onClose: () => void;
+  anchor: Rect; leadName: string; actions: Skill[]; goal?: string | null;
+  onPickFiles: () => void; onPickFolder: () => void; onPickGoal: () => void; onPickAction: (name: string) => void; onClose: () => void;
 };
 
 /** Context menu body rendered inside its own Portal so hovering/filtering never churns PortalHost. */
-function PlusMenuBody({anchor, leadName, actions, onPickFiles, onPickFolder, onPickAction, onClose}: PlusMenuProps) {
+function PlusMenuBody({anchor, leadName, actions, goal, onPickFiles, onPickFolder, onPickGoal, onPickAction, onClose}: PlusMenuProps) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [screen, setScreen] = useState<'root' | 'actions'>('root');
+  const [screen, setScreen] = useState<'root' | 'skills'>('root');
   const [query, setQuery] = useState('');
   const fieldOver = useCursorOver('field');
-  const needle = query.trim().toLowerCase();
-  const filtered = useMemo(() => (needle
-    ? actions.filter(action =>
-      action.name.toLowerCase().includes(needle)
-      || action.description?.toLowerCase().includes(needle)
-      || action.from?.toLowerCase().includes(needle))
-    : actions), [actions, needle]);
+  const needle = query.trim();
+  const filtered = useMemo(
+    () => rank(needle, actions, action => ({name: action.name.replace(/^\/+/, ''), more: [action.description, action.from]})),
+    [actions, needle],
+  );
 
   return <PopoverSheet above anchor={anchor} width={252} offset={8} label="Add context" onClose={onClose} style={styles.plusMenu}>
     {screen === 'root' ? <>
       <MenuRow label="Files" icon="paperclip" onPress={() => { onClose(); onPickFiles(); }} />
       <MenuRow label="Folder" icon="folder" onPress={() => { onClose(); onPickFolder(); }} />
-      <MenuRow label="Actions" icon="slash" onPress={() => setScreen('actions')}
+      {goal ? <MenuRow label="Goal" icon="goal" accessibilityLabel={`Goal: ${leadName} works until it is met`}
+        onPress={() => { onClose(); onPickGoal(); }} /> : null}
+      <MenuRow label="Skills" icon="slash" onPress={() => setScreen('skills')}
         right={<View style={styles.menuRight}>
           {actions.length > 0 ? <Text selectable={false} style={styles.menuCount}>{actions.length}</Text> : null}
           <Icon name="chevronRight" color={colors.secondary} size={15} stroke={1.8} />
@@ -203,15 +209,15 @@ function PlusMenuBody({anchor, leadName, actions, onPickFiles, onPickFolder, onP
       <Hoverable accessibilityRole="button" accessibilityLabel="Back to add context" onPress={() => { setScreen('root'); setQuery(''); }}
         style={({hovered, pressed}) => [styles.actionsHeader, hovered && {backgroundColor: colors.menuField}, pressed && {opacity: 0.72}]}>
         <Icon name="chevronLeft" color={colors.secondary} size={14} stroke={2} />
-        <Text selectable={false} style={styles.actionsTitle}>Actions</Text>
+        <Text selectable={false} style={styles.actionsTitle}>Skills</Text>
         <Text selectable={false} numberOfLines={1} style={styles.actionsLead}>{leadName}</Text>
       </Hoverable>
       <MenuRule />
       {actions.length > 6 && <View {...fieldOver} style={styles.actionsSearch}>
         <TextInput autoFocus {...noFocusRing} spellCheck={false} autoCorrect={false} autoCapitalize="none"
-          value={query} onChangeText={setQuery} placeholder="Filter actions…" placeholderTextColor={colors.placeholder}
+          value={query} onChangeText={setQuery} placeholder="Filter skills…" placeholderTextColor={colors.placeholder}
           selectionColor={windows ? undefined : colors.selection}
-          accessibilityLabel="Filter actions" style={styles.actionsSearchInput} />
+          accessibilityLabel="Filter skills" style={styles.actionsSearchInput} />
         <Icon name="search" color={colors.secondary} size={15} />
       </View>}
       <ScrollView {...noFocusRing} style={styles.actionsList} keyboardShouldPersistTaps="handled">
@@ -228,8 +234,8 @@ function PlusMenuBody({anchor, leadName, actions, onPickFiles, onPickFolder, onP
             {action.description ? <Text selectable={false} numberOfLines={1} style={styles.actionDesc}>{action.description}</Text> : null}
           </Hoverable>;
         })}
-        {!actions.length && <Text selectable={false} style={styles.actionsEmpty}>{`No enabled actions for ${leadName}.`}</Text>}
-        {actions.length > 0 && !filtered.length && <Text selectable={false} style={styles.actionsEmpty}>{`No actions matching “${query.trim()}”.`}</Text>}
+        {!actions.length && <Text selectable={false} style={styles.actionsEmpty}>{`No enabled skills for ${leadName}.`}</Text>}
+        {actions.length > 0 && !filtered.length && <Text selectable={false} style={styles.actionsEmpty}>{`No skills matching “${needle}”.`}</Text>}
       </ScrollView>
     </>}
   </PopoverSheet>;
@@ -255,64 +261,38 @@ function tokenAt(text: string, caret: number): {start: number; end: number; quer
   return {start, end, query: text.slice(at, caret)};
 }
 
-/** What `@` offers over the message box: a subagent at work to write to, one of the lead CLI's skills or commands,
- * or one of its connectors. */
-type Offer =
-  | {kind: 'subagent'; key: string; mention: Mention}
-  | {kind: 'skill'; key: string; skill: Skill}
-  | {kind: 'connector'; key: string; connector: Connector};
-
-const SECTIONS: {kind: Offer['kind']; title: string}[] = [
-  {kind: 'subagent', title: 'Subagents'}, {kind: 'skill', title: 'Skills'}, {kind: 'connector', title: 'Connectors'},
-];
-
 const OFFER_ROW = 29;
 const OFFER_HEAD = 26;
 const OFFER_ROWS = 9;
 const OFFER_WIDTH = 340;
 
-function matches(needle: string, ...fields: (string | null | undefined)[]): boolean {
-  return !needle || fields.some(field => !!field && field.toLowerCase().includes(needle));
-}
-
-/** Everything `@query` could be, section by section. */
-function offersFor(query: string, mentions: Mention[] | undefined, skills: Skill[] | undefined, connectors: Connector[] | undefined): Offer[] {
-  const needle = query.toLowerCase();
-  const seen = new Set<string>();
-  return [
-    ...(mentions?.length ? mentionsFor(mentions, query) : []).map(mention => ({kind: 'subagent' as const, key: `subagent:${mention.handle}`, mention})),
-    ...(skills ?? []).filter(skill => matches(needle, skill.name.replace(/^\/+/, ''), skill.description, skill.from)).flatMap(skill => {
-      const key = `skill:${skill.name.replace(/^\/+/, '')}`;
-      if (seen.has(key)) return [];
-      seen.add(key);
-      return [{kind: 'skill' as const, key, skill}];
-    }),
-    ...(connectors ?? []).filter(connector => connector.enabled && matches(needle, connector.name, connector.target))
-      .map(connector => ({kind: 'connector' as const, key: `connector:${connector.name}`, connector})),
-  ];
-}
-
-/** What a pick writes in place of the `@token`. */
-function offerText(offer: Offer): string {
-  if (offer.kind === 'subagent') return `@${offer.mention.handle} `;
-  if (offer.kind === 'skill') return `/${offer.skill.name.replace(/^\/+/, '')} `;
-  return `@${offer.connector.name} `;
-}
+/** How long typing rests before `@` asks for files. */
+const FIND_PAUSE = 90;
 
 /** How an offer reads: whose face it has, its name, what stands at its right, and what a screen reader says of it. */
 function offerRow(offer: Offer): {provider?: ProviderId | null; name: string; detail?: string | null; tag?: string | null; label: string} {
-  if (offer.kind === 'subagent') {
-    return {provider: offer.mention.provider, name: offer.mention.name, detail: `#${offer.mention.number}`,
-      label: `Write to ${offer.mention.name}, subagent ${offer.mention.number}`};
+  switch (offer.kind) {
+    case 'subagent':
+      return {provider: offer.mention.provider, name: offer.mention.name, detail: `#${offer.mention.number}`,
+        label: `Write to ${offer.mention.name}, subagent ${offer.mention.number}`};
+    case 'goal':
+      return {name: 'Goal', detail: offer.command, label: `Goal: work until it is met, ${offer.command}`};
+    case 'file': {
+      const cut = offer.found.path.lastIndexOf('/');
+      const folder = cut > 0 ? offer.found.path.slice(0, cut) : null;
+      return {name: baseName(offer.found), detail: folder, label: `${offer.found.folder ? 'Folder' : 'File'} ${offer.found.path}`};
+    }
+    case 'skill': case 'command': {
+      const slug = offer.skill.name.replace(/^\/+/, '');
+      return {name: `/${slug}`, detail: offer.skill.description, tag: offer.skill.from,
+        label: `/${slug}${offer.skill.description ? `, ${offer.skill.description}` : ''}`};
+    }
+    case 'connector':
+      return {name: offer.connector.name, detail: offer.connector.status ?? offer.connector.target, label: `Connector ${offer.connector.name}`};
   }
-  if (offer.kind === 'skill') {
-    const slug = offer.skill.name.replace(/^\/+/, '');
-    return {name: `/${slug}`, detail: offer.skill.description, tag: offer.skill.from,
-      label: `/${slug}${offer.skill.description ? `, ${offer.skill.description}` : ''}`};
-  }
-  return {name: offer.connector.name, detail: offer.connector.status ?? offer.connector.target,
-    label: `Connector ${offer.connector.name}`};
 }
+
+const OFFER_ICONS = {goal: 'goal', skill: 'slash', command: 'slash', connector: 'plug'} as const;
 
 /** What the `@token` being typed could be, over the message box. The field keeps the keys: the arrows move `picked`,
  * and Enter or Tab takes it. */
@@ -326,9 +306,9 @@ function OfferMenu({anchor, offers, picked, onPick, onClose}: {
   const tops = useMemo(() => {
     const out: number[] = [];
     let y = 0;
-    let section: Offer['kind'] | null = null;
+    let section: string | null = null;
     for (const offer of offers) {
-      if (offer.kind !== section) { section = offer.kind; y += OFFER_HEAD; }
+      if (sectionOf(offer) !== section) { section = sectionOf(offer); y += OFFER_HEAD; }
       out.push(y);
       y += OFFER_ROW;
     }
@@ -339,7 +319,7 @@ function OfferMenu({anchor, offers, picked, onPick, onClose}: {
     const top = tops[picked];
     if (top === undefined) return;
     const view = OFFER_ROW * OFFER_ROWS;
-    const first = picked === 0 || offers[picked - 1]?.kind !== offers[picked].kind;
+    const first = picked === 0 || sectionOf(offers[picked - 1]) !== sectionOf(offers[picked]);
     let y = scrolled.current;
     if (top - (first ? OFFER_HEAD : 0) < y) y = Math.max(0, top - (first ? OFFER_HEAD : 0));
     else if (top + OFFER_ROW > y + view) y = top + OFFER_ROW - view;
@@ -347,23 +327,24 @@ function OfferMenu({anchor, offers, picked, onPick, onClose}: {
     scrolled.current = y;
     list.current?.scrollTo({y, animated: false});
   }, [picked, tops, offers]);
-  let section: Offer['kind'] | null = null;
+  let section: string | null = null;
   return <Portal>
     <PopoverSheet above anchor={anchor} width={OFFER_WIDTH} offset={8} label="Mention" onClose={onClose} style={styles.plusMenu}>
       <ScrollView ref={list} {...noFocusRing} style={styles.offers} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
         onScroll={event => { scrolled.current = event.nativeEvent.contentOffset.y; }}>
         {offers.flatMap((offer, index) => {
           const row = offerRow(offer);
-          const head = offer.kind !== section
-            ? <Text key={`head:${offer.kind}`} selectable={false} numberOfLines={1} style={styles.offerHead}>
-              {SECTIONS.find(item => item.kind === offer.kind)?.title}
+          const head = sectionOf(offer) !== section
+            ? <Text key={`head:${sectionOf(offer)}`} selectable={false} numberOfLines={1} style={styles.offerHead}>
+              {SECTIONS.find(item => item.section === sectionOf(offer))?.title}
             </Text> : null;
-          section = offer.kind;
+          section = sectionOf(offer);
           const item = <Hoverable key={offer.key} accessibilityRole="menuitem" accessibilityLabel={row.label}
             accessibilityState={{selected: index === picked}} onPress={() => onPick(offer)}
             style={({hovered}) => [styles.mention, index === picked ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.menuField}]}>
             {offer.kind === 'subagent' ? <Avatar provider={row.provider ?? null} size={18} />
-              : <Icon name={offer.kind === 'skill' ? 'slash' : 'plug'} color={colors.secondary} size={15} stroke={1.8} />}
+              : <Icon name={offer.kind === 'file' ? (offer.found.folder ? 'folder' : 'file') : OFFER_ICONS[offer.kind]}
+                color={colors.secondary} size={15} stroke={1.8} />}
             <Text selectable={false} numberOfLines={1} style={styles.mentionName}>{row.name}</Text>
             {row.tag ? <Text selectable={false} numberOfLines={1} style={styles.actionTag}>{row.tag}</Text> : null}
             {row.detail ? <Text selectable={false} numberOfLines={1} style={styles.mentionDetail}>{row.detail}</Text> : null}
@@ -388,14 +369,15 @@ function AccessMenu({anchor, access, onPick, onClose}: {anchor: Rect; access: Ac
 
 /**
  * Where the person writes to the lead. With Send with Enter on, Enter sends and Shift-Enter starts a new line;
- * off, Enter starts a new line and Mod-Enter sends. + (beside the first line) opens Files, Folder, and Actions; the
- * mic turns voice dictation on and off. While the team works, the send button stops it, and Enter still sends (the
- * message waits for the lead). On macOS the field hands over only the keys it is told of (`keyDownEvents`), with
- * exactly their modifiers, so the others stay the field's own.
+ * off, Enter starts a new line and Mod-Enter sends. + (at the foot, left of Access) opens Files, Folder, Goal and Skills; the
+ * mic turns voice dictation on and off. A line over the box says how many messages wait for the next turn, with Send
+ * now. While the team works, the send button stops it, and Enter still sends (the message waits for the lead). On
+ * macOS the field hands over only the keys it is told of (`keyDownEvents`), with exactly their modifiers, so the others
+ * stay the field's own: a new line is always the field's, so its caret goes where the field put it.
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
-  channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop, access, onAccess, connectors,
-  onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus,
+  channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop, queued = 0, onSendNow, access, onAccess, connectors,
+  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -474,7 +456,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (node.style.scrollbarWidth !== 'none') node.style.scrollbarWidth = 'none';
     // Fast path: empty or short single-line text already at MIN_HEIGHT cannot wrap, skipping a forced layout reflow.
     if (pendingWebCursorRef.current === null && draft.indexOf('\n') === -1) {
-      const safeChars = Math.max(20, Math.floor((Math.min(boxWidthRef.current, preferredWidth) - 32 - PLUS_ROOM) / 11));
+      const safeChars = Math.max(20, Math.floor((Math.min(boxWidthRef.current, preferredWidth) - 32) / 11));
       if (draft.length === 0 || (draft.length <= safeChars && heightRef.current === MIN_HEIGHT)) {
         if (node.style.height !== `${MIN_HEIGHT}px`) node.style.height = `${MIN_HEIGHT}px`;
         if (node.style.overflowY !== 'hidden') node.style.overflowY = 'hidden';
@@ -511,7 +493,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setHeight(prev => (prev === next ? prev : next));
   }, [draft, preferredWidth, webBoxWidth]);
 
-  // After a programmatic newline (Shift+Enter or list continuation) commits to macOS NSTextView, reveal the caret line.
+  // After a list continued at a new line commits to macOS NSTextView, reveal the caret line.
   useEffect(() => {
     if (!pendingCaretScrollRef.current) return;
     pendingCaretScrollRef.current = false;
@@ -675,33 +657,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     selectionRef.current = {start: cursor, end: cursor};
     if (web) {
       pendingWebCursorRef.current = cursor;
+    } else if (macos) {
+      // The Mac's field takes a new `selection` before a new `value` given with it, and then keeps the caret as far
+      // from the end as it was: placed a frame later, once the text is in, it lands where it is meant to. Text changed
+      // meanwhile keeps the caret the field gave it.
+      const text = draftRef.current;
+      requestAnimationFrame(() => { if (draftRef.current === text) setSelection({start: cursor, end: cursor}); });
     } else {
       setSelection({start: cursor, end: cursor});
     }
-  };
-
-  const insertNewline = () => {
-    const prev = draftRef.current;
-    const start = Math.max(0, Math.min(prev.length, selectionRef.current.start));
-    const end = Math.max(start, Math.min(prev.length, selectionRef.current.end));
-    const nl = windows ? '\r' : '\n';
-    const base = start === end ? prev : prev.slice(0, start) + prev.slice(end);
-    const rawNext = prev.slice(0, start) + nl + prev.slice(end);
-    const edited = continueMarkdownList(base, rawNext, start);
-    const nextText = edited ? edited.text : rawNext;
-    const nextCursor = edited ? edited.cursor : start + 1;
-    if (dictating) {
-      dictationBaseRef.current = nextText;
-      dictationFinalRef.current = '';
-      dictationInterimRef.current = '';
-    }
-    draftRef.current = nextText;
-    caretRef.current = nextCursor;
-    selectionRef.current = {start: nextCursor, end: nextCursor};
-    pendingCaretScrollRef.current = true;
-    if (web) pendingWebScrollRef.current = true;
-    setDraft(nextText);
-    if (nextCursor !== nextText.length || web) applyCursor(nextCursor);
   };
 
   /** `ask` false: the system has already stopped (the field or the window lost the focus), so only the button goes off. */
@@ -743,24 +707,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       return;
     }
     draftRef.current = text;
-    // Keep caret/selection refs synchronized immediately during fast typing so an immediate Shift+Enter splits at the true caret.
-    const sel = selectionRef.current;
-    if (sel.start === sel.end) {
-      const delta = text.length - prev.length;
-      if (sel.start === prev.length && delta >= 0 && text.startsWith(prev)) {
-        const end = text.length;
-        caretRef.current = end;
-        selectionRef.current = {start: end, end};
-      } else {
-        const nextPos = Math.max(0, Math.min(text.length, sel.start + delta));
-        caretRef.current = nextPos;
-        selectionRef.current = {start: nextPos, end: nextPos};
-      }
-    } else if (text.length < sel.end) {
-      const clamped = Math.min(text.length, sel.start);
-      caretRef.current = clamped;
-      selectionRef.current = {start: clamped, end: clamped};
-    }
+    // Where the field's caret is now, before it says so: a list continued at the next new line starts from it.
+    const caret = caretAfter(prev, text, selectionRef.current);
+    caretRef.current = caret;
+    selectionRef.current = {start: caret, end: caret};
     setDraft(text);
   };
 
@@ -861,12 +811,32 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     requestAnimationFrame(() => input.current?.focus());
   }, []);
 
-  // An unfinished @token at the caret offers the subagents at work, the lead CLI's skills and its connectors over the box.
+  // An unfinished @token at the caret offers the subagents at work, the files of the channel's folder, the lead CLI's
+  // goal command, skills and commands, and its connectors over the box.
   const selectionNow = selectionRef.current;
   const token = selectionNow.start === selectionNow.end ? tokenAt(draft, Math.min(draft.length, caretRef.current)) : null;
   const named = token?.query;
-  const offered = useMemo<Offer[]>(() => (named !== undefined ? offersFor(named, mentions, leadActions, connectors) : []),
-    [named, mentions, leadActions, connectors]);
+  // The files the engine found for what was typed. Until it answers what is typed now, those it found before that still
+  // match stay, so the list does not jump; a late answer to something typed before is left out.
+  const [found, setFound] = useState<{query: string; files: Found[]}>({query: '', files: []});
+  const findRef = useRef(0);
+  useEffect(() => {
+    const asked = ++findRef.current;
+    if (!named || !onFindFiles) return;
+    const wait = setTimeout(() => {
+      onFindFiles(named).then(files => { if (findRef.current === asked) setFound({query: named, files}); }, () => undefined);
+    }, FIND_PAUSE);
+    return () => clearTimeout(wait);
+  }, [named, onFindFiles]);
+  useEffect(() => { setFound({query: '', files: []}); }, [channelId]);
+  const files = useMemo(() => {
+    if (!named || !onFindFiles) return [];
+    if (found.query === named) return found.files;
+    return rank(named, found.files, item => ({name: baseName(item), more: [item.path]}));
+  }, [named, onFindFiles, found]);
+  const offered = useMemo<Offer[]>(() => (named !== undefined
+    ? offersFor(named, {mentions, skills: leadActions, connectors, files, goal}) : []),
+  [named, mentions, leadActions, connectors, files, goal]);
   const offering = offered.length > 0 && !mentionsClosed;
   const picked = Math.max(0, Math.min(mentionPicked, offered.length - 1));
   // The lists load as soon as an `@` is typed, so they are there when the menu opens.
@@ -892,6 +862,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     const text = draftRef.current;
     const at = tokenAt(text, Math.min(text.length, caretRef.current));
     if (!at) return;
+    // A CLI takes its goal command only first in a message: the rest of the draft becomes the goal.
+    if (offer.kind === 'goal') {
+      startWith(offer.command, text.slice(0, at.start) + text.slice(at.end));
+      return;
+    }
     let insert = offerText(offer);
     const rest = text.slice(at.end);
     if (/^\s/.test(rest)) insert = insert.trimEnd();
@@ -903,6 +878,17 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     else { caretRef.current = cursor; selectionRef.current = {start: cursor, end: cursor}; }
     requestAnimationFrame(() => input.current?.focus());
   };
+
+  /** Puts `command` first in the draft, before what is written, with the caret at the end. */
+  const startWith = useCallback((command: string, text = draftRef.current) => {
+    const rest = text.trim();
+    const next = rest.startsWith(`${command} `) || rest === command ? `${rest} ` : `${command} ${rest}${rest ? ' ' : ''}`;
+    draftRef.current = next;
+    setDraft(next);
+    if (web) applyCursor(next.length);
+    else { caretRef.current = next.length; selectionRef.current = {start: next.length, end: next.length}; }
+    requestAnimationFrame(() => input.current?.focus());
+  }, []);
 
   const insertAction = useCallback((name: string) => {
     const slug = name.replace(/^\/+/, '');
@@ -972,10 +958,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       if (key === 'Tab' || (key === 'Enter' && !shift && !mod)) { take(offered[picked]); return true; }
     }
     if (key === 'Enter') {
-      // Send with Enter: Enter sends, ⌘↩ sends the other way. Off: ⌘↩ sends, ⇧⌘↩ sends the other way.
+      // Send with Enter: Enter sends, ⌘↩ sends the other way. Off: ⌘↩ sends, ⇧⌘↩ sends the other way. A new line is
+      // the field's own.
       if (sendWithEnter ? !shift && !mod : mod && !shift) { send(); return true; }
       if (sendWithEnter ? mod && !shift : mod && shift) { send(true); return true; }
-      if (!mod && (sendWithEnter ? shift : true)) { insertNewline(); return true; }
     }
     if (key === 'Escape') return pressEscape();
     return false;
@@ -990,9 +976,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const desktopKeys = useMemo(() => {
     if (!desktop) return {};
     const wanted: WantedKey[] = sendWithEnter
-      ? ['Escape', 'Enter', {key: 'Enter', shift: true}, {key: 'Enter', mod: true}]
-      : ['Escape', {key: 'Enter', mod: true}, {key: 'Enter', mod: true, shift: true}, 'Enter', {key: 'Enter', shift: true}];
-    return keyProps(offering ? [...wanted, 'ArrowUp', 'ArrowDown', 'Tab'] : wanted, info => onKeyRef.current(info));
+      ? ['Escape', 'Enter', {key: 'Enter', mod: true}]
+      : ['Escape', {key: 'Enter', mod: true}, {key: 'Enter', mod: true, shift: true}];
+    const choosing: WantedKey[] = ['ArrowUp', 'ArrowDown', 'Tab', ...(sendWithEnter ? [] : ['Enter'])];
+    return keyProps(offering ? [...wanted, ...choosing] : wanted, info => onKeyRef.current(info));
   }, [sendWithEnter, offering]);
 
   const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
@@ -1039,19 +1026,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onPreview={setPreviewImageUri} onRemove={() => removeImage(item.id)} />)}
         </View>
       )}
-      {/* + sits level with the first line of text and stays there as the field grows. */}
+      {/* Over the box rather than in the chat's flow: it comes and goes without moving either. */}
+      {queued > 0 ? <View pointerEvents="box-none" accessibilityLiveRegion="polite" style={styles.queued}>
+        <Icon name="clock" color={colors.secondary} size={13} stroke={1.8} />
+        <Text selectable={false} numberOfLines={1} style={styles.queuedText}>{queued === 1 ? '1 message queued' : `${queued} messages queued`}</Text>
+        {onSendNow ? <Hoverable accessibilityRole="button" accessibilityLabel="Send now" hitSlop={4} onPress={onSendNow}
+          style={({hovered, pressed}) => [styles.sendNow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          {({hovered}) => <Text selectable={false} numberOfLines={1} style={[styles.sendNowText, hovered && {color: colors.text}]}>Send now</Text>}
+        </Hoverable> : null}
+      </View> : null}
       <View style={styles.inputRow}>
-        <View ref={plus} collapsable={false} style={styles.plusSlot}>
-          <Tip text="Add files, folder, or actions">
-            <Hoverable accessibilityRole="button" accessibilityLabel="Add files, folder, or actions" accessibilityState={{expanded: !!plusAnchor}}
-              hitSlop={6} onPress={openPlus} onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
-              style={({pressed}) => [styles.plus, pressed && {opacity: 0.65}]}>
-              <CircleFill size={28} fill={plusHovered || plusAnchor ? colors.fill : 'transparent'}>
-                <Icon name="plus" color={plusHovered || plusAnchor ? colors.text : colors.secondary} size={17} stroke={1.6} />
-              </CircleFill>
-            </Hoverable>
-          </Tip>
-        </View>
         <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder={isDirect ? `Message ${leadName}…` : 'Message the lead…'}
           placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
           accessibilityLabel={isDirect ? `Message ${leadName}` : 'Message to the lead'}
@@ -1071,16 +1055,29 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           style={[styles.text, styles.input, desktop ? styles.inputDesktop : {height: shownHeight}]} />
       </View>
       <View style={styles.row}>
-        <View ref={accessRef} collapsable={false}>
-          <Tip text="Access: what agents may do unattended">
-            <Hoverable accessibilityRole="button" accessibilityLabel={`Access: ${accessLabel}`} accessibilityState={{expanded: !!accessAnchor}}
-              hitSlop={4} onPress={openAccess} onHoverIn={() => setAccessHovered(true)} onHoverOut={() => setAccessHovered(false)}
-              style={({pressed}) => [styles.access, (accessHovered || !!accessAnchor) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-              <Icon name="shieldCheck" color={accessHovered || accessAnchor ? colors.text : colors.secondary} size={15} stroke={1.7} />
-              <Text selectable={false} numberOfLines={1} style={[styles.accessLabel, (accessHovered || !!accessAnchor) && {color: colors.text}]}>{accessLabel}</Text>
-              <Icon name="chevronDown" color={accessHovered || accessAnchor ? colors.text : colors.secondary} size={13} stroke={1.8} />
-            </Hoverable>
-          </Tip>
+        <View style={styles.rowLeft}>
+          <View ref={plus} collapsable={false}>
+            <Tip text="Add files, folder, or skills">
+              <Hoverable accessibilityRole="button" accessibilityLabel="Add files, folder, or skills" accessibilityState={{expanded: !!plusAnchor}}
+                hitSlop={6} onPress={openPlus} onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
+                style={({pressed}) => [styles.plus, pressed && {opacity: 0.65}]}>
+                <CircleFill size={28} fill={plusHovered || plusAnchor ? colors.fill : 'transparent'}>
+                  <Icon name="plus" color={plusHovered || plusAnchor ? colors.text : colors.secondary} size={18} stroke={1.6} />
+                </CircleFill>
+              </Hoverable>
+            </Tip>
+          </View>
+          <View ref={accessRef} collapsable={false}>
+            <Tip text="Access: what agents may do unattended">
+              <Hoverable accessibilityRole="button" accessibilityLabel={`Access: ${accessLabel}`} accessibilityState={{expanded: !!accessAnchor}}
+                hitSlop={4} onPress={openAccess} onHoverIn={() => setAccessHovered(true)} onHoverOut={() => setAccessHovered(false)}
+                style={({pressed}) => [styles.access, (accessHovered || !!accessAnchor) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+                <Icon name="shieldCheck" color={accessHovered || accessAnchor ? colors.text : colors.secondary} size={15} stroke={1.7} />
+                <Text selectable={false} numberOfLines={1} style={[styles.accessLabel, (accessHovered || !!accessAnchor) && {color: colors.text}]}>{accessLabel}</Text>
+                <Icon name="chevronDown" color={accessHovered || accessAnchor ? colors.text : colors.secondary} size={13} stroke={1.8} />
+              </Hoverable>
+            </Tip>
+          </View>
         </View>
         <View style={styles.spacer} />
         {/* Left of the mic, so that the mic and send never move as the team starts and stops or as the draft fills. */}
@@ -1116,8 +1113,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       </View>
     </View>
     {previewImageUri && <ImageLightbox uri={previewImageUri} onClose={closeImagePreview} />}
-    {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []}
-      onPickFiles={pickFiles} onPickFolder={pickFolder} onPickAction={insertAction} onClose={closePlus} />}
+    {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []} goal={goal}
+      onPickFiles={pickFiles} onPickFolder={pickFolder} onPickGoal={() => { if (goal) startWith(goal); }} onPickAction={insertAction} onClose={closePlus} />}
     {accessAnchor && <AccessMenu anchor={accessAnchor} access={access} onPick={onAccess} onClose={closeAccess} />}
     {offering && mentionAnchor && <OfferMenu anchor={mentionAnchor} offers={offered} picked={picked} onPick={take} onClose={closeMentions} />}
   </View>;
@@ -1133,18 +1130,22 @@ const useStyles = themed(colors => StyleSheet.create({
   sideRight: {right: -5},
   sideGrip: {width: 3, height: 24, borderRadius: 1.5, backgroundColor: colors.muted},
   text: {fontSize: 15, lineHeight: LINE, color: colors.text},
-  thumbs: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginHorizontal: 12, marginBottom: 8},
-  thumbWrap: {width: 56, height: 56, position: 'relative'},
+  thumbs: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 8, marginHorizontal: 12, marginBottom: 8},
+  thumbWrap: {position: 'relative'},
   thumbPress: {borderRadius: 8},
-  thumb: {width: 56, height: 56, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
   thumbRemove: {position: 'absolute', top: -5, right: -5, width: 18, height: 18, borderRadius: 9, alignItems: 'center', justifyContent: 'center', zIndex: 2},
-  input: {flex: 1, minWidth: 0, marginTop: 0, marginRight: 12, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
+  input: {flex: 1, minWidth: 0, marginTop: 0, marginRight: 16, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
     backgroundColor: 'transparent', borderWidth: 0},
   inputDesktop: {minHeight: MIN_HEIGHT, maxHeight: MAX_HEIGHT},
-  inputRow: {flexDirection: 'row', alignItems: 'flex-start', paddingLeft: 10},
-  // The field's first line is LINE high under 2px of padding: the 28px circle is centred on it.
-  plusSlot: {marginTop: 2 + LINE / 2 - 14, marginRight: PLUS_GAP},
-  row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 28, marginTop: 10, marginBottom: 8, paddingHorizontal: 10},
+  inputRow: {flexDirection: 'row', alignItems: 'flex-start', paddingLeft: 16},
+  row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 28, marginTop: 10, marginBottom: 8, paddingLeft: 8, paddingRight: 10},
+  // + and Access sit together at the left of the foot.
+  rowLeft: {flexDirection: 'row', alignItems: 'center', gap: 2},
+  queued: {position: 'absolute', right: 6, top: -30, height: 24, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, borderRadius: 12,
+    backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  queuedText: {fontSize: 12.5, color: colors.secondary, fontVariant: ['tabular-nums']},
+  sendNow: {height: 20, justifyContent: 'center', paddingHorizontal: 7, marginRight: -6, borderRadius: 10},
+  sendNowText: {fontSize: 12.5, fontWeight: '600', color: colors.secondary},
   plus: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   spacer: {flex: 1, minWidth: 0},
   mic: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},

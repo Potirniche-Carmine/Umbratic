@@ -430,8 +430,17 @@ export function agentLog(run: Run, handle: string, steps: Step[]): LogItem[] {
  */
 export type Mark = {seq: number; at?: number};
 
+/** One mark for each message, the same each time the chat is built again, so the work drawn between two messages is
+ * not drawn again only because a message came in after it. */
+const MARKS = new WeakMap<Message, Mark>();
+
 function markOf(message: Message): Mark {
-  return message.from === 'user' ? {seq: message.seq, at: message.at} : {seq: message.seq};
+  let mark = MARKS.get(message);
+  if (!mark) {
+    mark = message.from === 'user' ? {seq: message.seq, at: message.at} : {seq: message.seq};
+    MARKS.set(message, mark);
+  }
+  return mark;
 }
 
 /** Whether a step came after a message of its turn. */

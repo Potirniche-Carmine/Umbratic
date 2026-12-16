@@ -1,5 +1,5 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, PanResponder, Pressable, StyleSheet, Text, View} from 'react-native';
+import {PanResponder, Pressable, StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {Pulse} from './Chat';
 import {type Colors} from './colors';
@@ -34,7 +34,7 @@ export type PanelView =
 const NOBODY: Record<string, Activity> = {};
 
 /** Non-scaling header button so fast clicks on Back or Close never drop mid-press during live activity updates. */
-export const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, size = 16, onPress}: {
+export const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, size = 18, onPress}: {
   icon: 'close' | 'chevronLeft'; label: string; size?: number; onPress: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -67,34 +67,33 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
   return working && runs.length ? runs[runs.length - 1] : null;
 }
 
-/** Draggable left-edge resize handle for ThreadsPanel, isolated so hover/drag state never re-renders panel contents. */
-const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth, maxWidth, onResize, onResizeEnd}: {
-  widthAnim: Animated.Value;
-  clampedPropWidth: number;
+/**
+ * Draggable left-edge resize handle for ThreadsPanel, isolated so its hover state never re-renders the panel. While
+ * dragging it hands the panel its width at most once per animation frame, clamped; on release it reports it once.
+ */
+const PanelSash = memo(function PanelSash({width, minWidth, maxWidth, onDrag, onResize, onResizeEnd}: {
+  width: number;
   minWidth: number;
   maxWidth: number;
+  /** The width while dragging, or null once the drag is over. */
+  onDrag: (width: number | null) => void;
   onResize?: (width: number) => void;
   onResizeEnd?: (width: number) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const resizingRef = useRef(false);
-  const currentWidth = useRef(clampedPropWidth);
+  const widthRef = useRef(width);
+  widthRef.current = width;
   const pendingWidth = useRef<number | null>(null);
   const dragRaf = useRef<number | null>(null);
-  useEffect(() => {
-    if (!resizingRef.current) {
-      currentWidth.current = clampedPropWidth;
-      widthAnim.setValue(clampedPropWidth);
-    }
-  }, [clampedPropWidth, widthAnim]);
-
   const [sashHovered, setSashHovered] = useState(false);
   const [resizing, setResizing] = useState(false);
-  const startWidth = useRef(clampedPropWidth);
+  const startWidth = useRef(width);
   const minWidthRef = useRef(minWidth);
   minWidthRef.current = minWidth;
   const maxWidthRef = useRef(maxWidth);
   maxWidthRef.current = maxWidth;
+  const onDragRef = useRef(onDrag);
+  onDragRef.current = onDrag;
   const onResizeRef = useRef(onResize);
   onResizeRef.current = onResize;
   const onResizeEndRef = useRef(onResizeEnd);
@@ -110,38 +109,30 @@ const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth
   const sashPan = useMemo(() => {
     const flushWidth = () => {
       dragRaf.current = null;
-      const target = pendingWidth.current;
-      if (target !== null && target !== currentWidth.current) {
-        currentWidth.current = target;
-        widthAnim.setValue(target);
-      }
+      if (pendingWidth.current !== null) onDragRef.current(pendingWidth.current);
     };
     const finish = () => {
-      if (dragRaf.current !== null) {
-        cancelAnimationFrame(dragRaf.current);
-        flushWidth();
-      }
+      if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
+      dragRaf.current = null;
       pendingWidth.current = null;
-      resizingRef.current = false;
       setResizing(false);
       lockDragCursor(null);
       const finalWidth = lastDraggedWidth.current;
+      lastDraggedWidth.current = null;
       if (finalWidth !== null) {
-        currentWidth.current = finalWidth;
-        widthAnim.setValue(finalWidth);
         onResizeRef.current?.(finalWidth);
         onResizeEndRef.current?.(finalWidth);
       }
+      onDragRef.current(null);
     };
     return PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
-        startWidth.current = currentWidth.current;
-        lastDraggedWidth.current = currentWidth.current;
-        pendingWidth.current = currentWidth.current;
-        resizingRef.current = true;
+        startWidth.current = widthRef.current;
+        lastDraggedWidth.current = widthRef.current;
+        pendingWidth.current = widthRef.current;
         setResizing(true);
         lockDragCursor('col-resize');
       },
@@ -157,7 +148,7 @@ const PanelSash = memo(function PanelSash({widthAnim, clampedPropWidth, minWidth
       onPanResponderRelease: finish,
       onPanResponderTerminate: finish,
     });
-  }, [widthAnim]);
+  }, []);
 
   return <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize panel" style={[styles.sash, cursorStyle('col-resize')]}>
     <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
@@ -198,9 +189,10 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
   const minWidth = Math.min(MIN_PANEL_WIDTH, maxWidth);
   const clampedPropWidth = Math.max(minWidth, Math.min(maxWidth, width));
 
-  // Drive live drag width through an Animated.Value updated at most once per animation frame so dragging the sash
-  // never triggers React reconciliation of the sidebar's messages, logs, or scroll views.
-  const widthAnim = useRef(new Animated.Value(clampedPropWidth)).current;
+  // The width while the sash is dragged, set at most once a frame. What the panel shows is memoised or handed in as
+  // elements made by the caller, so drawing it at a new width each frame re-renders little.
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const shownWidth = dragWidth ?? clampedPropWidth;
 
   const canGoBack = view.kind !== 'roster';
   const goRoster = useCallback(() => onView({kind: 'roster'}), [onView]);
@@ -233,8 +225,8 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
     }
   }
 
-  return <Animated.View accessibilityLabel="Side panel" style={[styles.docked, {width: widthAnim}]}>
-    <PanelSash widthAnim={widthAnim} clampedPropWidth={clampedPropWidth} minWidth={minWidth} maxWidth={maxWidth}
+  return <View accessibilityLabel="Side panel" style={[styles.docked, {width: shownWidth}]}>
+    <PanelSash width={shownWidth} minWidth={minWidth} maxWidth={maxWidth} onDrag={setDragWidth}
       onResize={onResize} onResizeEnd={onResizeEnd} />
     <View style={styles.panelBody}>
       {view.kind === 'threads' && threadsRun ? (
@@ -250,7 +242,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
           onBack={goBack} onOpenAgent={selectAgentFromLog} onOpenFile={onOpenFile} onDismiss={goRoster} />
       ) : (view.kind === 'task' || view.kind === 'diff' || view.kind === 'notes') && side ? side : home}
     </View>
-  </Animated.View>;
+  </View>;
 });
 
 /** A face, with a Discord-style status dot cutout at its bottom-right corner. */
@@ -305,7 +297,7 @@ const SubAgentCard = memo(function SubAgentCard({handle, runId, provider, name, 
           <Text selectable={false} numberOfLines={1} style={styles.agentCardRole}>{name}</Text>
           <Text selectable={false} numberOfLines={1} style={styles.agentCardProvider}>{roleLabel(handle)}</Text>
         </View>
-        <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={14} />
+        <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={16} />
       </>}
     </Hoverable>
     <View style={styles.agentCardBody}>
@@ -336,7 +328,7 @@ const ThreadsView = memo(function ThreadsView({run, agents, providers, activity,
   return <>
     <View style={styles.top}>
       <View style={styles.backTitle}>
-        <PanelHeaderButton icon="chevronLeft" label="Back" size={17} onPress={onBack} />
+        <PanelHeaderButton icon="chevronLeft" label="Back" size={19} onPress={onBack} />
         <Text selectable={false} numberOfLines={1} style={styles.title}>Sub-agent threads</Text>
       </View>
       <View style={styles.topActions}>
@@ -366,7 +358,7 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
   return <>
     <View style={styles.top}>
       <View style={styles.backTitle}>
-        <PanelHeaderButton icon="chevronLeft" label={backLabel} size={17} onPress={onBack} />
+        <PanelHeaderButton icon="chevronLeft" label={backLabel} size={19} onPress={onBack} />
         <Face provider={provider} size={26} status={doingLabel ? 'working' : 'online'} paused={paused} />
         <View style={styles.agentTitleCopy}>
           <View style={styles.agentTitleLine}>
@@ -412,7 +404,7 @@ function EntryCopyButton({body, label, onKeepVisible}: {body: string; label: str
   return <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Copy ${label}`} onPress={onCopy} hitSlop={6}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     style={({pressed}) => [styles.entryCopy, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-    <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={11.5} />
+    <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={13} />
     <Text selectable={false} style={[styles.entryCopyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
   </Pressable>;
 }
@@ -437,7 +429,7 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
     <View style={styles.entryHead}>
       {isReview ? (
         <View style={styles.entryHeadTitle}>
-          <Icon name={passed ? 'shieldCheck' : 'circleAlert'} size={14} stroke={2} color={passed ? colors.pass : colors.fail} />
+          <Icon name={passed ? 'shieldCheck' : 'circleAlert'} size={16} stroke={2} color={passed ? colors.pass : colors.fail} />
           <Text selectable={false} numberOfLines={1} style={styles.reviewHeading}>{`Review${reviewTarget}`}</Text>
           <View style={[styles.verdictPill, {backgroundColor: passed ? colors.passTint : colors.failTint}]}>
             <Text selectable={false} style={[styles.verdictPillText, {color: passed ? colors.pass : colors.fail}]}>
@@ -448,7 +440,7 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
       ) : (
         <View style={styles.entryHeadTitle}>
           {said.tone === 'plain' ? null
-            : <Icon name={said.tone === 'pass' ? 'circleCheck' : 'circleAlert'} size={13} stroke={2}
+            : <Icon name={said.tone === 'pass' ? 'circleCheck' : 'circleAlert'} size={15} stroke={2}
               color={said.tone === 'pass' ? colors.pass : failed ? colors.danger : colors.fail} />}
           <Text selectable={false} numberOfLines={1} style={[styles.caption, failed && {color: colors.danger}]}>{said.text}</Text>
         </View>
@@ -492,7 +484,7 @@ const SubAgentRow = memo(function SubAgentRow({handle, runId, provider, name, as
         <Text selectable={false} numberOfLines={1} style={styles.subAgentName}>{name}</Text>
         {asked ? <Text selectable={false} numberOfLines={1} style={styles.subAgentAsked}>{asked}</Text> : null}
       </View>
-      <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={14} />
+      <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={16} />
     </>}
   </Hoverable>;
 });
@@ -555,7 +547,7 @@ const useStyles = themed(colors => StyleSheet.create({
   agentHeaderSub: {fontSize: 11.5, color: colors.muted},
   title: {fontSize: 14, fontWeight: '600', color: colors.text, flexShrink: 1},
   topActions: {flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0, zIndex: 3},
-  headerButton: {width: 28, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
+  headerButton: {width: 30, height: 30, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
   rosterContent: {paddingLeft: 10, paddingRight: 16, paddingTop: 12, paddingBottom: 24, gap: 2},
   sectionHeader: {paddingHorizontal: 8, paddingTop: 12, paddingBottom: 4},
   sectionHeaderFirst: {paddingTop: 2},

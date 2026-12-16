@@ -185,6 +185,18 @@ export function memberIdleLine(agent: Pick<Agent, 'handle' | 'role' | 'auto'>, l
     .filter(Boolean).join(' · ');
 }
 
+/**
+ * A member's seat in words, under its model's name while it is not at work: which worker it is, then Auto or its
+ * effort (Default too) when its model takes efforts, Fast when on, and At limit ("Worker 1 · High · Fast"). Empty when
+ * there is nothing to say.
+ */
+export function memberSeatLine(agent: Pick<Agent, 'handle' | 'role' | 'auto' | 'provider' | 'model' | 'effort' | 'fast'>, providers: Provider[], limited: boolean): string {
+  const model = resolvedModel(agent, providers);
+  const effort = agent.auto ? 'Auto' : model?.efforts.length ? agentEffortLabel(agent, providers) ?? effortLabel(DEFAULT) : null;
+  return [agent.role === 'worker' ? roleLabel(agent.handle) : null, effort, agent.fast && model?.fast ? 'Fast' : null, limited ? 'At limit' : null]
+    .filter(Boolean).join(' · ');
+}
+
 /** The words of a model search, lowercased: every one must match. */
 export function searchWords(query: string): string[] {
   return query.toLowerCase().split(/\s+/).filter(Boolean);

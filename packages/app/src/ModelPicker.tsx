@@ -1,11 +1,12 @@
-import React, {memo, useRef, useState} from 'react';
-import {ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle} from 'react-native';
+import React, {memo, useMemo, useRef, useState, type ReactNode} from 'react';
+import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle} from 'react-native';
 import {CircleFill} from './Avatar';
 import {Hoverable} from './controls';
-import {macos, noFocusRing, useCursorOver, windows} from './host';
+import type {Size} from './aim';
+import {hoverProps, macos, noFocusRing, useCursorOver, windows} from './host';
 import {Icon} from './Icon';
-import {measure, MenuRow, MenuRule, Popover, type Rect} from './Menu';
-import {useViewport} from './Portal';
+import {measure, MenuRow, MenuRule, PopoverSheet, SubmenuPanel, useSubmenuAim, type Rect, type SubmenuAim} from './Menu';
+import {Portal, useViewport} from './Portal';
 import {ProviderMark} from './ProviderMark';
 import type {Model, Provider, Seat} from './protocol';
 import {autoMatches, DEFAULT, effortLabel, modelLabel, modelsMatching, pickModel} from './team';
@@ -41,34 +42,87 @@ export const SwapBadge = memo(function SwapBadge({label, ring, size = 16, style,
   </Hoverable>;
 });
 
-/** A small word that is on or off: an effort, or Fast. */
-function Chip({label, on, onPress}: {label: string; on: boolean; onPress: () => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  return <Hoverable accessibilityRole="radio" accessibilityLabel={label} accessibilityState={{checked: on}} onPress={onPress}
-    style={({hovered, pressed}) => [styles.chip, on ? styles.chipOn : hovered && {backgroundColor: colors.menuField}, pressed && {opacity: 0.75}]}>
-    <Text selectable={false} style={[styles.chipText, on && styles.chipTextOn]}>{label}</Text>
-  </Hoverable>;
+/** How wide a model's submenu is. */
+const SUBMENU_WIDTH = 180;
+/** A rule in a menu, with the space around it. */
+const RULE_HEIGHT = 15;
+
+/** Whether a model has efforts or a fast mode to choose, in a submenu beside its row. */
+function hasSubmenu(model: Model): boolean {
+  return model.efforts.length > 0 || model.fast;
 }
 
-/** The effort and fast mode of the model that is chosen, under its row. */
-function Tuning({seat, model, onPick}: {seat: Seat; model: Model; onPick: (seat: Seat) => void}) {
-  const styles = useStyles();
-  if (!model.efforts.length && !model.fast) return null;
-  return <View style={styles.tuning}>
-    {model.efforts.length ? [DEFAULT, ...model.efforts].map(effort => <Chip key={effort} label={effortLabel(effort)} on={seat.effort === effort}
-      onPress={() => { if (seat.effort !== effort) onPick({...seat, effort}); }} />) : null}
-    {model.fast ? <>
-      {model.efforts.length ? <View style={styles.chipRule} /> : null}
-      <Chip label="Fast" on={seat.fast} onPress={() => onPick({...seat, fast: !seat.fast})} />
-    </> : null}
+/** How big a model's submenu is: Default and its efforts, then Fast after a rule. */
+function submenuSize(model: Model): Size {
+  return {width: SUBMENU_WIDTH, height: 16 + (1 + model.efforts.length) * ACTION_HEIGHT + (model.fast ? RULE_HEIGHT + ACTION_HEIGHT : 0)};
+}
+
+/** A model's row: a check when it is on, a chevron when it has a submenu, lit while that is open. */
+function ModelRow({id, label, on, more, aim, onPick}: {
+  id: string; label: string; on: boolean; more: boolean; aim: SubmenuAim; onPick: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const ref = useRef<View>(null);
+  const [hovered, setHovered] = useState(false);
+  const latest = useRef(aim); latest.current = aim;
+  const hover = useMemo(() => hoverProps((over, event) => {
+    setHovered(over);
+    latest.current.pointer(id, more ? ref : null)(over, event);
+  }), [id, more]);
+  const open = aim.open?.id === id;
+  return <View ref={ref} collapsable={false} {...hover}
+    style={[styles.row, (open || hovered) && {backgroundColor: open ? colors.menuSelected : colors.menuField}]}>
+    <Pressable accessibilityRole="menuitem" accessibilityLabel={label} accessibilityState={{selected: on, expanded: more ? open : undefined}}
+      onPress={() => (more ? aim.press(id, ref) : onPick())} style={styles.rowPress}>
+      <Text numberOfLines={1} selectable={false} style={styles.rowText}>{label}</Text>
+      {on ? <Icon name="check" color={colors.text} size={14} /> : null}
+      {more ? <Icon name="chevronRight" color={colors.secondary} size={13} /> : null}
+    </Pressable>
   </View>;
 }
 
+/** A row with no submenu of its own: pointing at it closes the one open, as `useSubmenuAim` allows. */
+function Plain({id, aim, children}: {id: string; aim: SubmenuAim; children: ReactNode}) {
+  return <View {...hoverProps(aim.pointer(id, null))}>{children}</View>;
+}
+
 /**
- * The models of every signed-in CLI, with Auto first when `auto`, under a search field: a pick applies at once, Enter
- * takes the first model found. Under the model that is on, its efforts and Fast. `actions` are rows at the foot, such
- * as Remove or Off. With `unset` nothing is checked: seats that differ, or a reviewer that is off; `value` is then only
- * where a model's effort comes from.
+ * A model's submenu: Default and its efforts, of which a press takes the model and closes the picker, then Fast. Fast
+ * holds its choice until an effort is pressed, or applies at once when the model is `current`, the seat that is on.
+ */
+function Efforts({provider, model, current, value, onPick, onClose}: {
+  provider: Provider['id']; model: Model; current: Seat | null; value: Seat | null; onPick: (seat: Seat) => void; onClose: () => void;
+}) {
+  const {colors} = useTheme();
+  const [fast, setFast] = useState(() => pickModel(value, provider, model).fast);
+  const check = <Icon name="check" color={colors.text} size={14} />;
+  // The same seat again is no pick at all.
+  const take = (effort: string) => {
+    const seat: Seat = {provider, model: model.id, effort, fast: model.fast && fast};
+    onClose();
+    if (!current || current.effort !== seat.effort || current.fast !== seat.fast) onPick(seat);
+  };
+  const toggleFast = () => {
+    setFast(!fast);
+    if (current) onPick({...current, fast: !fast});
+  };
+  return <>
+    {[DEFAULT, ...model.efforts].map(effort => {
+      const on = current?.effort === effort;
+      return <MenuRow key={effort} label={effortLabel(effort)} selected={on} right={on ? check : null} onPress={() => take(effort)} />;
+    })}
+    {model.fast ? <>
+      <MenuRule />
+      <MenuRow label="Fast" right={fast ? check : null} onPress={toggleFast} />
+    </> : null}
+  </>;
+}
+
+/**
+ * The models of every signed-in CLI, with Auto first when `auto`, under a search field. A model with efforts or a
+ * fast mode opens them in a submenu beside its row, and is taken only when an effort is; one without is taken at
+ * once, and Enter takes the first model found. `actions` are rows at the foot, such as Remove or Off. With `unset`
+ * nothing is checked: seats that differ, or a reviewer that is off; `value` is then only where a model's effort comes from.
  */
 export const ModelPicker = memo(function ModelPicker({anchor, label, providers, value, auto, unset, actions, onPick, onClose}: {
   anchor: Rect; label: string; providers: Provider[]; value: Seat | null; auto?: boolean; unset?: boolean; actions?: PickerAction[];
@@ -96,45 +150,67 @@ export const ModelPicker = memo(function ModelPicker({anchor, label, providers, 
       if (!isOn(first.provider.id, model)) onPick(pickModel(value, first.provider.id, model));
     }
   };
+  const byId = new Map<string, {provider: Provider['id']; model: Model}>(found.flatMap(({provider, models}) => models.map(model => [`${provider.id}/${model.id}`, {provider: provider.id, model}] as const)));
+  const aim = useSubmenuAim(id => {
+    const entry = byId.get(id);
+    return entry ? submenuSize(entry.model) : {width: SUBMENU_WIDTH, height: 0};
+  });
+  const opened = aim.open ? byId.get(aim.open.id) : undefined;
+  // The list scrolled away from under the submenu: it closes. A host that reports a scroll that moved nothing is ignored.
+  const scrolledTo = useRef(0);
+  const onScroll = (event: {nativeEvent: {contentOffset: {y: number}}}) => {
+    const y = event.nativeEvent.contentOffset.y;
+    if (Math.abs(y - scrolledTo.current) < 1) return;
+    scrolledTo.current = y;
+    aim.close();
+  };
   // It opens below the badge, or above it when there is more room there, and scrolls within what the window has.
   const viewport = useViewport();
   const below = viewport.height - (anchor.y + anchor.height) - 6 - 8;
   const roomAbove = anchor.y - 6 - 8;
   const above = below < 360 && roomAbove > below;
   const maxHeight = Math.max(80, Math.min(MAX_HEIGHT, above ? roomAbove : below) - SEARCH_HEIGHT - (actions?.length ? actions.length * ACTION_HEIGHT + 9 : 0));
-  return <Popover anchor={anchor} width={WIDTH} offset={6} above={above} label={label} onClose={onClose} style={styles.panel}>
-    <View {...fieldOver} style={styles.search}>
-      <Icon name="search" color={colors.secondary} size={14} />
-      <TextInput autoFocus {...noFocusRing} spellCheck={false} autoCorrect={false} autoCapitalize="none"
-        value={query} onChangeText={setQuery} onSubmitEditing={submit} placeholder="Search models…" placeholderTextColor={colors.placeholder}
-        selectionColor={windows ? undefined : colors.selection} accessibilityLabel="Search models" style={styles.searchInput} />
-    </View>
-    <ScrollView {...noFocusRing} style={[{maxHeight}, searching && listHeight !== null && {height: Math.min(listHeight, maxHeight)}]}
-      contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled"
-      onLayout={event => { if (!searching) setListHeight(event.nativeEvent.layout.height); }}>
-      {showAuto ? <MenuRow label="Auto" selected={!unset && !value} right={!unset && !value ? <Icon name="check" color={colors.text} size={14} /> : null}
-        onPress={close(pickAuto)} /> : null}
-      {found.map(({provider, models}, index) => <View key={provider.id}>
-        {showAuto || index > 0 ? <MenuRule /> : null}
-        <View style={styles.section}>
-          <ProviderMark provider={provider.id} size={12} />
-          <Text selectable={false} style={styles.sectionTitle}>{provider.name}</Text>
-        </View>
-        {models.map(model => {
-          const on = isOn(provider.id, model);
-          return <View key={model.id}>
-            <MenuRow label={modelLabel(model)} selected={on} right={on ? <Icon name="check" color={colors.text} size={14} /> : null}
-              onPress={() => { if (!on) onPick(pickModel(value, provider.id, model)); }} />
-            {on && value ? <Tuning seat={value} model={model} onPick={onPick} /> : null}
-          </View>;
-        })}
-      </View>)}
-      {searching && !showAuto && !found.length ?<Text selectable={false} numberOfLines={2} style={styles.empty}>{`No models match “${query.trim()}”`}</Text> : null}
-    </ScrollView>
-    {actions?.length ? <View style={styles.foot}>
-      {actions.map(action => <MenuRow key={action.label} label={action.label} danger={action.danger} onPress={close(action.onPress)} />)}
-    </View> : null}
-  </Popover>;
+  return <Portal>
+    <PopoverSheet anchor={anchor} width={WIDTH} offset={6} above={above} label={label} onClose={onClose} style={styles.panel}>
+      <View {...fieldOver} style={styles.search}>
+        <Icon name="search" color={colors.secondary} size={14} />
+        <TextInput autoFocus {...noFocusRing} spellCheck={false} autoCorrect={false} autoCapitalize="none"
+          value={query} onChangeText={text => { setQuery(text); aim.close(); }} onSubmitEditing={submit} placeholder="Search models…"
+          placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection} accessibilityLabel="Search models"
+          style={styles.searchInput} />
+      </View>
+      <ScrollView {...noFocusRing} style={[{maxHeight}, searching && listHeight !== null && {height: Math.min(listHeight, maxHeight)}]}
+        contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled" onScroll={onScroll} scrollEventThrottle={16}
+        onLayout={event => { if (!searching) setListHeight(event.nativeEvent.layout.height); }}>
+        {showAuto ? <Plain id="auto" aim={aim}>
+          <MenuRow label="Auto" selected={!unset && !value} right={!unset && !value ? <Icon name="check" color={colors.text} size={14} /> : null}
+            onPress={close(pickAuto)} />
+        </Plain> : null}
+        {found.map(({provider, models}, index) => <View key={provider.id}>
+          {showAuto || index > 0 ? <MenuRule /> : null}
+          <View style={styles.section}>
+            <ProviderMark provider={provider.id} size={12} />
+            <Text selectable={false} style={styles.sectionTitle}>{provider.name}</Text>
+          </View>
+          {models.map(model => {
+            const on = isOn(provider.id, model);
+            return <ModelRow key={model.id} id={`${provider.id}/${model.id}`} label={modelLabel(model)} on={on} more={hasSubmenu(model)} aim={aim}
+              onPick={close(() => { if (!on) onPick(pickModel(value, provider.id, model)); })} />;
+          })}
+        </View>)}
+        {searching && !showAuto && !found.length ?<Text selectable={false} numberOfLines={2} style={styles.empty}>{`No models match “${query.trim()}”`}</Text> : null}
+      </ScrollView>
+      {actions?.length ? <View style={styles.foot}>
+        {actions.map(action => <Plain key={action.label} id={`action/${action.label}`} aim={aim}>
+          <MenuRow label={action.label} danger={action.danger} onPress={close(action.onPress)} />
+        </Plain>)}
+      </View> : null}
+    </PopoverSheet>
+    {aim.open && opened ? <SubmenuPanel open={aim.open} label={modelLabel(opened.model)} onReach={aim.reached}>
+      <Efforts key={aim.open.id} provider={opened.provider} model={opened.model} current={isOn(opened.provider, opened.model) ? value : null}
+        value={value} onPick={onPick} onClose={onClose} />
+    </SubmenuPanel> : null}
+  </Portal>;
 });
 
 const useStyles = themed(colors => StyleSheet.create({
@@ -148,11 +224,7 @@ const useStyles = themed(colors => StyleSheet.create({
   foot: {paddingVertical: 4, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder},
   section: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 18, paddingTop: 4, paddingBottom: 4},
   sectionTitle: {fontSize: 11.5, fontWeight: '600', color: colors.muted},
-  tuning: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 4, paddingLeft: 38, paddingRight: 14, paddingTop: 4, paddingBottom: 6},
-  chip: {height: 22, paddingHorizontal: 8, borderRadius: 11, justifyContent: 'center'},
-  chipOn: {backgroundColor: colors.menuSelected},
-  chipText: {fontSize: 12, color: colors.secondary},
-  // The same weight as the others: a chip that turns on keeps its width and its neighbours their places.
-  chipTextOn: {color: colors.text},
-  chipRule: {width: StyleSheet.hairlineWidth, height: 14, marginHorizontal: 3, backgroundColor: colors.menuBorder},
+  row: {height: ACTION_HEIGHT, marginHorizontal: 8, borderRadius: 6},
+  rowPress: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 30, paddingRight: 11},
+  rowText: {flex: 1, fontSize: 15, color: colors.text},
 }));

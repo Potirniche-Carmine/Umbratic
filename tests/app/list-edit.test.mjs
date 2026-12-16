@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {continueMarkdownList} from '../../packages/app/src/listEdit.ts';
+import {caretAfter, continueMarkdownList} from '../../packages/app/src/listEdit.ts';
 
 test('continueMarkdownList continues ordered lists with dot or parenthesis markers', () => {
   const dotPrev = '1. First item';
@@ -101,4 +101,33 @@ test('continueMarkdownList leaves non-list lines and non-single-newline edits un
   assert.equal(continueMarkdownList('- item', '- item\n\n', '- item'.length), null);
   assert.equal(continueMarkdownList('- item', '- ite', 5), null);
   assert.equal(continueMarkdownList('- item', '- itemx', 6), null);
+});
+
+test('continueMarkdownList finds the newline from a caret the field already moved past it', () => {
+  // The field put the newline in itself and said where its caret went first: just after the newline.
+  const prev = '- one';
+  assert.deepEqual(continueMarkdownList(prev, `${prev}\n`, prev.length + 1), {text: '- one\n- ', cursor: '- one\n- '.length});
+  const mid = '- alpha beta';
+  assert.deepEqual(continueMarkdownList(mid, '- alpha\n beta', '- alpha\n'.length), {text: '- alpha\n-  beta', cursor: '- alpha\n- '.length});
+  // A new line put in at the start of a line continues nothing, whichever caret is known.
+  const lines = '- a\n- b';
+  const blank = '- a\n\n- b';
+  assert.equal(continueMarkdownList(lines, blank, '- a\n'.length), null);
+  assert.equal(continueMarkdownList(lines, blank, '- a\n\n'.length), null);
+  // One that matches neither is left alone.
+  assert.equal(continueMarkdownList(lines, blank, 0), null);
+});
+
+test('caretAfter puts the caret after what the field typed, from the caret before or after it', () => {
+  // A new line in the middle, at the end, and in place of a selection.
+  assert.equal(caretAfter('abcd', 'ab\ncd', {start: 2, end: 2}), 3);
+  assert.equal(caretAfter('abcd', 'abcd\n', {start: 4, end: 4}), 5);
+  assert.equal(caretAfter('abcd', 'a\nd', {start: 1, end: 3}), 2);
+  // A caret already moved past the edit finds the edit.
+  assert.equal(caretAfter('abcd', 'ab\ncd', {start: 3, end: 3}), 3);
+  assert.equal(caretAfter('ab', 'ab\n', {start: 3, end: 3}), 3);
+  // Pasted text, and a character taken away before and after the caret.
+  assert.equal(caretAfter('one two', 'one big two', {start: 4, end: 4}), 8);
+  assert.equal(caretAfter('abcd', 'acd', {start: 2, end: 2}), 1);
+  assert.equal(caretAfter('abcd', 'abd', {start: 2, end: 2}), 2);
 });

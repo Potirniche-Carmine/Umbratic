@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, atLimit, agentStatus, autoMatches, memberIdleLine, modelsMatching, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, pickModel, roleLabel, sameSeat, seatSummary, subagentsAtWork, teamPreview, teamSetup} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, atLimit, agentStatus, autoMatches, memberIdleLine, memberSeatLine, modelsMatching, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, pickModel, roleLabel, sameSeat, seatSummary, subagentsAtWork, teamPreview, teamSetup} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true,
   models: models.map(model => ({fast: false, ...model})),
@@ -220,6 +220,15 @@ test('a member at rest says which worker it is, Auto and At limit, and nothing m
   assert.equal(memberIdleLine({handle: 'lead', role: 'lead', auto: true}, false), 'Auto');
   assert.equal(memberIdleLine({handle: 'reviewer', role: 'reviewer', auto: false}, true), 'At limit');
   assert.equal(memberIdleLine({handle: 'lead', role: 'lead', auto: false}, false), '');
+});
+
+test('a member\'s seat line says which worker, Auto or its effort, Fast and At limit, and nothing for a model without efforts', () => {
+  assert.equal(memberSeatLine(agent('lead', 'lead', 'claude', 'opus', 'high', {fast: true}), providers, false), 'High · Fast');
+  assert.equal(memberSeatLine(agent('lead', 'lead', 'claude', 'opus', 'default'), providers, false), 'Default');
+  assert.equal(memberSeatLine(agent('worker-2', 'worker', 'claude', 'haiku', 'high', {auto: true}), providers, true), 'Worker 2 · Auto · At limit');
+  assert.equal(memberSeatLine(agent('worker-1', 'worker', 'claude', 'haiku', 'xhigh'), providers, false), 'Worker 1 · Default');
+  assert.equal(memberSeatLine(agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), providers, false), '');
+  assert.equal(memberSeatLine(agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), providers, true), 'At limit');
 });
 
 test('a model search finds models by name, id or CLI, every word, and leaves out CLIs with none', () => {

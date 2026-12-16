@@ -10,13 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 
 use crate::model::{
-    Automation, Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Seat, Settings, Step, StepKind, Task, TaskLanding,
+    Automation, Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Seat, Settings, Step, StepAct, StepKind, Task, TaskLanding,
     TaskStatus, TeamSetup, Verdict, Waiting, LEAD,
 };
 use crate::providers::Did;
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 23;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 const MAX_READERS: usize = 4;
 
@@ -47,7 +47,7 @@ create table sessions (channel_id text not null references channels(id) on delet
 create index sessions_lead on sessions (channel_id, provider) where handle = 'lead';
 create table steps (id integer primary key, channel_id text not null references channels(id) on delete cascade,
   run_id text not null, handle text not null, after_seq integer not null, kind text not null, body text not null,
-  detail text, at integer not null, call_id text, within_call text);
+  detail text, at integer not null, call_id text, within_call text, act text);
 create index steps_by_agent on steps (channel_id, run_id, handle, id);
 create index steps_by_channel_id on steps (channel_id, id);
 create index steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';
@@ -85,6 +85,11 @@ create index if not exists automations_by_channel on automations (channel_id);
 /// `data:` URLs.
 const MIGRATE_21_TO_22: &str = "
 alter table channels add column draft_images text;
+";
+
+/// Brings a v22 database to v23 in place: a tool step says what kind of thing it did.
+const MIGRATE_22_TO_23: &str = "
+alter table steps add column act text;
 ";
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
@@ -521,6 +526,37 @@ fn step_kind_str(kind: StepKind) -> &'static str {
     }
 }
 
+fn step_act_str(act: StepAct) -> &'static str {
+    match act {
+        StepAct::Read => "read",
+        StepAct::Edit => "edit",
+        StepAct::Run => "run",
+        StepAct::Search => "search",
+        StepAct::Web => "web",
+        StepAct::Agent => "agent",
+        StepAct::TaskAdded => "taskAdded",
+        StepAct::TaskStarted => "taskStarted",
+        StepAct::TaskCompleted => "taskCompleted",
+        StepAct::Other => "other",
+    }
+}
+
+fn step_act_from_str(text: &str) -> Option<StepAct> {
+    Some(match text {
+        "read" => StepAct::Read,
+        "edit" => StepAct::Edit,
+        "run" => StepAct::Run,
+        "search" => StepAct::Search,
+        "web" => StepAct::Web,
+        "agent" => StepAct::Agent,
+        "taskAdded" => StepAct::TaskAdded,
+        "taskStarted" => StepAct::TaskStarted,
+        "taskCompleted" => StepAct::TaskCompleted,
+        "other" => StepAct::Other,
+        _ => return None,
+    })
+}
+
 fn step_kind_from_str(text: &str) -> StepKind {
     match text {
         "tool" => StepKind::Tool,
@@ -559,8 +595,8 @@ fn parse_author_cached(raw: Option<&str>, cache: &mut Vec<(String, Author)>) -> 
     Some(parsed)
 }
 
-const INSERT_STEP: &str = "insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call)
-     values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+const INSERT_STEP: &str = "insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act)
+     values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
 
 fn step_of(id: i64, channel_id: &str, run_id: &str, handle: &str, after: i64, at: i64, did: Did) -> Step {
     Step {
@@ -575,6 +611,7 @@ fn step_of(id: i64, channel_id: &str, run_id: &str, handle: &str, after: i64, at
         at,
         call: did.call,
         within: did.within,
+        act: did.act,
     }
 }
 
@@ -592,6 +629,7 @@ fn map_step_row(channel_id: &str, row: &Row) -> rusqlite::Result<Step> {
         at: row.get(7)?,
         call: row.get(8)?,
         within: row.get(9)?,
+        act: row.get::<_, Option<String>>(10)?.as_deref().and_then(step_act_from_str),
     })
 }
 
@@ -752,7 +790,7 @@ impl Store {
         let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         if version < SCHEMA_VERSION {
             let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0)).map_err(failed)?;
-            if (19..=21).contains(&version) && tables > 0 {
+            if (19..=22).contains(&version) && tables > 0 {
                 let tx = db.unchecked_transaction().map_err(failed)?;
                 if version == 19 {
                     tx.execute_batch(MIGRATE_19_TO_20).map_err(failed)?;
@@ -761,7 +799,10 @@ impl Store {
                     tx.execute_batch(MIGRATE_20_TO_21).map_err(failed)?;
                     backfill_channel_questions(&tx)?;
                 }
-                tx.execute_batch(MIGRATE_21_TO_22).map_err(failed)?;
+                if version <= 21 {
+                    tx.execute_batch(MIGRATE_21_TO_22).map_err(failed)?;
+                }
+                tx.execute_batch(MIGRATE_22_TO_23).map_err(failed)?;
                 tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
                 tx.commit().map_err(failed)?;
                 crate::log_info!("store", "brought the schema v{version} database to v{SCHEMA_VERSION}");
@@ -1925,7 +1966,8 @@ impl Store {
                                             item.did.detail,
                                             item.at,
                                             item.did.call,
-                                            item.did.within
+                                            item.did.within,
+                                            item.did.act.map(step_act_str)
                                         ])
                                         .map_err(failed)
                                     {
@@ -2008,7 +2050,7 @@ impl Store {
             db.prepare_cached(INSERT_STEP)
                 .map_err(failed)
                 .and_then(|mut stmt| {
-                    stmt.execute(params![channel_id, run_id, handle, after, step_kind_str(did.kind), did.body, did.detail, at, did.call, did.within])
+                    stmt.execute(params![channel_id, run_id, handle, after, step_kind_str(did.kind), did.body, did.detail, at, did.call, did.within, did.act.map(step_act_str)])
                         .map_err(failed)
                 })
                 .map(|_| step_of(db.last_insert_rowid(), channel_id, run_id, handle, after, at, did))
@@ -2045,7 +2087,7 @@ impl Store {
         {
             let mut stmt = tx.prepare_cached(INSERT_STEP).map_err(failed)?;
             for did in items {
-                stmt.execute(params![channel_id, run_id, handle, after, step_kind_str(did.kind), did.body, did.detail, at, did.call, did.within])
+                stmt.execute(params![channel_id, run_id, handle, after, step_kind_str(did.kind), did.body, did.detail, at, did.call, did.within, did.act.map(step_act_str)])
                     .map_err(failed)?;
                 out.push(step_of(tx.last_insert_rowid(), channel_id, run_id, handle, after, at, did));
             }
@@ -2105,7 +2147,7 @@ impl Store {
         let db = self.read_lock();
         let Some(limit) = limit else {
             let mut query = db
-                .prepare_cached("select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call from steps where channel_id = ?1 and run_id = ?2 and handle = ?3 order by id")
+                .prepare_cached("select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps where channel_id = ?1 and run_id = ?2 and handle = ?3 order by id")
                 .map_err(failed)?;
             let rows = query.query_map(params![channel_id, run_id, handle], |row| map_step_row(channel_id, row)).map_err(failed)?;
             return rows.collect::<rusqlite::Result<_>>().map_err(failed);
@@ -2114,7 +2156,7 @@ impl Store {
         let mut out: Vec<Step> = if let Some(before) = before_id {
             let mut query = db
                 .prepare_cached(
-                    "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call from steps
+                    "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps
                      where channel_id = ?1 and run_id = ?2 and handle = ?3 and id < ?4
                      order by id desc limit ?5",
                 )
@@ -2124,7 +2166,7 @@ impl Store {
         } else {
             let mut query = db
                 .prepare_cached(
-                    "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call from steps
+                    "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps
                      where channel_id = ?1 and run_id = ?2 and handle = ?3
                      order by id desc limit ?4",
                 )
@@ -2139,7 +2181,7 @@ impl Store {
     fn last_steps_in(db: &Connection, channel_id: &str) -> Result<Vec<Step>> {
         let mut query = db
             .prepare_cached(
-                "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call from steps
+                "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps
                  where id in (select max(id) from steps where channel_id = ?1 and kind = 'tool' group by handle)
                  order by id",
             )
@@ -2833,7 +2875,7 @@ mod tests {
         {
             let db = Connection::open(&db_path).unwrap();
             let v19 = SCHEMA
-                .replace(" draft_images text,", "")
+                .replace(" draft_images text,", "").replace(", act text", "")
                 .replace(", call_id text, within_call text", "")
                 .replace(", question text", "")
                 .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
@@ -2867,6 +2909,7 @@ mod tests {
             detail: None,
             call: call.map(str::to_owned),
             within: within.map(str::to_owned),
+            act: None,
         };
         let added = store
             .add_steps_batch("c1", "r1", "lead", 2, vec![did("Working with a sub-agent", Some("toolu_1"), None), did("Running ls", None, Some("toolu_1"))])
@@ -2897,7 +2940,7 @@ mod tests {
         {
             let db = Connection::open(&db_path).unwrap();
             let v20 = SCHEMA
-                .replace(" draft_images text,", "")
+                .replace(" draft_images text,", "").replace(", act text", "")
                 .replace(", question text", "")
                 .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
                 .replace("create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');\n", "")
@@ -3124,7 +3167,7 @@ mod tests {
         let ws = store.add_channel(ChannelKind::Channel, "general", Some("/tmp/repo"), None, false).unwrap().id;
         let mut ids = Vec::new();
         for i in 1..=12 {
-            let step = store.add_step(&ws, "r1", "worker-1", 1, Did { kind: StepKind::Tool, body: format!("step {i}"), detail: None, call: None, within: None }).unwrap();
+            let step = store.add_step(&ws, "r1", "worker-1", 1, Did { kind: StepKind::Tool, body: format!("step {i}"), detail: None, call: None, within: None, act: None }).unwrap();
             ids.push(step.id);
         }
         // Reader connection sees WAL writes immediately and returns pages oldest-first.
@@ -3146,7 +3189,7 @@ mod tests {
             let mut stmt = reader.prepare(&format!("explain query plan {sql}")).unwrap();
             stmt.query_map([], |row| row.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect()
         };
-        let step_plan = plan("select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call from steps where channel_id = 'w' and run_id = 'r' and handle = 'h' and id < 99 order by id desc limit 40");
+        let step_plan = plan("select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act from steps where channel_id = 'w' and run_id = 'r' and handle = 'h' and id < 99 order by id desc limit 40");
         assert!(step_plan.iter().any(|line| line.contains("steps_by_agent")), "{step_plan:?}");
         let msg_plan = plan("select coalesce(max(seq), 0) from messages where channel_id = 'w' and main = 1 and sender <> 'user' and seq <= 99");
         assert!(msg_plan.iter().any(|line| line.contains("messages_main")), "{msg_plan:?}");
@@ -3339,7 +3382,7 @@ mod tests {
 
         // A database of an earlier version that is kept is not due one; one that is replaced starts afresh, and is.
         for (version, schema, due) in [
-            (21, SCHEMA.replace(" draft_images text,", ""), false),
+            (21, SCHEMA.replace(" draft_images text,", "").replace(", act text", ""), false),
             (13, "create table folders (id text primary key);".to_owned(), true),
         ] {
             let older = tempfile::tempdir().unwrap();
@@ -3362,7 +3405,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             let db = Connection::open(&db_path).unwrap();
-            let v21 = SCHEMA.replace(" draft_images text,", "");
+            let v21 = SCHEMA.replace(" draft_images text,", "").replace(", act text", "");
             assert_ne!(v21, SCHEMA);
             db.execute_batch(&v21).unwrap();
             db.execute_batch(
@@ -3384,6 +3427,36 @@ mod tests {
         // Opened again it stays v22 with what it kept.
         let store = Store::open(&db_path).unwrap();
         assert_eq!(store.draft_images("c1").unwrap().len(), 1);
+    }
+
+    /// A v22 database is kept and brought to v23 in place: its steps say no act, and a new tool step keeps its own.
+    #[test]
+    fn a_v22_database_is_kept_and_steps_say_what_they_did() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            let v22 = SCHEMA.replace(", act text", "");
+            assert_ne!(v22, SCHEMA);
+            db.execute_batch(&v22).unwrap();
+            db.execute_batch(
+                "insert into channels (id, kind, name, created_at) values ('c1', 'dm', 'Claude', 1);
+                 insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at) values ('c1', 'r1', 'lead', 1, 'tool', 'Reading a.rs', null, 5);
+                 pragma user_version = 22;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(store.steps("c1", "r1", "lead").unwrap()[0].act, None);
+        let did = |act| Did { kind: StepKind::Tool, body: "Added task Ship it".to_owned(), detail: None, call: None, within: None, act };
+        store.add_steps_batch("c1", "r1", "lead", 2, vec![did(Some(StepAct::TaskAdded)), did(Some(StepAct::TaskStarted))]).unwrap();
+        store.add_step("c1", "r1", "lead", 2, did(Some(StepAct::Run))).unwrap();
+        drop(store);
+        let store = Store::open(&db_path).unwrap();
+        let acts: Vec<Option<StepAct>> = store.steps("c1", "r1", "lead").unwrap().into_iter().map(|step| step.act).collect();
+        assert_eq!(acts, [None, Some(StepAct::TaskAdded), Some(StepAct::TaskStarted), Some(StepAct::Run)]);
     }
 
     #[test]
@@ -3426,10 +3499,10 @@ mod tests {
         let ws = store.add_channel(ChannelKind::Channel, "general", Some("/tmp/repo"), None, false).unwrap().id;
         let dm = store.add_channel(ChannelKind::Dm, "New chat", None, Some(&seat()), false).unwrap().id;
 
-        let old_batch: Vec<Did> = (0..600).map(|i| Did { kind: StepKind::Tool, body: format!("old {i}"), detail: None, call: None, within: None }).collect();
+        let old_batch: Vec<Did> = (0..600).map(|i| Did { kind: StepKind::Tool, body: format!("old {i}"), detail: None, call: None, within: None, act: None }).collect();
         let kept_old = store.add_steps_batch(&ws, "old-run", LEAD, 1, old_batch).unwrap();
         assert_eq!(kept_old.len(), 600);
-        let new_batch: Vec<Did> = (0..100).map(|i| Did { kind: StepKind::Tool, body: format!("new {i}"), detail: None, call: None, within: None }).collect();
+        let new_batch: Vec<Did> = (0..100).map(|i| Did { kind: StepKind::Tool, body: format!("new {i}"), detail: None, call: None, within: None, act: None }).collect();
         store.add_steps_batch(&ws, "active-run", LEAD, 2, new_batch).unwrap();
 
         // 700 > max(100) + 500 -> prunes oldest steps from `old-run` while preserving `active-run`.
@@ -3465,7 +3538,7 @@ mod tests {
         let w2 = store.add_channel(ChannelKind::Channel, "W2", Some("/tmp/f2"), None, false).unwrap().id;
         let big = "x".repeat(4000);
         for ws in [&w1, &w2] {
-            let batch: Vec<Did> = (0..300).map(|_| Did { kind: StepKind::Output, body: big.clone(), detail: None, call: None, within: None }).collect();
+            let batch: Vec<Did> = (0..300).map(|_| Did { kind: StepKind::Output, body: big.clone(), detail: None, call: None, within: None, act: None }).collect();
             store.add_steps_batch(ws, "r1", LEAD, 1, batch).unwrap();
         }
         store.close_cleanly();

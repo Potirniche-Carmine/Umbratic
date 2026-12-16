@@ -10,6 +10,11 @@ import {StatusDot} from './Sidebar';
 import {themed, useTheme} from './theme';
 import {PanelHeaderButton} from './ThreadsPanel';
 
+const NONE: Channel[] = [];
+
+/** The chats last loaded for each `provider/model`, shown at once when that model is opened again. */
+const lastLoaded = new Map<string, Channel[]>();
+
 /**
  * Every chat with a DM's model, by folder, newest first, with New chat at the top. The engine is asked again whenever
  * a chat changes.
@@ -23,18 +28,25 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
   const {colors} = useTheme(); const styles = useStyles();
   const provider = chat.model?.provider;
   const model = chat.model?.model;
-  const [chats, setChats] = useState<Channel[]>([]);
+  const key = provider && model ? `${provider}/${model}` : '';
+  // The list with the model it was loaded for: another model's list is never shown, not even until this one's comes.
+  const [loaded, setLoaded] = useState<{key: string; chats: Channel[]} | null>(null);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!provider || !model) return;
+    const at = `${provider}/${model}`;
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const ask = () => load({provider, model}).then(list => { if (live) { setChats(list); setNow(Date.now()); } }, () => undefined);
+    const ask = () => load({provider, model}).then(list => {
+      lastLoaded.set(at, list);
+      if (live) { setLoaded({key: at, chats: list}); setNow(Date.now()); }
+    }, () => undefined);
     ask();
     // Several changes in a row ask once.
     const off = listen(() => { clearTimeout(timer); timer = setTimeout(ask, 150); });
     return () => { live = false; clearTimeout(timer); off(); };
   }, [provider, model, load, listen]);
+  const chats = (loaded?.key === key ? loaded.chats : lastLoaded.get(key)) ?? NONE;
   const groups = useMemo(() => chatGroups(chats.some(item => item.id === chat.id) ? chats : [chat, ...chats]), [chats, chat]);
 
   return <>
@@ -46,7 +58,7 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.content}>
       {groups.map(group => <View key={group.folder ?? ''}>
         <View style={styles.group}>
-          <Icon name="folder" color={colors.secondary} size={13} />
+          <Icon name="folder" color={colors.secondary} size={16} />
           <Text selectable={false} numberOfLines={1} style={styles.groupTitle}>{group.name}</Text>
         </View>
         {group.chats.map(item => {
@@ -73,8 +85,8 @@ const useStyles = themed(colors => StyleSheet.create({
   newChat: {paddingHorizontal: 14, paddingTop: 12},
   newButton: {alignSelf: 'stretch', justifyContent: 'center'},
   content: {paddingLeft: 10, paddingRight: 14, paddingTop: 4, paddingBottom: 24},
-  group: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, paddingTop: 14, paddingBottom: 4},
-  groupTitle: {fontSize: 11.5, fontWeight: '600', color: colors.muted, flexShrink: 1},
+  group: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 8, paddingTop: 14, paddingBottom: 4},
+  groupTitle: {fontSize: 12.5, fontWeight: '600', color: colors.muted, flexShrink: 1},
   row: {height: 32, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 8, borderRadius: 7},
   name: {flex: 1, minWidth: 0, fontSize: 13, color: colors.secondary},
   nameCurrent: {color: colors.text},

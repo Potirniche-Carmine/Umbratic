@@ -396,16 +396,36 @@ export function secondaryProps(handler: (() => void) | undefined): object {
 }
 
 /** Props that tell whether the pointer is over a view, its children included. Pressable's own hover leaves the view
- * when the pointer moves onto a button inside it in a browser; these do not. */
-export function hoverProps(set: (hovered: boolean) => void): object {
+ * when the pointer moves onto a button inside it in a browser; these do not. The event goes along, for `pointerAt`. */
+export function hoverProps(set: (hovered: boolean, event?: unknown) => void): object {
   if (web) {
     return {
-      onPointerEnter: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') set(true); },
-      onPointerLeave: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') set(false); },
+      onPointerEnter: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') set(true, e); },
+      onPointerLeave: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') set(false, e); },
     };
   }
-  if (desktop) return {onMouseEnter: () => set(true), onMouseLeave: () => set(false)};
+  if (desktop) return {onMouseEnter: (e: unknown) => set(true, e), onMouseLeave: (e: unknown) => set(false, e)};
   return {};
+}
+
+/**
+ * Where the pointer was at a hover event of `hoverProps`, in the top layer's points, or null when the host does not
+ * say. A Mac gives it in the window from the bottom-left corner, so `viewportHeight` turns it right way up.
+ */
+export function pointerAt(event: unknown, viewportHeight: number): {x: number; y: number} | null {
+  if (!event || typeof event !== 'object') return null;
+  const outer = event as Record<string, unknown>;
+  const inner = (outer.nativeEvent && typeof outer.nativeEvent === 'object' ? outer.nativeEvent : {}) as Record<string, unknown>;
+  const pair = (from: Record<string, unknown>, x: string, y: string) => (
+    typeof from[x] === 'number' && typeof from[y] === 'number' && Number.isFinite(from[x]) && Number.isFinite(from[y])
+      ? {x: from[x] as number, y: from[y] as number} : null);
+  if (web) return pair(inner, 'clientX', 'clientY') ?? pair(outer, 'clientX', 'clientY');
+  if (macos) {
+    const at = pair(inner, 'screenX', 'screenY');
+    return at && {x: at.x, y: viewportHeight - at.y};
+  }
+  if (windows) return pair(inner, 'pageX', 'pageY');
+  return null;
 }
 
 type SpeechRecognitionAlternativeLike = {transcript?: string};

@@ -1,20 +1,22 @@
+import {lastAt} from './dms';
 import {formatDiffSummary} from './landing';
 import type {Automation, Channel, Task, TaskLanding} from './protocol';
 import {byNextRun, nextRunWords} from './schedules';
-import {taskStatusLabel} from './tasks';
+import {clockTime, taskStatusLabel} from './tasks';
 
-/** How long a task that is over stays on the Board, and the most of them it shows. */
+/** How long a task that is over, or a chat its model last replied in, stays on the Board, and the most of them it shows. */
 export const DONE_DAYS = 7;
 export const DONE_MOST = 30;
 
-/** A card on the Board: a task, a channel whose lead asked the person something, or an automation. `at` is what its
- * time says: for an automation, when it runs next. */
+/** A card on the Board: a task, a channel whose lead asked the person something, a direct message chat, or an
+ * automation. `at` is what its time says: for an automation, when it runs next. */
 export type BoardCard =
   | {kind: 'task'; key: string; task: Task; at: number}
   | {kind: 'question'; key: string; channel: Channel; at: number}
+  | {kind: 'chat'; key: string; channel: Channel; at: number}
   | {kind: 'automation'; key: string; automation: Automation; at: number};
 
-/** The Board's columns, in order. Scheduled work, when there is some, goes after Working. */
+/** The Board's columns, in order. Scheduled work goes after Working. */
 export type BoardColumnId = 'needs' | 'working' | 'scheduled' | 'done';
 export type BoardColumn = {id: BoardColumnId; title: string; cards: BoardCard[]};
 
@@ -25,28 +27,37 @@ export function taskNeedsPerson(task: Pick<Task, 'status' | 'landing'>): boolean
   return task.status === 'waiting' || task.landing?.status === 'blocked';
 }
 
+const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
+
 /**
  * The Board's columns from every channel's tasks the interface knows and the channels as the engine says they are:
- * what needs the person (newest first, a lead's question as a card of its own), what is at work (newest first), and
- * what is over in the last `DONE_DAYS` days (newest first, at most `DONE_MOST`). Tasks of a channel that is gone, and
- * DMs, are left out. With automations, they are Scheduled, after Working: the soonest first, the paused ones last.
+ * what needs the person (newest first, a lead's question as a card of its own), what is at work (newest first), the
+ * automations (Scheduled, after Working, empty or not: the soonest first, the paused ones last), and what is over in
+ * the last `DONE_DAYS` days (newest first, at most `DONE_MOST`). A DM chat is a card of its own: in Needs you while it
+ * waits on the person, in Working while it works or is paused at a limit, else in Done once its model has replied in
+ * those days. Tasks of a channel that is gone, and of DMs, are left out.
  */
-const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
 
 export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = []): BoardColumn[] {
   const live = new Set<string>();
   const needs: BoardCard[] = [];
   const working: BoardCard[] = [];
   const done: BoardCard[] = [];
+  const since = now - DONE_DAYS * 24 * 60 * 60 * 1000;
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i];
-    if (channel.kind !== 'channel') continue;
+    if (channel.kind === 'dm') {
+      const key = `${channel.id}/chat`;
+      if (channel.waiting) needs.push({kind: 'chat', key, channel, at: lastAt(channel)});
+      else if (channel.working || channel.pausedUntil) working.push({kind: 'chat', key, channel, at: lastAt(channel)});
+      else if (channel.repliedAt !== null && channel.repliedAt >= since) done.push({kind: 'chat', key, channel, at: channel.repliedAt});
+      continue;
+    }
     live.add(channel.id);
     if (channel.waiting === 'question') {
-      needs.push({kind: 'question', key: `${channel.id}/question`, channel, at: channel.repliedAt ?? channel.createdAt});
+      needs.push({kind: 'question', key: `${channel.id}/question`, channel, at: lastAt(channel)});
     }
   }
-  const since = now - DONE_DAYS * 24 * 60 * 60 * 1000;
   for (const channelId in tasksById) {
     if (!live.has(channelId)) continue;
     const tasks = tasksById[channelId];
@@ -69,13 +80,12 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
   needs.sort(newest);
   working.sort(newest);
   done.sort(newest);
-  const cols: BoardColumn[] = [
+  return [
     {id: 'needs', title: TITLES.needs, cards: needs},
     {id: 'working', title: TITLES.working, cards: working},
+    {id: 'scheduled', title: TITLES.scheduled, cards: scheduled},
+    {id: 'done', title: TITLES.done, cards: done.length > DONE_MOST ? done.slice(0, DONE_MOST) : done},
   ];
-  if (scheduled.length) cols.push({id: 'scheduled', title: TITLES.scheduled, cards: scheduled});
-  cols.push({id: 'done', title: TITLES.done, cards: done.length > DONE_MOST ? done.slice(0, DONE_MOST) : done});
-  return cols;
 }
 
 /** A column's header: "Needs you · 2", or its title alone while it is empty. */
@@ -83,16 +93,25 @@ export function columnHeader(column: Pick<BoardColumn, 'title' | 'cards'>): stri
   return column.cards.length ? `${column.title} · ${column.cards.length}` : column.title;
 }
 
-/** What a task's card says of where it stands, in the words its row in the chat uses: "Paused until 3:40 PM". */
+/** What a card says of where it stands, in the words its row in the chat uses: "Paused until 3:40 PM". A chat in Done
+ * says nothing. */
 export function cardStatus(card: BoardCard, now = Date.now()): string {
   if (card.kind === 'automation') return nextRunWords(card.automation, now);
-  return card.kind === 'question' ? 'Question' : taskStatusLabel(card.task, now);
+  if (card.kind === 'question') return 'Question';
+  if (card.kind === 'task') return taskStatusLabel(card.task, now);
+  const {channel} = card;
+  if (channel.waiting) return channel.waiting === 'question' ? 'Question' : 'Stopped';
+  if (channel.working) return 'Working';
+  return channel.pausedUntil ? `Paused until ${clockTime(channel.pausedUntil, now)}` : '';
 }
 
-/** What a card's title is: the task's, the line of the lead's question that asks, or the automation's. */
+/** What a card's title is: the task's, the line of the lead's question that asks, the automation's, or for a chat the
+ * line its model asks while it does, else the chat's name. */
 export function cardTitle(card: BoardCard): string {
   if (card.kind === 'automation') return card.automation.title;
-  return card.kind === 'question' ? card.channel.question || 'Question' : card.task.title;
+  if (card.kind === 'task') return card.task.title;
+  if (card.kind === 'chat') return (card.channel.waiting === 'question' && card.channel.question) || card.channel.name;
+  return card.channel.question || 'Question';
 }
 
 /** What a landed task's card says it changed: "3 files · +17 −2", and "Not applied · …" while git would not take it. */
