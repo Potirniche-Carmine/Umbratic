@@ -14,9 +14,10 @@ use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{Access, Account, Browser, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
 
@@ -1184,9 +1185,15 @@ pub struct Asked {
     pub tool: String,
     /// What it would do with it, in a line: the file, the command.
     pub detail: String,
-    /// What the tool was given, which an answer of yes hands back as it is.
-    input: Value,
-    to: mpsc::WeakUnboundedSender<String>,
+    to: Answers,
+}
+
+/// Where a question's answer goes.
+enum Answers {
+    /// To Claude Code, which reads it as a line, with what the tool was given handed back as it is.
+    Claude { input: Value, to: mpsc::WeakUnboundedSender<String> },
+    /// To the hook that asked for its CLI (`ask.rs`).
+    Hook(oneshot::Sender<bool>),
 }
 
 impl Asked {
@@ -1206,24 +1213,39 @@ impl Asked {
             id: event["request_id"].as_str()?.to_owned(),
             tool: text_of(&request["display_name"]).unwrap_or_else(|| name.to_owned()),
             detail: clip(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default(), 300),
-            input,
-            to,
+            to: Answers::Claude { input, to },
         })
+    }
+
+    /// Codex's question, as it writes it to its `PermissionRequest` hook: a command, or a tool with what Codex
+    /// would ask a person about it.
+    pub(crate) fn by_codex(event: &Value, to: oneshot::Sender<bool>) -> Option<Asked> {
+        let tool = event["tool_name"].as_str()?;
+        let input = &event["tool_input"];
+        let command = text_of(&input["command"]);
+        let detail = command.clone().filter(|_| tool == "Bash").or_else(|| text_of(&input["description"])).or(command);
+        // Codex gives its questions no name of their own.
+        Some(Asked { id: crate::link::fresh_token(), tool: tool.to_owned(), detail: clip(&detail.unwrap_or_default(), 300), to: Answers::Hook(to) })
     }
 
     /// Tells the CLI the person's answer. False when its turn is over.
     pub fn answer(self, allow: bool) -> bool {
-        let said = if allow { json!({"behavior": "allow", "updatedInput": self.input}) } else { json!({"behavior": "deny", "message": "The person did not allow it."}) };
-        let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": self.id, "response": said}});
-        self.to.upgrade().is_some_and(|to| to.send(format!("{line}\n")).is_ok())
+        match self.to {
+            Answers::Claude { input, to } => {
+                let said = if allow { json!({"behavior": "allow", "updatedInput": input}) } else { json!({"behavior": "deny", "message": "The person did not allow it."}) };
+                let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": self.id, "response": said}});
+                to.upgrade().is_some_and(|to| to.send(format!("{line}\n")).is_ok())
+            }
+            Answers::Hook(to) => to.send(allow).is_ok(),
+        }
     }
 }
 
 /// Whether a turn's CLI asks the person before it uses a tool that needs a yes, instead of going without it: Claude
-/// Code on Auto, where the engine shows the question (`Turn::asks`). On Read nothing that needs a yes is done, a lead
-/// is allowed its tools by rule, and Full access asks nothing.
+/// Code and Codex on Auto, where the engine shows the question (`Turn::asks`). On Read nothing that needs a yes is
+/// done, a lead is allowed its tools by rule, and Full access asks nothing.
 fn asks_person(turn: &Turn) -> bool {
-    turn.asks && turn.provider == ProviderId::Claude && turn.access == Access::Auto && !turn.bridge.is_some_and(|bridge| bridge.lead)
+    turn.asks && matches!(turn.provider, ProviderId::Claude | ProviderId::Codex) && turn.access == Access::Auto && !turn.bridge.is_some_and(|bridge| bridge.lead)
 }
 
 /// One thing an agent did in a turn: something it wrote on the way, a tool it used, what a command printed.
@@ -1521,6 +1543,31 @@ fn toml_escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// How long Codex waits on its hook for the person's answer: a day.
+const ASK_WAITS_SECS: u64 = 86_400;
+
+/// What Codex is told so that it asks the person: the hook it runs where it would ask, which is this program
+/// (`binary --ask`), and that the hook is one it may run. Codex runs a hook only once it is told to trust it, and
+/// knows the one it was told of by a SHA-256 of what the hook is: `hook_hash` in its `hooks/src/engine/discovery.rs`,
+/// which hashes these fields as JSON with its keys in order. The trust is kept nowhere: it is told with the run, as
+/// the hook is. Should a later Codex know its hooks another way, it does not run this one, and goes without what it
+/// would have asked for.
+fn codex_hook(binary: &str, windows: bool) -> (String, String) {
+    // Codex hands the line to the person's shell, or to `cmd.exe`.
+    let command = if windows { format!("\"{binary}\" --ask") } else { format!("'{}' --ask", binary.replace('\'', "'\\''")) };
+    let hook = format!("hooks.PermissionRequest=[{{matcher=\".*\",hooks=[{{type=\"command\",command=\"{}\",timeout={ASK_WAITS_SECS}}}]}}]", toml_escape(&command));
+    let known = format!(
+        "{{\"event_name\":\"permission_request\",\"hooks\":[{{\"async\":false,\"command\":{},\"timeout\":{ASK_WAITS_SECS},\"type\":\"command\"}}],\"matcher\":\".*\"}}",
+        Value::String(command)
+    );
+    let hash: String = Sha256::digest(known.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    // Codex names a hook by where it was told of it: what a run is told with `-c` is a file of no folder, which on
+    // Windows it puts on `C:`.
+    let places: &[&str] = if windows { &["C:\\<session-flags>\\config.toml", "C:\\<session-flags>/config.toml"] } else { &["/<session-flags>/config.toml"] };
+    let trusted: Vec<String> = places.iter().map(|place| format!("\"{}:permission_request:0:0\"={{trusted_hash=\"sha256:{hash}\"}}", toml_escape(place))).collect();
+    (hook, format!("hooks.state={{{}}}", trusted.join(",")))
+}
+
 /// Ensures a single Claude `--mcp-config` file exists inside Umbratic's data folder for the requested
 /// combination of Umbratic-managed MCP servers (browser and/or Direct-mode subagent bridge).
 pub fn ensure_claude_mcp_config(data_dir: &Path, browser: Option<&McpCommand>, umbratic: bool) -> Result<Option<PathBuf>, String> {
@@ -1602,7 +1649,7 @@ pub struct Turn<'a> {
     /// None runs it without either.
     pub sandbox: Option<crate::sandbox::Bounds<'a>>,
     /// Whether what the CLI asks the person is told (`Heard::Asks`) and waited for. Without it, what would need a yes
-    /// is not done. Claude Code on Auto asks.
+    /// is not done. Claude Code and Codex on Auto ask.
     pub asks: bool,
 }
 
@@ -1827,7 +1874,11 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             Ok((arguments, Some(stdin)))
         }
         ProviderId::Codex => {
-            add(&["exec", "--json", "--skip-git-repo-check", "--color", "never", "-c", "approval_policy=\"never\""]);
+            // Where it would ask a person it asks its hook, which asks the person (`ask.rs`); told `never`, it goes
+            // without whatever would need a yes.
+            let asks = asks_person(turn);
+            add(&["exec", "--json", "--skip-git-repo-check", "--color", "never", "-c"]);
+            add(if asks { &["approval_policy=\"on-request\""] } else { &["approval_policy=\"never\""] });
             match turn.access {
                 Access::Read => {
                     add(&["--sandbox", "read-only"]);
@@ -1883,6 +1934,10 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 // Without a full-access sandbox, `never` refuses a tool that would need a yes, as Umbratic's would.
                 let approve_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.default_tools_approval_mode=\"approve\"");
                 add(&["-c", &cmd_override, "-c", &args_override, "-c", &env_override, "-c", &timeout_override, "-c", &approve_override]);
+            }
+            if asks {
+                let (hook, trusted) = codex_hook(&bridge_binary()?, cfg!(windows));
+                add(&["-c", &hook, "-c", &trusted]);
             }
             // What applies to the whole run goes before `resume`; `-` reads the prompt from stdin.
             if let Some(session) = turn.session {
@@ -3669,6 +3724,14 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             .env_remove(crate::mcp::ENV_TOKEN)
             .env_remove(crate::mcp::ENV_TOOLS);
     }
+    // A CLI that asks the person through a hook is told the turn's door, where the hook asks (`ask.rs`).
+    let asks = asks_person(&turn);
+    let (hooked_to, mut hooked) = mpsc::unbounded_channel::<Heard>();
+    let door = if asks && turn.provider == ProviderId::Codex { Some(crate::ask::Door::open(hooked_to).await?) } else { None };
+    match &door {
+        Some(door) => command.env(crate::ask::ENV, door.told()),
+        None => command.env_remove(crate::ask::ENV),
+    };
     if stdin_payload.is_some() {
         command.stdin(Stdio::piped());
     }
@@ -3681,8 +3744,8 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     // A turn that is written to as it runs keeps reading until it is written to no more.
     let live = turn.live.filter(|_| Steering::takes(turn.provider));
     let mut written = live.map(Steering::open);
-    // A CLI that asks the person reads the answers too, until it has answered itself.
-    let asks = asks_person(&turn);
+    // Claude Code asks the person on its output, and reads the answers too, until it has answered itself.
+    let asks = asks && turn.provider == ProviderId::Claude;
     let (answers_to, mut answers) = mpsc::unbounded_channel::<String>();
     let mut answers_to = asks.then_some(answers_to);
     let stdin_task = match (child.stdin.take(), stdin_payload) {
@@ -3720,13 +3783,24 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     // Whether an answer of this turn was told by itself already (`Turn::apart`).
     let mut said_apart = false;
 
+    // Whether the line being read is read whole: one a hook's question came in the middle of is read on.
+    let mut whole = true;
     loop {
-        line_buf.clear();
-        let bytes = match reader.read_until(b'\n', &mut line_buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        if whole {
+            line_buf.clear();
+        }
+        let line = tokio::select! {
+            line = reader.read_until(b'\n', &mut line_buf) => line,
+            Some(asked) = hooked.recv(), if door.is_some() => {
+                heard(asked);
+                whole = false;
+                continue;
+            }
         };
-        let _ = bytes;
+        whole = true;
+        if matches!(line, Ok(0) | Err(_)) {
+            break;
+        }
         let trimmed = trim_ascii_bytes(&line_buf);
         if trimmed.first() != Some(&b'{') {
             continue;
@@ -3815,6 +3889,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         live.close();
     }
     drop(answers_to);
+    drop(door);
     if let Some(task) = stdin_task {
         let _ = task.await;
     }
@@ -5917,7 +5992,30 @@ cat > /dev/null
         assert!(line(asking(Access::Read, false)).contains("--permission-prompts none --permission-mode plan --model"));
         assert!(line(asking(Access::Full, false)).contains("--permission-prompts none --permission-mode bypassPermissions --model"));
         assert!(line(asking(Access::Auto, true)).contains("--permission-prompts none --permission-mode dontAsk --model"));
-        assert_eq!(line(Turn { asks: true, ..turn(ProviderId::Codex, Access::Auto, None) }), line(turn(ProviderId::Codex, Access::Auto, None)));
+        // Codex asks through a hook it is told with the run, and to trust: on Auto only, and not as a lead. The
+        // others ask nothing yet.
+        let codex = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead }), ..turn(ProviderId::Codex, access, None) };
+        let asked = line(codex(Access::Auto, false));
+        assert!(asked.starts_with("exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" --sandbox workspace-write --model m "));
+        let (hook, trusted) = codex_hook(&bridge_binary().unwrap(), cfg!(windows));
+        assert!(asked.ends_with(&format!(" -c {hook} -c {trusted} -")));
+        for quiet in [codex(Access::Read, false), codex(Access::Full, false), codex(Access::Auto, true)] {
+            let told = line(quiet);
+            assert!(told.contains("approval_policy=\"never\"") && !told.contains("hooks."), "{told}");
+        }
+        assert_eq!(line(Turn { asks: true, ..turn(ProviderId::Grok, Access::Auto, None) }), line(turn(ProviderId::Grok, Access::Auto, None)));
+        // The hook is this program, as the shell that runs it reads it, and trusted by the hash Codex 0.178.0 gives
+        // it (its `hooks/list`).
+        let (hook, trusted) = codex_hook("/Applications/Umbratic.app/Contents/MacOS/umbratic-engine", false);
+        assert_eq!(
+            hook,
+            "hooks.PermissionRequest=[{matcher=\".*\",hooks=[{type=\"command\",command=\"'/Applications/Umbratic.app/Contents/MacOS/umbratic-engine' --ask\",timeout=86400}]}]"
+        );
+        assert_eq!(trusted, "hooks.state={\"/<session-flags>/config.toml:permission_request:0:0\"={trusted_hash=\"sha256:ac60e3aa191bfd1bf84ed56a57dc3ae7fba6960d0338a59ec1f63de03042be33\"}}");
+        let (hook, trusted) = codex_hook("C:\\Program Files\\Umbratic\\umbratic-engine.exe", true);
+        assert!(hook.contains("command=\"\\\"C:\\\\Program Files\\\\Umbratic\\\\umbratic-engine.exe\\\" --ask\""), "{hook}");
+        assert!(trusted.starts_with("hooks.state={\"C:\\\\<session-flags>\\\\config.toml:permission_request:0:0\"={trusted_hash=\"sha256:"), "{trusted}");
+        assert!(codex_hook("/it's/engine", false).0.contains("command=\"'/it'\\\\''s/engine' --ask\""));
         let leading = |provider| Turn { teammates: true, ..turn(provider, Access::Auto, None) };
         assert_eq!(
             line(leading(ProviderId::Claude)),

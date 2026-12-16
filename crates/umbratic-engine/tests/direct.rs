@@ -48,6 +48,13 @@ case "$last_line" in
       *'"behavior":"allow"'*) printf '%s\n' 'noted' > "$UMBRATIC_STAND_IN/note.txt"; reply='The note is written.' ;;
       *) reply='You did not allow the note.' ;;
     esac ;;
+  *'Ask before pushing the branch'*)
+    answer=$(printf '%s' '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"git push","description":"Allow pushing to origin?"}}' | "$UMBRATIC_BRIDGE_BIN" --ask 2>> "$UMBRATIC_STAND_IN/hook.log")
+    case "$answer" in
+      *'"behavior":"allow"'*) printf '%s\n' 'pushed' > "$UMBRATIC_STAND_IN/note.txt"; reply='The branch is pushed.' ;;
+      *'"behavior":"deny"'*) reply='You did not allow the push.' ;;
+      *) reply='Nobody answered.' ;;
+    esac ;;
   *'Hold the gate open for the reviewer'*)
     : > "$UMBRATIC_STAND_IN/gate.started"
     while [ ! -f "$UMBRATIC_STAND_IN/gate.go" ]; do sleep 0.05; done
@@ -361,6 +368,39 @@ async fn a_dm_asks_before_a_tool_needs_a_yes(engine: &Arc<Engine>, repo: &Path, 
 
 }
 
+/// Codex asks through its hook, which is the engine's own program: the stand-in runs it as Codex would, where it
+/// would ask a person, and does what it is answered.
+async fn a_codex_dm_asks_through_its_hook(engine: &Arc<Engine>, repo: &Path, state: &Path) {
+    const PROMPT: &str = "Ask before pushing the branch";
+    let dm = new_dm(engine, "codex", "gpt-stand-in", Some(repo)).await;
+    let last = |opened: Value| opened["messages"].as_array().unwrap().last().unwrap()["body"].as_str().unwrap().to_owned();
+
+    ask(engine, "send", json!({"channelId": dm, "body": PROMPT})).await;
+    let asking = wait_asking(engine, &dm).await;
+    assert_eq!((&asking["tool"], &asking["detail"]), (&json!("Bash"), &json!("git push")), "{asking}");
+    let call = last_call(state, "codex");
+    assert!(call.contains(r#"approval_policy="on-request""#) && call.contains("hooks.PermissionRequest=") && call.contains("hooks.state="), "{call}");
+    ask(engine, "channels.allow", json!({"channelId": dm, "id": asking["id"], "allow": true})).await;
+    let done = wait_idle(engine, &dm).await;
+    assert!(done["asking"].is_null(), "{done}");
+    assert_eq!(std::fs::read_to_string(state.join("note.txt")).unwrap(), "pushed\n");
+    assert!(last(ask(engine, "channels.open", json!({"id": dm})).await).contains("The branch is pushed."));
+    std::fs::remove_file(state.join("note.txt")).unwrap();
+
+    ask(engine, "send", json!({"channelId": dm, "body": PROMPT})).await;
+    let asking = wait_asking(engine, &dm).await;
+    ask(engine, "channels.allow", json!({"channelId": dm, "id": asking["id"], "allow": false})).await;
+    wait_idle(engine, &dm).await;
+    assert!(!state.join("note.txt").exists());
+    assert!(last(ask(engine, "channels.open", json!({"id": dm})).await).contains("You did not allow the push."));
+
+    ask(engine, "send", json!({"channelId": dm, "body": PROMPT})).await;
+    wait_asking(engine, &dm).await;
+    ask(engine, "stop", json!({"channelId": dm})).await;
+    let stopped = wait_idle(engine, &dm).await;
+    assert!(stopped["asking"].is_null() && !state.join("note.txt").exists(), "{stopped}");
+}
+
 /// A session its CLI can no longer continue restarts without the chat.
 async fn a_failed_resume_starts_over(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     let dm = new_dm(engine, "claude", "opus", Some(repo)).await;
@@ -537,6 +577,8 @@ async fn dms_end_to_end() {
     std::env::set_var("HOME", &home);
     std::env::set_var("XDG_STATE_HOME", scratch.path().join("xdg-state"));
     std::env::set_var("UMBRATIC_STAND_IN", &state);
+    // The program a CLI starts for Umbratic's tools, and to ask the person: the engine's own.
+    std::env::set_var("UMBRATIC_BRIDGE_BIN", env!("CARGO_BIN_EXE_umbratic-engine"));
 
     git(&repo, &["init", "-b", "main"]);
     git(&repo, &["config", "user.name", "Test User"]);
@@ -591,6 +633,7 @@ async fn dms_end_to_end() {
     effort_and_fast_mode_keep_the_session(&engine, &repo, &state).await;
     a_failed_resume_starts_over(&engine, &repo, &state).await;
     a_dm_asks_before_a_tool_needs_a_yes(&engine, &repo, &state).await;
+    a_codex_dm_asks_through_its_hook(&engine, &repo, &state).await;
     a_new_session_is_a_new_chat(&engine, &repo, &state).await;
     a_channel_lead_starts_fresh_with_its_brief(&engine, &repo, &state).await;
     a_dm_with_opencode(&engine, &repo, &state).await;

@@ -1,4 +1,4 @@
-//! `umbratic-engine [--port <n>] [--web <folder>] [--owned]`
+//! `umbratic-engine [--port <n>] [--web <folder>] [--owned]`, and `--mcp-bridge` and `--ask`, which a CLI starts.
 //!
 //! Prints one line when it is listening, `{"url": "ws://127.0.0.1:<port>/ws", "key": "<64 hex digits>"}`, which is
 //! how the app that started it finds it and gets the key everything on that socket is sealed with (`link.rs`).
@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use umbratic_engine::engine::Engine;
 use umbratic_engine::link::Key;
 use umbratic_engine::logging::{self, Level};
-use umbratic_engine::{mcp, providers, server};
+use umbratic_engine::{ask, mcp, providers, server};
 
 /// Where Umbratic keeps its data: `UMBRATIC_HOME`, or the system's place for an app's own files.
 fn data_folder() -> PathBuf {
@@ -159,6 +159,11 @@ async fn terminated() {
 }
 
 fn main() -> ExitCode {
+    // A CLI's hook, which asks the person for it (`ask.rs`): what it ends with is its answer too.
+    if std::env::args().nth(1).as_deref() == Some("--ask") {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");
+        return ExitCode::from(runtime.block_on(ask::run_hook()));
+    }
     let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
