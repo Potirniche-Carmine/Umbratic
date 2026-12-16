@@ -82,6 +82,7 @@ const ChatCard = memo(function ChatCard({card, providers, now, paused, onOpen}: 
       <Text selectable={false} numberOfLines={1} style={styles.who}>{who}</Text>
     </View>
     <View style={[styles.line, styles.foot]}>
+      {channel.folder ? <View style={styles.lineIcon}><Icon name="folder" color={colors.muted} size={14} stroke={1.8} /></View> : null}
       <Text selectable={false} numberOfLines={1} style={styles.where}>{channel.folder ? folderName(channel.folder) : 'Direct message'}</Text>
       {channel.waiting ? <View style={styles.asked}><CircleDot size={7} color={colors.waiting} /><Text selectable={false} style={styles.askedText}>{status}</Text></View>
         : channel.working ? <View style={styles.asked}><Pulse size={6} paused={paused} /><Text selectable={false} style={styles.stateText}>{status}</Text></View>
