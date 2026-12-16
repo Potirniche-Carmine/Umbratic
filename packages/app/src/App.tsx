@@ -693,12 +693,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onBack={navShown ? onBack : undefined}
       onForward={navShown ? onForward : undefined}
       onSearch={navShown ? onSearch : undefined}
-      searchTip={tip('Jump to a channel', 'channel.switch')}
-      update={update} onUpdate={onOpenUpdates} />
+      searchTip={tip('Jump to a channel', 'channel.switch')} />
     <View style={styles.body}>
       {navShown && sidebarOpen && <Sidebar channels={channels ?? snapshot.channels} dms={dms} currentId={channelId} homeOpen={atHome}
         width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot.providers} userName={settings.userName}
-        newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt}
+        newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt} update={update} onUpdate={onOpenUpdates}
         onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={onNewChannel}
         onRename={onRenameChannel} onMarkRead={onMarkRead} onRemove={onRemoveChannel}
         onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onProfile={onEditProfile}

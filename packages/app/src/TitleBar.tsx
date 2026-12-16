@@ -1,14 +1,10 @@
 import React, {memo, useEffect, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
-import {CircleDot} from './Avatar';
 import {Hoverable, Tip} from './controls';
 import {setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
 import {Icon, type IconName} from './Icon';
 import {useViewport} from './Portal';
 import {themed, useTheme} from './theme';
-import type {UpdateNotice} from './updateHost';
-
-const UPDATE = {available: 'Update available', ready: 'Update ready'};
 
 export const TITLE_HEIGHT = 40;
 
@@ -80,17 +76,16 @@ function BarButton({icon, label, tip, active, disabled, size = 16, onPress}: {
 
 /**
  * Compact top bar: left sidebar toggle, back/forward history, quick search, a short breadcrumb, the draggable empty
- * span, and notices. Where there is no sidebar to toggle, as in Settings, its place stays empty so nothing beside it moves.
+ * span, and a notice. Where there is no sidebar to toggle, as in Settings, its place stays empty so nothing beside it moves.
  */
 export const TitleBar = memo(function TitleBar({
-  crumbs, notice, update, onUpdate,
+  crumbs, notice,
   sidebarOpen, onToggleSidebar, sidebarTip,
   canBack = false, canForward = false, onBack, onForward,
   onSearch, searchTip,
 }: {
   crumbs: string[];
   notice?: string | null;
-  update?: UpdateNotice; onUpdate?: () => void;
   sidebarOpen?: boolean; onToggleSidebar?: () => void; sidebarTip?: string;
   canBack?: boolean; canForward?: boolean; onBack?: () => void; onForward?: () => void;
   onSearch?: () => void; searchTip?: string;
@@ -114,13 +109,8 @@ export const TitleBar = memo(function TitleBar({
         </Text>
       </React.Fragment>)}
     </View> : null}
-    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${update}/${!!onToggleSidebar}/${!!onSearch}`} />
+    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${!!onToggleSidebar}/${!!onSearch}`} />
     {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
-    {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
-      style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
-      <CircleDot size={7} color={colors.unread} />
-      <Text selectable={false} style={styles.updateText}>{UPDATE[update]}</Text>
-    </Hoverable> : null}
     {windows ? <WindowControls /> : null}
   </View>;
 });
@@ -137,9 +127,6 @@ const useStyles = themed(colors => StyleSheet.create({
   crumbParent: {color: colors.secondary, fontWeight: '400'},
   dragSpace: {flex: 1, alignSelf: 'stretch', minWidth: 24},
   notice: {fontSize: 12, color: colors.muted},
-  update: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 24, paddingHorizontal: 9, marginLeft: 8, borderRadius: 12,
-    backgroundColor: colors.fill},
-  updateText: {fontSize: 12, fontWeight: '500', color: colors.text},
   captionGroup: {flexDirection: 'row', alignSelf: 'stretch', alignItems: 'stretch'},
   captionButton: {width: 46, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center'},
   closeHover: {backgroundColor: colors.closeHover},

@@ -13,6 +13,9 @@ import {measure, MenuRow, MenuRule, Popover, type Rect} from './Menu';
 import type {Channel, Provider, ProviderId, Seat} from './protocol';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
+import type {UpdateNotice} from './updateHost';
+
+const UPDATE = {available: 'Update available', ready: 'Update ready'};
 
 export const SIDEBAR_WIDTH = 240;
 export const MIN_SIDEBAR_WIDTH = 200;
@@ -105,14 +108,16 @@ function SectionHeader({title, children}: {title: string; children?: React.React
 
 /**
  * Down the left of the window: the Board; the channels, with + for a new one, each with its dot and a pencil where a draft
- * waits, Rename and Remove in its menu; the models to DM, each opening its latest chat; and at the foot the person,
- * the usage rings of the CLIs and Settings. Its right edge resizes it between 200 and 400 points; a double-click
+ * waits, Rename and Remove in its menu; the models to DM, each opening its latest chat; and at the foot a waiting
+ * update, the usage rings of the CLIs, the person and Settings. Its right edge resizes it between 200 and 400 points; a double-click
  * there puts it back to 240.
  */
-export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen,
+export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen, update, onUpdate,
   onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onMenu}: {
   channels: Channel[]; dms: Seat[]; currentId: string | null; homeOpen: boolean; width: number; providers: Provider[]; userName: string;
   newTip: string; homeTip: string; settingsTip: string; settingsOpen: boolean;
+  /** An update that waits, and what opens it in Settings. */
+  update?: UpdateNotice; onUpdate?: () => void;
   onResizeEnd: (width: number) => void;
   onHome: () => void; onOpen: (id: string) => void; onOpenDm: (seat: Seat) => void; onCreate: () => void;
   onRename: (channel: Channel) => void; onMarkRead: (channel: Channel) => void; onRemove: (channel: Channel) => void;
@@ -242,6 +247,11 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       })}
     </ScrollView>
     <View style={styles.foot}>
+      {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
+        style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
+        <CircleDot size={7} color={colors.unread} />
+        <Text selectable={false} numberOfLines={1} style={styles.updateText}>{UPDATE[update]}</Text>
+      </Hoverable> : null}
       {ringed ? <View style={styles.rings}><LimitRings providers={providers} small onAsk={onAskLimits} onOpen={onOpenProvider} /></View> : null}
       <View style={styles.personRow}>
         <Hoverable accessibilityRole="button" accessibilityLabel={userName.trim() ? `Your name: ${person}` : 'Set your name'} onPress={onProfile}
@@ -280,10 +290,13 @@ const useStyles = themed(colors => StyleSheet.create({
   hidden: {opacity: 0},
   more: {position: 'absolute', top: 5, right: 5},
   moreButton: {width: 24, height: 22, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
-  // Under the list: the rings on a row of their own, centred across the sidebar, then the person and Settings. Four
+  // Under the list: a waiting update, then the rings on a row of their own, centred across the sidebar, then the person and Settings. Four
   // rings take 4 × 28 + 3 × 6 = 130 points, and at the narrowest sidebar (200) the person's name keeps 94 points beside
   // the 32-point gear.
   foot: {gap: 4, paddingHorizontal: 8, paddingTop: 8, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  update: {alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 6, height: 24, paddingHorizontal: 9, borderRadius: 12,
+    backgroundColor: colors.fill},
+  updateText: {fontSize: 12, fontWeight: '500', color: colors.text},
   rings: {height: 34, justifyContent: 'center'},
   personRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
   person: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10, height: 44, paddingHorizontal: 6, borderRadius: 9},
