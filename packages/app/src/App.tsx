@@ -481,6 +481,10 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     () => ({load: actions.extensions, listen: actions.onExtensions, search: actions.plugins, change: actions.extend, readSkill: actions.readSkill}),
     [actions],
   );
+  const local = useMemo(
+    () => ({list: actions.localModels, listen: actions.onLocal, download: actions.downloadLocal, cancel: actions.cancelLocal, remove: actions.removeLocal}),
+    [actions],
+  );
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
   // Access at the foot of the composer: the one the whole team and every DM work with.
   const accessTeam = snapshot?.team;
@@ -713,6 +717,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             provider={settingsAt ? providerAt : lastProvider.current}
             onProvider={setProviderAt}
             extensions={extensions}
+            local={local}
             extensionsByProvider={extensionsByProvider}
             onAskLimits={actions.askLimits}
             onOpenSkillFile={onOpenSkillFile}

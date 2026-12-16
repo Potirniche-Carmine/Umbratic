@@ -552,6 +552,7 @@ export class Engine {
   private downloadLocal(id: string) {
     const model = this.local.models.find(item => item.id === id);
     if (!model || model.state === 'ready' || this.downloads.has(id)) return;
+    if (!model.fits) throw new Error(`${model.name} needs ${Math.round(model.memory / 2 ** 30)} GB of memory; this computer has ${Math.round(this.local.support.memory / 2 ** 30)} GB.`);
     Object.assign(model, {state: 'downloading', step: 'model', error: null, total: model.size});
     this.downloads.set(id, setInterval(() => {
       model.done = Math.min(model.total, model.done + Math.round(model.total * 0.04));

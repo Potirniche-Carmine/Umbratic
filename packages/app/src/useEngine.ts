@@ -815,12 +815,13 @@ export function useEngine(props: EngineProps | undefined) {
     cancel(provider: ProviderId) { call('providers.cancel', {provider}).catch(fail); },
     /** The models that run on this computer, and whether it can run them. */
     localModels(): Promise<LocalModels> { return call('local.list', {}); },
-    /** Downloads a local model (and the engine, the first time). How it goes arrives through `onLocal`. */
-    downloadLocal(id: string) { return call('local.download', {id}).catch(cause => { fail(cause); throw cause; }); },
+    /** Downloads a local model (and the engine, the first time). How it goes arrives through `onLocal`. Whoever asks
+     * says what went wrong: OpenCode's page in Settings. */
+    downloadLocal(id: string): Promise<LocalModels> { return call('local.download', {id}); },
     /** Stops a local model's download; the next goes on from what it fetched. */
-    cancelLocal(id: string) { return call('local.cancel', {id}).catch(cause => { fail(cause); throw cause; }); },
-    /** Removes a local model from this computer. */
-    removeLocal(id: string) { return call('local.remove', {id}).catch(cause => { fail(cause); throw cause; }); },
+    cancelLocal(id: string): Promise<LocalModels> { return call('local.cancel', {id}); },
+    /** Removes a local model from this computer. Refused while a turn uses it. */
+    removeLocal(id: string): Promise<LocalModels> { return call('local.remove', {id}); },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
     extensions(provider: ProviderId, refresh?: boolean) {
       return call('providers.extensions', refresh === undefined ? {provider} : {provider, refresh}).then(listed => {

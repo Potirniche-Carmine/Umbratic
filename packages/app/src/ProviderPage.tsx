@@ -7,9 +7,10 @@ import {Button, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {ConfirmDialog, DialogSheet, SingleLineInput} from './Dialog';
 import {noFocusRing, openLink} from './host';
 import {LimitBars} from './LimitRings';
+import {asksFirst, deleteConfirm, downloadConfirm, localRow, sizeLabel} from './localModels';
 import {Markdown} from './Markdown';
 import {Portal} from './Portal';
-import type {Connector, Extend, Extensions, FileView, Plugin, Provider, ProviderId, Skill} from './protocol';
+import type {Connector, Extend, Extensions, FileView, LocalModel, LocalModels, Plugin, Provider, ProviderId, Skill} from './protocol';
 import {themed, useTheme} from './theme';
 
 type Tab = 'plugins' | 'connectors' | 'skills';
@@ -25,6 +26,16 @@ export type ExtensionActions = {
   change: (change: Extend) => Promise<Extensions>;
   /** Loads a skill or command's full markdown body on demand when inspected. */
   readSkill?: (path: string) => Promise<string>;
+};
+
+/** How OpenCode's page lists, downloads and deletes the models that run on this computer. */
+export type LocalActions = {
+  list: () => Promise<LocalModels>;
+  /** Where the models stand whenever that changes, and as a download goes. Returns what stops it. */
+  listen: (heard: (local: LocalModels) => void) => () => void;
+  download: (id: string) => Promise<LocalModels>;
+  cancel: (id: string) => Promise<LocalModels>;
+  remove: (id: string) => Promise<LocalModels>;
 };
 
 /** How many plugins a search shows, and how many **Show more** adds. */
@@ -63,11 +74,13 @@ function skillFileView(skill: Skill, loadedContent?: string | null): FileView {
  * The plugins on offer are whatever the CLI's marketplaces say: the page starts with the first of them, shows more
  * when asked, and the search looks through them all.
  */
-export const ProviderPage = memo(function ProviderPage({provider, cached, actions, extensions, browserEnabled, onToggleBrowser, onAskLimits, onOpenFile, onError}: {
+export const ProviderPage = memo(function ProviderPage({provider, cached, actions, extensions, local, browserEnabled, onToggleBrowser, onAskLimits, onOpenFile, onError}: {
   provider: Provider;
   cached?: Extensions | null;
   actions: ProviderActions;
   extensions: ExtensionActions;
+  /** The models that run on this computer, which OpenCode's page lists. */
+  local?: LocalActions;
   browserEnabled?: boolean;
   onToggleBrowser?: (enabled: boolean) => void;
   onAskLimits: (id: ProviderId) => void;
@@ -293,6 +306,7 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
         <Switch label={`Browser access for ${provider.name}`} value={!!browserEnabled} onChange={onToggleBrowser} />
       </View>
     </View> : null}
+    {installed && provider.id === 'opencode' && local ? <LocalSection actions={local} onError={onError} /> : null}
     {/* OpenCode keeps its plugins, connectors and skills in its own config, which Umbratic does not change. */}
     {installed && provider.id !== 'opencode' ? <>
       <View style={styles.bar}>
@@ -314,6 +328,71 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
       body={`${provider.name} forgets where it is and what it signed in with.`}
       onConfirm={() => act(`remove:${removing.name}`, {kind: 'connector', action: 'remove', name: removing.name})} />}
   </>;
+});
+
+/**
+ * The models that run on this computer, under their own heading: each with its size and, at the right, Download (or
+ * Resume, for a download that was stopped), how far its download is with Cancel, or Delete once it is here. The list
+ * is asked for as the page opens and follows the engine while it is open.
+ */
+function LocalSection({actions, onError}: {actions: LocalActions; onError: (error: string | null) => void}) {
+  const styles = useStyles();
+  const [local, setLocal] = useState<LocalModels | null>(null);
+  const [asking, setAsking] = useState<{model: LocalModel; kind: 'download' | 'delete'} | null>(null);
+  /** The model a call is out for: its buttons wait for the answer. */
+  const [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => {
+    let heard = false;
+    const off = actions.listen(next => { heard = true; setLocal(next); });
+    actions.list().then(listed => { if (!heard) setLocal(listed); }, cause => onError(said(cause)));
+    return off;
+  }, [actions, onError]);
+  const run = (id: string, call: (id: string) => Promise<LocalModels>) => {
+    setBusy(id);
+    onError(null);
+    call(id).then(next => { setBusy(null); setLocal(next); }, cause => { setBusy(null); onError(said(cause)); });
+  };
+  const download = (model: LocalModel) => {
+    if (asksFirst(model)) setAsking({model, kind: 'download'});
+    else run(model.id, actions.download);
+  };
+  if (!local) return null;
+  const asked = asking ? (asking.kind === 'download' ? downloadConfirm(asking.model, local) : deleteConfirm(asking.model)) : null;
+  return <>
+    <Text accessibilityRole="header" style={styles.heading}>Local models</Text>
+    <View style={styles.list}>
+      {local.support.supported
+        ? local.models.map(model => <LocalRow key={model.id} model={model} busy={busy === model.id} onDownload={download}
+          onCancel={item => run(item.id, actions.cancel)} onDelete={item => setAsking({model: item, kind: 'delete'})} />)
+        : <Note>{local.support.reason ?? 'This computer cannot run local models.'}</Note>}
+    </View>
+    {asking && asked ? <ConfirmDialog title={asked.title} body={asked.body} confirm={asking.kind === 'download' ? 'Download' : 'Delete'}
+      onClose={() => setAsking(null)} onConfirm={() => run(asking.model.id, asking.kind === 'download' ? actions.download : actions.remove)} /> : null}
+  </>;
+}
+
+/** One local model: its name and size, the line under them when there is one, and what can be done with it. */
+const LocalRow = memo(function LocalRow({model, busy, onDownload, onCancel, onDelete}: {
+  model: LocalModel; busy: boolean;
+  onDownload: (model: LocalModel) => void; onCancel: (model: LocalModel) => void; onDelete: (model: LocalModel) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const {status, reason, danger, action} = localRow(model);
+  return <View style={[styles.row, busy && action === 'delete' && styles.leaving]}>
+    <View style={styles.copy}>
+      <View style={styles.nameRow}>
+        <Text numberOfLines={1} style={styles.name}>{model.name}</Text>
+        <Text numberOfLines={1} style={styles.meta}>{sizeLabel(model.size)}</Text>
+      </View>
+      {reason ? <Text selectable={danger} accessibilityRole={danger ? 'alert' : undefined} style={[styles.about, danger && {color: colors.danger}]}>{reason}</Text> : null}
+    </View>
+    {status ? <Text accessibilityLiveRegion="polite" numberOfLines={1} style={styles.fetching}>{status}</Text> : null}
+    {action === 'cancel' ? <Button label="Cancel" disabled={busy} onPress={() => onCancel(model)} accessibilityLabel={`Cancel downloading ${model.name}`} />
+      : action === 'delete' ? <IconButton icon="trash" label={`Delete ${model.name}`} size={15} disabled={busy} onPress={() => onDelete(model)} />
+      : action ? <Button label={action === 'resume' ? 'Resume' : 'Download'} disabled={busy} style={styles.install} onPress={() => onDownload(model)}
+        accessibilityLabel={`${action === 'resume' ? 'Resume downloading' : 'Download'} ${model.name}, ${sizeLabel(model.size)}`} />
+      : null}
+  </View>;
 });
 
 /** A line in place of rows: the CLI is being asked, has nothing, or could not say. */
@@ -535,6 +614,8 @@ const useStyles = themed(colors => StyleSheet.create({
   planText: {fontSize: 12, fontWeight: '500', color: colors.tagText},
   spring: {flex: 1},
   usage: {paddingHorizontal: 16, paddingTop: 12, paddingBottom: 8},
+  heading: {fontSize: 12, fontWeight: '500', letterSpacing: 0.4, color: colors.muted, marginLeft: 4, marginTop: 22, marginBottom: 7},
+  fetching: {flexShrink: 0, fontSize: 13, color: colors.secondary, fontVariant: ['tabular-nums']},
   bar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, height: 30, marginTop: 22, marginBottom: 10},
   tabs: {width: 286, flexShrink: 0},
   barTools: {flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 8, flex: 1, minWidth: 0},

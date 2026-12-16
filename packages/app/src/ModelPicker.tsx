@@ -57,9 +57,10 @@ function submenuSize(model: Model): Size {
   return {width: SUBMENU_WIDTH, height: 16 + (1 + model.efforts.length) * ACTION_HEIGHT + (model.fast ? RULE_HEIGHT + ACTION_HEIGHT : 0)};
 }
 
-/** A model's row: a check when it is on, a chevron when it has a submenu, lit while that is open. */
-function ModelRow({id, label, on, more, aim, onPick}: {
-  id: string; label: string; on: boolean; more: boolean; aim: SubmenuAim; onPick: () => void;
+/** A model's row: a check when it is on, a chevron when it has a submenu, lit while that is open. A model that runs on
+ * this computer says Local, quietly, among its CLI's hosted ones. */
+function ModelRow({id, label, local, on, more, aim, onPick}: {
+  id: string; label: string; local?: boolean; on: boolean; more: boolean; aim: SubmenuAim; onPick: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -72,9 +73,10 @@ function ModelRow({id, label, on, more, aim, onPick}: {
   const open = aim.open?.id === id;
   return <View ref={ref} collapsable={false} {...hover}
     style={[styles.row, (open || hovered) && {backgroundColor: open ? colors.menuSelected : colors.menuField}]}>
-    <Pressable accessibilityRole="menuitem" accessibilityLabel={label} accessibilityState={{selected: on, expanded: more ? open : undefined}}
+    <Pressable accessibilityRole="menuitem" accessibilityLabel={local ? `${label}, local` : label} accessibilityState={{selected: on, expanded: more ? open : undefined}}
       onPress={() => (more ? aim.press(id, ref) : onPick())} style={styles.rowPress}>
       <Text numberOfLines={1} selectable={false} style={styles.rowText}>{label}</Text>
+      {local ? <Text selectable={false} style={styles.local}>Local</Text> : null}
       {on ? <Icon name="check" color={colors.text} size={14} /> : null}
       {more ? <Icon name="chevronRight" color={colors.secondary} size={13} /> : null}
     </Pressable>
@@ -194,7 +196,7 @@ export const ModelPicker = memo(function ModelPicker({anchor, label, providers, 
           </View>
           {models.map(model => {
             const on = isOn(provider.id, model);
-            return <ModelRow key={model.id} id={`${provider.id}/${model.id}`} label={modelLabel(model)} on={on} more={hasSubmenu(model)} aim={aim}
+            return <ModelRow key={model.id} id={`${provider.id}/${model.id}`} label={modelLabel(model)} local={model.local} on={on} more={hasSubmenu(model)} aim={aim}
               onPick={close(() => { if (!on) onPick(pickModel(value, provider.id, model)); })} />;
           })}
         </View>)}
@@ -227,4 +229,5 @@ const useStyles = themed(colors => StyleSheet.create({
   row: {height: ACTION_HEIGHT, marginHorizontal: 8, borderRadius: 6},
   rowPress: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 30, paddingRight: 11},
   rowText: {flex: 1, fontSize: 15, color: colors.text},
+  local: {fontSize: 12, color: colors.muted},
 }));

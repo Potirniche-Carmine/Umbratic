@@ -46,18 +46,22 @@ export const PROVIDERS: Provider[] = [
 ];
 
 const GIB = 2 ** 30;
-const local = (id: string, name: string, size: number, memory: number, ready: boolean): LocalModel => ({id, name, model: `umbratic/${id}`, size, memory: memory * GIB,
-  fits: memory * GIB <= 48 * GIB, context: 131_072, output: 16_384, state: ready ? 'ready' : 'absent', done: ready ? size : 0, total: size, step: null, error: null});
+/** The made-up Mac's memory. */
+const MEMORY = 32 * GIB;
+/** A model `done` bytes of which are on the made-up Mac: all of it is a model that is ready. */
+const local = (id: string, name: string, size: number, memory: number, done: number): LocalModel => ({id, name, model: `umbratic/${id}`, size, memory: memory * GIB,
+  fits: memory * GIB <= MEMORY, context: 131_072, output: 16_384, state: done >= size ? 'ready' : 'absent', done, total: size, step: null, error: null});
 
-/** The models that run on the made-up Mac: Splash is there, one model is downloaded, the others are not. */
+/** The models that run on the made-up Mac: Splash is there, one model is downloaded, one has too little memory for it,
+ * and one was stopped part of the way down. */
 export const LOCAL: LocalModels = {
-  support: {engine: 'splash', supported: true, reason: null, memory: 48 * GIB},
+  support: {engine: 'splash', supported: true, reason: null, memory: MEMORY},
   engineReady: true,
   engineSize: 142_486_895,
   models: [
-    local('qwen4-35b-a3b', 'Qwen4 35B A3B', 35_974_913_368, 24, true),
-    local('qwen3.6-27b', 'Qwen3.6 27B', 20_666_062_280, 36, false),
-    local('qwen4-35b-a3b-uncensored', 'Qwen4 35B A3B Uncensored', 39_367_040_536, 24, false),
+    local('qwen4-35b-a3b', 'Qwen4 35B A3B', 35_974_913_368, 24, 35_974_913_368),
+    local('qwen3.6-27b', 'Qwen3.6 27B', 20_666_062_280, 36, 0),
+    local('qwen4-35b-a3b-uncensored', 'Qwen4 35B A3B Uncensored', 39_367_040_536, 24, 15_746_816_214),
   ],
 };
 

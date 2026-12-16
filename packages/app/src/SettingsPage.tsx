@@ -12,7 +12,7 @@ import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
 import type {BrowserSettings, BrowserState, Extensions, FileView, Provider, ProviderId, Seat, Settings, SkillText, Theme, UmbraticSkill} from './protocol';
-import {ProviderPage, type ExtensionActions} from './ProviderPage';
+import {ProviderPage, type ExtensionActions, type LocalActions} from './ProviderPage';
 import {anyBrowser, browserChoices, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
@@ -47,7 +47,7 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, skills, skill, onSkill, skillActions, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, skills, skill, onSkill, skillActions, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -62,6 +62,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   /** What Connections does with the CLIs. Its refresh ends when the engine has looked. */
   providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
   extensions: ExtensionActions;
+  /** The models that run on this computer, on OpenCode's page. */
+  local?: LocalActions;
   extensionsByProvider?: Partial<Record<ProviderId, Extensions>>;
   onAskLimits: (id: ProviderId) => void;
   onOpenSkillFile?: (file: FileView) => void;
@@ -226,7 +228,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       ? <SkillEditor key={editing} name={editing} actions={skillActions} onDone={onSkill} onError={setRefused} />
       : <SkillList skills={skills} onOpen={onSkill} />;
   } else if (opened) {
-    body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
+    body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions} local={local}
       browserEnabled={settings.browser[opened.id]} onToggleBrowser={on => setBrowser({...settings.browser, [opened.id]: on})}
       onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />;
   } else if (section === 'connections') {

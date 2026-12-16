@@ -202,10 +202,11 @@ export function searchWords(query: string): string[] {
   return query.toLowerCase().split(/\s+/).filter(Boolean);
 }
 
-/** Whether a model is found by every word of a search, in its name, its id or its CLI's name. */
+/** Whether a model is found by every word of a search, in its name, its id or its CLI's name, or by "local" for one
+ * that runs on this computer. */
 export function modelMatches(words: string[], provider: Pick<Provider, 'name'>, model: Model): boolean {
   if (!words.length) return true;
-  const text = `${modelLabel(model)} ${model.label} ${model.id} ${provider.name}`.toLowerCase();
+  const text = `${modelLabel(model)} ${model.label} ${model.id} ${provider.name}${model.local ? ' local' : ''}`.toLowerCase();
   return words.every(word => text.includes(word));
 }
 

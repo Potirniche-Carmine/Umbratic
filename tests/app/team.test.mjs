@@ -248,6 +248,17 @@ test('a model search finds models by name, id or CLI, every word, and leaves out
   assert.deepEqual(modelsMatching(named.map(item => (item.id === 'claude' ? {...item, signedIn: false} : item)), 'opus'), []);
 });
 
+test('a model that runs on this computer is named by its plain name and found by "local"', () => {
+  const opencode = {id: 'opencode', name: 'OpenCode', agent: 'OpenCode', signedIn: true, models: [
+    {id: 'opencode/big-pickle', label: 'opencode/big-pickle', efforts: [], fast: false, default: false},
+    {id: 'umbratic/qwen4-35b-a3b', label: 'Qwen4 35B A3B', efforts: [], contextWindow: 131072, fast: false, default: false, local: true},
+  ]};
+  assert.equal(modelLabel(opencode.models[1]), 'Qwen4 35B A3B');
+  assert.equal(agentModelName({provider: 'opencode', model: 'umbratic/qwen4-35b-a3b', name: 'OpenCode'}, [opencode]), 'Qwen4 35B A3B');
+  assert.deepEqual(modelsMatching([opencode], 'local').map(found => found.models.map(model => model.id)), [['umbratic/qwen4-35b-a3b']]);
+  assert.deepEqual(modelsMatching([opencode], 'qwen').map(found => found.models.length), [1]);
+});
+
 test('Auto stays in a searched picker only while the search spells it', () => {
   assert.equal(autoMatches(''), true);
   assert.equal(autoMatches(' Au '), true);
