@@ -380,7 +380,7 @@ async fn sandbox_e2e() {
                 }
             }
         });
-        let bridge = BridgeEnv { port, token: "sandbox-test-token", lead: false };
+        let bridge = BridgeEnv { port, token: "sandbox-test-token", lead: false, allow_subagents: true };
         let reply = offline.turn(&model, &folder, Access::Auto, None, Some(bridge), "Call the tool umbratic_list_providers once and reply with exactly the text it returned.").await;
         let asked = asked.lock().unwrap().clone();
         say("bridge heard", format!("{asked:?}"));

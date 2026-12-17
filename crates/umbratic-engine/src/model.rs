@@ -170,6 +170,8 @@ pub struct LocalModel {
     pub loaded: bool,
     /// A turn is using it now: it is not unloaded until that ends.
     pub in_use: bool,
+    /// Whether this local model is allowed to spawn subagents in direct messages (`LocalModelSettings::subagents`).
+    pub subagents: bool,
 }
 
 /// The local models and whether this computer can run them. Sent with `local.*` and as the `local` event.
@@ -779,6 +781,8 @@ pub struct LocalModelSettings {
     pub context: Option<u64>,
     /// The bits each entry of its KV cache takes, 4, 8 or 16: 8 when not set.
     pub kv: Option<u8>,
+    /// Whether this local model may spawn subagents in direct messages: allowed when not set.
+    pub subagents: Option<bool>,
 }
 
 impl Settings {

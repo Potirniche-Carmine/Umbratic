@@ -201,6 +201,14 @@ function ModelSettings({model, support, chosen, onChange, onClose}: {
       <Segmented label={`KV cache of ${model.name}`} value={model.kv} options={model.kvs.map(id => ({id, label: kvLabel(id)}))}
         onChange={kv => onChange({...chosen, kv})} />
     </View>
+    <View style={styles.settingTop}>
+      <View style={styles.copy}>
+        <Text style={styles.label}>Allow subagents</Text>
+        <Text style={styles.caption}>Let this model spawn subagents in direct messages.</Text>
+      </View>
+      <Switch label={`Allow subagents for ${model.name}`} value={model.subagents}
+        onChange={subagents => onChange({...chosen, subagents})} />
+    </View>
     <View accessibilityLiveRegion="polite" style={styles.copy}>
       <View style={styles.nameRow}>
         <Text style={styles.about}>{needsWords(model)}</Text>

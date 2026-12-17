@@ -106,6 +106,8 @@ export type LocalModel = {
   loaded: boolean;
   /** A turn is using it now: it is not unloaded until that ends. */
   inUse: boolean;
+  /** Whether this local model may spawn subagents in direct messages (`LocalModelSettings.subagents`). */
+  subagents: boolean;
 };
 
 /** What an agent's CLI asks the person before it goes on: whether it may use a tool. Its turn waits for the answer. */
@@ -577,6 +579,8 @@ export type LocalModelSettings = {
   context?: number | null;
   /** The bits each entry of its KV cache takes, 4, 8 or 16: 8 when not set. */
   kv?: number | null;
+  /** Whether this local model may spawn subagents in direct messages: allowed when not set. */
+  subagents?: boolean | null;
 };
 
 export type Snapshot = {
@@ -1013,6 +1017,8 @@ export type Events = {
   browsers: BrowserSession[];
   /** One live JPEG frame from the browser session this window is watching via `browser.watch`. */
   browserframe: BrowserFrame;
+  /** Ephemeral live streaming response text from an agent while it writes (empty string clears it). */
+  stream: {channelId: string; handle: string; text: string};
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

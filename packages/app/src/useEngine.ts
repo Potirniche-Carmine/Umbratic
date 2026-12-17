@@ -4,7 +4,7 @@ import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraft
 import {Engine, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
 import {createNotifier} from './notify';
-import {keepNotes, tellNote} from './notes';
+import {keepNotes, tellNote, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
 import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
@@ -234,7 +234,8 @@ function sameSettings(a: Settings, b: Settings): boolean {
   }
   const al = Object.keys(a.localModels), bl = Object.keys(b.localModels);
   if (al.length !== bl.length || al.some(key => a.localModels[key]?.context !== b.localModels[key]?.context
-    || a.localModels[key]?.kv !== b.localModels[key]?.kv)) return false;
+    || a.localModels[key]?.kv !== b.localModels[key]?.kv
+    || a.localModels[key]?.subagents !== b.localModels[key]?.subagents)) return false;
   const ae = Object.keys(a.efforts), be = Object.keys(b.efforts);
   if (ae.length !== be.length || ae.some(key => a.efforts[key] !== b.efforts[key])) return false;
   const ak = Object.keys(a.shortcuts), bk = Object.keys(b.shortcuts);
@@ -733,8 +734,10 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('extensions', keepExtensions),
       engine.on('automations', setAutomations),
       engine.on('browsers', list => setBrowsers(prev => (prev.length === 0 && list.length === 0 ? prev : list))),
+      engine.on('stream', item => tellStream(item.channelId, item.handle, item.text)),
       engine.on('message', message => {
         const id = message.channelId;
+        if (message.main && message.from !== 'user') tellStream(id, message.from, '');
         const cached = messagesCacheRef.current.get(id);
         if (cached) rememberMessages(id, appendMessage(cached, message));
         if (id !== openRef.current) return;
@@ -782,6 +785,7 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('activity', item => {
         const id = item.channelId;
         tellNote(id, item);
+        if (!item.working) tellStream(id, item.handle, '');
         if (id !== openRef.current) return;
         setActivityById(prev => {
           const map = prev[id] ?? EMPTY_ACTIVITY;

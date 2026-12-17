@@ -5,7 +5,7 @@ import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, dictationRow, d
 const GIB = 2 ** 30;
 const model = (change = {}) => ({id: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', model: 'umbratic/qwen4-35b-a3b', size: 35_974_913_368, imported: false,
   detail: null, needs: 25.3 * GIB, fit: 'good', context: 65_536, maxContext: 1_048_576, contexts: [16_384, 65_536, 1_048_576], kv: 8, kvs: [4, 8, 16],
-  output: 16_384, state: 'absent', done: 0, total: 35_974_913_368, step: null, error: null, loaded: false, inUse: false, ...change});
+  output: 16_384, state: 'absent', done: 0, total: 35_974_913_368, step: null, error: null, loaded: false, inUse: false, subagents: true, ...change});
 const support = {engine: 'splash', supported: true, reason: null, memory: 48 * GIB, room: 36 * GIB, graphics: 0};
 const windows = {...support, engine: 'llamacpp', memory: 64 * GIB, room: 48 * GIB, graphics: 12 * GIB};
 

@@ -599,6 +599,7 @@ export class Engine {
       const set = chosen[model.id] ?? {};
       const context = set.context && model.contexts.includes(set.context) ? set.context : 65_536;
       const kv = set.kv && model.kvs.includes(set.kv) ? set.kv : 8;
+      model.subagents = set.subagents ?? true;
       const share = (bits: number) => (bits === 16 ? 1 : bits === 4 ? 0.31 : 0.53);
       const token = KV_TOKEN[model.id] ?? 32_768;
       model.needs += token * (context * share(kv) - model.context * share(model.kv));

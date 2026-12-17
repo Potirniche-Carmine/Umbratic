@@ -1181,6 +1181,8 @@ pub enum Heard {
     Unasked(String),
     /// The CLI created or resumed this session id, reported as soon as it is known so interrupting mid-turn can resume it.
     Session(String),
+    /// Live streaming response text as the model writes (empty string clears the live preview).
+    Stream(String),
 }
 
 /// A CLI's question to the person whether it may use a tool. Its turn waits until it is answered; one left
@@ -1535,6 +1537,20 @@ pub struct BridgeEnv<'a> {
     pub token: &'a str,
     /// A channel's lead, which gets the task tools; a DM's agent gets the subagent ones.
     pub lead: bool,
+    /// Whether a DM agent may spawn subagents (can be disabled per local model in Settings › Local models).
+    pub allow_subagents: bool,
+}
+
+impl BridgeEnv<'_> {
+    pub fn tools_env(&self) -> &'static str {
+        if self.lead {
+            "lead"
+        } else if self.allow_subagents {
+            "dm"
+        } else {
+            "dm_no_subagents"
+        }
+    }
 }
 
 /// How long Codex waits on one of Umbratic's tools: `finish_task` waits for the reviewer.
@@ -1687,6 +1703,10 @@ struct Steered {
     answered: bool,
     /// Whether a command the running CLI left in the background is still at it.
     background: bool,
+    /// A `task_notification` landed after the last assistant message, so the CLI may still relay it on a follow-up turn.
+    unrelayed_task: bool,
+    /// Background work just ended while `answered` was true; wait briefly before closing stdin so a relay turn is not cut off.
+    close_pending: bool,
     /// What was written and the CLI has not said it read, oldest first.
     unread: VecDeque<Written>,
     /// What was written to a CLI that ended without reading it.
@@ -1738,14 +1758,16 @@ impl Steering {
         let mut state = self.state();
         let unread: Vec<_> = state.unread.drain(..).collect();
         state.lost.extend(unread);
-        (state.to, state.heard, state.answered, state.background) = (Some(to), 0, false, false);
+        (state.to, state.heard, state.answered, state.background, state.unrelayed_task, state.close_pending) =
+            (Some(to), 0, false, false, false, false);
         from
     }
 
     /// What the running CLI says of itself. True for a message it says it read, which is no part of its answer.
     /// Once it has answered with nothing of its own still running it is written to no more: what it was written
-    /// too late for that answer it answers next, and then ends. One that waits for a command it left in the
-    /// background reads on, and answers what it is written at once.
+    /// too late for that answer it answers next, and then ends. One that waits for a command or sub-agent it left
+    /// in the background reads on; when background work finishes around the end of a turn, stdin stays open briefly
+    /// (`close_pending`) so the CLI can start its relay turn instead of exiting on EOF with an unsurfaced report.
     pub(crate) fn hears(&self, event: &Value) -> bool {
         let mut state = self.state();
         match event["type"].as_str() {
@@ -1761,17 +1783,62 @@ impl Steering {
                 }
                 return true;
             }
-            Some("assistant") => state.answered = false,
-            Some("result") => state.answered = true,
+            Some("assistant") => {
+                state.answered = false;
+                state.unrelayed_task = false;
+                state.close_pending = false;
+            }
+            Some("result") => {
+                state.answered = true;
+                if state.unrelayed_task {
+                    // A background result landed right around the end of this turn before any assistant relay:
+                    // keep stdin open briefly so the CLI can deliver it rather than exiting on EOF.
+                    state.close_pending = true;
+                } else if !state.background {
+                    state.close_pending = false;
+                    state.to = None;
+                }
+            }
+            Some("system") if event["subtype"] == "task_notification" => {
+                state.unrelayed_task = true;
+                state.close_pending = false;
+                if state.answered {
+                    // Background result arrived after the previous turn ended: keep reading for the relay turn.
+                    state.answered = false;
+                }
+            }
             Some("system") if event["subtype"] == "background_tasks_changed" => {
+                let was_bg = state.background;
                 state.background = event["tasks"].as_array().is_some_and(|tasks| !tasks.is_empty());
+                if state.background {
+                    state.close_pending = false;
+                } else if state.answered && was_bg {
+                    // Background task(s) just cleared while the previous turn had already emitted `result`:
+                    // arm a brief grace window before closing stdin in case a `task_notification` / relay turn follows.
+                    state.close_pending = true;
+                } else if state.answered && !state.unrelayed_task {
+                    state.to = None;
+                }
             }
             _ => return false,
         }
-        if state.answered && !state.background {
+        false
+    }
+
+    /// Whether stdin is waiting through the brief post-background grace window before closing.
+    fn close_pending(&self) -> bool {
+        let state = self.state();
+        state.to.is_some() && state.close_pending
+    }
+
+    /// Ends the post-background grace window if no relay turn started, closing stdin so the CLI exits cleanly.
+    fn finish_grace(&self) {
+        let mut state = self.state();
+        if state.close_pending && state.answered && !state.background {
+            state.close_pending = false;
+            state.unrelayed_task = false;
             state.to = None;
         }
-        false
     }
 
     /// Whether the running CLI still reads: it has not answered yet, or waits for a command it left in the background.
@@ -3411,7 +3478,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         command
             .env(crate::mcp::ENV_PORT, bridge.port.to_string())
             .env(crate::mcp::ENV_TOKEN, bridge.token)
-            .env(crate::mcp::ENV_TOOLS, if bridge.lead { "lead" } else { "dm" });
+            .env(crate::mcp::ENV_TOOLS, bridge.tools_env());
     } else {
         command
             .env_remove(crate::mcp::ENV_PORT)
@@ -3480,14 +3547,35 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
 
     // Whether the line being read is read whole: one a hook's question came in the middle of is read on.
     let mut whole = true;
+    // Brief grace window after background tasks clear around a turn boundary so Claude can start its relay turn
+    // before stdin closes with EOF.
+    const BACKGROUND_END_GRACE: Duration = Duration::from_millis(2000);
+    let grace = tokio::time::sleep(BACKGROUND_END_GRACE);
+    tokio::pin!(grace);
+    let mut grace_armed = false;
     loop {
         if whole {
             line_buf.clear();
+        }
+        let wants_grace = live.is_some_and(Steering::close_pending);
+        if wants_grace && !grace_armed {
+            grace.as_mut().reset(tokio::time::Instant::now() + BACKGROUND_END_GRACE);
+            grace_armed = true;
+        } else if !wants_grace {
+            grace_armed = false;
         }
         let line = tokio::select! {
             line = reader.read_until(b'\n', &mut line_buf) => line,
             Some(asked) = hooked.recv(), if door.is_some() => {
                 heard(asked);
+                whole = false;
+                continue;
+            }
+            _ = &mut grace, if grace_armed => {
+                grace_armed = false;
+                if let Some(live) = live {
+                    live.finish_grace();
+                }
                 whole = false;
                 continue;
             }
@@ -4015,7 +4103,7 @@ fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>, local: Option<&crat
     if turn.access != Access::Full {
         rules.push(("external_directory", "deny"));
     }
-    if turn.teammates {
+    if turn.teammates || turn.bridge.is_some() || local.is_some() {
         rules.push((if v1 { "task" } else { "subagent" }, "deny"));
     }
     let tools = format!("{UMBRATIC_MCP_NAME}_*");
@@ -5315,7 +5403,7 @@ cat > /dev/null
         // A lead with teammates runs without Claude Code's own sub-agents, and the other CLIs as they are.
         // Claude Code asks the person on Auto, where the turn's questions are shown: over its own stream, which it
         // then reads from. On Read, on Full access and as a lead it asks nothing.
-        let asking = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead }), ..turn(ProviderId::Claude, access, None) };
+        let asking = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }), ..turn(ProviderId::Claude, access, None) };
         assert_eq!(
             line(asking(Access::Auto, false)),
             "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode auto --input-format stream-json --model m"
@@ -5324,7 +5412,7 @@ cat > /dev/null
         assert!(line(asking(Access::Full, false)).contains("--permission-prompts none --permission-mode bypassPermissions --model"));
         assert!(line(asking(Access::Auto, true)).contains("--permission-prompts none --permission-mode dontAsk --model"));
         // Codex asks through a hook it is told with the run, and to trust: on Auto only, and not as a lead.
-        let codex = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead }), ..turn(ProviderId::Codex, access, None) };
+        let codex = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }), ..turn(ProviderId::Codex, access, None) };
         let asked = line(codex(Access::Auto, false));
         assert!(asked.starts_with("exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" --sandbox workspace-write --model m "));
         let (hook, trusted) = codex_hook(&bridge_binary().unwrap(), cfg!(windows));
@@ -5494,12 +5582,29 @@ cat > /dev/null
         assert!(steering.write("seven", "said seven", "seven", &[]));
         steering.hears(&json!({"type": "result", "result": "It ended."}));
         assert!(!steering.write("eight", "said eight", "eight", &[]));
-        // One whose command ends after its answer is written to no more: it says so, and ends.
+        // One whose command ends after its answer arms a brief grace window so a relay turn is not cut off by EOF,
+        // and closes once the grace window expires if no relay follows.
         let _waiting = steering.open();
         steering.hears(&background(json!([{"task_id": "b2"}])));
         steering.hears(&json!({"type": "result", "result": "It runs."}));
         steering.hears(&background(json!([])));
+        assert!(steering.close_pending());
+        steering.finish_grace();
         assert!(!steering.write("nine", "said nine", "nine", &[]));
+
+        // When a task_notification arrives right around `result` (before any assistant relay), stdin stays open for
+        // the relay turn instead of closing immediately and stranding the background report in the session.
+        let _waiting = steering.open();
+        steering.hears(&background(json!([{"task_id": "b3"}])));
+        steering.hears(&json!({"type": "assistant"}));
+        steering.hears(&json!({"type": "system", "subtype": "task_notification", "tool_use_id": "b3", "status": "completed"}));
+        steering.hears(&json!({"type": "result", "result": "Previous answer."}));
+        assert!(steering.reads_on() && steering.close_pending());
+        steering.hears(&json!({"type": "assistant"}));
+        assert!(steering.reads_on() && !steering.close_pending());
+        steering.hears(&background(json!([])));
+        steering.hears(&json!({"type": "result", "result": "Here is the b3 report."}));
+        assert!(!steering.reads_on());
     }
 
     #[test]
@@ -5700,7 +5805,7 @@ cat > /dev/null
         assert!(parsed_both["mcpServers"].get(UMBRATIC_MCP_NAME).is_some());
 
         let folder = Path::new("/work");
-        let bridge = Some(BridgeEnv { port: 43210, token: "ephemeral-token", lead: false });
+        let bridge = Some(BridgeEnv { port: 43210, token: "ephemeral-token", lead: false, allow_subagents: true });
         let claude = arguments(&Turn {
             provider: ProviderId::Claude,
             model: "m",
@@ -5795,7 +5900,7 @@ cat > /dev/null
             .0
             .join(" ")
         };
-        let lead = Some(BridgeEnv { port: 43210, token: "t", lead: true });
+        let lead = Some(BridgeEnv { port: 43210, token: "t", lead: true, allow_subagents: true });
         let claude = line(ProviderId::Claude, lead);
         assert!(claude.contains("--permission-mode dontAsk"));
         assert!(claude.contains("--disallowedTools Task,Agent,Workflow,Edit,Write,NotebookEdit"));
@@ -6125,7 +6230,7 @@ cat > /dev/null
 
         // A lead: read-only, no sub-agents of its own, Umbratic's tools allowed by rule, laid over the person's own.
         let browser_line = browser_command(Browser::Edge, Path::new(""), false);
-        let lead = Turn { bridge: Some(BridgeEnv { port: 43210, token: "t-1", lead: true }), teammates: true, browser: Some(&browser_line), ..turn(Access::Read, None) };
+        let lead = Turn { bridge: Some(BridgeEnv { port: 43210, token: "t-1", lead: true, allow_subagents: true }), teammates: true, browser: Some(&browser_line), ..turn(Access::Read, None) };
         let own = r#"{"permissions":[{"action":"webfetch","resource":"*","effect":"deny"}],"mcp":{"servers":{"mine":{"type":"local","command":["mine"]}}}}"#;
         let v2 = config(&lead, false, Some(own)).unwrap();
         assert_eq!(
@@ -6144,13 +6249,14 @@ cat > /dev/null
         let v1 = config(&lead, true, None).unwrap();
         assert_eq!(v1["permission"], json!({"edit": "deny", "bash": "deny", "external_directory": "deny", "task": "deny", format!("{UMBRATIC_MCP_NAME}_*"): "allow"}));
         assert!(v1.get("mcp").is_none());
-        // A DM's agent writes as it likes, with its subagent tools allowed; the token stays off the command line.
-        let dm = Turn { bridge: Some(BridgeEnv { port: 1, token: "secret", lead: false }), ..turn(Access::Auto, None) };
+        // A DM's agent writes as it likes, uses Umbratic's subagent tool instead of OpenCode's internal one, and keeps the token off the command line.
+        let dm = Turn { bridge: Some(BridgeEnv { port: 1, token: "secret", lead: false, allow_subagents: true }), ..turn(Access::Auto, None) };
         let said = config(&dm, false, Some("not json")).unwrap();
         assert_eq!(
             said["permissions"],
             json!([
                 {"action": "external_directory", "resource": "*", "effect": "deny"},
+                {"action": "subagent", "resource": "*", "effect": "deny"},
                 {"action": format!("{UMBRATIC_MCP_NAME}_*"), "resource": "*", "effect": "allow"}
             ])
         );

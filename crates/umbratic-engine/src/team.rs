@@ -291,22 +291,37 @@ pub const NAME_CHAT: &str = "As soon as you have understood the first request, c
      say nothing about it in your reply.";
 
 /// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
-pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str]) -> String {
-    let providers_note = if connected_providers.is_empty() {
-        "Use `umbratic_list_providers` to check available CLIs and models.".to_owned()
-    } else {
+pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str], self_provider: &str, self_model: &str, allow_subagents: bool) -> String {
+    let delegation = if allow_subagents {
+        let providers_note = if connected_providers.is_empty() {
+            "Use `umbratic_list_providers` to check available CLIs and models.".to_owned()
+        } else {
+            format!(
+                "Currently connected CLIs: {}. Use `umbratic_list_providers` only when {person} asks for another CLI or model.",
+                connected_providers.join(", ")
+            )
+        };
+        let own = if self_model.is_empty() || self_model == "default" {
+            format!("`{self_provider}` (your current default model)")
+        } else {
+            format!("`{self_provider}` / `{self_model}`")
+        };
         format!(
-            "Currently connected CLIs: {}. Use `umbratic_list_providers` to inspect models.",
-            connected_providers.join(", ")
+            "When asked to delegate, run parallel subtasks, or use another CLI or model, call the built-in MCP tool \
+             `umbratic_spawn_agents` (`prompt`, optional `provider`, optional `model`, optional `read_only`, optional `label`). \
+             By default, omit `provider` and `model` so subagents run on your own CLI and model ({own}); only pass a different \
+             `provider` or `model` when {person} explicitly asks for one. Never use a CLI's own built-in subagent/task tool \
+             instead of `umbratic_spawn_agents`. {providers_note} Spawned subagents work at the same time in this same folder, \
+             so give them parts that do not touch the same files."
         )
+    } else {
+        "Subagent spawning is disabled for this local model in Settings › Local models. Handle requests directly yourself without spawning subagents.".to_owned()
     };
     format!(
         "You are assisting {person} directly in the folder {folder}.\n\n\
          Work directly with your own tools for quick single-step tasks and answer clearly and concisely. \
          Do not write `@worker-1` style delegations in plain text.\n\n\
-         When asked to delegate, run parallel subtasks, or use another CLI or model, call the built-in MCP tool \
-         `umbratic_spawn_agents` (`provider`, optional `model`, `prompt`, optional `read_only`, optional `label`). \
-         {providers_note} Spawned subagents work at the same time in this same folder, so give them parts that do not touch the same files.\n\n\
+         {delegation}\n\n\
          {PEER_COMMS}\n\n\
          {NAME_CHAT}"
     )
@@ -914,7 +929,7 @@ mod tests {
     fn briefs_tell_of_the_browser_only_when_it_is_on() {
         assert!(BROWSER.contains(crate::providers::BROWSER_MCP_NAME));
         for brief in [
-            direct_brief("/work", "Carmine", &[]),
+            direct_brief("/work", "Carmine", &[], "claude", "claude-fable-5-2", true),
             subagent_brief("subagent-1", "/work", false),
             worker_brief("worker-1", "/work", &[], true, true, "", "Fix it.", &[]),
             reviewer_brief("/work", &[]),
@@ -929,8 +944,13 @@ mod tests {
 
     #[test]
     fn direct_and_subagent_briefs_describe_mcp_without_banned_words() {
-        let direct = direct_brief("/work/project", "Carmine", &["claude", "grok"]);
+        let direct = direct_brief("/work/project", "Carmine", &["claude", "grok"], "claude", "claude-fable-5-2", true);
         assert!(direct.contains("umbratic_spawn_agents"));
+        assert!(direct.contains("claude-fable-5-2"));
+        assert!(direct.contains("omit `provider` and `model`"));
+        let disabled = direct_brief("/work/project", "Carmine", &["opencode"], "opencode", "local/qwen4-35b-a3b", false);
+        assert!(!disabled.contains("umbratic_spawn_agents"));
+        assert!(disabled.contains("disabled"));
         assert!(direct.contains("umbratic_list_providers"));
         assert!(direct.contains("claude, grok"));
         assert!(direct.contains("in this same folder"));

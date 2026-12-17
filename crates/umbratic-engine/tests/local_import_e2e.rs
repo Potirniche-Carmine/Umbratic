@@ -156,7 +156,7 @@ async fn local_import_e2e() {
     let mut session = None;
     for (index, (kv, context)) in runs.iter().copied().enumerate() {
         let mut settings = BTreeMap::new();
-        settings.insert(id.clone(), LocalModelSettings { context: Some(context), kv: Some(kv) });
+        settings.insert(id.clone(), LocalModelSettings { context: Some(context), kv: Some(kv), subagents: None });
         say("settings changed", local.configure(&settings));
         let row = local.list().models.into_iter().find(|model| model.id == id).unwrap();
         say(

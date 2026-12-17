@@ -43,8 +43,8 @@ use crate::providers::{self, Process};
 
 /// The provider OpenCode is told the local models are of: a model is `umbratic/<id>` among OpenCode's.
 pub const PROVIDER: &str = "umbratic";
-/// How long a server is kept running without a turn.
-pub const IDLE: Duration = Duration::from_secs(3 * 60);
+/// How long a server is kept running without a turn (15 minutes, keeping KV cache warm across coding turns).
+pub const IDLE: Duration = Duration::from_secs(15 * 60);
 /// How long a model may take to load: a model of 36 GB read from a slow disk takes minutes.
 const LOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How long a server is given to stop by itself before it is made to.
@@ -1028,6 +1028,11 @@ impl Local {
         self.held().settings.get(id).copied()
     }
 
+    /// Whether the local model `id` is allowed to spawn subagents in direct messages (defaults to `true`).
+    pub fn subagents_allowed(&self, id: &str) -> bool {
+        self.settings_of(id).and_then(|s| s.subagents).unwrap_or(true)
+    }
+
     /// Looks at the models folder again, for files the person put there or took away. Tells what changed.
     pub fn rescan(&self) {
         let taken: Vec<String> = self.catalog.as_ref().map(|catalog| catalog.models.iter().map(|entry| entry.id.clone()).collect()).unwrap_or_default();
@@ -1123,6 +1128,7 @@ impl Local {
                 error: if state_now == LocalState::Failed { error } else { None },
                 loaded: served.is_some(),
                 in_use: served.is_some_and(|serving| serving.users > 0),
+                subagents: state.settings.get(&entry.id).and_then(|s| s.subagents).unwrap_or(true),
             }
         };
         let mut models: Vec<LocalModel> = catalog
@@ -3921,7 +3927,7 @@ time.sleep(60)
     fn settings_are_chosen_within_what_the_model_takes() {
         let qwen4 = splash_models().into_iter().next().unwrap();
         let dense = splash_models().into_iter().nth(1).unwrap();
-        let set = |context: Option<u64>, kv: Option<u8>| LocalModelSettings { context, kv };
+        let set = |context: Option<u64>, kv: Option<u8>| LocalModelSettings { context, kv, subagents: None };
         assert_eq!(chosen(&qwen4, None), (65_536, 8));
         assert_eq!(chosen(&qwen4, Some(&set(Some(131_072), Some(4)))), (131_072, 4));
         assert_eq!(chosen(&dense, Some(&set(Some(1_048_576), Some(4)))), (262_144, 8));
@@ -3940,17 +3946,17 @@ time.sleep(60)
     #[test]
     fn model_settings_round_trip() {
         let mut settings = crate::model::Settings::default();
-        settings.local_models.insert("qwen4-35b-a3b".into(), LocalModelSettings { context: Some(131_072), kv: Some(16) });
-        settings.local_models.insert("mine".into(), LocalModelSettings { context: None, kv: Some(4) });
+        settings.local_models.insert("qwen4-35b-a3b".into(), LocalModelSettings { context: Some(131_072), kv: Some(16), subagents: Some(false) });
+        settings.local_models.insert("mine".into(), LocalModelSettings { context: None, kv: Some(4), subagents: None });
         let text = serde_json::to_string(&settings).unwrap();
-        assert!(text.contains(r#""localModels":{"mine":{"context":null,"kv":4},"qwen4-35b-a3b":{"context":131072,"kv":16}}"#), "{text}");
+        assert!(text.contains(r#""localModels":{"mine":{"context":null,"kv":4,"subagents":null},"qwen4-35b-a3b":{"context":131072,"kv":16,"subagents":false}}"#), "{text}");
         let back: crate::model::Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back, settings);
         assert!(back.check().is_ok());
         // Settings kept before there were any.
         let old: crate::model::Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert!(old.local_models.is_empty());
-        for wrong in [LocalModelSettings { context: Some(10), kv: None }, LocalModelSettings { context: None, kv: Some(2) }] {
+        for wrong in [LocalModelSettings { context: Some(10), kv: None, subagents: None }, LocalModelSettings { context: None, kv: Some(2), subagents: None }] {
             let mut bad = settings.clone();
             bad.local_models.insert("x".into(), wrong);
             assert_eq!(bad.check().unwrap_err(), "Those model settings cannot be kept.");
@@ -4180,7 +4186,7 @@ time.sleep(60)
         assert_eq!(first.context, 65_536);
 
         let mut chosen = std::collections::BTreeMap::new();
-        chosen.insert("mine".to_owned(), LocalModelSettings { context: Some(131_072), kv: Some(16) });
+        chosen.insert("mine".to_owned(), LocalModelSettings { context: Some(131_072), kv: Some(16), subagents: None });
         assert!(local.configure(&chosen));
         assert!(!local.configure(&chosen));
         assert_eq!(state(&local, "mine").context, 131_072);

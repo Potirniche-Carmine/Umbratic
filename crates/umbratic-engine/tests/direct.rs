@@ -538,7 +538,11 @@ async fn a_dm_with_opencode(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     let config: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-config")).unwrap()).unwrap();
     assert_eq!(
         config["permissions"],
-        json!([{"action": "external_directory", "resource": "*", "effect": "deny"}, {"action": "umbratic_*", "resource": "*", "effect": "allow"}])
+        json!([
+            {"action": "external_directory", "resource": "*", "effect": "deny"},
+            {"action": "subagent", "resource": "*", "effect": "deny"},
+            {"action": "umbratic_*", "resource": "*", "effect": "allow"}
+        ])
     );
     let mcp: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-mcp.json")).unwrap()).unwrap();
     let bridge = mcp.as_array().unwrap().iter().find(|s| s["name"] == "umbratic").unwrap();

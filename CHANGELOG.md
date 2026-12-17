@@ -13,6 +13,10 @@
 - Queued and steering messages now sit in a bar above the message box showing a preview of the message alongside buttons to **Send now** (interrupting the running turn so the message runs right away, even on the first turn of a chat or while steering), **Edit**, or **Remove** a queued message. Steering a non-streaming CLI while it works now interrupts the turn immediately instead of waiting in the queue.
 - In **Settings › Local models**, the inference engine row (**Splash** on Mac, **llama.cpp** on Windows) now shows **Loaded** and an **Unload** button while a model is in memory so you can stop the engine directly from that row.
 - The settings gear icon across the sidebar and **Direct Messages** now uses a cleaner, sharper 6-tooth design at small sizes.
+- In direct messages, subagents now default to the same CLI and model as the chat (unless you explicitly ask for another model or CLI), fixing OpenCode local-model subagents that previously fell back to an unconfigured default model and hit `ECONNREFUSED`. OpenCode also no longer runs hidden internal subagents in place of Umbratic's `Subagent` pills.
+- Each local model's settings dialog in **Settings › Local models** now includes an **Allow subagents** switch, and local models stay loaded for 15 minutes of inactivity (up from 3 minutes) so KV caches stay warm across turns.
+- OpenCode and local models (along with other ACP CLIs) now stream their responses live as they write and flush pre-tool commentary into the step log instead of dropping it.
+- Background subagent results that finish right around the end of a Claude turn now stay open through a brief grace window so Claude relays them immediately instead of closing before surfacing the report.
 
 ## [0.2.5](docs/releases/0.2.5.md)
 

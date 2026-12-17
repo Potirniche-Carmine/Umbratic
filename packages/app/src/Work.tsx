@@ -6,7 +6,7 @@ import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {ImageLightbox} from './ImageLightbox';
 import {FileLink, Markdown, namesFile} from './Markdown';
-import {listenNote, noteOf} from './notes';
+import {listenNote, listenStream, noteOf, streamOf} from './notes';
 import type {MessageImage, Step} from './protocol';
 import {outputEnd, stepPictures, stepRows, type StepRow} from './runs';
 import {stretches, summary} from './stretches';
@@ -42,6 +42,12 @@ export type StepsSource = {
 export function useNote(channelId: string | null | undefined, handle: string): string {
   const subscribe = useCallback((listener: () => void) => listenNote(channelId, handle, listener), [channelId, handle]);
   return useSyncExternalStore(subscribe, () => noteOf(channelId, handle), () => '');
+}
+
+/** Live streaming response text as an agent writes it: empty when idle or not streaming. */
+export function useStream(channelId: string | null | undefined, handle: string): string {
+  const subscribe = useCallback((listener: () => void) => listenStream(channelId, handle, listener), [channelId, handle]);
+  return useSyncExternalStore(subscribe, () => streamOf(channelId, handle), () => '');
 }
 
 function mergeSteps(existing: Step[], incoming: Step[]): Step[] {

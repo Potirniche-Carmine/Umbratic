@@ -458,7 +458,10 @@ where
     let mut pending_perms: Vec<PendingPermission> = Vec::new();
     let mut pending_did: Vec<Did> = Vec::new();
     let mut last_doing: Option<String> = None;
+    let mut last_stream_at: Option<std::time::Instant> = None;
+    let mut last_stream_len: usize = 0;
     let mut prompt_done = false;
+    const STREAM_INTERVAL: Duration = Duration::from_millis(60);
 
     loop {
         if prompt_done {
@@ -551,11 +554,29 @@ where
         let method = msg["method"].as_str();
         if method == Some("session/update") {
             let update = &msg["params"]["update"];
+            let update_kind = update["sessionUpdate"].as_str();
             if let Some(doing) = apply_session_update(update, &mut tool_calls, &mut progress).map(gist) {
                 if last_doing.as_deref() != Some(doing.as_str()) {
                     last_doing = Some(doing.clone());
                     heard(Heard::Doing(doing));
                 }
+            }
+            if update_kind == Some("agent_message_chunk") {
+                if let Some(text) = progress.text.as_deref() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && text.len() != last_stream_len {
+                        let due = last_stream_at.is_none_or(|at| at.elapsed() >= STREAM_INTERVAL);
+                        if due {
+                            last_stream_at = Some(std::time::Instant::now());
+                            last_stream_len = text.len();
+                            heard(Heard::Stream(trimmed.to_owned()));
+                        }
+                    }
+                }
+            } else if update_kind == Some("tool_call") && last_stream_len > 0 {
+                last_stream_len = 0;
+                last_stream_at = None;
+                heard(Heard::Stream(String::new()));
             }
             let ready = progress.ready();
             if !ready.is_empty() {
@@ -589,6 +610,9 @@ where
         heard(Heard::Usage(usage));
     }
 
+    if last_stream_len > 0 {
+        heard(Heard::Stream(String::new()));
+    }
     let rest = progress.rest();
     remember_tasks(progress.session.as_deref().or(launch.session), std::mem::take(&mut progress.tasks));
     if !rest.is_empty() {
@@ -736,7 +760,7 @@ pub(super) fn build_mcp_servers(launch: &Launch<'_>) -> Result<Vec<Value>, Strin
             "env": [
                 {"name": crate::mcp::ENV_PORT, "value": bridge.port.to_string()},
                 {"name": crate::mcp::ENV_TOKEN, "value": bridge.token},
-                {"name": crate::mcp::ENV_TOOLS, "value": if bridge.lead { "lead" } else { "dm" }},
+                {"name": crate::mcp::ENV_TOOLS, "value": bridge.tools_env()},
             ],
         }));
     }
@@ -1495,6 +1519,16 @@ fn apply_session_update(
         }
         "tool_call" => {
             progress.idle = false;
+            // Flush any commentary the model streamed before calling this tool so it shows live in the steps log
+            // rather than being overwritten when the next text chunk arrives.
+            if !progress.paused {
+                if let Some(commentary) = progress.text.take() {
+                    let trimmed = commentary.trim();
+                    if !trimmed.is_empty() {
+                        progress.wrote(trimmed);
+                    }
+                }
+            }
             let call_id = text_of(&update["toolCallId"]).unwrap_or_default();
             let locations: Vec<String> = update["locations"]
                 .as_array()
@@ -1961,7 +1995,7 @@ mod tests {
         let browser = ("npx".to_owned(), vec!["-y".to_owned(), "@playwright/mcp@0.0.87".to_owned()]);
         let mut launch = test_launch(dir.path());
         launch.browser = Some(&browser);
-        launch.bridge = Some(BridgeEnv { port: 43210, token: "secret-tok", lead: true });
+        launch.bridge = Some(BridgeEnv { port: 43210, token: "secret-tok", lead: true, allow_subagents: true });
 
         let servers = build_mcp_servers(&launch).unwrap();
         assert_eq!(servers.len(), 2);

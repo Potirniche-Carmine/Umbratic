@@ -19,7 +19,7 @@ import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
 import {SUBAGENT, agentModelName, authorModelName, roleLabel} from './team';
-import {Steps, useNote, useSteps, type StepsSource} from './Work';
+import {Steps, useNote, useSteps, useStream, type StepsSource} from './Work';
 import {TITLE_HEIGHT} from './TitleBar';
 import {KeptThumb, MESSAGE_PICTURE, type ImagePreview} from './Thumb';
 
@@ -437,10 +437,17 @@ const ModelLine = memo(function ModelLine({name, last}: {name: string; last?: bo
   </View>;
 });
 
-/** The last line of a DM's work while its agent is at it: what it is doing, in its own words once it has said. */
-const DmLive = memo(function DmLive({channelId, name, paused}: {channelId: string | null; name: string; paused?: boolean}) {
+/** The last line of a DM's work while its agent is at it: what it is doing, plus any live streaming response text. */
+const DmLive = memo(function DmLive({channelId, name, paused, onOpenFile}: {
+  channelId: string | null; name: string; paused?: boolean; onOpenFile?: (path: string) => void;
+}) {
+  const styles = useStyles();
   const note = useNote(channelId, 'lead');
-  return <Line live paused={paused} text={note ? `${name} · ${note}` : `${name} is working…`} />;
+  const streamed = useStream(channelId, 'lead');
+  return <>
+    <Line live paused={paused} text={note ? `${name} · ${note}` : `${name} is working…`} />
+    {streamed ? <View style={styles.liveStream}><Markdown body={streamed} onFilePress={onOpenFile} /></View> : null}
+  </>;
 });
 
 /** At the foot of a channel while its team works: who is at work, in a few quiet words. It opens what that one does. */
@@ -571,7 +578,7 @@ const DmWork = memo(function DmWork({channelId, runId, from, to, ms, live, newes
       {shown.map(agent => <SubagentChip key={agent.handle} handle={agent.handle} runId={runId} author={agent.author ?? activity[agent.handle]?.author ?? null}
         providers={providers} working={!!activity[agent.handle]?.working} paused={paused} onOpen={onOpenAgent} />)}
     </View> : null}
-    {live ? <DmLive channelId={channelId} name={name} paused={paused} /> : null}
+    {live ? <DmLive channelId={channelId} name={name} paused={paused} onOpenFile={onOpenFile} /> : null}
   </View>;
 });
 
@@ -1070,6 +1077,7 @@ const useStyles = themed(colors => StyleSheet.create({
   steps: {marginLeft: FACE / 2 - 0.5, paddingTop: 8, paddingLeft: GUTTER - FACE / 2 - 0.5, borderLeftWidth: 1, borderColor: colors.hairline},
   // A DM's work in the chat: its steps under the line over them, and the subagents it started.
   dmSteps: {gap: 8, paddingTop: 4, paddingBottom: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
+  liveStream: {paddingTop: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
   earlierSteps: {alignSelf: 'flex-start', paddingHorizontal: 8, paddingVertical: 3, marginLeft: -8, borderRadius: 6},
   earlierStepsText: {fontSize: 12.5, lineHeight: 18, fontWeight: '500', color: colors.secondary},
   chips: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingTop: 4, paddingBottom: 4},

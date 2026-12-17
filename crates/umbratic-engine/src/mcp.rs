@@ -200,6 +200,7 @@ struct SpawnAgentsArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tools {
     Dm,
+    DmNoSubagents,
     Lead,
 }
 
@@ -212,7 +213,11 @@ impl BridgeConfig {
     fn from_env() -> Self {
         let port_raw = std::env::var(ENV_PORT).ok().filter(|value| !value.trim().is_empty());
         let token = std::env::var(ENV_TOKEN).ok().filter(|value| !value.trim().is_empty());
-        let tools = if std::env::var(ENV_TOOLS).is_ok_and(|value| value == "lead") { Tools::Lead } else { Tools::Dm };
+        let tools = match std::env::var(ENV_TOOLS).ok().as_deref() {
+            Some("lead") => Tools::Lead,
+            Some("dm_no_subagents") => Tools::DmNoSubagents,
+            _ => Tools::Dm,
+        };
         match (port_raw, token) {
             (Some(port_str), Some(token)) => match port_str.trim().parse::<u16>() {
                 Ok(port) if port > 0 => Self::Ready { port, token, tools },
@@ -400,7 +405,8 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
         "ping" => json_result(id, json!({})),
         "tools/list" => {
             let tools = match config {
-                BridgeConfig::Ready { tools: Tools::Dm, .. } => dm_tools(),
+                BridgeConfig::Ready { tools: Tools::Dm, .. } => dm_tools(true),
+                BridgeConfig::Ready { tools: Tools::DmNoSubagents, .. } => dm_tools(false),
                 BridgeConfig::Ready { tools: Tools::Lead, .. } => lead_tools(),
                 BridgeConfig::Unavailable(_) => json!([]),
             };
@@ -491,7 +497,7 @@ fn peer_tools() -> Vec<Value> {
     ]
 }
 
-fn dm_tools() -> Value {
+fn dm_tools(allow_subagents: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": "umbratic_list_providers",
@@ -502,9 +508,11 @@ fn dm_tools() -> Value {
                 "additionalProperties": false
             }
         }),
-        json!({
+    ];
+    if allow_subagents {
+        tools.push(json!({
             "name": "umbratic_spawn_agents",
-            "description": "Spawn one or more subagents in parallel across any connected Umbratic CLI (claude, codex, antigravity, grok, opencode). The subagents (subagent-1..N) work at the same time in the folder you work in, so give them parts that do not touch the same files.",
+            "description": "Spawn one or more subagents in parallel. By default, omit `provider` and `model` so subagents run on your own current CLI and model; only specify another provider or model when the user explicitly asks for one. The subagents (subagent-1..N) work at the same time in the folder you work in, so give them parts that do not touch the same files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -518,11 +526,11 @@ fn dm_tools() -> Value {
                             "properties": {
                                 "provider": {
                                     "type": "string",
-                                    "description": "Connected provider id (e.g. 'claude', 'codex', 'antigravity', 'grok', 'opencode'). Defaults to the current Direct session's provider."
+                                    "description": "Optional connected provider id (e.g. 'claude', 'codex', 'antigravity', 'grok', 'opencode'). Omit to default to your own CLI unless the user explicitly asked for another."
                                 },
                                 "model": {
                                     "type": "string",
-                                    "description": "Optional model id for the target provider."
+                                    "description": "Optional model id for the target provider. Omit to default to your own current model (when using your own provider) unless the user explicitly asked for a different model."
                                 },
                                 "prompt": {
                                     "type": "string",
@@ -545,20 +553,20 @@ fn dm_tools() -> Value {
                 "required": ["agents"],
                 "additionalProperties": false
             }
-        }),
-        json!({
-            "name": "umbratic_name_chat",
-            "description": "Give this chat its title, as it is listed in Umbratic: a few words saying what the chat is about. A chat is named once.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string", "description": "Two to six words, as Login timeout retries." }
-                },
-                "required": ["title"],
-                "additionalProperties": false
-            }
-        }),
-    ];
+        }));
+    }
+    tools.push(json!({
+        "name": "umbratic_name_chat",
+        "description": "Give this chat its title, as it is listed in Umbratic: a few words saying what the chat is about. A chat is named once.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "Two to six words, as Login timeout retries." }
+            },
+            "required": ["title"],
+            "additionalProperties": false
+        }
+    }));
     tools.extend(peer_tools());
     Value::Array(tools)
 }
@@ -802,6 +810,9 @@ async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Opt
             _ => return tool_result("`umbratic_name_chat` needs `title`.".to_owned(), true),
         },
         "umbratic_spawn_agents" => {
+            if *tools == Tools::DmNoSubagents {
+                return tool_result("Subagent spawning is disabled for this local model in Settings › Local models.".to_owned(), true);
+            }
             let parsed: SpawnAgentsArgs = match serde_json::from_value(params.arguments) {
                 Ok(parsed) => parsed,
                 Err(error) => {

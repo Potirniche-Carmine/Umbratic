@@ -82,3 +82,35 @@ export function listenNote(channelId: string | null | undefined, handle: string,
     if (set.size === 0) keyListeners.delete(at);
   };
 }
+
+/** Ephemeral live streaming response text per `(channelId, handle)`, kept outside React state like `notes`. */
+const streams = new Map<string, string>();
+const streamListeners = new Map<string, Set<() => void>>();
+
+/** Updates the live streaming preview for one agent (`text = ''` clears it). */
+export function tellStream(channelId: string, handle: string, text: string) {
+  const at = key(channelId, handle);
+  if ((streams.get(at) ?? '') === text) return;
+  if (text) streams.set(at, text);
+  else streams.delete(at);
+  const scoped = streamListeners.get(at);
+  if (scoped) for (const listener of scoped) listener();
+}
+
+/** Current live streaming response text for `(channelId, handle)`, or empty when none. */
+export function streamOf(channelId: string | null | undefined, handle: string): string {
+  return channelId && handle ? streams.get(key(channelId, handle)) ?? '' : '';
+}
+
+/** Calls `heard` when one specific `(channelId, handle)` agent's live stream changes. */
+export function listenStream(channelId: string | null | undefined, handle: string, heard: () => void): () => void {
+  if (!channelId || !handle) return () => {};
+  const at = key(channelId, handle);
+  let set = streamListeners.get(at);
+  if (!set) { set = new Set(); streamListeners.set(at, set); }
+  set.add(heard);
+  return () => {
+    set.delete(heard);
+    if (set.size === 0) streamListeners.delete(at);
+  };
+}

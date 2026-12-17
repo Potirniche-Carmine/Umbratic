@@ -4865,7 +4865,13 @@ impl Engine {
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
-        let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str(), lead: !context.direct });
+        let allow_subagents = !context.direct || self.local_subagents_allowed(agent);
+        let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv {
+            port: *port,
+            token: token.as_str(),
+            lead: !context.direct,
+            allow_subagents,
+        });
         let browser_mcp_config = if agent.provider == ProviderId::Claude {
             let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
             providers::ensure_claude_mcp_config(dir, browser, bridge_env.is_some())?
@@ -4877,7 +4883,14 @@ impl Engine {
             let providers = held(&self.providers);
             let connected: Vec<&'static str> =
                 providers.iter().filter(|provider| provider.installed && provider.signed_in).map(|provider| provider.id.as_str()).collect();
-            let brief = team::direct_brief(&cwd.display().to_string(), &context.person, &connected);
+            let brief = team::direct_brief(
+                &cwd.display().to_string(),
+                &context.person,
+                &connected,
+                agent.provider.as_str(),
+                &agent.model,
+                allow_subagents,
+            );
             // Where it may write; its own internet and its subagents' it hears in its roster, which is told again when it changes.
             let writes = writable(cwd, &context.extra_folders, access);
             let brief = team::with_sandbox(brief, sandboxed(agent, access, &writes, true));
@@ -4957,6 +4970,9 @@ impl Engine {
                         self.mark_has_session(&context.channel_id, agent);
                         self.resumes(context, true);
                     }
+                }
+                Heard::Stream(text) => {
+                    self.emit("stream", &json!({"channelId": &context.channel_id, "handle": &agent.handle, "text": text}));
                 }
             };
             providers::run(self.paths(), turn, heard).await
@@ -5697,6 +5713,14 @@ impl Engine {
         }
     }
 
+    /// Whether an agent on a local model is allowed to spawn subagents in direct messages (`LocalModelSettings::subagents`).
+    fn local_subagents_allowed(&self, agent: &Agent) -> bool {
+        if agent.provider != ProviderId::OpenCode {
+            return true;
+        }
+        crate::local::named(&agent.model).is_none_or(|id| self.local.subagents_allowed(id))
+    }
+
     async fn bridge_spawn_agents(
         self: &Arc<Self>,
         grant: BridgeGrant,
@@ -5722,6 +5746,15 @@ impl Engine {
                 text: "Direct session is missing its lead seat.".to_owned(),
             };
         };
+        if !self.local_subagents_allowed(&lead_agent) {
+            return crate::mcp::BridgeResponse {
+                ok: false,
+                text: "Subagent spawning is disabled for this local model in Settings › Local models.".to_owned(),
+            };
+        }
+        let parent_local = (lead_agent.provider == ProviderId::OpenCode)
+            .then(|| crate::local::named(&lead_agent.model).map(str::to_owned))
+            .flatten();
         let lead_author = Some(Author::from(&lead_agent));
         let providers = held(&self.providers).clone();
 
@@ -5764,23 +5797,29 @@ impl Engine {
                 };
             }
 
+            let (model, effort, fast) = resolve_subagent_seat(&lead_agent, provider_id, &provider_info.models, spec.model.as_deref());
+            if let Some(parent_id) = parent_local.as_deref() {
+                if provider_id == ProviderId::OpenCode {
+                    if let Some(target_id) = crate::local::named(&model) {
+                        if target_id != parent_id {
+                            return crate::mcp::BridgeResponse {
+                                ok: false,
+                                text: "Only one local model can be loaded at a time, so a local model cannot spawn a subagent on a different local model.".to_owned(),
+                            };
+                        }
+                    }
+                }
+            }
             let num = grant.subagent_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let handle = format!("subagent-{num}");
-            let model = spec
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|model| !model.is_empty() && *model != DEFAULT)
-                .unwrap_or(DEFAULT)
-                .to_owned();
             let agent = Agent {
                 handle,
                 role: Role::Worker,
                 name: provider_info.name.clone(),
                 provider: provider_id,
                 model,
-                effort: DEFAULT.to_owned(),
-                fast: false,
+                effort,
+                fast,
                 auto: false,
             };
             planned.push((agent, spec));
@@ -5821,7 +5860,7 @@ impl Engine {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
                 }
-                Heard::Usage(_) | Heard::Said(_) | Heard::Session(_) => {}
+                Heard::Usage(_) | Heard::Said(_) | Heard::Session(_) | Heard::Stream(_) => {}
                 Heard::Asks(asked) => self.asks_person(channel_id, agent, asked),
                 Heard::Unasked(id) => self.unasked(channel_id, &agent.handle, Some(&id)),
             }) => outcome,
@@ -5927,7 +5966,7 @@ impl Engine {
             provider: agent.provider,
             model: &agent.model,
             effort: &agent.effort,
-            fast: false,
+            fast: agent.fast,
             access,
             folder: cwd,
             extra_folders: &context.extra_folders,
@@ -6175,8 +6214,36 @@ impl<'a> Working<'a> {
 
 impl Drop for Working<'_> {
     fn drop(&mut self) {
+        self.engine.emit("stream", &json!({"channelId": self.channel_id, "handle": self.handle, "text": ""}));
         self.engine.doing(self.channel_id, self.handle, None);
     }
+}
+
+/// Resolves the `(model, effort, fast)` of a DM subagent: inherits the parent DM's seat when no model is explicitly
+/// specified and the provider matches, or resolves an explicit model id/name against `provider_info.models`.
+fn resolve_subagent_seat(
+    lead_agent: &Agent,
+    provider_id: ProviderId,
+    models: &[crate::model::Model],
+    requested_model: Option<&str>,
+) -> (String, String, bool) {
+    let explicit = requested_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case(DEFAULT));
+    if let Some(raw) = explicit {
+        let matched = crate::model::listed(models, raw)
+            .or_else(|| models.iter().find(|m| m.label.eq_ignore_ascii_case(raw)))
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| raw.to_owned());
+        let same_seat = provider_id == lead_agent.provider && matched == lead_agent.model;
+        let effort = if same_seat { lead_agent.effort.clone() } else { DEFAULT.to_owned() };
+        let fast = same_seat && lead_agent.fast;
+        return (matched, effort, fast);
+    }
+    if provider_id == lead_agent.provider {
+        return (lead_agent.model.clone(), lead_agent.effort.clone(), lead_agent.fast);
+    }
+    (DEFAULT.to_owned(), DEFAULT.to_owned(), false)
 }
 
 /// Closes the data folder to the computer's other accounts.
@@ -8135,6 +8202,66 @@ mod tests {
         let last = msgs.last().unwrap();
         assert_eq!(last.from, "peer");
         assert!(last.body.contains("Please expose /health."), "{}", last.body);
+    }
+
+    #[test]
+    fn dm_subagents_inherit_parent_model_unless_explicitly_overridden() {
+        use crate::model::{Agent, Model, Role};
+        let model = |id: &str, label: &str| Model {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            efforts: Vec::new(),
+            fast: false,
+            context_window: None,
+            default: false,
+            local: id.starts_with("umbratic/"),
+        };
+        let claude_models = vec![model("claude-fable-5-2", "Claude Fable 5.2"), model("claude-opus-5-5", "Claude Opus 5.5")];
+        let opencode_models = vec![model("umbratic/qwen4-35b-a3b", "Qwen4 35B A3B")];
+        let fable_dm = Agent {
+            handle: LEAD.to_owned(),
+            role: Role::Lead,
+            name: "Claude Code".to_owned(),
+            provider: ProviderId::Claude,
+            model: "claude-fable-5-2".to_owned(),
+            effort: "high".to_owned(),
+            fast: true,
+            auto: false,
+        };
+        // Same provider, no model -> inherits Fable 5.2 + effort + fast.
+        assert_eq!(
+            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, None),
+            ("claude-fable-5-2".to_owned(), "high".to_owned(), true)
+        );
+        // Same provider, explicit model override -> uses Opus 5.5.
+        assert_eq!(
+            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, Some("Claude Opus 5.5")),
+            ("claude-opus-5-5".to_owned(), DEFAULT.to_owned(), false)
+        );
+        // Different provider, no model -> uses target provider's default.
+        assert_eq!(
+            super::resolve_subagent_seat(&fable_dm, ProviderId::OpenCode, &opencode_models, None),
+            (DEFAULT.to_owned(), DEFAULT.to_owned(), false)
+        );
+        // Local Qwen DM spawning OpenCode subagent without specifying model -> inherits `umbratic/qwen4-35b-a3b`.
+        let qwen_dm = Agent {
+            handle: LEAD.to_owned(),
+            role: Role::Lead,
+            name: "OpenCode".to_owned(),
+            provider: ProviderId::OpenCode,
+            model: "umbratic/qwen4-35b-a3b".to_owned(),
+            effort: "medium".to_owned(),
+            fast: false,
+            auto: false,
+        };
+        assert_eq!(
+            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, None),
+            ("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false)
+        );
+        assert_eq!(
+            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, Some("Qwen4 35B A3B")),
+            ("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false)
+        );
     }
 
 }

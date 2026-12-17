@@ -53,7 +53,7 @@ const ROOM = MEMORY / 3 * 2;
 const local = (id: string, name: string, size: number, needs: number, done: number, change: Partial<LocalModel> = {}): LocalModel => ({id, name,
   model: `umbratic/${id}`, size, imported: false, detail: null, needs: needs * GIB, fit: needs * GIB <= ROOM ? 'good' : 'none', context: 65_536,
   maxContext: 262_144, contexts: [16_384, 32_768, 65_536, 131_072, 262_144], kv: 8, kvs: [8, 16], output: 16_384,
-  state: done >= size ? 'ready' : 'absent', done, total: size, step: null, error: null, loaded: false, inUse: false, ...change});
+  state: done >= size ? 'ready' : 'absent', done, total: size, step: null, error: null, loaded: false, inUse: false, subagents: true, ...change});
 
 /** The models that run on the made-up Mac: Splash is there, one model is downloaded, one has too little memory for it,
  * one was stopped part of the way down, and one GGUF was brought into the models folder. */
