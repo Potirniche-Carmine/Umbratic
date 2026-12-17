@@ -296,7 +296,7 @@ async fn heard(port: u16, wav: &[u8]) -> Result<String, String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::tests::{script, sha, until, url};
     use super::*;

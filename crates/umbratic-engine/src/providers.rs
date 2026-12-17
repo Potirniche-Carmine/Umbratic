@@ -3189,6 +3189,7 @@ impl Process {
     }
 
     /// Asks it to stop, as a terminal's Ctrl+C would, gives it `grace` to do so, then stops whatever is left of it.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     pub async fn stop(mut self, grace: Duration) {
         #[cfg(unix)]
         if let Some(id) = self.running.0 {

@@ -2130,9 +2130,11 @@ mod tests {
         assert_eq!(opt.as_deref(), Some("once"));
         assert!(asked.is_none());
 
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.txt");
         let (opt, asked) = decide(
             &launch,
-            json!({"toolCallId": "e2", "name": "edit_file", "kind": "edit", "locations": [{"path": "/etc/hosts"}]}),
+            json!({"toolCallId": "e2", "name": "edit_file", "kind": "edit", "locations": [{"path": outside_file.display().to_string()}]}),
         );
         assert!(opt.is_none());
         assert!(asked.is_some());
