@@ -772,7 +772,10 @@ async fn whole_run() {
             (json!("2"), json!("worker-2"), json!("Part two"), json!("done"), json!(false), shown[1]["seq"].clone()),
         ]
     );
-    assert_eq!(opened["tasks"][0]["replies"], messages.iter().filter(|message| message["thread"] == "1").count());
+    assert_eq!(
+        opened["tasks"][0]["replies"],
+        messages.iter().filter(|message| message["thread"] == "1" && !matches!(message["kind"].as_str(), Some("task" | "moved"))).count()
+    );
     assert_eq!((&opened["tasks"][0]["request"], &opened["tasks"][0]["author"]["provider"]), (&json!("Do part one."), &json!("codex")));
     assert_eq!(ask(&engine, "snapshot", json!({})).await["channels"][0]["notes"], "Ships the feature in two parts.");
     assert_eq!(answer["author"], json!({"name": "Antigravity", "role": "lead", "provider": "antigravity", "model": "default"}));

@@ -2,7 +2,7 @@
 // commands left running in the background and the tasks being worked on, each with when it started.
 import type {Activity, Agent, BrowserSession, Provider, Step, Task} from './protocol';
 import {actOf} from './stretches';
-import {agentModelName, authorModelName, roleLabel} from './team';
+import {agentModelName, authorModelName, authorModelSummary, roleLabel} from './team';
 
 /** A browser: a live headless Playwright browser an agent currently has open. A subagent: one the engine runs (a DM's
  * subagent, a channel's worker or reviewer), or a sub-agent of a CLI's own. A command: one a CLI left running in the
@@ -24,8 +24,8 @@ export type Running = {
   open?: {browser: string} | {handle: string; runId?: string; call?: string} | {task: string};
 };
 
-/** The rows the card shows at most: beyond that, a last row says how many more there are. */
-export const MOST_RUNNING = 5;
+/** The rows the card shows collapsed at most: beyond that, a clickable row expands the rest. */
+export const MOST_RUNNING = 4;
 
 /** What the step that started a sub-agent reads when its CLI gave no description of it. */
 const SUB_AGENT = 'Working with a sub-agent';
@@ -166,16 +166,27 @@ export function running({activity, tasks, logs, seen, agents, providers, now, br
   const subagents: Running[] = [];
   const commands: Running[] = [];
   const todo: Running[] = [];
+  const workingTasks = tasks.filter(task => task.status === 'working');
+  // Workers running an active channel task are already shown as that task row; avoid duplicating them as separate subagents.
+  const taskedHandles = new Set(workingTasks.map(task => task.handle));
   for (const item of Object.values(activity)) {
-    if (!item.working || item.handle === 'lead') continue;
+    if (!item.working || item.handle === 'lead' || taskedHandles.has(item.handle)) continue;
     const seat = agents.find(agent => agent.handle === item.handle);
     const model = item.author ? authorModelName(item.author, item.handle, agents, providers)
       : seat ? agentModelName(seat, providers) : undefined;
     subagents.push({key: `agent:${item.handle}`, kind: 'subagent', name: roleLabel(item.handle), model,
       at: seen.get(item.handle) ?? now, open: {handle: item.handle}});
   }
-  for (const task of tasks) {
-    if (task.status === 'working') todo.push({key: `task:${task.id}`, kind: 'task', name: task.title, at: task.createdAt, open: {task: task.id}});
+  for (const task of workingTasks) {
+    const who = `${roleLabel(task.handle)} \u00b7 ${authorModelSummary(task.author, task.handle, agents, providers)}`;
+    todo.push({
+      key: `task:${task.id}`,
+      kind: 'task',
+      name: task.title,
+      tip: `${who} \u2014 ${task.title}`,
+      at: task.createdAt,
+      open: {task: task.id},
+    });
   }
   logs.forEach((steps, index) => {
     for (const item of cliRunning(steps, `${index}:`)) (item.kind === 'subagent' ? subagents : item.kind === 'command' ? commands : todo).push(item);

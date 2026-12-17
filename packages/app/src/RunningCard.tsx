@@ -171,6 +171,8 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
   const hasBrowsers = !!browsers?.length;
   const now = useNow(working || hasBrowsers);
   const [size, setSize] = useState({width: 0, height: 0});
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => { setExpanded(false); }, [channelId]);
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     const {width, height} = event.nativeEvent.layout;
     setSize(was => (was.width === width && was.height === height ? was : {width, height}));
@@ -193,8 +195,15 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
   const logs = useLogs(steps, channelId, targets);
   const items = useMemo(() => (working || hasBrowsers ? running({activity, tasks, logs, seen, agents, providers, browsers, now: Date.now()}) : []),
     [working, hasBrowsers, activity, tasks, logs, seen, agents, providers, browsers]);
-  // As many rows as the chat has room for, five at most, so the card never runs past the chat's top or foot.
-  const {rows, more} = shownRunning(items, Math.min(MOST_RUNNING, Math.floor((size.height - AROUND) / ROW_HEIGHT)));
+  const fit = Math.floor((size.height - AROUND) / ROW_HEIGHT);
+  const collapsedLimit = Math.min(MOST_RUNNING, fit);
+  const canExpand = items.length > collapsedLimit && fit > collapsedLimit;
+  const shownExpanded = expanded && canExpand;
+  useEffect(() => { if (!canExpand && expanded) setExpanded(false); }, [canExpand, expanded]);
+  // Collapsed: up to 4 rows (or fewer if the chat is short), with a clickable "+N more" row to expand the rest.
+  const {rows, more} = shownExpanded
+    ? shownRunning(items, Math.max(collapsedLimit, fit - 1))
+    : shownRunning(items, collapsedLimit);
   const open = useCallback((item: Running) => {
     if (!item.open) return;
     if ('browser' in item.open) onOpenBrowser?.(item.open.browser);
@@ -204,7 +213,19 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
   return <View pointerEvents="box-none" style={styles.place} onLayout={onLayout}>
     {rows.length || more ? <Card folds={size.width < ROOM} paused={paused}>
       {rows.map(item => <RunningRow key={item.key} item={item} now={now} onOpen={item.open ? open : undefined} />)}
-      {more ? <Text selectable={false} style={styles.more}>{`+${more} more`}</Text> : null}
+      {shownExpanded
+        ? <Hoverable accessibilityRole="button" accessibilityLabel="Show fewer running items" onPress={() => setExpanded(false)}
+          style={({hovered, pressed}) => [styles.moreBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          <Text selectable={false} style={styles.moreText}>{more ? `+${more} more · Show less` : 'Show less'}</Text>
+        </Hoverable>
+        : more
+          ? (canExpand
+            ? <Hoverable accessibilityRole="button" accessibilityLabel={`Show ${more} more running items`} onPress={() => setExpanded(true)}
+              style={({hovered, pressed}) => [styles.moreBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+              <Text selectable={false} style={styles.moreText}>{`+${more} more`}</Text>
+            </Hoverable>
+            : <Text selectable={false} style={styles.more}>{`+${more} more`}</Text>)
+          : null}
     </Card> : null}
   </View>;
 });
@@ -266,4 +287,6 @@ const useStyles = themed(colors => StyleSheet.create({
   // As the task rows' times: room for the widest of now, 59m, 23h, so a row's words keep their place.
   time: {fontSize: 12, lineHeight: 17, color: colors.muted, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 26, textAlign: 'right'},
   more: {fontSize: 12, lineHeight: 17, color: colors.muted, paddingHorizontal: 8, paddingTop: 3, paddingBottom: 4},
+  moreBtn: {borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4, marginTop: 1},
+  moreText: {fontSize: 12, lineHeight: 17, fontWeight: '500', color: colors.muted},
 }));

@@ -2,7 +2,7 @@ import React, {useRef, useState, type ReactNode} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type TextInputProps, type TextStyle, type ViewStyle} from 'react-native';
 import {themed, useTheme} from './theme';
 import {Button} from './controls';
-import {pressEscape, useEscape} from './escape';
+import {pressEscape, useConfirm, useEscape} from './escape';
 import {desktop, keyProps, macos, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
 import {Backdrop} from './Menu';
 import {Appear, FadeBackdrop, SPRING} from './motion';
@@ -88,14 +88,16 @@ export function PromptDialog(props: PromptDialogProps) {
   return <Portal><PromptDialogBody {...props} /></Portal>;
 }
 
-/** Asks before something is taken away. */
+/** Asks before something is taken away. Pressing Enter confirms; Escape cancels. */
 export function ConfirmDialog({title, body, confirm, onConfirm, onClose}: {
   title: string; body: string; confirm: string; onConfirm: () => void; onClose: () => void;
 }) {
   const styles = useStyles();
+  const accept = () => { onClose(); onConfirm(); };
+  useConfirm(accept);
   return <Dialog title={title} onClose={onClose} actions={<>
     <Button label="Cancel" onPress={onClose} />
-    <Button label={confirm} primary onPress={() => { onClose(); onConfirm(); }} />
+    <Button label={confirm} primary onPress={accept} />
   </>}>
     <Text style={styles.body}>{body}</Text>
   </Dialog>;

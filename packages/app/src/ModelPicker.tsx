@@ -59,8 +59,8 @@ function submenuSize(model: Model): Size {
 
 /** A model's row: a check when it is on, a chevron when it has a submenu, lit while that is open. A model that runs on
  * this computer says Local, quietly, among its CLI's hosted ones. */
-function ModelRow({id, label, local, on, more, aim, onPick}: {
-  id: string; label: string; local?: boolean; on: boolean; more: boolean; aim: SubmenuAim; onPick: () => void;
+function ModelRow({id, label, providerMark, local, on, more, aim, onPick}: {
+  id: string; label: string; providerMark?: Provider['id']; local?: boolean; on: boolean; more: boolean; aim: SubmenuAim; onPick: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -74,7 +74,8 @@ function ModelRow({id, label, local, on, more, aim, onPick}: {
   return <View ref={ref} collapsable={false} {...hover}
     style={[styles.row, (open || hovered) && {backgroundColor: open ? colors.menuSelected : colors.menuField}]}>
     <Pressable accessibilityRole="menuitem" accessibilityLabel={local ? `${label}, local` : label} accessibilityState={{selected: on, expanded: more ? open : undefined}}
-      onPress={() => (more ? aim.press(id, ref) : onPick())} style={styles.rowPress}>
+      onPress={() => (more ? aim.press(id, ref) : onPick())} style={[styles.rowPress, providerMark && styles.rowPressLead]}>
+      {providerMark ? <ProviderMark provider={providerMark} size={13} /> : null}
       <Text numberOfLines={1} selectable={false} style={styles.rowText}>{label}</Text>
       {local ? <Text selectable={false} style={styles.local}>Local</Text> : null}
       {on ? <Icon name="check" color={colors.text} size={14} /> : null}
@@ -126,8 +127,11 @@ function Efforts({provider, model, current, value, onPick, onClose}: {
  * once, and Enter takes the first model found. `actions` are rows at the foot, such as Remove or Off. With `unset`
  * nothing is checked: seats that differ, or a reviewer that is off; `value` is then only where a model's effort comes from.
  */
-export const ModelPicker = memo(function ModelPicker({anchor, label, providers, value, auto, unset, actions, onPick, onClose}: {
-  anchor: Rect; label: string; providers: Provider[]; value: Seat | null; auto?: boolean; unset?: boolean; actions?: PickerAction[];
+export const ModelPicker = memo(function ModelPicker({anchor, label, providers, value, current, auto, unset, actions, onPick, onClose}: {
+  anchor: Rect; label: string; providers: Provider[]; value: Seat | null;
+  /** The resolved seat currently active (e.g. when `value` is null on Auto), pinned first so changing effort is instant. */
+  current?: Seat | null;
+  auto?: boolean; unset?: boolean; actions?: PickerAction[];
   onPick: (seat: Seat | null) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -140,6 +144,25 @@ export const ModelPicker = memo(function ModelPicker({anchor, label, providers, 
   const showAuto = !!auto && autoMatches(query);
   const close = (action: () => void) => () => { onClose(); action(); };
   const isOn = (provider: Provider['id'], model: Model) => !unset && !!value && value.provider === provider && value.model === model.id;
+  // Pin the currently active model at the top of the list (when not searching) so changing its reasoning effort takes one click.
+  const leadSeat = value ?? current ?? null;
+  const pinned = useMemo(() => {
+    if (searching || !leadSeat) return null;
+    const group = found.find(({provider}) => provider.id === leadSeat.provider);
+    if (!group) return null;
+    const model = leadSeat.model === DEFAULT
+      ? (group.models.find(item => item.default) ?? group.models[0])
+      : group.models.find(item => item.id === leadSeat.model);
+    return model ? {provider: group.provider, model} : null;
+  }, [searching, leadSeat, found]);
+  const groups = useMemo(() => {
+    if (!pinned) return found;
+    return found
+      .map(group => (group.provider.id === pinned.provider.id
+        ? {...group, models: group.models.filter(item => item.id !== pinned.model.id)}
+        : group))
+      .filter(group => group.models.length > 0);
+  }, [found, pinned]);
   const pickAuto = () => { if (unset || value) onPick(null); };
   // Enter takes the first row the search left, as it is shown: Auto, else the first model found.
   const submit = () => {
@@ -188,8 +211,15 @@ export const ModelPicker = memo(function ModelPicker({anchor, label, providers, 
           <MenuRow label="Auto" selected={!unset && !value} right={!unset && !value ? <Icon name="check" color={colors.text} size={14} /> : null}
             onPress={close(pickAuto)} />
         </Plain> : null}
-        {found.map(({provider, models}, index) => <View key={provider.id}>
-          {showAuto || index > 0 ? <MenuRule /> : null}
+        {pinned ? <>
+          {showAuto ? <MenuRule /> : null}
+          <ModelRow key={`${pinned.provider.id}/${pinned.model.id}`} id={`${pinned.provider.id}/${pinned.model.id}`}
+            providerMark={pinned.provider.id} label={modelLabel(pinned.model)} local={pinned.model.local}
+            on={isOn(pinned.provider.id, pinned.model)} more={hasSubmenu(pinned.model)} aim={aim}
+            onPick={close(() => { if (!isOn(pinned.provider.id, pinned.model)) onPick(pickModel(value, pinned.provider.id, pinned.model)); })} />
+        </> : null}
+        {groups.map(({provider, models}, index) => <View key={provider.id}>
+          {showAuto || pinned || index > 0 ? <MenuRule /> : null}
           <View style={styles.section}>
             <ProviderMark provider={provider.id} size={12} />
             <Text selectable={false} style={styles.sectionTitle}>{provider.name}</Text>
@@ -228,6 +258,7 @@ const useStyles = themed(colors => StyleSheet.create({
   sectionTitle: {fontSize: 11.5, fontWeight: '600', color: colors.muted},
   row: {height: ACTION_HEIGHT, marginHorizontal: 8, borderRadius: 6},
   rowPress: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 30, paddingRight: 11},
+  rowPressLead: {paddingLeft: 10},
   rowText: {flex: 1, fontSize: 15, color: colors.text},
   local: {fontSize: 12, color: colors.muted},
 }));

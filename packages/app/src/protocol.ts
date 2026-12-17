@@ -431,6 +431,8 @@ export type Channel = {
   extraFolders: string[];
   /** The model a DM chats with. Null on a channel. */
   model: Seat | null;
+  /** This channel's team, as resolved now (lead, workers, optional reviewer, and access). Absent on a DM. */
+  team?: Team;
   /** A DM works in a git worktree of its own instead of in the folder itself. A channel's team always does. */
   worktree: boolean;
   /** Its agents are at work now. */
@@ -649,8 +651,8 @@ export type Automation = {
 };
 
 /** Who wrote a message, kept with it because a team can change later. */
-/** `speed` is the tokens a second a model of this computer's wrote the message's turn at, as its server said. */
-export type Author = {name: string; role: Role; provider: ProviderId; model: string; speed?: number};
+/** `effort` is the reasoning effort the seat was pinned to; `speed` is the tokens a second a local model wrote at. */
+export type Author = {name: string; role: Role; provider: ProviderId; model: string; effort?: string; speed?: number};
 
 /** An image attached to a message being sent: a `data:` URL or `file://` URL. */
 export type ImageAttachment = {
@@ -879,8 +881,8 @@ export type Methods = {
   'browser.download': {params: {}; result: null};
   /** Changes the settings named and keeps the others. */
   'settings.set': {params: Partial<Settings>; result: Settings};
-  /** Keeps the team every channel has. A run at work goes on with the team it started with. */
-  'team.set': {params: TeamSetup; result: Team};
+  /** Keeps the team for one channel (when `channelId` is given) or the global default team. A run at work goes on with the team it started with. */
+  'team.set': {params: TeamSetup & {channelId?: string}; result: Team};
   /** Lists a directory, folders first. No path: the home directory. `files` also lists files. */
   'browse': {params: {path?: string; files?: boolean}; result: Browse};
   /** Reads a file in a channel's folder, or in its team's worktree once it has one, for the in-app file viewer. */

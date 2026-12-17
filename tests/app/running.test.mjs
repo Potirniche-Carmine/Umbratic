@@ -163,15 +163,29 @@ test('a channel’s worker is named by its seat and its model', () => {
   assert.deepEqual(worker.open, {handle: 'worker-1'});
 });
 
-test('the card shows five rows at most, the last saying how many more', () => {
+test('the card shows four rows at most when collapsed, the last saying how many more', () => {
   const list = n => Array.from({length: n}, (_, index) => index);
-  assert.deepEqual(shownRunning(list(5)), {rows: list(5), more: 0});
-  assert.deepEqual(shownRunning(list(8)), {rows: list(4), more: 4});
+  assert.deepEqual(shownRunning(list(4)), {rows: list(4), more: 0});
+  assert.deepEqual(shownRunning(list(8)), {rows: list(3), more: 5});
   assert.deepEqual(shownRunning([]), {rows: [], more: 0});
   // A short chat has room for fewer lines, and none for no line.
   assert.deepEqual(shownRunning(list(8), 3), {rows: list(2), more: 6});
   assert.deepEqual(shownRunning(list(8), 0), {rows: [], more: 0});
   assert.deepEqual(shownRunning(list(8), -2), {rows: [], more: 0});
+});
+
+test('a worker running an active task is shown once as that task row instead of twice', () => {
+  const items = running({
+    activity: activity(['worker-1', true], ['worker-2', true], ['reviewer', true]),
+    tasks: [task('1', 'working', {handle: 'worker-1', title: 'Deep read: installer'}), task('2', 'working', {handle: 'worker-2', title: 'Deep read: core'})],
+    logs: [],
+    seen: new Map([['worker-1', 10], ['worker-2', 20], ['reviewer', 30]]),
+    agents: [],
+    providers,
+    now: 1000,
+  });
+  assert.deepEqual(names(items), ['subagent Reviewer', 'task Deep read: installer', 'task Deep read: core']);
+  assert.match(items[1].tip, /Worker 1.*Deep read: installer/);
 });
 
 test('open browsers appear first, labeled Browser when alone and by agent when several are open', () => {
@@ -186,7 +200,7 @@ test('open browsers appear first, labeled Browser when alone and by agent when s
     now: 1000,
     browsers: [browser('b1', 'lead', 'https://localhost:3000/login/', 200)],
   });
-  assert.deepEqual(names(single), ['browser Browser', 'subagent Worker 1', 'task Task 1']);
+  assert.deepEqual(names(single), ['browser Browser', 'task Task 1']);
   assert.deepEqual(single[0].open, {browser: 'b1'});
   assert.equal(single[0].tip, 'Browser \u2014 localhost:3000/login');
 

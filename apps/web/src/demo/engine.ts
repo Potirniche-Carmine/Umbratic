@@ -163,7 +163,8 @@ export class Engine {
     const context = item.kind === 'dm'
       ? {used: item.messages.length ? 18_400 + item.messages.length * 2_100 : 0, window: 200_000, cached: 0, compacting: false, hasSession: item.messages.length > 0}
       : null;
-    return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, extraFolders: item.extraFolders, model: item.model, worktree: item.worktree,
+    return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, extraFolders: item.extraFolders, model: item.model,
+      team: item.kind === 'channel' ? (item.team ?? this.team) : undefined, worktree: item.worktree,
       working: item.working, queued: item.queue.flatMap(waiting => (waiting.id ? [waiting.id] : [])), sent: [], read: [],
       sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, asking: null, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
       notes: item.notes, pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, archived: item.archived, createdAt: item.createdAt};
@@ -203,7 +204,8 @@ export class Engine {
   }
 
   private agents(kept: Kept): Agent[] {
-    return kept.model ? [{...kept.model, handle: 'lead', role: 'lead', name: providerOf(kept.model.provider).agent, auto: false}] : this.team.agents;
+    if (kept.model) return [{...kept.model, handle: 'lead', role: 'lead', name: providerOf(kept.model.provider).agent, auto: false}];
+    return (kept.team ?? this.team).agents;
   }
 
   private add(fields: Pick<Channel, 'id' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
@@ -771,7 +773,17 @@ export class Engine {
       case 'browser.list': return [];
       case 'browser.watch': return null;
       case 'team.set': {
-        this.team = teamOf(params as TeamSetup);
+        const {channelId, ...setup} = params as TeamSetup & {channelId?: string};
+        if (channelId) {
+          const kept = this.find(channelId);
+          kept.team = {...teamOf(setup), access: this.team.access};
+          this.changed();
+          return kept.team;
+        }
+        this.team = teamOf(setup);
+        for (const kept of this.channels) {
+          if (kept.team) kept.team = {...kept.team, access: this.team.access};
+        }
         this.changed();
         return this.team;
       }

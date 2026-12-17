@@ -16,7 +16,7 @@ use crate::model::{
 use crate::providers::{Did, Seen, STEP_PICTURE_BYTES};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 26;
+const SCHEMA_VERSION: i64 = 27;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 const MAX_READERS: usize = 4;
 
@@ -27,7 +27,7 @@ create table channels (id text primary key, kind text not null, name text not nu
   unread_count integer not null default 0, replied_at integer, waiting text, question text, branch text, base_branch text, base_commit text,
   landing text, session_boundary_seq integer not null default 0, notes text not null default '', paused_until integer,
   paused_by text, paused_items text, archived integer not null default 0, extra_folders text not null default '[]',
-  created_at integer not null);
+  team text, created_at integer not null);
 create table messages (id text primary key, channel_id text not null references channels(id) on delete cascade,
   run_id text not null, seq integer not null, sender text not null, recipients text not null, kind text not null,
   main integer not null, body text not null, verdict text, author text, at integer not null, images text, thread text);
@@ -107,6 +107,11 @@ alter table channels add column extra_folders text not null default '[]';
 /// Brings a v25 database to v26 in place: a tool step keeps the pictures it looked at, as a JSON list like a message's.
 const MIGRATE_25_TO_26: &str = "
 alter table steps add column images text;
+";
+
+/// Brings a v26 database to v27 in place: each channel can keep its own team setup (lead, workers, reviewer, review).
+const MIGRATE_26_TO_27: &str = "
+alter table channels add column team text;
 ";
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
@@ -352,6 +357,8 @@ pub struct StoredChannel {
     pub archived: bool,
     /// The folders its team may read and change besides `folder`, which stays the one it works and commits in.
     pub extra_folders: Vec<String>,
+    /// Per-channel team setup (lead, workers, reviewer, review), or None to inherit the global default team.
+    pub team: Option<TeamSetup>,
     pub created_at: i64,
 }
 
@@ -416,7 +423,7 @@ macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, notes, created_at,
-           paused_until, paused_by, paused_items, question, draft_images is not null, archived, extra_folders
+           paused_until, paused_by, paused_items, question, draft_images is not null, archived, extra_folders, team
          from channels"
     };
 }
@@ -832,7 +839,7 @@ impl Store {
         let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         if version < SCHEMA_VERSION {
             let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0)).map_err(failed)?;
-            if (19..=25).contains(&version) && tables > 0 {
+            if (19..=26).contains(&version) && tables > 0 {
                 let tx = db.unchecked_transaction().map_err(failed)?;
                 if version == 19 {
                     tx.execute_batch(MIGRATE_19_TO_20).map_err(failed)?;
@@ -853,7 +860,10 @@ impl Store {
                 if version <= 24 {
                     tx.execute_batch(MIGRATE_24_TO_25).map_err(failed)?;
                 }
-                tx.execute_batch(MIGRATE_25_TO_26).map_err(failed)?;
+                if version <= 25 {
+                    tx.execute_batch(MIGRATE_25_TO_26).map_err(failed)?;
+                }
+                tx.execute_batch(MIGRATE_26_TO_27).map_err(failed)?;
                 tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
                 tx.commit().map_err(failed)?;
                 crate::log_info!("store", "brought the schema v{version} database to v{SCHEMA_VERSION}");
@@ -1019,6 +1029,7 @@ impl Store {
         let paused_by = col_opt_str(row, 18)?;
         let paused_items = col_opt_str(row, 19)?;
         let extra_folders = col_str(row, 23)?;
+        let team = col_opt_str(row, 24)?;
         Ok(StoredChannel {
             id: row.get(0)?,
             kind: channel_kind_from_str(kind),
@@ -1044,6 +1055,7 @@ impl Store {
             paused_items: paused_items.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
             archived: row.get(22)?,
             extra_folders: serde_json::from_str(extra_folders).unwrap_or_default(),
+            team: team.and_then(|raw| serde_json::from_str(raw).ok()),
         })
     }
 
@@ -1325,6 +1337,7 @@ impl Store {
             paused_items: Vec::new(),
             archived: false,
             extra_folders: Vec::new(),
+            team: None,
             created_at,
         })
     }
@@ -1407,6 +1420,15 @@ impl Store {
         let db = self.lock();
         db.prepare_cached("update channels set model = ?2 where id = ?1").map_err(failed)?.execute(params![id, raw]).map_err(failed)?;
         self.patch_channel(id, |channel| channel.model = Some(model.clone()));
+        Ok(())
+    }
+
+    /// Sets the team setup (lead, workers, reviewer, review) for one channel.
+    pub fn set_channel_team(&self, id: &str, team: &TeamSetup) -> Result<()> {
+        let raw = serde_json::to_string(team).map_err(|error| error.to_string())?;
+        let db = self.lock();
+        db.prepare_cached("update channels set team = ?2 where id = ?1").map_err(failed)?.execute(params![id, raw]).map_err(failed)?;
+        self.patch_channel(id, |channel| channel.team = Some(team.clone()));
         Ok(())
     }
 
@@ -2028,8 +2050,8 @@ impl Store {
         ])
         .map_err(failed)?;
         if let Some(thread) = draft.thread {
-            // A line saying the work moved to another CLI is not a reply.
-            let reply = i64::from(draft.kind != MessageKind::Moved);
+            // The lead's initial task prompt and a line saying the work moved to another CLI are not replies.
+            let reply = i64::from(!matches!(draft.kind, MessageKind::Moved | MessageKind::Task));
             tx.prepare_cached("update tasks set replies = replies + ?4, updated_at = ?3 where channel_id = ?1 and id = ?2")
                 .map_err(failed)?
                 .execute(params![draft.channel_id, thread, at, reply])
@@ -3091,10 +3113,17 @@ mod tests {
     use super::*;
     use crate::model::{ChannelKind, LEAD};
 
+    /// The schema as it was at v26, before channels kept a team setup of their own.
+    fn v26() -> String {
+        let v26 = SCHEMA.replace("team text, created_at integer not null);", "created_at integer not null);");
+        assert_ne!(v26, SCHEMA);
+        v26
+    }
+
     /// The schema as it was at v25, before steps kept the pictures they looked at.
     fn v25() -> String {
-        let v25 = SCHEMA.replace(", act text, images text);", ", act text);");
-        assert_ne!(v25, SCHEMA);
+        let v25 = v26().replace(", act text, images text);", ", act text);");
+        assert_ne!(v25, v26());
         v25
     }
 
@@ -3474,13 +3503,17 @@ mod tests {
         assert_eq!(store.channel(&id).unwrap().notes, "Ships Fridays.");
         assert_eq!(store.snapshot_data("settings", "current").unwrap().channels[0].notes, "Ships Fridays.");
 
-        // Tasks are numbered per channel, and a thread message counts as a reply of its task.
-        let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), speed: None };
+        // Tasks are numbered per channel; the lead's initial prompt is not a reply, and subsequent thread messages are.
+        let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
         let first = store.add_task(&id, "worker-1", "Fix login", true, "Fix the login.", &author, 4, &[]).unwrap();
         let second = store.add_task(&id, "worker-2", "Read docs", false, "Read the docs.", &author, 4, &[]).unwrap();
         assert_eq!((first.task.id.as_str(), second.task.id.as_str()), ("1", "2"));
         store
             .post(Draft { channel_id: &id, run_id: "task-1", from: LEAD, to: vec!["worker-1".into()], kind: MessageKind::Task, main: false, body: "Fix the login.", images: Vec::new(), verdict: None, author: None, thread: Some("1") })
+            .unwrap();
+        assert_eq!(store.task(&id, "1").unwrap().unwrap().task.replies, 0);
+        store
+            .post(Draft { channel_id: &id, run_id: "task-1", from: "worker-1", to: vec![LEAD.into()], kind: MessageKind::Report, main: false, body: "Fixed.", images: Vec::new(), verdict: None, author: Some(author.clone()), thread: Some("1") })
             .unwrap();
         store.set_task_status(&id, "1", TaskStatus::Waiting).unwrap();
         store.set_task_session(&id, "1", Some("codex-w1")).unwrap();
@@ -3503,7 +3536,7 @@ mod tests {
         let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
         let one = store.add_channel(ChannelKind::Channel, "one", Some("/tmp/one"), None, false).unwrap().id;
         let two = store.add_channel(ChannelKind::Channel, "two", Some("/tmp/two"), None, false).unwrap().id;
-        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), speed: None };
+        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
         for (channel, title) in [(&one, "Open"), (&one, "Done lately"), (&two, "Waiting"), (&two, "Done long ago"), (&two, "Old but open")] {
             store.add_task(channel, "worker-1", title, true, "Do it.", &author, 0, &["weekly-update".to_owned()]).unwrap();
         }
@@ -3944,6 +3977,45 @@ mod tests {
         let store = Store::open(&db_path).unwrap();
         let kept = store.channel("c1").unwrap();
         assert_eq!((kept.folder.as_deref(), kept.extra_folders.as_slice()), (Some("/tmp/repo"), extra.as_slice()));
+    }
+
+    /// A v26 database is brought to v27 in place and keeps per-channel team setups across restarts.
+    #[test]
+    fn a_v26_database_is_kept_and_channels_keep_their_own_team() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(&v26()).unwrap();
+            db.execute_batch(
+                "insert into channels (id, kind, name, folder, created_at) values ('c1', 'channel', 'one', '/tmp/one', 1);
+                 insert into channels (id, kind, name, folder, created_at) values ('c2', 'channel', 'two', '/tmp/two', 2);
+                 pragma user_version = 26;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(!data.path().join("backups").exists());
+        assert_eq!(store.channel("c1").unwrap().team, None);
+
+        let custom = TeamSetup {
+            lead: Some(Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "high".into(), fast: false }),
+            workers: vec![None, Some(Seat { provider: ProviderId::Codex, model: "gpt".into(), effort: "medium".into(), fast: false })],
+            reviewer: None,
+            review: false,
+            access: crate::model::Access::Auto,
+        };
+        store.set_channel_team("c1", &custom).unwrap();
+        assert_eq!(store.channel("c1").unwrap().team.as_ref(), Some(&custom));
+        assert_eq!(store.channel("c2").unwrap().team, None);
+        assert_eq!(store.snapshot_data("settings", "current").unwrap().channels[0].team.as_ref(), Some(&custom));
+        drop(store);
+
+        let store = Store::open(&db_path).unwrap();
+        assert_eq!(store.channel("c1").unwrap().team.as_ref(), Some(&custom));
+        assert_eq!(store.channel("c2").unwrap().team, None);
     }
 
     #[test]

@@ -207,7 +207,8 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.archived === b.archived
     && sameStrings(a.pausedBy, b.pausedBy)
     && sameContext(a.context, b.context)
-    && sameLanding(a.landing, b.landing);
+    && sameLanding(a.landing, b.landing)
+    && ((!a.team && !b.team) || (!!a.team && !!b.team && sameTeam(a.team, b.team)));
 }
 
 function sameSettings(a: Settings, b: Settings): boolean {
@@ -395,7 +396,7 @@ export function useEngine(props: EngineProps | undefined) {
   /** Settings changed on screen that the engine has not confirmed yet, each with the change that set it. */
   const [pending, setPending] = useState<{values: Partial<Settings>; tickets: Partial<Record<keyof Settings, number>>}>({values: {}, tickets: {}});
   /** The team as last chosen on screen while the engine has not kept it yet. */
-  const [pendingTeam, setPendingTeam] = useState<{setup: TeamSetup; ticket: number} | null>(null);
+  const [pendingTeam, setPendingTeam] = useState<{channelId?: string; setup: TeamSetup; ticket: number} | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [teamError, setTeamError] = useState<string | null>(null);
   /** Cached plugins, connectors, and skills per provider, kept warm from the engine's staggered background preload. */
@@ -655,9 +656,24 @@ export function useEngine(props: EngineProps | undefined) {
     setSnapshot(next);
   }, []);
 
-  const acceptTeam = useCallback((team: Team) => {
+  const acceptTeam = useCallback((team: Team, channelId?: string) => {
     const current = snapshotRef.current;
-    if (!current || sameTeam(current.team, team)) return;
+    if (!current) return;
+    if (channelId) {
+      let changed = false;
+      const channels = current.channels.map(item => {
+        if (item.id !== channelId) return item;
+        if (item.team && sameTeam(item.team, team)) return item;
+        changed = true;
+        return {...item, team};
+      });
+      if (!changed) return;
+      const next = {...current, channels};
+      snapshotRef.current = next;
+      setSnapshot(next);
+      return;
+    }
+    if (sameTeam(current.team, team)) return;
     const next = {...current, team};
     snapshotRef.current = next;
     setSnapshot(next);
@@ -837,6 +853,14 @@ export function useEngine(props: EngineProps | undefined) {
 
   const effectiveSnapshot = useMemo<Snapshot | null>(() => {
     if (!snapshot || !pendingTeam) return snapshot;
+    if (pendingTeam.channelId) {
+      return {
+        ...snapshot,
+        channels: snapshot.channels.map(item => (item.id === pendingTeam.channelId
+          ? {...item, team: teamPreview(pendingTeam.setup, item.team ?? snapshot.team, snapshot.providers)}
+          : item)),
+      };
+    }
     return {...snapshot, team: teamPreview(pendingTeam.setup, snapshot.team, snapshot.providers)};
   }, [snapshot, pendingTeam]);
 
@@ -957,14 +981,14 @@ export function useEngine(props: EngineProps | undefined) {
     archiveChats(ids: string[], archived: boolean) { call(archived ? 'dms.archive' : 'dms.unarchive', {ids}).catch(fail); },
     /** Moves a channel to a folder; with `extraFolders`, they replace the ones it had. */
     setFolder(id: string, folder: string | null, extraFolders?: string[]) { call('channels.setFolder', {id, folder, extraFolders}).then(acceptChannel, fail); },
-    /** Keeps the team every channel has, shown at once and taken back if the engine refuses it. */
-    setTeam(setup: TeamSetup) {
+    /** Keeps the team for one channel (when `channelId` is given) or the global default, shown at once and taken back if refused. */
+    setTeam(setup: TeamSetup, channelId?: string) {
       const ticket = ++teamTicket.current;
       setTeamError(null);
-      setPendingTeam({setup, ticket});
-      call('team.set', setup).then(team => {
+      setPendingTeam({channelId, setup, ticket});
+      call('team.set', channelId ? {...setup, channelId} : setup).then(team => {
         if (teamTicket.current !== ticket) return;
-        acceptTeam(team);
+        acceptTeam(team, channelId);
         setPendingTeam(null);
       }, cause => {
         if (teamTicket.current === ticket) setPendingTeam(null);

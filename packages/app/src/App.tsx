@@ -10,7 +10,7 @@ import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {dmModels, latestDm, nextChat} from './dms';
-import {pressEscape, useEscapeActive} from './escape';
+import {pressConfirm, pressEscape, useConfirmActive, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
@@ -28,7 +28,7 @@ import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, BrowserSession, Channel, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task} from './protocol';
+import type {Access, Activity, Agent, Automation, BrowserSession, Channel, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task, TeamSetup} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {TaskThread} from './TaskThread';
@@ -127,7 +127,7 @@ export default function App(props: {engine?: EngineProps; engineError?: string; 
 /** The window's background, where Escape lands when nothing else has the focus, and the layer menus draw in. */
 function Frame({children}: {children: React.ReactNode}) {
   const styles = useStyles();
-  return <View style={styles.root} {...keyProps(['Escape'], () => pressEscape())}>
+  return <View style={styles.root} {...keyProps(['Escape', 'Enter'], ({key}) => (key === 'Escape' ? pressEscape() : pressConfirm()))}>
     <PortalHost>{children}</PortalHost>
   </View>;
 }
@@ -199,6 +199,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const mac = appleKeys();
   const overrides = settings.shortcuts;
   const escapeActive = useEscapeActive();
+  const confirmActive = useConfirmActive();
   const reduceMotion = useReducedMotion();
 
   const settingsOpen = !!snapshot && !!settingsAt;
@@ -287,11 +288,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const dm = channel?.kind === 'dm' && channel.model ? channel as Channel & {model: Seat} : null;
   const dmName = dm && providers
     ? agentModelName({...dm.model, name: providers.find(item => item.id === dm.model.provider)?.agent ?? dm.model.provider}, providers) : null;
-  const team = snapshot?.team;
+  const channelTeam = channel?.kind === 'channel' ? (channel.team ?? snapshot?.team) : snapshot?.team;
   const agents = useMemo<Agent[]>(() => {
     if (dm) return [dmAgent(dm.model, providers?.find(item => item.id === dm.model.provider)?.agent ?? dm.model.provider)];
-    return team?.agents ?? [];
-  }, [dm?.model.provider, dm?.model.model, dm?.model.effort, dm?.model.fast, team, providers]);
+    return channelTeam?.agents ?? [];
+  }, [dm?.model.provider, dm?.model.model, dm?.model.effort, dm?.model.fast, channelTeam, providers]);
   const dms = useMemo(() => dmModels(settings.dmModels, providers ?? []), [settings.dmModels, providers]);
   // The model of this computer in memory now, which the chat of an agent on it marks and offers to unload.
   const [loaded, setLoaded] = useState<LoadedLocal | null>(null);
@@ -437,6 +438,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const run = (event: ShortcutEvent) => {
     if (recording) { record(event.chord); return; }
     if (event.chord === 'Escape') { pressEscape(); return; }
+    if (event.chord === 'Enter' && pressConfirm()) return;
     const action = shortcutAction(event, overrides);
     if (!action) return;
     if (!hasSettings && ALWAYS.includes(action.id)) return;
@@ -493,12 +495,18 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     const base = held ? activeChords(overrides, ALWAYS)
       : settingsAt ? activeChords(overrides, [...ALWAYS, ...MOVE])
         : inMain ? activeChords(overrides) : activeChords(overrides, atHome ? OUTSIDE : ALWAYS);
-    return escapeActive ? [...base, 'Escape'] : base;
-  }, [held, settingsAt, inMain, atHome, overrides, escapeActive]);
+    const extra: string[] = [];
+    if (escapeActive) extra.push('Escape');
+    if (confirmActive) extra.push('Enter');
+    return extra.length ? [...base, ...extra] : base;
+  }, [held, settingsAt, inMain, atHome, overrides, escapeActive, confirmActive]);
   useEffect(() => {
     // Every chord here holds ⌘/Ctrl or ⌥/Alt; those that type no character also work from a text field.
-    configureShortcuts(recording ? [] : wanted, !!recording, recording ? [] : wanted.filter(worksWhileTyping));
-  }, [wanted, recording]);
+    // While a confirm dialog is open, Enter also confirms even if a text field behind the backdrop still held focus.
+    const typing = recording ? [] : wanted.filter(worksWhileTyping);
+    if (!recording && confirmActive) typing.push('Enter');
+    configureShortcuts(recording ? [] : wanted, !!recording, typing);
+  }, [wanted, recording, confirmActive]);
 
   const tip = (label: string, id: string) => withShortcut(label, id, overrides, mac);
   const providerActions = useMemo(() => ({
@@ -688,15 +696,19 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const latestRun = runs.length ? runs[runs.length - 1] : null;
   const settingsPaused = !!settingsAt;
 
+  const onSetChannelTeam = useCallback((setup: TeamSetup) => {
+    if (channelId) actions.setTeam(setup, channelId);
+  }, [actions, channelId]);
+
   const panelHome = useMemo(() => {
     if (!snapshot || !channel) return null;
     return dm
       ? <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel}
         onRename={actions.renameChannel} onArchive={actions.archiveChats} onDelete={onDeleteChats} onMenu={setChatsMenuOpen} />
-      : <Members channelId={channel.id} team={snapshot.team} userName={settings.userName} providers={snapshot.providers}
+      : <Members channelId={channel.id} team={channelTeam ?? snapshot.team} userName={settings.userName} providers={snapshot.providers}
         latestRun={latestRun} activity={activity} working={channel.working} paused={settingsPaused}
-        onSelectAgent={onSelectAgent} onSetTeam={actions.setTeam} onClose={onClosePanel} />;
-  }, [snapshot, channel, dm, actions, onOpenChannel, onNewChat, onClosePanel, onDeleteChats, settings.userName, latestRun, activity, settingsPaused, onSelectAgent]);
+        onSelectAgent={onSelectAgent} onSetTeam={onSetChannelTeam} onClose={onClosePanel} />;
+  }, [snapshot, channel, channelTeam, dm, actions, onOpenChannel, onNewChat, onClosePanel, onDeleteChats, settings.userName, latestRun, activity, settingsPaused, onSelectAgent, onSetChannelTeam]);
 
   const panelSide = useMemo(() => {
     if (!snapshot || !channel) return null;
@@ -709,7 +721,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={openFile} />;
     }
     if (!dm && panelView.kind === 'notes') {
-      return <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} />;
+      return <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} onOpenFile={openFile} />;
     }
     return null;
   }, [snapshot, channel, dm, openedTask, panelView.kind, actions, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile]);

@@ -139,7 +139,9 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          A worker knows nothing of this conversation, so each task's prompt stands on its own: the goal, the files, what done looks like. \
          Set `writes` to false for a task that only reads. When you start a task, tell {person} in a sentence what you started.\n\n\
          {seats} One task per worker at a time. `message_task` tells a task more, `stop_task` stops one. \
-         When a worker reports, check its result before you call `finish_task`, which brings a writing task's work in, applies it to {person}'s folder and says whether it passed.\n\n\
+         When a worker reports, check its result before you call `finish_task`, which brings a writing task's work in, applies it to {person}'s folder and says whether it passed. \
+         When you split a request across multiple parallel tasks, do not relay each worker's full report to {person} one by one: as earlier tasks come back, check them, call `finish_task`, \
+         keep useful findings in Notes, and reply with only `{NOTHING}` while sibling tasks are still running (unless {person}'s input is needed now). Once all of them are back, synthesize their findings into one clear, cohesive final answer.\n\n\
          Ask {person} only what you cannot decide yourself. Keep the channel's Notes current with `update_notes`: what {person} wants, \
          what was decided, what is under way. Your next session starts from them.\n\n\
          Skills are Umbratic's instructions for recurring work, and any worker can follow them: name the ones a task needs in `start_task`'s `skills`, \
@@ -462,8 +464,21 @@ pub fn task_paused(handle: &str, task: &str) -> String {
 }
 
 /// What the lead is told after what reached it when none of it is from the person.
-pub fn wake_prompt(told: &str, person: &str) -> String {
-    format!("{told}\n\nIf there is nothing {person} needs to hear now, reply with only {NOTHING}.")
+/// `still_working` names any sibling tasks still running so the lead can wait and synthesize one final report instead
+/// of dumping each worker's report into the channel one by one.
+pub fn wake_prompt(told: &str, person: &str, still_working: &[String]) -> String {
+    if still_working.is_empty() {
+        format!(
+            "{told}\n\nSynthesize what came back into one concise, cohesive answer for {person} rather than repeating each worker's report verbatim. \
+             If there is nothing {person} needs to hear now, reply with only {NOTHING}."
+        )
+    } else {
+        format!(
+            "{told}\n\nStill running:\n{}\n\nIf you are waiting for these tasks to finish before giving {person} one combined answer (and nothing needs {person}'s input right now), \
+             check or finish what just arrived, record anything useful in Notes, and reply with only {NOTHING}.",
+            still_working.join("\n"),
+        )
+    }
 }
 
 /// What a worker is told of what was written to it in its task's thread: its next turn, in the same session.
@@ -729,7 +744,7 @@ mod tests {
             completion_rework_prompt("Missing test.\nVERDICT: FAIL", "worker-1", &named_task("3", "Export")),
             worker_report("worker-1", &named_task("3", "Export"), "Done.", false),
             worker_failed("worker-2", &named_task("4", "Docs"), "Carmine"),
-            wake_prompt("worker-1 finished task 3 'Export'.", "Carmine"),
+            wake_prompt("worker-1 finished task 3 'Export'.", "Carmine", &[]),
             from_person("Carmine", "general", "Also the docs."),
             roster(&team[0], &team, &[]),
         ];
@@ -882,7 +897,10 @@ mod tests {
         assert!(reviewer.contains("Pass by default"), "{reviewer}");
         assert!(reviewer.contains("unrequested refactors"), "{reviewer}");
         assert!(reviewer.contains("style preferences"), "{reviewer}");
-        assert!(wake_prompt("x", "Carmine").ends_with("reply with only NOTHING."));
+        assert!(wake_prompt("x", "Carmine", &[]).ends_with("reply with only NOTHING."));
+        let waiting = wake_prompt("worker-1 finished task 1.", "Carmine", &["- task 2 'Docs': worker-2".to_owned()]);
+        assert!(waiting.contains("Still running:\n- task 2 'Docs': worker-2"), "{waiting}");
+        assert!(waiting.ends_with("reply with only NOTHING."), "{waiting}");
     }
 
     /// Every agent of a channel with folders besides its own is told of them in one line; one without hears nothing of them.

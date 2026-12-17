@@ -1,4 +1,4 @@
-import React, {memo, useMemo, useState} from 'react';
+import React, {memo, useEffect, useMemo, useState} from 'react';
 import {StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {Avatar} from './Avatar';
 import {ChangesLine, type ChangesActions} from './ChangesLine';
@@ -11,7 +11,7 @@ import {Markdown} from './Markdown';
 import type {Activity, Agent, Message, Provider, Step, Task} from './protocol';
 import {firstLines, threadBody} from './runs';
 import {movedLine, stepsByMessage, taskName, taskOpen, taskRun, replyPlaceholder} from './tasks';
-import {authorModelName, roleLabel} from './team';
+import {authorModelSummary, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 import {Face, PanelHeaderButton} from './ThreadsPanel';
 import {Steps, useNote, useSteps, type StepsSource} from './Work';
@@ -19,25 +19,28 @@ import {Steps, useNote, useSteps, type StepsSource} from './Work';
 const MIN_REPLY = 20;
 const MAX_REPLY = 120;
 
-/** What an agent did on the way to a message: one quiet line that opens its steps. */
+/** What an agent did on the way to a message: one quiet line that opens its steps. Expands automatically while live,
+ * and collapses again when finished. */
 const Log = memo(function Log({steps, live, label, paused, onOpenFile}: {
   steps: Step[]; live?: boolean; label?: string; paused?: boolean; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!live);
+  useEffect(() => { setOpen(!!live); }, [live]);
   if (!steps.length && !live) return null;
   const text = label ?? 'Log';
+  const expanded = open && steps.length > 0;
   return <View style={styles.logWrap}>
-    <Hoverable accessibilityRole="button" accessibilityState={{expanded: open}} accessibilityLabel={open ? `Hide ${text}` : `Show ${text}`}
+    <Hoverable accessibilityRole="button" accessibilityState={{expanded}} accessibilityLabel={expanded ? `Hide ${text}` : `Show ${text}`}
       disabled={!steps.length} onPress={() => setOpen(now => !now)}
       style={({hovered, pressed}) => [styles.logToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
       {({hovered}) => <>
         {live ? <Pulse size={6} paused={paused} /> : null}
         <Text selectable={false} numberOfLines={1} style={[styles.logText, (hovered || live) && {color: colors.secondary}]}>{text}</Text>
-        {steps.length ? <Icon name={open ? 'chevronDown' : 'chevronRight'} color={colors.faint} size={11} /> : null}
+        {steps.length ? <Icon name={expanded ? 'chevronDown' : 'chevronRight'} color={colors.faint} size={11} /> : null}
       </>}
     </Hoverable>
-    {open ? <View style={styles.work}><Steps steps={steps} onOpenFile={onOpenFile} /></View> : null}
+    {expanded ? <View style={styles.work}><Steps steps={steps} onOpenFile={onOpenFile} /></View> : null}
   </View>;
 });
 
@@ -154,7 +157,7 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
     }
     return undefined;
   }, [messages]);
-  const model = authorModelName(task.author, task.handle, agents, providers);
+  const model = authorModelSummary(task.author, task.handle, agents, providers);
   const person = userName?.trim() || 'You';
   const working = task.status === 'working';
   // Who is at it now: its worker, else the reviewer checking its work.

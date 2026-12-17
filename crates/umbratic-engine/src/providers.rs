@@ -3986,9 +3986,12 @@ async fn opencode_models(paths: &Paths, program: &Path) -> Option<(Vec<Model>, b
 async fn opencode_models_v1(paths: &Paths, program: &Path, v1: bool) -> Option<(Vec<Model>, bool)> {
     if v1 {
         let (succeeded, text) = paths.output(program, &["models", "--verbose"], QUICK).await?;
+        if !succeeded {
+            return None;
+        }
         let models: Vec<Model> = opencode_listed(&text).iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();
         let own = opencode_own(&models, &[]);
-        return (succeeded && !models.is_empty()).then_some((models, own));
+        return Some((opencode_allowed(models, &[]), own));
     }
     let (listed, connected, told) = tokio::join!(
         paths.output(program, &["models", "--standalone"], QUICK),
@@ -3996,13 +3999,16 @@ async fn opencode_models_v1(paths: &Paths, program: &Path, v1: bool) -> Option<(
         paths.output(program, &["api", "GET", "/api/model", "--standalone"], QUICK),
     );
     let (succeeded, text) = listed?;
+    if !succeeded {
+        return None;
+    }
     let told = told.and_then(|(_, text)| serde_json::from_str::<Value>(text.trim()).ok());
     let told: &[Value] = told.as_ref().and_then(|said| said.as_array().or(said["data"].as_array()).or(said["items"].as_array())).map_or(&[], Vec::as_slice);
     let said = |id: &str| told.iter().find(|model| model["providerID"].as_str().zip(model["id"].as_str()).is_some_and(|(provider, model)| id.strip_prefix(provider).and_then(|rest| rest.strip_prefix('/')) == Some(model)));
     let models: Vec<Model> = opencode_listed(&text).iter().map(|(id, _)| opencode_model(id, said(id))).collect();
     let connected = connected.map(|(_, text)| opencode_connections(&text)).unwrap_or_default();
     let own = opencode_own(&models, &connected);
-    (succeeded && !models.is_empty()).then_some((models, own))
+    Some((opencode_allowed(models, &connected), own))
 }
 
 /// The `provider/model` lines of `opencode models`, each with the JSON OpenCode 1's `--verbose` prints under it.
@@ -4088,6 +4094,16 @@ fn opencode_free(id: &str) -> bool {
 fn opencode_own(models: &[Model], connected: &[String]) -> bool {
     let of = |model: &Model, provider: &str| model.id.strip_prefix(provider).is_some_and(|rest| rest.starts_with('/'));
     models.iter().any(|model| !opencode_free(&model.id) || connected.iter().any(|provider| of(model, provider)))
+}
+
+/// Drops OpenCode's built-in `opencode/*` and `opencode-go/*` models unless the user is actually signed into that
+/// provider, while keeping any custom/local providers configured in OpenCode (such as `ollama/*` or `mirai/*`).
+fn opencode_allowed(models: Vec<Model>, connected: &[String]) -> Vec<Model> {
+    let of = |model: &Model, provider: &str| model.id.strip_prefix(provider).is_some_and(|rest| rest.starts_with('/'));
+    models
+        .into_iter()
+        .filter(|model| !opencode_free(&model.id) || connected.iter().any(|provider| of(model, provider)))
+        .collect()
 }
 
 /// What an OpenCode turn is told in its configuration, laid over `own`, the person's own `OPENCODE_CONFIG_CONTENT`: a
@@ -6323,5 +6339,13 @@ cat > /dev/null
         assert!(opencode_own(&free, &["opencode".to_owned()]));
         assert!(opencode_own(&[free[0].clone(), model("ollama/qwen3-coder")], &[]));
         assert!(!opencode_own(&[], &["anthropic".to_owned()]));
+
+        // Built-in `opencode/*` and `opencode-go/*` models are hidden unless signed into that provider.
+        let mixed = vec![model("mirai/qwen4"), model("opencode/big-pickle"), model("opencode/flint-40b-free"), model("opencode-go/kimi-k3")];
+        let ids = |list: Vec<Model>| list.into_iter().map(|item| item.id).collect::<Vec<_>>();
+        assert_eq!(ids(opencode_allowed(mixed.clone(), &[])), ["mirai/qwen4"]);
+        assert_eq!(ids(opencode_allowed(mixed.clone(), &["github".to_owned()])), ["mirai/qwen4"]);
+        assert_eq!(ids(opencode_allowed(mixed.clone(), &["opencode".to_owned()])), ["mirai/qwen4", "opencode/big-pickle", "opencode/flint-40b-free"]);
+        assert_eq!(ids(opencode_allowed(mixed, &["opencode".to_owned(), "opencode-go".to_owned()])), ["mirai/qwen4", "opencode/big-pickle", "opencode/flint-40b-free", "opencode-go/kimi-k3"]);
     }
 }

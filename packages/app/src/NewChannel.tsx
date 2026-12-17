@@ -27,7 +27,7 @@ function FolderList({folders, home, browse, onChange}: Browsing & {folders: stri
       </View>)}
     </View> : null}
     <Button label="Add folder…" icon="plus" quiet onPress={() => setBrowsing(true)} style={styles.add} />
-    {browsing ? <FolderBrowser start={folders[folders.length - 1] ?? home} browse={browse}
+    {browsing ? <FolderBrowser start={home} browse={browse}
       onChoose={path => { onChange(withFolder(folders, path)); setBrowsing(false); }} onClose={() => setBrowsing(false)} /> : null}
   </>;
 }

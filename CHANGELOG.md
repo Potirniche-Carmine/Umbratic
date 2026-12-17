@@ -17,6 +17,12 @@
 - Each local model's settings dialog in **Settings › Local models** now includes an **Allow subagents** switch, and local models stay loaded for 15 minutes of inactivity (up from 3 minutes) so KV caches stay warm across turns.
 - OpenCode and local models (along with other ACP CLIs) now stream their responses live as they write and flush pre-tool commentary into the step log instead of dropping it.
 - Background subagent results that finish right around the end of a Claude turn now stay open through a brief grace window so Claude relays them immediately instead of closing before surfacing the report.
+- Each channel now keeps its own team setup (**Lead**, **Workers**, and **Reviewer**), and **Workers** in the **Members** panel now offers a **−** button beside **+** (as well as a hover **×** button on each worker row) so you can scale workers down in one click.
+- Opening the model picker now puts your current model first (right under **Auto** when shown) so changing its reasoning effort takes one hover or click, and OpenCode's built-in `opencode/*` free models are hidden unless you are signed into OpenCode.
+- The **Running** card no longer duplicates a channel worker as both a subagent and an active task row, caps its collapsed list to 4 rows, and lets you click **+N more** / **Show less** to expand or collapse everything running.
+- Active channel task rows and the task sidebar header now display each worker's reasoning effort (such as **High**), stop counting the lead's initial prompt as `1 reply` before the worker responds, and automatically expand the worker's live step log while it works before collapsing it once it finishes.
+- Confirmation dialogs (such as **Remove New chat?**) can now be confirmed by pressing <kbd>Enter</kbd>, **Add folder…** in the **Folders** dialog always opens at your home directory, and channel **Notes** now render formatted Markdown with an **Edit** button for editing.
+- When a channel's lead splits work across parallel workers, it is told which sibling tasks are still running and waits to deliver one synthesized final report instead of pasting each worker's full report one by one.
 
 ## [0.2.5](docs/releases/0.2.5.md)
 

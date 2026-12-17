@@ -18,7 +18,7 @@ import {chosen, dmLive, dmTurn, groupRuns, modelStarts, question, recommended, s
 import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
-import {SUBAGENT, agentModelName, authorModelName, roleLabel} from './team';
+import {SUBAGENT, agentModelName, authorModelName, authorModelSummary, roleLabel} from './team';
 import {Steps, useNote, useSteps, useStream, type StepsSource} from './Work';
 import {TITLE_HEIGHT} from './TitleBar';
 import {KeptThumb, MESSAGE_PICTURE, type ImagePreview} from './Thumb';
@@ -323,7 +323,7 @@ const TaskRow = memo(function TaskRow({task, name, now, paused, onOpen}: {
     <Avatar provider={task.author.provider} size={16} />
     <Text selectable={false} numberOfLines={1} style={styles.taskWho}>{name}</Text>
     <Text selectable={false} numberOfLines={1} style={styles.taskTitle}>{task.title}</Text>
-    <Text selectable={false} numberOfLines={1} style={[styles.taskReplies, {color: colors.link}]}>{repliesLabel(task.replies)}</Text>
+    {task.replies > 0 ? <Text selectable={false} numberOfLines={1} style={[styles.taskReplies, {color: colors.link}]}>{repliesLabel(task.replies)}</Text> : null}
     <TaskStatusMark task={task} paused={paused} />
     <Text selectable={false} numberOfLines={1} style={styles.taskTime}>{since(task.updatedAt, now)}</Text>
   </Hoverable>;
@@ -338,7 +338,7 @@ const TaskRows = memo(function TaskRows({tasks, agents, providers, paused, chang
   return <View style={styles.taskRows}>
     {tasks.map(task => <React.Fragment key={task.id}>
       <TaskRow task={task} now={now} paused={paused} onOpen={onOpen}
-        name={`${roleLabel(task.handle)} · ${authorModelName(task.author, task.handle, agents, providers)}`} />
+        name={`${roleLabel(task.handle)} · ${authorModelSummary(task.author, task.handle, agents, providers)}`} />
       {task.landing && changes ? <View style={styles.taskChanges}><ChangesLine task={task} actions={changes} /></View> : null}
     </React.Fragment>)}
   </View>;

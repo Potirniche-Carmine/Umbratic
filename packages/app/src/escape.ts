@@ -42,3 +42,45 @@ export function useEscape(close: () => void, active = true) {
     };
   }, [active]);
 }
+
+/** What Enter confirms: the confirm dialog opened last. Mirrors `useEscape` so Enter works on macOS, Windows, and web
+ * even when no view inside a confirm dialog holds focus. */
+const confirmStack: {current: () => void}[] = [];
+const confirmWatchers = new Set<() => void>();
+const notifyConfirm = () => { confirmWatchers.forEach(watch => watch()); };
+
+export function pressConfirm(): boolean {
+  const top = confirmStack[confirmStack.length - 1];
+  if (!top) return false;
+  top.current();
+  return true;
+}
+
+/** True while a confirm dialog can be confirmed with Enter. */
+export function useConfirmActive(): boolean {
+  const [active, setActive] = useState(() => confirmStack.length > 0);
+  useEffect(() => {
+    const sync = () => setActive(confirmStack.length > 0);
+    confirmWatchers.add(sync);
+    sync();
+    return () => { confirmWatchers.delete(sync); };
+  }, []);
+  return active;
+}
+
+/** While `active`, Enter calls `confirm` (unless a later confirm dialog takes it first). */
+export function useConfirm(confirm: () => void, active = true) {
+  const handler = useRef(confirm);
+  handler.current = confirm;
+  useEffect(() => {
+    if (!active) return;
+    const wasEmpty = confirmStack.length === 0;
+    confirmStack.push(handler);
+    if (wasEmpty) notifyConfirm();
+    return () => {
+      const index = confirmStack.indexOf(handler);
+      if (index !== -1) confirmStack.splice(index, 1);
+      if (confirmStack.length === 0) notifyConfirm();
+    };
+  }, [active]);
+}

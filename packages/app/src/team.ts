@@ -162,6 +162,21 @@ export function authorModelName(author: Author, handle: string, agents: Agent[],
   return agentModelName(seat ?? {provider: author.provider, model: DEFAULT, name: author.name}, providers);
 }
 
+/** The reasoning effort of a task/message author, from the author snapshot or falling back to its current seat. */
+export function authorEffortLabel(author: Author, handle: string, agents: Agent[], providers: Provider[]): string | null {
+  if (author.effort && author.effort !== DEFAULT) return effortLabel(author.effort);
+  const seat = agents.find(agent => agent.handle === handle && agent.provider === author.provider
+    && (!author.model || agent.model === author.model));
+  return seat ? agentEffortLabel(seat, providers) : null;
+}
+
+/** An author's model name with its reasoning effort when pinned (e.g. "Qwen4 35B A3B · High"). */
+export function authorModelSummary(author: Author, handle: string, agents: Agent[], providers: Provider[]): string {
+  const name = authorModelName(author, handle, agents, providers);
+  const effort = authorEffortLabel(author, handle, agents, providers);
+  return effort ? `${name} · ${effort}` : name;
+}
+
 /** The effort a seat is pinned to, as a word ("High", "Extra high"), or null when it is left to the CLI. */
 export function agentEffortLabel(agent: Pick<Seat, 'provider' | 'model' | 'effort'>, providers: Provider[]): string | null {
   const model = resolvedModel(agent, providers);

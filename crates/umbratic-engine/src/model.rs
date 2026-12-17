@@ -652,6 +652,9 @@ pub struct Channel {
     pub extra_folders: Vec<String>,
     /// The model a DM chats with. None on a channel.
     pub model: Option<Seat>,
+    /// This channel's team, as resolved now (lead, workers, optional reviewer, and access). None on a DM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<Team>,
     /// A DM works in a git worktree of its own instead of in the folder itself. A channel's team always does.
     pub worktree: bool,
     pub working: bool,
@@ -959,6 +962,9 @@ pub struct Author {
     pub role: Role,
     pub provider: ProviderId,
     pub model: String,
+    /// The reasoning effort the seat was pinned to, if any (e.g. `"high"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// The tokens a second a model of this computer's wrote the message's turn at, as its server said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
@@ -966,7 +972,14 @@ pub struct Author {
 
 impl From<&Agent> for Author {
     fn from(agent: &Agent) -> Self {
-        Author { name: agent.name.clone(), role: agent.role, provider: agent.provider, model: agent.model.clone(), speed: None }
+        Author {
+            name: agent.name.clone(),
+            role: agent.role,
+            provider: agent.provider,
+            model: agent.model.clone(),
+            effort: (!agent.effort.is_empty() && agent.effort != "default").then(|| agent.effort.clone()),
+            speed: None,
+        }
     }
 }
 

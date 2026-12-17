@@ -84,6 +84,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
         role: Role::Lead,
         provider: ProviderId::Claude,
         model: "opus".into(),
+        effort: None,
         speed: None,
     })
     .unwrap();
@@ -92,6 +93,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
         role: Role::Worker,
         provider: ProviderId::Antigravity,
         model: "gemini-4-hydrogen".into(),
+        effort: None,
         speed: None,
     })
     .unwrap();
@@ -100,6 +102,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
         role: Role::Reviewer,
         provider: ProviderId::Codex,
         model: "gpt-6.2-astra".into(),
+        effort: None,
         speed: None,
     })
     .unwrap();
@@ -399,7 +402,7 @@ fn bench_database() {
     );
 
     // 1d. Lead replies + sidebar snapshot refresh
-    let lead_author = Author { name: "Claude".into(), role: Role::Lead, provider: ProviderId::Claude, model: "opus".into(), speed: None };
+    let lead_author = Author { name: "Claude".into(), role: Role::Lead, provider: ProviderId::Claude, model: "opus".into(), effort: None, speed: None };
     let mut reply_refresh = Vec::with_capacity(50);
     for i in 0..50 {
         let ws = &ws_ids[i % ws_ids.len()];

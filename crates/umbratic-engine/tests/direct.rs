@@ -560,7 +560,8 @@ async fn a_dm_with_opencode(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     std::fs::write(state.join("opencode-version"), "1.19.6\n").unwrap();
     let looked = ask(engine, "providers.refresh", json!({})).await;
     let older = looked["providers"].as_array().unwrap().iter().find(|provider| provider["id"] == "opencode").unwrap().clone();
-    assert_eq!((&older["version"], &older["models"][1]["id"], &older["models"][1]["efforts"]), (&json!("1.19.6"), &json!("ollama/qwen3-coder"), &json!(["high"])));
+    assert_eq!(older["models"].as_array().unwrap().len(), 1);
+    assert_eq!((&older["version"], &older["models"][0]["id"], &older["models"][0]["efforts"]), (&json!("1.19.6"), &json!("ollama/qwen3-coder"), &json!(["high"])));
     turn(engine, state, &dm, "Carry on with the analysis").await;
     assert_eq!(last_call(state, "opencode"), "opencode acp autoupdate=1");
     let config: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-config")).unwrap()).unwrap();

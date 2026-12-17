@@ -991,14 +991,22 @@ impl Engine {
         Team { agents: all, access: seating.access }
     }
 
-    /// The team a channel works with: the global team, or the one model a DM chats with.
+    /// The team a channel works with: its own setup (falling back to the global team) with global access, or the one
+    /// model a DM chats with.
     fn team_of(stored: &StoredChannel, setup: &TeamSetup, connected_list: &[auto::Connected<'_>]) -> Team {
         match stored.model.clone().filter(|_| stored.kind == ChannelKind::Dm) {
             Some(lead) => {
                 let seating = Seating { lead, workers: Vec::new(), reviewer: None, access: setup.access };
                 Team { agents: agents(&seating, providers::agent_name), access: setup.access }
             }
-            None => Self::global_team(setup, connected_list),
+            None => match &stored.team {
+                Some(own) => {
+                    let mut effective = own.clone();
+                    effective.access = setup.access;
+                    Self::global_team(&effective, connected_list)
+                }
+                None => Self::global_team(setup, connected_list),
+            },
         }
     }
 
@@ -1022,6 +1030,7 @@ impl Engine {
         stored: &StoredChannel,
         data: &crate::store::SnapshotData,
         lead: Option<(ProviderId, &str, u64)>,
+        team: Option<Team>,
         working: bool,
         pending: Pending,
         handoffs: &HashMap<String, String>,
@@ -1049,6 +1058,7 @@ impl Engine {
             folder: stored.folder.clone(),
             extra_folders: stored.extra_folders.clone(),
             model: stored.model.clone(),
+            team,
             worktree: stored.worktree,
             working,
             queued: pending.queued,
@@ -1170,11 +1180,16 @@ impl Engine {
         let lead = match dm_lead {
             Some(seat) => Some((seat.provider, seat.model.as_str(), Self::fallback_window_for(seat.provider, &seat.model, &providers, &observed_windows))),
             None => {
-                let global = Self::global_team(&data.team_setup, &connected(&providers));
+                let channel_team = Self::team_of(stored, &data.team_setup, &connected(&providers));
+                let lead = channel_team
+                    .agents
+                    .first()
+                    .map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
                 return Ok(Self::build_channel_with_lead(
                     stored,
                     &data,
-                    global.agents.first().map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows))),
+                    lead,
+                    Some(channel_team.clone()),
                     working,
                     pending,
                     &handoffs,
@@ -1182,7 +1197,7 @@ impl Engine {
                 ));
             }
         };
-        Ok(Self::build_channel_with_lead(stored, &data, lead, working, pending, &handoffs, &contexts))
+        Ok(Self::build_channel_with_lead(stored, &data, lead, None, working, pending, &handoffs, &contexts))
     }
 
     fn dms_past_channels(&self, provider: ProviderId, model: &str) -> Answer<Vec<Channel>> {
@@ -1206,7 +1221,7 @@ impl Engine {
             .into_iter()
             .map(|stored| {
                 let lead = Some((provider, model, fallback_window));
-                Self::build_channel_with_lead(stored, &data, lead, active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts)
+                Self::build_channel_with_lead(stored, &data, lead, None, active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts)
             })
             .collect();
         Ok(channels)
@@ -1230,21 +1245,27 @@ impl Engine {
         let mut channels = Vec::with_capacity(data.channels.len());
         let mut dm_windows: Vec<(ProviderId, &str, u64)> = Vec::new();
         for stored in &data.channels {
-            let lead = match stored.model.as_ref().filter(|_| stored.kind == ChannelKind::Dm) {
-                Some(seat) => {
-                    let window = match dm_windows.iter().find(|(p, m, _)| *p == seat.provider && *m == seat.model.as_str()) {
-                        Some(&(_, _, w)) => w,
-                        None => {
-                            let w = Self::fallback_window_for(seat.provider, &seat.model, &providers, &observed_windows);
-                            dm_windows.push((seat.provider, seat.model.as_str(), w));
-                            w
-                        }
-                    };
-                    Some((seat.provider, seat.model.as_str(), window))
-                }
-                None => global_lead,
-            };
-            channels.push(Self::build_channel_with_lead(stored, &data, lead, active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+            if let Some(seat) = stored.model.as_ref().filter(|_| stored.kind == ChannelKind::Dm) {
+                let window = match dm_windows.iter().find(|(p, m, _)| *p == seat.provider && *m == seat.model.as_str()) {
+                    Some(&(_, _, w)) => w,
+                    None => {
+                        let w = Self::fallback_window_for(seat.provider, &seat.model, &providers, &observed_windows);
+                        dm_windows.push((seat.provider, seat.model.as_str(), w));
+                        w
+                    }
+                };
+                let lead = Some((seat.provider, seat.model.as_str(), window));
+                channels.push(Self::build_channel_with_lead(stored, &data, lead, None, active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+            } else if stored.team.is_some() {
+                let channel_team = Self::team_of(stored, &data.team_setup, &connected_list);
+                let lead = channel_team
+                    .agents
+                    .first()
+                    .map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
+                channels.push(Self::build_channel_with_lead(stored, &data, lead, Some(channel_team.clone()), active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+            } else {
+                channels.push(Self::build_channel_with_lead(stored, &data, global_lead, Some(team.clone()), active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+            }
         }
         drop(observed_windows);
         drop(contexts);
@@ -1383,9 +1404,22 @@ impl Engine {
         Ok(settings)
     }
 
-    /// Keeps the global team. A run at work goes on with the team it started with; the next one sits on this.
-    fn set_team(&self, setup: &TeamSetup) -> Answer<Team> {
+    /// Keeps the team for one channel (when `channel_id` is given) or the global default team (when omitted).
+    /// A run at work goes on with the team it started with; the next one sits on this.
+    fn set_team(&self, channel_id: Option<&str>, setup: &TeamSetup) -> Answer<Team> {
         setup.check()?;
+        if let Some(id) = channel_id {
+            let stored = self.store.channel(id)?;
+            if stored.kind != ChannelKind::Channel {
+                return Err("Only a channel has a team.".to_owned());
+            }
+            let global_access = self.setup().access;
+            let mut kept = setup.clone();
+            kept.access = global_access;
+            self.store.set_channel_team(id, &kept)?;
+            self.changed_channel(id);
+            return Ok(Self::global_team(&kept, &connected(&held(&self.providers))));
+        }
         let raw = serde_json::to_string(setup).map_err(|error| error.to_string())?;
         self.store.set_setting(TEAM, &raw)?;
         self.changed();
@@ -1734,7 +1768,11 @@ impl Engine {
                 Ok(Value::Null)
             }
             "settings.set" => answer(self.set_settings(params)?),
-            "team.set" => answer(self.set_team(&serde_json::from_value(params.clone()).map_err(|_| "That team cannot be kept.".to_owned())?)?),
+            "team.set" => {
+                let channel_id = params["channelId"].as_str();
+                let setup: TeamSetup = serde_json::from_value(params.clone()).map_err(|_| "That team cannot be kept.".to_owned())?;
+                answer(self.set_team(channel_id, &setup)?)
+            }
             "channels.create" => {
                 let folder = folder_param(params)?;
                 let extra = distinct_extra_folders(folder.as_deref(), extra_folders_param(params)?.unwrap_or_default());
@@ -2727,7 +2765,14 @@ impl Engine {
     /// Says so in its thread, tells the lead, and returns what the worker is told.
     async fn move_task(&self, context: &Context, kept: &StoredTask, from: &Agent, seat: &Seat, until: Option<i64>) -> String {
         let (channel_id, id) = (&context.channel_id, &kept.task.id);
-        let author = Author { name: providers::agent_name(seat.provider), role: Role::Worker, provider: seat.provider, model: seat.model.clone(), speed: None };
+        let author = Author {
+            name: providers::agent_name(seat.provider),
+            role: Role::Worker,
+            provider: seat.provider,
+            model: seat.model.clone(),
+            effort: (!seat.effort.is_empty() && seat.effort != DEFAULT).then(|| seat.effort.clone()),
+            speed: None,
+        };
         let _ = self.store.set_task_seat(channel_id, id, Some(seat), &author);
         let _ = self.store.set_task_session(channel_id, id, None);
         let moved = json!({"from": from.provider, "to": seat.provider, "until": until}).to_string();
@@ -3586,7 +3631,20 @@ impl Engine {
             } else if person {
                 texts.join("\n\n")
             } else {
-                team::wake_prompt(&texts.join("\n\n"), &context.person)
+                let active_handles: HashSet<String> = held(&self.activity)
+                    .iter()
+                    .filter(|doing| doing.channel_id == context.channel_id && doing.working)
+                    .map(|doing| doing.handle.clone())
+                    .collect();
+                let still_working: Vec<String> = self
+                    .store
+                    .tasks(&context.channel_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|kept| kept.task.status == TaskStatus::Paused || (kept.task.status == TaskStatus::Working && active_handles.contains(&kept.task.handle)))
+                    .map(|kept| format!("- {}: {}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle))
+                    .collect();
+                team::wake_prompt(&texts.join("\n\n"), &context.person, &still_working)
             };
             first = false;
             let turned = loop {
@@ -6985,6 +7043,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn per_channel_teams_stay_isolated() {
+        let (scratch, project, engine) = started().await;
+        let one = channel_in(&engine, &project).await;
+        let two = channel_in(&engine, &project).await;
+        let seat = |provider, model| json!({"provider": provider, "model": model, "effort": "high", "fast": false});
+        let custom = json!({
+            "channelId": one,
+            "lead": seat("codex", "gpt-5.4"),
+            "workers": [seat("claude", "sonnet"), seat("codex", "gpt-5.4")],
+            "reviewer": null,
+            "review": false,
+            "access": "auto"
+        });
+        let updated = engine.call("team.set", &custom).await.unwrap();
+        assert_eq!(updated["agents"].as_array().unwrap().len(), 3);
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        let ch1 = snap["channels"].as_array().unwrap().iter().find(|c| c["id"] == one).unwrap();
+        let ch2 = snap["channels"].as_array().unwrap().iter().find(|c| c["id"] == two).unwrap();
+        assert_eq!(ch1["team"]["agents"][0]["provider"], "codex");
+        assert_eq!(ch1["team"]["agents"].as_array().unwrap().len(), 3);
+        assert_eq!(ch2["team"]["agents"][0]["provider"], "claude");
+        assert_eq!(ch2["team"]["agents"].as_array().unwrap().len(), 3);
+        // Changing global access propagates to channels with custom teams without overwriting their roster.
+        engine.call("team.set", &json!({"lead": null, "workers": [null], "reviewer": null, "review": true, "access": "read"})).await.unwrap();
+        let snap2 = engine.call("snapshot", &json!({})).await.unwrap();
+        let ch1_after = snap2["channels"].as_array().unwrap().iter().find(|c| c["id"] == one).unwrap();
+        assert_eq!(ch1_after["team"]["access"], "read");
+        assert_eq!(ch1_after["team"]["agents"][0]["provider"], "codex");
+        assert_eq!(ch1_after["team"]["agents"].as_array().unwrap().len(), 3);
+
+        // Per-channel teams persist across restarts.
+        drop(engine);
+        let again = Engine::start(&scratch.path().join("data"), false).unwrap();
+        again.ready().await;
+        let snap3 = again.call("snapshot", &json!({})).await.unwrap();
+        let ch1_restarted = snap3["channels"].as_array().unwrap().iter().find(|c| c["id"] == one).unwrap();
+        assert_eq!(ch1_restarted["team"]["access"], "read");
+        assert_eq!(ch1_restarted["team"]["agents"][0]["provider"], "codex");
+        assert_eq!(ch1_restarted["team"]["agents"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn a_dm_opens_its_latest_chat_and_starts_new_ones() {
         let (scratch, project, engine) = started().await;
         let first = engine.call("dms.open", &json!({"provider": "claude", "model": "opus"})).await.unwrap();
@@ -8040,7 +8140,7 @@ mod tests {
         let (_scratch, project, engine) = started().await;
         let one = channel_in(&engine, &project).await;
         let two = channel_in(&engine, &project).await;
-        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), speed: None };
+        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
         engine.store.add_task(&one, "worker-1", "Fix login", true, "Fix it.", &author, 0, &[]).unwrap();
         engine.store.add_task(&two, "worker-1", "Read docs", false, "Read them.", &author, 0, &[]).unwrap();
         engine.store.set_task_status(&two, "1", crate::model::TaskStatus::Done).unwrap();
