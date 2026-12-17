@@ -121,8 +121,8 @@ The phone accepts `r` only as an `https` origin, except `http://127.0.0.1` and `
 
 Every time both ends are in the room, the phone begins a new session, and all earlier keys are dropped.
 
-- First time: `Noise_IKpsk2_25519_ChaChaPoly_SHA256`, with the pairing secret as `psk`.
-- After that: `Noise_IK_25519_ChaChaPoly_SHA256`.
+- First time: `Noise_IKpsk2_25519_AESGCM_SHA256`, with the pairing secret as `psk`.
+- After that: `Noise_IK_25519_AESGCM_SHA256`.
 
 The phone is the initiator. The prologue is `umbratic-remote-v1\n<pairing id>`. The payload of message 1 is
 `{"v":1,"name":"<phone's name>"}`, that of message 2 is `{"v":1,"name":"<computer's name>","version":"<engine's version>"}`.

@@ -6,9 +6,9 @@ use sha2::{Digest, Sha256};
 use snow::{HandshakeState, TransportState};
 
 /// The first handshake, with the pairing secret as `psk`.
-pub const PAIRING: &str = "Noise_IKpsk2_25519_ChaChaPoly_SHA256";
+pub const PAIRING: &str = "Noise_IKpsk2_25519_AESGCM_SHA256";
 /// Every later one.
-pub const SESSION: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
+pub const SESSION: &str = "Noise_IK_25519_AESGCM_SHA256";
 
 /// The first byte of a binary frame: what the rest of it is.
 pub const HELLO_PAIRING: u8 = 1;

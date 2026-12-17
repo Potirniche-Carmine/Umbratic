@@ -1,12 +1,12 @@
 /**
  * The two Noise handshakes of remote control (`docs/remote.md`, Session), exact to the Noise Protocol Framework
- * (revision 34): `Noise_IK_25519_ChaChaPoly_SHA256`, and `Noise_IKpsk2_25519_ChaChaPoly_SHA256` for the first session
+ * (revision 34): `Noise_IK_25519_AESGCM_SHA256`, and `Noise_IKpsk2_25519_AESGCM_SHA256` for the first session
  * of a pairing. The phone is the initiator; the responder is here for tests and the scripted computer.
  *
  *   IK:  <- s  ...  -> e, es, s, ss   <- e, ee, se        (psk2: the psk token closes the second message)
  */
 import {x25519} from '@noble/curves/ed25519';
-import {chacha20poly1305} from '@noble/ciphers/chacha';
+import {gcm} from '@noble/ciphers/aes';
 import {hmac} from '@noble/hashes/hmac';
 import {sha256} from '@noble/hashes/sha2';
 import {concat, utf8} from './bytes';
@@ -30,15 +30,16 @@ export class CipherState {
 
   private nonce(): Uint8Array {
     if (this.n >= Number.MAX_SAFE_INTEGER) throw new Error('Noise nonce used up.');
+    // AES-256-GCM's nonce in Noise: four zero bytes, then the count, most significant byte first.
     const out = new Uint8Array(12);
     let n = this.n;
-    for (let i = 4; i < 12; i++) { out[i] = n % 256; n = Math.floor(n / 256); }
+    for (let i = 11; i >= 4; i--) { out[i] = n % 256; n = Math.floor(n / 256); }
     return out;
   }
 
   encryptWithAd(ad: Uint8Array, plaintext: Uint8Array): Uint8Array {
     if (!this.k) return plaintext;
-    const out = chacha20poly1305(this.k, this.nonce(), ad).encrypt(plaintext);
+    const out = gcm(this.k, this.nonce(), ad).encrypt(plaintext);
     this.n++;
     return out;
   }
@@ -46,7 +47,7 @@ export class CipherState {
   /** Throws when the ciphertext does not open; the count then stays as it was. */
   decryptWithAd(ad: Uint8Array, ciphertext: Uint8Array): Uint8Array {
     if (!this.k) return ciphertext;
-    const out = chacha20poly1305(this.k, this.nonce(), ad).decrypt(ciphertext);
+    const out = gcm(this.k, this.nonce(), ad).decrypt(ciphertext);
     this.n++;
     return out;
   }
@@ -139,7 +140,7 @@ export class Handshake {
   constructor(readonly initiator: boolean, options: HandshakeOptions & {rs?: Uint8Array}) {
     this.psk = options.psk ?? null;
     if (this.psk && this.psk.length !== 32) throw new Error('A psk is 32 bytes.');
-    this.state = new SymmetricState(`Noise_${this.psk ? 'IKpsk2' : 'IK'}_25519_ChaChaPoly_SHA256`);
+    this.state = new SymmetricState(`Noise_${this.psk ? 'IKpsk2' : 'IK'}_25519_AESGCM_SHA256`);
     this.sKey = keyPair(options.s);
     this.given = options.e;
     this.state.mixHash(options.prologue);

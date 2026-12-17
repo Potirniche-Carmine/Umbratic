@@ -13,7 +13,7 @@ const toHex = bytes => Buffer.from(bytes).toString('hex');
 
 test('the vectors are the published ones for IK and IKpsk2', () => {
   assert.match(source, /cacophony/);
-  assert.deepEqual(vectors.map(v => v.protocol_name).sort(), ['Noise_IK_25519_ChaChaPoly_SHA256', 'Noise_IKpsk2_25519_ChaChaPoly_SHA256']);
+  assert.deepEqual(vectors.map(v => v.protocol_name).sort(), ['Noise_IK_25519_AESGCM_SHA256', 'Noise_IKpsk2_25519_AESGCM_SHA256']);
 });
 
 for (const vector of vectors) {
