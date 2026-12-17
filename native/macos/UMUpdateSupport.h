@@ -4,8 +4,9 @@
 // Shared production validation used by the app, trusted helper, and offline tests.
 // Failures throw std::runtime_error with an actionable user-facing message.
 NSString *UMUpdateArchitecture(void);
-// The standard per-user data folder, used unless UMBRATIC_HOME names another.
+// The standard per-user data folder, used unless UMBRATIC_HOME or a sibling umbratic-root.txt names another.
 NSString *UMDefaultDataRoot(void);
+NSString *UMResolvedDataRoot(void);
 NSString *UMUpdateRoot(void);
 NSString *UMCanonicalUpdatePath(NSString *path);
 NSString *UMUpdateVersion(NSString *tag);

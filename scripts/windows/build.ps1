@@ -96,6 +96,11 @@ try {
                 throw
             }
             if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
+            # Point local build\current\ launches at the isolated dev/test database; install.ps1 and package.ps1
+            # stage separately, so installed and packaged builds keep using the production data folder.
+            $devHome = if ($env:UMBRATIC_HOME) { [IO.Path]::GetFullPath($env:UMBRATIC_HOME) } else { Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Umbratic-Dev' }
+            New-Item -ItemType Directory -Path $devHome -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $current 'umbratic-root.txt'), $devHome, [Text.UTF8Encoding]::new($false))
             if ($env:UMBRATIC_RELEASE -ne '1') {
                 Get-ChildItem (Join-Path $root '.build') -Directory -ErrorAction SilentlyContinue |
                     Where-Object { $_.Name -like 'release-*' } |

@@ -26,4 +26,6 @@ xcodebuild -workspace macos/Umbratic.xcworkspace -scheme Umbratic-macOS -configu
   > .build/macos-debug.log 2>&1 || { tail -80 .build/macos-debug.log; echo 'xcodebuild failed; the full log is .build/macos-debug.log.' >&2; exit 1; }
 app="$derived/Build/Products/Debug/Umbratic.app"
 codesign --force --deep --sign - "$app"
-UMBRATIC_ENGINE="$target_dir/debug/umbratic-engine" "$app/Contents/MacOS/Umbratic"
+dev_home="${UMBRATIC_HOME:-$HOME/Library/Application Support/Umbratic-Dev}"
+mkdir -p "$dev_home"
+UMBRATIC_HOME="$dev_home" UMBRATIC_ENGINE="$target_dir/debug/umbratic-engine" "$app/Contents/MacOS/Umbratic"

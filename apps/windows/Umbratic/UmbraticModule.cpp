@@ -147,7 +147,8 @@ static std::filesystem::path RoamingAppData() {
   return folder;
 }
 
-// Matches crates/umbratic-engine/src/main.rs: UMBRATIC_HOME when set, else %APPDATA%\Umbratic.
+// Matches crates/umbratic-engine/src/main.rs: UMBRATIC_HOME when set, else umbratic-root.txt beside
+// the executable, else %APPDATA%\Umbratic-Dev in Debug builds or %APPDATA%\Umbratic in Release builds.
 std::string DataDirectory() {
   auto path = Environment(L"UMBRATIC_HOME");
   if (path.empty()) {
@@ -163,11 +164,41 @@ std::string DataDirectory() {
       }
     }
   }
+#ifdef _DEBUG
+  if (path.empty()) path = (RoamingAppData() / L"Umbratic-Dev").wstring();
+#else
   if (path.empty()) path = (RoamingAppData() / L"Umbratic").wstring();
+#endif
   auto root = std::filesystem::path(path);
   if (!root.is_absolute()) throw std::runtime_error("UMBRATIC_HOME must be an absolute path.");
   std::filesystem::create_directories(root);
   return to_string(root.wstring());
+}
+
+// Scopes the single-instance mutex to the data folder so dev/test runs (`Umbratic-Dev` or a custom
+// `UMBRATIC_HOME`) can run alongside the installed production Umbratic app without colliding.
+std::wstring SingleInstanceMutexName() {
+  try {
+    auto normalize = [](std::filesystem::path const& path) {
+      auto text = path.lexically_normal().wstring();
+      for (auto& ch : text) ch = static_cast<wchar_t>(std::towlower(ch));
+      while (text.size() > 3 && (text.back() == L'\\' || text.back() == L'/')) text.pop_back();
+      return text;
+    };
+    auto current = normalize(std::filesystem::path(to_hstring(DataDirectory()).c_str()));
+    auto production = normalize(RoamingAppData() / L"Umbratic");
+    if (current != production) {
+      uint64_t hash = 14695981039346656037ULL;
+      for (wchar_t ch : current) {
+        hash ^= static_cast<uint64_t>(ch);
+        hash *= 1099511628211ULL;
+      }
+      wchar_t suffix[32]{};
+      swprintf_s(suffix, L"%016llx", static_cast<unsigned long long>(hash));
+      return std::wstring(L"Local\\Umbratic.Desktop.") + suffix;
+    }
+  } catch (...) {}
+  return L"Local\\Umbratic.Desktop";
 }
 
 void UmbraticWindowModule::Initialize(ReactContext const& value) noexcept {

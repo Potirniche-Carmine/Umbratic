@@ -89,8 +89,7 @@ static __weak UmbraticWindow *UmbraticActiveWindowModule = nil;
 
 static NSString *UmbraticDataRoot(void)
 {
-  NSString *home = NSProcessInfo.processInfo.environment[@"UMBRATIC_HOME"];
-  return home.length ? home.stringByExpandingTildeInPath : UMDefaultDataRoot();
+  return UMResolvedDataRoot();
 }
 
 static NSString *UmbraticShellQuote(NSString *value)

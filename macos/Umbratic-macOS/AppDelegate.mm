@@ -73,12 +73,12 @@ static NSDictionary *UmbraticEngineFromLine(NSData *line)
   return @{@"url": url, @"key": key};
 }
 
-// Umbratic keeps its data in one folder: UMBRATIC_HOME when set, else ~/Library/Application Support/Umbratic.
-// The engine follows the same rule and creates the folder.
+// Umbratic keeps its data in one folder: UMBRATIC_HOME when set, else a sibling umbratic-root.txt beside
+// the .app (used by local build/current/ builds), else ~/Library/Application Support/Umbratic-Dev (Debug)
+// or ~/Library/Application Support/Umbratic (Release). The engine receives the resolved path via UMBRATIC_HOME.
 static NSString *UmbraticDataFolder(void)
 {
-  NSString *home = NSProcessInfo.processInfo.environment[@"UMBRATIC_HOME"];
-  return home.length ? home.stringByExpandingTildeInPath : UMDefaultDataRoot();
+  return UMResolvedDataRoot();
 }
 
 // The window's frame is remembered in window.json in the data folder, not in the app's defaults.
@@ -216,7 +216,12 @@ void UmbraticStopEngine(void)
   NSTask *task = [NSTask new];
   task.executableURL = [NSURL fileURLWithPath:path];
   task.arguments = @[@"--owned", @"--port", @"0"];
-  // The engine inherits the app's environment, UMBRATIC_HOME included when it is set.
+  // Pass the resolved data folder (UMBRATIC_HOME, sibling umbratic-root.txt, or default) to the engine.
+  NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+  if (![environment[@"UMBRATIC_HOME"] length]) {
+    environment[@"UMBRATIC_HOME"] = UmbraticDataFolder();
+  }
+  task.environment = environment;
   _engineInput = [NSPipe pipe];
   _engineOutput = [NSPipe pipe];
   // Only the engine may hold the read end of its input; no other child may inherit the write end.

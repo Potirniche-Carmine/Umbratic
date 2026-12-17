@@ -16,17 +16,20 @@ use umbratic_engine::logging::{self, Level};
 use umbratic_engine::{ask, mcp, providers, server};
 
 /// Where Umbratic keeps its data: `UMBRATIC_HOME`, or the system's place for an app's own files.
+/// Debug builds default to `Umbratic-Dev` so development and testing never touch the live database.
 fn data_folder() -> PathBuf {
     if let Some(chosen) = std::env::var_os("UMBRATIC_HOME").filter(|chosen| !chosen.is_empty()) {
         return PathBuf::from(chosen);
     }
+    let name = if cfg!(debug_assertions) { "Umbratic-Dev" } else { "Umbratic" };
     let home = providers::home();
     if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Umbratic")
+        home.join("Library/Application Support").join(name)
     } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home).join("Umbratic")
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home).join(name)
     } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join("umbratic")
+        let linux_name = if cfg!(debug_assertions) { "umbratic-dev" } else { "umbratic" };
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join(linux_name)
     }
 }
 

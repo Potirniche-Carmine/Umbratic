@@ -44,7 +44,23 @@ NSString *UMUpdateArchitecture() {
 NSString *UMDefaultDataRoot() {
   NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
     ?: Join(NSHomeDirectory(), @"Library/Application Support");
+#if DEBUG
+  return Join(support, @"Umbratic-Dev");
+#else
   return Join(support, @"Umbratic");
+#endif
+}
+NSString *UMResolvedDataRoot() {
+  NSString *home = NSProcessInfo.processInfo.environment[@"UMBRATIC_HOME"];
+  if (home.length) return home.stringByExpandingTildeInPath;
+  NSString *bundle = NSBundle.mainBundle.bundlePath;
+  if ([bundle.pathExtension isEqualToString:@"app"]) {
+    NSString *marker = [[bundle stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"umbratic-root.txt"];
+    NSString *saved = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
+    saved = [saved stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (saved.length) return saved.stringByExpandingTildeInPath;
+  }
+  return UMDefaultDataRoot();
 }
 NSString *UMUpdateRoot() {
   NSDictionary *environment = NSProcessInfo.processInfo.environment;

@@ -14,6 +14,7 @@ void OpenWindow();
 bool Quit();
 void StopEngine();
 std::string DataDirectory();
+std::wstring SingleInstanceMutexName();
 std::filesystem::path LocalAppData();
 bool HandleShortcut(MSG const& message);
 bool HandlePaste(MSG const& message);

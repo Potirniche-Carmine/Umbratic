@@ -71,6 +71,11 @@ if [[ "$arch" == "$host_arch" ]]; then
   fi
   mkdir -p build/current
   mv "$stage_app" "$app"
+  # Point local build/current/ launches at the isolated dev/test database; install-app.sh and package-macos.sh
+  # copy only Umbratic.app, so installed and packaged builds keep using the production data folder.
+  dev_home="${UMBRATIC_HOME:-$HOME/Library/Application Support/Umbratic-Dev}"
+  mkdir -p "$dev_home"
+  printf '%s\n' "$dev_home" > build/current/umbratic-root.txt
   find build -mindepth 1 -maxdepth 1 ! -name current ! -name .DS_Store -exec rm -rf {} +
 else
   rm -rf "$app"

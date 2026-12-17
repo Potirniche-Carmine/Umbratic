@@ -736,15 +736,18 @@ static void RegisterInstalledVersion() {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   init_apartment(apartment_type::single_threaded);
-  // One Umbratic per sign-in: opening it again brings back the window of the one already running, even from the
-  // notification area. The mutex is released when the process ends.
-  HANDLE single = CreateMutexW(nullptr, FALSE, L"Local\\Umbratic.Desktop");
+  // One Umbratic per data folder: opening production Umbratic again brings back its window, while dev/test
+  // builds (`Umbratic-Dev` or custom `UMBRATIC_HOME`) run alongside it on their own mutex.
+  auto mutexName = umbratic::windows::SingleInstanceMutexName();
+  HANDLE single = CreateMutexW(nullptr, FALSE, mutexName.c_str());
   if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
-    if (HWND running = FindWindowW(L"UmbraticWindow", nullptr)) {
-      DWORD process{};
-      GetWindowThreadProcessId(running, &process);
-      AllowSetForegroundWindow(process);
-      PostMessageW(running, SHOW_MESSAGE, 0, 0);
+    if (mutexName == L"Local\\Umbratic.Desktop") {
+      if (HWND running = FindWindowW(L"UmbraticWindow", nullptr)) {
+        DWORD process{};
+        GetWindowThreadProcessId(running, &process);
+        AllowSetForegroundWindow(process);
+        PostMessageW(running, SHOW_MESSAGE, 0, 0);
+      }
     }
     return 0;
   }
