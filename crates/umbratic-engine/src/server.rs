@@ -80,24 +80,85 @@ async fn open(State(door): State<Door>, headers: HeaderMap, upgrade: WebSocketUp
     upgrade.max_message_size(LONGEST_FRAME).max_frame_size(LONGEST_FRAME).on_upgrade(move |socket| talk(door, socket))
 }
 
-/// One window's conversation: its requests are answered as they finish, and it hears every event.
+/// One window's conversation: the opening that agrees the seal (`link.rs`), then the session.
 async fn talk(door: Door, socket: WebSocket) {
     let (mut out, mut incoming) = socket.split();
     let Ok(Some(Ok(Message::Text(opening)))) = tokio::time::timeout(OPENING, incoming.next()).await else { return };
-    let Some((reply, mut sealer, mut opener, binary)) = door.key.accept_mode(opening.as_str()) else { return };
+    let Some((reply, sealer, opener, binary)) = door.key.accept_mode(opening.as_str()) else { return };
     if out.send(Message::Text(reply.into())).await.is_err() {
         return;
     }
+    converse(door.engine, Role::Window, WindowIn { incoming, opener }, WindowOut { out, sealer, binary }).await;
+}
 
-    let seal_msg = |sealer: &mut crate::link::Sealer, payload: &str| -> Message {
-        if binary {
-            Message::Binary(sealer.seal_bytes(payload).into())
-        } else {
-            Message::Text(sealer.seal(payload).into())
+/// Who is at the other end of a session: a window on this computer, or a phone through the relay (`remote.rs`),
+/// which may do and hear only what `remote/role.rs` lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Window,
+    Phone,
+}
+
+/// What a session sends: an answer, which is never held, or an event, with the subject that pacing keeps only the
+/// newest of (`remote.rs`).
+pub enum Outgoing<'a> {
+    Answer(&'a str),
+    Event { line: &'a str, subject: Option<String> },
+}
+
+/// Where a session's requests come from, opened: `None` when the other end is gone, or sent what did not open.
+pub trait Inbound: Send {
+    fn receive(&mut self) -> impl std::future::Future<Output = Option<Vec<u8>>> + Send;
+}
+
+/// Where a session's answers and events go: false when the other end is gone.
+pub trait Outbound: Send {
+    fn send(&mut self, message: Outgoing<'_>) -> impl std::future::Future<Output = bool> + Send;
+}
+
+struct WindowIn {
+    incoming: futures_util::stream::SplitStream<WebSocket>,
+    opener: crate::link::Opener,
+}
+
+impl Inbound for WindowIn {
+    async fn receive(&mut self) -> Option<Vec<u8>> {
+        loop {
+            // A frame that does not open was not sealed by the holder of the key: the conversation is over.
+            return match self.incoming.next().await {
+                Some(Ok(Message::Text(frame))) => self.opener.open(frame.as_str()),
+                Some(Ok(Message::Binary(frame))) => self.opener.open_bytes(&frame),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                _ => None,
+            };
         }
-    };
+    }
+}
 
-    let engine = door.engine;
+struct WindowOut {
+    out: futures_util::stream::SplitSink<WebSocket, Message>,
+    sealer: crate::link::Sealer,
+    binary: bool,
+}
+
+impl Outbound for WindowOut {
+    async fn send(&mut self, message: Outgoing<'_>) -> bool {
+        let line = match message {
+            Outgoing::Answer(line) | Outgoing::Event { line, .. } => line,
+        };
+        let sealed = if self.binary { Message::Binary(self.sealer.seal_bytes(line).into()) } else { Message::Text(self.sealer.seal(line).into()) };
+        self.out.send(sealed).await.is_ok()
+    }
+}
+
+enum Next {
+    Event(Result<BroadcastEvent, RecvError>),
+    Answer(String),
+    Request(Option<Vec<u8>>),
+}
+
+/// One session, a window's or a phone's: its requests are answered as they finish, and it hears every event it may.
+pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, mut inbound: I, mut outbound: O) {
     // Events are for a window that has shown it holds the key: it starts hearing them with its first request.
     let mut events: Option<tokio::sync::broadcast::Receiver<BroadcastEvent>> = None;
     // Per-connection step filter set by `steps.watch`: `None` forwards all steps (default for legacy callers/tests),
@@ -115,86 +176,99 @@ async fn talk(door: Door, socket: WebSocket) {
                 None => std::future::pending().await,
             }
         };
-        let sealed = tokio::select! {
-            event = heard => match event {
-                Ok(event) => {
-                    if let (Some(target), Some(wanted)) = (&event.step, &step_filter) {
-                        if !wanted.contains(target) {
-                            continue;
-                        }
-                    }
-                    if let Some(browser_id) = &event.browser {
-                        if browser_filter.as_deref() != Some(browser_id.as_str()) {
-                            continue;
-                        }
-                    }
-                    seal_msg(&mut sealer, &event.line)
-                }
-                // A window that fell behind gets told to ask for everything again.
-                Err(RecvError::Lagged(skipped)) => {
-                    crate::log_warn!("server", "websocket client lagged behind by {skipped} event(s); sending resync");
-                    let behind = json!({"event": "behind", "data": null}).to_string();
-                    seal_msg(&mut sealer, &behind)
-                }
-                Err(RecvError::Closed) => break,
-            },
-            Some(answer) = answers.recv() => seal_msg(&mut sealer, &answer),
-            frame = incoming.next() => match frame {
-                Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
-                    // A frame that does not open was not sealed by the holder of the key: the conversation is over.
-                    let opened = match frame {
-                        Some(Ok(Message::Text(frame))) => opener.open(frame.as_str()),
-                        Some(Ok(Message::Binary(frame))) => opener.open_bytes(&frame),
-                        _ => None,
-                    };
-                    let Some(request) = opened else { break };
-                    let request: Value = serde_json::from_slice(&request).unwrap_or_default();
-                    if events.is_none() {
-                        events = Some(engine.events());
-                        step_watch = Some(engine.register_step_watcher());
-                        browser_watch = Some(engine.register_browser_watcher());
-                    }
-                    let method = request["method"].as_str().unwrap_or_default();
-                    if method == "steps.watch" {
-                        let targets = watched(&request["params"]["targets"]);
-                        if let Some(guard) = step_watch.as_mut() {
-                            guard.set(Some(&targets));
-                        }
-                        step_filter = Some(targets);
-                        let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
-                        if out.send(seal_msg(&mut sealer, &reply)).await.is_err() {
-                            break;
-                        }
+        let next = tokio::select! {
+            event = heard => Next::Event(event),
+            Some(answer) = answers.recv() => Next::Answer(answer),
+            request = inbound.receive() => Next::Request(request),
+        };
+        let sent = match next {
+            Next::Event(Ok(event)) => {
+                if let (Some(target), Some(wanted)) = (&event.step, &step_filter) {
+                    if !wanted.contains(target) {
                         continue;
                     }
-                    if method == "browser.watch" {
-                        let id = request["params"]["id"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
-                        browser_filter = id.clone();
-                        let cached = browser_watch.as_mut().and_then(|guard| guard.set(id));
-                        let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
-                        if out.send(seal_msg(&mut sealer, &reply)).await.is_err() {
-                            break;
-                        }
-                        if let Some(cached) = cached {
-                            let event = json!({"event": "browserframe", "data": cached}).to_string();
-                            if out.send(seal_msg(&mut sealer, &event)).await.is_err() {
-                                break;
-                            }
-                        }
+                }
+                if let Some(browser_id) = &event.browser {
+                    if browser_filter.as_deref() != Some(browser_id.as_str()) {
                         continue;
                     }
-                    let (engine, answered) = (engine.clone(), answered.clone());
-                    tokio::spawn(async move {
-                        let wire = engine.call_wire(&request["id"], request["method"].as_str().unwrap_or_default(), &request["params"]).await;
-                        let _ = answered.send(wire);
-                    });
+                }
+                match role {
+                    Role::Window => outbound.send(Outgoing::Event { line: &event.line, subject: None }).await,
+                    Role::Phone => match crate::remote::role::event(&event.line) {
+                        Some((line, subject)) => outbound.send(Outgoing::Event { line: &line, subject }).await,
+                        None => continue,
+                    },
+                }
+            }
+            // A window that fell behind gets told to ask for everything again.
+            Next::Event(Err(RecvError::Lagged(skipped))) => {
+                crate::log_warn!("server", "websocket client lagged behind by {skipped} event(s); sending resync");
+                let behind = json!({"event": "behind", "data": null}).to_string();
+                outbound.send(Outgoing::Event { line: &behind, subject: None }).await
+            }
+            Next::Event(Err(RecvError::Closed)) => break,
+            Next::Answer(answer) => outbound.send(Outgoing::Answer(&answer)).await,
+            Next::Request(None) => break,
+            Next::Request(Some(request)) => {
+                let request: Value = serde_json::from_slice(&request).unwrap_or_default();
+                if events.is_none() {
+                    events = Some(engine.events());
+                    step_watch = Some(engine.register_step_watcher());
+                    browser_watch = Some(engine.register_browser_watcher());
+                }
+                let method = request["method"].as_str().unwrap_or_default();
+                if role == Role::Phone && !crate::remote::role::allowed(method) {
+                    let refused = crate::remote::role::refusal(&request["id"]);
+                    if !outbound.send(Outgoing::Answer(&refused)).await {
+                        break;
+                    }
                     continue;
                 }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                _ => break,
-            },
+                if method == "steps.watch" {
+                    let targets = watched(&request["params"]["targets"]);
+                    if let Some(guard) = step_watch.as_mut() {
+                        guard.set(Some(&targets));
+                    }
+                    step_filter = Some(targets);
+                    let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
+                    if !outbound.send(Outgoing::Answer(&reply)).await {
+                        break;
+                    }
+                    continue;
+                }
+                if method == "browser.watch" {
+                    let id = request["params"]["id"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
+                    browser_filter = id.clone();
+                    let cached = browser_watch.as_mut().and_then(|guard| guard.set(id));
+                    let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
+                    if !outbound.send(Outgoing::Answer(&reply)).await {
+                        break;
+                    }
+                    if let Some(cached) = cached {
+                        let event = json!({"event": "browserframe", "data": cached}).to_string();
+                        if !outbound.send(Outgoing::Event { line: &event, subject: None }).await {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let (engine, answered) = (engine.clone(), answered.clone());
+                tokio::spawn(async move {
+                    let method = request["method"].as_str().unwrap_or_default();
+                    let wire = match role {
+                        Role::Window => engine.call_wire(&request["id"], method, &request["params"]).await,
+                        Role::Phone => match crate::remote::role::narrow(&engine, method, &request["params"]).await {
+                            Ok(params) => crate::remote::role::answer(method, engine.call_wire(&request["id"], method, &params).await),
+                            Err(error) => json!({"id": request["id"], "ok": false, "error": error}).to_string(),
+                        },
+                    };
+                    let _ = answered.send(wire);
+                });
+                continue;
+            }
         };
-        if out.send(sealed).await.is_err() {
+        if !sent {
             break;
         }
     }

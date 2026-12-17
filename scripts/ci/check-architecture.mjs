@@ -404,7 +404,7 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     const rel = relative(root, file).replace(/\\/g, '/');
     const source = readFileSync(file, 'utf8');
     // Ignore unit test modules for source-level checks.
-    const prod = source.split('#[cfg(test)]')[0];
+    const prod = source.split(/#\[cfg\((?:all\()?test\b/)[0];
 
     // TcpListener::bind must bind strictly to 127.0.0.1.
     for (const m of prod.matchAll(/TcpListener::bind\(([^)]+)\)/g)) {

@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier} from './notify';
 import {keepNotes, tellNote, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -372,6 +372,9 @@ const EMPTY_BROWSERS: BrowserSession[] = [];
  * The engine as the interface sees it: the latest snapshot, the open channel's or DM's chat and live agent activity,
  * and every action the screens take. One instance, at the root.
  */
+/** The methods of remote control. */
+type RemoteMethod = Extract<keyof Methods, `remote.${string}`>;
+
 export function useEngine(props: EngineProps | undefined) {
   const engine = useMemo(() => (props ? new Engine(props.url, props.key) : null), [props?.url, props?.key]);
   const [status, setStatus] = useState<EngineStatus>('connecting');
@@ -968,6 +971,10 @@ export function useEngine(props: EngineProps | undefined) {
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
     onExtensions(heard: (listed: Extensions) => void): () => void { return engine ? engine.on('extensions', heard) : () => undefined; },
+    /** Calls `heard` with remote control's state whenever it changes. Returns what stops it. */
+    onRemote(heard: (remote: Remote) => void): () => void { return engine ? engine.on('remote', heard) : () => undefined; },
+    /** Asks remote control something: every answer is its whole state. */
+    remote<M extends RemoteMethod>(method: M, params: Methods[M]['params']): Promise<Remote> { return call(method, params); },
     /** Calls `heard` with the local models whenever they change, and as a download goes. Returns what stops it. */
     onLocal(heard: (local: LocalModels) => void): () => void { return engine ? engine.on('local', heard) : () => undefined; },
     /** Calls `heard` with each channel the engine changes, and with undefined on full snapshots. Returns what stops it. */
